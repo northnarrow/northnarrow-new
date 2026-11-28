@@ -1644,7 +1644,41 @@ fn a_held_process_is_resumed_by_the_agent_only_and_the_socket_is_protected() {
     let f = code("crates/nn-linux/src/anti_tamper/filesystem.rs");
     in_order(
         body(&f, "protect_admin_socket"),
-        &["FS_PROTECT_MUTATE", "INODE_EXT_NO_RENAME"],
+        &[
+            "if !admin_socket_protected_at(path) {",
+            "release_runtime_inodes(&root, &[old])?;",
+            "FS_PROTECT_MUTATE",
+            "INODE_EXT_NO_RENAME",
+        ],
+    )
+    .unwrap();
+    // the privileged suites of #654: the key leaves the protected set before
+    // the agent removes the socket (its shutdown's unlink, a crashed start's
+    // socket at the bind), a socket's key only
+    in_order(
+        body(&t, "unlink_socket"),
+        &[
+            "release_admin_socket(None, path)",
+            "socket_watch::clear(path)",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&t, "serve_with_marker_path"),
+        &[
+            "release_admin_socket(Some(root), &socket_path)",
+            "socket_watch::bind_within(&socket_path",
+            "protect(&socket_path);",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&f, "release_admin_socket"),
+        &[
+            "ADMIN_SOCKET.lock().take()",
+            "is_socket(&m.file_type())",
+            "release_runtime_inodes(&r, &keys)",
+        ],
     )
     .unwrap();
     assert!(

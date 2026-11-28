@@ -2850,14 +2850,39 @@ pub(crate) fn register_runtime_inodes(pin_root: &Path, regs: &[((u64, u64), u8)]
     Ok(())
 }
 
+/// Lot 2.3b (scaffold+): the agent's runtime directory, the units'
+/// `RuntimeDirectory=northnarrow` (kept across stops,
+/// `RuntimeDirectoryPreserve=yes`): the admin socket is protected there.
+pub const AGENT_RUNTIME_DIR: &str = "/run/northnarrow";
+
+/// Lot 2.3b (the privileged suites of #654): the protected socket's key and
+/// the pin root it was registered under, released when the agent removes
+/// the socket — so that a freed inode number never stays protected (reused,
+/// it would make an unrelated file one no outsider may remove).
+static ADMIN_SOCKET: parking_lot::Mutex<Option<(std::path::PathBuf, (u64, u64))>> =
+    parking_lot::Mutex::new(None);
+
+/// Whether the admin socket at `path` is the one the protected set holds:
+/// the socket in the agent's runtime directory ([`AGENT_RUNTIME_DIR`]). A
+/// socket an operator or a test binds elsewhere (a shared directory, a
+/// tempdir) is left out, and its directory is never marked.
+pub fn admin_socket_protected_at(path: &Path) -> bool {
+    path.parent() == Some(Path::new(AGENT_RUNTIME_DIR))
+}
+
 /// Lot 2.3b (scaffold+; an external audit's P2): the admin socket at `path`,
 /// once bound, joins the protected set under `pin_root` — its unlink, rename
 /// and attribute change refused outside a window (signed by the deny hooks),
 /// as the agent's other files — and its directory is never renamed
 /// (`INODE_EXT_NO_RENAME`). A mount on or below the directory is the mount
 /// guard's (`mount_guard::own_dirs`). The rebind of a socket found gone
-/// stays the fallback (and registers the new one).
+/// stays the fallback (and registers the new one, the old one's key
+/// released first). Only in the agent's runtime directory
+/// ([`admin_socket_protected_at`]); elsewhere nothing is registered.
 pub fn protect_admin_socket(pin_root: &Path, path: &Path) -> Result<()> {
+    if !admin_socket_protected_at(path) {
+        return Ok(());
+    }
     let key_of = |p: &Path| -> Result<InodeKey> {
         let m = antitamper_bpf::kernel_roots::symlink_metadata(p)
             .with_context(|| format!("stat {}", p.display()))?;
@@ -2867,7 +2892,14 @@ pub fn protect_admin_socket(pin_root: &Path, path: &Path) -> Result<()> {
         })
     };
     let sock = key_of(path)?;
+    let replaced = ADMIN_SOCKET.lock().take();
+    if let Some((root, old)) = replaced {
+        if old != (sock.dev, sock.ino) {
+            release_runtime_inodes(&root, &[old])?;
+        }
+    }
     register_runtime_inodes(pin_root, &[((sock.dev, sock.ino), FS_PROTECT_MUTATE)])?;
+    *ADMIN_SOCKET.lock() = Some((pin_root.to_path_buf(), (sock.dev, sock.ino)));
     let Some(dir) = path.parent() else {
         return Ok(());
     };
@@ -2880,6 +2912,33 @@ pub fn protect_admin_socket(pin_root: &Path, path: &Path) -> Result<()> {
     ext.insert(&dir, &(have | common::wire::INODE_EXT_NO_RENAME), 0)
         .with_context(|| format!("registering {} in {name}", path.display()))?;
     Ok(())
+}
+
+/// Lot 2.3b (the privileged suites of #654): before the agent itself
+/// removes the admin socket at `path` — its shutdown's unlink, or a socket
+/// a crashed start left, at its bind — the socket's key leaves the
+/// protected set: the one [`protect_admin_socket`] registered, and what is
+/// at `path` when it is a socket (a regular file planted there is never
+/// released: only a socket's key). `pin_root`: the start's, when there is
+/// no registration yet.
+pub fn release_admin_socket(pin_root: Option<&Path>, path: &Path) -> Result<()> {
+    let mut keys = Vec::new();
+    let mut root = pin_root.map(Path::to_path_buf);
+    if let Some((r, k)) = ADMIN_SOCKET.lock().take() {
+        keys.push(k);
+        root.get_or_insert(r);
+    }
+    if admin_socket_protected_at(path) {
+        if let Ok(m) = antitamper_bpf::kernel_roots::symlink_metadata(path) {
+            if std::os::unix::fs::FileTypeExt::is_socket(&m.file_type()) {
+                keys.push((stat_dev_to_kernel_dev(m.dev()), m.ino()));
+            }
+        }
+    }
+    match root {
+        Some(r) if !keys.is_empty() => release_runtime_inodes(&r, &keys),
+        _ => Ok(()),
+    }
 }
 
 /// Lot 302: the deny self-test's targets of an earlier round, made again
@@ -3325,6 +3384,30 @@ impl crate::chainlog::ProtectionManager for StateDirProtection {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// Lot 2.3b (the privileged suites of #654): the admin socket is
+    /// protected in the agent's runtime directory only — a test's or an
+    /// operator's socket elsewhere (a tempdir under /tmp, whose freed inode
+    /// numbers ext4 hands out again at once) is never registered, nor its
+    /// directory marked.
+    #[test]
+    fn the_admin_socket_is_protected_in_the_runtime_directory_only() {
+        assert!(admin_socket_protected_at(Path::new(
+            "/run/northnarrow/admin.sock"
+        )));
+        for elsewhere in [
+            "/tmp/.tmpAbC123/admin.sock",
+            "/run/northnarrow/sub/admin.sock",
+            "/run/northnarrowx/admin.sock",
+            "/run/admin.sock",
+            "admin.sock",
+        ] {
+            assert!(
+                !admin_socket_protected_at(Path::new(elsewhere)),
+                "{elsewhere}"
+            );
+        }
+    }
 
     /// Lot 296: the state directory's protection registers its own files
     /// only — one named through the anchor of its directory (as the chain
