@@ -142,6 +142,19 @@ unsafe fn try_ptrace_access_check(ctx: &LsmContext) -> i32 {
         // access (`ps`, `/proc/1/environ`) is untouched; lot 2.3a: a window
         // no longer lets a debugger attach (C95b).
         let mode: u32 = ctx.arg(1);
+        // Lot 2.3b (scaffold+, "any resume"): a process the exec quarantine
+        // holds is not attached from outside the agent's family — a tracer's
+        // `PTRACE_CONT` runs a group-stopped tracee, its memory written
+        // before the verdict. Refused without the agent's tamper record
+        // (NN-L-AT-001 is the agent's; the verdict is the quarantine's record)
+        if crate::task_kill::execq_held_attach(
+            target as *const u8,
+            target_tgid,
+            mode & PTRACE_MODE_ATTACH != 0,
+            (bpf_get_current_pid_tgid() >> 32) as u32,
+        ) {
+            return -EPERM;
+        }
         let init_attach = target_tgid == 1 && mode & PTRACE_MODE_ATTACH != 0;
         if !init_attach && !target_is_protected(target_tgid, target as *const u8) {
             return 0;

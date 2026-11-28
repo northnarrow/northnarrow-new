@@ -215,18 +215,19 @@ enum RpmAlgo {
     Sha256,
 }
 
+/// Lot 2.3b (the alma9 round of the pre-grant check): `rpm -qf`'s query, one
+/// line per file of the owning package. `FILEDIGESTALGO` is the package's
+/// scalar: inside the file array's iteration it is repeated with `=` —
+/// without it rpm refuses the format ("array iterator used with different
+/// sized arrays"), and every file was judged owned by no package.
+const RPM_QUERY_FORMAT: &str = "[%{FILENAMES}\\t%{=FILEDIGESTALGO}\\t%{FILEDIGESTS}\\n]";
+
 /// The digest rpm recorded for `path`: `(algorithm, hex)`.
 fn rpm_digest(path: &str) -> Option<(RpmAlgo, String)> {
     let rpm = crate::trusted_bin::resolve("rpm").ok()?;
     let out = rpm
         .command()
-        .args([
-            "-qf",
-            "--qf",
-            "[%{FILENAMES}\\t%{FILEDIGESTALGO}\\t%{FILEDIGESTS}\\n]",
-            "--",
-            path,
-        ])
+        .args(["-qf", "--qf", RPM_QUERY_FORMAT, "--", path])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
@@ -238,7 +239,8 @@ fn rpm_digest(path: &str) -> Option<(RpmAlgo, String)> {
 }
 
 /// The line of `rpm -qf --qf '[%{FILENAMES}\t%{FILEDIGESTALGO}\t%{FILEDIGESTS}\n]'`
-/// output naming `path`. Algorithms: 1 MD5, 8 SHA-256 (RFC 4880 ids).
+/// output naming `path`. Algorithms: 1 MD5, 8 SHA-256 (RFC 4880 ids);
+/// `(none)`, a package built without the tag, is rpm's default, MD5.
 fn parse_rpm_digest(text: &str, path: &str) -> Option<(RpmAlgo, String)> {
     text.lines().find_map(|l| {
         let mut f = l.split('\t');
@@ -247,7 +249,7 @@ fn parse_rpm_digest(text: &str, path: &str) -> Option<(RpmAlgo, String)> {
             return None;
         }
         let algo = match algo.trim() {
-            "1" => RpmAlgo::Md5,
+            "1" | "(none)" => RpmAlgo::Md5,
             "8" => RpmAlgo::Sha256,
             _ => return None,
         };
@@ -367,6 +369,29 @@ mod tests {
             "no digest (a directory)"
         );
         assert_eq!(parse_rpm_digest(out, "/usr/bin/z"), None);
+    }
+
+    /// Lot 2.3b (the alma9 round): the query repeats the package's scalar
+    /// digest algorithm across the file array (`%{=TAG}`); a bare scalar in
+    /// the iteration makes rpm refuse the format, and every file of an rpm
+    /// host was judged owned by no package. A package without the tag
+    /// prints `(none)`: MD5, rpm's default.
+    #[test]
+    fn the_rpm_query_repeats_the_package_algorithm_per_file() {
+        let iter = RPM_QUERY_FORMAT
+            .strip_prefix('[')
+            .and_then(|r| r.strip_suffix(']'))
+            .expect("one iteration over the file array");
+        let tags: Vec<&str> = iter
+            .split("%{")
+            .skip(1)
+            .map(|t| t.split('}').next().unwrap())
+            .collect();
+        assert_eq!(tags, ["FILENAMES", "=FILEDIGESTALGO", "FILEDIGESTS"]);
+        assert_eq!(
+            parse_rpm_digest("/usr/bin/old\t(none)\t0123\n", "/usr/bin/old"),
+            Some((RpmAlgo::Md5, "0123".into()))
+        );
     }
 
     /// Lab PR 230 (D0 of the dependency plan): MD5 as the package check
