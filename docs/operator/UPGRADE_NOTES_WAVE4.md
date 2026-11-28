@@ -16,8 +16,10 @@ has the details of each change below.
 ## Before you upgrade
 
 1. Nothing in the unit or your wrappers has to change for the agent to
-   start: the settings of the removed LLM advisor are accepted and
-   ignored, each named in a WARN (§1). Drop them when convenient. A
+   start: the `NN_ADE_*` variables of the removed LLM advisor are ignored
+   and signed (§1); only its command-line flags (`--no-ade`,
+   `--ade-*`) refuse the start, and `install.sh --upgrade` refuses first
+   while a drop-in keeps one. Drop them when convenient. A
    drop-in in the agent's own unit directories that this release's agent
    judges harmful does have to change (lot 273d, §9): `install.sh
    --upgrade` lists each one and refuses, nothing changed, until you
@@ -128,21 +130,22 @@ response was only recorded as a recommendation, unless `NN_ADE_ENFORCE=1`
 let it act (`UPGRADE_NOTES_AUDIT_16f7563.md` §7, which no longer applies).
 
 **Removed settings.** Until the pre-v0.2.0 cleanup (lot M10) the agent
-accepted them, ignored them and wrote one WARN per setting. It no longer
-does: a unit, a drop-in or a wrapper that still sets one makes the agent
-refuse to start (exit 2), naming each setting and its removal:
+accepted them all, ignored them and wrote one WARN per setting. Now the
+removed command-line FLAGS make the agent refuse to start (exit 2), naming
+each setting and its removal; the removed ENVIRONMENT variables are still
+only ignored:
 
-| Setting | Was |
-|---|---|
-| `--no-ade` | run without the advisor |
-| `--ade-model PATH` | the GGUF model |
-| `--ade-timeout SECS` | the inference timeout |
-| `--ade-prompt PATH` | the system prompt |
-| `--ade-threads N` | the CPU threads of the inference |
-| `NN_ADE_ENFORCE` | let a model verdict kill, quarantine or block |
-| `NN_ADE_ALLOW_MOCK` | the mock backend after a failed model load |
-| `NN_ADE_RAG_ENABLED`, `NN_ADE_RAG_INDEX_DIR`, `NN_ADE_RAG_JSONL_DIR` | the knowledge base |
-| `NN_ADE_TOKENIZER` | the tokenizer of the golden test |
+| Setting | Was | Now |
+|---|---|---|
+| `--no-ade` | run without the advisor | refused at start |
+| `--ade-model PATH` | the GGUF model | refused at start |
+| `--ade-timeout SECS` | the inference timeout | refused at start |
+| `--ade-prompt PATH` | the system prompt | refused at start |
+| `--ade-threads N` | the CPU threads of the inference | refused at start |
+| `NN_ADE_ENFORCE` | let a model verdict kill, quarantine or block | ignored, WARN, signed |
+| `NN_ADE_ALLOW_MOCK` | the mock backend after a failed model load | ignored, WARN, signed |
+| `NN_ADE_RAG_ENABLED`, `NN_ADE_RAG_INDEX_DIR`, `NN_ADE_RAG_JSONL_DIR` | the knowledge base | ignored, WARN, signed |
+| `NN_ADE_TOKENIZER` | the tokenizer of the golden test | ignored, WARN, signed |
 
 The refusal reads, for `--no-ade`:
 
@@ -151,15 +154,18 @@ northnarrow-agent: refusing to start:
   command-line flag --no-ade was removed in Wave 4 (lab PR 214) with the on-host LLM advisor and is no longer accepted: detection is deterministic (rules, correlation, posture, COMBAT); drop it from the unit, its drop-ins and wrappers
 ```
 
-and the same line with `environment variable NN_ADE_ENFORCE` for a
-variable. **The units `install.sh` ships never set them.** Only a drop-in or
-a wrapper of your own can: `install.sh --upgrade` lists the drop-ins of the
-agent's unit that still hold one and refuses before it changes anything
-(your files are never edited); remove those settings and run it again. The
-flags are not in `northnarrow-agent --help`. `NN_ADE_ENFORCE=1` and
+A flag can only come from the unit files or their drop-ins, which are
+protected, so it is a refusal. **The units `install.sh` ships never set
+them.** `install.sh --upgrade` lists the drop-ins of the agent's unit that
+still hold a flag (a commented line does not count) and refuses before it
+changes anything (your files are never edited); remove the flag and run it
+again. A variable can come from a wrapper, an `EnvironmentFile` or
+`systemctl set-environment`, so it must not be a way to stop the agent at
+its next restart: the agent starts, writes one WARN per variable and signs
+a High `removed_setting_env` record naming it (never its value). The flags
+are not in `northnarrow-agent --help`. `NN_ADE_ENFORCE=1` and
 `NN_ADE_ALLOW_MOCK=1` are not reported as weakening variables by the
-self-integrity check: nothing reads them, and the agent does not start with
-them.
+self-integrity check: nothing reads them.
 
 Other journal lines that are gone: `ADE engine ready`, `ADE engine
 unavailable, fallback to rule-only mode`, `insufficient free memory to load

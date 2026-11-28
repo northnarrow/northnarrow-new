@@ -29,10 +29,12 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   when the variable is read outside that feature. On a release build the
   recovery from a refused boot is a reboot and `install.sh`
   (INSTALL_UPGRADE_UNINSTALL.md). The removed LLM advisor's flags
-  (`--no-ade`, `--ade-*`) and `NN_ADE_*` variables are no longer accepted
-  with a WARN: the agent refuses to start with one and names the removal,
-  and `install.sh --upgrade` lists a drop-in that still sets one before
-  changing anything (UPGRADE_NOTES_WAVE4.md). Two honest limits in
+  (`--no-ade`, `--ade-*`) are no longer accepted with a WARN: the agent
+  refuses to start with one and names the removal, and `install.sh
+  --upgrade` lists a drop-in that still sets one (not a commented line)
+  before changing anything. Its `NN_ADE_*` variables are only ignored, named
+  in a WARN and signed High (`removed_setting_env`): a variable must not be
+  a way to stop the agent (UPGRADE_NOTES_WAVE4.md). Two honest limits in
   KNOWN_LIMITATIONS.md: COMBAT's network isolation covers the host's
   network namespace only, and a process held by the exec quarantine can be
   resumed by its own session before the verdict.

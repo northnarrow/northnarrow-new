@@ -29,6 +29,11 @@ pub(crate) fn init(undumpable: std::io::Result<()>) {
         .init();
 
     info!("NorthNarrow agent starting...");
+    // Review of #652 (P2): a removed variable of the LLM advisor is
+    // ignored and named; the start goes on.
+    northnarrow_agent::removed_settings::warn_removed_env(
+        &northnarrow_agent::removed_settings::removed_env_in_process(),
+    );
     // Lab PR 216: a failure is an ERROR, not a refusal to protect.
     if let Err(e) = undumpable {
         error!(

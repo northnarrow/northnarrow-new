@@ -125,12 +125,13 @@ pub fn main() -> Result<()> {
     // unit, is ignored before anything reads it — the command line's
     // `env =` arguments included (one thread here).
     let _ = nn_linux::self_integrity::ignore_manager_weakening("northnarrow-agent.service");
-    // Pre-v0.2.0 cleanup: the settings of the removed LLM advisor are not
-    // accepted; the refusal names the removal (clap alone would only say
-    // "unexpected argument").
+    // Pre-v0.2.0 cleanup: a flag of the removed LLM advisor is not accepted
+    // (it comes from the protected unit files); the refusal names the
+    // removal (clap alone would only say "unexpected argument"). A removed
+    // ENVIRONMENT variable never refuses (review of #652, P2): it is
+    // ignored, named in a WARN and signed (`self_integrity`).
     if let Some(msg) = northnarrow_agent::removed_settings::refusal(
         &northnarrow_agent::removed_settings::removed_flags_in(std::env::args_os().skip(1)),
-        &northnarrow_agent::removed_settings::removed_env_in_process(),
     ) {
         eprintln!("{msg}");
         std::process::exit(2);

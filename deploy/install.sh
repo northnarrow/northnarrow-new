@@ -2276,12 +2276,14 @@ removed_advisor_preflight() {
     local d="${DROPIN_ROOT:-/etc/systemd/system}/northnarrow-agent.service.d" f hits=""
     for f in "$d"/*.conf; do
         [[ -f $f ]] || continue
-        if grep -Eq -- '(^|[[:space:]=])(--no-ade|--ade-(model|timeout|prompt|threads))([[:space:]=]|$)|NN_ADE_' "$f" 2>/dev/null; then
+        # not a comment line (# or ;); a NN_ADE_* variable is only ignored by
+        # the agent, never a reason to refuse
+        if grep -Ev -- '^[[:space:]]*[#;]' "$f" 2>/dev/null | grep -Eq -- '(^|[[:space:]=])(--no-ade|--ade-(model|timeout|prompt|threads))([[:space:]=]|$)'; then
             hits+="$f"$'\n'
         fi
     done
     [[ -z $hits ]] && return 0
-    echo "install.sh: these drop-ins still set the LLM advisor's flags or NN_ADE_* variables, removed in Wave 4;" >&2
+    echo "install.sh: these drop-ins still set an LLM advisor flag, removed in Wave 4;" >&2
     echo "install.sh: the agent refuses to start with one:" >&2
     while IFS= read -r f; do
         [[ -n $f ]] && echo "install.sh:   $f" >&2

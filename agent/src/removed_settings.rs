@@ -8,14 +8,22 @@
 //! cost gigabytes of RAM on a server. Detection is deterministic (rules,
 //! correlation, posture, COMBAT).
 //!
-//! They are no longer accepted (pre-v0.2.0 cleanup; before it they were
-//! accepted, ignored and named in a WARN). A unit, a drop-in or a wrapper
-//! that still sets one makes the agent refuse to start, with a message that
-//! names the setting and its removal (exit 2); `install.sh` refuses an
-//! upgrade while a drop-in of the agent's unit holds one, before it changes
-//! anything (`docs/operator/UPGRADE_NOTES_WAVE4.md`).
+//! A removed COMMAND-LINE FLAG is no longer accepted (pre-v0.2.0 cleanup):
+//! it can only come from the unit or its drop-ins, which are protected, so
+//! the agent refuses to start with one, with a message that names it and its
+//! removal (exit 2), and `install.sh` refuses an upgrade while a drop-in of
+//! the agent's unit holds one, before it changes anything.
+//!
+//! A removed ENVIRONMENT VARIABLE is only ignored: a wrapper, an
+//! `EnvironmentFile` or `systemctl set-environment` can set it, and a
+//! variable must not be a way to stop the agent at its next restart (review
+//! of #652, P2). The agent names it in a WARN and signs a High
+//! `removed_setting_env` record (`self_integrity`), and starts normally
+//! (`docs/operator/UPGRADE_NOTES_WAVE4.md`).
 
 use std::ffi::OsStr;
+
+use tracing::warn;
 
 /// The command-line flags of the advisor. `--no-ade` takes no value, the
 /// others take one .
@@ -38,7 +46,7 @@ pub const REMOVED_ENV: &[&str] = &[
     "NN_ADE_TOKENIZER",
 ];
 
-/// What the refusal says about each setting.
+/// What the refusal and the WARN say about each setting.
 pub const REMOVED_REASON: &str = "was removed in Wave 4 (lab PR 214) with the on-host LLM advisor \
      and is no longer accepted: detection is deterministic (rules, correlation, posture, \
      COMBAT); drop it from the unit, its drop-ins and wrappers";
@@ -75,21 +83,29 @@ where
         .collect()
 }
 
-/// The refusal for a command line and an environment that still set a
-/// removed setting: one line naming each and its removal, `None` when none
-/// is set.
-pub fn refusal(flags: &[&'static str], env: &[&'static str]) -> Option<String> {
-    if flags.is_empty() && env.is_empty() {
+/// The refusal for a command line that still sets a removed flag: one line
+/// naming each and its removal, `None` when none is set. The environment
+/// never refuses ([`warn_removed_env`]).
+pub fn refusal(flags: &[&'static str]) -> Option<String> {
+    if flags.is_empty() {
         return None;
     }
     let mut out = String::from("northnarrow-agent: refusing to start:");
     for flag in flags {
         out.push_str(&format!("\n  command-line flag {flag} {REMOVED_REASON}"));
     }
-    for var in env {
-        out.push_str(&format!("\n  environment variable {var} {REMOVED_REASON}"));
-    }
     Some(out)
+}
+
+/// One WARN per removed environment variable set: ignored, the start goes
+/// on.
+pub fn warn_removed_env(env: &[&'static str]) {
+    for var in env {
+        warn!(
+            variable = *var,
+            "environment variable {var} {REMOVED_REASON}: ignored"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -118,17 +134,20 @@ mod tests {
         ];
         let flags = removed_flags_in(args);
         assert_eq!(flags, ["--no-ade", "--ade-model", "--ade-threads"]);
-        let msg = refusal(&flags, &["NN_ADE_ENFORCE"]).expect("a refusal");
-        for named in [
-            "--ade-model",
-            "--no-ade",
-            "NN_ADE_ENFORCE",
-            "removed in Wave 4",
-        ] {
+        let msg = refusal(&flags).expect("a refusal");
+        for named in ["--ade-model", "--no-ade", "removed in Wave 4"] {
             assert!(msg.contains(named), "{named} in {msg}");
         }
         assert!(removed_flags_in(["--detect-only", "--ade"]).is_empty());
-        assert!(refusal(&[], &[]).is_none());
+        assert!(refusal(&[]).is_none());
+    }
+
+    /// Review of #652 (P2): a removed variable never refuses the start.
+    #[test]
+    fn a_removed_variable_never_makes_a_refusal() {
+        assert!(refusal(&[]).is_none());
+        let msg = refusal(&["--no-ade"]).expect("a refusal");
+        assert!(!msg.contains("NN_ADE_"), "{msg}");
     }
 
     #[test]

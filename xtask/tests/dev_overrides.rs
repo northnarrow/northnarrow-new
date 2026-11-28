@@ -148,11 +148,29 @@ fn an_upgrade_refuses_a_drop_in_that_still_sets_a_removed_advisor_setting() {
         "{err}"
     );
     assert_eq!(std::fs::read_to_string(d.join("20-old.conf")).unwrap(), bad);
+    // the decision on #652's review (P2): a removed VARIABLE is ignored by
+    // the agent, so it is no reason to refuse an upgrade
     std::fs::write(
         d.join("20-old.conf"),
         "[Service]\nEnvironment=NN_ADE_ENFORCE=1\n",
     )
     .unwrap();
-    assert!(!run().status.success());
+    assert!(run().status.success(), "a removed variable does not refuse");
+    // review of #652 (P3): a commented line is not a setting
+    std::fs::write(
+        d.join("20-old.conf"),
+        "[Service]\n# ExecStart=/x --ade-model /m.gguf\n  ; --no-ade\n#--ade-threads 2\n",
+    )
+    .unwrap();
+    assert!(run().status.success(), "comments do not refuse");
+    std::fs::write(
+        d.join("20-old.conf"),
+        "[Service]\n# old\nExecStart=/x --no-ade\n",
+    )
+    .unwrap();
+    assert!(
+        !run().status.success(),
+        "a live flag after a comment refuses"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -205,6 +205,8 @@ pub const DEGRADATION_KINDS: &[&str] = &[
     // the agent's settings weakened (its environment, its flags)
     "weakening_env",
     "weakening_flag",
+    // a removed advisor variable still set (ignored; review of #652)
+    "removed_setting_env",
     // systemd's units, our drop-ins and the host's
     "unit_dropin",
     "unit_shadowed",

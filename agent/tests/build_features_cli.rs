@@ -149,3 +149,33 @@ fn manifest_features_reads_the_features_table_only() {
         vec!["a".to_string(), "b".to_string()]
     );
 }
+
+/// Review of #652 (P2): a removed LLM-advisor ENVIRONMENT variable never
+/// stops the agent (a wrapper, an `EnvironmentFile` or `systemctl
+/// set-environment` can set it); the start goes on past the removed-settings
+/// check, to the flag it was asked for.
+#[test]
+fn a_removed_advisor_variable_does_not_stop_the_agent() {
+    for var in ["NN_ADE_ALLOW_MOCK", "NN_ADE_ENFORCE", "NN_ADE_RAG_ENABLED"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_northnarrow-agent"))
+            .arg("--build-features")
+            .env(var, "1")
+            .output()
+            .expect("run the agent");
+        assert!(out.status.success(), "{var} stopped the start: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected());
+    }
+}
+
+/// The removed command-line FLAG stays a refusal (exit 2, named): it can
+/// only come from the protected unit files.
+#[test]
+fn a_removed_advisor_flag_still_stops_the_agent() {
+    let out = Command::new(env!("CARGO_BIN_EXE_northnarrow-agent"))
+        .args(["--build-features", "--ade-model", "/m.gguf"])
+        .output()
+        .expect("run the agent");
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--ade-model") && err.contains("removed in Wave 4"));
+}
