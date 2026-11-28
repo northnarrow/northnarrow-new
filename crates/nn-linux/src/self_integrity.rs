@@ -133,7 +133,7 @@ pub fn is_known_dropin(path: &Path, content: &[u8]) -> bool {
 pub const WEAKENING_ENV: &[(&str, WeakensWith)] = &[
     ("NN_ANTI_TAMPER_ALLOW_DEGRADED", any_value),
     ("NN_BPF_DEFENSE_OBSERVE", is_one),
-    // Only a `dev-allow-unverified` build honours it; a release build does
+    // Only a `dev-unverified` build honours it; a release build does
     // not read it at all, and this entry is what records that someone set
     // it (a signed `weakening_env`): keep it in every build.
     ("NN_ALLOW_UNVERIFIED_BINARY", is_one),

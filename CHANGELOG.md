@@ -21,7 +21,7 @@ operator is in `UPGRADE_NOTES_0.2.md`.
 #### Changed
 - Lot M10 (external-audit quick wins): `NN_ALLOW_UNVERIFIED_BINARY=1`, the
   development override of the boot manifest check, is honoured only by a
-  build with the cargo feature `dev-allow-unverified` (off by default, named
+  build with the cargo feature `dev-unverified` (off by default, named
   by `northnarrow-agent --build-features`, which the release check refuses).
   A release build has no code that reads it: a mismatch refuses the boot
   whatever the environment says, and a host where the variable is set still

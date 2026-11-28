@@ -1,6 +1,6 @@
 //! Lot M10 (external-audit quick wins): the development override of the
 //! boot manifest check, `NN_ALLOW_UNVERIFIED_BINARY=1`, exists only in a
-//! build with the `dev-allow-unverified` cargo feature. A release build has
+//! build with the `dev-unverified` cargo feature. A release build has
 //! no code that reads the variable, so it cannot be set to skip the check;
 //! `self_integrity` still names it in `WEAKENING_ENV`, so a host where
 //! someone set it shows a signed `weakening_env` row.
@@ -13,7 +13,7 @@ mod support;
 
 use support::{product_code, repo_root};
 
-const FEATURE: &str = "dev-allow-unverified";
+const FEATURE: &str = "dev-unverified";
 const NAME: &str = "NN_ALLOW_UNVERIFIED_BINARY";
 
 /// Where the variable's name may appear in product code: its constant and
@@ -106,7 +106,7 @@ fn the_feature_is_off_by_default_and_named_by_the_build() {
     let agent = std::fs::read_to_string(repo_root().join("agent/Cargo.toml")).unwrap();
     assert!(agent.contains("default = []"));
     let info = std::fs::read_to_string(repo_root().join("agent/src/build_info.rs")).unwrap();
-    assert!(info.contains("\"dev-allow-unverified\""));
+    assert!(info.contains("\"dev-unverified\""));
 }
 
 /// Pre-v0.2.0 cleanup: `install.sh` refuses an upgrade, before it changes

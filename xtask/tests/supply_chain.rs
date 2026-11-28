@@ -4862,7 +4862,7 @@ const TEST_ONLY_FEATURES: &[&str] = &[
     "test-privileged",
     "debug-trigger",
     "demo-tappa5",
-    "dev-allow-unverified",
+    "dev-unverified",
     "posture-demo",
     "schema-check",
 ];

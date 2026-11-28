@@ -479,16 +479,16 @@ pub fn install_manifest(
 }
 
 /// The development override of the manifest check, read from the process's
-/// environment: only in a `dev-allow-unverified` build. Any other build
+/// environment: only in a `dev-unverified` build. Any other build
 /// has no code that reads it (xtask/tests/dev_overrides.rs), so a release
 /// refuses a mismatch whatever the environment says; `self_integrity`
 /// still reports the variable (`weakening_env`) as a signed row.
-#[cfg(feature = "dev-allow-unverified")]
+#[cfg(feature = "dev-unverified")]
 fn allow_unverified_from_env() -> Option<String> {
     std::env::var(install_manifest::ALLOW_UNVERIFIED_ENV).ok()
 }
 
-#[cfg(not(feature = "dev-allow-unverified"))]
+#[cfg(not(feature = "dev-unverified"))]
 fn allow_unverified_from_env() -> Option<String> {
     None
 }
@@ -799,10 +799,10 @@ fn vmlinux_btf_in(
 mod tests {
     use super::*;
 
-    /// A build without `dev-allow-unverified` never reads the override: the
+    /// A build without `dev-unverified` never reads the override: the
     /// variable set to `1` changes nothing (the process's environment is
     /// not touched by another test of this crate).
-    #[cfg(not(feature = "dev-allow-unverified"))]
+    #[cfg(not(feature = "dev-unverified"))]
     #[test]
     fn a_release_build_ignores_the_unverified_binary_variable() {
         // SAFETY: no other test of this crate reads this variable.

@@ -1750,7 +1750,7 @@ signed `agent_boot` audit entry (`binary_integrity`, `install_provenance`).
 A mismatch — the running file is not the one the installer verified — or
 an unreadable manifest refuses the boot (exit 78). A release build has no
 override: the code that reads `NN_ALLOW_UNVERIFIED_BINARY=1` is compiled only
-into a development build (cargo feature `dev-allow-unverified`, which
+into a development build (cargo feature `dev-unverified`, which
 `--build-features` names and the release check refuses), and if the variable
 is set on a release build the agent ignores it and records it in the signed
 audit chain as a weakening variable. A binary started from
@@ -1791,7 +1791,7 @@ the hooks of the agent that ran before it are still pinned, so
 running agent. On a **release** build there is no override to start it with: stop the
 agent, reboot (the pins of the earlier run do not survive a boot), then run
 `install.sh` as below. On a **development build** (feature
-`dev-allow-unverified`) start it once with the override taken from the
+`dev-unverified`) start it once with the override taken from the
 service manager's environment (the agent records it as a weakening
 variable), drop the override, then reinstall — `install.sh` restarts the
 agent without it:
