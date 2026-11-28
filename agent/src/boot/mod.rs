@@ -263,7 +263,7 @@ async fn run(
     // called in the order their code always ran. Each takes what the phases
     // before it produced and returns what the ones after it read; what the
     // agent keeps until it stops is this function's, as it was.
-    logging::init(&cli, undumpable);
+    logging::init(undumpable);
     // Lot 353: a view the start could not anchor (a mount over `/proc`,
     // `/sys` or `/sys/fs/cgroup` before the agent started: a restart under
     // it) — its kernel state is not read, and that is signed.

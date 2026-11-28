@@ -29,7 +29,8 @@ fn reads_of(code: &std::collections::BTreeMap<String, String>) -> Vec<(String, S
     for (file, text) in code {
         let lines: Vec<&str> = text.lines().collect();
         for (i, l) in lines.iter().enumerate() {
-            if l.contains("ALLOW_UNVERIFIED_ENV") && (l.contains("env::var") || l.contains("var_os"))
+            if l.contains("ALLOW_UNVERIFIED_ENV")
+                && (l.contains("env::var") || l.contains("var_os"))
             {
                 // the nearest preceding non-blank lines, back to the `fn`
                 let mut ctx = String::new();
@@ -48,7 +49,9 @@ fn problems(code: &std::collections::BTreeMap<String, String>) -> Vec<String> {
     let mut bad = Vec::new();
     for (file, text) in code {
         if text.contains(&format!("\"{NAME}\"")) && !NAME_FILES.contains(&file.as_str()) {
-            bad.push(format!("{file}: names {NAME} outside its constant and WEAKENING_ENV"));
+            bad.push(format!(
+                "{file}: names {NAME} outside its constant and WEAKENING_ENV"
+            ));
         }
     }
     let reads = reads_of(code);
@@ -57,7 +60,9 @@ fn problems(code: &std::collections::BTreeMap<String, String>) -> Vec<String> {
     }
     for (file, ctx) in reads {
         if !ctx.contains(&format!("#[cfg(feature = \"{FEATURE}\")]")) {
-            bad.push(format!("{file}: reads {NAME} outside `cfg(feature = \"{FEATURE}\")`"));
+            bad.push(format!(
+                "{file}: reads {NAME} outside `cfg(feature = \"{FEATURE}\")`"
+            ));
         }
     }
     bad
@@ -94,9 +99,60 @@ fn a_planted_unguarded_read_fails_the_rule() {
 fn the_feature_is_off_by_default_and_named_by_the_build() {
     let linux = std::fs::read_to_string(repo_root().join("crates/nn-linux/Cargo.toml")).unwrap();
     assert!(linux.contains(&format!("{FEATURE} = []")));
-    assert!(!linux.contains("default ="), "nn-linux has no default feature");
+    assert!(
+        !linux.contains("default ="),
+        "nn-linux has no default feature"
+    );
     let agent = std::fs::read_to_string(repo_root().join("agent/Cargo.toml")).unwrap();
     assert!(agent.contains("default = []"));
     let info = std::fs::read_to_string(repo_root().join("agent/src/build_info.rs")).unwrap();
     assert!(info.contains("\"dev-allow-unverified\""));
+}
+
+/// Pre-v0.2.0 cleanup: `install.sh` refuses an upgrade, before it changes
+/// anything, while a drop-in of the agent's unit still sets a removed LLM
+/// advisor flag or `NN_ADE_*` variable, and edits nothing.
+#[test]
+fn an_upgrade_refuses_a_drop_in_that_still_sets_a_removed_advisor_setting() {
+    let script = std::fs::read_to_string(repo_root().join("deploy/install.sh")).unwrap();
+    let start = script
+        .find("removed_advisor_preflight() {")
+        .expect("the preflight");
+    let end = start + script[start..].find("\n}\n").unwrap() + 3;
+    let func = &script[start..end];
+    let dir = std::env::temp_dir().join(format!("nn-m10-dropins-{}", std::process::id()));
+    let d = dir.join("northnarrow-agent.service.d");
+    std::fs::create_dir_all(&d).unwrap();
+    let run = || {
+        std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!("set -u\n{func}\nremoved_advisor_preflight"))
+            .env("DROPIN_ROOT", &dir)
+            .output()
+            .unwrap()
+    };
+    std::fs::write(
+        d.join("10-ok.conf"),
+        "[Service]\nEnvironment=NN_DETECT_ONLY=0\n",
+    )
+    .unwrap();
+    assert!(run().status.success(), "a clean drop-in passes");
+    let bad =
+        "[Service]\nExecStart=\nExecStart=/usr/local/bin/northnarrow-agent --ade-model /m.gguf\n";
+    std::fs::write(d.join("20-old.conf"), bad).unwrap();
+    let out = run();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("20-old.conf") && !err.contains("10-ok.conf"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_to_string(d.join("20-old.conf")).unwrap(), bad);
+    std::fs::write(
+        d.join("20-old.conf"),
+        "[Service]\nEnvironment=NN_ADE_ENFORCE=1\n",
+    )
+    .unwrap();
+    assert!(!run().status.success());
+    std::fs::remove_dir_all(&dir).unwrap();
 }

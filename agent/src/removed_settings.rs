@@ -87,9 +87,7 @@ pub fn refusal(flags: &[&'static str], env: &[&'static str]) -> Option<String> {
         out.push_str(&format!("\n  command-line flag {flag} {REMOVED_REASON}"));
     }
     for var in env {
-        out.push_str(&format!(
-            "\n  environment variable {var} {REMOVED_REASON}"
-        ));
+        out.push_str(&format!("\n  environment variable {var} {REMOVED_REASON}"));
     }
     Some(out)
 }
@@ -111,11 +109,22 @@ mod tests {
 
     #[test]
     fn a_removed_flag_in_any_spelling_is_refused_with_its_removal_named() {
-        let args = ["--detect-only", "--ade-model=/m.gguf", "--no-ade", "--ade-threads", "3"];
+        let args = [
+            "--detect-only",
+            "--ade-model=/m.gguf",
+            "--no-ade",
+            "--ade-threads",
+            "3",
+        ];
         let flags = removed_flags_in(args);
         assert_eq!(flags, ["--no-ade", "--ade-model", "--ade-threads"]);
         let msg = refusal(&flags, &["NN_ADE_ENFORCE"]).expect("a refusal");
-        for named in ["--ade-model", "--no-ade", "NN_ADE_ENFORCE", "removed in Wave 4"] {
+        for named in [
+            "--ade-model",
+            "--no-ade",
+            "NN_ADE_ENFORCE",
+            "removed in Wave 4",
+        ] {
             assert!(msg.contains(named), "{named} in {msg}");
         }
         assert!(removed_flags_in(["--detect-only", "--ade"]).is_empty());

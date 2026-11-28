@@ -2273,7 +2273,7 @@ WINDOW_OPENED=0
 # drop-in of the agent's unit that still sets one is listed and the run
 # refused before anything is changed; the operator's file is never edited.
 removed_advisor_preflight() {
-    local d="$DROPIN_ROOT/northnarrow-agent.service.d" f hits=""
+    local d="${DROPIN_ROOT:-/etc/systemd/system}/northnarrow-agent.service.d" f hits=""
     for f in "$d"/*.conf; do
         [[ -f $f ]] || continue
         if grep -Eq -- '(^|[[:space:]=])(--no-ade|--ade-(model|timeout|prompt|threads))([[:space:]=]|$)|NN_ADE_' "$f" 2>/dev/null; then
