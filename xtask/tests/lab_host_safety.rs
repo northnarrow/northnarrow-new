@@ -2200,27 +2200,30 @@ fn up_checks_the_guest_has_the_tools_the_next_steps_call() {
     );
     assert!(t.contains("cloud-init| "), "{t}");
 
-    // a cloud-init error state fails even when every tool is there
-    let (out, _) = provision_check("prov-ci-error", true, "status: error\n", true);
+    // a cloud-init error or degraded state with every tool present only warns
+    for (name, cloud, status) in [
+        ("prov-ci-error", "status: error\nerrors:\n\t- x\n", "error"),
+        (
+            "prov-degraded-pkg",
+            "status: done\nextended_status: degraded done\nrecoverable_errors:\n\tWARNING:\n\t\t- Failed to install packages: ['build-essential']\n",
+            "degraded done",
+        ),
+    ] {
+        let (out, apt) = provision_check(name, true, cloud, true);
+        let t = text(&out);
+        assert!(t.contains("RC=0"), "{t}");
+        assert!(
+            t.contains(&format!(
+                "nn-lab: cloud-init reported {status}; tools present, continuing\n"
+            )),
+            "{t}"
+        );
+        assert_eq!(apt, "", "nothing to reinstall: {apt}");
+    }
+
+    // the same error state with a tool still missing after the retry fails
+    let (out, _) = provision_check("prov-ci-error-missing", false, "status: error\n", false);
     let t = text(&out);
     assert!(!t.contains("RC=0"), "{t}");
-    assert!(t.contains("(cloud-init: error)"), "{t}");
-
-    // degraded without a package failure is not a failure
-    let (out, _) = provision_check(
-        "prov-degraded",
-        true,
-        "status: done\nextended_status: degraded done\nrecoverable_errors:\n\tWARNING:\n\t\t- ssh key skipped\n",
-        true,
-    );
-    assert!(text(&out).contains("RC=0"), "{}", text(&out));
-
-    // degraded naming a package failure is one
-    let (out, _) = provision_check(
-        "prov-degraded-pkg",
-        true,
-        "status: done\nextended_status: degraded done\nrecoverable_errors:\n\tWARNING:\n\t\t- Failed to install packages: ['build-essential']\n",
-        true,
-    );
-    assert!(!text(&out).contains("RC=0"), "{}", text(&out));
+    assert!(t.contains("missing cc make (cloud-init: error)"), "{t}");
 }

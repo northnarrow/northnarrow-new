@@ -787,8 +787,9 @@ lab_serial_tail() {
 # nn-bench), bpftool (the privileged suites), cargo (`build`), rsync (`sync`).
 # A missing tool gets its distro package installed once, inside the guest
 # (apt-get, dnf on the RHEL family, each bounded); then the check runs again.
-# What is still missing, or a cloud-init error state (or a degraded one that
-# names a package), fails `up` with one line and at most 20 error lines.
+# What is still missing fails `up` with one line and at most 20 error lines;
+# a cloud-init error or degraded state with every tool present only warns
+# (some guests report unrelated cloud-init errors).
 # The script prints facts, guest_provision_check judges them.
 GUEST_PROVISION_REMOTE=$(cat <<'REMOTE'
 export PATH="$PATH:/usr/sbin:/sbin"
@@ -811,10 +812,7 @@ ci_errs() {
       | sed 's/^[[:space:]]*//' | grep -v '^$' | head -n 20
 }
 ci_bad() {
-    case $ci_state in
-        *error*) return 0 ;;
-        *degraded*) ci_errs | grep -qiE 'package|apt|dnf|yum|install' && return 0 ;;
-    esac
+    case $ci_state in *error*|*degraded*) return 0 ;; esac
     return 1
 }
 miss=$(missing)
@@ -852,8 +850,9 @@ if [ -n "$miss" ]; then
 fi
 echo "ci=$ci_state"
 echo "missing=$miss"
-if [ -n "$miss" ] || ci_bad; then ci_errs | sed 's/^/err|/'; fi
-if [ -n "$miss" ] || ci_bad; then echo "result=fail"; else echo "result=ok"; fi
+if [ -n "$miss" ]; then ci_errs | sed 's/^/err|/'; echo "result=fail"
+elif ci_bad; then ci_errs | head -n 5 | sed 's/^/err|/'; echo "result=warn"
+else echo "result=ok"; fi
 REMOTE
 )
 guest_provision_check() {
@@ -873,10 +872,15 @@ guest_provision_check() {
         die "guest provisioning check gave no verdict: ${out:-no output}"
     fi
     [[ -z $retry ]] || log "guest provisioning: reinstalled once inside the guest: $retry"
+    local e
+    if [[ $res == warn ]]; then
+        log "cloud-init reported $ci; tools present, continuing"
+        for e in "${errs[@]:0:5}"; do printf 'nn-lab:   cloud-init| %s\n' "$e" >&2; done
+        return 0
+    fi
     if [[ $res == ok ]]; then
         return 0
     fi
-    local e
     for e in "${errs[@]:0:20}"; do printf 'nn-lab:   cloud-init| %s\n' "$e" >&2; done
     log "guest provisioning incomplete: missing ${miss:-none} (cloud-init: ${ci:-unknown})"
     exit 1
