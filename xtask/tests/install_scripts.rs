@@ -407,7 +407,16 @@ case "$cmd" in
         [ -e "$T/window" ] && [ ! -e "$T/tree-window" ] || exit 1
         echo inactive > "$T/state.$u"; : > "$T/cg/$u/cgroup.procs" ;;
     show)
-        u=${4%.service}; echo "/../../..$T/cg/$u" ;;
+        u=${4%.service}
+        # the fix round of #658: a running unit's main pid
+        case "$2" in
+            MainPID) [ "$(cat "$T/state.$u" 2>/dev/null)" = active ] && echo 4242 || echo 0 ;;
+            # PID 1's view of the unit's dependencies and names
+            WantedBy) echo multi-user.target ;;
+            RequiredBy) echo ;;
+            Names) echo "$u.service $u-alias.service" ;;
+            *) echo "/../../..$T/cg/$u" ;;
+        esac ;;
     is-enabled)
         u=${1%.service}; st=$(cat "$T/enabled.$u" 2>/dev/null || echo enabled)
         [ -n "$q" ] || echo "$st"
@@ -425,6 +434,9 @@ case "$cmd" in
             fi
             echo disabled > "$T/enabled.$u" ;;
         esac; done ;;
+    # the fix round of #658: an enable takes (read back by is-enabled)
+    enable) [ -e "$T/enable-fails" ] && exit 0
+        for a; do case "$a" in --*) ;; *) echo enabled > "$T/enabled.${a%.service}" ;; esac; done ;;
     get-default) echo multi-user.target ;;
     list-dependencies)
         echo multi-user.target
@@ -487,7 +499,14 @@ exit 0"#,
         // the grant records whether it was asked for an installer
         write_exec(
             &bin.join("nn-admin"),
-            r#"echo "nn-admin $1" >> "$NN_TEST_DIR/calls"
+            r#"# the fix round of #658: v0.1.1-alpha's command list (no installer-window)
+if [ "${1:-}" = --help ]; then
+    printf 'Commands:\n  trusted-installer-grant  x\n  status  x\n'; exit 0
+fi
+if [ "${2:-}" = --help ]; then
+    case "$1" in trusted-installer-grant|status) exit 0 ;; *) exit 2 ;; esac
+fi
+echo "nn-admin $1" >> "$NN_TEST_DIR/calls"
 if [ "$1" = help ] && [ "${2:-}" = trusted-installer-grant ]; then
     [ -e "$NN_TEST_DIR/old-nn-admin" ] || echo "      --for-installer   the grant is for the caller's tree"
     exit 0
@@ -524,28 +543,48 @@ exit 0"#,
     /// refuses it), `window-lease` is armed by a running agent only, and
     /// `window-run` records its command line (it does not run it here).
     fn tree_admin(&self) {
+        // the running agent's pin root holds the window's member map
+        if self.dir.join("pins").is_dir() {
+            fs::write(self.dir.join("pins/TREE_MEMBERS"), "").unwrap();
+        }
         write_exec(
             &self.dir.join("bin/nn-admin"),
             r#"T=$NN_TEST_DIR
 if [ "${1:-}" = --help ]; then
+    [ -e "$T/help-fails" ] && exit 1
+    [ -e "$T/help-empty" ] && exit 0
     echo "Commands:"
     printf '  %s  x\n' trusted-installer-grant window-run installer-window window-stop window-lease status
+    [ -e "$T/help-rc" ] && exit 3
     exit 0
+fi
+if [ "${2:-}" = --help ]; then
+    case "$1" in
+        trusted-installer-grant|window-run|installer-window|window-stop|window-lease|status) exit 0 ;;
+        *) exit 2 ;;
+    esac
 fi
 echo "nn-admin $*" >> "$T/calls"
 case "$1" in
     trusted-installer-grant) : > "$T/window"; echo host-wide >> "$T/windows" ;;
     installer-window)
-        grep -q trusted-installer "$3" && [ ! -e "$T/refuse-window" ] || { echo "installer-window: refused" >&2; exit 9; }
+        grep -q trusted-installer "$3" || { echo "installer-window: refused (RoleDenied)" >&2; exit 7; }
+        [ ! -e "$T/refuse-window" ] || { echo "installer-window: refused: $(cat "$T/refuse-window")" >&2; exit 9; }
         : > "$T/window"; : > "$T/tree-window"; echo tree >> "$T/windows"
         echo "installer-window: window 5 armed"; [ -e "$T/no-gen" ] || echo NN_WINDOW_GENERATION=5 ;;
     window-run) printf '%s\n' "$@" > "$T/window-run.args"; exit 0 ;;
     window-stop)
+        if [ "${2:-}" = --restart ]; then
+            # the agent's controlled restart: its next start closes the window
+            [ -e "$T/tree-window" ] && [ -n "${NN_WINDOW_GENERATION:-}" ] || { echo "window-stop: refused (ActionFailed): the window ${NN_WINDOW_GENERATION:-} is not open" >&2; exit 9; }
+            /bin/rm -f "$T/window" "$T/tree-window"; echo restart >> "$T/stop-gen"; exit 0
+        fi
         [ -e "$T/tree-window" ] && [ -n "${NN_WINDOW_GENERATION:-}" ] && [ ! -e "$T/stop-refused" ] || { echo "window-stop: refused" >&2; exit 9; }
         echo "$NN_WINDOW_GENERATION" >> "$T/stop-gen"
         for u in northnarrow-agent northnarrow-watchdog; do echo inactive > "$T/state.$u"; : > "$T/cg/$u/cgroup.procs"; done ;;
     window-lease)
-        [ -e "$T/tree-window" ] && [ "$(cat "$T/state.northnarrow-agent")" = active ] || { echo "window-lease: refused" >&2; exit 9; }
+        [ -e "$T/tree-window" ] && [ "$(cat "$T/state.northnarrow-agent")" = active ] && [ ! -e "$T/lease-refused" ] || { echo "window-lease: refused" >&2; exit 9; }
+        echo "$3" >> "$T/leased"
         u=${3##*/}; : > "$T/lease.${u%.service}" ;;
     status) [ -e "$T/wedged" ] && exit 1 ;;
 esac
@@ -1977,12 +2016,15 @@ case "$cmd" in
     enable)
         st=enabled; now=
         for a; do [ "$a" = --runtime ] && st=enabled-runtime; [ "$a" = --now ] && now=1; done
-        for a; do case "$a" in --*) ;; *) echo "$st" > "$T/enabled.${{a%.service}}" ;; esac; done
+        for a; do case "$a" in --*) ;; *) echo "$st" > "$T/enabled.${{a%.service}}"
+            # the unit's [Install] link (the fix round of #658: leased by its path)
+            mkdir -p "$T/links/multi-user.target.wants"
+            ln -sfn "/units/${{a%.service}}.service" "$T/links/multi-user.target.wants/${{a%.service}}.service" ;; esac; done
         # lot 341: `enable --now` starts the units too, as systemd's
         if [ -n "$now" ]; then
             for a; do case "$a" in --*) ;; *) "$0" start "$a" || exit 1 ;; esac; done
         fi ;;
-    disable) for a; do /bin/rm -f "$T/enabled.${{a%.service}}"; done ;;
+    disable) for a; do /bin/rm -f "$T/enabled.${{a%.service}}" "$T/links/multi-user.target.wants/${{a%.service}}.service"; done ;;
     start)
         u=${{1%.service}}
         [ "$(cat "$T/state.$u" 2>/dev/null)" = active ] && exit 0
@@ -2008,6 +2050,9 @@ case "$cmd" in
         case "$2" in
             ControlGroup) echo "/../../..$T/cg/$u" ;;
             MainPID) cat "$T/mainpid.$u" 2>/dev/null || echo 0 ;;
+            # the fix round of #658: PID 1's view of an enabled unit
+            WantedBy) [ -e "$T/enabled.$u" ] && echo multi-user.target ;;
+            Names) echo "$u.service" ;;
         esac ;;
     daemon-reload)
         if [ -e "$T/fail-daemon-reload" ]; then /bin/rm -f "$T/fail-daemon-reload"; exit 1; fi
@@ -2178,11 +2223,12 @@ exec /bin/rm "$@""#
         fs::create_dir_all(&rel).unwrap();
         let (v, af, wf) = (b.version, b.agent_fail, b.watchdog_fail);
         let marker = u8::from(b.reads_marker);
+        let tw = u8::from(b.tree_window);
         write_exec(
             &rel.join("northnarrow-agent"),
             &format!(
                 r#"# fake northnarrow-agent {v}
-FAIL={af}; READS_MARKER={marker}
+FAIL={af}; READS_MARKER={marker}; TW={tw}
 case "${{1:-}}" in
     --version) echo "$0" >> "$NN_TEST_DIR/agent-runs"; echo "northnarrow-agent {v}"; exit 0 ;;
     --own-dropins) echo "own-dropins ${{2:-}}" >> "$NN_TEST_DIR/own-dropins.calls"
@@ -2193,6 +2239,8 @@ esac
 T=$NN_TEST_DIR; pid=$2; j="$T/journal/northnarrow-agent.$pid"; ts=2026-10-20T10:00:00.123456Z
 [ "$FAIL" = start ] && exit 1
 mkdir -p "$T/pins/maps"; : > "$T/pins/maps/PROTECTED_PIDS"
+# the fix round of #658: a release with the window per process tree pins its member map
+/bin/rm -f "$T/pins/TREE_MEMBERS"; [ "$TW" = 1 ] && : > "$T/pins/TREE_MEMBERS"
 /bin/rm -f "$T/window" "$T/tree-window"
 [ "$FAIL" = start-pinned ] && exit 1
 echo "$pid" > "$T/run/agent.pid"
@@ -2246,7 +2294,6 @@ esac
 exit 0"#
             ),
         );
-        let tw = u8::from(b.tree_window);
         write_exec(
             &rel.join("nn-admin"),
             &format!(
@@ -2257,6 +2304,13 @@ if [ "${{1:-}}" = --help ]; then
     echo "Commands:"; echo "  trusted-installer-grant  Deprecated: the host-wide window"
     [ "$TW" = 1 ] && printf '  %s  x\n' window-run installer-window window-stop window-lease
     exit 0
+fi
+if [ "${{2:-}}" = --help ]; then
+    case "$1" in
+        trusted-installer-grant|status|init|policy) exit 0 ;;
+        window-run|installer-window|window-stop|window-lease) [ "$TW" = 1 ] && exit 0; exit 2 ;;
+        *) exit 2 ;;
+    esac
 fi
 echo "nn-admin $1" >> "$T/calls"
 case "${{1:-}}" in
@@ -3204,11 +3258,13 @@ exit 0"#,
 
     let lab = Lab::new("attest-refused");
     let tree = release(&lab, NAME);
-    fs::copy(
-        lab.case.join("../lab-attested/stub/gh"),
-        lab.case.join("stub/gh"),
-    )
-    .unwrap();
+    // the review of #658 (P3-6): an executable the script runs is written
+    // by a child `install`, never by this multi-threaded process (ETXTBSY)
+    let gh = fs::read_to_string(lab.case.join("../lab-attested/stub/gh")).unwrap();
+    write_exec(
+        &lab.case.join("stub/gh"),
+        gh.strip_prefix("#!/bin/sh\n").unwrap_or(&gh),
+    );
     fs::write(lab.root.join("gh-refuses"), "").unwrap();
     let r = lab.install_release(&tree, &[]);
     assert_eq!(r.status, 1, "{r:#?}");
@@ -7346,7 +7402,12 @@ fn a_refused_controlled_stop_enables_the_units_again() {
 fn every_disable_of_our_units_goes_through_its_leases() {
     let text = read("deploy/uninstall.sh");
     let fab = block("deploy/uninstall.sh", "finish_at_boot");
-    assert!(fab.contains("        disable_nn_unit \"$u\"\n"), "{fab}");
+    // (the fix round of #658: its own check below reports a disable that
+    // did not take, so the failure is not fatal there)
+    assert!(
+        fab.contains("        disable_nn_unit \"$u\" || true\n"),
+        "{fab}"
+    );
     for l in text.lines() {
         let l = l.trim_start();
         if l.starts_with('#') || l.starts_with("echo ") || l.contains("FINISH_UNIT") {
@@ -7376,9 +7437,17 @@ fn every_disable_of_our_units_goes_through_its_leases() {
         fs::write(host.dir.join("tree-window"), "").unwrap();
         let r = host.run(
             &format!("BIN_DIR=$T/bin; ENABLE_LINK_ROOT=$T/links; NN_SELF=uninstall.sh\n{blk}\nWINDOW_PATH={path}"),
-            "disable_nn_unit northnarrow-agent",
+            "disable_nn_unit northnarrow-agent || echo \"RESULT rc=$?\"",
         );
+        // the fix round of #658 (item 6): outside a window per tree the
+        // disable PID 1 is refused no longer passes in silence — said, 1
         assert_eq!(r.status, 0, "{r:#?}");
+        assert_eq!(r.stdout.contains("RESULT rc=1"), !leased, "{r:#?}");
+        assert_eq!(
+            r.stderr.contains("still enabled after its disable"),
+            !leased,
+            "{r:#?}"
+        );
         assert_eq!(
             r.calls.iter().any(|c| c.contains("window-lease")),
             leased,
@@ -7523,12 +7592,21 @@ fn only_the_old_agent_fallback_asks_the_host_wide_window() {
         let text = read(script);
         let legacy = text.find("legacy_trusted_installer_grant() {");
         let legacy_end = legacy.map(|a| a + text[a..].find("\n}\n").unwrap());
+        // the fix round of #658: nn_admin_help reads the verb in the help
+        // (a pattern, never a call)
+        let help = text.find("nn_admin_help() {");
+        let help_end = help.map(|a| a + text[a..].find("\n}\n").unwrap());
         let mut at = 0;
         for l in text.lines() {
             let here = at;
             at += l.len() + 1;
             let t = l.trim_start();
             if t.starts_with('#') || !t.contains("trusted-installer-grant") {
+                continue;
+            }
+            if help.is_some_and(|a| (a..help_end.unwrap()).contains(&here))
+                && t.contains("[[ $help != *")
+            {
                 continue;
             }
             assert!(
@@ -7538,7 +7616,10 @@ fn only_the_old_agent_fallback_asks_the_host_wide_window() {
         }
         if legacy.is_some() {
             let blk = block(script, "tree_window");
-            let fallback = "    if ! nn_admin_knows installer-window; then\n";
+            // the fix round of #658 (item 2): only the arm of a RUNNING
+            // agent that provably has no window per process tree
+            let fallback =
+                "    agent_tree_window || at=$?\n    case $at in\n        0) ;;\n        1)\n";
             assert!(blk.contains(fallback), "{script}");
             assert_eq!(
                 text.matches("legacy_trusted_installer_grant \"$key\"")
@@ -7546,7 +7627,11 @@ fn only_the_old_agent_fallback_asks_the_host_wide_window() {
                 1
             );
             let call = blk.find("legacy_trusted_installer_grant \"$key\"").unwrap();
-            assert!(call > blk.find(fallback).unwrap());
+            let arm = blk.find(fallback).unwrap();
+            let next = arm + blk[arm..].find("        *)\n").unwrap();
+            assert!(arm < call && call < next, "{script}");
+            // and the help is read (failing closed) before the decision
+            assert!(blk.find("    nn_admin_help || return 1\n").unwrap() < arm);
         }
     }
 }
@@ -7703,7 +7788,8 @@ fn a_run_again_after_starting_the_agent_for_the_window_does_not_restart_it() {
         host.tree_admin();
         fs::write(host.dir.join("tree-window"), "").unwrap();
         host.set_env("NN_WINDOW_GENERATION", "12");
-        host.set_env("NN_STARTED_FOR_WINDOW", "1");
+        // (the fix round of #658: the marker names the started agent's main pid)
+        host.set_env("NN_STARTED_FOR_WINDOW", "4242");
         let r = host.install(mode, false, Some("key-role"));
         assert_eq!(r.status, 0, "{mode}: {r:#?}");
         assert!(r.stdout.contains("RESULT restart=[]"), "{mode}: {r:#?}");
@@ -7719,10 +7805,30 @@ fn a_run_again_after_starting_the_agent_for_the_window_does_not_restart_it() {
             true,
             false,
         );
-        host.set_env("NN_STARTED_FOR_WINDOW", "1");
+        host.set_env("NN_STARTED_FOR_WINDOW", "4242");
         let r = host.install(mode, mode == "full", Some("key-role"));
         assert!(
             r.stdout.contains("RESULT restart=[northnarrow-agent]"),
+            "{mode}: {r:#?}"
+        );
+        // the fix round of #658 (item 7): inside a window, a marker that is
+        // not the running agent's main pid is ignored, said
+        let host = Host::new(
+            &format!("tree-started-forged-{mode}"),
+            &["northnarrow-agent"],
+            true,
+            false,
+        );
+        host.tree_admin();
+        fs::write(host.dir.join("tree-window"), "").unwrap();
+        host.set_env("NN_WINDOW_GENERATION", "12");
+        host.set_env("NN_STARTED_FOR_WINDOW", "1");
+        let r = host.install(mode, mode == "full", Some("key-role"));
+        assert!(
+            r.stdout.contains("RESULT restart=[northnarrow-agent]")
+                && r.stderr.contains(
+                    "ignoring NN_STARTED_FOR_WINDOW=1: not the running agent's main pid (4242)"
+                ),
             "{mode}: {r:#?}"
         );
     }
@@ -7786,4 +7892,843 @@ fn uninstall_inside_window_run_uses_that_window() {
             .iter()
             .any(|c| c.contains("installer-window") || c.contains("window-run"))
     );
+}
+
+// ── the fix round of #658 ────────────────────────────────────────────────
+
+/// The fix round of #658 (item 2, adversarial #1/#2): the host-wide window
+/// is asked only of a running agent that provably lacks the window per
+/// process tree. An nn-admin whose help fails or is empty, a running agent
+/// whose pin root cannot be read, or a newer agent beside an older nn-admin
+/// stops the run with what to do — no grant of any kind, nothing stopped.
+#[test]
+fn the_window_never_falls_back_to_host_wide_when_it_cannot_be_told() {
+    let both = ["northnarrow-agent", "northnarrow-watchdog"];
+    for (case, want) in [
+        (
+            "help-fails",
+            "--help failed (exit 1) or printed no command list",
+        ),
+        (
+            "help-empty",
+            "--help failed (exit 0) or printed no command list",
+        ),
+        // a list, but a failing exit: not trusted either
+        (
+            "help-rc",
+            "--help failed (exit 3) or printed no command list",
+        ),
+        ("no-pins", "cannot be told"),
+        ("empty-pins", "cannot be told"),
+        ("old-admin", "has no installer-window"),
+    ] {
+        let host = Host::new(&format!("told-{case}"), &both, case != "no-pins", true);
+        match case {
+            // v0.1.1-alpha's nn-admin (Host::new's) beside an agent that
+            // pins the window's member map
+            "old-admin" => fs::write(host.dir.join("pins/TREE_MEMBERS"), "").unwrap(),
+            "no-pins" => host.tree_admin(),
+            // a pin root with nothing in it proves nothing
+            "empty-pins" => {
+                host.tree_admin();
+                fs::remove_file(host.dir.join("pins/TREE_MEMBERS")).unwrap();
+                fs::remove_dir_all(host.dir.join("pins/maps")).unwrap();
+            }
+            _ => {
+                host.tree_admin();
+                fs::write(host.dir.join(case), "").unwrap();
+            }
+        }
+        for r in [
+            host.install("full", true, Some("key-role")),
+            host.uninstall(false, Some("key-role")),
+        ] {
+            assert_eq!(r.status, 1, "{case}: {r:#?}");
+            assert!(r.stderr.contains(want), "{case}: {r:#?}");
+            assert!(
+                r.stderr.contains("never the host-wide one instead")
+                    || r.stderr.contains("install the release's nn-admin"),
+                "{case}: {r:#?}"
+            );
+            assert_eq!(r.called(GRANT), 0, "{case}: {r:#?}");
+            assert!(
+                !r.calls.iter().any(|c| c.contains("installer-window")
+                    || c.contains("window-run")
+                    || c.contains("window-stop")),
+                "{case}: {r:#?}"
+            );
+            assert_eq!(host.file("state.northnarrow-agent"), "active\n", "{case}");
+        }
+    }
+    // the decision reads the running agent's pin root, not the help: an
+    // old agent (no TREE_MEMBERS) beside a newer nn-admin gets its
+    // host-wide window, said and recorded
+    let host = Host::new("told-old-agent", &both, true, true);
+    host.tree_admin();
+    fs::remove_file(host.dir.join("pins/TREE_MEMBERS")).unwrap();
+    let r = host.install("stop", false, Some("key-role"));
+    assert_eq!(r.status, 0, "{r:#?}");
+    assert!(
+        r.stdout
+            .contains("the running agent predates the window per process tree"),
+        "{r:#?}"
+    );
+    assert_eq!(host.file("windows"), "host-wide\n");
+    assert!(
+        host.file("logged")
+            .contains("trusted-installer window: host-wide")
+    );
+}
+
+/// The fix round of #658 (item 3, adversarial #3): a window --for-package is
+/// the package manager's whole tree, so our scriptlet closes it at its own
+/// end on every exit path — a refused stop leaves it open with the agent
+/// running: closed through the agent's controlled restart, said and
+/// recorded; after a stop it went with the agent; a script root's window
+/// (it ends with the script) is not touched.
+#[test]
+fn our_package_window_is_closed_when_its_scriptlet_ends() {
+    let both = ["northnarrow-agent", "northnarrow-watchdog"];
+    for (case, refused, scriptlet, restarts) in [
+        ("refused", true, true, true),
+        ("stopped", false, true, false),
+        ("script-root", true, false, false),
+    ] {
+        let host = Host::new(&format!("pkg-close-{case}"), &both, true, true);
+        host.tree_admin();
+        if refused {
+            fs::write(host.dir.join("stop-refused"), "").unwrap();
+        }
+        let extra = if scriptlet {
+            host.set_env("DPKG_MAINTSCRIPT_PACKAGE", "northnarrow");
+            String::new()
+        } else {
+            write_exec(
+                &host.dir.join("stub/dpkg-query"),
+                "echo \"northnarrow: $3\"",
+            );
+            "NN_SCRIPT_PATH=/usr/share/northnarrow/deploy/install.sh".to_string()
+        };
+        let r = host.install_with(
+            "stop",
+            false,
+            Some("key-role"),
+            "$T/bin/northnarrow-agent",
+            &extra,
+        );
+        assert_eq!(r.status, i32::from(refused), "{case}: {r:#?}");
+        assert_eq!(
+            r.calls
+                .iter()
+                .any(|c| c == "nn-admin window-stop --restart"),
+            restarts,
+            "{case}: {r:#?}"
+        );
+        if restarts {
+            assert!(
+                r.stdout
+                    .contains("the package window 5 is closed: the agent restarts"),
+                "{r:#?}"
+            );
+            assert!(
+                host.file("logged")
+                    .contains("window 5 closed at the scriptlet's end")
+            );
+            assert!(!host.dir.join("tree-window").exists());
+        }
+    }
+    // a window the agent already closed: said, nothing else asked
+    let host = Host::new("pkg-close-gone", &both, true, true);
+    host.tree_admin();
+    host.set_env("DPKG_MAINTSCRIPT_PACKAGE", "northnarrow");
+    let blk = block("deploy/install.sh", "tree_window");
+    let r = host.run(
+        &format!(
+            "BIN_DIR=$T/bin; NN_SELF=install.sh\n{}\n{blk}",
+            shell_fn("deploy/install.sh", "nn_unit_has_procs")
+        ),
+        "NN_PKG_WINDOW=1; NN_WINDOW_GENERATION=5; close_package_window",
+    );
+    assert!(
+        r.stdout.contains("the package window 5 is already closed"),
+        "{r:#?}"
+    );
+}
+
+/// The fix round of #658 (item 4): NN_ACCEPT_FOREIGN's digests reach the
+/// window (`--accept-foreign` each, on installer-window and on the
+/// window-run re-run), each named in the run's output and its record; one
+/// that is not a SHA-256 refuses the window, nothing asked.
+#[test]
+fn accepted_foreign_digests_reach_the_window_and_are_named() {
+    let both = ["northnarrow-agent", "northnarrow-watchdog"];
+    let (a, b) = ("a".repeat(64), "B".repeat(64));
+    let host = Host::new("foreign-accepted", &both, true, true);
+    host.tree_admin();
+    host.set_env("DPKG_MAINTSCRIPT_PACKAGE", "northnarrow");
+    host.set_env("NN_ACCEPT_FOREIGN", &format!("{a} {b}"));
+    let r = host.install("stop", false, Some("key-role"));
+    assert_eq!(r.status, 0, "{r:#?}");
+    let call = r
+        .calls
+        .iter()
+        .find(|c| c.starts_with("nn-admin installer-window"))
+        .expect("the window");
+    assert!(
+        call.ends_with(&format!(
+            "--for-package --accept-foreign {a} --accept-foreign {b}"
+        )),
+        "{call}"
+    );
+    for d in [&a, &b] {
+        assert!(
+            r.stdout.contains(&format!(
+                "accepting the foreign file with sha256 {d} (NN_ACCEPT_FOREIGN"
+            )),
+            "{r:#?}"
+        );
+    }
+    assert!(
+        host.file("logged")
+            .contains(&format!("accepted foreign: {a} {b}"))
+    );
+    // a copy no package vouches for: the window-run re-run carries them
+    let host = Host::new("foreign-window-run", &both, true, true);
+    host.tree_admin();
+    host.set_env("NN_ACCEPT_FOREIGN", &a);
+    let r = host.install("full", true, Some("key-role"));
+    let args = host.file("window-run.args");
+    assert!(
+        args.contains(&format!("--accept-foreign\n{a}\n--\n")),
+        "{args} {r:#?}"
+    );
+    assert!(args.contains(&format!("NN_ACCEPT_FOREIGN={a}")), "{args}");
+    // not a digest: refused before any window
+    let host = Host::new("foreign-bad", &both, true, true);
+    host.tree_admin();
+    host.set_env("DPKG_MAINTSCRIPT_PACKAGE", "northnarrow");
+    host.set_env("NN_ACCEPT_FOREIGN", "abc");
+    let r = host.install("stop", false, Some("key-role"));
+    assert_eq!(r.status, 1, "{r:#?}");
+    assert!(r.stderr.contains("'abc' is not a SHA-256"), "{r:#?}");
+    assert!(
+        !r.calls.iter().any(|c| c.contains("installer-window")),
+        "{r:#?}"
+    );
+}
+
+/// The fix round of #658 (item 1, the review's messages): a refused window
+/// says what to do for its reason — the key's role, another package
+/// transaction, a foreign file (NN_ACCEPT_FOREIGN) — and no longer blames
+/// the key for every refusal.
+#[test]
+fn a_refused_window_says_what_to_do_for_its_reason() {
+    let both = ["northnarrow-agent", "northnarrow-watchdog"];
+    for (case, key, reason, advice) in [
+        (
+            "role",
+            "key-norole",
+            None,
+            "the key needs the trusted-installer role",
+        ),
+        (
+            "locked",
+            "key-role",
+            Some(
+                "a package transaction is running (pid 9, unattended-upgr, holding /var/lib/dpkg/lock-frontend): wait for it to end",
+            ),
+            "another package transaction holds the package manager's lock: wait for it to end",
+        ),
+        (
+            "foreign",
+            "key-role",
+            Some("foreign code before the window: /etc/apt/apt.conf.d/99x (sha256 00)"),
+            "NN_ACCEPT_FOREIGN=\"<its sha256> ...\"",
+        ),
+        (
+            "other",
+            "key-role",
+            Some("the window 4 is open"),
+            "says what each refusal needs",
+        ),
+    ] {
+        let host = Host::new(&format!("refused-{case}"), &both, true, true);
+        host.tree_admin();
+        host.set_env("DPKG_MAINTSCRIPT_PACKAGE", "northnarrow");
+        if let Some(why) = reason {
+            fs::write(host.dir.join("refuse-window"), why).unwrap();
+        }
+        let r = host.install("stop", false, Some(key));
+        assert_eq!(r.status, 1, "{case}: {r:#?}");
+        assert!(
+            r.stderr.contains("the window was REFUSED"),
+            "{case}: {r:#?}"
+        );
+        assert!(r.stderr.contains(advice), "{case}: {r:#?}");
+        if case != "role" {
+            assert!(
+                !r.stderr.contains("needs the trusted-installer role"),
+                "{case}: {r:#?}"
+            );
+        }
+        if let Some(why) = reason {
+            assert!(
+                r.stderr.contains(why),
+                "{case}: the agent's reason shown: {r:#?}"
+            );
+        }
+    }
+    // the package hooks: the advice fits what was given (a key, or none)
+    for hook in ["preinst", "prerm"] {
+        let text = read(&format!("deploy/release/pkg/{hook}.sh"));
+        assert!(
+            text.contains("if [ -n \"${NN_GRANT_KEY:-}\" ]; then"),
+            "{hook}"
+        );
+        assert!(text.contains("fix what the reason above names"), "{hook}");
+        assert!(
+            text.contains("window-run --key <admin.key> -- <package command>"),
+            "{hook}"
+        );
+    }
+}
+
+/// The fix round of #658 (item 5, the review's P3-4, adversarial #15): the
+/// pre-removal and pre-unpack hooks start again the units the run stopped
+/// when it fails afterwards (rpm runs no abort hook), and the pre-removal
+/// hook keeps the restart list until the pins' re-check passes.
+#[test]
+fn the_package_hooks_start_the_stopped_agent_again_on_a_failure() {
+    let dir = case_dir("hooks-restart");
+    let stub = dir.join("stub");
+    fs::create_dir_all(&stub).unwrap();
+    write_exec(
+        &stub.join("systemctl"),
+        r#"echo "systemctl $*" >> "$NN_TEST_DIR/calls"
+case "$1" in is-active) echo active ;; esac
+exit 0"#,
+    );
+    write_exec(&stub.join("sleep"), "exit 0");
+    write_exec(&stub.join("logger"), "exit 0");
+    for (case, rc, pins) in [
+        ("fails", 1, false),
+        ("pins-left", 0, true),
+        ("ok", 0, false),
+    ] {
+        write_exec(&dir.join("install.sh"), &format!("exit {rc}"));
+        let prerm = read("deploy/release/pkg/prerm.sh").replace(
+            "/usr/share/northnarrow/deploy/install.sh",
+            &dir.join("install.sh").display().to_string(),
+        );
+        let _ = fs::remove_file(dir.join("calls"));
+        fs::write(
+            dir.join("restart"),
+            "northnarrow-agent\nnorthnarrow-watchdog\n",
+        )
+        .unwrap();
+        let root = dir.join("pins");
+        let _ = fs::remove_dir_all(&root);
+        if pins {
+            fs::create_dir_all(&root).unwrap();
+        }
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(&prerm)
+            .arg("prerm")
+            .arg("remove")
+            .env("PATH", format!("{}:/usr/bin:/bin", stub.display()))
+            .env("NN_TEST_DIR", &dir)
+            .env("BPFFS_ROOT", &root)
+            .env("PKG_RESTART_FILE", dir.join("restart"))
+            .output()
+            .unwrap();
+        let calls = fs::read_to_string(dir.join("calls")).unwrap_or_default();
+        let ok = case == "ok";
+        assert_eq!(out.status.success(), ok, "{case}: {out:?}");
+        assert_eq!(
+            calls.contains("systemctl start northnarrow-agent.service"),
+            !ok,
+            "{case}: {calls}"
+        );
+        assert_eq!(calls.contains("systemctl disable"), ok, "{case}: {calls}");
+        // the list goes once the units run again, or once the removal is sure
+        assert!(!dir.join("restart").exists(), "{case}");
+    }
+    let preinst = read("deploy/release/pkg/preinst.sh");
+    let fail = preinst.find("if [ \"$rc\" -ne 0 ]; then").unwrap();
+    assert!(
+        preinst[fail..].contains("    restart_stopped || true\n"),
+        "{preinst}"
+    );
+    for hook in ["preinst", "prerm", "postinst", "postrm"] {
+        assert_eq!(
+            block(&format!("deploy/release/pkg/{hook}.sh"), "restart_stopped"),
+            block("deploy/release/pkg/postinst.sh", "restart_stopped"),
+            "{hook}"
+        );
+    }
+}
+
+/// The fix round of #658 (item 5, adversarial #14): between the disable
+/// and the controlled stop any exit — a failure, a signal — enables the
+/// units again, read back; a run that finds them running but not enabled
+/// (one killed there) says so and finishes the removal.
+#[test]
+fn an_uninstall_stopped_between_disable_and_stop_enables_the_units_again() {
+    let both = ["northnarrow-agent", "northnarrow-watchdog"];
+    let host = Host::new("tree-uninstall-term", &both, true, true);
+    host.tree_admin();
+    host.links();
+    write_exec(
+        &host.dir.join("stub/dpkg-query"),
+        "echo \"northnarrow: $3\"",
+    );
+    // the stop is where a SIGTERM reaches the script
+    let admin = fs::read_to_string(host.dir.join("bin/nn-admin")).unwrap().replace(
+        "    window-stop)\n",
+        "    window-stop)\n        [ -e \"$T/term-at-stop\" ] && { kill -TERM \"$PPID\"; sleep 1; exit 9; }\n",
+    );
+    write_exec(
+        &host.dir.join("bin/nn-admin"),
+        admin.trim_start_matches("#!/bin/sh\n"),
+    );
+    fs::write(host.dir.join("term-at-stop"), "").unwrap();
+    let r = host.uninstall_with(
+        false,
+        Some("key-role"),
+        "NN_SCRIPT_PATH=/usr/share/northnarrow/deploy/uninstall.sh",
+    );
+    assert_eq!(r.status, 143, "{r:#?}");
+    assert!(
+        r.calls.iter().any(|c| c == "systemctl enable northnarrow-watchdog.service northnarrow-agent.service"),
+        "{r:#?}"
+    );
+    for u in both {
+        assert_eq!(
+            host.file(&format!("enabled.{u}")),
+            "enabled\n",
+            "{u}: {r:#?}"
+        );
+    }
+    assert!(r.stderr.contains("enabled again"), "{r:#?}");
+    // killed there (no trap ran): running, not enabled — the next run says so
+    let host = Host::new("tree-uninstall-after-kill", &both, true, true);
+    host.tree_admin();
+    host.links();
+    write_exec(
+        &host.dir.join("stub/dpkg-query"),
+        "echo \"northnarrow: $3\"",
+    );
+    for u in both {
+        fs::write(host.dir.join(format!("enabled.{u}")), "disabled\n").unwrap();
+    }
+    let r = host.uninstall_with(
+        false,
+        Some("key-role"),
+        "NN_SCRIPT_PATH=/usr/share/northnarrow/deploy/uninstall.sh",
+    );
+    assert_eq!(r.status, 0, "{r:#?}");
+    assert!(
+        r.stderr
+            .contains("northnarrow-agent runs but is not enabled (an interrupted removal"),
+        "{r:#?}"
+    );
+    assert_eq!(host.file("stop-gen"), "5\n", "the removal goes on: {r:#?}");
+    // an enable that does not take is said, with the command to run
+    let host = Host::new("tree-uninstall-enable-fails", &both, true, true);
+    host.tree_admin();
+    host.links();
+    write_exec(
+        &host.dir.join("stub/dpkg-query"),
+        "echo \"northnarrow: $3\"",
+    );
+    fs::write(host.dir.join("stop-refused"), "").unwrap();
+    fs::write(host.dir.join("enable-fails"), "").unwrap();
+    let r = host.uninstall_with(
+        false,
+        Some("key-role"),
+        "NN_SCRIPT_PATH=/usr/share/northnarrow/deploy/uninstall.sh",
+    );
+    assert_eq!(r.status, 1, "{r:#?}");
+    assert!(
+        r.stderr
+            .contains("could NOT be enabled again: the next boot starts no agent"),
+        "{r:#?}"
+    );
+    assert!(!r.stderr.contains("enabled again.\n"), "{r:#?}");
+    // the review of #658 (P3-3): inside window-run with both units already
+    // stopped (the pre-removal hook's work) no lease nor stop is asked
+    let host = Host::new("tree-uninstall-nothing-runs", &[], false, false);
+    host.tree_admin();
+    host.links();
+    fs::write(host.dir.join("tree-window"), "").unwrap();
+    host.set_env("NN_WINDOW_GENERATION", "12");
+    let r = host.uninstall(true, None);
+    assert_eq!(r.status, 0, "{r:#?}");
+    assert!(
+        r.stdout
+            .contains("are not running: no controlled stop to ask"),
+        "{r:#?}"
+    );
+    assert!(
+        !r.calls
+            .iter()
+            .any(|c| c.contains("window-lease") || c.contains("window-stop")),
+        "{r:#?}"
+    );
+    assert!(!r.stderr.contains("refused its controlled stop"), "{r:#?}");
+}
+
+/// The fix round of #658 (item 6, adversarial #12/#13): each link systemd
+/// itself names for the unit (its dry run: an Alias= too) is leased; a
+/// lease the agent refuses keeps that unit enabled and running, fails the
+/// run and stops nothing; a disable that does not take is said.
+#[test]
+fn a_refused_lease_keeps_the_unit_enabled_and_fails_the_run() {
+    let both = ["northnarrow-agent", "northnarrow-watchdog"];
+    let blk = block("deploy/uninstall.sh", "tree_window");
+    // an Alias= link beside the WantedBy= one: both leased
+    let host = Host::new("lease-alias", &both, true, false);
+    host.tree_admin();
+    host.links();
+    let alias = host.dir.join("links/northnarrow-agent-alias.service");
+    std::os::unix::fs::symlink("/etc/systemd/system/northnarrow-agent.service", &alias).unwrap();
+    fs::write(host.dir.join("tree-window"), "").unwrap();
+    let r = host.run(
+        &format!("BIN_DIR=$T/bin; ENABLE_LINK_ROOT=$T/links; NN_SELF=uninstall.sh\n{blk}\nWINDOW_PATH=tree"),
+        "disable_nn_unit northnarrow-agent",
+    );
+    assert_eq!(r.status, 0, "{r:#?}");
+    let t = host.dir.display();
+    assert_eq!(
+        host.file("leased"),
+        format!(
+            "{t}/links/multi-user.target.wants/northnarrow-agent.service\n{t}/links/northnarrow-agent-alias.service\n"
+        ),
+        "{r:#?}"
+    );
+    // refused: left enabled, 1, no disable asked
+    let host = Host::new("lease-refused", &both, true, false);
+    host.tree_admin();
+    host.links();
+    fs::write(host.dir.join("tree-window"), "").unwrap();
+    fs::write(host.dir.join("lease-refused"), "").unwrap();
+    let r = host.run(
+        &format!("BIN_DIR=$T/bin; ENABLE_LINK_ROOT=$T/links; NN_SELF=uninstall.sh\n{blk}\nWINDOW_PATH=tree"),
+        "disable_nn_unit northnarrow-agent || echo \"RESULT rc=$?\"",
+    );
+    assert!(r.stdout.contains("RESULT rc=1"), "{r:#?}");
+    assert!(
+        r.stderr.contains("northnarrow-agent.service left enabled"),
+        "{r:#?}"
+    );
+    assert_eq!(
+        r.called("systemctl disable northnarrow-agent.service"),
+        0,
+        "{r:#?}"
+    );
+    // the whole uninstall: fails before the stop, both units enabled and running
+    let host = Host::new("lease-refused-uninstall", &both, true, true);
+    host.tree_admin();
+    host.links();
+    write_exec(
+        &host.dir.join("stub/dpkg-query"),
+        "echo \"northnarrow: $3\"",
+    );
+    fs::write(host.dir.join("lease-refused"), "").unwrap();
+    let r = host.uninstall_with(
+        false,
+        Some("key-role"),
+        "NN_SCRIPT_PATH=/usr/share/northnarrow/deploy/uninstall.sh",
+    );
+    assert_eq!(r.status, 1, "{r:#?}");
+    assert!(
+        !r.calls
+            .iter()
+            .any(|c| c.starts_with("nn-admin window-stop")),
+        "{r:#?}"
+    );
+    for u in both {
+        assert_ne!(
+            host.file(&format!("enabled.{u}")),
+            "disabled\n",
+            "{u}: {r:#?}"
+        );
+        assert_eq!(host.file(&format!("state.{u}")), "active\n", "{u}");
+    }
+    assert!(host.pins_left());
+    // enabled, but systemd names no link to lease: left enabled, 1, no disable
+    let host = Host::new("lease-no-link", &both, true, false);
+    host.tree_admin();
+    fs::write(host.dir.join("tree-window"), "").unwrap();
+    let r = host.run(
+        &format!("BIN_DIR=$T/bin; ENABLE_LINK_ROOT=$T/links; NN_SELF=uninstall.sh\n{blk}\nWINDOW_PATH=tree"),
+        "disable_nn_unit northnarrow-agent || echo \"RESULT rc=$?\"",
+    );
+    assert!(r.stdout.contains("RESULT rc=1"), "{r:#?}");
+    assert!(
+        r.stderr
+            .contains("systemd names no enablement link of northnarrow-agent.service"),
+        "{r:#?}"
+    );
+    assert_eq!(
+        r.called("systemctl disable northnarrow-agent.service"),
+        0,
+        "{r:#?}"
+    );
+    // a disable that does not take: said, 1
+    let host = Host::new("lease-disable-fails", &both, true, false);
+    host.tree_admin();
+    host.links();
+    fs::write(host.dir.join("tree-window"), "").unwrap();
+    fs::write(host.dir.join("disable-fails"), "").unwrap();
+    let r = host.run(
+        &format!("BIN_DIR=$T/bin; ENABLE_LINK_ROOT=$T/links; NN_SELF=uninstall.sh\n{blk}\nWINDOW_PATH=tree"),
+        "disable_nn_unit northnarrow-agent || echo \"RESULT rc=$?\"",
+    );
+    assert!(r.stdout.contains("RESULT rc=1"), "{r:#?}");
+    assert!(
+        r.stderr.contains("still enabled after its disable"),
+        "{r:#?}"
+    );
+    // PID 1's view: every target that wants or requires the unit, its
+    // aliases; only the links that are there; never systemd's dry run (on
+    // systemd 255 it removes the links)
+    let host = Host::new("lease-pid1-view", &both, false, false);
+    for l in [
+        "a.target.wants/x.service",
+        "c.target.requires/x.service",
+        "x-alias.service",
+    ] {
+        let p = host.dir.join("links").join(l);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("/etc/systemd/system/x.service", &p).unwrap();
+    }
+    write_exec(
+        &host.dir.join("stub/systemctl"),
+        r#"echo "systemctl $*" >> "$NN_TEST_DIR/calls"
+case "$3" in
+    WantedBy) echo "a.target b.target" ;;
+    RequiredBy) echo "c.target" ;;
+    Names) echo "x.service x-alias.service y-alias.service" ;;
+esac"#,
+    );
+    let r = host.run(
+        &format!("ENABLE_LINK_ROOT=$T/links; NN_SELF=uninstall.sh\n{blk}"),
+        "nn_unit_links x",
+    );
+    let t = host.dir.display();
+    assert!(
+        r.stdout.starts_with(&format!(
+            "{t}/links/a.target.wants/x.service\n{t}/links/c.target.requires/x.service\n{t}/links/x-alias.service\nRESULT ok"
+        )),
+        "{r:#?}"
+    );
+    assert!(
+        r.calls.iter().all(|c| c.starts_with("systemctl show -p ")),
+        "{r:#?}"
+    );
+    for script in ["deploy/install.sh", "deploy/uninstall.sh"] {
+        let text = read(script);
+        assert!(
+            !text
+                .lines()
+                .any(|l| !l.trim_start().starts_with('#') && l.contains("--dry-run")),
+            "{script}: systemd's --dry-run is no dry run"
+        );
+    }
+}
+
+/// The fix round of #658 (item 7, adversarial #9/#10/#17): the staged copy
+/// of the tree's agent is hashed after the copy and must have the digest
+/// the tree's verified MANIFEST.sha256 gives; an agent that names no
+/// version stops the run; the rollback never asks a window with an empty
+/// key.
+#[test]
+fn the_staged_agent_is_verified_and_an_unknown_version_stops_the_run() {
+    let dir = case_dir("stage-verified");
+    fs::create_dir_all(dir.join("stage")).unwrap();
+    fs::write(dir.join("agent"), "#!/bin/sh\necho northnarrow-agent 9\n").unwrap();
+    let fns = [
+        "exec_allowed_under",
+        "stage_tree_agent",
+        "unstage_tree_agent",
+    ]
+    .map(|f| shell_fn("deploy/install.sh", f))
+    .join("\n");
+    let run = |sha: &str| {
+        Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                "set -uo pipefail\nTREE_AGENT=\"\"\nTREE_AGENT_SHA={sha}\n{fns}\nstage_tree_agent || {{ echo refused; exit 0; }}\n\"$TREE_AGENT\""
+            ))
+            .env("STAGE_ROOT", dir.join("stage"))
+            .env("AGENT_BIN", dir.join("agent"))
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap()
+    };
+    let good = {
+        let o = Command::new("sha256sum")
+            .arg(dir.join("agent"))
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&o.stdout)
+            .split(' ')
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let o = run(&good);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        "northnarrow-agent 9\n",
+        "{o:?}"
+    );
+    let o = run(&"0".repeat(64));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "refused\n", "{o:?}");
+    assert!(
+        String::from_utf8_lossy(&o.stderr)
+            .contains("the staged copy of the tree's agent has sha256"),
+        "{o:?}"
+    );
+    let left = fs::read_dir(dir.join("stage")).unwrap().count();
+    assert_eq!(left, 0, "the refused copy is removed");
+    // a killed run's stage directory, an hour old, goes; a fresh one stays
+    for (name, age) in [
+        ("nn-install-stage.old", "2 hours ago"),
+        ("nn-install-stage.new", "now"),
+    ] {
+        fs::create_dir_all(dir.join("stage").join(name)).unwrap();
+        let st = Command::new("touch")
+            .arg("-d")
+            .arg(age)
+            .arg(dir.join("stage").join(name))
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+    let o = run(&good);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        "northnarrow-agent 9\n",
+        "{o:?}"
+    );
+    assert!(!dir.join("stage/nn-install-stage.old").exists());
+    assert!(dir.join("stage/nn-install-stage.new").exists());
+    fs::remove_dir_all(dir.join("stage")).unwrap();
+    fs::create_dir_all(dir.join("stage")).unwrap();
+    // a release tree with no line for its agent: refused
+    fs::write(dir.join("MANIFEST.sha256"), "").unwrap();
+    let o = Command::new("bash")
+        .arg("-c")
+        .arg(format!("set -uo pipefail\nTREE_AGENT=\"\"\nTREE_AGENT_SHA=\"\"\nREPO_ROOT={}\n{fns}\nstage_tree_agent || echo refused", dir.display()))
+        .env("STAGE_ROOT", dir.join("stage"))
+        .env("AGENT_BIN", dir.join("agent"))
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "refused\n", "{o:?}");
+    // the version: empty, or a failing agent, stops tree_version
+    let tv = section("deploy/install.sh", "tree_version() {", "\n}\n");
+    assert!(
+        tv.contains("if (( rc != 0 )) || [[ -z $new_ver ]]; then"),
+        "{tv}"
+    );
+    assert!(!tv.contains("new_ver=${new_ver:-unknown}"), "{tv}");
+    assert!(!tv.contains("--version 2>/dev/null) || true"), "{tv}");
+    // the rollback with no key: said, no window asked with an empty key
+    let body = shell_fn("deploy/install.sh", "txn_new_window");
+    let key_check = body
+        .find("if [[ -z $GRANT_KEY ]]; then")
+        .expect("the key checked");
+    assert!(key_check < body.find("window-run --key").unwrap(), "{body}");
+    assert!(
+        key_check < body.find("open_trusted_installer_window").unwrap(),
+        "{body}"
+    );
+}
+
+/// The fix round of #658 (item 7, adversarial #7): on a real host (root) a
+/// test harness setting in the environment is ignored, said; the layout
+/// (BIN_DIR, …) is kept; the block is the same in both scripts and names
+/// every setting of theirs that is not the layout's.
+#[test]
+fn test_harness_settings_are_never_honoured_on_a_real_host() {
+    let blk = block("deploy/install.sh", "test_only_env");
+    assert_eq!(blk, block("deploy/uninstall.sh", "test_only_env"));
+    let list = |name: &str| -> Vec<String> {
+        let at = blk.find(&format!("{name}=(")).unwrap() + name.len() + 2;
+        blk[at..at + blk[at..].find(')').unwrap()]
+            .split_whitespace()
+            .map(str::to_string)
+            .collect()
+    };
+    let (host, test) = (list("NN_HOST_ENV"), list("NN_TEST_ENV"));
+    for script in ["deploy/install.sh", "deploy/uninstall.sh"] {
+        let env = section(script, "NN_SCRIPT_ENV=(", ")");
+        for v in env.trim_start_matches("NN_SCRIPT_ENV=(").split_whitespace() {
+            assert!(
+                host.contains(&v.to_string()) != test.contains(&v.to_string()),
+                "{script}: {v} in exactly one list"
+            );
+        }
+    }
+    // run as root (EUID faked by the text): ignored, said; the layout kept
+    let probe = |euid: &str| {
+        Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                "{}\necho \"PROC=${{PROC_ROOT:-unset}} BIN=${{BIN_DIR:-unset}} H=$NN_TEST_HARNESS\"",
+                blk.replace("$EUID", euid)
+            ))
+            .env("PROC_ROOT", "/tmp/fake-proc")
+            .env("BIN_DIR", "/usr/bin")
+            .output()
+            .unwrap()
+    };
+    let o = probe("0");
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        "PROC=unset BIN=/usr/bin H=0\n",
+        "{o:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("ignoring PROC_ROOT from the environment"),
+        "{o:?}"
+    );
+    let o = probe("1000");
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        "PROC=/tmp/fake-proc BIN=/usr/bin H=1\n",
+        "{o:?}"
+    );
+    // a real host's run again keeps the layout only
+    for script in ["deploy/install.sh", "deploy/uninstall.sh"] {
+        assert!(
+            read(script)
+                .contains("(( ${NN_TEST_HARNESS:-1} )) || NN_SCRIPT_ENV=(\"${NN_HOST_ENV[@]}\")"),
+            "{script}"
+        );
+    }
+}
+
+/// The fix round of #658 (item 7): the run again under window-run hands on
+/// the agent it started for the window by that agent's main pid (what the
+/// run again checks), and 0 when it started none.
+#[test]
+fn the_run_again_hands_on_the_started_agent_by_its_main_pid() {
+    let host = Host::new("started-pid-handed", &["northnarrow-agent"], true, false);
+    let blk = block("deploy/install.sh", "tree_window");
+    for (started, want) in [
+        ("1", "NN_STARTED_FOR_WINDOW=4242"),
+        ("0", "NN_STARTED_FOR_WINDOW=0"),
+    ] {
+        let r = host.run(
+            &format!(
+                "NN_SELF=install.sh; NN_SCRIPT_PATH=$T/self.sh; NN_ARGS=(--upgrade); NN_SCRIPT_ENV=()\n{blk}\nSTARTED_FOR_WINDOW={started}"
+            ),
+            "nn_reexec /bin/echo",
+        );
+        assert!(r.stdout.contains(want), "{started}: {r:#?}");
+    }
 }

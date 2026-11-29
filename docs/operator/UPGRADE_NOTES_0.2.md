@@ -345,12 +345,32 @@ third party's.
   `/dev/null` (`uninstall.sh` asks its confirmation before).
 - **Opening a window by hand around a package command** is now
   `sudo nn-admin window-run --key <key> -- apt-get install …` (or `dnf …`).
-- **`NN_GRANT_KEY=… apt-get …` between two releases that know the window
-  per tree** is refused by the agent for now (apt holds dpkg's lock above
-  the window's root): use `dpkg -i`/`dpkg -r` with `NN_GRANT_KEY`, or the
-  `window-run` above. `dnf` and `rpm` are not affected.
+- **`NN_GRANT_KEY=… apt-get …`** (install, `--reinstall`, upgrade,
+  remove, purge; `apt`, `aptitude`) works between two releases that know
+  the window per tree: the agent lets through the apt front end above the
+  window's dpkg (its own parent, packaged, `DPKG_FRONTEND_LOCKED` set),
+  named in the window's signed record. Any other holder of a package lock
+  still refuses the window ("wait for it to end, then ask again").
 - **An upgrade from v0.1.1-alpha** still uses the old agent's host-wide
-  window (one line says so); the next upgrade uses the new one.
+  window (one line says so); the next upgrade uses the new one. The
+  scripts tell the two apart by the RUNNING agent (its pin root); a help
+  they cannot read, a pin root they cannot read or a newer agent beside
+  an older `nn-admin` stops the run instead of falling back.
+- **A hook or loader file no package vouches for** refuses the window by
+  its SHA-256; `NN_ACCEPT_FOREIGN="<sha256> …"` accepts it for the run,
+  through the hooks and the scripts (each one named and recorded).
+- **The hooks' window** (`--for-package`) is closed by our scriptlet when
+  its work ends; a hook that fails with the agent still running closes it
+  through the agent's controlled restart (said, recorded).
 - **`uninstall.sh`** disables the units before it stops them (each link
-  leased); a stop the agent refuses enables them again.
+  systemd names for the unit leased; a refused lease keeps the unit enabled
+  and fails the run); a stop the agent refuses, a failure or a signal
+  before the stop enables them again, read back.
+- **Test settings** (`PROC_ROOT`, `STAGE_ROOT`, `BPFFS_ROOT`, … — every
+  `install.sh`/`uninstall.sh` environment setting but the layout's
+  `REPO_ROOT`, `TARGET_DIR`, `BIN_DIR`, `UNIT_DIR`, `EXPORT_DIR`,
+  `NN_AUDIT_GROUP`) are ignored on a real host, each said on a line.
+- **The release's agent is checked before it runs**: its staged copy must
+  have the digest of the tree's verified `MANIFEST.sha256`, and an agent
+  that prints no version stops the run (it used to go on as "unknown").
 

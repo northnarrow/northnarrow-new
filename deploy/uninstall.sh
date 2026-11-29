@@ -65,6 +65,36 @@
 # Same BIN_DIR / UNIT_DIR / ETC_DIR / STATE_DIR overrides as install.sh.
 
 set -euo pipefail
+# >>> test_only_env (the same text in install.sh and uninstall.sh; xtask/tests/install_scripts.rs keeps them equal)
+# The fix round of #658 (item 7): the settings only the test harness gives
+# (it runs these scripts as its own user, their root check left out) are
+# never honoured on a real host: there (root) one found in the environment
+# is ignored, said on a line. A package hook's or an operator's layout
+# (NN_HOST_ENV) is honoured — the agent judges every request on its own, a
+# wrong one only makes the run fail — and so are the runs' own markers,
+# each failing closed when forged: NN_WINDOW_GENERATION (window-run's; the
+# agent refuses a stop or a lease outside that window), NN_WINDOW_RUN_AGAIN
+# and NN_CLEAN_ENV (a forged one only refuses the window), and
+# NN_STARTED_FOR_WINDOW (honoured only when it names the running agent's
+# own main pid).
+NN_HOST_ENV=(REPO_ROOT TARGET_DIR BIN_DIR UNIT_DIR EXPORT_DIR NN_AUDIT_GROUP)
+NN_TEST_ENV=(DROPIN_ROOT ETC_DIR STATE_DIR BPFFS_ROOT RUN_DIR JOURNALD_NS_CONF JOURNALD_NS_RUNTIME UPGRADE_TXN_ROOT
+    HEALTH_TIMEOUT ROLLBACK_MARKER PKG_RESTART_FILE HOST_BTF HOST_LSM HOST_SYSTEMD_DIR HOST_OS_RELEASE HOST_BPFFS
+    LOGIN_DEFS PROC_ROOT NFT_DIRS ADMIN_SOCKET ADMIN_SOCKET_WAIT BCC_TOOL_GLOBS BPF_TOOL_PATH OWN_IDS_FILE
+    LSM_DRAIN_TIMEOUT ENABLE_LINK_ROOT STAGE_ROOT FINISH_DIR ANSWER_TIMEOUT SELF_SCRIPT)
+NN_TEST_HARNESS=0
+if [[ $EUID -ne 0 ]]; then
+    NN_TEST_HARNESS=1
+else
+    for nn_v in "${NN_TEST_ENV[@]}"; do
+        if [[ -v $nn_v ]]; then
+            echo "${0##*/}: ignoring $nn_v from the environment (a test harness setting, never a real host's)" >&2
+            unset "$nn_v"
+        fi
+    done
+    unset nn_v
+fi
+# <<< test_only_env
 
 BIN_DIR=${BIN_DIR:-/usr/local/bin}
 UNIT_DIR=${UNIT_DIR:-/etc/systemd/system}
@@ -106,6 +136,8 @@ NN_SCRIPT_PATH=$SELF_SCRIPT
 NN_SCRIPT_ENV=(BIN_DIR UNIT_DIR DROPIN_ROOT ETC_DIR STATE_DIR RUN_DIR BPFFS_ROOT JOURNALD_NS_RUNTIME
     UPGRADE_TXN_ROOT LSM_DRAIN_TIMEOUT OWN_IDS_FILE FINISH_DIR ANSWER_TIMEOUT SELF_SCRIPT ADMIN_SOCKET
     ADMIN_SOCKET_WAIT PROC_ROOT ENABLE_LINK_ROOT)
+# (a real host's run again keeps its layout only: test_only_env above)
+(( ${NN_TEST_HARNESS:-1} )) || NN_SCRIPT_ENV=("${NN_HOST_ENV[@]}")
 NN_REEXEC_ARGS=(--yes)
 for arg in "$@"; do
     if (( expect_key )); then GRANT_KEY=$arg; expect_key=0; continue; fi
@@ -173,8 +205,11 @@ legacy_trusted_installer_grant() {
 # >>> tree_window (the same text in install.sh and uninstall.sh; xtask/tests/install_scripts.rs keeps them equal)
 # Lot 2.4a: the trusted-installer window is a window per process tree (lot
 # 2.3b; the design: https://github.com/northnarrow/northnarrow-new/blob/main/docs/design/ANTITAMPER_TRUST_MODEL.md,
-# "Trusted-installer window per process tree"). The installed nn-admin's own help says which window its
-# agent gives:
+# "Trusted-installer window per process tree"). The RUNNING agent says which
+# window it gives (its pin root holds the window's member map,
+# TREE_MEMBERS, or provably not: v0.1.1-alpha's); the installed nn-admin's
+# own help only chooses the verbs, and a help that fails or cannot be read
+# stops the run (the fix round of #658: never the host-wide window instead):
 #   - inside `nn-admin window-run` (NN_WINDOW_GENERATION set when this script
 #     started): that window is this script's; no grant of its own;
 #   - `installer-window` known: the window for this script's tree —
@@ -183,10 +218,16 @@ legacy_trusted_installer_grant() {
 #     copy, and otherwise (a release tarball, a source tree: no package
 #     vouches for the script) this script runs again under `nn-admin
 #     window-run`, its own settings passed on;
-#   - an older nn-admin (an upgrade from v0.1.1-alpha: the old agent knows
-#     only the host-wide grant): the deprecated host-wide window, said on one
-#     line.
-# The path is recorded in the system log (auth.notice). In a window per
+#   - a running agent that provably predates it (an upgrade from
+#     v0.1.1-alpha: it knows only the host-wide grant): the deprecated
+#     host-wide window, said on one line (the old agent signs its grant).
+# The path is recorded in the system log (auth.notice). A window
+# `--for-package` is the package manager's whole process tree (the later
+# scriptlets of other packages in the same transaction too): this run closes
+# it when its work ends, on every exit path (close_package_window).
+# NN_ACCEPT_FOREIGN="<sha256> ..." accepts, by their digests, the hook or
+# loader files no package vouches for that the window's pre-grant check
+# refuses (each one named here and in the agent's signed record). In a window per
 # tree the units stop through `nn-admin window-stop` (PID 1's signals stay
 # refused) and each enablement link PID 1 removes needs a lease, armed by
 # the running agent (`nn-admin window-lease`, just before `systemctl
@@ -198,12 +239,33 @@ NN_WINDOW_INHERITED=0
 [[ ${NN_WINDOW_GENERATION:-} =~ ^[0-9]+$ ]] && NN_WINDOW_INHERITED=1
 WINDOW_PATH=""
 WINDOW_PATH_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ENABLE_LINK_ROOT=${ENABLE_LINK_ROOT:-/etc/systemd/system}
-# whether the installed nn-admin lists <verb> among its commands
+# the installed nn-admin's own command list, read whole: one that fails, is
+# empty or names no trusted-installer-grant (every release's) stops the run
+nn_admin_help() {
+    local help rc=0
+    help=$("$BIN_DIR/nn-admin" --help 2>/dev/null) || rc=$?
+    if (( rc != 0 )) || [[ $help != *$'\n'"  trusted-installer-grant "* ]]; then
+        echo "$NN_SELF: $BIN_DIR/nn-admin --help failed (exit $rc) or printed no command list this script can read:" >&2
+        echo "$NN_SELF: which window its agent gives cannot be told — no window (never the host-wide one instead)." >&2
+        echo "$NN_SELF: Check that $BIN_DIR/nn-admin is the installed release's (nn-admin --version), then run again." >&2
+        return 1
+    fi
+}
+# whether the installed nn-admin has <verb> (its own help answers: a verb a
+# later release hides from the list still does)
 nn_admin_knows() {   # <verb>
-    local help
-    help=$("$BIN_DIR/nn-admin" --help 2>/dev/null || true)
-    [[ $help == *$'\n'"  $1 "* ]]
+    "$BIN_DIR/nn-admin" "$1" --help >/dev/null 2>&1
+}
+# whether the RUNNING agent gives the window per process tree: 0 yes (its
+# pin root holds TREE_MEMBERS), 1 provably not (its pin root is there,
+# readable and not empty, without it: v0.1.1-alpha), 2 it cannot be told
+agent_tree_window() {
+    local -a pins=()
+    [[ -e "$BPFFS_ROOT/TREE_MEMBERS" ]] && return 0
+    [[ -d "$BPFFS_ROOT" && -r "$BPFFS_ROOT" ]] || return 2
+    mapfile -t pins < <(ls -A -- "$BPFFS_ROOT" 2>/dev/null)
+    (( ${#pins[@]} )) || return 2
+    return 1
 }
 under_our_scriptlet() {
     [[ ${DPKG_MAINTSCRIPT_PACKAGE:-} == northnarrow || ${RPM_PACKAGE_NAME:-} == northnarrow ]]
@@ -234,6 +296,10 @@ GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM"
 dangerous_env_var() {
     local -a vars=()
     local v n p bytes=0
+    # a bash that cannot split the environment (mapfile -d, 4.4) fails closed
+    if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
+        echo "an environment this bash ($BASH_VERSION) cannot read"; return 0
+    fi
     mapfile -d '' vars < <(env -0)
     (( ${#vars[@]} > 128 )) && { echo "more than 128 variables"; return 0; }
     for v in "${vars[@]}"; do
@@ -259,7 +325,7 @@ nn_kept_env() {
     for v in HOME USER LOGNAME TERM LANG LANGUAGE TZ NO_COLOR NN_GRANT_KEY DEBIAN_FRONTEND DEBIAN_PRIORITY \
              DEBCONF_NONINTERACTIVE_SEEN http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY \
              DPKG_MAINTSCRIPT_PACKAGE DPKG_MAINTSCRIPT_NAME DPKG_MAINTSCRIPT_ARCH DPKG_RUNNING_VERSION \
-             RPM_PACKAGE_NAME RPM_PACKAGE_VERSION RPM_PACKAGE_RELEASE RPM_ARCH \
+             RPM_PACKAGE_NAME RPM_PACKAGE_VERSION RPM_PACKAGE_RELEASE RPM_ARCH NN_ACCEPT_FOREIGN \
              ${NN_SCRIPT_ENV[@]+"${NN_SCRIPT_ENV[@]}"}; do
         [[ -v $v ]] && NN_KEPT+=("$v=${!v}")
     done
@@ -268,11 +334,34 @@ nn_kept_env() {
     done
     return 0
 }
+# NN_ACCEPT_FOREIGN's digests as the window's --accept-foreign options
+# (NN_ACCEPT), each one named; 1: one is not a SHA-256
+nn_accept_foreign() {
+    local d
+    NN_ACCEPT=()
+    for d in ${NN_ACCEPT_FOREIGN:-}; do
+        if [[ ! $d =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "$NN_SELF: NN_ACCEPT_FOREIGN: '$d' is not a SHA-256 (64 hex characters): no window" >&2
+            return 1
+        fi
+        NN_ACCEPT+=(--accept-foreign "$d")
+        echo "$NN_SELF: accepting the foreign file with sha256 $d (NN_ACCEPT_FOREIGN; named in the window's signed record)"
+    done
+}
 # Run this script again (never returns): its upgrade transaction's copies
 # and the agent started for the window handed on, the settings kept.
+# (Under window-run the kept settings follow its command as `env`
+# arguments, after window-run rebuilt the environment: they skip its own
+# sanitising — a TZ with `..` passes. They are this run's own, the
+# operator's; a real host keeps only its layout: test_only_env.)
 nn_reexec() {   # <command and its options, before this script's own run>...
     nn_kept_env
-    NN_KEPT+=("NN_STARTED_FOR_WINDOW=${STARTED_FOR_WINDOW:-0}")
+    # the agent started for the window, by its main pid (0: none)
+    if (( ${STARTED_FOR_WINDOW:-0} )); then
+        NN_KEPT+=("NN_STARTED_FOR_WINDOW=$(systemctl show -p MainPID --value northnarrow-agent.service 2>/dev/null || echo 0)")
+    else
+        NN_KEPT+=("NN_STARTED_FOR_WINDOW=0")
+    fi
     if (( ${TXN:-0} )); then
         trap - EXIT INT TERM HUP
         rm -rf "$TXN_DIR"
@@ -297,12 +386,29 @@ nn_record_window() {   # <path> <detail>
     WINDOW_PATH=$1
     logger -p auth.notice -t northnarrow-install -- "$NN_SELF: trusted-installer window: $1 ($2)" 2>/dev/null || true
 }
-# The window for this script's tree, or the host-wide one with an older
-# nn-admin. 0: open (WINDOW_PATH says which), 1: refused. With
-# NN_REEXEC_OK=1 a script no package vouches for runs again under
-# window-run (never returns then).
+# What to do about a refused window (its exit status, the agent's reason)
+nn_window_refused_advice() {   # <exit status> <the refusal's text>
+    case "$1:$2" in
+        7:*|*[Rr]ole*)
+            echo "$NN_SELF: the key needs the trusted-installer role on its admin.pub line (docs/operator/COMBAT_RECOVERY.md section 1.1)." >&2 ;;
+        2:*|*[Ss]ignature*)
+            echo "$NN_SELF: the key is not one of this agent's admin keys (admin.pub): use the operator's trusted-installer key." >&2 ;;
+        *"package transaction is running"*)
+            echo "$NN_SELF: another package transaction holds the package manager's lock: wait for it to end, then run again." >&2 ;;
+        *"foreign code before the window"*)
+            echo "$NN_SELF: a hook or loader file no package vouches for (named above): check it, then run again with" >&2
+            echo "$NN_SELF:   NN_ACCEPT_FOREIGN=\"<its sha256> ...\" (docs/operator/INSTALL_UPGRADE_UNINSTALL.md)." >&2 ;;
+        *)
+            echo "$NN_SELF: the agent's reason is above; docs/operator/INSTALL_UPGRADE_UNINSTALL.md (\"The window per process" >&2
+            echo "$NN_SELF: tree\") says what each refusal needs." >&2 ;;
+    esac
+}
+# The window for this script's tree, or the host-wide one from a running
+# agent that provably predates it. 0: open (WINDOW_PATH says which), 1:
+# refused or not told. With NN_REEXEC_OK=1 a script no package vouches for
+# runs again under window-run (never returns then).
 open_trusted_installer_window() {
-    local key=$1 out gen
+    local key=$1 out gen rc=0 at=0 v
     local -a root=()
     if (( NN_WINDOW_INHERITED )) && [[ -z $WINDOW_PATH ]]; then
         echo "$NN_SELF: inside the trusted-installer window $NN_WINDOW_GENERATION (nn-admin window-run): no grant of its own"
@@ -315,12 +421,28 @@ open_trusted_installer_window() {
         echo "$NN_SELF: through its socket. Start it (systemctl start northnarrow-agent) and re-run." >&2
         return 1
     fi
-    if ! nn_admin_knows installer-window; then
-        echo "$NN_SELF: the installed nn-admin predates the window per process tree: using its deprecated host-wide window"
-        legacy_trusted_installer_grant "$key" || return 1
-        nn_record_window host-wide "the installed nn-admin knows no installer-window"
-        return 0
-    fi
+    nn_admin_help || return 1
+    agent_tree_window || at=$?
+    case $at in
+        0) ;;
+        1)
+            echo "$NN_SELF: the running agent predates the window per process tree: using its deprecated host-wide window (its pin root has no TREE_MEMBERS)"
+            legacy_trusted_installer_grant "$key" || return 1
+            nn_record_window host-wide "the running agent has no window per process tree"
+            return 0 ;;
+        *)
+            echo "$NN_SELF: whether the running agent gives the window per process tree cannot be told ($BPFFS_ROOT is" >&2
+            echo "$NN_SELF: missing, unreadable or empty): no window (never the host-wide one instead)." >&2
+            return 1 ;;
+    esac
+    for v in installer-window window-run window-stop window-lease; do
+        if ! nn_admin_knows "$v"; then
+            echo "$NN_SELF: the running agent gives the window per process tree, but $BIN_DIR/nn-admin has no $v" >&2
+            echo "$NN_SELF: (an older nn-admin beside a newer agent): no window — install the release's nn-admin, then run again." >&2
+            return 1
+        fi
+    done
+    nn_accept_foreign || return 1
     if under_our_scriptlet; then
         root=(--for-package)
     elif script_is_packaged; then
@@ -334,7 +456,7 @@ open_trusted_installer_window() {
             return 1
         fi
         echo "$NN_SELF: running again under nn-admin window-run (this copy of $NN_SELF is not the package's)"
-        nn_reexec "$BIN_DIR/nn-admin" window-run --key "$key" --window-secs 600 -- /usr/bin/env NN_WINDOW_RUN_AGAIN=1
+        nn_reexec "$BIN_DIR/nn-admin" window-run --key "$key" --window-secs 600 ${NN_ACCEPT[@]+"${NN_ACCEPT[@]}"} -- /usr/bin/env NN_WINDOW_RUN_AGAIN=1
     else
         echo "$NN_SELF: this copy of $NN_SELF is not the package's: run it under" >&2
         echo "$NN_SELF:   $BIN_DIR/nn-admin window-run --key $key -- bash $NN_SCRIPT_PATH ..." >&2
@@ -342,21 +464,54 @@ open_trusted_installer_window() {
     fi
     clean_env_before_grant || return 1
     echo "$NN_SELF: opening the trusted-installer window for this script's process tree (${root[0]}) with $key"
-    out=$(mktemp)
-    if ! "$BIN_DIR/nn-admin" installer-window --key "$key" --window-secs 600 "${root[@]}" > "$out"; then
-        rm -f "$out"
-        echo "$NN_SELF: the window was REFUSED (its reason above) — the key needs the trusted-installer role on" >&2
-        echo "$NN_SELF: its admin.pub line (docs/operator/COMBAT_RECOVERY.md section 1.1)." >&2
+    # (stdout and stderr read whole: no temporary file)
+    out=$("$BIN_DIR/nn-admin" installer-window --key "$key" --window-secs 600 "${root[@]}" ${NN_ACCEPT[@]+"${NN_ACCEPT[@]}"} 2>&1) || rc=$?
+    if (( rc != 0 )); then
+        printf '%s\n' "$out" >&2
+        echo "$NN_SELF: the window was REFUSED (exit $rc)." >&2
+        nn_window_refused_advice "$rc" "$out"
         return 1
     fi
-    gen=$(sed -n 's/^NN_WINDOW_GENERATION=\([0-9][0-9]*\)$/\1/p' "$out" | tail -1)
-    rm -f "$out"
+    gen=$(sed -n 's/^NN_WINDOW_GENERATION=\([0-9][0-9]*\)$/\1/p' <<< "$out" | tail -1)
+    grep -v '^NN_WINDOW_GENERATION=' <<< "$out" || true
     if [[ -z $gen ]]; then
         echo "$NN_SELF: nn-admin installer-window printed no window number" >&2
         return 1
     fi
     export NN_WINDOW_GENERATION=$gen
-    nn_record_window tree "installer-window ${root[0]}, window $gen"
+    nn_record_window tree "installer-window ${root[0]}, window $gen${NN_ACCEPT_FOREIGN:+, accepted foreign: $NN_ACCEPT_FOREIGN}"
+    if [[ ${root[0]} == --for-package ]]; then
+        NN_PKG_WINDOW=1
+        trap nn_package_window_exit EXIT
+    fi
+}
+# The fix round of #658 (item 3): this run's window --for-package closed
+# when its work ends, on every exit path — gone with the agent's controlled
+# stop (the window's maps go with its pins), else through the agent's
+# controlled restart (its next start closes any window; the members keep
+# it until then, a few seconds). Said, and recorded in the system log.
+NN_PKG_WINDOW=0
+close_package_window() {
+    local out rc=0
+    (( NN_PKG_WINDOW )) || return 0
+    NN_PKG_WINDOW=0
+    nn_unit_has_procs northnarrow-agent || return 0
+    out=$("$BIN_DIR/nn-admin" window-stop --restart 2>&1) || rc=$?
+    if (( rc == 0 )); then
+        echo "$NN_SELF: the package window $NN_WINDOW_GENERATION is closed: the agent restarts (its controlled restart)"
+        logger -p auth.notice -t northnarrow-install -- "$NN_SELF: trusted-installer window $NN_WINDOW_GENERATION closed at the scriptlet's end (controlled restart)" 2>/dev/null || true
+    elif [[ $out == *"is not open"* ]]; then
+        echo "$NN_SELF: the package window $NN_WINDOW_GENERATION is already closed"
+    else
+        printf '%s\n' "$out" >&2
+        echo "$NN_SELF: WARNING: the package window $NN_WINDOW_GENERATION could not be closed: it ends with the package manager's run or at its deadline (600 s)" >&2
+        logger -p auth.warning -t northnarrow-install -- "$NN_SELF: trusted-installer window $NN_WINDOW_GENERATION NOT closed at the scriptlet's end" 2>/dev/null || true
+    fi
+}
+nn_package_window_exit() {
+    local rc=$?
+    close_package_window
+    exit "$rc"
 }
 # Both units down for the window: in a window per tree the agent's own
 # controlled stop (both roles stand down), else systemd's signals.
@@ -378,18 +533,61 @@ stop_nn_units() {
             done ;;
     esac
 }
+# The enablement links `systemctl disable <unit>` removes, as PID 1 itself
+# knows the unit, one per line: the units that want or require it
+# (WantedBy=, RequiredBy=: its [Install] links in their .wants/.requires
+# directories) and its other names (an Alias=), each one a link in
+# ENABLE_LINK_ROOT. Never a glob, and never systemd's `--dry-run disable`:
+# the lab round of the fix round of #658 found that systemd 255's dry run
+# is no dry run — client side it removes the links, and PID 1's own is
+# refused by the live hooks.
+ENABLE_LINK_ROOT=${ENABLE_LINK_ROOT:-/etc/systemd/system}
+nn_unit_links() {   # <unit>
+    local l t
+    {
+        for t in $(systemctl show -p WantedBy --value "$1.service" 2>/dev/null); do
+            l=$ENABLE_LINK_ROOT/$t.wants/$1.service
+            [[ -L $l ]] && printf '%s\n' "$l"
+        done
+        for t in $(systemctl show -p RequiredBy --value "$1.service" 2>/dev/null); do
+            l=$ENABLE_LINK_ROOT/$t.requires/$1.service
+            [[ -L $l ]] && printf '%s\n' "$l"
+        done
+        for t in $(systemctl show -p Names --value "$1.service" 2>/dev/null); do
+            l=$ENABLE_LINK_ROOT/$t
+            [[ $t != "$1.service" && -L $l ]] && printf '%s\n' "$l"
+        done
+        return 0
+    } | sort -u
+}
 # `systemctl disable <unit>`: in a window per tree, each of its enablement
-# links leased first (the running agent arms the lease; void after 5 s)
+# links leased first (the running agent arms the lease for the asking
+# member; void after 5 s; with no agent running there is none to ask). 1:
+# the unit is still enabled — no lease, or the disable did not take —
+# said; a unit with no lease is never disabled.
 disable_nn_unit() {   # <unit>
     local u=$1 l
-    if [[ $WINDOW_PATH == tree || $WINDOW_PATH == inherited ]]; then
-        for l in "$ENABLE_LINK_ROOT"/*.wants/"$u.service" "$ENABLE_LINK_ROOT"/*.requires/"$u.service"; do
-            [[ -L $l ]] || continue
-            "$BIN_DIR/nn-admin" window-lease --link "$l" >/dev/null ||
-                echo "$NN_SELF: WARNING: no lease for $l: its removal may be refused" >&2
+    local -a links=()
+    if [[ $WINDOW_PATH == tree || $WINDOW_PATH == inherited ]] &&
+        systemctl is-active --quiet northnarrow-agent.service &&
+        systemctl is-enabled --quiet "$u.service" 2>/dev/null; then
+        mapfile -t links < <(nn_unit_links "$u")
+        if (( ! ${#links[@]} )); then
+            echo "$NN_SELF: systemd names no enablement link of $u.service to lease (systemctl show -p WantedBy,RequiredBy,Names): left enabled" >&2
+            return 1
+        fi
+        for l in "${links[@]}"; do
+            if ! "$BIN_DIR/nn-admin" window-lease --link "$l" >/dev/null; then
+                echo "$NN_SELF: no lease for $l (the agent's reason above): $u.service left enabled" >&2
+                return 1
+            fi
         done
     fi
     systemctl disable "$u.service" 2>/dev/null || true
+    if systemctl is-enabled --quiet "$u.service" 2>/dev/null; then
+        echo "$NN_SELF: $u.service is still enabled after its disable" >&2
+        return 1
+    fi
 }
 # <<< tree_window
 
@@ -464,13 +662,16 @@ finish_at_boot() {   # <why>
     echo "uninstall.sh: the agent is WEDGED ($1): its trusted-installer window cannot open, and its hooks" >&2
     echo "uninstall.sh: refuse its stop until the next boot. Disabling both units and finishing at the next boot." >&2
     for u in northnarrow-watchdog northnarrow-agent; do
-        disable_nn_unit "$u"
+        disable_nn_unit "$u" || true
         if systemctl is-enabled --quiet "$u.service" 2>/dev/null; then
             echo "uninstall.sh: $u.service could not be disabled. Reboot with systemd.mask=$u.service on the kernel" >&2
             echo "uninstall.sh: command line (both units), then run this script again. Nothing else was changed." >&2
             exit 1
         fi
     done
+    # (the fix round of #658: a real host's at-boot run takes the defaults)
+    local test_env=""
+    (( ! ${NN_TEST_HARNESS:-1} )) || test_env=" DROPIN_ROOT=$DROPIN_ROOT ETC_DIR=$ETC_DIR STATE_DIR=$STATE_DIR RUN_DIR=$RUN_DIR BPFFS_ROOT=$BPFFS_ROOT FINISH_DIR=$FINISH_DIR"
     install -d -m 0700 "$FINISH_DIR"
     install -m 0700 "$SELF_SCRIPT" "$FINISH_DIR/uninstall.sh"
     cat > "$UNIT_DIR/$FINISH_UNIT" <<EOT
@@ -482,7 +683,7 @@ ConditionPathExists=$FINISH_DIR/uninstall.sh
 
 [Service]
 Type=oneshot
-Environment=BIN_DIR=$BIN_DIR UNIT_DIR=$UNIT_DIR DROPIN_ROOT=$DROPIN_ROOT ETC_DIR=$ETC_DIR STATE_DIR=$STATE_DIR RUN_DIR=$RUN_DIR BPFFS_ROOT=$BPFFS_ROOT FINISH_DIR=$FINISH_DIR
+Environment=BIN_DIR=$BIN_DIR UNIT_DIR=$UNIT_DIR${test_env}
 ExecStart=/bin/bash $FINISH_DIR/uninstall.sh ${args[*]}
 
 [Install]
@@ -682,14 +883,60 @@ fi
 # link leased, then stopped by the agent's controlled stop (both roles stand
 # down); a stop that does not happen enables them again (an enable is never
 # refused): nothing is left half-done.
+# The fix round of #658 (item 5): until the stop is done, any exit (a
+# failure, a signal) enables again what this run disabled, read back; a
+# run killed in between leaves the units running but not enabled, which
+# the next run reports and finishes (below).
 DISABLED=0
-if [[ $WINDOW_PATH == tree || $WINDOW_PATH == inherited ]]; then
-    was_enabled=()
+STOPPED=0
+was_enabled=()
+enable_again() {
+    local u left=()
+    (( ${#was_enabled[@]} )) || return 0
+    systemctl enable "${was_enabled[@]}" >/dev/null 2>&1 || true
+    for u in "${was_enabled[@]}"; do
+        systemctl is-enabled --quiet "$u" 2>/dev/null || left+=("$u")
+    done
+    if (( ${#left[@]} )); then
+        echo "uninstall.sh: ${left[*]} could NOT be enabled again: the next boot starts no agent — run" >&2
+        echo "uninstall.sh:   systemctl enable northnarrow-agent northnarrow-watchdog" >&2
+        return 1
+    fi
+    echo "uninstall.sh: ${was_enabled[*]} enabled again." >&2
+}
+uninstall_on_exit() {
+    local rc=$?
+    trap - EXIT
+    if (( DISABLED && ! STOPPED )); then enable_again || true; fi
+    close_package_window
+    exit "$rc"
+}
+for u in northnarrow-watchdog northnarrow-agent; do
+    if nn_unit_has_procs "$u" && systemctl list-unit-files "$u.service" >/dev/null 2>&1 &&
+        ! systemctl is-enabled --quiet "$u.service" 2>/dev/null; then
+        echo "uninstall.sh: $u runs but is not enabled (an interrupted removal, or a manual disable): this run finishes the removal" >&2
+    fi
+done
+if [[ $WINDOW_PATH == tree || $WINDOW_PATH == inherited ]] &&
+    ! nn_unit_has_procs northnarrow-agent && ! nn_unit_has_procs northnarrow-watchdog; then
+    # the review of #658 (P3-3): nothing runs (the package's pre-removal
+    # hook stopped both): no lease nor stop to ask a stopped agent
+    log "northnarrow-agent and northnarrow-watchdog are not running: no controlled stop to ask"
+    STOPPED=1
+elif [[ $WINDOW_PATH == tree || $WINDOW_PATH == inherited ]]; then
+    trap uninstall_on_exit EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    trap 'exit 129' HUP
     for u in northnarrow-watchdog northnarrow-agent; do
         if systemctl list-unit-files "$u.service" >/dev/null 2>&1; then
             systemctl is-enabled --quiet "$u.service" 2>/dev/null && was_enabled+=("$u.service")
             log "disabling $u"
-            disable_nn_unit "$u"
+            DISABLED=1
+            if ! disable_nn_unit "$u"; then
+                echo "uninstall.sh: nothing was stopped or removed; the units keep running." >&2
+                exit 1
+            fi
         fi
     done
     DISABLED=1
@@ -715,20 +962,21 @@ if (( ${#still[@]} )); then
     echo "uninstall.sh: still running: ${still[*]} — the anti-tamper refuses their stop outside a trusted-installer" >&2
     echo "uninstall.sh: window (external audit EBPF-001)." >&2
     if (( ! PACKAGE )); then
-        if (( DISABLED )) && (( ${#was_enabled[@]} )); then
-            systemctl enable "${was_enabled[@]}" 2>/dev/null || true
-            echo "uninstall.sh: ${was_enabled[*]} enabled again." >&2
+        if (( DISABLED )); then
+            STOPPED=1
+            enable_again || true
         fi
         echo "uninstall.sh: nothing was disabled or removed. Re-run with --grant-key <admin key carrying the" >&2
         echo "uninstall.sh: trusted-installer role>." >&2
         exit 1
     fi
 fi
+STOPPED=1
 if (( ! DISABLED )); then
     for u in northnarrow-watchdog northnarrow-agent; do
         if systemctl list-unit-files "$u.service" >/dev/null 2>&1; then
             log "disabling $u"
-            disable_nn_unit "$u"
+            disable_nn_unit "$u" || echo "uninstall.sh: WARNING: $u.service stays enabled (above); it is stopped" >&2
         fi
     done
 fi

@@ -38,9 +38,28 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   their pins are gone. The rpm hooks name their package to install.sh (rpm
   4.16 gives scriptlets no `RPM_*` variable); the tree's agent is staged on
   a file system that allows exec (Ubuntu's `/run` is noexec); the
-  uninstall removes the tracker's pins before the pin root. Known limit:
-  under `apt-get` the agent still refuses the package window (apt holds
-  dpkg's lock above it): `dpkg` or `nn-admin window-run -- apt-get …`.
+  uninstall removes the tracker's pins before the pin root. The review's
+  fix round (#658): under `apt-get`, `apt` and `aptitude` the agent lets
+  through the front end holding dpkg's front-end lock above the window's
+  dpkg — its own parent, a packaged front end, `DPKG_FRONTEND_LOCKED` set,
+  pinned by its pidfd and untraced — named in the signed open record, so
+  `NN_GRANT_KEY=… apt-get install|upgrade|remove` works; any other holder
+  is still refused ("wait for it to end"). The scripts ask the RUNNING
+  agent (its pin root) which window it gives and stop, never falling back
+  to the host-wide window, when that or the installed `nn-admin --help`
+  cannot be read. The hooks' `--for-package` window is closed at the end
+  of our scriptlet (the agent's controlled restart when it still runs).
+  `NN_ACCEPT_FOREIGN="<sha256> …"` passes `--accept-foreign` to the
+  window from the scripts and the hooks. A refused lease keeps its unit
+  enabled and fails the run; each link systemd names for the unit is
+  leased; between the disable and the stop any exit enables the units
+  again; the hooks start again the units they stopped when they fail
+  afterwards (rpm has no abort hook), and the pre-removal hook keeps the
+  restart list until the pins are gone. The staged agent must have the
+  digest of the verified `MANIFEST.sha256`, an agent that prints no
+  version stops the run, the rollback never asks a window with an empty
+  key, and the scripts' test settings are ignored on a real host. A
+  refusal names what to do for its reason.
 - Lot M10 (external-audit quick wins): `NN_ALLOW_UNVERIFIED_BINARY=1`, the
   development override of the boot manifest check, is honoured only by a
   build with the cargo feature `dev-unverified` (off by default, named

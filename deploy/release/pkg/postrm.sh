@@ -14,7 +14,7 @@ NN_UNINSTALL_SH
     rm -f "$script"
     return "$rc"
 }
-# >>> restart_stopped (the same text in postinst.sh and postrm.sh; a test keeps them equal)
+# >>> restart_stopped (the same text in every package hook; a test keeps them equal)
 # A failed package operation started again the units the pre-unpack hook
 # stopped (their names in the restart list), agent first. External audit
 # DEP-010 (NN-AUD-382): each start was `|| true`, so a unit that did not

@@ -15576,3 +15576,38 @@ no level changed.
     the uninstall, no `RPM_*` variable under rpm), fixed with a named test
     each.
   - Host: the full gates, all green.
+  - The review's fix round (#658). Agent side (`package_lock.rs`): the apt
+    front end that holds dpkg's front-end lock above the window's dpkg is
+    let through when it is that dpkg's own parent (pinned by its pidfd), a
+    packaged apt front end, untraced, unfiltered, in the initial
+    namespaces, with `DPKG_FRONTEND_LOCKED` in dpkg's environment, and
+    still the holder once read; it is named in the signed open record and
+    is not a member; any other holder is still refused, with what to do.
+    Scripts: the running agent (its pin root's `TREE_MEMBERS`) decides
+    between the window per tree and the old agent's host-wide one, and a
+    run that cannot tell stops; the hooks' `--for-package` window is
+    closed at the end of our scriptlet; `NN_ACCEPT_FOREIGN`; leases of the
+    links PID 1 names (`systemctl show`: the lab found systemd's `--dry-run
+    disable` is no dry run — PID 1's is refused by the live hooks, and
+    client side, measured on systemd 255, it removes the links); fail-safe
+    prerm and uninstall order; the staged agent checked against the
+    verified manifest; the test settings ignored on a real host.
+    - Lab, as measured (2026-11-29, our own guests, the branch packed on
+      the guest; the published `0.1.1~alpha-1` packages, `SHA256SUMS`
+      signature checked):
+
+      | case | Ubuntu 24.04, 6.8 (`.deb`, systemd 255) | AlmaLinux 9.9, 5.14 (`.rpm`, systemd 252) |
+      |---|---|---|
+      | `uninstall.sh --purge --grant-key` (source tree) | runs again under `window-run`, the links PID 1 names leased, rc 0, nothing left | the same |
+      | v0.1.1-alpha's agent | its pin root has no `TREE_MEMBERS` (113 pins) | the same |
+      | `0.1.1~alpha-1` → branch (`NN_GRANT_KEY apt-get` / `dnf`) | the old agent's host-wide window, the deprecated line | the same |
+      | `NN_GRANT_KEY apt-get install --reinstall` | `--for-package`, the apt front end named in the signed open record | — |
+      | `NN_GRANT_KEY apt-get upgrade`: northnarrow + two other packages, one needing ours | rc 0, the three upgraded, `dpkg --audit` empty; the other package's configure step writing into `/etc/northnarrow` refused and recorded (`NN-L-AT-001`, High): not a member | `dnf install` of ours and such a package: the same |
+      | an unrelated holder of dpkg's front-end lock (`python3`, `DPKG_FRONTEND_LOCKED` set) running `dpkg -i` | refused, signed; the package left configured | — |
+      | a dnf plugin no package vouches for | — | refused, named with its SHA-256 and the `NN_ACCEPT_FOREIGN` advice; with `NN_ACCEPT_FOREIGN=<it>` accepted, named in the reply and the signed record |
+      | cold boot after the packages | both units, 152 pins, the same 30 s later | the same |
+      | `apt-get remove` without the key | refused; the agent keeps running, the package stays configured | — |
+      | removal with the key (`apt-get remove` / `dnf remove`), then purge | `--for-package`, pins and hooks gone, nothing left | the same |
+
+      Every new-to-new run used a window per tree (audit chain verified),
+      never the host-wide one; `systemctl --failed` stayed empty.

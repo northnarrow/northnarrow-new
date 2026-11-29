@@ -504,9 +504,10 @@ user-writable path, R009's match. What the running agent does with them:
 
 #### The window per process tree (lot 2.4a)
 
-With an installed nn-admin
-that lists `installer-window` (every release after v0.1.1-alpha) the
-scripts never ask for the host-wide window: the window lifts the
+With a running agent that gives the window per process tree (every
+release after v0.1.1-alpha; the scripts read it from the agent's pin root,
+the installed nn-admin's help only names the verbs) the scripts never ask
+for the host-wide window: the window lifts the
 protections for the script's own process tree only, and PID 1 gets
 nothing from it. Which window, by who runs the script:
 
@@ -516,14 +517,22 @@ nothing from it. Which window, by who runs the script:
 | the package's own copy run by hand (`/usr/share/northnarrow/deploy/*.sh`) | `nn-admin installer-window --script <its path>` |
 | a release tarball's or a source tree's copy (no package vouches for it) | the script runs itself again under `nn-admin window-run --key <key> -- …`, its settings handed on, before anything is stopped |
 | already inside `nn-admin window-run` (`NN_WINDOW_GENERATION` set) | that window: the script asks none of its own |
-| an installed nn-admin older than the window per tree (an upgrade **from** v0.1.1-alpha) | its deprecated host-wide grant, said on one line |
+| a running agent that provably predates the window per tree (an upgrade **from** v0.1.1-alpha: its pin root has no `TREE_MEMBERS`) | its deprecated host-wide grant, said on one line (the old agent signs it) |
+| which window the running agent gives cannot be told (`nn-admin --help` fails or is empty, the pin root cannot be read, a newer agent beside an older `nn-admin`) | none: the script stops and says why |
 
 The path taken is recorded in the system log (`auth.notice`, tag
 `northnarrow-install`). Inside a window per tree the units stop through
 `nn-admin window-stop`; `uninstall.sh` disables the units first, each
-enablement link leased just before its `systemctl disable` (`nn-admin
-window-lease`, armed by the running agent), then stops them — a stop the
-agent refuses enables them again. A rollback after the new agent started
+enablement link PID 1 itself names for the unit (`systemctl show -p
+WantedBy,RequiredBy,Names`: its `WantedBy=`, `RequiredBy=` and `Alias=`
+links; never systemd's `--dry-run disable`, which on systemd 255 removes
+the links) leased just
+before its `systemctl disable` (`nn-admin window-lease`, armed by the
+running agent for the asking member), then stops them. A lease the agent
+refuses keeps that unit enabled and fails the run before anything is
+stopped; a stop the agent refuses, a failure or a signal before the stop
+enables the units again (read back); a run that finds the units running
+but not enabled (one killed in between) says so and finishes the removal. A rollback after the new agent started
 takes it down inside a `window-run` of the new `nn-admin` (the first
 window was the replaced agent's). A root login shell's environment (RHEL's
 exported `BASH_FUNC_which%%`) would take every process of the window out
@@ -1960,15 +1969,55 @@ sudo nn-admin window-run --key /path/to/admin.key -- apt-get install ./northnarr
 ```
 
 With `NN_GRANT_KEY` the hooks ask the window for the package manager's
-process tree (`installer-window --for-package`, lot 2.4a); an installed
-v0.1.1-alpha knows only its host-wide window, which the hooks then ask
-for (said on one line). Known limit until the next lot: under `apt-get`
-(or `apt`) the agent refuses that window — apt holds dpkg's frontend lock
-above the window's root ("a package transaction is running … apt-get") —
-and the package stays as it was. Use `dpkg -i <file>` / `dpkg -r
-northnarrow` with `NN_GRANT_KEY`, or open the window around apt:
-`sudo nn-admin window-run --key <key> -- apt-get …`. `dnf` and `rpm` are
-not affected.
+process tree (`installer-window --for-package`, lot 2.4a); a running
+v0.1.1-alpha agent knows only its host-wide window, which the hooks then
+ask for (said on one line). Under `apt-get`, `apt` or `aptitude` the agent
+lets through the front end that holds dpkg's front-end lock above the
+window's root — only that dpkg's own parent, a packaged apt front end,
+with `DPKG_FRONTEND_LOCKED` set by apt, untraced (named in the window's
+signed open record; it is not a member): `NN_GRANT_KEY=… apt-get install
+| --reinstall | upgrade | remove | purge` works as on `dpkg`, `dnf` and
+`rpm`. Any other process holding a package lock (an `unattended-upgrade`
+or a PackageKit run in the background) refuses the window: wait for it to
+end, then run the command again.
+
+The hooks' window is the package manager's whole process tree, so the
+later scriptlets of other packages in the same transaction would be its
+members: our scriptlet closes it when its work ends, on every exit path —
+it goes with the agent's controlled stop on success, and a run that fails
+with the agent still running closes it through the agent's controlled
+restart (said, and recorded in the system log). `RPM_PACKAGE_NAME`, which
+the `.rpm` hooks export for the `install.sh` they run (rpm 4.16 sets no
+`RPM_*` variable), is a hint for the script's choice of window only; the
+agent admits the window by the signed grant, the package manager's
+packaged program as the root and only system shells between it and
+`nn-admin`, never by that variable.
+
+**A hook or loader file no package vouches for** (your own
+`DPkg::Post-Invoke` in `/etc/apt/apt.conf.d`, a configuration management
+hook) refuses the window, named with its SHA-256. Once you have checked
+the file, accept it by that digest for the run, through the hooks or the
+scripts alike:
+
+```sh
+sudo NN_GRANT_KEY=/path/to/admin.key NN_ACCEPT_FOREIGN="<sha256> <sha256>" apt-get install ./northnarrow_<ver>-<rel>_amd64.deb
+sudo NN_ACCEPT_FOREIGN="<sha256>" ./deploy/install.sh --upgrade --grant-key /path/to/admin.key
+```
+
+Each accepted digest is named on the terminal, in the system log and in
+the window's signed record (`accepted_foreign`); a value that is not a
+SHA-256 refuses the window. `nn-admin window-run --accept-foreign <sha256>`
+does the same around a command.
+
+**A refusal says what to do**: the key's role (`COMBAT_RECOVERY.md`
+section 1.1), another package transaction (wait for it), a foreign file
+(`NN_ACCEPT_FOREIGN`), or the agent's own reason. When a hook fails after
+it stopped the units, it starts them again itself (rpm runs no abort hook
+after `%pre`/`%preun`), and the pre-removal hook keeps the restart list
+until the agent's pins are confirmed gone. The scripts never fall back to
+the host-wide window when they cannot tell which window the running agent
+gives (an `nn-admin --help` that fails or is empty, a pin root they cannot
+read, a newer agent beside an older `nn-admin`): they stop and say so.
 
 This applies to unattended upgrades too: without the key they fail
 cleanly and leave the agent running. Neither an attacker nor an
@@ -2069,7 +2118,7 @@ one does when a NorthNarrow upgrade fails:
 | No usable `NN_GRANT_KEY` (the pre-unpack hook cannot stop the agent) | refused before any file changes; the previous version keeps running | the same (`%pre` fails, the package is not installed) |
 | The unpack fails (a file conflict, a full disk) | dpkg restores the previous files itself and its abort hooks start the stopped units again, failing loudly if one does not come back (DEP-010) | no rollback: check the units yourself (`systemctl is-active northnarrow-agent northnarrow-watchdog`) |
 | The new units do not pass the health check | **not restored**: the new files stay, the `postinst` fails, the package is half-configured; the units are as the failed start left them | **not restored**: the new package stays installed, the `%posttrans` fails |
-| Putting the previous version back | `sudo NN_GRANT_KEY=<key> dpkg -i northnarrow_<previous>_amd64.deb` (or `apt-get install northnarrow=<previous>` from a repository that has it) | `sudo NN_GRANT_KEY=<key> rpm -Uvh --oldpackage northnarrow-<previous>.x86_64.rpm`, or `dnf history undo` / `dnf downgrade northnarrow` when the previous package is still in a repository or dnf's cache |
+| Putting the previous version back | `sudo NN_GRANT_KEY=<key> dpkg -i northnarrow_<previous>_amd64.deb` (or `sudo NN_GRANT_KEY=<key> apt-get install northnarrow=<previous>` from a repository that has it) | `sudo NN_GRANT_KEY=<key> rpm -Uvh --oldpackage northnarrow-<previous>.x86_64.rpm`, or `dnf history undo` / `dnf downgrade northnarrow` when the previous package is still in a repository or dnf's cache |
 
 Keep the previous release's package until the upgraded host has passed its
 health check. The previous version's own scripts stop the failed one through
