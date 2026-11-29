@@ -133,6 +133,9 @@ pub fn is_known_dropin(path: &Path, content: &[u8]) -> bool {
 pub const WEAKENING_ENV: &[(&str, WeakensWith)] = &[
     ("NN_ANTI_TAMPER_ALLOW_DEGRADED", any_value),
     ("NN_BPF_DEFENSE_OBSERVE", is_one),
+    // Only a `dev-unverified` build honours it; a release build does
+    // not read it at all, and this entry is what records that someone set
+    // it (a signed `weakening_env`): keep it in every build.
     ("NN_ALLOW_UNVERIFIED_BINARY", is_one),
     ("NN_AUDIT_ALLOW_UNWRITABLE", any_value),
     (
@@ -144,8 +147,8 @@ pub const WEAKENING_ENV: &[(&str, WeakensWith)] = &[
     ("NN_OVERLAY_ALLOW_UNSIGNED", is_one),
     // NN_ADE_ALLOW_MOCK and NN_ADE_ENFORCE (the LLM advisor's mock backend
     // and its licence to act) left with the advisor in Wave 4, lab PR 214:
-    // nothing reads them, the agent names them in a WARN at start (the
-    // agent's `removed_settings`).
+    // nothing reads them; the agent ignores one, names it in a WARN and
+    // signs a High `removed_setting_env` (`removed_setting_env`).
     // External audit MAIN-004: the evidence logs' rotation caps; any
     // override changes how much evidence survives.
     (crate::chainlog::FIM_DRIFT_CAP_ENV, any_value),
@@ -367,6 +370,30 @@ pub fn weakening_env(vars: &[(String, String)]) -> Vec<Finding> {
         }
     }
     out
+}
+
+/// The kind of the signed record of a removed LLM-advisor variable found in
+/// the agent's environment (review of #652, P2): the variable is ignored
+/// and the agent starts; the record says someone still sets it.
+pub const REMOVED_SETTING_ENV_KIND: &str = "removed_setting_env";
+
+/// The variables of the removed LLM advisor (`NN_ADE_*`) in `vars`, by
+/// name (never the value), as [`REMOVED_SETTING_ENV_KIND`] findings.
+pub fn removed_setting_env(vars: &[(String, String)]) -> Vec<Finding> {
+    let mut names: Vec<&str> = vars
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .filter(|k| k.starts_with("NN_ADE_"))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+        .into_iter()
+        .map(|n| Finding {
+            kind: REMOVED_SETTING_ENV_KIND,
+            detail: n.to_string(),
+        })
+        .collect()
 }
 
 /// Lot 370 (F10-5): the weakening variables of `own` (this process's
@@ -1064,6 +1091,7 @@ fn high_kind(kind: &str) -> bool {
     matches!(
         kind,
         "own_dropin_weakening"
+            | REMOVED_SETTING_ENV_KIND
             | "mount_attrs_changed"
             | "mount_not_canonical"
             | "state_fs_read_only"
@@ -3236,6 +3264,9 @@ pub fn spawn<G: nn_core::config::overlay_auth::Vouch + 'static>(
     for f in weakening_env(&vars) {
         checker.report_once(f, true);
     }
+    for f in removed_setting_env(&vars) {
+        checker.report_once(f, true);
+    }
     let args = lossy_args(std::env::args_os());
     for f in weakening_flags(&args) {
         checker.report_once(f, true);
@@ -4102,6 +4133,41 @@ mod tests {
                 "NN_BPF_DEFENSE_OBSERVE=1"
             ]
         );
+    }
+
+    /// Review of #652 (P2): a removed advisor variable is signed High, by
+    /// name only, and weakens nothing.
+    #[test]
+    fn a_removed_advisor_variable_is_signed_high_by_name() {
+        let vars = vec![
+            ("NN_ADE_ALLOW_MOCK".to_string(), "1".to_string()),
+            ("NN_ADE_ENFORCE".to_string(), "secret-value".to_string()),
+            ("NN_DETECT_ONLY".to_string(), "0".to_string()),
+        ];
+        let f = removed_setting_env(&vars);
+        let details: Vec<&str> = f.iter().map(|f| f.detail.as_str()).collect();
+        assert_eq!(details, ["NN_ADE_ALLOW_MOCK", "NN_ADE_ENFORCE"]);
+        assert!(f.iter().all(|f| f.kind == REMOVED_SETTING_ENV_KIND));
+        assert!(high_kind(REMOVED_SETTING_ENV_KIND));
+        assert!(removed_setting_env(&[("NN_X".to_string(), "1".to_string())]).is_empty());
+        assert!(weakening_env(&vars).is_empty());
+    }
+
+    #[test]
+    fn a_removed_advisor_variable_is_signed_once_with_severity_high() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut c, path) = checker_with_log(dir.path());
+        for f in removed_setting_env(&[("NN_ADE_ALLOW_MOCK".to_string(), "1".to_string())]) {
+            c.report_once(f.clone(), true);
+            c.report_once(f, true);
+        }
+        assert_eq!(
+            audit_ops(&path),
+            vec![(AUDIT_OP.to_string(), REMOVED_SETTING_ENV_KIND.to_string())]
+        );
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert!(log.contains("NN_ADE_ALLOW_MOCK"), "named");
+        assert!(log.contains("\"high\""), "severity high");
     }
 
     #[test]
