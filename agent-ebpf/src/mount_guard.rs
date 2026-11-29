@@ -668,6 +668,79 @@ unsafe fn target_of(o: &Offs, real: *const u8) -> Option<(u8, u8)> {
     target_reach(&Kernel(o), real)
 }
 
+/// The fix round of #654 (P1-1): the propagation objects as
+/// [`Kernel`] reads them, with PID 1's mount namespace the only guarded
+/// one — the members' (the admission requires PID 1's mount namespace of
+/// every process on a window's line) — for the freeze's mount judgement
+/// ([`tree_mount_reaches_members`]). No group is taken as known: the walk
+/// decides.
+struct MembersView<'a>(Kernel<'a>);
+
+impl Mounts for MembersView<'_> {
+    type M = *const u8;
+    #[inline(always)]
+    fn group(&self, m: *const u8) -> u32 {
+        self.0.group(m)
+    }
+    #[inline(always)]
+    fn guard(&self, m: *const u8) -> u8 {
+        (self.0.guard(m) == GUARD_HOST) as u8
+    }
+    #[inline(always)]
+    fn known(&self, _group: u32) -> bool {
+        false
+    }
+    #[inline(always)]
+    fn next_peer(&self, m: *const u8) -> Option<*const u8> {
+        self.0.next_peer(m)
+    }
+    #[inline(always)]
+    fn first_slave(&self, m: *const u8) -> Option<*const u8> {
+        self.0.first_slave(m)
+    }
+    #[inline(always)]
+    fn next_slave(&self, master: *const u8, s: *const u8) -> Option<*const u8> {
+        self.0.next_slave(master, s)
+    }
+}
+
+/// The fix round of #654 (P1-1): whether a mount at the `struct path`
+/// `path` (a scalar) lands in PID 1's mount namespace — the one a window's
+/// members run in — or propagates into it (`common::mount_guard::
+/// target_reach`, PID 1's namespace the only guarded one, a walk not read
+/// whole taken as reaching it): 1, else 0. A unit's sandbox
+/// (`ProtectSystem=`, `ProtectKernelModules=`, `PrivateTmp=`: a slave of
+/// PID 1's), a container's namespace, is never judged by the freeze: what
+/// is mounted there cannot change what a member executes. The guard not
+/// armed, an offset unknown or the path unread: 1 (judged, as before:
+/// fails closed). Out of line, a BPF-to-BPF call, as [`lands_guarded`].
+#[inline(never)]
+pub(crate) fn tree_mount_reaches_members(path: u64) -> u64 {
+    // SAFETY: the path, its mount and the propagation objects are read
+    // through `bpf_probe_read_kernel` only (a fault reads zeros)
+    unsafe {
+        let host = match MOUNT_GUARD_CONF.get(0) {
+            Some(h) => *h,
+            None => 0,
+        };
+        if host == 0 {
+            return 1;
+        }
+        let Some(o) = Offs::load() else {
+            return 1;
+        };
+        let p = path as *const u8;
+        if p.is_null() {
+            return 1;
+        }
+        let mnt = peek_ptr(p.add(o.path_mnt as usize));
+        if mnt.is_null() {
+            return 1;
+        }
+        target_reach(&MembersView(Kernel(o)), real_mount(o, mnt)).is_some() as u64
+    }
+}
+
 /// The re-check 2 of #567 (N3): the mounts below an unmounted one
 /// (`common::mount_guard::Tree`) — its children (`mnt_mounts`, a
 /// `list_head` whose entries are the children's `mnt_child`), each asked

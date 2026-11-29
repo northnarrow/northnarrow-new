@@ -212,6 +212,32 @@ fn sites(text: &str) -> Vec<String> {
 /// option read.
 const KNOWN: &[(&str, usize, &str)] = &[
     (
+        "crates/nn-admin/src/admin_cli.rs",
+        1,
+        "lot 2.3b: a package manager's command line (`/proc/<pid>/cmdline`, NUL-separated) and \
+         `/proc/<pid>/stat`'s parent and start (fields 4 and 22) read to find a \
+         trusted-installer window's root, whose program the agent judges again — no \
+         interpreter's option read",
+    ),
+    (
+        "crates/nn-core/src/anti_tamper/trusted_installer.rs",
+        10,
+        "lot 2.3b: dnf's and yum's program, the Python interpreter's first argument, compared \
+         with their packaged paths (the admission policy's package-manager root) — no option \
+         read; the fix round of #654 (decision 7): a script root's shell read by `runs_of` (the \
+         one reader), then our own scripts' operation flags after the script it names \
+         (install.sh's --upgrade, --package-configure, --package-stop, --package-verify, --help \
+         and -h; uninstall.sh's --help and -h): our scripts' options, no interpreter's",
+    ),
+    (
+        "crates/nn-linux/src/anti_tamper/trusted_installer.rs",
+        1,
+        "lot 2.3b: a process's command line and environment (`/proc/<pid>/cmdline`, `environ`, \
+         NUL-separated) for the admission policy: a scriptlet's package by its manager's \
+         variables — no option read (the fix round of #654: a script root's script named by \
+         nn-core's `script_operation`, through the one reader)",
+    ),
+    (
         "antitamper-bpf/src/start_check.rs",
         1,
         "lot 374: an environment block's variable names (`/proc/<pid>/environ`, NUL-separated \

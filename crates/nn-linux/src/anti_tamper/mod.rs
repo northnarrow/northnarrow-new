@@ -52,6 +52,9 @@ pub mod fail_open;
 pub mod filesystem;
 pub mod mount_guard;
 pub mod network_isolate;
+/// The fix round of #654 (decision 3): no window opens in the middle of
+/// another process's package transaction.
+pub mod package_lock;
 /// Lot 359 (the re-check 3 of #567, N4): the lock of the pin directory.
 pub mod pin_lock;
 /// Lot 2.2 (the review of #644): the preloaded libraries in the role
@@ -1602,9 +1605,27 @@ fn evict_stale_pids(ebpf: &mut Ebpf, keep: &[ExeIdentity]) -> Result<usize> {
 /// (the stale-pid scan, the pin of this boot's map); the BPF guard lets
 /// the successor of an exited agent open the map only from its main
 /// thread in its first minute, which is where this is called.
-pub fn preregister_self(bpffs_root: &Path) -> Result<bool> {
+///
+/// Lot M9: `own`'s binaries are marked in the pinned `EXEC_MARKS` first
+/// ([`bpf_defense::premark_own_images`]): once registered the process
+/// holds a role, and the predecessor's mapping hooks judge its executable
+/// mappings against its main image's mark. A mark that cannot be written
+/// is said, and the registration goes on (as before the lot).
+pub fn preregister_self(bpffs_root: &Path, own: &OwnExes) -> Result<bool> {
     if !bpffs_root.join(PROTECTED_PIDS_MAP_NAME).exists() {
         return Ok(false);
+    }
+    match bpf_defense::premark_own_images(bpffs_root, own) {
+        Ok(0) => {}
+        Ok(n) => info!(
+            marked = n,
+            "role marks: this start's binaries marked before it claims its role"
+        ),
+        Err(e) => warn!(
+            error = %e,
+            "role marks: this start's binaries NOT marked before it claims its role — a \
+             predecessor's mapping hook may take the role from its first executable mapping"
+        ),
     }
     register_protected_pid(Some(bpffs_root), std::process::id())?;
     Ok(true)

@@ -76,7 +76,8 @@ use northnarrow_common::wire::{
 };
 
 use crate::btf_offsets::{
-    DENTRY_D_INODE_OFFSET, DENTRY_D_NAME_OFFSET, FILE_F_INODE_OFFSET, FILE_F_MODE_OFFSET, INODE_I_INO_OFFSET, QSTR_NAME_OFFSET,
+    DENTRY_D_INODE_OFFSET, DENTRY_D_NAME_OFFSET, FILE_F_INODE_OFFSET, FILE_F_MODE_OFFSET, FILE_F_PATH_OFFSET,
+    INODE_I_INO_OFFSET, PATH_DENTRY_OFFSET, QSTR_NAME_OFFSET,
     INODE_I_MODE_OFFSET, INODE_I_RDEV_OFFSET, INODE_I_SB_OFFSET, INODE_REMOVEXATTR_DENTRY_ARG_SLOT,
     INODE_SETATTR_DENTRY_ARG_SLOT, INODE_SETXATTR_DENTRY_ARG_SLOT, SUPER_BLOCK_S_DEV_OFFSET,
 };
@@ -868,6 +869,49 @@ unsafe fn protected_verdict(operation: u8, target: *const c_void, hook: u32) -> 
     }
 }
 
+/// Lot 2.3b (D5): whether the change `operation` of `dentry` (a scalar) is
+/// refused by the freeze of the system code while a window per process
+/// tree is open (`window_tree::nn_tree_frozen`: an outsider, a frozen
+/// object), signed there. The fix round of #654: `subject`, the dentry
+/// whose inode a rename or a link moves to `dentry` (0: none), and
+/// `force`, a change that makes the object code (an execute bit).
+#[inline(always)]
+fn frozen(dentry: u64, operation: u8, subject: u64, force: bool) -> bool {
+    crate::window_tree::frozen_now(dentry, u64::from(operation), subject, u64::from(force))
+}
+
+/// The fix round of #654: a new entry's `mode` (`inode_create`'s,
+/// `inode_mknod`'s) makes code — a regular file with an execute bit.
+#[inline(always)]
+const fn mode_makes_code(mode: u64) -> bool {
+    let m = (mode & 0xffff) as u16;
+    (m & S_IFMT == S_IFREG || m & S_IFMT == 0) && m & 0o111 != 0
+}
+
+/// `ATTR_MODE`, `ATTR_UID` (include/linux/fs.h); `struct iattr`'s
+/// `ia_valid` (byte 0), `ia_mode` (4) and `ia_uid` (8), the same since 2.6.
+const ATTR_MODE: u32 = 1;
+const ATTR_UID: u32 = 2;
+
+/// The fix round of #654: whether a setattr (`iattr`, the hook's) makes
+/// its object code — an execute bit set, or root made its owner. `false`
+/// when unread.
+#[inline(always)]
+unsafe fn setattr_makes_code(iattr: Option<*const u8>) -> bool {
+    // SAFETY: the iattr is read through the helper only.
+    unsafe {
+        let Some(ia) = iattr else {
+            return false;
+        };
+        let Ok(valid) = bpf_probe_read_kernel::<u32>(ia as *const u32) else {
+            return false;
+        };
+        let mode = bpf_probe_read_kernel::<u16>(ia.add(4) as *const u16).unwrap_or(0);
+        let uid = bpf_probe_read_kernel::<u32>(ia.add(8) as *const u32).unwrap_or(u32::MAX);
+        (valid & ATTR_MODE != 0 && mode & 0o111 != 0) || (valid & ATTR_UID != 0 && uid == 0)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // LSM programs
 // ---------------------------------------------------------------------------
@@ -889,19 +933,36 @@ unsafe fn try_inode_unlink(ctx: &LsmContext) -> i32 {
         // either the parent dir or the target inode itself is in the
         // protected set — that covers both "rm somefile inside dir" and
         // "rm /the/protected/file".
+        // The typed arguments are read first: an argument read raw
+        // (`raw_arg`, a probe read through `ctx + 8 * i`) before its typed
+        // read let LLVM reuse that modified context pointer for the typed
+        // load, which the verifier refuses (5.15: "dereference of modified
+        // ctx ptr").
         let parent: *const c_void = ctx.arg(0);
+        let dentry: *const c_void = ctx.arg(1);
+        // (scalars for the global functions: the hook's typed pointers are
+        // refused there)
+        let (dir_s, dentry_s) = (crate::window_tree::raw_arg(ctx, 0), crate::window_tree::raw_arg(ctx, 1));
+        // Lot 2.3b (the single-use leases): PID 1's removal of one of our
+        // units' enablement links a member leased for it (`systemctl
+        // disable` inside the window), consumed here, signed.
+        if crate::window_tree::opaque(crate::window_tree::nn_tree_lease(dir_s, dentry_s)) != 0 {
+            return 0;
+        }
         if deny_if_protected(FS_OP_UNLINK, parent, hook::INODE_UNLINK) {
             return -EPERM;
         }
-        let dentry: *const c_void = ctx.arg(1);
         if let Some(target_inode) = inode_from_dentry(dentry, hook::INODE_UNLINK) {
             if deny_if_protected(FS_OP_UNLINK, target_inode, hook::INODE_UNLINK) {
                 return -EPERM;
             }
         }
         // Lot 2.3a (the review of #647): our units' enablement links, by name
-        let (dir_s, dentry_s) = (crate::window_tree::raw_arg(ctx, 0), crate::window_tree::raw_arg(ctx, 1));
         if crate::window_tree::opaque(nn_unit_link(dir_s, dentry_s, u64::from(FS_OP_UNLINK))) != 0 {
+            return -EPERM;
+        }
+        // Lot 2.3b (D5): the system code, frozen against outsiders
+        if frozen(dentry_s, FS_OP_UNLINK, 0, false) {
             return -EPERM;
         }
         0
@@ -988,6 +1049,10 @@ unsafe fn try_inode_rmdir(ctx: &LsmContext) -> i32 {
                 return -EPERM;
             }
         }
+        // Lot 2.3b (D5): the system code, frozen against outsiders
+        if frozen(crate::window_tree::raw_arg(ctx, 1), FS_OP_RMDIR, 0, false) {
+            return -EPERM;
+        }
         0
     }
 }
@@ -1041,6 +1106,12 @@ unsafe fn try_inode_rename(ctx: &LsmContext) -> i32 {
         if crate::window_tree::opaque(nn_ancestor_rename(old_s)) != 0
             || crate::window_tree::opaque(nn_ancestor_rename(new_s)) != 0
         {
+            return -EPERM;
+        }
+        // Lot 2.3b (D5): the system code, frozen against outsiders — moved
+        // away, or replaced (a rename over it, a name made there; the fix
+        // round of #654: judged as the inode moved there, at any depth)
+        if frozen(old_s, FS_OP_RENAME, 0, false) || frozen(new_s, FS_OP_RENAME, old_s, false) {
             return -EPERM;
         }
         0
@@ -1103,6 +1174,11 @@ unsafe fn try_inode_setattr(ctx: &LsmContext) -> i32 {
             if deny_if_protected(FS_OP_SETATTR, target_inode, hook::INODE_SETATTR) {
                 return -EPERM;
             }
+        }
+        // Lot 2.3b (D5): a truncate, a mode, an owner of the system code
+        // (the fix round of #654: or one that makes it code)
+        if frozen(dentry as u64, FS_OP_SETATTR, 0, setattr_makes_code(setattr_iattr(ctx))) {
+            return -EPERM;
         }
         0
     }
@@ -1321,6 +1397,12 @@ unsafe fn try_protected_open_deny(ctx: &LsmContext) -> i32 {
         if crate::window_tree::opaque(nn_bdev_raw(inode as u64, u64::from(access), 0)) != 0 {
             return -EPERM;
         }
+        // The fix round of #654 (decision 6): an outsider's
+        // `open_by_handle_at` while a window is open, read or write
+        let handle_write = u64::from(f_mode & FMODE_WRITE != 0);
+        if crate::window_tree::opaque(crate::window_tree::nn_tree_handle_open(inode as u64, handle_write)) != 0 {
+            return -EPERM;
+        }
         if f_mode & FMODE_WRITE == 0 {
             if read_protected_ino(inode) && deny_if_protected(FS_OP_READ, inode, hook::FILE_OPEN) {
                 return -EPERM;
@@ -1345,6 +1427,14 @@ unsafe fn try_protected_open_deny(ctx: &LsmContext) -> i32 {
         let inode_s = inode as u64;
         if crate::window_tree::opaque(crate::window_tree::nn_tree_cgroup_file(inode_s)) != 0 {
             return -EPERM;
+        }
+        // Lot 2.3b (D5): a write-open of the system code, frozen against
+        // outsiders while a window is open
+        let dentry_slot = (file as *const u8).add(off!(FILE_F_PATH_OFFSET) + off!(PATH_DENTRY_OFFSET)) as *const u64;
+        if let Ok(dentry) = bpf_probe_read_kernel::<u64>(dentry_slot) {
+            if frozen(dentry, FS_OP_WRITE, 0, false) {
+                return -EPERM;
+            }
         }
         0
     }
@@ -1417,6 +1507,14 @@ unsafe fn try_protected_write_deny(ctx: &LsmContext) -> i32 {
         }
         if crate::cgroup_files::refuse_write(file, inode, hook::FILE_PERMISSION, crate::cgroup_files::Phase::Write) {
             return -EPERM;
+        }
+        // The fix round of #654 (P2-2, decision 6): the write itself, the
+        // freeze's — a descriptor opened before the window included
+        let dentry_slot = (file as *const u8).add(off!(FILE_F_PATH_OFFSET) + off!(PATH_DENTRY_OFFSET)) as *const u64;
+        if let Ok(dentry) = bpf_probe_read_kernel::<u64>(dentry_slot) {
+            if crate::window_tree::frozen_write_now(dentry) {
+                return -EPERM;
+            }
         }
         0
     }
@@ -1564,30 +1662,72 @@ unsafe fn deny_new_entry(operation: u8, dir: *const c_void, hook: u32) -> i32 {
     }
 }
 
+/// [`deny_new_entry`], then lot 2.3b's freeze (D5) of the new entry's
+/// dentry, argument `dentry_arg` (a name made in a frozen directory, or a
+/// frozen name made where it did not exist). The fix round of #654: the
+/// new entry judged as code by its name, by `mode_arg`'s mode (an execute
+/// bit), or — a link — as the inode `subject_arg` names.
+#[inline(always)]
+unsafe fn deny_new_frozen(
+    ctx: &LsmContext,
+    operation: u8,
+    dir: *const c_void,
+    dentry_arg: usize,
+    shape: NewEntry,
+    hook: u32,
+) -> i32 {
+    // SAFETY: the body's 2021 unsafe context, made explicit (main.rs, "Unsafe code").
+    unsafe {
+        let r = deny_new_entry(operation, dir, hook);
+        if r != 0 {
+            return r;
+        }
+        let (subject, force) = match shape {
+            NewEntry::Mode(i) => (0, mode_makes_code(crate::window_tree::raw_arg(ctx, i))),
+            NewEntry::Of(i) => (crate::window_tree::raw_arg(ctx, i), false),
+            NewEntry::Plain => (0, false),
+        };
+        if frozen(crate::window_tree::raw_arg(ctx, dentry_arg), operation, subject, force) {
+            return -EPERM;
+        }
+        0
+    }
+}
+
+/// The fix round of #654: what else a new entry's hook says of it — its
+/// mode (the argument's position), the inode it names (a link: the old
+/// dentry's position), or nothing (a directory, a symlink).
+#[derive(Clone, Copy)]
+enum NewEntry {
+    Mode(usize),
+    Of(usize),
+    Plain,
+}
+
 /// `open(O_CREAT)`, `creat(2)`, `mknod(S_IFREG)`, a bpffs pin
 /// (`vfs_mkobj`). Kernel signature: `(dir, dentry, mode)`.
 #[lsm(hook = "inode_create")]
 pub fn protected_create_deny(ctx: LsmContext) -> i32 {
-    unsafe { deny_new_entry(FS_OP_CREATE, ctx.arg(0), hook::INODE_CREATE) }
+    unsafe { deny_new_frozen(&ctx, FS_OP_CREATE, ctx.arg(0), 1, NewEntry::Mode(2), hook::INODE_CREATE) }
 }
 
 /// Kernel signature: `(dir, dentry, mode)`.
 #[lsm(hook = "inode_mkdir")]
 pub fn protected_mkdir_deny(ctx: LsmContext) -> i32 {
-    unsafe { deny_new_entry(FS_OP_MKDIR, ctx.arg(0), hook::INODE_MKDIR) }
+    unsafe { deny_new_frozen(&ctx, FS_OP_MKDIR, ctx.arg(0), 1, NewEntry::Plain, hook::INODE_MKDIR) }
 }
 
 /// A device node, FIFO or socket. Kernel signature: `(dir, dentry, mode,
 /// dev)`.
 #[lsm(hook = "inode_mknod")]
 pub fn protected_mknod_deny(ctx: LsmContext) -> i32 {
-    unsafe { deny_new_entry(FS_OP_MKNOD, ctx.arg(0), hook::INODE_MKNOD) }
+    unsafe { deny_new_frozen(&ctx, FS_OP_MKNOD, ctx.arg(0), 1, NewEntry::Mode(2), hook::INODE_MKNOD) }
 }
 
 /// Kernel signature: `(dir, dentry, old_name)`.
 #[lsm(hook = "inode_symlink")]
 pub fn protected_symlink_deny(ctx: LsmContext) -> i32 {
-    unsafe { deny_new_entry(FS_OP_SYMLINK, ctx.arg(0), hook::INODE_SYMLINK) }
+    unsafe { deny_new_frozen(&ctx, FS_OP_SYMLINK, ctx.arg(0), 1, NewEntry::Plain, hook::INODE_SYMLINK) }
 }
 
 /// A hard link made in a NOCREATE directory — also the way an `O_TMPFILE`
@@ -1598,7 +1738,20 @@ pub fn protected_symlink_deny(ctx: LsmContext) -> i32 {
 /// backup's or a deduplicator's link into a COMBAT trigger.
 #[lsm(hook = "inode_link")]
 pub fn protected_link_deny(ctx: LsmContext) -> i32 {
-    unsafe { deny_new_entry(FS_OP_LINK, ctx.arg(1), hook::INODE_LINK) }
+    // SAFETY: the context is the hook's; the dentries are read through the helper only.
+    unsafe {
+        let r = deny_new_frozen(&ctx, FS_OP_LINK, ctx.arg(1), 2, NewEntry::Of(0), hook::INODE_LINK);
+        if r != 0 {
+            return r;
+        }
+        // Lot 2.3b (D5, the mini-hunt): nor a new name, outside the frozen
+        // paths, for a frozen object (written through it, it would change
+        // the frozen file)
+        if frozen(crate::window_tree::raw_arg(&ctx, 0), FS_OP_LINK, 0, false) {
+            return -EPERM;
+        }
+        0
+    }
 }
 
 /// `security.selinux` with its terminator, as the three words a
@@ -1672,6 +1825,10 @@ unsafe fn deny_xattr(ctx: &LsmContext, dentry_arg: Option<usize>, hook: u32) -> 
             return 0;
         }
         if deny_if_protected(FS_OP_XATTR, inode, hook) {
+            return -EPERM;
+        }
+        // Lot 2.3b (D5): the system code's attributes
+        if frozen(dentry as u64, FS_OP_XATTR, 0, false) {
             return -EPERM;
         }
         0

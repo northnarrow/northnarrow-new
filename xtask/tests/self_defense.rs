@@ -33,6 +33,7 @@ fn in_order(hay: &str, needles: &[&str]) -> Result<(), String> {
 fn body<'a>(code: &'a str, name: &str) -> &'a str {
     let start = code
         .find(&format!("fn {name}("))
+        .or_else(|| code.find(&format!("fn {name}<")))
         .unwrap_or_else(|| panic!("fn {name} not found"));
     let open = start + code[start..].find('{').expect("a body");
     let len = support::matching_brace(&code[open..]);
@@ -1335,4 +1336,545 @@ fn the_fork_span_and_a_traced_caller_are_guarded_and_let_throughs_take_no_class(
     ] {
         assert!(a.contains(p), "{p}");
     }
+}
+
+/// Lot 2.3b (D5, the freeze of the system code): every mutation hook of
+/// `inode_protect` asks the freeze after its own refusals — the write-open,
+/// the removals, the renames (both entries), the attribute changes, the
+/// new entries (through one helper every creating program calls) and the
+/// extended attributes — and two programs of the tree ask it for a mount
+/// on or over a frozen object. The freeze judges only an outsider: the
+/// agent's family and a member the window lifts for come first; then the
+/// object's name in its directory and a bounded walk of its directories,
+/// each mark of the window's generation.
+#[test]
+fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
+    let ip = code("agent-ebpf/src/inode_protect.rs");
+    for (f, needle) in [
+        (
+            "try_inode_unlink",
+            "frozen(dentry_s, FS_OP_UNLINK, 0, false)",
+        ),
+        (
+            "try_inode_rmdir",
+            "frozen(crate::window_tree::raw_arg(ctx, 1), FS_OP_RMDIR, 0, false)",
+        ),
+        // the fix round of #654: the rename's target judged as the inode moved
+        (
+            "try_inode_rename",
+            "frozen(old_s, FS_OP_RENAME, 0, false) || frozen(new_s, FS_OP_RENAME, old_s, false)",
+        ),
+        (
+            "try_inode_setattr",
+            "frozen(dentry as u64, FS_OP_SETATTR, 0, setattr_makes_code(setattr_iattr(ctx)))",
+        ),
+        (
+            "try_protected_open_deny",
+            "frozen(dentry, FS_OP_WRITE, 0, false)",
+        ),
+        // the fix round of #654 (P2-2): the write itself, an old descriptor's too
+        ("try_protected_write_deny", "frozen_write_now(dentry)"),
+        // the fix round of #654 (decision 6): an outsider's handle-open
+        (
+            "try_protected_open_deny",
+            "nn_tree_handle_open(inode as u64",
+        ),
+        ("deny_xattr", "frozen(dentry as u64, FS_OP_XATTR, 0, false)"),
+        (
+            "deny_new_frozen",
+            "frozen(crate::window_tree::raw_arg(ctx, dentry_arg), operation, subject, force)",
+        ),
+        (
+            "deny_new_frozen",
+            "NewEntry::Mode(i) => (0, mode_makes_code(",
+        ),
+        (
+            "deny_new_frozen",
+            "NewEntry::Of(i) => (crate::window_tree::raw_arg(ctx, i), false)",
+        ),
+    ] {
+        assert!(body(&ip, f).contains(needle), "{f}: {needle}");
+    }
+    // the handle-open is judged before the read-only return (a read too)
+    in_order(
+        body(&ip, "try_protected_open_deny"),
+        &["nn_tree_handle_open(", "if f_mode & FMODE_WRITE == 0 {"],
+    )
+    .unwrap();
+    for p in [
+        "protected_create_deny",
+        "protected_mkdir_deny",
+        "protected_mknod_deny",
+        "protected_symlink_deny",
+        "protected_link_deny",
+    ] {
+        assert!(body(&ip, p).contains("deny_new_frozen(&ctx,"), "{p}");
+    }
+    for (p, shape) in [
+        ("protected_create_deny", "NewEntry::Mode(2)"),
+        ("protected_mknod_deny", "NewEntry::Mode(2)"),
+        ("protected_link_deny", "NewEntry::Of(0)"),
+    ] {
+        assert!(body(&ip, p).contains(shape), "{p}: {shape}");
+    }
+    assert!(
+        body(&ip, "protected_link_deny").contains(", 2, NewEntry::Of(0), hook::INODE_LINK"),
+        "the new name"
+    );
+    assert!(
+        body(&ip, "protected_link_deny")
+            .contains("frozen(crate::window_tree::raw_arg(&ctx, 0), FS_OP_LINK, 0, false)"),
+        "the linked object: no new name for a frozen file"
+    );
+    assert!(body(&ip, "frozen").contains("frozen_now("));
+    assert!(
+        body(&ip, "setattr_makes_code").contains("valid & ATTR_MODE != 0 && mode & 0o111 != 0")
+    );
+    assert!(body(&ip, "setattr_makes_code").contains("valid & ATTR_UID != 0 && uid == 0"));
+    let w = code("agent-ebpf/src/window_tree.rs");
+    in_order(
+        body(&w, "outsider_in_window"),
+        &[
+            "tree_open(g,",
+            "is_exempt_pid(",
+            "member_now() == MEMBER_LIFT",
+            "Some(generation)",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&w, "nn_tree_frozen"),
+        &[
+            "outsider_in_window()",
+            // the fix round of #654 (P2-3): binfmt_misc by its super block
+            "magic0 == BINFMTFS_MAGIC",
+            "name_frozen(d0, parent, generation, op)",
+            "let code = force != 0 || code_object(smode, suid, named)",
+            "walk_request(generation, code)",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&w, "nn_tree_frozen_write"),
+        &[
+            "outsider_in_window()",
+            "magic0 == BINFMTFS_MAGIC",
+            "code_object(mode0, uid0, name_is_code(d0))",
+            "walk_request(generation, code)",
+        ],
+    )
+    .unwrap();
+    assert!(
+        body(&w, "frozen_now").contains("r == 1 || (r >= 2 && opaque(nn_tree_frozen_walk(dentry,")
+    );
+    assert!(
+        body(&w, "frozen_write_now").contains("r == 1 || (r >= 2 && unsafe { walk_body(dentry,")
+    );
+    assert!(body(&w, "nn_tree_frozen_walk").contains("walk_body(dentry, operation, request)"));
+    in_order(
+        body(&w, "walk_body"),
+        &[
+            "while level < FREEZE_WALK",
+            "nn_tree_freeze_step(d, generation, u64::from(level), u64::from(code), operation)",
+            "if r == STEP_FROZEN {",
+            "if r == STEP_UNREAD {",
+            // a disconnected dentry: inconclusive, a pseudo file aside
+            "inconclusive = level == 0 && disconnected_file(d0)",
+            "freeze_refuses(false, inconclusive, code)",
+        ],
+    )
+    .unwrap();
+    assert!(
+        body(&w, "disconnected_file")
+            .contains("mode & S_IFMT_TREE == S_IFREG_TREE && !pseudo_file(magic)")
+    );
+    in_order(
+        body(&w, "nn_tree_freeze_step"),
+        &[
+            "frozen_verdict(FROZEN_INODES.get(&key), generation, (level & 0xff) as u32, code != 0)",
+            "emit_attempt(operation, key)",
+            "return STEP_FROZEN;",
+            "Some(p) => p as u64,",
+        ],
+    )
+    .unwrap();
+    assert!(
+        body(&w, "name_frozen")
+            .contains("frozen_verdict(FROZEN_NAMES.get(&key), generation, 0, false)")
+    );
+    in_order(
+        body(&w, "nn_tree_handle_open"),
+        &["outsider_in_window()", "is_handle_open(nr)"],
+    )
+    .unwrap();
+    for p in ["tree_frz_mount", "tree_frz_move"] {
+        assert!(body(&w, p).contains("frozen_path(raw_arg(&ctx, 1))"), "{p}");
+    }
+    // the fix round of #654 (P1-1): judged where the members run only
+    in_order(
+        body(&w, "frozen_path"),
+        &[
+            "tree_open(g,",
+            "tree_mount_reaches_members(path)",
+            "frozen_now(dentry as u64, u64::from(FS_OP_MOUNT), 0, 0)",
+        ],
+    )
+    .unwrap();
+    let mg = code("agent-ebpf/src/mount_guard.rs");
+    in_order(
+        body(&mg, "tree_mount_reaches_members"),
+        &[
+            "if host == 0 {",
+            "return 1;",
+            "target_reach(&MembersView(Kernel(o)), real_mount(o, mnt))",
+        ],
+    )
+    .unwrap();
+    assert!(mg.contains("(self.0.guard(m) == GUARD_HOST) as u8"));
+    // the fix round of #654 (P2-5): a traced candidate refused in enforce mode
+    let q = code("agent-ebpf/src/execq.rs");
+    in_order(
+        body(&q, "note_pass"),
+        &[
+            "nn_execq_cand_put(task,",
+            "if traced(task) {",
+            "if m == mode::ENFORCE {",
+            "nn_execq_refuse_traced(task)",
+            "return -EPERM;",
+            "stop_flags::TRACED",
+        ],
+    )
+    .unwrap();
+    let names =
+        fs::read_to_string(repo_root().join("deploy/lab/lib/our-lsm-programs.txt")).unwrap();
+    for p in ["tree_frz_mount", "tree_frz_move"] {
+        assert!(names.lines().any(|l| l == p), "{p}");
+    }
+    let linux = code("crates/nn-linux/src/anti_tamper/window_tree.rs");
+    assert!(linux.contains("(\"tree_frz_mount\", Kind::Lsm, \"sb_mount\")"));
+    assert!(linux.contains("(\"tree_frz_move\", Kind::Lsm, \"move_mount\")"));
+}
+
+/// Lot 2.3b (the single-use leases): a lease is consumed in the unlink hook
+/// only, before its other refusals, for PID 1 only, in a directory of our
+/// units' links and for one of their names; the slot is the window's,
+/// unused, before its deadline, for that very link and the removal; it is
+/// marked used and its use signed in the PID-1-lease class.
+#[test]
+fn a_lease_is_consumed_once_by_pid1_s_removal_of_our_link_only() {
+    let ip = code("agent-ebpf/src/inode_protect.rs");
+    // the typed arguments read before the raw ones (5.15's verifier refused
+    // the typed load through the context pointer a raw read had moved)
+    in_order(
+        body(&ip, "try_inode_unlink"),
+        &[
+            "let parent: *const c_void = ctx.arg(0);",
+            "let dentry: *const c_void = ctx.arg(1);",
+            "raw_arg(ctx, 0), crate::window_tree::raw_arg(ctx, 1)",
+            "nn_tree_lease(dir_s, dentry_s)",
+            "return 0;",
+            "deny_if_protected(FS_OP_UNLINK, parent",
+        ],
+    )
+    .unwrap();
+    let mut callers = 0;
+    for (f, src) in ebpf_files() {
+        callers += src.matches("nn_tree_lease(").count();
+        if f != "inode_protect.rs" && f != "window_tree.rs" {
+            assert!(!src.contains("nn_tree_lease("), "{f}");
+        }
+    }
+    // its definition and its one call
+    assert_eq!(callers, 2);
+    let w = code("agent-ebpf/src/window_tree.rs");
+    in_order(
+        body(&w, "nn_tree_lease"),
+        &[
+            "if caller != 1",
+            "tree_open(g, now, s)",
+            "INODE_EXT.get(&key)",
+            "lease_applies(caller, ext, &w)",
+            "usable_for(g, key, hash, LEASE_REMOVE, now, s)",
+            "(*l).used = 1;",
+            "WINDOW_EVENT_LEASE_USED",
+            "DENIAL_WINDOW_PID1_LEASE",
+            "return 1;",
+        ],
+    )
+    .unwrap();
+}
+
+/// Lot 2.3b (D2, D1): `window-run` starts its command with the sanitised
+/// environment only (cleared, then the allowlist and the window's number)
+/// and `/dev/null` as stdin unless `--interactive`; the tree grant's
+/// handler arms the tree only, never the host-wide window nor PID 1's stop
+/// grant; and a member's request is authenticated before it acts.
+#[test]
+fn window_run_sanitises_and_the_member_requests_are_authenticated_first() {
+    let cli = code("crates/nn-admin/src/cli.rs");
+    in_order(
+        body(&cli, "run_window_run_cmd"),
+        &[
+            "tree_grant_reply(\"window-run\"",
+            "window_run_env(",
+            ".env_clear()",
+            ".envs(env)",
+            ".env(\"NN_WINDOW_GENERATION\"",
+            "if !interactive",
+            "Stdio::null()",
+            // the fix round of #654 (decision 2): its own session, the
+            // signals held, forwarded, the window renewed while it runs
+            "sup.own_session(&mut cmd)",
+            "cmd.spawn()",
+            "child.try_wait()",
+            "r.renew_generation = generation",
+            "sup.wait_signal(",
+            "sup.signal_group(child.id(), sig)",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&cli, "run_window_run_cmd"),
+        &["sup.hold_signals();", "tree_grant_reply(\"window-run\""],
+    )
+    .unwrap();
+    let host = code("agent/src/admin_host.rs");
+    assert!(body(&host, "own_session").contains("libc::setsid()"));
+    in_order(
+        &host,
+        &[
+            "const HELD: [libc::c_int; 5] = [",
+            "libc::SIGCHLD,",
+            "libc::SIGTERM,",
+            "libc::SIGINT,",
+            "libc::SIGQUIT,",
+            "libc::SIGHUP,",
+        ],
+    )
+    .unwrap();
+    assert!(body(&host, "own_session").contains("libc::SIG_UNBLOCK, &held"));
+    let inst = code("agent/src/admin/handlers/installer.rs");
+    let tg = body(&inst, "tree_grant");
+    in_order(
+        tg,
+        &[
+            "interactive_refusal(",
+            "admit_line(",
+            // the fix round of #654 (decision 7): a script root's script is
+            // our packaged copy
+            "(host.script_packaged)(",
+            "ov.arm_tree(",
+        ],
+    )
+    .unwrap();
+    // the fix round of #654 (decisions 3 and 4): the package locks before
+    // the freeze, the pre-grant check while the window is pending (inside
+    // the arming), a configuration file an advisory only
+    assert!(body(&inst, "before_freeze").contains("hold_package_locks(self.host.locks, &pids)"));
+    in_order(
+        body(&inst, "while_pending"),
+        &[
+            "(self.host.pregrant)()",
+            "Kind::Hook if f.sha256 != [0; 32] && self.accepted_digests.contains(&f.sha256)",
+            "Kind::Hook => refused.push(f)",
+            "Kind::Config => self.advisory.push(f.clone())",
+            "if !refused.is_empty()",
+        ],
+    )
+    .unwrap();
+    let ti0 = code("crates/nn-linux/src/anti_tamper/trusted_installer.rs");
+    in_order(
+        body(&ti0, "arm_tree_locked"),
+        &[
+            "gate.before_freeze(line)?",
+            "maps.put_member(pid, member)",
+            "pid1_env_retried(reader)",
+            "first_grant_boot_ns: 0,",
+            "maps.write_grant(pending)",
+            "gate.while_pending()",
+            "maps.write_grant(grant)",
+        ],
+    )
+    .unwrap();
+    for host_wide in [
+        "arm_for(",
+        "arm_by(",
+        ".arm(",
+        "write_kill_grant",
+        "legacy_arming",
+    ] {
+        assert!(!tg.contains(host_wide), "the tree grant arms {host_wide}");
+    }
+    let win = code("agent/src/admin/handlers/window.rs");
+    in_order(
+        body(&win, "dispatch_window_control"),
+        &[
+            "ov.window_member(requester, peer, req.generation)",
+            "ov.controlled_stop(",
+            "write_marker(",
+            ".fire()",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&win, "dispatch_window_lease"),
+        &[
+            "ov.window_member(requester, peer, req.generation)",
+            "ov.arm_lease(",
+        ],
+    )
+    .unwrap();
+    let ti = code("crates/nn-linux/src/anti_tamper/trusted_installer.rs");
+    in_order(
+        body(&ti, "window_member_with"),
+        &[
+            "reader.pin(requester)",
+            "reader.hop(requester)",
+            "maps.member(requester)",
+            "reader.guards(requester)",
+            "reader.ns_initial(requester)",
+            "pin.alive()",
+        ],
+    )
+    .unwrap();
+    // the admission pins each process before it reads it, and checks them after
+    in_order(
+        body(&ti, "walk_line"),
+        &["pins.push((pid, reader.pin(pid)?))", "reader.hop(pid)?"],
+    )
+    .unwrap();
+    assert!(body(&ti, "admit_line").contains("check_pins(&line, &pins)?"));
+}
+
+/// Lot 2.3b (scaffold+; an external audit's P1): `task_kill` refuses an
+/// outsider's SIGCONT to a process the exec quarantine holds — looked up in
+/// `EXECQ_STOPPED` by its tgid, compared on its group leader's start, the
+/// agent's family let through — before the defender's observation, and
+/// ("any resume") its SIGIO path's `F_SETSIG` SIGCONT and an outsider's
+/// attach the same way; the admin socket joins the protected set at its bind
+/// and at each rebind.
+#[test]
+fn a_held_process_is_resumed_by_the_agent_only_and_the_socket_is_protected() {
+    let k = code("agent-ebpf/src/task_kill.rs");
+    in_order(
+        body(&k, "try_task_kill"),
+        &[
+            "execq_held_resume(target as *const u8, target_tgid, sig, caller_tgid)",
+            "return -EPERM;",
+            "observe_defender(target_tgid, sig);",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&k, "execq_held_resume"),
+        &[
+            "execq_held_of(target, tgid)",
+            "execq_resume_refused(sig, Some(&held), start, is_exempt_pid(caller))",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&k, "execq_held_of"),
+        &[
+            "EXECQ_STOPPED.get(&tgid)?",
+            "TASK_STRUCT_GROUP_LEADER_OFFSET",
+            "TASK_STRUCT_START_TIME_OFFSET",
+        ],
+    )
+    .unwrap();
+    // "any resume": the SIGIO path's F_SETSIG SIGCONT, refused whoever raised
+    // it, and a tracer's attach from anyone but the agent's family, each
+    // before the hook's protected-target return
+    in_order(
+        body(&k, "execq_held_sigio"),
+        &[
+            "delivered != 18",
+            "execq_held_of(task, tgid)",
+            "execq_resume_refused(delivered, Some(&held), start, false)",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&k, "execq_held_attach"),
+        &[
+            "execq_held_of(target, tgid)",
+            "execq_access_refused(attach, Some(&held), start, is_exempt_pid(caller))",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(
+            &code("agent-ebpf/src/sigio_guard.rs"),
+            "try_file_send_sigiotask",
+        ),
+        &[
+            "if crate::task_kill::execq_held_sigio(task as *const u8, tgid, sigio_signal(owner_sig)) {",
+            "return -EPERM;",
+            "is_protected_pid(tgid)",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(
+            &code("agent-ebpf/src/ptrace_check.rs"),
+            "try_ptrace_access_check",
+        ),
+        &[
+            "if crate::task_kill::execq_held_attach(",
+            "mode & PTRACE_MODE_ATTACH != 0,",
+            "return -EPERM;",
+            "target_is_protected(target_tgid",
+        ],
+    )
+    .unwrap();
+    let t = code("agent/src/admin/transport.rs");
+    assert_eq!(
+        t.matches("protect(&socket_path);").count(),
+        2,
+        "at the bind and at each rebind"
+    );
+    let f = code("crates/nn-linux/src/anti_tamper/filesystem.rs");
+    in_order(
+        body(&f, "protect_admin_socket"),
+        &[
+            "if !admin_socket_protected_at(path) {",
+            "release_runtime_inodes(&root, &[old])?;",
+            "FS_PROTECT_MUTATE",
+            "INODE_EXT_NO_RENAME",
+        ],
+    )
+    .unwrap();
+    // the privileged suites of #654: the key leaves the protected set before
+    // the agent removes the socket (its shutdown's unlink, a crashed start's
+    // socket at the bind), a socket's key only
+    in_order(
+        body(&t, "unlink_socket"),
+        &[
+            "release_admin_socket(None, path)",
+            "socket_watch::clear(path)",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&t, "serve_with_marker_path"),
+        &[
+            "release_admin_socket(Some(root), &socket_path)",
+            "socket_watch::bind_within(&socket_path",
+            "protect(&socket_path);",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&f, "release_admin_socket"),
+        &[
+            "ADMIN_SOCKET.lock().take()",
+            "is_socket(&m.file_type())",
+            "release_runtime_inodes(&r, &keys)",
+        ],
+    )
+    .unwrap();
+    assert!(
+        code("crates/nn-linux/src/anti_tamper/mount_guard.rs")
+            .contains("\"/run/northnarrow\".to_string(),")
+    );
 }

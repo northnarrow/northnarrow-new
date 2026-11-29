@@ -143,6 +143,15 @@ pub mod stop_flags {
     /// process the map names, so that the agent's stop, its crash's next
     /// start and the boot's recovery can always resume it.
     pub const MAP_FULL: u32 = 1 << 7;
+    /// The fix round of #654 (P2-5): the exec ran under a tracer (`ptrace`:
+    /// a debugger, `strace`, a `PTRACE_TRACEME` child) — recorded in observe
+    /// mode. The agent traces no process: any tracer is another's.
+    pub const TRACED: u32 = 1 << 8;
+    /// The fix round of #654 (P2-5): the candidate ran under a tracer and
+    /// the guard enforces: refused at its pass (`-EPERM`), not stopped — a
+    /// tracer is told of the hold's `SIGSTOP` and may discard it
+    /// (`PTRACE_CONT` with no signal), which no hook judges.
+    pub const TRACED_REFUSED: u32 = 1 << 9;
 }
 
 /// `EXECQ_COUNTERS` slots (per-CPU `u64`, summed by the agent).
@@ -168,8 +177,10 @@ pub mod counter {
     /// The re-check of #547 (G5): the oldest candidates removed for a newer
     /// one, the candidates' map full — their execs run unheld.
     pub const CAND_EVICTED: u32 = 9;
+    /// The fix round of #654 (P2-5): candidates refused under a tracer.
+    pub const TRACED_REFUSED: u32 = 10;
     /// Slots in the map.
-    pub const SLOTS: u32 = 10;
+    pub const SLOTS: u32 = 11;
 }
 
 /// Key of `EXECQ_KNOWN` and `EXECQ_ROOTS`: an inode as the exec sensor
@@ -215,6 +226,44 @@ pub struct ExecqStopped {
     pub start_ns: u64,
     /// When it was stopped (CLOCK_MONOTONIC ns).
     pub stop_ns: u64,
+}
+
+/// Lot 2.3b (scaffold+; an external audit's P1): whether a `sig` to a
+/// process the exec quarantine holds stopped (`held`: its `EXECQ_STOPPED`
+/// entry; `target_start_ns`: the target's own start, `task_struct.start_time`)
+/// is refused: `SIGCONT` — what resumes it, its session's `fg`, its parent,
+/// root — from anyone but the agent's family (`family`), so that only the
+/// agent's verdict resumes it. An entry of another process (a pid reused) is
+/// none.
+pub const fn execq_resume_refused(
+    sig: i32,
+    held: Option<&ExecqStopped>,
+    target_start_ns: u64,
+    family: bool,
+) -> bool {
+    match held {
+        Some(h) => sig == 18 && h.start_ns == target_start_ns && !family,
+        None => false,
+    }
+}
+
+/// Lot 2.3b (scaffold+, "any resume"): whether a ptrace check of a process
+/// the exec quarantine holds (`held`, `target_start_ns` as for
+/// [`execq_resume_refused`]) is refused: an ATTACH-mode one (`attach`: a
+/// debugger's attach or seize — whose `PTRACE_CONT` runs a group-stopped
+/// tracee —, `/proc/<pid>/mem`, `process_vm_writev`, `pidfd_getfd`) from
+/// anyone but the agent's family. A READ-mode check (`ps`, `lsof`,
+/// `/proc/<pid>/environ`) is not this rule's: it resumes nothing.
+pub const fn execq_access_refused(
+    attach: bool,
+    held: Option<&ExecqStopped>,
+    target_start_ns: u64,
+    family: bool,
+) -> bool {
+    match held {
+        Some(h) => attach && h.start_ns == target_start_ns && !family,
+        None => false,
+    }
 }
 
 /// `EXECQ_CAND` value: the candidate of an exec in progress, keyed by the
@@ -469,9 +518,17 @@ impl ExecqStopRaw {
                 | stop_flags::SIGNAL_FAILED
                 | stop_flags::HEARTBEAT_STALE
                 | stop_flags::SCRIPT_REFUSED
+                | stop_flags::TRACED_REFUSED
                 | stop_flags::MAP_FULL)
             == 0
             && self.stop_rc == 0
+    }
+
+    /// The fix round of #654: whether the kernel refused the exec at its
+    /// pass (a script at its interpreter's, a candidate under a tracer) —
+    /// nothing held, nothing to resume.
+    pub const fn refused_at_exec(&self) -> bool {
+        self.flags & (stop_flags::SCRIPT_REFUSED | stop_flags::TRACED_REFUSED) != 0
     }
 }
 
@@ -704,6 +761,13 @@ mod tests {
         r.stop_rc = 0;
         r.flags = stop_flags::SCRIPT | stop_flags::SCRIPT_REFUSED;
         assert!(!r.stopped());
+        assert!(r.refused_at_exec());
+        // the fix round of #654: a candidate refused under a tracer neither
+        r.flags = stop_flags::TRACED_REFUSED;
+        assert!(!r.stopped() && r.refused_at_exec());
+        // a traced exec recorded in observe mode was refused nothing
+        r.flags = stop_flags::TRACED | stop_flags::OBSERVE;
+        assert!(!r.stopped() && !r.refused_at_exec());
     }
 
     #[test]
@@ -748,5 +812,61 @@ mod tests {
                 String::from_utf8_lossy(other)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+
+    /// Lot 2.3b (scaffold+): a held process's SIGCONT is the agent's own;
+    /// its session's, its parent's or root's is refused; another signal, or
+    /// a pid reused (another start), is not this rule's.
+    #[test]
+    fn a_held_process_is_resumed_by_the_agent_only() {
+        let h = ExecqStopped {
+            start_ns: 777,
+            stop_ns: 800,
+        };
+        assert!(execq_resume_refused(18, Some(&h), 777, false));
+        assert!(
+            !execq_resume_refused(18, Some(&h), 777, true),
+            "the agent's verdict"
+        );
+        assert!(
+            !execq_resume_refused(18, Some(&h), 778, false),
+            "a reused pid"
+        );
+        assert!(
+            !execq_resume_refused(15, Some(&h), 777, false),
+            "not a resume"
+        );
+        assert!(!execq_resume_refused(18, None, 777, false), "not held");
+    }
+
+    /// Lot 2.3b (scaffold+, "any resume"): an outsider's attach to a held
+    /// process (a tracer's `PTRACE_CONT` would run it, its memory written
+    /// before the verdict) is refused; a read-mode check, the agent's family,
+    /// a pid reused or a process not held are not.
+    #[test]
+    fn a_held_process_is_not_attached_from_outside() {
+        let h = ExecqStopped {
+            start_ns: 777,
+            stop_ns: 800,
+        };
+        assert!(execq_access_refused(true, Some(&h), 777, false));
+        assert!(
+            !execq_access_refused(false, Some(&h), 777, false),
+            "a read-mode check"
+        );
+        assert!(
+            !execq_access_refused(true, Some(&h), 777, true),
+            "the agent's family"
+        );
+        assert!(
+            !execq_access_refused(true, Some(&h), 778, false),
+            "a reused pid"
+        );
+        assert!(!execq_access_refused(true, None, 777, false), "not held");
     }
 }

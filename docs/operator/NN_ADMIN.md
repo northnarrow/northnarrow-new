@@ -113,11 +113,153 @@ under `enforcing`.
 | `nn-admin policy show` | the per-rule response policy in force and the held responses | none |
 | `nn-admin policy set` | validate, sign and apply a new per-rule policy ([`RULE_POLICY.md`](RULE_POLICY.md)) | `config-manage` |
 | `nn-admin policy test` | replay sample events under a candidate policy, offline; nothing is signed or applied | none |
-| `nn-admin trusted-installer-grant` | open a trusted-installer window (at most 600 s, ended by an agent restart): what an upgrade, an uninstall or a restart needs ([`INSTALL_UPGRADE_UNINSTALL.md`](INSTALL_UPGRADE_UNINSTALL.md) §3.7) | `trusted-installer` |
+| `nn-admin window-run -- <command>` | run one command inside a trusted-installer window for its own process tree (renewed while it runs, 600 s at most): the agent's protections are lifted for that command and what it starts, and for nothing else on the host ([the window per process tree](#the-window-per-process-tree)) | `trusted-installer` |
+| `nn-admin installer-window` | the same window for the script that runs it (`--script`, what `install.sh` and `uninstall.sh` pass) or for the package manager running a maintainer script (`--for-package`); prints `NN_WINDOW_GENERATION=<number>` | `trusted-installer` |
+| `nn-admin window-stop` | inside such a window: stop the agent and the watchdog (both stand down), or `--restart` the agent (the watchdog starts it again) | none: a process inside the window |
+| `nn-admin window-lease` | inside such a window: let systemd remove one of the units' enablement links, once, within 5 s (`--link`; run it just before `systemctl disable`) | none: a process inside the window |
+| `nn-admin trusted-installer-grant` | deprecated: open the host-wide trusted-installer window (at most 600 s, ended by an agent restart), kept for the install, upgrade and removal scripts that still ask for it ([`INSTALL_UPGRADE_UNINSTALL.md`](INSTALL_UPGRADE_UNINSTALL.md) §3.7); use `window-run` | `trusted-installer` |
 | `nn-admin shutdown` | stop the agent with a request signed by two distinct keys; the watchdog stands down | `shutdown` on one of the two keys |
 | `nn-admin init` | generate a new admin keypair and append its public half to `admin.pub` (from a root shell, before the agent protects the file) | none |
 | `nn-admin rotate-keys add` | add an admin key, with the roles one of the two signers holds | two keys, one with `rotate-keys` |
 | `nn-admin rotate-keys revoke` | remove an admin key by its fingerprint (never the last one) | two keys, one with `rotate-keys` |
+
+### The window per process tree
+
+`nn-admin window-run` opens a trusted-installer window for one process tree,
+and runs a command in it (`nn-admin window-run --key <key> -- <command>
+[args…]`):
+
+- **The tree.** The window's root is that `nn-admin` process, the one
+  installed beside the agent. `<command>` is its child; every process
+  `<command>` starts while the window is open is in the tree, a daemon it
+  starts included. A process started by systemd (`systemctl start`) is not.
+- **How long.** The window lasts `--window-secs` (default 120 s) and is
+  renewed in steps of that length while `<command>` runs, each renewal
+  signed with the same key, up to 600 s from its opening. It ends when
+  `<command>` exits (and with it `nn-admin`), at that 600 s limit, or at the
+  agent's next start. At the limit with `<command>` still running, the
+  window closes anyway: `nn-admin` says so in plain words and keeps waiting
+  for `<command>`, whose remaining changes to protected files are refused;
+  the agent records a High finding (`window_expired_command_running`)
+  naming the command. Check what it did, and run what is left in a new
+  `window-run`.
+- **The command's own session.** `<command>` runs in a session of its own:
+  a terminal that hangs up (an ssh session that drops) does not stop it,
+  and `nn-admin` ignores the hang-up too. `SIGTERM`, `SIGINT` (Ctrl-C) and
+  `SIGQUIT` sent to `nn-admin` are passed on to `<command>`'s process
+  group, and `nn-admin` waits for it to end. A process outside the window
+  cannot signal `nn-admin` or `<command>` at all while the window is open.
+  If the terminal is gone, `<command>`'s own writes to it fail: run long
+  commands with their output redirected to a file, or in `tmux`.
+- **What the command gets.** Its input is `/dev/null`, and
+  `DEBIAN_FRONTEND=noninteractive` unless you set it; with `--interactive`
+  its input is the terminal, which is refused where any process may type
+  into a terminal (`dev.tty.legacy_tiocsti` is 1, or a kernel before 6.2)
+  and is recorded as degraded elsewhere. Its environment is rebuilt from a
+  short list: `PATH` set to `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
+  `HOME`, `USER`, `LOGNAME`, `TERM`, `LANG`, `LANGUAGE`, the `LC_*`
+  variables, `TZ` (a zone name, never a path), `NO_COLOR`, `NN_GRANT_KEY`
+  (the key `install.sh` signs a rollback's window with), `DEBIAN_FRONTEND`,
+  `DEBIAN_PRIORITY`, `DEBCONF_NONINTERACTIVE_SEEN`, the proxy variables
+  (`http_proxy`, `https_proxy`, `no_proxy` and their upper-case forms),
+  `PYTHONNOUSERSITE=1` (always: no `.pth` file of root's home runs), and
+  `NN_WINDOW_GENERATION`, the window's number. Every other variable is
+  dropped: a root login shell's exported shell functions
+  (`BASH_FUNC_which%%` on RHEL), the loader's and the interpreters'
+  variables would otherwise take a process out of the tree at its next
+  program.
+- **Who stays out.** A process of the tree that runs a program from a
+  directory others can write (`/tmp`), a program that is not root's, or a
+  program with one of the loader's or the interpreters' variables in its
+  environment, leaves the tree: what it does next is refused, signed High.
+- **The system's code is frozen.** While the window is open, a process
+  outside the tree cannot write (through a descriptor opened before the
+  window too), truncate, rename, remove, link, chmod, chown or set an
+  attribute on, create, or mount on:
+  - everything below the programs' and libraries' directories: `/usr/bin`,
+    `/usr/sbin`, `/bin`, `/sbin`, `/usr/local/bin`, `/usr/local/sbin`,
+    `/usr/lib`, `/usr/lib64`, `/usr/libexec`, `/lib`, `/lib64`,
+    `/usr/local/lib`, `/usr/share/perl`, `/usr/share/perl5`, at any depth
+    (kernel modules included);
+  - the code anywhere below `/usr`, `/etc`, `/opt`, `/boot`, `/lib32` and
+    `/libx32`: a root-owned file that is executable, a shared object
+    (`.so`, `.so.N`), a kernel module (`.ko`, compressed too), or an
+    interpreter's module or start-up file (`.py`, `.pyc`, `.pth`, `.pl`,
+    `.pm`, `.rb`, `.sh`, `.lua`) — so `/etc/perl`, `/etc/python3*` and
+    their `sitecustomize`, `/usr/local/share/perl` and the site
+    directories' `.pth` files are frozen; other files there (a log, a
+    configuration not listed below) are not;
+  - the loader's configuration (`/etc/ld.so.preload`, `ld.so.cache`,
+    `ld.so.conf`, `ld.so.conf.d`); the package managers' hooks and scripts
+    (`/etc/apt/apt.conf`, `/etc/apt/apt.conf.d`, `/etc/dpkg/dpkg.cfg`,
+    `/etc/dpkg/dpkg.cfg.d`, `/var/lib/dpkg/info`, `/etc/dnf/dnf.conf`,
+    `/etc/dnf/plugins`, `/etc/yum.conf`, `/etc/yum/pluginconf.d`,
+    `/etc/rpm`); systemd's `system.conf` and `system.conf.d`;
+  - every `binfmt_misc` file system, wherever it is mounted.
+
+  Each attempt is refused and signed High. Two more are refused to an
+  outsider while a window is open: `open_by_handle_at` (x86_64), and a
+  write to a file whose place the kernel cannot read (a handle's
+  disconnected entry) when it is code. A mount is judged only in PID 1's
+  mount namespace, where the window's processes run (and a mount whose
+  propagation reaches it): systemd's sandboxes for its units
+  (`ProtectSystem=`, `ProtectKernelModules=`, `PrivateTmp=`) and
+  containers mount what they need, so a unit restarted inside a window
+  starts normally. Not covered: a shared writable mapping of a code file
+  made before the window keeps writing through its pages (a write through
+  a descriptor is judged at each write; a new shared writable mapping of
+  one of the agent's protected files is refused, inside a window too).
+  systemd's global environment (`systemctl set-environment`) cannot be
+  refused: a change closes the window, signed High. PID 1's environment is read with retries (a manager slow after a
+  `daemon-reload`); one that still cannot be read is recorded as degraded,
+  and never stops a lease, a stop or the window.
+- **Other package managers.** The window is refused while another
+  process runs a package transaction (it holds dpkg's or rpm's lock):
+  "a package transaction is running (pid, name), retry later" — a window
+  opened in the middle of one would freeze the system code under it. While
+  the window is open its own package manager holds the lock, so an
+  `unattended-upgrades`, a PackageKit or a `dnf-automatic` that starts
+  meanwhile waits for it, as for any transaction; one that does not wait
+  (it takes the lock between the window's opening and its command's first
+  transaction) fails at its first write to a frozen file, before it
+  changes anything, and is retried later.
+- **What is checked first.** While the window is being opened (its freeze
+  already in force, nothing lifted yet), the agent compares the files of
+  those hook directories, the loader's configuration and the interpreters'
+  start-up files with the package database (dpkg's digests, rpm's):
+  - a file no package owns, or one that differs from it, that holds code
+    the tools run — an apt `Pre-Invoke`, `Post-Invoke`, `Pre-Install-Pkgs`,
+    `APT::Update::*-Invoke*`, `Dir::Bin::*`, `Proxy-Auto-Detect`,
+    `GPGVCommand` or `#include`, a dpkg `pre-invoke`/`post-invoke`/`status-logger`, a dnf or
+    yum plugin's `.py` or `pluginpath`, an rpm macro with `%{lua:` or `%(`
+    or naming rpm's plugins,
+    an rpm file trigger, a non-empty `/etc/ld.so.preload` — refuses the
+    window. The refusal names each with its SHA-256; once you have checked
+    such a file, accept it with `--accept-foreign <sha256>` (repeatable);
+  - a configuration file that differs from the package's (a modified
+    `50unattended-upgrades`, cloud-init's `20auto-upgrades`, a custom
+    `dnf.conf`, a vendor's `ld.so.conf.d` entry, a `.pth` file) is only
+    reported: named in the reply and in the window's signed record.
+
+  The check reads a few hundred small files at each grant.
+- **Inside the window**, `nn-admin window-stop` stops the agent and the
+  watchdog (both stand down; nothing starts them again until
+  `systemctl start northnarrow-agent`), or with `--restart` restarts the
+  agent. systemd's own stop signals stay refused. `nn-admin window-lease
+  --link <path>` lets systemd remove one of the units' enablement links
+  (`/etc/systemd/system/multi-user.target.wants/northnarrow-agent.service`),
+  once, within 5 s: run it just before `systemctl disable`, once per link.
+  Both take the window's number from `NN_WINDOW_GENERATION` (or
+  `--generation`). A process outside the window is refused. The agent
+  knows the requester by the socket's own handle on it (Linux 6.5 and
+  later; before, a handle taken when it connected).
+- **Exit status:** the command's; 9 when the agent refused the window (the
+  reason is printed, nothing was armed), and the shared codes below for a
+  key, a role or the socket.
+
+Only one window is open at a time: a host-wide grant
+(`trusted-installer-grant`, deprecated) is refused while a window per
+process tree is open, and the reverse.
 
 ## 4. Exit codes
 
@@ -137,7 +279,7 @@ which of them it uses.
 | 6 | `shutdown`, `rotate-keys`: the quorum was not met (two distinct valid keys are needed) |
 | 7 | the key is valid but lacks the role the command needs |
 | 8 | evidence missing or altered: `audit verify`, `chain verify` (a `BROKEN` chain), `audit read` (lines that are not rows were skipped) — [`EVIDENCE_CHAINS.md`](EVIDENCE_CHAINS.md#exit-codes-of-the-verifiers) |
-| 9 | the agent verified the request and did nothing: no such canary (`canary burn` / `refresh`), nothing to release or restore (`response`), the isolation could not be released (`unlock`, `force-posture` out of COMBAT: the posture stays COMBAT), nothing held at or before the row, or a row not signed yet (`integrity acknowledge`) — the reason is printed |
+| 9 | the agent verified the request and did nothing: no such canary (`canary burn` / `refresh`), nothing to release or restore (`response`), the isolation could not be released (`unlock`, `force-posture` out of COMBAT: the posture stays COMBAT), nothing held at or before the row, or a row not signed yet (`integrity acknowledge`), a window refused (`window-run`, `installer-window`) or a request of a process outside it (`window-stop`, `window-lease`) — the reason is printed |
 | 10 | `detection-set-status`: the change was not recorded (the agent could not append its chain: disk full?) |
 | 17 | the host refused this user the agent's admin socket, a key, the agent id or (`chain verify`) a chain (permission denied): run it with `sudo`. It says nothing about whether the agent runs, nor about the chains. 11 to 16 and 18 are left to the alerts of `heartbeat watch` and `export verify` |
 | 141 | the output was closed before everything was written (`nn-admin status \| head -1`) |

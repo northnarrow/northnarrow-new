@@ -57,14 +57,18 @@ fn every_kernel_lookup_of_protected_pids_goes_through_the_roles() {
     // (`(file, is_protected_pid( calls, is_exempt_pid( calls)`, the
     // definitions in task_kill.rs counted)
     for (file, protected, exempt) in [
-        ("task_kill.rs", 2, 3),
+        // lot 2.3b (scaffold+): the caller of a SIGCONT to an execq-held
+        // process, and the tracer attaching to one (`execq_held_attach`)
+        ("task_kill.rs", 2, 5),
         ("ptrace_check.rs", 1, 1),
         // lot 2.3a: the renamer of an ancestor, the opener of a block
         // device, the remover of our units' links by name — callers
         ("inode_protect.rs", 0, 4),
         ("bpf_defense.rs", 0, 1),
         ("fim_watch.rs", 0, 1),
-        ("execq.rs", 0, 2),
+        // the fix round of #654 (P2-5): the tracee of a refused traced exec
+        // is the caller itself (`nn_execq_refuse_traced`)
+        ("execq.rs", 0, 3),
         // lot 273: the moved task is a target, the writer a caller
         ("cgroup_guard.rs", 1, 2),
         // lot 273b: the process an `oom_score_adj` belongs to is a target,
@@ -90,8 +94,9 @@ fn every_kernel_lookup_of_protected_pids_goes_through_the_roles() {
         ("role_maps.rs", 0, 2),
         // lot 2.3a: the outsider signalling or tracing a member, the
         // receiver of a descriptor, the writer of a member's cgroup.kill or
-        // cgroup.freeze — callers
-        ("window_tree.rs", 0, 3),
+        // cgroup.freeze — callers; lot 2.3b: the outsider changing the
+        // system code frozen while a window is open — a caller
+        ("window_tree.rs", 0, 4),
     ] {
         let code = strip_comments(&fs::read_to_string(dir.join(file)).unwrap());
         assert_eq!(

@@ -48,7 +48,15 @@ impl ExecqRecord {
             (Action::Kill, true) => ResponseAction::Quarantine,
             (Action::Kill, false) => ResponseAction::KillProcess,
         };
-        let reasoning = if o.refused {
+        let reasoning = if o.refused && !format.starts_with("script:") {
+            // the fix round of #654 (P2-5): an exec refused under a tracer
+            format!(
+                "an unverified executable in a guarded location ({}) the exec quarantine \
+                 refused at exec — {}",
+                evidence.classes.join(", "),
+                o.why
+            )
+        } else if o.refused {
             format!(
                 "a script in a guarded location ({}) the exec quarantine would hold — {}",
                 evidence.classes.join(", "),

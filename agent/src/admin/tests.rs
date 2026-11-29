@@ -778,6 +778,7 @@ pub(super) fn fake_client() -> AuditClient {
         uid: 1000,
         comm: "nn-admin".to_string(),
         exe: Some("/usr/local/bin/nn-admin".to_string()),
+        peer_pidfd: None,
     }
 }
 
@@ -2357,6 +2358,7 @@ fn a_burst_of_unsigned_status_is_one_signed_row() {
         uid: 0,
         comm: "northnarrow-wat".to_string(),
         exe: None,
+        peer_pidfd: None,
     };
     for _ in 0..20 {
         note_status_poll(&polls, &watchdog, Some(&audit));
@@ -3300,6 +3302,7 @@ fn test_client() -> AuditClient {
         uid: 0,
         comm: "nn-admin".to_string(),
         exe: None,
+        peer_pidfd: None,
     }
 }
 

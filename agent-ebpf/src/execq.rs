@@ -42,7 +42,8 @@ use crate::btf_offsets::{
     INODE_I_CTIME_SEC_OFFSET, INODE_I_INO_OFFSET, INODE_I_MODE_OFFSET, INODE_I_SB_OFFSET,
     FILE_SYSTEM_TYPE_NAME_OFFSET, INODE_I_SIZE_OFFSET, INODE_I_UID_OFFSET, SUPER_BLOCK_S_DEV_OFFSET,
     SUPER_BLOCK_S_MAGIC_OFFSET, SUPER_BLOCK_S_TYPE_OFFSET,
-    TASK_STRUCT_REAL_PARENT_OFFSET, TASK_STRUCT_START_TIME_OFFSET, TASK_STRUCT_TGID_OFFSET,
+    TASK_STRUCT_PTRACE_OFFSET, TASK_STRUCT_REAL_PARENT_OFFSET, TASK_STRUCT_START_TIME_OFFSET,
+    TASK_STRUCT_TGID_OFFSET,
 };
 
 /// `SIGSTOP` on every Linux architecture the agent supports.
@@ -627,7 +628,111 @@ pub(crate) unsafe fn note_pass(
             s as *const c_void,
         );
         let _ = nn_execq_cand_put(task, u64::from(ck.tid), ck.start_ns);
+        // The fix round of #654 (P2-5): an unverified file exec'd under a
+        // tracer — the hold's SIGSTOP is the tracer's to discard
+        // (`PTRACE_CONT` with no signal, which no hook judges): refused in
+        // enforce mode, recorded in observe mode.
+        if traced(task) {
+            if m == mode::ENFORCE {
+                if opaque_u64(nn_execq_refuse_traced(task)) != 0 {
+                    return -EPERM;
+                }
+            } else if let Some(cand) = EXECQ_CAND.get_ptr_mut(&task) {
+                (*cand).flags |= stop_flags::TRACED;
+            }
+        }
         0
+    }
+}
+
+/// `EPERM`.
+const EPERM: i32 = 1;
+
+/// The fix round of #654: whether `task` (a `task_struct`) is traced
+/// (`task->ptrace`); `false` when this kernel's offset is unknown (the
+/// guard fails open, as everywhere).
+#[inline(always)]
+unsafe fn traced(task: u64) -> bool {
+    // SAFETY: the task is read through the helper only.
+    unsafe {
+        match off_opt!(TASK_STRUCT_PTRACE_OFFSET) {
+            Some(o) => peek_u32((task as *const u8).add(o & 0xffff)) != 0,
+            None => false,
+        }
+    }
+}
+
+#[inline(always)]
+fn opaque_u64(v: u64) -> u64 {
+    crate::opaque::opaque(v)
+}
+
+/// The fix round of #654 (P2-5): `task`'s candidate (in [`EXECQ_CAND`])
+/// refused at its pass because a tracer runs it: reported on
+/// [`EXECQ_EVENTS`] (`TRACED_REFUSED`, `-EPERM`) and removed. Fail-open
+/// like a stop — without the agent's heartbeat, with a full ring, or for
+/// one of the agent's own processes nothing is refused (0); 1 when
+/// refused. A global function: checked once, not on each of the exec
+/// sensor's ways into [`note_pass`].
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nn_execq_refuse_traced(task: u64) -> u64 {
+    // SAFETY: the candidate is this map's; the task is read through the
+    // helper only.
+    unsafe {
+        let Some(cand) = EXECQ_CAND.get_ptr(&task) else {
+            return 0;
+        };
+        let pid_tgid = bpf_get_current_pid_tgid();
+        let tgid = (pid_tgid >> 32) as u32;
+        if crate::task_kill::is_exempt_pid(tgid) {
+            return 0;
+        }
+        let now = bpf_ktime_get_ns();
+        let beat = match EXECQ_ALIVE.get(0) {
+            Some(v) => *v,
+            None => 0,
+        };
+        if beat == 0 || (now > beat && now - beat > conf(conf_slot::HEARTBEAT_MAX_NS)) {
+            bump(counter::STALE);
+            return 0;
+        }
+        let mut entry = match EXECQ_EVENTS.reserve::<ExecqStopRaw>(0) {
+            Some(e) => e,
+            None => {
+                crate::drops::bump(northnarrow_common::ring_drops::ring_slot::EXECQ);
+                bump(counter::RING_FULL);
+                return 0;
+            }
+        };
+        let raw: *mut ExecqStopRaw = entry.as_mut_ptr();
+        crate::zero::zero(raw);
+        let t = task as *const u8;
+        let uid_gid = bpf_get_current_uid_gid();
+        let parent = peek_u64(t.add(off!(TASK_STRUCT_REAL_PARENT_OFFSET))) as *const u8;
+        (*raw).pid = tgid;
+        (*raw).tid = pid_tgid as u32;
+        (*raw).ppid = peek_u32(parent.add(off!(TASK_STRUCT_TGID_OFFSET)));
+        (*raw).uid = (uid_gid & 0xFFFF_FFFF) as u32;
+        (*raw).gid = (uid_gid >> 32) as u32;
+        (*raw).timestamp_ns = now;
+        (*raw).start_ns = peek_u64(t.add(off!(TASK_STRUCT_START_TIME_OFFSET)));
+        (*raw).ctime_sec = (*cand).ctime_sec;
+        (*raw).ctime_nsec = (*cand).ctime_nsec;
+        (*raw).size = (*cand).size;
+        (*raw).class = (*cand).class;
+        (*raw).flags = (*cand).flags | stop_flags::TRACED | stop_flags::TRACED_REFUSED;
+        (*raw).stop_rc = -EPERM;
+        crate::comm::comm_into(&mut (*raw).comm);
+        let _ = generated::bpf_probe_read_kernel(
+            &mut (*raw).exe as *mut ExeIdentityRaw as *mut c_void,
+            core::mem::size_of::<ExeIdentityRaw>() as u32,
+            &(*cand).exe as *const ExeIdentityRaw as *const c_void,
+        );
+        entry.submit(0);
+        bump(counter::TRACED_REFUSED);
+        cand_remove(task);
+        1
     }
 }
 

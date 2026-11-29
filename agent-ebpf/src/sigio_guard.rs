@@ -79,6 +79,15 @@ unsafe fn try_file_send_sigiotask(ctx: &LsmContext) -> i32 {
                 return 0;
             }
         };
+        // Lot 2.3b (scaffold+, "any resume"): an `F_SETSIG` SIGCONT to a
+        // process the exec quarantine holds would run it before its verdict:
+        // refused. Not written as a refused signal (NN-L-AT-001 would judge
+        // it an attack on the agent; the held process's verdict is the
+        // quarantine's record)
+        let owner_sig: c_int = ctx.arg(2);
+        if crate::task_kill::execq_held_sigio(task as *const u8, tgid, sigio_signal(owner_sig)) {
+            return -EPERM;
+        }
         // Lot 2.3a (D7): and a member of an open tree window (no sender to
         // tell an outsider by: refused whoever raised it)
         if !crate::task_kill::is_protected_pid(tgid)

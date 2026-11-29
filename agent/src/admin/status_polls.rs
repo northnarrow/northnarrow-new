@@ -142,6 +142,7 @@ mod tests {
             uid: 0,
             comm: comm.to_string(),
             exe: Some("/usr/local/bin/nn-admin".to_string()),
+            peer_pidfd: None,
         }
     }
 
