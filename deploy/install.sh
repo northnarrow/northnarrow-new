@@ -2693,9 +2693,15 @@ nn_kept_env() {
 # NN_ACCEPT_FOREIGN's digests as the window's --accept-foreign options
 # (NN_ACCEPT), each one named; 1: one is not a SHA-256
 nn_accept_foreign() {
-    local d
+    local d words=() noglob=0
     NN_ACCEPT=()
-    for d in ${NN_ACCEPT_FOREIGN:-}; do
+    # split on blanks only: globbing off, so a `*` is never expanded to file names
+    [[ $- == *f* ]] && noglob=1
+    set -f
+    # shellcheck disable=SC2206
+    words=(${NN_ACCEPT_FOREIGN:-})
+    (( noglob )) || set +f
+    for d in "${words[@]}"; do
         if [[ ! $d =~ ^[0-9a-fA-F]{64}$ ]]; then
             echo "$NN_SELF: NN_ACCEPT_FOREIGN: '$d' is not a SHA-256 (64 hex characters): no window" >&2
             return 1

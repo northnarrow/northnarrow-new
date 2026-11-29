@@ -27,7 +27,9 @@ esac
 # system log (auth.err), the hook fails — the package manager reports the
 # rollback as failed — and the list stays for the next attempt.
 restart_stopped() {
-    list=${PKG_RESTART_FILE:-/run/northnarrow-pkg-restart}
+    list=/run/northnarrow-pkg-restart
+    # test knob: honoured only off root, never on a real host
+    [ "$(id -u)" = 0 ] || list=${PKG_RESTART_FILE:-$list}
     [ -s "$list" ] || return 0
     for u in northnarrow-agent northnarrow-watchdog; do
         grep -qx "$u" "$list" || continue
@@ -76,12 +78,16 @@ fi
 # 5): the restart list is kept until this check passes, and the units are
 # started again when it does not, so the package is never left installed
 # with its agent down.
-if [ -d "${BPFFS_ROOT:-/sys/fs/bpf/northnarrow}" ]; then
-    echo "northnarrow: the agent's pins (${BPFFS_ROOT:-/sys/fs/bpf/northnarrow}) are still in place after its stop; the package stays installed." >&2
+pins=/sys/fs/bpf/northnarrow
+# test knobs: honoured only off root, never on a real host
+[ "$(id -u)" = 0 ] || { pins=${BPFFS_ROOT:-$pins}; restart_file=${PKG_RESTART_FILE:-/run/northnarrow-pkg-restart}; }
+restart_file=${restart_file:-/run/northnarrow-pkg-restart}
+if [ -d "$pins" ]; then
+    echo "northnarrow: the agent's pins ($pins) are still in place after its stop; the package stays installed." >&2
     echo "northnarrow: starting the stopped units again." >&2
     restart_stopped || true
     exit 1
 fi
-rm -f "${PKG_RESTART_FILE:-/run/northnarrow-pkg-restart}"
+rm -f "$restart_file"
 systemctl disable northnarrow-watchdog.service northnarrow-agent.service >/dev/null 2>&1 || true
 exit 0

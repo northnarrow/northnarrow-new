@@ -15602,7 +15602,7 @@ no level changed.
       | v0.1.1-alpha's agent | its pin root has no `TREE_MEMBERS` (113 pins) | the same |
       | `0.1.1~alpha-1` → branch (`NN_GRANT_KEY apt-get` / `dnf`) | the old agent's host-wide window, the deprecated line | the same |
       | `NN_GRANT_KEY apt-get install --reinstall` | `--for-package`, the apt front end named in the signed open record | — |
-      | `NN_GRANT_KEY apt-get upgrade`: northnarrow + two other packages, one needing ours | rc 0, the three upgraded, `dpkg --audit` empty; the other package's configure step writing into `/etc/northnarrow` refused and recorded (`NN-L-AT-001`, High): not a member | `dnf install` of ours and such a package: the same |
+      | `NN_GRANT_KEY apt-get upgrade`: northnarrow + two other packages, one needing ours | rc 0, the three upgraded, `dpkg --audit` empty; the other package's configure step writing into `/etc/northnarrow` refused and its signed record observed (`NN-L-AT-001`, High): not a member | `dnf install` of ours and such a package: the second package's write refused (observed); its signed record was NOT observed (the probe counted 0 records), to be confirmed in the next AlmaLinux round |
       | an unrelated holder of dpkg's front-end lock (`python3`, `DPKG_FRONTEND_LOCKED` set) running `dpkg -i` | refused, signed; the package left configured | — |
       | a dnf plugin no package vouches for | — | refused, named with its SHA-256 and the `NN_ACCEPT_FOREIGN` advice; with `NN_ACCEPT_FOREIGN=<it>` accepted, named in the reply and the signed record |
       | cold boot after the packages | both units, 152 pins, the same 30 s later | the same |

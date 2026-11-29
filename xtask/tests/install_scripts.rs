@@ -8055,6 +8055,130 @@ fn our_package_window_is_closed_when_its_scriptlet_ends() {
     );
 }
 
+/// Re-check of #658 (P3-1): uninstall.sh's own EXIT trap closes the
+/// `--for-package` window it opened, like install.sh's: a refused controlled
+/// stop leaves the window open with the agent running, and the trap asks
+/// the agent's controlled restart to close it, said and recorded.
+#[test]
+fn uninstall_closes_its_own_package_window_when_it_ends() {
+    let both = ["northnarrow-agent", "northnarrow-watchdog"];
+    let host = Host::new("pkg-close-uninstall", &both, true, true);
+    host.tree_admin();
+    host.links();
+    fs::write(host.dir.join("stop-refused"), "").unwrap();
+    host.set_env("DPKG_MAINTSCRIPT_PACKAGE", "northnarrow");
+    let r = host.uninstall_with(
+        false,
+        Some("key-role"),
+        "NN_SCRIPT_PATH=/usr/share/northnarrow/deploy/uninstall.sh",
+    );
+    assert_ne!(r.status, 0, "{r:#?}");
+    assert!(
+        r.calls
+            .iter()
+            .any(|c| c == "nn-admin window-stop --restart"),
+        "{r:#?}"
+    );
+    assert!(
+        r.stdout
+            .contains("the package window 5 is closed: the agent restarts"),
+        "{r:#?}"
+    );
+    assert!(
+        host.file("logged")
+            .contains("window 5 closed at the scriptlet's end"),
+        "{r:#?}"
+    );
+}
+
+/// Re-check of #658 (P3-5): the package hooks honour `PKG_RESTART_FILE` and
+/// `BPFFS_ROOT` only off root (the test harness); on a real host (root) the
+/// environment cannot redirect them. Checked on the text of every hook.
+#[test]
+fn the_package_hooks_ignore_the_test_knobs_as_root() {
+    for hook in ["preinst", "prerm", "postinst", "postrm"] {
+        let t = read(&format!("deploy/release/pkg/{hook}.sh"));
+        for line in t.lines().filter(|l| l.contains("PKG_RESTART_FILE")) {
+            let l = line.trim_start();
+            if l.starts_with('#') {
+                continue;
+            }
+            assert!(l.starts_with("[ \"$(id -u)\" = 0 ] ||"), "{hook}: {line}");
+        }
+    }
+    let prerm = read("deploy/release/pkg/prerm.sh");
+    assert!(
+        prerm.contains("[ \"$(id -u)\" = 0 ] || { pins=${BPFFS_ROOT:-$pins};"),
+        "{prerm}"
+    );
+    assert!(!prerm.contains("\"${BPFFS_ROOT:-"), "{prerm}");
+    // and run: as root's stand-in (a stub `id` printing 0) the knobs are ignored
+    let dir = std::env::temp_dir().join(format!("nn-hook-root-{}", std::process::id()));
+    let stub = dir.join("stub");
+    fs::create_dir_all(&stub).unwrap();
+    write_exec(&stub.join("id"), "echo 0");
+    let run = |hook: &str, body: &str| {
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "{}\n{body}",
+                block(&format!("deploy/release/pkg/{hook}.sh"), "restart_stopped")
+            ))
+            .env("PATH", format!("{}:/usr/bin:/bin", stub.display()))
+            .env("PKG_RESTART_FILE", dir.join("elsewhere"))
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    for hook in ["preinst", "prerm", "postinst", "postrm"] {
+        let o = run(hook, "set -x; restart_stopped 2>&1; echo \"list=$list\"");
+        assert!(
+            o.contains("list=/run/northnarrow-pkg-restart"),
+            "{hook}: {o}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Re-check of #658 (P3-4): NN_ACCEPT_FOREIGN is split on blanks without
+/// globbing; each entry must be exactly 64 hex characters, else the window
+/// is refused with a clear message. A `*` is never expanded to file names.
+#[test]
+fn accept_foreign_entries_are_exact_digests_and_never_globbed() {
+    let both = ["northnarrow-agent", "northnarrow-watchdog"];
+    let a = "a".repeat(64);
+    let host = Host::new("foreign-glob", &both, true, true);
+    // a file named like a digest is in the directory the run starts in
+    // (alone in its directory: a glob there expands to that name only)
+    fs::create_dir_all(host.dir.join("g")).unwrap();
+    fs::write(host.dir.join("g").join("b".repeat(64)), "").unwrap();
+    let blk = shell_fn("deploy/install.sh", "nn_accept_foreign");
+    for (case, value, ok) in [
+        ("glob", "*".to_string(), false),
+        ("short", "abc".to_string(), false),
+        ("long", "a".repeat(65), false),
+        ("good-then-glob", format!("{a} *"), false),
+        ("good", a.clone(), true),
+    ] {
+        let r = host.run(
+            &format!("cd $T/g; NN_SELF=install.sh; NN_ACCEPT_FOREIGN='{value}'\n{blk}"),
+            "rc=0; nn_accept_foreign || rc=$?; echo \"RC=$rc N=${#NN_ACCEPT[@]}\"",
+        );
+        if ok {
+            assert!(r.stdout.contains("RC=0 N=2"), "{case}: {r:#?}");
+        } else {
+            assert!(r.stdout.contains("RC=1"), "{case}: {r:#?}");
+            assert!(
+                r.stderr
+                    .contains("is not a SHA-256 (64 hex characters): no window"),
+                "{case}: {r:#?}"
+            );
+            // never the name of a file the glob would have matched
+            assert!(!r.stderr.contains(&"b".repeat(64)), "{case}: {r:#?}");
+        }
+    }
+}
+
 /// The fix round of #658 (item 4): NN_ACCEPT_FOREIGN's digests reach the
 /// window (`--accept-foreign` each, on installer-window and on the
 /// window-run re-run), each named in the run's output and its record; one

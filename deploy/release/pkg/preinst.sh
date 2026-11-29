@@ -37,7 +37,9 @@ esac
 # system log (auth.err), the hook fails — the package manager reports the
 # rollback as failed — and the list stays for the next attempt.
 restart_stopped() {
-    list=${PKG_RESTART_FILE:-/run/northnarrow-pkg-restart}
+    list=/run/northnarrow-pkg-restart
+    # test knob: honoured only off root, never on a real host
+    [ "$(id -u)" = 0 ] || list=${PKG_RESTART_FILE:-$list}
     [ -s "$list" ] || return 0
     for u in northnarrow-agent northnarrow-watchdog; do
         grep -qx "$u" "$list" || continue
