@@ -87,7 +87,8 @@ Refreshed as work lands. Stages are in the [roadmap after the alpha](ROADMAP.md#
   - done: the SysRq trigger refused outside a trusted-installer window, and a stop the agent did not request restarts it and is signed;
   - done: the stage's scaffold and the design of the installer window per process tree, checked by an adversarial review and a second model before any of its code;
   - done: role marks (only our own signed binaries hold the agent and watchdog roles; system libraries are judged when they are mapped, so a distribution upgrade keeps the roles) and a guard against foreign BPF programs on our cgroups, counted and signed when present;
-  - now: the installer window per process tree, kernel side first (in review), then the user flows (a window opened for one command, a controlled stop instead of systemd's signals).
+  - done: the installer window per process tree. Only the process tree that asked for it gets its powers; everyone else is refused and recorded. A window is opened for one command, the agent stops itself on a verified request instead of systemd's signals, and system code is frozen for outsiders while the window is open, without breaking a normal package upgrade;
+  - next: upgrades with no protection gap, the installer moved to the new window, then the watchdog, integrity and systemd lots and the stage's lab round.
 <!-- working-on:end -->
 
 ---
