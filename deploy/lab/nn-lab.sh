@@ -802,7 +802,7 @@ have() {
     esac
 }
 missing() { local t m=""; for t in $tools; do have "$t" || m="$m $t"; done; echo "${m# }"; }
-ci_text=$(timeout 120 cloud-init status --wait --long 2>&1 </dev/null)
+ci_text=$(timeout "${NN_CI_WAIT:-600}" cloud-init status --wait --long 2>&1 </dev/null)
 ci_state=$(printf '%s\n' "$ci_text" | sed -n 's/^status: *//p' | head -1)
 ci_ext=$(printf '%s\n' "$ci_text" | sed -n 's/^extended_status: *//p' | head -1)
 ci_state=${ci_ext:-${ci_state:-unknown}}
@@ -834,7 +834,13 @@ if [ -n "$miss" ]; then
         fi
     done
     pkgs=$(printf '%s\n' $pkgs | sort -u | tr '\n' ' ')
-    if [ -n "$pkgs" ]; then
+    case $ci_state in
+        *running*) running=1 ;;   # cloud-init still installs: its apt lock is held
+        *) running=0 ;;
+    esac
+    if [ "$running" = 1 ]; then
+        echo "retry=skip"
+    elif [ -n "$pkgs" ]; then
         echo "retry=$pkgs"
         if command -v apt-get >/dev/null 2>&1; then
             timeout 300 sudo apt-get update -qq </dev/null >/dev/null 2>&1
@@ -858,7 +864,9 @@ REMOTE
 guest_provision_check() {
     local out line res="" ci="" miss="" retry=""
     local -a errs=()
-    out=$(vssh bash -s <<<"$GUEST_PROVISION_REMOTE" 2>&1) || true
+    # NN_LAB_CLOUD_INIT_WAIT: how long `cloud-init status --wait` may take (s)
+    out=$(vssh bash -s <<<"NN_CI_WAIT=${NN_LAB_CLOUD_INIT_WAIT:-600}
+$GUEST_PROVISION_REMOTE" 2>&1) || true
     while IFS= read -r line; do
         case $line in
             result=*) res=${line#result=} ;;
@@ -871,7 +879,11 @@ guest_provision_check() {
     if [[ -z $res ]]; then
         die "guest provisioning check gave no verdict: ${out:-no output}"
     fi
-    [[ -z $retry ]] || log "guest provisioning: reinstalled once inside the guest: $retry"
+    if [[ $retry == skip ]]; then
+        log "guest provisioning: cloud-init is still running after ${NN_LAB_CLOUD_INIT_WAIT:-600}s: package retry skipped (its apt lock is held)"
+    elif [[ -n $retry ]]; then
+        log "guest provisioning: reinstalled once inside the guest: $retry"
+    fi
     local e
     if [[ $res == warn ]]; then
         log "cloud-init reported $ci; tools present, continuing"

@@ -2221,9 +2221,32 @@ fn up_checks_the_guest_has_the_tools_the_next_steps_call() {
         assert_eq!(apt, "", "nothing to reinstall: {apt}");
     }
 
+    // cloud-init still running: no package retry (its apt lock), a clear line
+    let (out, apt) = provision_check("prov-running", false, "status: running\n", true);
+    let t = text(&out);
+    assert!(!t.contains("RC=0"), "{t}");
+    assert!(t.contains("package retry skipped"), "{t}");
+    assert_eq!(apt, "", "{apt}");
+
     // the same error state with a tool still missing after the retry fails
     let (out, _) = provision_check("prov-ci-error-missing", false, "status: error\n", false);
     let t = text(&out);
     assert!(!t.contains("RC=0"), "{t}");
     assert!(t.contains("missing cc make (cloud-init: error)"), "{t}");
+}
+
+/// Removing either call of `guest_provision_check` (KVM/TCG `cmd_up`, WHPX
+/// `whpx_up`) would let `up` report an incomplete guest as provisioned.
+#[test]
+fn both_up_paths_run_the_provisioning_check() {
+    let text = read("deploy/lab/nn-lab.sh");
+    for (name, from) in [("whpx_up", "whpx_up() {"), ("cmd_up", "cmd_up() {")] {
+        let start = text.find(from).unwrap_or_else(|| panic!("no {name}"));
+        let body = &text[start..];
+        let end = body.find("\n}\n").unwrap();
+        assert!(
+            body[..end].contains("guest_provision_check"),
+            "{name} does not call guest_provision_check"
+        );
+    }
 }
