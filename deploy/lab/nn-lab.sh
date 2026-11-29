@@ -28,6 +28,7 @@
 #
 # Usage:
 #   deploy/lab/nn-lab.sh up            # download image, provision, boot, wait for ssh
+#   deploy/lab/nn-lab.sh provision-check  # cloud-init's verdict and cc/make/bpftool/cargo/rsync in the guest (`up` runs it); repairs once
 #   deploy/lab/nn-lab.sh check         # kernel / lsm / bpffs / iptables / cargo in the guest
 #   deploy/lab/nn-lab.sh sync          # build eBPF on host, rsync repo into the guest
 #   deploy/lab/nn-lab.sh build         # cargo build --release (+test-privileged,debug-trigger) in the guest
@@ -61,7 +62,7 @@
 #   deploy/lab/nn-lab.sh execq-check     # lab PR 223 (EXPERIMENTAL): exec quarantine at first sight, six cases, guest put back
 #   deploy/lab/nn-lab.sh malsim-exec-check # lab PR 226 (EXPERIMENTAL): exec policy and exec environment, MS-01/02/03/32 before and after, negatives, guest put back
 #   deploy/lab/nn-lab.sh policy-check    # lab PR 236: the signed per-rule policy — MS-23 held built in, killed under `enforce NN-L-IMP-001` (set live, then at boot), a bad policy refused, back to built in
-#   deploy/lab/nn-lab.sh test-one <target> # lot 277: one privileged test target of the agent on a purged pin root
+#   deploy/lab/nn-lab.sh test-one <target> [<filter>] # lot 277: one privileged test target of the agent on a purged pin root (lot M11: only the tests matching <filter>)
 #   deploy/lab/nn-lab.sh tracker-persist-check  # lot 277: the tracker's marks outlive an agent stop and install.sh --upgrade; its pins refuse root
 #   deploy/lab/nn-lab.sh fork-cost       # lot 277: the tracker's cost a fork + exit (BPF stats per call; wall clock attached / detached)
 #   deploy/lab/nn-lab.sh sysctl-check    # lot 280a: the guarded sysctls judged on the kernel's copy (cgroup/sysctl on the root cgroup): the race, octal/hex, the signed opt-out, a child cgroup's program, the cost a write
@@ -516,6 +517,7 @@ EOF
     wait_ssh "${NN_LAB_BOOT_TIMEOUT:-900}"
     guest_provision_bpftool
     guest_provision_nftables
+    guest_provision_check
     cmd_check
 }
 
@@ -775,6 +777,128 @@ lab_serial_tail() {
     tail -n 60 "$SERIAL" | tr -d '\r' | sed 's/^/  serial| /' >&2 || true
 }
 
+# >>> guest-provision-check (xtask/tests/lab_host_safety.rs runs this block)
+# Provisioning is not done because the guest answers: cloud-init installs
+# the packages and a failed install (a mirror hiccup) does not stop the boot.
+# The nightly of 29/11 got "guest is up and provisioned" from a guest with
+# cargo and no C compiler, and `build` died on "linker `cc` not found". `up`
+# therefore checks, once the guest is up, cloud-init's own verdict and the
+# tools the next steps call: cc and make (`build`: cargo's build scripts,
+# nn-bench), bpftool (the privileged suites), cargo (`build`), rsync (`sync`).
+# A missing tool gets its distro package installed once, inside the guest
+# (apt-get, dnf on the RHEL family, each bounded); then the check runs again.
+# What is still missing fails `up` with one line and at most 20 error lines;
+# a cloud-init error or degraded state with every tool present only warns
+# (some guests report unrelated cloud-init errors).
+# The script prints facts, guest_provision_check judges them.
+GUEST_PROVISION_REMOTE=$(cat <<'REMOTE'
+export PATH="$PATH:/usr/sbin:/sbin"
+[ -r "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+tools="cc make bpftool cargo rsync"
+have() {
+    case $1 in
+        bpftool) sudo bpftool version >/dev/null 2>&1 ;;   # Ubuntu's is a wrapper
+        *) command -v "$1" >/dev/null 2>&1 ;;
+    esac
+}
+missing() { local t m=""; for t in $tools; do have "$t" || m="$m $t"; done; echo "${m# }"; }
+ci_text=$(timeout "${NN_CI_WAIT:-600}" cloud-init status --wait --long 2>&1 </dev/null)
+ci_state=$(printf '%s\n' "$ci_text" | sed -n 's/^status: *//p' | head -1)
+ci_ext=$(printf '%s\n' "$ci_text" | sed -n 's/^extended_status: *//p' | head -1)
+ci_state=${ci_ext:-${ci_state:-unknown}}
+ci_errs() {
+    { printf '%s\n' "$ci_text" | sed -n '/^\(errors\|recoverable_errors\):/,/^[a-z_]*:/{/^[a-z_]*:/!p}'
+      sudo grep -hiE 'failed to install|package install failed|(apt-get|dnf|yum).*(fail|error)|unable to (locate|fetch)' /var/log/cloud-init.log 2>/dev/null | tail -n 20; } \
+      | sed 's/^[[:space:]]*//' | grep -v '^$' | head -n 20
+}
+ci_bad() {
+    case $ci_state in *error*|*degraded*) return 0 ;; esac
+    return 1
+}
+miss=$(missing)
+if [ -n "$miss" ]; then
+    pkgs=""
+    . /etc/os-release
+    for t in $miss; do
+        if command -v apt-get >/dev/null 2>&1; then
+            case $t in
+                cc|make) pkgs="$pkgs build-essential" ;;
+                bpftool) if [ "${ID:-}" = ubuntu ]; then pkgs="$pkgs linux-tools-common linux-tools-$(uname -r)"; else pkgs="$pkgs bpftool"; fi ;;
+                rsync) pkgs="$pkgs rsync" ;;
+            esac
+        else
+            case $t in
+                cc) pkgs="$pkgs gcc" ;;
+                make|bpftool|rsync) pkgs="$pkgs $t" ;;
+            esac
+        fi
+    done
+    pkgs=$(printf '%s\n' $pkgs | sort -u | tr '\n' ' ')
+    case $ci_state in
+        *running*) running=1 ;;   # cloud-init still installs: its apt lock is held
+        *) running=0 ;;
+    esac
+    if [ "$running" = 1 ]; then
+        echo "retry=skip"
+    elif [ -n "$pkgs" ]; then
+        echo "retry=$pkgs"
+        if command -v apt-get >/dev/null 2>&1; then
+            timeout 300 sudo apt-get update -qq </dev/null >/dev/null 2>&1
+            timeout 600 sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq -o DPkg::Lock::Timeout=120 $pkgs </dev/null >/dev/null 2>&1
+        else
+            timeout 600 sudo dnf install -y -q $pkgs </dev/null >/dev/null 2>&1
+        fi
+        echo "retry-rc=$?"
+    else
+        echo "retry=none (no distro package provides: $miss)"
+    fi
+    miss=$(missing)
+fi
+echo "ci=$ci_state"
+echo "missing=$miss"
+if [ -n "$miss" ]; then ci_errs | sed 's/^/err|/'; echo "result=fail"
+elif ci_bad; then ci_errs | head -n 5 | sed 's/^/err|/'; echo "result=warn"
+else echo "result=ok"; fi
+REMOTE
+)
+guest_provision_check() {
+    local out line res="" ci="" miss="" retry=""
+    local -a errs=()
+    # NN_LAB_CLOUD_INIT_WAIT: how long `cloud-init status --wait` may take (s)
+    out=$(vssh bash -s <<<"NN_CI_WAIT=${NN_LAB_CLOUD_INIT_WAIT:-600}
+$GUEST_PROVISION_REMOTE" 2>&1) || true
+    while IFS= read -r line; do
+        case $line in
+            result=*) res=${line#result=} ;;
+            ci=*) ci=${line#ci=} ;;
+            missing=*) miss=${line#missing=} ;;
+            retry=*) retry=${line#retry=} ;;
+            err\|*) errs+=("${line#err|}") ;;
+        esac
+    done <<<"$out"
+    if [[ -z $res ]]; then
+        die "guest provisioning check gave no verdict: ${out:-no output}"
+    fi
+    if [[ $retry == skip ]]; then
+        log "guest provisioning: cloud-init is still running after ${NN_LAB_CLOUD_INIT_WAIT:-600}s: package retry skipped (its apt lock is held)"
+    elif [[ -n $retry ]]; then
+        log "guest provisioning: reinstalled once inside the guest: $retry"
+    fi
+    local e
+    if [[ $res == warn ]]; then
+        log "cloud-init reported $ci; tools present, continuing"
+        for e in "${errs[@]:0:5}"; do printf 'nn-lab:   cloud-init| %s\n' "$e" >&2; done
+        return 0
+    fi
+    if [[ $res == ok ]]; then
+        return 0
+    fi
+    for e in "${errs[@]:0:20}"; do printf 'nn-lab:   cloud-init| %s\n' "$e" >&2; done
+    log "guest provisioning incomplete: missing ${miss:-none} (cloud-init: ${ci:-unknown})"
+    exit 1
+}
+# <<< guest-provision-check
+
 cmd_up() {
     if [[ $ACCEL == whpx ]]; then
         whpx_up
@@ -826,6 +950,7 @@ cmd_up() {
     wait_ssh "${NN_LAB_BOOT_TIMEOUT:-900}"
     guest_provision_bpftool
     guest_provision_nftables
+    guest_provision_check
     cmd_check
 }
 
@@ -863,6 +988,7 @@ if bv=$(sudo bpftool version 2>/dev/null) && [ -n "$bv" ]; then
 else
     echo "bpftool     : missing ('bpftool version' fails; Ubuntu: linux-tools-$(uname -r))"
 fi
+command -v cc >/dev/null && echo "cc          : $(cc --version | head -1)" || { echo "cc          : MISSING"; exit 1; }
 source ~/.cargo/env 2>/dev/null && echo "cargo       : $(cargo --version)" || { echo "cargo       : MISSING"; exit 1; }
 echo "mem         : $(free -g | awk '/Mem:/ {print $2}') GiB, cpus: $(nproc)"
 REMOTE
@@ -1929,10 +2055,16 @@ cmd_test_one() {
     # agent (`nn-lab.sh test-one cgroup_join_privileged_e2e`), on a purged
     # pin root as test-ignored runs it: the tracker's behaviour test, and
     # its mutations, without the whole suite.
+    # Lot M11: an optional name filter (libtest's), to repeat one test of
+    # the target without the others (`test-one cgroup_join_privileged_e2e
+    # the_child_of_a_tainted_process_is_not_exempt`); a filter that is not
+    # a plain test name is refused rather than passed to the guest's shell.
     vm_running || die "guest is not running"
-    local t=${1:?test target}
+    local t=${1:?test target} filter=${2:-}
+    [[ $t =~ ^[A-Za-z0-9_]+$ ]] || die "test-one: '$t' is not a test target's name"
+    [[ -z $filter || $filter =~ ^[A-Za-z0-9_:]+$ ]] || die "test-one: '$filter' is not a test name filter"
     lab_purge_pins >/dev/null
-    lab_ignored_run 1/1 "$t" "sudo -E env \"PATH=\$PATH\" cargo test --release $LAB_CARGO_LOCKED -p northnarrow-agent --features test-privileged,debug-trigger --test $t -- --ignored --test-threads=1"
+    lab_ignored_run 1/1 "$t${filter:+ $filter}" "sudo -E env \"PATH=\$PATH\" cargo test --release $LAB_CARGO_LOCKED -p northnarrow-agent --features test-privileged,debug-trigger --test $t -- --ignored --test-threads=1${filter:+ $filter}"
 }
 
 cmd_exempt_check() {
@@ -2851,6 +2983,7 @@ cmd_help() { awk 'NR == 1 { next } !/^#/ { exit } { sub(/^# ?/, ""); print }' "$
 
 case "${1:-help}" in
     up)            cmd_up ;;
+    provision-check) vm_running || die "guest is not running (nn-lab.sh up)"; guest_provision_check ;;
     check)         cmd_check ;;
     sync)          cmd_sync ;;
     build)         cmd_build ;;

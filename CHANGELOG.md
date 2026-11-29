@@ -58,6 +58,29 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   longer waits forever on a lock another test held at the fork (the CI test
   job held for hours twice), every such child is bounded, and the CI test
   job has a 45-minute bound.
+- Lot M11: the closed row of an outbound TLS flow carries its ClientHello
+  fingerprint even when the TLS pump read the hello before the connect
+  reached the flow tracker. The connect's pump feeds the tracker after it
+  has waited for the DNS pumps; the TLS pump attaches at once, and a hello
+  sent right after its connect was often read first: the fingerprint was
+  dropped, and the row had no `ja3`, `ja4` or `sni` (the nightly lab run
+  of 29/11 on AlmaLinux 9, `net_tls_client_hello_fingerprint_on_the_flow_row`;
+  once on Ubuntu 24.04 before). The tracker now keeps such a fingerprint
+  for its connect (at most 1,024, the oldest going first), and a row
+  synthesised at a close that came before its connect takes it too.
+  `a_fingerprint_read_before_its_connect_is_the_flow_s`,
+  `a_close_first_flow_s_row_carries_its_early_fingerprint`,
+  `the_early_fingerprints_are_bounded_oldest_first`,
+  `a_hello_read_before_its_connect_joins_the_flow_after`.
+- Lot M11: the AlmaLinux 9 nightly runs the whole of
+  `r011_records_a_name_and_kills_a_moved_tree_or_modprobe_options`: it
+  stages the module decompressed where the kernel cannot decompress one
+  (el9's 5.14), so that the load from `/tmp` is one by its file (R018
+  Critical), and checks the declared el9 behaviour on the compressed image
+  (R018 High, "no file: init_module"). Its line in
+  `deploy/lab/expected-failures.tsv` is gone; the test's steps after that
+  assertion had never run on AlmaLinux 9. `nn-lab.sh test-one` takes a test
+  name filter.
 - Lot M9: a start of the agent whose binary its predecessor did not mark
   (an upgrade's, a test's fresh copy) keeps its role. The nightly lab run
   of 28/11 on AlmaLinux 9 refused such a start at the sensors gate: once

@@ -2102,3 +2102,151 @@ fn a_unit_that_does_not_start_prints_the_agent_s_refusal() {
         "a started unit reads no journal: {calls}"
     );
 }
+
+// ── guest provisioning check (nightly of 29/11: no `cc` in a "provisioned" guest) ──
+
+/// Runs `guest_provision_check` of nn-lab.sh against a fake guest: a bin
+/// directory holding stubs for the guest's tools, `cloud-init status` and
+/// `apt-get`. `cloud` is what `cloud-init status --long` prints; `apt_works`
+/// says whether the stub apt-get installs the C toolchain. Returns the output
+/// and the apt-get calls recorded.
+fn provision_check(name: &str, with_cc: bool, cloud: &str, apt_works: bool) -> (Output, String) {
+    let dir = outside_dir(name);
+    let bin = dir.0.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    for t in [
+        "bash", "cat", "sed", "grep", "head", "tail", "sort", "tr", "uname", "timeout", "env",
+        "printf", "date", "sleep",
+    ] {
+        let real = Command::new("bash")
+            .arg("-c")
+            .arg(format!("command -v {t}"))
+            .output()
+            .unwrap();
+        let real = String::from_utf8(real.stdout).unwrap();
+        std::os::unix::fs::symlink(real.trim(), bin.join(t)).unwrap();
+    }
+    let calls = dir.0.join("apt-calls");
+    for t in ["cargo", "rsync"] {
+        write_exec(&bin.join(t), "#!/bin/bash\nexit 0\n");
+    }
+    if with_cc {
+        for t in ["cc", "make"] {
+            write_exec(&bin.join(t), "#!/bin/bash\nexit 0\n");
+        }
+    }
+    write_exec(
+        &bin.join("sudo"),
+        "#!/bin/bash\n[ \"$1\" = bpftool ] && exit 0\nexec \"$@\"\n",
+    );
+    fs::write(dir.0.join("cloud"), cloud).unwrap();
+    write_exec(
+        &bin.join("cloud-init"),
+        &format!("#!/bin/bash\ncat {}/cloud\n", dir.0.display()),
+    );
+    let make_tools = if apt_works {
+        format!(
+            "for t in cc make; do printf '#!/bin/bash\\nexit 0\\n' > {b}/$t; chmod +x {b}/$t; done",
+            b = bin.display()
+        )
+    } else {
+        "exit 100".to_string()
+    };
+    write_exec(
+        &bin.join("apt-get"),
+        &format!(
+            "#!/bin/bash\necho \"$*\" >> {}\ncase \"$*\" in *install*) {make_tools};; esac\nexit 0\n",
+            calls.display()
+        ),
+    );
+    let script = format!(
+        "log() {{ printf 'nn-lab: %s\\n' \"$*\" >&2; }}; die() {{ log \"ERROR: $*\"; exit 1; }}\n\
+         vssh() {{ PATH={bin} \"$@\"; }}\n{block}\nguest_provision_check; echo RC=$?",
+        bin = bin.display(),
+        block = block("deploy/lab/nn-lab.sh", "guest-provision-check"),
+    );
+    let out = bash(&script, &[], &[]);
+    let apt = fs::read_to_string(&calls).unwrap_or_default();
+    (out, apt)
+}
+
+#[test]
+fn up_checks_the_guest_has_the_tools_the_next_steps_call() {
+    // healthy guest: passes, installs nothing
+    let (out, apt) = provision_check("prov-ok", true, "status: done\n", true);
+    assert!(text(&out).contains("RC=0"), "{}", text(&out));
+    assert_eq!(apt, "", "a healthy guest must not be touched");
+
+    // the nightly of 29/11: no compiler, the package install did not run;
+    // one retry repairs it
+    let (out, apt) = provision_check("prov-retry", false, "status: done\n", true);
+    let t = text(&out);
+    assert!(t.contains("RC=0"), "{t}");
+    assert!(t.contains("reinstalled once"), "{t}");
+    assert!(
+        apt.contains("install") && apt.contains("build-essential"),
+        "{apt}"
+    );
+    assert_eq!(apt.matches("install").count(), 1, "one retry only: {apt}");
+
+    // the retry cannot fix it: one clear line, nonzero exit, no "RC=0"
+    let cloud = "status: done\nerrors:\n\t- failed to install packages\n";
+    let (out, _) = provision_check("prov-fail", false, cloud, false);
+    let t = text(&out);
+    assert!(!t.contains("RC=0"), "{t}");
+    assert!(
+        t.contains("nn-lab: guest provisioning incomplete: missing cc make (cloud-init: done)\n"),
+        "{t}"
+    );
+    assert!(t.contains("cloud-init| "), "{t}");
+
+    // a cloud-init error or degraded state with every tool present only warns
+    for (name, cloud, status) in [
+        ("prov-ci-error", "status: error\nerrors:\n\t- x\n", "error"),
+        (
+            "prov-degraded-pkg",
+            "status: done\nextended_status: degraded done\nrecoverable_errors:\n\tWARNING:\n\t\t- Failed to install packages: ['build-essential']\n",
+            "degraded done",
+        ),
+    ] {
+        let (out, apt) = provision_check(name, true, cloud, true);
+        let t = text(&out);
+        assert!(t.contains("RC=0"), "{t}");
+        assert!(
+            t.contains(&format!(
+                "nn-lab: cloud-init reported {status}; tools present, continuing\n"
+            )),
+            "{t}"
+        );
+        assert_eq!(apt, "", "nothing to reinstall: {apt}");
+    }
+
+    // cloud-init still running: no package retry (its apt lock), a clear line
+    let (out, apt) = provision_check("prov-running", false, "status: running\n", true);
+    let t = text(&out);
+    assert!(!t.contains("RC=0"), "{t}");
+    assert!(t.contains("package retry skipped"), "{t}");
+    assert_eq!(apt, "", "{apt}");
+
+    // the same error state with a tool still missing after the retry fails
+    let (out, _) = provision_check("prov-ci-error-missing", false, "status: error\n", false);
+    let t = text(&out);
+    assert!(!t.contains("RC=0"), "{t}");
+    assert!(t.contains("missing cc make (cloud-init: error)"), "{t}");
+}
+
+/// Removing either call of `guest_provision_check` (KVM/TCG `cmd_up`, WHPX
+/// `whpx_up`) would let `up` report an incomplete guest as provisioned.
+#[test]
+fn both_up_paths_run_the_provisioning_check() {
+    let text = read("deploy/lab/nn-lab.sh");
+    for (name, from) in [("whpx_up", "whpx_up() {"), ("cmd_up", "cmd_up() {")] {
+        let start = text.find(from).unwrap_or_else(|| panic!("no {name}"));
+        let body = &text[start..];
+        let end = body.find("\n}\n").unwrap();
+        assert!(
+            body[..end].contains("guest_provision_check"),
+            "{name} does not call guest_provision_check"
+        );
+    }
+}

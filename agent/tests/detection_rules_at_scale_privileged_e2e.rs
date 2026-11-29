@@ -905,6 +905,72 @@ fn r018_records_of(fx: &Fixture, pid: u32) -> Vec<serde_json::Value> {
     .unwrap_or_else(|| panic!("no R018 record of loader {pid}: {:?}", of()))
 }
 
+/// Lot M11 (the AlmaLinux 9 nightly of 29/11): the image of the module at
+/// `ko` (suffix `suffix`) that a staged tree gets so that the kernel loads
+/// it from its file (`finit_module`), which R018 judges by its path, and
+/// its suffix. A compressed image on a kernel that cannot decompress one
+/// (no `/sys/module/compression`: before 5.17, el9's 5.14) is decompressed
+/// by kmod itself and handed over as a buffer (`init_module`): no path, so
+/// High, not Critical (KNOWN_LIMITATIONS, "RHEL family"). Such an image is
+/// staged decompressed — still a load from a tree in /tmp, by its file. A
+/// compression this cannot undo fails the test (never a skip).
+fn file_loadable_image(ko: &str, suffix: &str) -> (Vec<u8>, String) {
+    let in_kernel = Path::new("/sys/module/compression").exists();
+    if suffix == ".ko" || in_kernel {
+        return (
+            std::fs::read(ko).expect("read the module image"),
+            suffix.to_string(),
+        );
+    }
+    // python3's own modules for xz and gzip (the tests' python3 is there
+    // already); zstd's tool
+    let mut c = match suffix {
+        ".ko.xz" | ".ko.gz" => {
+            let module = if suffix == ".ko.xz" { "lzma" } else { "gzip" };
+            let mut c = Command::new("python3");
+            c.args([
+                "-I",
+                "-c",
+                &format!(
+                    "import {module}, sys; sys.stdout.buffer.write({module}.open(sys.argv[1]).read())"
+                ),
+                ko,
+            ]);
+            c
+        }
+        ".ko.zst" => {
+            let mut c = Command::new("zstd");
+            c.args(["-dc", ko]);
+            c
+        }
+        other => panic!("a module image compressed as {other:?}: no tool to stage it as a file"),
+    };
+    let out = c
+        .output()
+        .unwrap_or_else(|e| panic!("decompressing {ko}: {e}"));
+    assert!(
+        out.status.success() && out.stdout.starts_with(b"\x7fELF"),
+        "decompressing {ko}: {:?}",
+        out.status
+    );
+    (out.stdout, ".ko".to_string())
+}
+
+/// Lot M11: the agent's VERDICT line of R018 for the load by `pid` (its
+/// reasoning names the file, or "no file: init_module"), waited for.
+fn r018_line_of(fx: &Fixture, pid: u32) -> String {
+    let pid_field = format!("target_pid={pid} ");
+    let line = || -> Option<String> {
+        std::fs::read_to_string(&fx.agent_log)
+            .ok()?
+            .lines()
+            .find(|l| l.contains("rule=R018_KernelModuleLoad") && l.contains(&pid_field))
+            .map(str::to_string)
+    };
+    common::wait_until(VERDICT_POLL_TIMEOUT, line)
+        .unwrap_or_else(|| panic!("no R018 VERDICT line of {pid} in the agent's log"))
+}
+
 /// Lot 279: `c` without the environment variables R011 kills a module
 /// tool on (`MODPROBE_OPTIONS`, `LD_PRELOAD`, `LD_AUDIT`,
 /// `LD_LIBRARY_PATH`) — the test runner's own: cargo runs the tests with its
@@ -979,7 +1045,12 @@ fn assert_r011(fx: &Fixture, pid: u32, verdict: &str, why: &str) {
 /// - `modprobe -d <a tree in /tmp>`: R011 kills on the argument alone;
 /// - the same tree through `MODPROBE_OPTIONS`, which the sensor does not
 ///   see: R011 kills on the environment the exec pump read at the exec (and
-///   R018 records the load from /tmp, Critical);
+///   R018 records the load from /tmp, Critical). Lot M11: the staged image
+///   is one the kernel reads from its file ([`file_loadable_image`]); on a
+///   kernel that cannot decompress a compressed one (el9's 5.14) kmod hands
+///   it over as a buffer, and a second tree with the compressed image checks
+///   that declared behaviour: R011 kills, R018 records it High, "no file:
+///   init_module" (KNOWN_LIMITATIONS, "RHEL family");
 /// - an option after the module name (`modprobe dummy -q`): R011 kills —
 ///   whether it is an option is the environment's to say;
 /// - `LD_PRELOAD` in the environment (the re-review of #498, DC-2): R011
@@ -1057,7 +1128,9 @@ fn r011_records_a_name_and_kills_a_moved_tree_or_modprobe_options() {
         .path()
         .join(format!("lib/modules/{release}/kernel/drivers/net"));
     std::fs::create_dir_all(&dir).expect("mkdir staged tree");
-    std::fs::copy(&ko, dir.join(format!("dummy{suffix}"))).expect("copy into the staged tree");
+    let (image, staged_suffix) = file_loadable_image(&ko, &suffix);
+    std::fs::write(dir.join(format!("dummy{staged_suffix}")), &image)
+        .expect("write into the staged tree");
     assert!(
         Command::new("depmod")
             .args(["-b", &root, &release])
@@ -1082,6 +1155,46 @@ fn r011_records_a_name_and_kills_a_moved_tree_or_modprobe_options() {
         "R018 records the load from the staged tree: {r018:?}"
     );
     unload("dummy");
+
+    // Lot M11: where kmod hands the kernel a buffer for a compressed image
+    // (the staged image above was decompressed for it), the declared
+    // behaviour, by the compressed image itself: R011 kills on the
+    // argument, R018 has no file to judge by its path — High, not Critical.
+    if staged_suffix != suffix {
+        let buffered = tempfile::Builder::new()
+            .prefix("nn-m11-tree-")
+            .tempdir_in("/tmp")
+            .expect("tempdir in /tmp");
+        let broot = buffered.path().to_str().expect("utf-8 tempdir").to_string();
+        let bdir = buffered
+            .path()
+            .join(format!("lib/modules/{release}/kernel/drivers/net"));
+        std::fs::create_dir_all(&bdir).expect("mkdir the compressed image's tree");
+        std::fs::copy(&ko, bdir.join(format!("dummy{suffix}")))
+            .expect("copy into the compressed image's tree");
+        assert!(
+            Command::new("depmod")
+                .args(["-b", &broot, &release])
+                .status()
+                .is_ok_and(|s| s.success()),
+            "depmod -b (the compressed image)"
+        );
+        let (pid, _) = run_tool("/sbin/modprobe", &["-d", &broot, "dummy"], &[]);
+        assert_r011(&fx, pid, "KillProcess", "names a file");
+        let r018 = r018_records_of(&fx, pid);
+        assert!(
+            r018.iter().any(|r| r["severity"] == "High"),
+            "R018 records a buffered load from the staged tree High (KNOWN_LIMITATIONS, \
+             \"RHEL family\"): {r018:?}"
+        );
+        assert!(
+            r018.iter().all(|r| r["severity"] != "Critical"),
+            "a buffer names no path to judge Critical: {r018:?}"
+        );
+        let line = r018_line_of(&fx, pid);
+        assert!(line.contains("(no file: init_module)"), "{line}");
+        unload("dummy");
+    }
 
     // An option after the module name.
     let (pid, _) = run_tool("/sbin/modprobe", &["dummy", "-q"], &[]);

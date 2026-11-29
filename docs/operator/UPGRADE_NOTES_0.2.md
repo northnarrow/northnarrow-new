@@ -314,6 +314,12 @@ experimental, off by default).
 - **The stop's deadline (lot M13).** The stop's wait for the sensor pumps
   is bounded by the stop's drain budget; a stop cut at its deadline names
   each stage and when it began in its ERROR line (`stages=`).
+- **A ClientHello read before its connect (lot M11).** The TLS pump can
+  read a flow's ClientHello before the connect's pump has handed the
+  connect to the flow tracker (it waits for the DNS pumps first); the
+  fingerprint was then dropped. It is now kept for the connect (at most
+  1,024 at once): more closed rows in `netflow.jsonl` and more open-flow
+  snapshots carry `ja3`, `ja4` and `sni` (`NETWORK_TELEMETRY.md` §3).
 - Nothing to configure.
 
 ## 11. What the stage's lab round measured
