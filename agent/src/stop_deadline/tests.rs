@@ -106,7 +106,9 @@ fn the_note_names_each_stage_and_when_it_began() {
         "the stages since the begin, in order: {}",
         e.stages
     );
-    assert!(said[0].1 < 100 && said[1].1 >= 120, "{}", e.stages);
+    // the offsets are each stage's own, from the begin: the 120 ms slept
+    // between the two is between their offsets (no bound on the scheduler)
+    assert!(said[1].1 >= said[0].1 + 120, "{}", e.stages);
 }
 
 /// Lot 388 (the triage of #595, a): the watchdog round's handle tells the

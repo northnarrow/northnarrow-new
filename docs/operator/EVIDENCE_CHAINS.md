@@ -27,9 +27,11 @@ repository, not shipped with the release):
 
 `chain verify` may run while the agent writes and rotates: each pass takes
 the archives' names before and after it, and a pass during which they
-changed is done again (lot M13), so the
-report is of one state of the set — a check that read the archives before a
-rotation and the active file after it verified only a prefix. Four passes
+changed is done again (lot M13): it never says `OK` over two states — a
+check that read the archives before a rotation and the active file after it
+verified only a prefix. A rare false `BROKEN` remains possible while the
+retention runs (the manifest's `Evicted` rows follow the removal of the
+archives): run it again. Four passes
 that all saw a rotation give `BROKEN` ("rotated during each of 4 passes"):
 run it again. An archive whose `Rotated` row the signed manifest holds, past
 the newest archive on disk and with no `Evicted` row, is `BROKEN` too: the

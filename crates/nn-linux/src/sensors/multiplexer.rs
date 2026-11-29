@@ -1022,8 +1022,9 @@ impl<G: ExecGuards> SensorMultiplexer<G> {
     ///
     /// Lot M13: the pumps' end is waited for at most `wait` — what the
     /// stop's drain bound leaves of [`crate::sensors::pump::STOP_WITHIN`];
-    /// the pumps still running then are named (WARN): a batch one reads
-    /// after it is not in the stop row.
+    /// the pumps still running then are named (WARN, and in the signed
+    /// stop row, `complete: false`): a batch one reads after it is not in
+    /// the row's count.
     pub fn stop_bus(&mut self, wait: std::time::Duration) -> [u64; nn_core::bus::QUEUES] {
         let Some(rx) = self.rx.as_mut() else {
             // the receiver is still the decision thread's (a caller that did
@@ -1050,7 +1051,7 @@ impl<G: ExecGuards> SensorMultiplexer<G> {
                  is not in the stop row"
             );
         }
-        self.bus_losses.stop(&self.bus_stats, queued);
+        self.bus_losses.stop(&self.bus_stats, queued, &running);
         queued
     }
 

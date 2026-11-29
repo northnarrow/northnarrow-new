@@ -3341,7 +3341,9 @@ struct ManifestFacts {
 /// test saw 446 of 482 rows, its rotation thread rotating at the verify).
 /// So the archives' names are taken before and after each pass, and a pass
 /// during which they changed is done again ([`VERIFY_PASSES`] at most; then [`LogSetError::SetKeptRotating`]):
-/// the report is of one state of the set, never of two.
+/// an `Ok` is never of two states of the set. (The manifest's `Evicted`
+/// rows follow the archives' removal: a pass during the retention can still
+/// see one removed before its row — a false break, never a shorter `Ok`.)
 pub fn verify_log_set<P: Serialize + DeserializeOwned + ChainPayload>(
     active_path: &Path,
     pubkey: &VerifyingKey,
@@ -5828,7 +5830,10 @@ mod tests {
             matches!(err, LogSetError::RotatedArchiveMissing { seq: 2, .. }),
             "{err:?}"
         );
-        // an evicted archive is no removal: its `Evicted` row answers it
+        // a retained set whose oldest archive was evicted is no removal:
+        // the check is of the rotations past the newest archive (the
+        // writer evicts the oldest only, so an `Evicted` row past the
+        // newest never occurs with a budget of one archive or more)
         let dir = TempDir::new().unwrap();
         let active = dir.path().join("test.jsonl");
         let mut log = RotatingChainLog::<TestPayload, _>::open(
@@ -5843,6 +5848,78 @@ mod tests {
         drop(log);
         let kept = verify_log_set::<TestPayload>(&active, &pk).unwrap();
         assert_eq!((kept.earliest_retained_seq, kept.total_records), (2, 5));
+    }
+
+    /// Lot M13 (the review of #659, F1): a set that rotates during every
+    /// pass — here a new archive renamed in while each pass is held at the
+    /// manifest's open — is never reported `Ok`: each pass alone verifies a
+    /// prefix (`Ok`, its last archive's successors not counted), and after
+    /// [`VERIFY_PASSES`] the verifier says it could not verify one state.
+    #[test]
+    fn a_set_rotating_through_every_pass_is_never_ok() {
+        use std::sync::mpsc;
+        let dir = TempDir::new().unwrap();
+        let active = dir.path().join("test.jsonl");
+        let kp = dir.path().join("key");
+        let pk = key_at(&kp).verifying_key();
+        let manifest = manifest_path(&active);
+        let mut log = open_log(&active, &kp, 1 << 30);
+        rows_then_rotation(&mut log, 0, 5);
+        rows_then_rotation(&mut log, 5, 5);
+        // the manifest each pass reads: as it was before the later
+        // rotations (their rows not read yet)
+        let read_before = fs::read(&manifest).unwrap();
+        let later = VERIFY_PASSES as u64;
+        for r in 0..later {
+            rows_then_rotation(&mut log, 10 + 5 * r, 5);
+        }
+        drop(log);
+        let whole = verify_log_set::<TestPayload>(&active, &pk).unwrap();
+        assert_eq!(whole.total_records, 10 + 5 * later);
+        // the archives the passes will see renamed in, one per pass
+        let held: Vec<PathBuf> = (0..later)
+            .map(|r| {
+                let h = dir.path().join(format!("held-{r}"));
+                fs::rename(archive_path(&active, 3 + r), &h).unwrap();
+                h
+            })
+            .collect();
+        fs::remove_file(&manifest).unwrap();
+        let Ok(made) = std::process::Command::new("mkfifo").arg(&manifest).status() else {
+            eprintln!("skipped: no mkfifo on this host");
+            return;
+        };
+        assert!(made.success(), "mkfifo");
+        let (a, m) = (active.clone(), manifest.clone());
+        let rotor = std::thread::spawn(move || {
+            for (r, h) in held.iter().enumerate() {
+                // pass r has listed the archives and opens the manifest
+                let mut w = OpenOptions::new().write(true).open(&m).unwrap();
+                fs::rename(h, archive_path(&a, 3 + r as u64)).unwrap();
+                w.write_all(&read_before).unwrap();
+                // a fresh FIFO for the next pass before this one's end: its
+                // open never joins the pipe pass r still reads
+                fs::remove_file(&m).unwrap();
+                let made = std::process::Command::new("mkfifo").arg(&m).status();
+                assert!(made.is_ok_and(|s| s.success()), "mkfifo");
+            }
+        });
+        let (tx, rx) = mpsc::channel();
+        let a = active.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(verify_log_set::<TestPayload>(&a, &pk));
+        });
+        let r = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the verifier ends");
+        assert!(
+            matches!(
+                r,
+                Err(LogSetError::SetKeptRotating { passes, .. }) if passes == VERIFY_PASSES
+            ),
+            "{r:?}"
+        );
+        rotor.join().unwrap();
     }
 
     /// Lot M13 (the actions chain's test in the CI of #652): the verifier

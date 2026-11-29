@@ -3283,6 +3283,10 @@ mod tests {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork");
         if pid == 0 {
+            // lot M13 (the review of #659): a child held (a lock another
+            // test's thread held at the fork) ends, failing its test
+            // SAFETY: alarm has no preconditions.
+            unsafe { libc::alarm(60) };
             // a descriptor the parent does not hold, at a number it has free
             let mine: Vec<File> = (0..8)
                 .filter_map(|_| open_path(&p, libc::O_PATH).ok())
