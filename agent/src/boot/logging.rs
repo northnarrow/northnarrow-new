@@ -4,13 +4,11 @@
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
-use super::cli::Cli;
-
 /// The log stream (one event, one journal line: lab PR 167), then what the
-/// start says before anything else — the removed advisor's settings, a
+/// start says before anything else — a
 /// core-dump guard that failed, the OOM adjustment (R11a, lab PR 261:
 /// `run`'s first lines).
-pub(crate) fn init(cli: &Cli, undumpable: std::io::Result<()>) {
+pub(crate) fn init(undumpable: std::io::Result<()>) {
     // Lab finding (external audit EBPF-001 work): when the log stream is
     // gone — journald@northnarrow stopped, at shutdown or by root — the
     // fmt layer reported the failed write with `eprintln!`, which panics
@@ -31,10 +29,9 @@ pub(crate) fn init(cli: &Cli, undumpable: std::io::Result<()>) {
         .init();
 
     info!("NorthNarrow agent starting...");
-    // Wave 4 (lab PR 214): the settings of the removed LLM advisor that an
-    // older unit or drop-in still passes, each named, none fatal.
-    northnarrow_agent::removed_settings::warn_removed(
-        &cli.removed_flags(),
+    // Review of #652 (P2): a removed variable of the LLM advisor is
+    // ignored and named; the start goes on.
+    northnarrow_agent::removed_settings::warn_removed_env(
         &northnarrow_agent::removed_settings::removed_env_in_process(),
     );
     // Lab PR 216: a failure is an ERROR, not a refusal to protect.

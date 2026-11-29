@@ -357,11 +357,14 @@ first line — on Debian 13,
 `net_privileged_e2e::net_outbound_connect_records_flow_with_dns_attribution`
 failed (the guest resolves through `nss-resolve`, a follow-up since lab PR
 164) — went with lab PR 229, which attributes the names asked through
-systemd-resolved's NSS module. Today it holds one, on AlmaLinux 9 (lot
-1.10): `detection_rules_at_scale_privileged_e2e::r011_records_a_name_and_kills_a_moved_tree_or_modprobe_options`,
+systemd-resolved's NSS module. The second, on AlmaLinux 9 (lot 1.10):
+`detection_rules_at_scale_privileged_e2e::r011_records_a_name_and_kills_a_moved_tree_or_modprobe_options`,
 whose R018 record of a load from a staged module tree is High, not Critical
 (el9's kmod decompresses the `.ko.xz` itself and loads it with
-`init_module`: the kernel sees no file). An expected failure is never hidden: it is counted in
+`init_module`: the kernel sees no file), went with lot M11: the test stages
+the image decompressed where the kernel cannot decompress one (a load by
+its file, Critical), and checks the compressed image's load High, "no
+file: init_module", the declared behaviour. Today the list is empty. An expected failure is never hidden: it is counted in
 `failed`, given its own column and listed with its outcome and follow-up;
 it fails the run when it passes (the follow-up is fixed: remove its line)
 or does not run, and it does not excuse the same test on another guest.

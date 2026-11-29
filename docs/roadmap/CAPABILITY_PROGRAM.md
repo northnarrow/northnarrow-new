@@ -14874,6 +14874,52 @@ no level changed.
   - Host: the full gates (6,185 workspace tests passed, golden ×5, MSRV 1.89, 15 fuzz targets, 5 portable targets, lockfiles unchanged); `verify-release-tag.sh version
     v0.1.0-alpha` passes; the CHANGELOG's 0.1.0-alpha section untouched
     (`verify-release-tag.sh` refuses an `[Unreleased]` on top).
+- **Lot M11 — the nightly on Debian 13 and AlmaLinux 9 after lot 2.3b (no
+  level change).** The manual nightly on `main` 8dfd102b (29/11): ubuntu
+  22.04, 24.04, 26.04 and Debian 12 green; Debian 13 and AlmaLinux 9 red.
+  - AlmaLinux 9, `net_tls_client_hello_fingerprint_on_the_flow_row` (the
+    flake seen once on 24.04 too): a real miss, not the test's wait. The
+    row of the python client's flow was there, its 517-byte hello sent,
+    `ja3` null. The TLS pump attaches a parsed hello to its pending flow at
+    once; the connect's pump hands the connect to the flow tracker only
+    after its DNS barrier, so a hello sent right after its connect was
+    often read first, and `attach_tls_pending` dropped it. The tracker now
+    keeps such a fingerprint for its connect (`EARLY_TLS_CAP`, 1,024,
+    oldest first), and a row synthesised at a close that came before its
+    connect takes it. Four named tests (three fail on `main`); a manual
+    mutation round of the stash, 11 mutants, 11 caught.
+  - AlmaLinux 9, `r011_records_a_name_and_kills_a_moved_tree_or_modprobe_options`:
+    the declared el9 behaviour (lot 1.10, KNOWN_LIMITATIONS "RHEL
+    family": kmod 28 decompresses the `.ko.xz` and loads a buffer, R018
+    High), already "failed as expected" in the nightly — but the test
+    stopped at that assertion, so its later cases never ran on el9. The
+    input changed, not the assertion: where the kernel cannot decompress a
+    module (no `/sys/module/compression`) the staged tree gets the image
+    decompressed, a load by its file (Critical, as elsewhere), and a second
+    tree with the compressed image checks the declared behaviour (R018
+    High, "no file: init_module"). Its line in
+    `deploy/lab/expected-failures.tsv` is gone.
+  - Debian 13, `the_child_of_a_tainted_process_is_not_exempt` (the child
+    of a tainted parent had no mark): reproduced on none of the three
+    commits, so the bisect ties it to neither #653 nor #654. Bisect on one
+    debian13 guest (6.12.118), each tree installed
+    first as the nightly does: 37ead994 17/17 twice, 40b48801 17/17 twice,
+    8dfd102b 17/17 and the test alone twice; a lab-only stress of the
+    scenario (never committed) 150 rounds under one agent and 25 with a
+    fresh agent each, 0 misses, and the whole target twice more. By the
+    code, a fork of a marked parent leaves the child unmarked only when the
+    parent, or the test runner it was started by, is "not known" (lost, or
+    started before a reset of the marks' epoch) or when the child's mark
+    cannot be inserted — never exempt either way, and nothing a refusal
+    hides. The test's failure now names which (the child's and the
+    parent's "not known" bytes, the marks' epoch) with the agent's log
+    tail, so the next occurrence is attributable. The intent is unchanged:
+    the mark must be the inherited taint, by the parent.
+  - `nn-lab.sh test-one <target> [<filter>]` (a filter checked as a test
+    name) runs one test of a target.
+  - Lab: AlmaLinux 9 (5.14.0-741.22.1 el9_9), the R011 test and the TLS
+    test 3/3 each with the fix; ubuntu 22.04 (5.15) the three tests 1/1
+    each with the fix.
 - **Lot M8 — Rust toolchain 1.100.1 (no behaviour change, no level
   change).** `channel = "1.100.1"` (released 2026-11-27: one library fix, so
   that some types are again seen as `Iterator`; no codegen or LLVM change, so

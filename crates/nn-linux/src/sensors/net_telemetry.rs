@@ -1504,6 +1504,57 @@ mod tests {
         assert_eq!((s2.records, s2.decoded), (1, 0));
     }
 
+    /// Lot M11: a hello read before the connect pump fed its connect to
+    /// the tracker (the connect pump waits for the DNS pumps first) joins
+    /// the flow once the connect comes — the nightly's AlmaLinux 9 row
+    /// with no `ja3` for a hello that was parsed.
+    #[test]
+    fn a_hello_read_before_its_connect_joins_the_flow_after() {
+        let tracker = Mutex::new(FlowTracker::default());
+        let mut raw = TlsHelloRaw::zeroed();
+        raw.flow_id = FlowTracker::corr_id(78, 0xabd);
+        let done = TlsOut::Complete {
+            ja3: "c".repeat(32),
+            ja4: "t13d1516h2_8daaf6152771_02713d6af862".into(),
+            sni: SniOut::Host("early.example".into()),
+            alpn: vec![],
+        };
+        let mut stats = PassStats::default();
+        ingest_hello(&raw, Some(&done), None, &tracker, &mut stats);
+        assert_eq!((stats.records, stats.decoded), (1, 1));
+        let info = crate::net::flow_tracker::TcpConnectInfo {
+            start_ns: 78,
+            sk_ptr: 0xabd,
+            family: 2,
+            src_addr: "0.0.0.0".parse().unwrap(),
+            src_port: 0,
+            dst_addr: "198.51.100.7".parse().unwrap(),
+            dst_port: 443,
+            proto: 6,
+            pid: 43,
+            uid: 1000,
+            comm: "python3".into(),
+            exe: None,
+            proc_start_ns: 1,
+        };
+        tracker.lock().on_tcp_connect(&info);
+        let snap = tracker.lock().due_snapshots(
+            100,
+            &crate::net::flow_tracker::SnapshotPolicy {
+                interval_ns: 1,
+                min_age_ns: 1,
+                max_per_tick: 4,
+            },
+        );
+        assert_eq!(
+            snap.flows[0]
+                .tls_fingerprint
+                .as_ref()
+                .and_then(|f| f.sni.as_deref()),
+            Some("early.example")
+        );
+    }
+
     #[test]
     fn held_counts_count_only_with_their_flags() {
         let got: Vec<Event> =
