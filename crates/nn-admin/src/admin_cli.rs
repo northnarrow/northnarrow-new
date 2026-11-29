@@ -4221,6 +4221,7 @@ mod tests {
             interactive: true,
             script_sha256: [0; 32],
             accepted_foreign: vec![[0x0f; 32]],
+            renew_generation: 0,
         };
         for (reply, generation) in [(AdminResult::Success, 3), (AdminResult::ActionFailed, 0)] {
             let want = extra.clone();

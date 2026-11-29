@@ -35,9 +35,10 @@
 //! marker, the window's own signed grant — what the operator signed to
 //! open it, `OperationCode::TrustedInstallerTreeGrant`, one key carrying
 //! `trusted-installer` ([`STAND_DOWN_QUORUM`]) — and the watchdog honours
-//! it like a shutdown's, within the window's longest span
-//! ([`MAX_STAND_DOWN_SECS`]) after it was signed. A window's grant is
-//! honoured once (its nonce, as a shutdown's).
+//! it like a shutdown's, within the span the grant signed (its
+//! `window_secs`; the fix round of #654: a renewal's, the latest, once
+//! renewed — never past [`MAX_STAND_DOWN_SECS`]) after it was signed. A
+//! window's grant is honoured once (its nonce, as a shutdown's).
 
 use alloc::{format, string::String, vec::Vec};
 use core::fmt;
@@ -82,7 +83,7 @@ pub const MAX_GRACE_SECS: u64 = 300;
 /// the window's grant's, 1-of-N carrying `trusted-installer`.
 pub const STAND_DOWN_QUORUM: u8 = 1;
 /// Lot 2.3b: the longest a window's grant stands the roles down after it
-/// was signed (the window's ceiling, 600 s).
+/// was signed (the window's ceiling, 600 s): its signed span, clamped.
 pub const MAX_STAND_DOWN_SECS: u64 = 600;
 
 /// What the agent leaves for the watchdog.
@@ -250,11 +251,13 @@ pub fn verify(
             SHUTDOWN_QUORUM,
             Role::Shutdown,
         ),
+        // the fix round of #654 (decision 7): within the span the grant
+        // signed (a renewal's, the latest), never past the ceiling
         (
             OperationCode::TrustedInstallerTreeGrant,
-            OperationExtra::TrustedInstallerTreeGrant(_),
+            OperationExtra::TrustedInstallerTreeGrant(t),
         ) => (
-            MAX_STAND_DOWN_SECS,
+            u64::from(t.window_secs).min(MAX_STAND_DOWN_SECS),
             STAND_DOWN_QUORUM,
             Role::TrustedInstaller,
         ),
@@ -576,22 +579,40 @@ mod tests {
                 7_000,
             )
         };
-        let m = signed(&tree(NOW - 400), &[&installer], 4242);
+        let m = signed(&tree(NOW - 200), &[&installer], 4242);
         let ok = verify(&m, &e, |_| false).expect("honoured");
         assert_eq!(MAX_STAND_DOWN_SECS, 600, "the window's ceiling");
-        assert_eq!(
-            (ok.nonce, ok.grace_secs),
-            (window_nonce, MAX_STAND_DOWN_SECS)
-        );
+        // the fix round of #654 (decision 7): the span the grant signed
+        assert_eq!((ok.nonce, ok.grace_secs), (window_nonce, 300));
         assert_eq!(verify(&m, &e, |_| true), Err(Rejection::Replayed));
-        // past the span: the window's 600 s ceiling
-        let m = signed(&tree(NOW - (MAX_SKEW_SECS + 601)), &[&installer], 4242);
+        // past the signed span (300 s), not the ceiling
+        let m = signed(&tree(NOW - (MAX_SKEW_SECS + 301)), &[&installer], 4242);
         assert!(matches!(
             verify(&m, &e, |_| false),
             Err(Rejection::Expired { .. })
         ));
-        let m = signed(&tree(NOW - (MAX_SKEW_SECS + 599)), &[&installer], 4242);
+        let m = signed(&tree(NOW - (MAX_SKEW_SECS + 299)), &[&installer], 4242);
         assert!(verify(&m, &e, |_| false).is_ok(), "within the span");
+        // a span past the ceiling is the ceiling
+        let long = SignedPayload::new_trusted_installer_tree_grant(
+            window_nonce,
+            NOW - (MAX_SKEW_SECS + 599),
+            AGENT,
+            9_999,
+            700,
+            7_000,
+        );
+        let ok = verify(&signed(&long, &[&installer], 4242), &e, |_| false).expect("within 600 s");
+        assert_eq!(ok.grace_secs, MAX_STAND_DOWN_SECS);
+        let long = SignedPayload::new_trusted_installer_tree_grant(
+            window_nonce,
+            NOW - (MAX_SKEW_SECS + 601),
+            AGENT,
+            9_999,
+            700,
+            7_000,
+        );
+        assert!(verify(&signed(&long, &[&installer], 4242), &e, |_| false).is_err());
         // a key without the role (the shutdown key alone)
         let m = signed(&tree(NOW), &[&a.sks[0]], 4242);
         assert!(matches!(

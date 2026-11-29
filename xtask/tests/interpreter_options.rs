@@ -221,17 +221,21 @@ const KNOWN: &[(&str, usize, &str)] = &[
     ),
     (
         "crates/nn-core/src/anti_tamper/trusted_installer.rs",
-        1,
+        10,
         "lot 2.3b: dnf's and yum's program, the Python interpreter's first argument, compared \
          with their packaged paths (the admission policy's package-manager root) — no option \
-         read",
+         read; the fix round of #654 (decision 7): a script root's shell read by `runs_of` (the \
+         one reader), then our own scripts' operation flags after the script it names \
+         (install.sh's --upgrade, --package-configure, --package-stop, --package-verify, --help \
+         and -h; uninstall.sh's --help and -h): our scripts' options, no interpreter's",
     ),
     (
         "crates/nn-linux/src/anti_tamper/trusted_installer.rs",
-        2,
+        1,
         "lot 2.3b: a process's command line and environment (`/proc/<pid>/cmdline`, `environ`, \
-         NUL-separated) for the admission policy: a script root's arguments, each judged by its \
-         file's digest, a scriptlet's package by its manager's variables — no option read",
+         NUL-separated) for the admission policy: a scriptlet's package by its manager's \
+         variables — no option read (the fix round of #654: a script root's script named by \
+         nn-core's `script_operation`, through the one reader)",
     ),
     (
         "antitamper-bpf/src/start_check.rs",

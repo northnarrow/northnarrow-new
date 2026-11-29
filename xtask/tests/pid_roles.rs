@@ -66,7 +66,9 @@ fn every_kernel_lookup_of_protected_pids_goes_through_the_roles() {
         ("inode_protect.rs", 0, 4),
         ("bpf_defense.rs", 0, 1),
         ("fim_watch.rs", 0, 1),
-        ("execq.rs", 0, 2),
+        // the fix round of #654 (P2-5): the tracee of a refused traced exec
+        // is the caller itself (`nn_execq_refuse_traced`)
+        ("execq.rs", 0, 3),
         // lot 273: the moved task is a target, the writer a caller
         ("cgroup_guard.rs", 1, 2),
         // lot 273b: the process an `oom_score_adj` belongs to is a target,

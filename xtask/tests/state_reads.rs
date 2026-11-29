@@ -169,7 +169,22 @@ const ROLEWATCH: &str = "lot 2.2 (the review of #644, F3): /etc/ld.so.preload an
                          advisory only tells; the kernel judged each preloaded library at its \
                          mapping, and one that is not trusted code took the role away, signed";
 
+const HELD_STATE: &str = "the fix round of #654 (decision 9): a held process's state at the exec \
+                          quarantine's pass and verdict: unread, it is never taken for running — \
+                          no kill on a read that failed, the hold stays and its verdict decides";
+
 const KNOWN: &[(&str, &str, &str)] = &[
+    // the fix round of #654 (decision 9): a held process's state
+    (
+        "agent/src/execq/controller.rs",
+        "read_state(format!(\"/proc/{pid}/stat\"))",
+        HELD_STATE,
+    ),
+    (
+        "agent/src/execq/controller.rs",
+        "read_state(format!(\"/proc/{pid}/status\"))",
+        HELD_STATE,
+    ),
     // lot 2.3b: the window per process tree's inputs, each failing closed
     (
         "agent/src/admin/handlers/installer.rs",

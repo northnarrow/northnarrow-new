@@ -598,6 +598,12 @@ pub struct TrustedInstallerGrantExtra {
 /// [`MAX_ACCEPTED_FOREIGN`]): the pre-grant check refuses the window for
 /// any other such file (the design's section 3, "Code planted before the
 /// window").
+///
+/// The fix round of #654 (D6, the renewal): `renew_generation`, when not
+/// 0, makes the request the renewal of the open window of that generation
+/// for the same root — its deadline moved to `window_secs` from now, never
+/// past 600 s from the window's first grant; nothing else changes; 0 for a
+/// new window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustedInstallerTreeGrantExtra {
     pub window_secs: u32,
@@ -607,6 +613,7 @@ pub struct TrustedInstallerTreeGrantExtra {
     pub interactive: bool,
     pub script_sha256: [u8; 32],
     pub accepted_foreign: Vec<[u8; 32]>,
+    pub renew_generation: u64,
 }
 
 /// Lot 2.3b: the most digests [`TrustedInstallerTreeGrantExtra::accepted_foreign`]
@@ -1613,6 +1620,7 @@ impl SignedPayload {
                 interactive: false,
                 script_sha256: [0; 32],
                 accepted_foreign: Vec::new(),
+                renew_generation: 0,
             },
         )
     }

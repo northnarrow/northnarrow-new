@@ -956,6 +956,139 @@ fn a_refused_script_is_recorded_and_nothing_is_signalled() {
     assert!(COUNTERS.script_refused.load(Ordering::Relaxed) > before);
 }
 
+/// The fix round of #654 (P2-5): a candidate the kernel refused under a
+/// tracer (enforce mode) is one Medium record, "refuse", and nothing is
+/// signalled, resumed or cached.
+#[test]
+fn a_traced_exec_refused_by_the_kernel_is_recorded_and_nothing_is_signalled() {
+    let mut w = world(ScanConfig::default(), enforce(), 2000, false);
+    let exe = w.dir.path().join("nn-t");
+    std::fs::write(&exe, b"\x7fELF").unwrap();
+    let mut raw = raw_of(999_998, 1, &exe, class::TMP);
+    raw.flags |= stop_flags::TRACED | stop_flags::TRACED_REFUSED;
+    raw.stop_rc = -libc::EPERM;
+    assert!(!raw.stopped() && raw.refused_at_exec());
+    w.push(raw);
+    w.ctl.step(Instant::now());
+    let recs = w.records();
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    let r = &recs[0];
+    assert_eq!(r.evidence.decision, "refuse");
+    assert_eq!(r.verdict.severity, nn_model::Severity::Medium);
+    assert!(
+        r.response.starts_with("refused at exec (EPERM)"),
+        "{}",
+        r.response
+    );
+    assert!(
+        r.verdict.reasoning.contains("tracer"),
+        "{}",
+        r.verdict.reasoning
+    );
+    assert!(
+        !r.verdict.reasoning.contains("a script"),
+        "{}",
+        r.verdict.reasoning
+    );
+    assert!(!r.evidence.held);
+    assert!(w.k.0.lock().unstopped.is_empty(), "nothing was held");
+    assert!(w.k.0.lock().known.is_empty(), "nothing is cached");
+}
+
+/// The fix round of #654 (decision 9): a held process found running before
+/// its verdict — resumed by a signal no hook judges (here our own SIGCONT
+/// standing for the kernel's to an orphaned process group) — is killed in
+/// enforce mode, High, never resumed on the verdict it outran.
+#[test]
+fn a_held_process_found_running_before_its_verdict_is_killed() {
+    let dir = tempfile::Builder::new().prefix("nnq").tempdir().unwrap();
+    let h = held_copy(dir.path(), "nn-early");
+    // no scanner: no verdict comes before the budget
+    let mut w = world(ScanConfig::default(), enforce(), 5000, false);
+    w.b.st.lock().ready = false;
+    w.push(raw_for(&h, class::TMP));
+    w.ctl.step(Instant::now());
+    assert!(w.records().is_empty(), "still held, no verdict yet");
+    // SAFETY: resuming our own child, as the kernel's SIGCONT would.
+    unsafe { libc::kill(h.pid as i32, libc::SIGCONT) };
+    assert!(wait_state(h.pid, |s| s != Some('T')), "not resumed");
+    let resumed = Instant::now();
+    w.run_until(|w| !w.records().is_empty());
+    // at the controller's next pass, not at the budget's end (5 s)
+    assert!(
+        resumed.elapsed() < Duration::from_secs(3),
+        "decided {:?} after the resume",
+        resumed.elapsed()
+    );
+    assert!(
+        wait_state(h.pid, |s| s.is_none() || s == Some('Z')),
+        "not killed"
+    );
+    let r = &w.records()[0];
+    assert_eq!(r.verdict.severity, nn_model::Severity::High);
+    assert_eq!(r.verdict.action, nn_model::ResponseAction::KillProcess);
+    assert!(
+        r.verdict.reasoning.contains("running before its verdict"),
+        "{}",
+        r.verdict.reasoning
+    );
+    assert!(r.response.starts_with("killed"), "{}", r.response);
+}
+
+/// The fix round of #654 (decision 9): a process still stopped, or whose
+/// hold is still pending, reads stopped; one resumed reads running; a
+/// state that cannot be read is never taken for running.
+#[test]
+fn a_held_process_s_state_is_read_from_proc() {
+    let stat = |st: char| format!("42 (nn x) {st} 1 42 42 0 -1 4194560");
+    let status = |pnd: &str, shd: &str| format!("Name:\tx\nSigPnd:\t{pnd}\nShdPnd:\t{shd}\n");
+    let none = "0000000000000000";
+    // SIGSTOP is signal 19: bit 18
+    let stop = "0000000000040000";
+    assert_eq!(
+        run_state_of(&stat('T'), &status(none, none)),
+        RunState::Stopped
+    );
+    assert_eq!(
+        run_state_of(&stat('t'), &status(none, none)),
+        RunState::Stopped
+    );
+    assert_eq!(
+        run_state_of(&stat('R'), &status(none, stop)),
+        RunState::Stopped,
+        "pending"
+    );
+    assert_eq!(
+        run_state_of(&stat('R'), &status(stop, none)),
+        RunState::Stopped,
+        "pending"
+    );
+    for st in ['R', 'S', 'D'] {
+        assert_eq!(
+            run_state_of(&stat(st), &status(none, none)),
+            RunState::Running,
+            "{st}"
+        );
+    }
+    assert_eq!(
+        run_state_of(&stat('Z'), &status(none, none)),
+        RunState::Unread
+    );
+    assert_eq!(
+        run_state_of("garbage", &status(none, none)),
+        RunState::Unread
+    );
+    assert_eq!(
+        run_state_of(&stat('R'), "Name:\tx\n"),
+        RunState::Unread,
+        "no masks"
+    );
+    assert_eq!(
+        run_state_of(&stat('R'), &status("zz", none)),
+        RunState::Unread
+    );
+}
+
 /// Lab PR 226: in observe mode a held-path script is scanned but the
 /// record says it would be refused (the interpreter re-reads the file by
 /// path after any scan), and its content is remembered (one record).

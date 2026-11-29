@@ -80,7 +80,7 @@ const GATE_SWITCHES: &[(&str, &str)] = &[
 /// function, sites, route)`. A function may hold sites of two routes (one
 /// row each).
 /// Lot 2.3b (D5): why the freeze of the system code refuses.
-const FROZEN_SYSTEM_CODE: &str = "the system's code frozen against outsiders while a trusted-installer window per process tree is open (D5): a write-open, truncate, rename, removal, link, attribute change, new entry or mount by a process outside the tree on the default PATH's programs, the loader's and the interpreters' libraries, the loader's configuration, the package managers' hook and maintainer-script directories, systemd's manager configuration or binfmt_misc — nothing outside the tree replaces what the tree executes, loads or is configured by (lot 2.3b)";
+const FROZEN_SYSTEM_CODE: &str = "the system's code frozen against outsiders while a trusted-installer window per process tree is open (D5): a write-open, write, truncate, rename, removal, link, attribute change, new entry or mount (in PID 1's namespace) by a process outside the tree on the default PATH's programs, the loader's and the interpreters' libraries, the code below the system prefixes at any depth, the loader's configuration, the package managers' hook and maintainer-script directories, systemd's manager configuration or binfmt_misc — nothing outside the tree replaces what the tree executes, loads or is configured by (lot 2.3b, the fix round of #654)";
 
 const SITES: &[(&str, &str, usize, Route)] = &[
     (
@@ -648,6 +648,39 @@ const SITES: &[(&str, &str, usize, Route)] = &[
         "frozen_path",
         1,
         Enforced(FROZEN_SYSTEM_CODE),
+    ),
+    // the fix round of #654 (P2-2, decision 6): a write itself, through a
+    // descriptor opened before the window too; an outsider's handle-open
+    (
+        "inode_protect.rs",
+        "try_protected_write_deny",
+        1,
+        Enforced(FROZEN_SYSTEM_CODE),
+    ),
+    (
+        "inode_protect.rs",
+        "try_protected_open_deny",
+        1,
+        Enforced(
+            "an outsider's open_by_handle_at while a trusted-installer window per process tree is open: a handle reaches a file by no path, a disconnected dentry the freeze's walk cannot place (the fix round of #654, decision 6)",
+        ),
+    ),
+    // the fix round of #654 (P2-5): an unverified file exec'd under a tracer
+    (
+        "execq.rs",
+        "note_pass",
+        1,
+        Gated(
+            "the exec quarantine under a tracer: refused in enforce mode only, recorded in observe mode (execq_config)",
+        ),
+    ),
+    (
+        "execq.rs",
+        "nn_execq_refuse_traced",
+        1,
+        Gated(
+            "the exec quarantine under a tracer: refused in enforce mode only, recorded in observe mode (execq_config)",
+        ),
     ),
 ];
 

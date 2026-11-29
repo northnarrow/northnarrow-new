@@ -15455,3 +15455,25 @@ no level changed.
   unlink and rename, its directory's rename, refused outside a window; a
   mount on it was already the mount guard's). The lot's full note, its lab
   and its gates are in its PR, for the stage's documents lot.
+  - The review's fix round (no level change): no self-DoS of the host's
+    own maintenance. A mount is frozen only where the members run (PID 1's
+    mount namespace, or one propagating into it): systemd's unit sandboxes
+    and containers mount freely. The freeze judges the code by its class
+    at any depth (root-owned executables, shared objects, kernel modules,
+    the interpreters' modules and `.pth` files below `/usr`, `/etc`,
+    `/opt`, `/boot`), a write through an old descriptor, `binfmt_misc` by
+    its file system and an outsider's `open_by_handle_at`. The window is
+    refused while another process holds dpkg's or rpm's lock; it is armed
+    pending first (the freeze in force, nobody lifted) while the agent
+    checks the code planted before it, and only an executable hook no
+    package vouches for refuses it (a modified configuration is an
+    advisory). PID 1's environment is read with retries, and only a change
+    read on both sides closes the window. `window-run` runs its command in
+    its own session, ignores a hang-up, forwards `SIGTERM`/`SIGINT`, and
+    renews its window, signed, up to 600 s (past them: a High finding naming
+    the command). The window verbs know their requester by the socket's
+    pidfd (6.5+), the stand-down lasts the signed span, a script root runs
+    our packaged script for one of its operations. The exec quarantine
+    refuses a candidate under a tracer and kills a held process found
+    running before its verdict (the orphaned group's `SIGCONT`). Its lab and
+    gates are in the PR.

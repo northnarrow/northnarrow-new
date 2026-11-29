@@ -3634,6 +3634,36 @@ at the grant. The hooks test an outsider's mutation with a bounded walk
 up its parent directories, and only while a window is open. Members, and
 every process outside a window, pay one lookup: the window test.
 
+The fix round of #654 (no self-DoS of the host's own maintenance; the
+coordinator's decisions 1, 4 and 6):
+
+- **Where a mount is judged.** Only in the mount namespace the members
+  run in — PID 1's, which the admission requires of every process on a
+  window's line — or in one whose propagation reaches it (the mount
+  guard's walk of the peer groups and slaves, a walk not read whole taken
+  as reaching it). systemd builds each sandboxed unit a namespace of its
+  own (`ProtectSystem=`, `ProtectKernelModules=`, `PrivateTmp=`, a slave of
+  PID 1's) and mounts over `/usr` and `/usr/lib/modules` there; what it
+  mounts there cannot change what a member executes, so a unit restarted
+  inside a window starts normally. The guard not armed: every namespace is
+  judged (fails closed).
+- **The class, not the depth.** The walk goes on to the file system's
+  root (32 levels at most). The system prefixes (`/usr`, `/etc`, `/opt`,
+  `/boot`, `/lib32`, `/libx32`) freeze their code at any depth: a
+  root-owned regular file that is executable, or named as a shared object,
+  a kernel module or an interpreter's module or start-up file (`.so`,
+  `.so.N`, `.ko*`, `.py`, `.pyc`, `.pth`, `.pl`, `.pm`, `.rb`, `.sh`,
+  `.lua`), judged by the inode a rename or a link moves there, and by a
+  mode or an owner that would make it code. A walk that ends before the
+  root (its bound, a disconnected dentry of a handle; a pseudo file — a
+  memfd — aside) refuses code. `file_permission` judges each write, so a
+  descriptor opened before the window writes nothing frozen either.
+  `binfmt_misc` is frozen by its file system's magic, wherever it is
+  mounted (systemd's automount point is not marked), and an outsider's
+  `open_by_handle_at` is refused at its `file_open` (x86_64: the call's
+  number). The cost: the walk's depth in lookups for an outsider's change
+  while a window is open; nothing outside one, nothing for a member.
+
 **PID 1's global environment.** The kernel cannot attribute a
 `SetEnvironment` call. PID 1 receives it over the system bus or its
 private socket and keeps it in memory, with no file to refuse. So this
@@ -3653,6 +3683,18 @@ directories and the loader's configuration with the package database
 (dpkg's `md5sums`, rpm's file digests). A file there that differs, or
 that no package owns, is named in the signed grant record, High, before
 any member runs, and `nn-admin window-run` prints it.
+
+- The fix round of #654 (decision 4): the agent writes the grant pending
+  first — the freeze and the members' guards in force, nobody lifted
+  (`FsGrantV2::pending`, no first grant time) — runs the check, then
+  writes the grant whole; what the check read cannot change before the
+  lift. Only an executable hook (an apt `*-Invoke*`, `Pre-Install-Pkgs`,
+  `Dir::Bin`, `#include`; a dpkg hook option; a dnf plugin's code; an rpm
+  macro that runs code, a file trigger; a preload) refuses the window
+  (unless its signed digest is accepted); a configuration file that
+  differs is an advisory in the signed record. Before anything is
+  written, the agent takes a read lock on dpkg's and rpm's lock files: a
+  transaction running outside the line refuses the window.
 
 - **The cost:** reading and hashing those files at each grant, typically
   a few hundred small files. 2.3 measures it on the lab guests.

@@ -84,6 +84,88 @@ impl nn_admin::host::OverlayGate for OverlayGate {
     }
 }
 
+/// The fix round of #654 (decision 2): `window-run`'s supervision of its
+/// command through libc's signal calls ([`nn_admin::host::Supervisor`]).
+#[derive(Debug)]
+pub struct AgentSupervisor {
+    held: libc::sigset_t,
+}
+
+/// The signals `window-run` holds.
+const HELD: [libc::c_int; 5] = [
+    libc::SIGCHLD,
+    libc::SIGTERM,
+    libc::SIGINT,
+    libc::SIGQUIT,
+    libc::SIGHUP,
+];
+
+impl AgentSupervisor {
+    fn new() -> Self {
+        // SAFETY: an all-zero set is filled by `sigemptyset` before any use.
+        let mut held: libc::sigset_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `held` is a valid set; the calls write only into it.
+        unsafe {
+            libc::sigemptyset(&mut held);
+            for sig in HELD {
+                libc::sigaddset(&mut held, sig);
+            }
+        }
+        Self { held }
+    }
+}
+
+impl nn_admin::host::Supervisor for AgentSupervisor {
+    fn hold_signals(&mut self) {
+        // SAFETY: a valid set; the old mask is not asked for.
+        unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &self.held, std::ptr::null_mut()) };
+    }
+
+    fn own_session(&self, cmd: &mut std::process::Command) {
+        use std::os::unix::process::CommandExt;
+        let held = self.held;
+        // SAFETY: between fork and exec only async-signal-safe calls are
+        // made (`setsid`, `signal`, `pthread_sigmask`).
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                for sig in HELD {
+                    libc::signal(sig, libc::SIG_DFL);
+                }
+                // held in nn-admin, never in the command (the spawn resets
+                // the mask too: said again, its own signals reach it)
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &held, std::ptr::null_mut());
+                Ok(())
+            });
+        }
+    }
+
+    fn wait_signal(&mut self, wait: std::time::Duration) -> Option<i32> {
+        let ts = libc::timespec {
+            tv_sec: wait.as_secs().min(60) as libc::time_t,
+            tv_nsec: libc::c_long::from(wait.subsec_nanos() as i32),
+        };
+        // SAFETY: a valid set and timespec; no siginfo asked for.
+        let sig = unsafe { libc::sigtimedwait(&self.held, std::ptr::null_mut(), &ts) };
+        (sig > 0).then_some(sig)
+    }
+
+    fn signal_group(&self, pgid: u32, sig: i32) -> std::io::Result<()> {
+        let pgid = libc::pid_t::try_from(pgid)
+            .ok()
+            .filter(|p| *p > 1)
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        // SAFETY: a signal to a process group (`-pgid`), its number checked.
+        if unsafe { libc::kill(-pgid, sig) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+}
+
 impl AdminHost for AgentAdminHost {
     type HostChecks = HostHardening;
     type Chains = ChainPaths;
@@ -163,5 +245,9 @@ impl AdminHost for AgentAdminHost {
         proc_root: &Path,
     ) -> Vec<serde_json::Value> {
         crate::decision::replay::policy_test(policy, events, configs, proc_root)
+    }
+
+    fn supervisor(&self) -> Box<dyn nn_admin::host::Supervisor> {
+        Box::new(AgentSupervisor::new())
     }
 }

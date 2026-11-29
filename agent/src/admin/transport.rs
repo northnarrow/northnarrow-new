@@ -1001,6 +1001,7 @@ pub(super) fn peer_identity(sock: std::os::unix::io::RawFd, cred: &PeerCred) -> 
         uid: cred.uid,
         comm: "<unknown>".to_string(),
         exe: None,
+        peer_pidfd: None,
     };
     // pid 0: a peer in a pid namespace this one cannot see.
     if cred.pid == 0 {
@@ -1030,6 +1031,10 @@ pub(super) fn peer_identity(sock: std::os::unix::io::RawFd, cred: &PeerCred) -> 
         client.comm = comm;
     }
     client.exe = exe;
+    // the fix round of #654 (decision 7): kept, the window verbs' pin
+    if let PeerPidfd::Open(fd) = pidfd {
+        client.peer_pidfd = Some(std::sync::Arc::new(fd));
+    }
     client
 }
 

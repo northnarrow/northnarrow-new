@@ -249,6 +249,97 @@ fn recheck(capture: &mut Capture, p: &mut Pending) -> Liveness {
     p.proc_ref.liveness()
 }
 
+/// The fix round of #654 (decision 9): whether held process `p`, still
+/// the one captured (its pidfd live, its pid naming it), reads running
+/// ([`RunState::Running`]) — resumed before its verdict. Read twice,
+/// [`RUNNING_RECHECK`] apart: a stop being delivered (its signal dequeued,
+/// the stopped state not set yet) reads running for a few microseconds.
+fn running_before_verdict(probe: &mut RunStateProbe, p: &Pending) -> bool {
+    let running = |probe: &mut RunStateProbe| match p.proc_ref.liveness() {
+        Liveness::Live => p.proc_ref.still_named_by_pid() && probe(p.raw.pid) == RunState::Running,
+        // ended, or not captured: nothing is read as running
+        Liveness::Gone | Liveness::Uncaptured(_) => false,
+    };
+    if !running(probe) {
+        return false;
+    }
+    std::thread::sleep(RUNNING_RECHECK);
+    running(probe)
+}
+
+/// The fix round of #654: how far apart the two reads of a held process
+/// found running are.
+pub const RUNNING_RECHECK: Duration = Duration::from_millis(10);
+
+/// The fix round of #654 (decision 9): what a held process's state says —
+/// stopped (the hold, its `SIGSTOP` delivered or still pending), running,
+/// or unread (never taken for running: no kill on a read that failed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunState {
+    Stopped,
+    Running,
+    Unread,
+}
+
+/// How the controller reads a held process's [`RunState`] (production:
+/// [`held_run_state`]; tests: a process resumed behind the agent's back).
+pub type RunStateProbe = Box<dyn FnMut(u32) -> RunState + Send>;
+
+/// The fix round of #654 (decision 9): process `pid`'s [`RunState`] from
+/// `/proc` — `T`/`t` stopped; any other state is running unless a
+/// `SIGSTOP` is still pending (`SigPnd`/`ShdPnd`: the hold not delivered
+/// yet, the exec still on its way back to user mode). A `SIGCONT` drops a
+/// pending stop, so a process it resumed reads running.
+pub fn held_run_state(pid: u32) -> RunState {
+    // unread is never running: no kill on a read that failed (the hold
+    // stays, the verdict decides)
+    let Ok(stat) = nn_linux::state_read::read_state(format!("/proc/{pid}/stat")) else {
+        return RunState::Unread;
+    };
+    let Ok(status) = nn_linux::state_read::read_state(format!("/proc/{pid}/status")) else {
+        return RunState::Unread;
+    };
+    run_state_of(&stat, &status)
+}
+
+/// [`held_run_state`]'s reading of `stat` and `status`.
+pub fn run_state_of(stat: &str, status: &str) -> RunState {
+    let Some(state) = stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .and_then(|s| s.chars().next())
+    else {
+        return RunState::Unread;
+    };
+    match state {
+        'T' | 't' => return RunState::Stopped,
+        // ended: the liveness test's, not this one's
+        'Z' | 'X' | 'x' => return RunState::Unread,
+        _ => {}
+    }
+    const SIGSTOP_BIT: u64 = 1 << (libc::SIGSTOP - 1);
+    let mut read = 0;
+    for line in status.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        if k == "SigPnd" || k == "ShdPnd" {
+            let Ok(mask) = u64::from_str_radix(v.trim(), 16) else {
+                return RunState::Unread;
+            };
+            if mask & SIGSTOP_BIT != 0 {
+                return RunState::Stopped;
+            }
+            read += 1;
+        }
+    }
+    if read == 2 {
+        RunState::Running
+    } else {
+        RunState::Unread
+    }
+}
+
 /// Lot 317 (BUG-124): a decision on a process the kernel holds that could
 /// not be carried out — the process could not be captured. Its pid stays
 /// in `EXECQ_STOPPED` (the process stays held) and the decision is retried
@@ -330,6 +421,9 @@ pub struct Controller<K: KernelIo, B: Backend> {
     fail_open_at: Option<Instant>,
     /// Lot 317 (BUG-124): how a held process is captured.
     capture: Capture,
+    /// The fix round of #654 (decision 9): how a held process's state is
+    /// read (production: [`held_run_state`]).
+    run_state: RunStateProbe,
     /// Lot 317 (BUG-124): the decisions not carried out yet, their process
     /// not captured ([`Owed`]).
     owed: Vec<Owed>,
@@ -402,6 +496,7 @@ impl<K: KernelIo, B: Backend> Controller<K, B> {
             fail_open_seen: (0, 0, 0, 0, 0),
             fail_open_at: None,
             capture: Box::new(ProcRef::open_started_at),
+            run_state: Box::new(held_run_state),
             owed: Vec::new(),
             backlog: VecDeque::new(),
             stopping: None,
@@ -598,6 +693,16 @@ impl<K: KernelIo, B: Backend> Controller<K, B> {
     // ── inputs ───────────────────────────────────────────────────────
 
     fn on_stop(&mut self, raw: ExecqStopRaw, now: Instant) {
+        if raw.flags & stop_flags::TRACED_REFUSED != 0 {
+            self.refused_at_exec(
+                raw,
+                &Basis::TracedRefused,
+                "target: an unverified file under a tracer (refused at its pass)",
+                "refused at exec (EPERM): it ran under a tracer, which may discard the hold's \
+                 stop; the caller kept its image",
+            );
+            return;
+        }
         if raw.flags & stop_flags::SCRIPT_REFUSED != 0 {
             self.script_refused(raw);
             return;
@@ -640,6 +745,14 @@ impl<K: KernelIo, B: Backend> Controller<K, B> {
                 cs == raw.ctime_sec && cn == raw.ctime_nsec && sz == raw.size
             })
             && raw.flags & stop_flags::NO_CTIME == 0;
+        // the fix round of #654 (P2-5): observe mode, an exec under a tracer
+        if raw.flags & stop_flags::TRACED != 0 {
+            notes.push(
+                "ran under a tracer (enforce mode refuses it at exec: a tracer may discard the \
+                 hold's stop)"
+                    .to_string(),
+            );
+        }
         let mut basis = unreachable.map(|detail| Basis::Unreachable { detail });
         if let (None, Some(f)) = (&basis, &file) {
             match self.pkg.check(&path, f) {
@@ -695,6 +808,18 @@ impl<K: KernelIo, B: Backend> Controller<K, B> {
     /// (enforce mode): recorded, nothing to resume or scan.
     fn script_refused(&mut self, raw: ExecqStopRaw) {
         COUNTERS.script_refused.fetch_add(1, Ordering::Relaxed);
+        self.refused_at_exec(
+            raw,
+            &Basis::ScriptRefused,
+            "target: script (refused at its interpreter's pass)",
+            "refused at exec (EACCES): the caller kept its image, the interpreter never ran",
+        );
+    }
+
+    /// An exec the kernel refused at its pass (a script, a candidate under
+    /// a tracer): recorded on `basis` with its `target` note and
+    /// `response`, nothing to resume or scan.
+    fn refused_at_exec(&mut self, raw: ExecqStopRaw, basis: &Basis, target: &str, response: &str) {
         let mut event = Event::ExecCheck {
             pid: raw.pid,
             ppid: raw.ppid,
@@ -709,29 +834,26 @@ impl<K: KernelIo, B: Backend> Controller<K, B> {
             Event::ExecCheck { exe, .. } => exe.path.clone(),
             _ => String::new(),
         };
-        let o = decide(&self.s.policy, &Basis::ScriptRefused);
+        let o = decide(&self.s.policy, basis);
         info!(
             pid = raw.pid,
             path = %nn_model::log_escape::Escaped(&path),
-            "exec quarantine: script refused at exec"
+            why = %o.why,
+            "exec quarantine: refused at exec"
         );
-        let ev = evidence(
-            None,
-            &o,
-            true,
-            false,
-            0,
-            raw.class,
-            &["target: script (refused at its interpreter's pass)".to_string()],
-        );
+        let ev = evidence(None, &o, true, false, 0, raw.class, &[target.to_string()]);
+        let prefix = if matches!(basis, Basis::ScriptRefused) {
+            "script:"
+        } else {
+            ""
+        };
         self.r.detection(ExecqRecord::new(
             event,
             &path,
             &o,
             ev,
-            "refused at exec (EACCES): the caller kept its image, the interpreter never ran"
-                .to_string(),
-            "script:",
+            response.to_string(),
+            prefix,
         ));
     }
 
@@ -945,6 +1067,17 @@ impl<K: KernelIo, B: Backend> Controller<K, B> {
                 }
                 continue;
             }
+            // the fix round of #654 (decision 9): a held process resumed by a
+            // signal no hook judges (the kernel's SIGCONT to an orphaned
+            // process group, a terminal's hang-up) is decided now
+            if p.held()
+                && !matches!(p.basis, Some(Basis::RunningBeforeVerdict))
+                && running_before_verdict(&mut self.run_state, p)
+            {
+                p.basis = Some(Basis::RunningBeforeVerdict);
+                self.decide_one(id, now, None);
+                continue;
+            }
             if !p.gate.spawn_judged
                 && (self.ledger.check(p.raw.pid, p.raw.start_ns)
                     || recheck(&mut self.capture, p) == Liveness::Gone)
@@ -967,6 +1100,17 @@ impl<K: KernelIo, B: Backend> Controller<K, B> {
     // ── decisions ────────────────────────────────────────────────────
 
     fn decide_one(&mut self, id: u64, now: Instant, expired: Option<String>) {
+        // the fix round of #654 (decision 9): at the verdict too — a held
+        // process found running is never resumed on a verdict it outran
+        if let Some(p) = self.entries.get_mut(&id) {
+            if p.held()
+                && p.late_until.is_none()
+                && !matches!(p.basis, Some(Basis::RunningBeforeVerdict))
+                && running_before_verdict(&mut self.run_state, p)
+            {
+                p.basis = Some(Basis::RunningBeforeVerdict);
+            }
+        }
         let Some(p) = self.entries.get(&id) else {
             return;
         };
@@ -974,7 +1118,9 @@ impl<K: KernelIo, B: Backend> Controller<K, B> {
         // (enforce refuses it in the kernel; it never gets here).
         let script =
             p.raw.flags & stop_flags::SCRIPT != 0 && p.raw.flags & stop_flags::INTERP_PASS == 0;
-        let basis = if script && !self.s.policy.enforce {
+        let basis = if matches!(p.basis, Some(Basis::RunningBeforeVerdict)) {
+            Basis::RunningBeforeVerdict
+        } else if script && !self.s.policy.enforce {
             Basis::ScriptRefused
         } else if let Some(b) = &p.basis {
             b.clone()

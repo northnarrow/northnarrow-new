@@ -1093,6 +1093,8 @@ fn high_kind(kind: &str) -> bool {
             | UNREQUESTED_STOP
             // lot 2.3b (D5): PID 1's environment changed during a window
             | crate::anti_tamper::trusted_installer::PID1_ENV_CHANGED
+            // the fix round of #654: a window expired, its command running
+            | crate::anti_tamper::trusted_installer::WINDOW_EXPIRED_RUNNING
     )
 }
 

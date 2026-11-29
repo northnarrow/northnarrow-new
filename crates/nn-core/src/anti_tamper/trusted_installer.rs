@@ -145,7 +145,19 @@ pub const WINDOW_RUN_ENV_KEPT: &[&str] = &[
     "DEBIAN_FRONTEND",
     "DEBIAN_PRIORITY",
     "DEBCONF_NONINTERACTIVE_SEEN",
+    // the review of #654 (P3-3): a package manager behind a proxy
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
 ];
+
+/// The fix round of #654 (P2-4): what `window-run` always sets — no
+/// user site directory for Python (`HOME`'s `~/.local/lib/python3*`: its
+/// `.pth` files run at every start).
+pub const WINDOW_RUN_ENV_SET: &[(&str, &str)] = &[("PYTHONNOUSERSITE", "1")];
 
 /// The longest value [`window_run_env`] passes on (a longer one is dropped:
 /// the kernel's eviction rule reads a bounded environment).
@@ -176,10 +188,13 @@ where
                 // a locale named by a path, a time zone read from a file of
                 // the caller's choosing: the C library would load them
                 && !(locale(k) && v.contains('/'))
-                && !(k == "TZ" && (v.starts_with('/') || v.starts_with(':')))
+                && !(k == "TZ" && (v.starts_with('/') || v.starts_with(':') || v.contains("..")))
         })
         .collect();
     out.insert("PATH".to_string(), WINDOW_RUN_PATH.to_string());
+    for (k, v) in WINDOW_RUN_ENV_SET {
+        out.insert((*k).to_string(), (*v).to_string());
+    }
     out.into_iter().collect()
 }
 
@@ -200,6 +215,63 @@ pub fn is_system_shell(exe: &str) -> bool {
         exe.strip_prefix(d)
             .is_some_and(|name| SHELLS.contains(&name))
     })
+}
+
+/// The fix round of #654 (decision 7): a script root's operations — what
+/// our scripts do under a window: `install.sh`'s install, its upgrade
+/// (`--upgrade`, `--package-configure`: its rollback inside it) and its
+/// package stop (`--package-stop`), and `uninstall.sh`'s removal.
+pub const SCRIPT_OPERATIONS: &[&str] = &["install", "upgrade", "stop", "uninstall"];
+
+/// The fix round of #654 (decision 7, the adversarial review's n. 28): what
+/// a script root runs — the shell `exe` with its command line `argv`, read
+/// by the one reader of an interpreter's options
+/// (`posture::script_args::runs_of`) — the script it names and the
+/// operation ([`SCRIPT_OPERATIONS`]) our script's own flags ask for. `Err`
+/// for a shell given code (`-c`, `-s`), one running no script or whose
+/// options are not understood, a script that is not one of ours
+/// (`install.sh`, `uninstall.sh`), or a mode that needs no window
+/// (`--package-verify`, `--help`).
+pub fn script_operation(
+    exe: &std::path::Path,
+    argv: &[String],
+) -> std::result::Result<(String, &'static str), String> {
+    use crate::posture::script_args::{Runs, runs_of};
+    let script = match runs_of(exe, argv) {
+        Runs::Script(s) => s.to_string(),
+        Runs::Code => {
+            return Err("the shell is given code (-c, -s): not a script's run".to_string());
+        }
+        Runs::Inline => return Err("the shell runs no script".to_string()),
+        Runs::Unknown(_) => return Err("the shell's options are not understood".to_string()),
+    };
+    let name = script.rsplit('/').next().unwrap_or(&script);
+    // our script's own flags: what follows the script on its command line
+    let rest: Vec<&str> = argv
+        .iter()
+        .skip_while(|a| a.as_str() != script)
+        .skip(1)
+        .map(String::as_str)
+        .collect();
+    let has = |flags: &[&str]| rest.iter().any(|a| flags.contains(a));
+    let op = match name {
+        "install.sh" if has(&["--package-verify", "--help", "-h"]) => {
+            return Err("install.sh's verify or help needs no window".to_string());
+        }
+        "install.sh" if has(&["--upgrade", "--package-configure"]) => "upgrade",
+        "install.sh" if has(&["--package-stop"]) => "stop",
+        "install.sh" => "install",
+        "uninstall.sh" if has(&["--help", "-h"]) => {
+            return Err("uninstall.sh's help needs no window".to_string());
+        }
+        "uninstall.sh" => "uninstall",
+        other => {
+            return Err(format!(
+                "the script {other} is not one of ours (install.sh, uninstall.sh)"
+            ));
+        }
+    };
+    Ok((script, op))
 }
 
 /// The package managers whose process may root a window for our package's
@@ -277,20 +349,33 @@ pub enum Freeze {
     /// Only the object itself: it is not renamed, removed or replaced (an
     /// ancestor of a frozen subtree; a file of the loader's configuration).
     SelfOnly,
+    /// The fix round of #654 (P2-2, decision 6): a system prefix — the
+    /// code-class objects below it, at any depth (root-owned regular
+    /// files, executable or named as code: shared objects, kernel modules,
+    /// the interpreters' modules and `.pth` files;
+    /// `common::window_tree::code_object`). Nothing else below it, and not
+    /// the prefix itself: never a name mark.
+    Code,
 }
 
 /// How many directories the kernel walks up from the object an outsider
-/// changes, looking for a frozen subtree (`common::window_tree`'s).
+/// changes, looking for a frozen subtree (`common::window_tree`'s): to the
+/// file system's root, at most this many; a walk cut short refuses code.
 pub const FREEZE_WALK: usize = common::window_tree::FREEZE_WALK as usize;
 
 /// The frozen objects, by path: the default `PATH` directories
 /// (`/usr/local` included), the loader's search directories, the
 /// interpreters' library directories, the loader's configuration, the
 /// package managers' hook, plugin and maintainer-script directories, PID
-/// 1's manager configuration and `binfmt_misc`; and, rename-only, the
-/// ancestors that would move them. An object that does not exist at the
-/// grant is frozen by its name in its parent (it cannot be created):
-/// [`frozen_names`].
+/// 1's manager configuration; the system prefixes' code at any depth (the
+/// fix round of #654: `/usr`, `/etc` — `/etc/perl`, `/etc/python3*`, their
+/// `sitecustomize` among it — `/opt`, `/boot`, the `/lib*` directories);
+/// and, rename-only, the ancestors that would move them. An object that
+/// does not exist at the grant is frozen by its name in its parent (it
+/// cannot be created): [`frozen_names`]. `binfmt_misc` is frozen by its
+/// file system, wherever it is mounted (the kernel's
+/// `common::window_tree::BINFMTFS_MAGIC`), not by the path that may be
+/// systemd's automount point.
 pub const FROZEN: &[(&str, Freeze)] = &[
     ("/usr/local/sbin", Freeze::Subtree),
     ("/usr/local/bin", Freeze::Subtree),
@@ -321,16 +406,24 @@ pub const FROZEN: &[(&str, Freeze)] = &[
     ("/etc/yum.conf", Freeze::Subtree),
     ("/etc/yum/pluginconf.d", Freeze::Subtree),
     ("/etc/rpm", Freeze::Subtree),
+    // the fix round of #654: rpm's file triggers, checked before the window
+    ("/var/lib/rpm/filetriggers", Freeze::Subtree),
     ("/etc/systemd/system.conf", Freeze::Subtree),
     ("/etc/systemd/system.conf.d", Freeze::Subtree),
     ("/run/systemd/system.conf.d", Freeze::Subtree),
-    ("/proc/sys/fs/binfmt_misc", Freeze::Subtree),
+    ("/usr", Freeze::Code),
+    ("/etc", Freeze::Code),
+    ("/opt", Freeze::Code),
+    ("/boot", Freeze::Code),
+    ("/lib32", Freeze::Code),
+    ("/libx32", Freeze::Code),
     ("/usr", Freeze::SelfOnly),
     ("/usr/local", Freeze::SelfOnly),
     ("/usr/share", Freeze::SelfOnly),
     ("/etc/apt", Freeze::SelfOnly),
     ("/etc/dpkg", Freeze::SelfOnly),
     ("/var/lib/dpkg", Freeze::SelfOnly),
+    ("/var/lib/rpm", Freeze::SelfOnly),
     ("/var/lib", Freeze::SelfOnly),
     ("/etc/dnf", Freeze::SelfOnly),
     ("/etc/yum", Freeze::SelfOnly),
@@ -359,7 +452,10 @@ fn frozen_names_of(frozen: &[(&'static str, Freeze)]) -> Vec<(&'static str, &'st
             let under_subtree = frozen
                 .iter()
                 .any(|(p, h)| *h == Freeze::Subtree && std::path::Path::new(parent).starts_with(p));
-            (!under_subtree && !name.is_empty()).then_some((parent, name, *how))
+            // a prefix's code mark is never a name's (a mount on `/boot`,
+            // systemd's automount, is no change of code)
+            (!under_subtree && !name.is_empty() && *how != Freeze::Code)
+                .then_some((parent, name, *how))
         })
         .collect()
 }
@@ -471,9 +567,24 @@ mod window_flow_tests {
                 "LC_ALL",
                 "NN_GRANT_KEY",
                 "PATH",
+                // the fix round of #654 (P2-4): always set
+                "PYTHONNOUSERSITE",
                 "TERM"
             ]
         );
+        assert!(env.contains(&("PYTHONNOUSERSITE".to_string(), "1".to_string())));
+        // the review of #654 (P3-3): a zone read from a file by `..`, a
+        // caller's PYTHONNOUSERSITE replaced; the proxies kept
+        let more = window_run_env(s(&[
+            ("TZ", "../../../tmp/evil"),
+            ("PYTHONNOUSERSITE", ""),
+            ("https_proxy", "http://proxy:3128"),
+            ("NO_PROXY", "localhost"),
+        ]));
+        assert!(more.iter().all(|(k, _)| k != "TZ"), "{more:?}");
+        assert!(more.contains(&("PYTHONNOUSERSITE".to_string(), "1".to_string())));
+        assert!(more.contains(&("https_proxy".to_string(), "http://proxy:3128".to_string())));
+        assert!(more.contains(&("NO_PROXY".to_string(), "localhost".to_string())));
         assert!(env.contains(&("PATH".to_string(), WINDOW_RUN_PATH.to_string())));
         // a zone by its name is kept, by a path it is not
         let tz = window_run_env(s(&[("TZ", "Europe/Rome"), ("LANGUAGE", "it:en")]));
@@ -500,6 +611,7 @@ mod window_flow_tests {
         let mut names: Vec<String> = WINDOW_RUN_ENV_KEPT.iter().map(|n| n.to_string()).collect();
         names.push("PATH".to_string());
         names.push("LC_ALL".to_string());
+        names.extend(WINDOW_RUN_ENV_SET.iter().map(|(n, _)| n.to_string()));
         for n in names {
             let var = format!("{n}=x");
             for p in common::window_tree::DANGEROUS_ENV {
@@ -598,10 +710,12 @@ mod window_flow_tests {
             "/etc/systemd/system.conf",
             "/etc/systemd/system.conf.d",
             "/run/systemd/system.conf.d",
-            "/proc/sys/fs/binfmt_misc",
         ] {
             assert!(subtree(p), "{p}");
         }
+        // the fix round of #654 (P2-3): binfmt_misc is frozen by its file
+        // system, never by the path (systemd's automount point there)
+        assert!(!FROZEN.iter().any(|(f, _)| f.contains("binfmt_misc")));
         // every subtree's parents up to `/` (but `/etc`, `/proc`, `/run`
         // and `/var`, which the agent's own ancestors or the kernel hold)
         // are frozen against a rename
@@ -655,6 +769,84 @@ mod window_flow_tests {
         assert!(
             below.contains(&("/usr", "lib64", Freeze::Subtree)),
             "not below /usr/lib: {below:?}"
+        );
+    }
+
+    /// The fix round of #654 (P2-2, P2-4, decision 6): the system prefixes
+    /// freeze their code at any depth — `/etc` among them, so `/etc/perl`
+    /// and `/etc/python3*` (their `sitecustomize`) too — and a prefix's code
+    /// mark is never a name mark (a mount on `/boot` is no change of code).
+    #[test]
+    fn the_system_prefixes_freeze_their_code_and_are_never_names() {
+        let code = |p: &str| FROZEN.iter().any(|(f, h)| *f == p && *h == Freeze::Code);
+        for p in ["/usr", "/etc", "/opt", "/boot", "/lib32", "/libx32"] {
+            assert!(code(p), "{p}");
+        }
+        // `/lib`, `/lib64`, `/bin`, `/sbin`: whole subtrees already
+        for p in ["/lib", "/lib64", "/bin", "/sbin"] {
+            assert!(
+                FROZEN.iter().any(|(f, h)| *f == p && *h == Freeze::Subtree),
+                "{p}"
+            );
+        }
+        let names = frozen_names();
+        assert!(
+            !names.iter().any(|(_, _, h)| *h == Freeze::Code),
+            "{names:?}"
+        );
+        assert!(!names.contains(&("/", "boot", Freeze::Code)));
+        // `/usr` keeps its rename mark beside its code mark
+        assert!(names.contains(&("/", "usr", Freeze::SelfOnly)));
+    }
+
+    /// The fix round of #654 (decision 7, the adversarial n. 28): a script
+    /// root is the shell running our script for one of its operations — not
+    /// a shell given code, nor another script, nor a mode with no window.
+    #[test]
+    fn a_script_root_runs_our_script_for_one_of_its_operations() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let bash = std::path::Path::new("/usr/bin/bash");
+        let op = |a: &[&str]| script_operation(bash, &v(a)).map(|(s, o)| (s, o.to_string()));
+        assert_eq!(
+            op(&["bash", "./install.sh", "--upgrade"]),
+            Ok(("./install.sh".to_string(), "upgrade".to_string()))
+        );
+        assert_eq!(
+            op(&["/bin/bash", "-e", "/opt/r/deploy/install.sh"]),
+            Ok((
+                "/opt/r/deploy/install.sh".to_string(),
+                "install".to_string()
+            ))
+        );
+        assert_eq!(
+            op(&["bash", "install.sh", "--package-configure"])
+                .unwrap()
+                .1,
+            "upgrade"
+        );
+        assert_eq!(
+            op(&["bash", "install.sh", "--package-stop"]).unwrap().1,
+            "stop"
+        );
+        assert_eq!(
+            op(&["bash", "--", "./uninstall.sh", "--purge"]),
+            Ok(("./uninstall.sh".to_string(), "uninstall".to_string()))
+        );
+        for bad in [
+            &["bash", "-c", "id", "./install.sh"][..],
+            &["bash", "-s", "./install.sh"],
+            &["bash", "-ic", "x"],
+            &["bash", "./other.sh", "./install.sh"],
+            &["bash", "./install.sh", "--package-verify"],
+            &["bash", "./install.sh", "--help"],
+            &["bash"],
+            &["-bash"],
+        ] {
+            assert!(op(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            SCRIPT_OPERATIONS,
+            ["install", "upgrade", "stop", "uninstall"]
         );
     }
 

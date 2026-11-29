@@ -1137,12 +1137,24 @@ impl FsGrantV2 {
         match member {
             Some(m) => {
                 !io_worker
+                    && !self.pending()
                     && m.generation == self.generation
                     && m.start_ticks == start_ticks
                     && self.active(now_boot_ns, session)
             }
             None => false,
         }
+    }
+
+    /// The fix round of #654 (decision 4): a grant written before its
+    /// arming is complete — no first grant time yet. The window is in force
+    /// (its freeze of the system code against outsiders, its members'
+    /// guards) and lifts for no one, while the agent checks the code
+    /// planted before it; the agent then writes the grant whole, or zeroes
+    /// it.
+    #[inline(always)]
+    pub const fn pending(&self) -> bool {
+        self.first_grant_boot_ns == 0
     }
 
     /// Lot 2.2: the deadline a renewal to `want_boot_ns` gets — never past
@@ -1357,6 +1369,9 @@ pub const FROZEN_NAMES_MAX: u32 = 64;
 pub const FROZEN_SUBTREE: u64 = 1;
 /// The object itself only (an ancestor that would move a frozen subtree).
 pub const FROZEN_SELF: u64 = 2;
+/// The fix round of #654 (P2-2): the code-class objects below it, at any
+/// depth (`window_tree::code_object`; a system prefix: `/usr`, `/etc` …).
+pub const FROZEN_CODE: u64 = 4;
 
 /// A name frozen in its directory: the directory's inode and the name's
 /// first 31 bytes as four little-endian words
@@ -3368,7 +3383,8 @@ mod tests {
             expires_boot_ns: expires,
             root_start_ticks: 77,
             heartbeat_boot_ns: beat,
-            first_grant_boot_ns: 0,
+            // the fix round of #654: a whole grant (0 is a pending one)
+            first_grant_boot_ns: 1,
         }
     }
 
@@ -3435,6 +3451,15 @@ mod tests {
             _pad: 0,
         };
         assert!(g.lifts_for(Some(&m), 600, false, 10, n));
+        // the fix round of #654 (decision 4): a pending grant lifts for no
+        // one, its members' included, while it is in force
+        let pending = FsGrantV2 {
+            first_grant_boot_ns: 0,
+            ..g
+        };
+        assert!(pending.pending() && !g.pending());
+        assert!(!pending.lifts_for(Some(&m), 600, false, 10, n));
+        assert!(pending.active(10, n), "in force all the same");
         assert!(!g.lifts_for(None, 600, false, 10, n), "no entry");
         assert!(!g.lifts_for(Some(&m), 601, false, 10, n), "a reused tgid");
         assert!(

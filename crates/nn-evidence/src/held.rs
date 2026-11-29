@@ -195,6 +195,10 @@ pub const EVENT_KINDS: &[&str] = &[
     // trusted-installer window per process tree was open (the window was
     // closed); an event, which no later state undoes
     "window_pid1_environment_changed",
+    // the fix round of #654: a trusted-installer window per process tree
+    // reached its deadline with its command still running (the command
+    // went on without the lift); an event
+    "window_expired_command_running",
 ];
 
 /// The degradations held while found ([`Hold::WhileFound`]): a state of the

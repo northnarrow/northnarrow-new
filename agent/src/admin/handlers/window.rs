@@ -43,7 +43,7 @@ fn refused(ov: &TrustedInstallerOverride, what: &str, why: String) -> WindowRepl
 pub(in crate::admin) fn dispatch_window_control(
     req: WindowControlRequest,
     installer_override: Option<&TrustedInstallerOverride>,
-    requester: u32,
+    (requester, peer): (u32, Option<&std::os::fd::OwnedFd>),
     marker_path: &Path,
     shutdown_signal: Option<&ShutdownSignal>,
 ) -> WindowReply {
@@ -54,7 +54,7 @@ pub(in crate::admin) fn dispatch_window_control(
         WindowAction::Stop => "controlled_stop",
         WindowAction::Restart => "controlled_restart",
     };
-    let member = match ov.window_member(requester, req.generation) {
+    let member = match ov.window_member(requester, peer, req.generation) {
         Ok(m) => m,
         Err(why) => return refused(ov, what, why),
     };
@@ -118,12 +118,12 @@ pub(in crate::admin) fn dispatch_window_control(
 pub(in crate::admin) fn dispatch_window_lease(
     req: WindowLeaseRequest,
     installer_override: Option<&TrustedInstallerOverride>,
-    requester: u32,
+    (requester, peer): (u32, Option<&std::os::fd::OwnedFd>),
 ) -> WindowReply {
     let Some(ov) = installer_override else {
         return WindowReply::new(AdminResult::UnknownOperation, 0, "");
     };
-    let member = match ov.window_member(requester, req.generation) {
+    let member = match ov.window_member(requester, peer, req.generation) {
         Ok(m) => m,
         Err(why) => return refused(ov, "lease", why),
     };

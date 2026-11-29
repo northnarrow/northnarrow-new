@@ -265,9 +265,15 @@ pub(super) fn dispatch(
         // tree", section 5). Lot 2.3b: the real handler — the admission policy (pidfds, the
         // allowlist of roots), the pre-grant check, the frozen system code,
         // PID 1's environment watched — replying with the reason.
-        AdminMessage::TrustedInstallerTreeGrantRequest(req) => AdminMessage::WindowReply(
-            installer::dispatch_tree_grant(&req, auth, installer_override, client.pid, fps_out),
-        ),
+        AdminMessage::TrustedInstallerTreeGrantRequest(req) => {
+            AdminMessage::WindowReply(installer::dispatch_tree_grant(
+                &req,
+                auth,
+                installer_override,
+                (client.pid, client.peer_pidfd.as_deref()),
+                fps_out,
+            ))
+        }
         // Lot 2.3b (D1): a member's controlled stop or restart, and its
         // single-use leases for PID 1's link removals — authenticated by
         // the peer's pidfd, its member entry and the window's generation.
@@ -275,14 +281,18 @@ pub(super) fn dispatch(
             AdminMessage::WindowReply(window::dispatch_window_control(
                 req,
                 installer_override,
-                client.pid,
+                (client.pid, client.peer_pidfd.as_deref()),
                 marker_path,
                 shutdown_signal,
             ))
         }
-        AdminMessage::WindowLeaseRequest(req) => AdminMessage::WindowReply(
-            window::dispatch_window_lease(req, installer_override, client.pid),
-        ),
+        AdminMessage::WindowLeaseRequest(req) => {
+            AdminMessage::WindowReply(window::dispatch_window_lease(
+                req,
+                installer_override,
+                (client.pid, client.peer_pidfd.as_deref()),
+            ))
+        }
         AdminMessage::ConfigOverlaySetRequest(req) => {
             AdminMessage::ConfigOverlaySetResponse(dispatch_config_overlay_set(
                 req,

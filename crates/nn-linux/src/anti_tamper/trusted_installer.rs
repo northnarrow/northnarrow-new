@@ -213,8 +213,11 @@ struct TreeWindow {
     /// window: the kernel's grace ends the window 60 s after the last one).
     beat_failed: bool,
     /// Lot 2.3b (D5): PID 1's manager environment at the grant, compared at
-    /// each controlled stop and lease and at the close.
-    pid1_env: Vec<String>,
+    /// each controlled stop and lease and at the close. The fix round of
+    /// #654 (decision 5): `None` while it could not be read (the window
+    /// opened degraded, signed); the first read that succeeds is the
+    /// baseline.
+    pid1_env: Option<Vec<String>>,
     /// Lot 2.3b (D1): the grant as the operator signed it (its payload and
     /// signatures): the watchdog's stand-down at a controlled stop.
     proof: Option<(nn_proto::admin_signed_payload::SignedPayload, Vec<[u8; 64]>)>,
@@ -743,21 +746,28 @@ impl TrustedInstallerOverride {
     /// for `window_secs` (clamped to `[1, max]`, the max never above 600 s).
     /// `Ok` the window's generation; `Err` why it was refused (logged and
     /// recorded; nothing of it is left in the kernel's maps).
+    ///
+    /// The fix round of #654: `gate` is asked before anything is written
+    /// (an outsider's package transaction) and while the window is pending
+    /// (its freeze in force, nobody lifted: the check of the code planted
+    /// before it); either refusal withdraws it.
     pub fn arm_tree(
         &self,
         window_secs: u32,
         root: (u32, u64),
         line: &[(u32, u64)],
         notes: serde_json::Value,
+        gate: &mut dyn ArmGate,
     ) -> std::result::Result<u64, String> {
         let mut pinned = self.bpffs_root.as_deref().map(PinnedTreeMaps);
-        self.arm_tree_noted(
+        self.arm_tree_gated(
             pinned.as_mut().map(|m| m as &mut dyn TreeMaps),
             &ProcFs(Path::new("/proc")),
             &super::window_tree::manifest_missing(self.bpffs_root.as_deref()),
             boottime_ns(),
             (window_secs, root, line),
             notes,
+            gate,
         )
     }
 
@@ -812,7 +822,30 @@ impl TrustedInstallerOverride {
 
     /// [`Self::arm_tree_with`] whose open record also carries `notes` (lot
     /// 2.3b: the root's kind, the interactive mark, the pre-grant check).
+    #[cfg(test)]
     fn arm_tree_noted(
+        &self,
+        maps: Option<&mut dyn TreeMaps>,
+        reader: &dyn LineReader,
+        missing: &[String],
+        now_boot_ns: u64,
+        armed: (u32, (u32, u64), &[(u32, u64)]),
+        notes: serde_json::Value,
+    ) -> std::result::Result<u64, String> {
+        self.arm_tree_gated(
+            maps,
+            reader,
+            missing,
+            now_boot_ns,
+            armed,
+            notes,
+            &mut NoGate,
+        )
+    }
+
+    /// [`Self::arm_tree_noted`] asking `gate` (the fix round of #654).
+    #[allow(clippy::too_many_arguments)]
+    fn arm_tree_gated(
         &self,
         maps: Option<&mut dyn TreeMaps>,
         reader: &dyn LineReader,
@@ -820,6 +853,7 @@ impl TrustedInstallerOverride {
         now_boot_ns: u64,
         (window_secs, root, line): (u32, (u32, u64), &[(u32, u64)]),
         notes: serde_json::Value,
+        gate: &mut dyn ArmGate,
     ) -> std::result::Result<u64, String> {
         let mut maps = maps;
         let one_window = self.arming.lock();
@@ -830,11 +864,17 @@ impl TrustedInstallerOverride {
         if let Some(m) = maps.as_deref_mut() {
             let _ = self.tree_tick_inner(m, reader, now_boot_ns, false);
         }
-        let armed =
-            self.arm_tree_locked(maps, reader, missing, now_boot_ns, window_secs, root, line);
+        let armed = self.arm_tree_locked(
+            maps,
+            reader,
+            missing,
+            now_boot_ns,
+            (window_secs, root, line),
+            gate,
+        );
         drop(one_window);
         match &armed {
-            Ok(g) => {
+            Ok((g, gate_notes)) => {
                 info!(
                     target: "anti_tamper.trusted_installer",
                     generation = g.generation,
@@ -852,6 +892,11 @@ impl TrustedInstallerOverride {
                 if let (Some(e), serde_json::Value::Object(n)) = (extra.as_object_mut(), notes) {
                     e.extend(n);
                 }
+                if let (Some(e), serde_json::Value::Object(n)) =
+                    (extra.as_object_mut(), gate_notes.clone())
+                {
+                    e.extend(n);
+                }
                 self.audit_tree(
                     "trusted_installer_tree_window_open",
                     extra,
@@ -860,22 +905,24 @@ impl TrustedInstallerOverride {
             }
             Err(why) => self.note_tree_refusal(why),
         }
-        armed.map(|g| g.generation)
+        armed.map(|(g, _)| g.generation)
     }
 
     /// [`Self::arm_tree_with`] under the one-window lock: the refusals, then
-    /// the design's order (members, the second read, the grant).
-    #[allow(clippy::too_many_arguments)]
+    /// the design's order (members, the second read, the grant). The fix
+    /// round of #654: the gate before anything is written, and the grant
+    /// written twice — pending (its freeze in force, nobody lifted) while
+    /// the gate checks the code planted before the window, then whole.
+    /// `Ok` the grant and the gate's notes.
     fn arm_tree_locked(
         &self,
         maps: Option<&mut dyn TreeMaps>,
         reader: &dyn LineReader,
         missing: &[String],
         now_boot_ns: u64,
-        window_secs: u32,
-        root: (u32, u64),
-        line: &[(u32, u64)],
-    ) -> std::result::Result<FsGrantV2, String> {
+        (window_secs, root, line): (u32, (u32, u64), &[(u32, u64)]),
+        gate: &mut dyn ArmGate,
+    ) -> std::result::Result<(FsGrantV2, serde_json::Value), String> {
         if self.is_window_open() {
             return Err(
                 "the host-wide trusted-installer window is open: one window at a time".to_string(),
@@ -911,6 +958,9 @@ impl TrustedInstallerOverride {
                 "the line is longer than the walk allows, or names a pid twice".to_string(),
             );
         }
+        // 0. (the fix round of #654, decision 3) before anything is
+        // written: an outsider's package transaction refuses the window
+        let mut gate_notes = gate.before_freeze(line)?;
         let generation = tree
             .last_generation
             .checked_add(1)
@@ -968,16 +1018,14 @@ impl TrustedInstallerOverride {
             }
         }
         // 1d. (lot 2.3b, D5) PID 1's environment, watched: detected, not
-        // refused (no file holds it)
-        let pid1_env = match reader.pid1_env() {
-            Ok(env) => env,
+        // refused (no file holds it). The fix round of #654 (decision 5):
+        // tried again after a wait; still unread, the window opens degraded
+        // (signed), the first read that succeeds its baseline
+        let pid1_env = match pid1_env_retried(reader) {
+            Ok(env) => Some(env),
             Err(e) => {
-                return Err(withdrawn(
-                    maps,
-                    format!(
-                        "PID 1's environment could not be read, so the window could not watch it: {e}"
-                    ),
-                ));
+                self.pid1_env_unread("the grant", &e);
+                None
             }
         };
         // 2. the second read: a tracer, a filter or another process found
@@ -1015,6 +1063,36 @@ impl TrustedInstallerOverride {
             heartbeat_boot_ns: now_boot_ns,
             first_grant_boot_ns: now_boot_ns,
         };
+        // 3a. (the fix round of #654, decision 4) pending: the freeze and
+        // the members' guards in force, nobody lifted
+        let pending = FsGrantV2 {
+            first_grant_boot_ns: 0,
+            ..grant
+        };
+        if let Err(e) = maps.write_grant(pending) {
+            let _ = maps.write_grant(FsGrantV2::default());
+            return Err(withdrawn(
+                maps,
+                format!("{FS_GRANT_V2_MAP_NAME} not written: {e}"),
+            ));
+        }
+        // 3b. the code planted before the window, checked while no outsider
+        // can change it any more
+        match gate.while_pending() {
+            Ok(n) => merge_notes(&mut gate_notes, n),
+            Err(why) => {
+                let zeroed = maps.write_grant(FsGrantV2::default());
+                let why = withdrawn(maps, why);
+                return Err(match zeroed {
+                    Ok(()) => why,
+                    Err(e) => format!(
+                        "{why} (and {FS_GRANT_V2_MAP_NAME} not zeroed: {e} — the kernel's \
+                         deadline ends it)"
+                    ),
+                });
+            }
+        }
+        // 3c. whole: the lift
         if let Err(e) = maps.write_grant(grant) {
             let _ = maps.write_grant(FsGrantV2::default());
             return Err(withdrawn(
@@ -1029,7 +1107,7 @@ impl TrustedInstallerOverride {
             proof: None,
         });
         self.tree_armed.store(true, Ordering::SeqCst);
-        Ok(grant)
+        Ok((grant, gate_notes))
     }
 
     /// Lot 2.3a's minimal path (lot 2.3b replaces it), the one-second
@@ -1092,14 +1170,17 @@ impl TrustedInstallerOverride {
         };
         if let Some(reason) = reason {
             // lot 2.3b: PID 1's environment, at the close too
-            let at_grant = tree
-                .open
-                .as_ref()
-                .map(|w| w.pid1_env.clone())
-                .unwrap_or_default();
+            let at_grant = tree.open.as_ref().and_then(|w| w.pid1_env.clone());
             let closed = close_tree_locked(&mut tree, &self.tree_armed, maps);
             drop(tree);
-            self.pid1_env_at_close(reader, &at_grant);
+            self.pid1_env_at_close(reader, at_grant.as_deref());
+            // the fix round of #654 (decision 2): the deadline passed with
+            // the root still running — its command goes on without the lift
+            if reason == "ttl_expired"
+                && reader.hop(g.root_tgid).map(|h| h.start_ticks) == Ok(g.root_start_ticks)
+            {
+                self.report_expired_running(reader, &g);
+            }
             if let Some(c) = closed {
                 self.audit_tree_close(reason, &c);
             }
@@ -1148,13 +1229,14 @@ impl TrustedInstallerOverride {
 
     fn close_tree_with(&self, maps: &mut dyn TreeMaps, reason: &str) -> bool {
         let mut tree = self.tree.lock();
-        let at_grant = tree.open.as_ref().map(|w| w.pid1_env.clone());
+        let open = tree.open.is_some();
+        let at_grant = tree.open.as_ref().and_then(|w| w.pid1_env.clone());
         let closed = close_tree_locked(&mut tree, &self.tree_armed, maps);
         drop(tree);
         // lot 2.3b: PID 1's environment, at the close too (a close it caused
         // has already signed its change)
-        if let Some(env) = at_grant.filter(|_| reason != "pid1_environment_changed") {
-            self.pid1_env_at_close(&ProcFs(Path::new("/proc")), &env);
+        if open && reason != "pid1_environment_changed" {
+            self.pid1_env_at_close(&ProcFs(Path::new("/proc")), at_grant.as_deref());
         }
         match closed {
             Some(c) => {
@@ -1167,9 +1249,11 @@ impl TrustedInstallerOverride {
 
     /// Lot 2.3b: PID 1's environment at a window's close compared with
     /// `at_grant`; a change is signed High (the window is closing anyway).
-    fn pid1_env_at_close(&self, reader: &dyn LineReader, at_grant: &[String]) {
-        match reader.pid1_env() {
-            Ok(now)
+    /// The fix round of #654 (decision 5): read with its retries; unread, or
+    /// with no baseline, a degraded record (nothing compared).
+    fn pid1_env_at_close(&self, reader: &dyn LineReader, at_grant: Option<&[String]>) {
+        match (pid1_env_retried(reader), at_grant) {
+            (Ok(now), Some(at_grant))
                 if nn_core::anti_tamper::trusted_installer::pid1_env_changed(at_grant, &now) =>
             {
                 self.report_pid1_env(&format!(
@@ -1179,13 +1263,31 @@ impl TrustedInstallerOverride {
                     now.len()
                 ));
             }
-            Ok(_) => {}
-            Err(e) => warn!(
-                target: "anti_tamper.trusted_installer",
-                error = %e,
-                "PID 1's environment could not be read at the window's close"
+            (Ok(_), Some(_)) => {}
+            (Ok(_), None) => self.pid1_env_unread(
+                "the close",
+                "no baseline: it was never read during the window",
             ),
+            (Err(e), _) => self.pid1_env_unread("the close", &e),
         }
+    }
+
+    /// The fix round of #654 (decision 5): PID 1's environment could not be
+    /// read at `when` (`why`) — not compared, the window and the request go
+    /// on: a degraded record, signed (only a change read on both sides
+    /// closes a window).
+    fn pid1_env_unread(&self, when: &str, why: &str) {
+        warn!(
+            target: "anti_tamper.trusted_installer",
+            when,
+            error = why,
+            "tree window DEGRADED: PID 1's environment could not be read — not compared"
+        );
+        self.audit_tree(
+            "trusted_installer_tree_pid1_env_unread",
+            serde_json::json!({ "when": when, "reason": why }),
+            format!("degraded: PID 1's environment not read at {when}"),
+        );
     }
 
     fn audit_tree_close(&self, reason: &str, c: &TreeClosed) {
@@ -1228,9 +1330,13 @@ impl TrustedInstallerOverride {
     /// the request names), and its own state now (not traced, no seccomp
     /// mode, the initial namespaces). `Ok((tgid, start))`; `Err` why, for
     /// an outsider (signed by the caller).
+    ///
+    /// The fix round of #654 (decision 7): `peer`, the socket's pidfd on
+    /// the requester ([`PeerPinned`]), is its pin when there is one.
     pub fn window_member(
         &self,
         requester: u32,
+        peer: Option<&std::os::fd::OwnedFd>,
         generation: u64,
     ) -> std::result::Result<(u32, u64), String> {
         let Some(root) = self.bpffs_root.as_deref() else {
@@ -1238,7 +1344,11 @@ impl TrustedInstallerOverride {
         };
         self.window_member_with(
             &mut PinnedTreeMaps(root),
-            &ProcFs(Path::new("/proc")),
+            &PeerPinned {
+                inner: &ProcFs(Path::new("/proc")),
+                pid: requester,
+                pidfd: peer,
+            },
             requester,
             generation,
         )
@@ -1296,9 +1406,16 @@ impl TrustedInstallerOverride {
     }
 
     /// Lot 2.3b (refinement 2 of D5): PID 1's manager environment compared
-    /// with the grant's, through `reader`; a change (or an environment that
-    /// can no longer be read) closes the window, signed High (`when`: the
-    /// controlled stop, a lease, the close). `true` when it closed it.
+    /// with the grant's, through `reader`; a change closes the window,
+    /// signed High (`when`: the controlled stop, a lease, the close). `true`
+    /// when it closed it.
+    ///
+    /// The fix round of #654 (decision 5): only a change read on both sides
+    /// closes it. A read that fails is tried again after a wait
+    /// ([`pid1_env_retried`]); still unread, a degraded record and the
+    /// request goes on (a `systemctl disable` or a `prerm` never aborts on
+    /// a slow manager); with no baseline (unread at the grant), the first
+    /// read that succeeds becomes it.
     fn pid1_env_closes(
         &self,
         maps: &mut dyn TreeMaps,
@@ -1309,22 +1426,149 @@ impl TrustedInstallerOverride {
             Some(w) => w.pid1_env.clone(),
             None => return false,
         };
-        let why = match reader.pid1_env() {
-            Ok(now)
-                if !nn_core::anti_tamper::trusted_installer::pid1_env_changed(&at_grant, &now) =>
-            {
+        let now = match pid1_env_retried(reader) {
+            Ok(now) => now,
+            Err(e) => {
+                self.pid1_env_unread(when, &e);
                 return false;
             }
-            Ok(now) => format!(
-                "PID 1's manager environment changed since the window's grant (at {when}): {} \
-                 variable(s) at the grant, {} now",
-                at_grant.len(),
-                now.len()
-            ),
-            Err(e) => format!("PID 1's manager environment could not be read at {when}: {e}"),
         };
-        self.report_pid1_env(&why);
+        let Some(at_grant) = at_grant else {
+            if let Some(w) = self.tree.lock().open.as_mut() {
+                w.pid1_env = Some(now);
+            }
+            self.pid1_env_unread(
+                when,
+                "its baseline taken now (it was not read at the grant)",
+            );
+            return false;
+        };
+        if !nn_core::anti_tamper::trusted_installer::pid1_env_changed(&at_grant, &now) {
+            return false;
+        }
+        self.report_pid1_env(&format!(
+            "PID 1's manager environment changed since the window's grant (at {when}): {} \
+             variable(s) at the grant, {} now",
+            at_grant.len(),
+            now.len()
+        ));
         self.close_tree_with(maps, "pid1_environment_changed")
+    }
+
+    /// The fix round of #654 (decision 2): the window `g` reached its
+    /// deadline (its renewals' cap, 600 s from its first grant) while its
+    /// root still runs: a High finding ([`WINDOW_EXPIRED_RUNNING`]) naming
+    /// the command (`window-run`'s, after its `--`; the root's own
+    /// arguments otherwise), signed. The command goes on without the lift:
+    /// its changes to protected files are refused from now on.
+    fn report_expired_running(&self, reader: &dyn LineReader, g: &FsGrantV2) {
+        let argv = reader.cmdline(g.root_tgid).unwrap_or_default();
+        let command = expired_command(&argv);
+        let audit = self.audit.lock().clone();
+        crate::self_integrity::report_event(
+            audit.as_ref(),
+            &crate::self_integrity::Finding {
+                kind: WINDOW_EXPIRED_RUNNING,
+                detail: format!(
+                    "the trusted-installer window {} expired with its command still running \
+                     (root {}: {command}); its changes to protected files are refused from now \
+                     on",
+                    g.generation, g.root_tgid
+                ),
+            },
+        );
+    }
+
+    /// The fix round of #654 (D6, decision 2): the renewal of the open
+    /// window `generation` for its root `root` (`(pid, start)`), asked by
+    /// `member` ([`Self::window_member`]): its deadline moved to
+    /// `window_secs` from now, never past 600 s from its first grant, never
+    /// earlier; signed. `Ok((the deadline, whether the cap is reached))`;
+    /// `Err` why (signed by the caller).
+    pub fn renew_tree(
+        &self,
+        generation: u64,
+        root: (u32, u64),
+        window_secs: u32,
+        member: (u32, u64),
+    ) -> std::result::Result<(u64, bool), String> {
+        let Some(pin) = self.bpffs_root.as_deref() else {
+            return Err("no bpffs pin root this boot: no tree window".to_string());
+        };
+        self.renew_tree_with(
+            &mut PinnedTreeMaps(pin),
+            boottime_ns(),
+            generation,
+            root,
+            window_secs,
+            member,
+        )
+    }
+
+    fn renew_tree_with(
+        &self,
+        maps: &mut dyn TreeMaps,
+        now_boot_ns: u64,
+        generation: u64,
+        root: (u32, u64),
+        window_secs: u32,
+        member: (u32, u64),
+    ) -> std::result::Result<(u64, bool), String> {
+        let mut tree = self.tree.lock();
+        let Some(w) = tree.open.as_mut() else {
+            return Err("no trusted-installer window per process tree is open".to_string());
+        };
+        let g = w.grant;
+        if g.generation != generation {
+            return Err(format!(
+                "the renewal names generation {generation}, the open window is {}",
+                g.generation
+            ));
+        }
+        if (g.root_tgid, g.root_start_ticks) != root {
+            return Err(format!(
+                "the renewal names the root {} (start {}), the window's is {} (start {}): a \
+                 renewal never re-roots a window",
+                root.0, root.1, g.root_tgid, g.root_start_ticks
+            ));
+        }
+        if now_boot_ns >= g.expires_boot_ns {
+            return Err(
+                "the window's deadline has passed: a new window is a new grant".to_string(),
+            );
+        }
+        let max_secs = self
+            .max_window
+            .as_secs()
+            .clamp(1, WINDOW_MAX_NS / 1_000_000_000);
+        let secs = u64::from(window_secs).clamp(1, max_secs);
+        let want = now_boot_ns.saturating_add(secs.saturating_mul(1_000_000_000));
+        let deadline = g.renewed_deadline(want);
+        let cap = g.first_grant_boot_ns.saturating_add(WINDOW_MAX_NS);
+        let renewed = FsGrantV2 {
+            expires_boot_ns: deadline,
+            heartbeat_boot_ns: now_boot_ns.max(g.heartbeat_boot_ns),
+            ..g
+        };
+        maps.write_grant(renewed)
+            .map_err(|e| format!("{FS_GRANT_V2_MAP_NAME} not written: {e}"))?;
+        w.grant = renewed;
+        drop(tree);
+        let capped = deadline >= cap;
+        self.audit_tree(
+            "trusted_installer_tree_window_renewed",
+            serde_json::json!({
+                "generation": generation,
+                "root_pid": root.0,
+                "member_pid": member.0,
+                "member_start_ticks": member.1,
+                "expires_boot_ns": deadline,
+                "cap_boot_ns": cap,
+                "cap_reached": capped,
+            }),
+            format!("renewed: generation {generation}"),
+        );
+        Ok((deadline, capped))
     }
 
     /// PID 1's environment changed during the window: a High finding
@@ -1584,6 +1828,22 @@ pub const CONTROLLED_RESTART_REASON: &str = "controlled_restart";
 /// during a window, High (`crate::self_integrity`).
 pub const PID1_ENV_CHANGED: &str = "window_pid1_environment_changed";
 
+/// The fix round of #654 (decision 2): the finding of a window whose
+/// deadline passed while its root still ran (High).
+pub const WINDOW_EXPIRED_RUNNING: &str = "window_expired_command_running";
+
+/// The command a window ran, from its root's arguments `argv`: its root's
+/// whole command line (`nn-admin window-run … -- <command>`, a script's
+/// shell), at most 256 characters — none of it read as options.
+pub fn expired_command(argv: &[String]) -> String {
+    let line = argv.join(" ");
+    if line.is_empty() {
+        "(its arguments unread)".to_string()
+    } else {
+        line.chars().take(256).collect()
+    }
+}
+
 /// How many processes the walk from the requester up to the signed root
 /// reads at most (the root included).
 pub const MAX_TREE_LINE: usize = 32;
@@ -1664,7 +1924,58 @@ pub trait LineReader {
     fn pid1_env(&self) -> std::result::Result<Vec<String>, String> {
         Ok(Vec::new())
     }
+    /// The fix round of #654 (decision 5): wait `d` before a read is tried
+    /// again (tests: no wait).
+    fn pause(&self, _d: Duration) {}
 }
+
+/// The fix round of #654 (decision 5): the waits between the tries of PID
+/// 1's environment (each try bounded by the bus call's 2 s): three tries,
+/// a slow manager right after a `daemon-reload` given time.
+pub const PID1_ENV_BACKOFF: [Duration; 2] = [Duration::from_millis(250), Duration::from_secs(1)];
+
+/// The fix round of #654 (decision 5): PID 1's environment through
+/// `reader`, tried again after each wait of [`PID1_ENV_BACKOFF`]; the last
+/// error when every try failed.
+pub fn pid1_env_retried(reader: &dyn LineReader) -> std::result::Result<Vec<String>, String> {
+    let mut last = String::new();
+    for i in 0..=PID1_ENV_BACKOFF.len() {
+        match reader.pid1_env() {
+            Ok(env) => return Ok(env),
+            Err(e) => last = e,
+        }
+        if let Some(d) = PID1_ENV_BACKOFF.get(i) {
+            reader.pause(*d);
+        }
+    }
+    Err(format!("{last} ({} tries)", PID1_ENV_BACKOFF.len() + 1))
+}
+
+/// The fix round of #654 (decisions 3 and 4): what an arming asks of its
+/// host while it runs. [`NoGate`] asks nothing.
+pub trait ArmGate {
+    /// Before anything of the window is written (decision 3: an outsider's
+    /// package transaction running refuses it). `Ok`: notes for the open
+    /// record; `Err`: the refusal, nothing written.
+    fn before_freeze(
+        &mut self,
+        _line: &[(u32, u64)],
+    ) -> std::result::Result<serde_json::Value, String> {
+        Ok(serde_json::Value::Null)
+    }
+    /// While the window is pending (decision 4: its freeze of the system
+    /// code in force, nobody lifted yet): the check of the code planted
+    /// before it. `Ok`: notes for the open record; `Err`: the refusal, the
+    /// window withdrawn.
+    fn while_pending(&mut self) -> std::result::Result<serde_json::Value, String> {
+        Ok(serde_json::Value::Null)
+    }
+}
+
+/// An [`ArmGate`] that asks nothing.
+pub struct NoGate;
+
+impl ArmGate for NoGate {}
 
 /// Lot 2.3b: the most descriptors of a script root whose files are hashed.
 pub const MAX_DIGESTED_FDS: usize = 64;
@@ -1710,6 +2021,66 @@ impl Pidfd {
     }
 }
 
+/// The fix round of #654 (decision 7): `inner`, but the pin of the
+/// requester `pid` is the socket's own pidfd on its peer (`SO_PEERPIDFD`
+/// from Linux 6.5; before it, the agent's `pidfd_open` at the accept), not
+/// a `pidfd_open` by number now: a requester that exited since cannot lend
+/// its pid to another process. Without a pidfd, `inner`'s pin (the
+/// documented fallback).
+pub struct PeerPinned<'a> {
+    pub inner: &'a dyn LineReader,
+    pub pid: u32,
+    pub pidfd: Option<&'a std::os::fd::OwnedFd>,
+}
+
+impl LineReader for PeerPinned<'_> {
+    fn hop(&self, pid: u32) -> std::result::Result<ProcHop, String> {
+        self.inner.hop(pid)
+    }
+    fn guards(&self, pid: u32) -> std::result::Result<(u32, u32), String> {
+        self.inner.guards(pid)
+    }
+    fn cgroup_files(&self, pid: u32) -> std::result::Result<Vec<(InodeKey, u8)>, String> {
+        self.inner.cgroup_files(pid)
+    }
+    fn pin(&self, pid: u32) -> std::result::Result<Box<dyn ProcPin>, String> {
+        match self.pidfd {
+            Some(fd) if pid == self.pid => fd
+                .try_clone()
+                .map(|fd| Box::new(Pidfd(fd)) as Box<dyn ProcPin>)
+                .map_err(|e| format!("the peer's pidfd: {e}")),
+            _ => self.inner.pin(pid),
+        }
+    }
+    fn ns_initial(&self, pid: u32) -> std::result::Result<bool, String> {
+        self.inner.ns_initial(pid)
+    }
+    fn exe(&self, pid: u32) -> std::result::Result<((u64, u64), String), String> {
+        self.inner.exe(pid)
+    }
+    fn cmdline(&self, pid: u32) -> std::result::Result<Vec<String>, String> {
+        self.inner.cmdline(pid)
+    }
+    fn environ(&self, pid: u32) -> std::result::Result<Vec<String>, String> {
+        self.inner.environ(pid)
+    }
+    fn open_file_digests(&self, pid: u32) -> std::result::Result<Vec<[u8; 32]>, String> {
+        self.inner.open_file_digests(pid)
+    }
+    fn arg_file_digest(&self, pid: u32, arg: &str) -> Option<[u8; 32]> {
+        self.inner.arg_file_digest(pid, arg)
+    }
+    fn freeze_plan(&self) -> std::result::Result<Vec<FreezeMark>, String> {
+        self.inner.freeze_plan()
+    }
+    fn pid1_env(&self) -> std::result::Result<Vec<String>, String> {
+        self.inner.pid1_env()
+    }
+    fn pause(&self, d: Duration) {
+        self.inner.pause(d)
+    }
+}
+
 impl ProcPin for Pidfd {
     fn alive(&self) -> bool {
         use std::os::fd::AsRawFd;
@@ -1748,6 +2119,7 @@ pub fn freeze_plan(stat: &dyn Fn(&Path) -> Option<InodeKey>) -> Vec<FreezeMark> 
     let reach = |h: Freeze| match h {
         Freeze::Subtree => common::wire::FROZEN_SUBTREE,
         Freeze::SelfOnly => common::wire::FROZEN_SELF,
+        Freeze::Code => common::wire::FROZEN_CODE,
     };
     let mut inodes: Vec<(InodeKey, u64)> = Vec::new();
     for (path, how) in FROZEN {
@@ -1933,6 +2305,10 @@ impl LineReader for ProcFs<'_> {
 
     fn freeze_plan(&self) -> std::result::Result<Vec<FreezeMark>, String> {
         Ok(freeze_plan(&stat_key))
+    }
+
+    fn pause(&self, d: Duration) {
+        std::thread::sleep(d);
     }
 
     fn pid1_env(&self) -> std::result::Result<Vec<String>, String> {
@@ -2205,14 +2581,16 @@ pub fn admit_line(
                 return Err(format!("an {kind} grant names no script digest"));
             }
             let args = reader.cmdline(root.pid)?;
-            let started_with = args
-                .iter()
-                .skip(1)
-                .any(|a| reader.arg_file_digest(root.pid, a) == Some(root.script_sha256));
-            if !started_with {
+            // the fix round of #654 (decision 7): the shell runs our script
+            // for one of its operations, as the kernel ran it — the script
+            // its first argument, no code given to the shell
+            let (script, op) =
+                nn_core::anti_tamper::trusted_installer::script_operation(Path::new(&exe), &args)
+                    .map_err(|why| format!("the {kind} root {}: {why}", root.pid))?;
+            if reader.arg_file_digest(root.pid, &script) != Some(root.script_sha256) {
                 return Err(format!(
-                    "the {kind} root {} was not started with the signed script (no argument of \
-                     its command line has that digest)",
+                    "the {kind} root {} was not started with the signed script (its script \
+                     {script} has another digest, for its {op})",
                     root.pid
                 ));
             }
@@ -2319,6 +2697,19 @@ fn close_tree_locked(
         members_cleared,
         failed,
     })
+}
+
+/// The fix round of #654: `more`'s fields added to `notes` (an object, or
+/// `Null` until the first).
+fn merge_notes(notes: &mut serde_json::Value, more: serde_json::Value) {
+    match (notes.as_object_mut(), more) {
+        (_, serde_json::Value::Null) => {}
+        (Some(n), serde_json::Value::Object(m)) => n.extend(m),
+        (None, m) => *notes = m,
+        (Some(n), m) => {
+            n.insert("gate".to_string(), m);
+        }
+    }
 }
 
 /// A refused arming's members taken out again; `why`, with what could not
@@ -3064,7 +3455,15 @@ mod tests {
             if self.refuse_grant {
                 return Err("EPERM".to_string());
             }
-            self.ops.push(format!("grant gen {}", g.generation));
+            self.ops.push(format!(
+                "grant gen {}{}",
+                g.generation,
+                if g.generation != 0 && g.pending() {
+                    " pending"
+                } else {
+                    ""
+                }
+            ));
             self.grant = g;
             Ok(())
         }
@@ -3299,6 +3698,9 @@ mod tests {
         assert!(maps.ops.is_empty());
     }
 
+    /// The fix round of #654 (decision 4): the grant is written pending
+    /// first — the freeze in force, nobody lifted — and whole once the gate
+    /// passed; the members before either.
     #[test]
     fn the_members_are_written_before_the_grant() {
         let ov = tree_override();
@@ -3310,6 +3712,7 @@ mod tests {
                 format!("member 501 gen 1 flags {TREE_MEMBER_ROOT}"),
                 "member 502 gen 1 flags 0".to_string(),
                 "member 503 gen 1 flags 0".to_string(),
+                "grant gen 1 pending".to_string(),
                 "grant gen 1".to_string(),
             ]
         );
@@ -3348,6 +3751,282 @@ mod tests {
         )
         .unwrap();
         assert_eq!(maps.grant.expires_boot_ns, NOW + 600 * SEC);
+    }
+
+    /// The fix round of #654 (decision 7): the requester's pin is the
+    /// socket's pidfd on its peer — dead once the peer exited, whatever
+    /// holds its pid then; any other process's pin is the reader's own.
+    #[test]
+    fn the_requester_is_pinned_by_the_socket_s_pidfd_on_its_peer() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let peer = Pidfd::open(pid).unwrap();
+        let inner = host();
+        let pinned = PeerPinned {
+            inner: &inner,
+            pid,
+            pidfd: Some(&peer.0),
+        };
+        assert!(pinned.pin(pid).unwrap().alive());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!pinned.pin(pid).unwrap().alive(), "the peer is gone");
+        assert!(
+            pinned.pin(501).unwrap().alive(),
+            "another process: the reader's pin"
+        );
+        // no pidfd: the reader's pin (the fallback)
+        let fallback = PeerPinned {
+            inner: &inner,
+            pid,
+            pidfd: None,
+        };
+        assert!(fallback.pin(pid).unwrap().alive(), "the fake's own pin");
+        assert_eq!(
+            pinned.hop(501).map(|h| h.start_ticks),
+            Ok(9_000),
+            "delegated"
+        );
+    }
+
+    /// The fix round of #654: a gate that refuses or notes at its two points.
+    struct TestGate {
+        before: std::result::Result<serde_json::Value, String>,
+        pending: std::result::Result<serde_json::Value, String>,
+        asked: Vec<&'static str>,
+    }
+
+    impl ArmGate for TestGate {
+        fn before_freeze(
+            &mut self,
+            line: &[(u32, u64)],
+        ) -> std::result::Result<serde_json::Value, String> {
+            assert_eq!(line.first(), Some(&(501, 9_000)));
+            self.asked.push("before");
+            self.before.clone()
+        }
+        fn while_pending(&mut self) -> std::result::Result<serde_json::Value, String> {
+            self.asked.push("pending");
+            self.pending.clone()
+        }
+    }
+
+    fn gated(
+        ov: &TrustedInstallerOverride,
+        maps: &mut FakeMaps,
+        gate: &mut TestGate,
+    ) -> std::result::Result<u64, String> {
+        ov.arm_tree_gated(
+            Some(maps),
+            &host(),
+            &[],
+            NOW,
+            (120, (501, 9_000), &line()),
+            serde_json::Value::Null,
+            gate,
+        )
+    }
+
+    /// The fix round of #654 (decisions 3 and 4): the gate is asked before
+    /// anything is written — its refusal writes nothing and spends no
+    /// number — and while the grant is pending (written, nobody lifted):
+    /// its refusal then zeroes the grant and takes the members and marks
+    /// out; its notes go into the open record.
+    #[test]
+    fn the_gate_refuses_before_the_freeze_or_while_the_window_is_pending() {
+        let ov = tree_override();
+        let mut maps = FakeMaps::default();
+        let mut gate = TestGate {
+            before: Err("a package transaction is running".to_string()),
+            pending: Ok(serde_json::Value::Null),
+            asked: Vec::new(),
+        };
+        let e = gated(&ov, &mut maps, &mut gate).unwrap_err();
+        assert!(e.contains("package transaction"), "{e}");
+        assert!(maps.ops.is_empty(), "{:?}", maps.ops);
+        assert_eq!(gate.asked, ["before"]);
+        // refused while pending: after the pending grant, then all withdrawn
+        let mut gate = TestGate {
+            before: Ok(serde_json::json!({ "package_locks": "held" })),
+            pending: Err("foreign code before the window".to_string()),
+            asked: Vec::new(),
+        };
+        let e = gated(&ov, &mut maps, &mut gate).unwrap_err();
+        assert!(e.contains("foreign code"), "{e}");
+        assert_eq!(gate.asked, ["before", "pending"]);
+        let pending = maps
+            .ops
+            .iter()
+            .position(|o| o == "grant gen 1 pending")
+            .unwrap();
+        let zeroed = maps.ops.iter().position(|o| o == "grant gen 0").unwrap();
+        assert!(pending < zeroed, "{:?}", maps.ops);
+        assert!(
+            !maps.ops.iter().any(|o| o == "grant gen 1"),
+            "never whole: {:?}",
+            maps.ops
+        );
+        assert_eq!(maps.ops.last().map(String::as_str), Some("clear members"));
+        assert!(maps.members.is_empty() && !ov.tree_window_open());
+        assert_eq!(maps.grant, FsGrantV2::default());
+        // passed: the number after the refused one, the grant whole
+        let mut maps = FakeMaps::default();
+        let mut gate = TestGate {
+            before: Ok(serde_json::json!({ "package_locks": "held" })),
+            pending: Ok(serde_json::json!({ "pregrant": { "checked": 3 } })),
+            asked: Vec::new(),
+        };
+        assert_eq!(gated(&ov, &mut maps, &mut gate), Ok(2));
+        assert!(!maps.grant.pending() && maps.grant.generation == 2);
+        assert!(ov.tree_window_open());
+    }
+
+    /// The fix round of #654 (D6, decision 2): a renewal of the open
+    /// window for its root moves the deadline only, never past 600 s from
+    /// the first grant, never earlier, signed; another generation, another
+    /// root or a passed deadline is refused.
+    #[test]
+    fn a_renewal_moves_the_deadline_up_to_the_cap_for_the_same_root_only() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let key = crate::audit::AgentSigningKey::load_or_bootstrap(&dir.path().join("k")).unwrap();
+        let log = AuditLog::open(&dir.path().join("audit.log"), key, [1u8; 16]).unwrap();
+        let ov = TrustedInstallerOverride::new(
+            None,
+            test_nonce(),
+            Some(Arc::new(Mutex::new(log))),
+            Duration::from_secs(600),
+        );
+        let mut maps = FakeMaps::default();
+        assert_eq!(arm(&ov, &mut maps, &host(), &[]), Ok(1));
+        let root = (501, 9_000);
+        let m = (503, 9_200);
+        let (d, capped) = ov
+            .renew_tree_with(&mut maps, NOW + 100 * SEC, 1, root, 120, m)
+            .unwrap();
+        assert_eq!(d, NOW + 220 * SEC);
+        assert!(!capped);
+        assert_eq!(maps.grant.expires_boot_ns, d);
+        assert_eq!(
+            maps.grant.first_grant_boot_ns, NOW,
+            "the first grant is kept"
+        );
+        // in steps, up to the cap: 600 s from the first grant
+        for (at, want) in [(200, 320), (300, 420), (400, 520)] {
+            let (d, capped) = ov
+                .renew_tree_with(&mut maps, NOW + at * SEC, 1, root, 120, m)
+                .unwrap();
+            assert_eq!((d, capped), (NOW + want * SEC, false));
+        }
+        let (d, capped) = ov
+            .renew_tree_with(&mut maps, NOW + 500 * SEC, 1, root, 120, m)
+            .unwrap();
+        assert_eq!(d, NOW + 600 * SEC);
+        assert!(capped);
+        // never earlier
+        let (d, _) = ov
+            .renew_tree_with(&mut maps, NOW + 551 * SEC, 1, root, 1, m)
+            .unwrap();
+        assert_eq!(d, NOW + 600 * SEC);
+        for (g, r, at) in [
+            (2, root, NOW + 560 * SEC),
+            (1, (501, 1), NOW + 560 * SEC),
+            (1, (502, 9_100), NOW + 560 * SEC),
+            (1, root, NOW + 600 * SEC),
+        ] {
+            assert!(
+                ov.renew_tree_with(&mut maps, at, g, r, 120, m).is_err(),
+                "{g} {r:?}"
+            );
+        }
+        assert_eq!(maps.grant.expires_boot_ns, NOW + 600 * SEC);
+        let ops: Vec<String> = std::fs::read_to_string(dir.path().join("audit.log"))
+            .unwrap()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter_map(|r| r["op"].as_str().map(str::to_string))
+            .filter(|o| o.ends_with("renewed"))
+            .collect();
+        assert_eq!(ops.len(), 6, "{ops:?}");
+    }
+
+    /// The fix round of #654 (decision 2): the deadline reached with the
+    /// root still running is a High finding naming the command; a root that
+    /// ended first gives none.
+    #[test]
+    fn a_window_expired_with_its_command_running_is_a_high_finding() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let key = crate::audit::AgentSigningKey::load_or_bootstrap(&dir.path().join("k")).unwrap();
+        let log = AuditLog::open(&dir.path().join("audit.log"), key, [1u8; 16]).unwrap();
+        let ov = TrustedInstallerOverride::new(
+            None,
+            test_nonce(),
+            Some(Arc::new(Mutex::new(log))),
+            Duration::from_secs(600),
+        );
+        let mut maps = FakeMaps::default();
+        arm(&ov, &mut maps, &host(), &[]).unwrap();
+        assert_eq!(
+            ov.tree_tick_with(&mut maps, &host(), NOW + 120 * SEC),
+            Some("ttl_expired")
+        );
+        let rows: Vec<serde_json::Value> = std::fs::read_to_string(dir.path().join("audit.log"))
+            .unwrap()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|r| r["extra"]["kind"] == WINDOW_EXPIRED_RUNNING)
+            .collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["extra"]["severity"], "high");
+        assert!(
+            rows[0]["extra"]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("still running")
+        );
+        // the command named: what follows window-run's `--`
+        let argv: Vec<String> = [
+            "/usr/bin/nn-admin",
+            "window-run",
+            "--key",
+            "/k",
+            "--",
+            "apt",
+            "upgrade",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert!(expired_command(&argv).ends_with("-- apt upgrade"));
+        let script: Vec<String> = ["/bin/sh", "./install.sh", "upgrade"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(expired_command(&script), "/bin/sh ./install.sh upgrade");
+        assert_eq!(expired_command(&[]), "(its arguments unread)");
+        // the root ended before the deadline: no finding
+        let dir2 = tempfile::TempDir::new().unwrap();
+        let key = crate::audit::AgentSigningKey::load_or_bootstrap(&dir2.path().join("k")).unwrap();
+        let log = AuditLog::open(&dir2.path().join("audit.log"), key, [1u8; 16]).unwrap();
+        let ov = TrustedInstallerOverride::new(
+            None,
+            test_nonce(),
+            Some(Arc::new(Mutex::new(log))),
+            Duration::from_secs(600),
+        );
+        let mut maps = FakeMaps::default();
+        arm(&ov, &mut maps, &host(), &[]).unwrap();
+        let gone = FakeProc::default().with(400, 1, 100);
+        assert!(
+            ov.tree_tick_with(&mut maps, &gone, NOW + 120 * SEC)
+                .is_some()
+        );
+        let found = std::fs::read_to_string(dir2.path().join("audit.log"))
+            .unwrap()
+            .contains(WINDOW_EXPIRED_RUNNING);
+        assert!(!found);
     }
 
     #[test]
@@ -3668,6 +4347,8 @@ mod tests {
         dies: Vec<u32>,
         freeze: Vec<FreezeMark>,
         pid1_env: RefCell<std::result::Result<Vec<String>, String>>,
+        /// The fix round of #654: how many times PID 1's environment was read.
+        pid1_reads: RefCell<usize>,
         pins: Cell<usize>,
     }
 
@@ -3684,6 +4365,7 @@ mod tests {
                 dies: Vec::new(),
                 freeze: Vec::new(),
                 pid1_env: RefCell::new(Ok(Vec::new())),
+                pid1_reads: RefCell::new(0),
                 pins: Cell::new(0),
             }
         }
@@ -3732,6 +4414,7 @@ mod tests {
             Ok(self.freeze.clone())
         }
         fn pid1_env(&self) -> std::result::Result<Vec<String>, String> {
+            *self.pid1_reads.borrow_mut() += 1;
             self.pid1_env.borrow().clone()
         }
     }
@@ -3844,7 +4527,22 @@ mod tests {
         let mut i = script_host();
         i.cmdline.insert(501, strs(&["-bash"]));
         let e = admit_line(&i, 502, &r, &[], None).unwrap_err();
-        assert!(e.contains("not started with the signed script"), "{e}");
+        assert!(e.contains("runs no script"), "{e}");
+        // the fix round of #654 (decision 7): a shell given code beside the
+        // script, or another script that happens to hold ours open
+        for argv in [
+            &["bash", "-c", "id", "./install.sh"][..],
+            &["bash", "./other.sh", "./install.sh"],
+        ] {
+            let mut c = script_host();
+            c.cmdline.insert(501, strs(argv));
+            c.args.insert((501, "./other.sh".to_string()), [7; 32]);
+            let e = admit_line(&c, 502, &r, &[], None).unwrap_err();
+            assert!(
+                e.contains("not a script's run") || e.contains("not one of ours"),
+                "{e}"
+            );
+        }
         // started with it but no longer holding it (another file in its place)
         let mut c = script_host();
         c.digests.insert(501, vec![[1; 32]]);
@@ -4003,7 +4701,10 @@ mod tests {
             .collect();
         assert_eq!(inodes.iter().filter(|(k, _)| *k == key(10)).count(), 1);
         assert!(inodes.contains(&(key(10), FROZEN_SUBTREE)));
-        assert!(inodes.contains(&(key(2), FROZEN_SELF)));
+        // the fix round of #654: `/usr` is rename-only and a system
+        // prefix (its code at any depth), `/etc` a prefix only
+        assert!(inodes.contains(&(key(2), FROZEN_SELF | common::wire::FROZEN_CODE)));
+        assert!(inodes.contains(&(key(3), common::wire::FROZEN_CODE)));
         assert!(inodes.contains(&(key(30), FROZEN_SUBTREE)));
         assert!(
             inodes.contains(&(key(40), FROZEN_SUBTREE | FROZEN_SELF)),
@@ -4156,23 +4857,57 @@ mod tests {
         );
         assert!(r.is_err());
         assert!(maps.frozen.is_empty() && maps.frozen_cleared >= 1);
-        // PID 1's environment unread: refused, nothing left
+    }
+
+    /// The fix round of #654 (decision 5): PID 1's environment unread at the
+    /// grant (a slow manager after a `daemon-reload`): tried again, then the
+    /// window opens degraded, signed; the first read that succeeds is its
+    /// baseline, a read that fails later aborts no lease nor stop, and only
+    /// a change read on both sides closes the window.
+    #[test]
+    fn pid1_s_environment_unread_degrades_and_never_closes_the_window() {
         let ov = flow_override();
         let mut maps = FlowMaps::default();
-        let unread = window_run_host();
-        *unread.pid1_env.borrow_mut() = Err("no bus".to_string());
+        maps.ext.insert((8, 77), common::wire::INODE_EXT_UNIT_LINKS);
+        let host = window_run_host();
+        *host.pid1_env.borrow_mut() = Err("timed out".to_string());
+        let g = arm_window_run(&ov, &mut maps, &host);
+        assert!(ov.tree_window_open());
+        assert_eq!(
+            *host.pid1_reads.borrow(),
+            PID1_ENV_BACKOFF.len() + 1,
+            "retried"
+        );
+        // still unread at a lease: the lease is armed, the window open
+        ov.arm_lease_with(&mut maps, &host, &links_stat, NOW, (700, 7_000), g, LINK)
+            .expect("a slow manager aborts no lease");
+        assert!(ov.tree_window_open());
+        // read now: the baseline, nothing closed
+        *host.pid1_env.borrow_mut() = Ok(strs(&["LANG=C.UTF-8"]));
+        assert!(
+            ov.controlled_stop_with(&mut maps, &host, (700, 7_000), g, true)
+                .is_ok()
+        );
+        assert!(ov.tree_window_open());
+        let _ = ov.take_controlled_stop();
+        // a change read on both sides: closed
+        *host.pid1_env.borrow_mut() = Ok(strs(&["LANG=C.UTF-8", "LD_PRELOAD=/x.so"]));
         let e = ov
-            .arm_tree_noted(
-                Some(&mut maps),
-                &unread,
-                &[],
-                NOW,
-                (120, (700, 7_000), &[(700, 7_000)]),
-                serde_json::Value::Null,
-            )
+            .controlled_stop_with(&mut maps, &host, (700, 7_000), g, false)
             .unwrap_err();
-        assert!(e.contains("PID 1's environment could not be read"), "{e}");
-        assert!(maps.base.members.is_empty() && !ov.tree_window_open());
+        assert!(e.contains("changed"), "{e}");
+        assert!(!ov.tree_window_open());
+        // a read that fails after a good baseline aborts nothing either
+        let ov = flow_override();
+        let mut maps = FlowMaps::default();
+        let host = window_run_host();
+        let g = arm_window_run(&ov, &mut maps, &host);
+        *host.pid1_env.borrow_mut() = Err("timed out".to_string());
+        assert!(
+            ov.controlled_stop_with(&mut maps, &host, (700, 7_000), g, true)
+                .is_ok()
+        );
+        assert!(ov.tree_window_open());
     }
 
     /// Lot 2.3b (the lab): a window whose root has exited is closed at the

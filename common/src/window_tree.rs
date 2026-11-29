@@ -669,17 +669,214 @@ pub const fn lease_applies(caller: u32, ext: Option<u8>, w: &[u64; 4]) -> Option
 }
 
 /// Lot 2.3b (D5): how many directories the kernel walks up from the object
-/// an outsider changes (its own included), looking for a frozen mark.
-pub const FREEZE_WALK: u32 = 8;
+/// an outsider changes (its own included), looking for a frozen mark. The
+/// fix round of #654 (P2-2): the walk goes on to the file system's root,
+/// at most this many levels; a walk that ends before it (this bound, a
+/// disconnected dentry) is inconclusive, and refuses a code-class object
+/// ([`freeze_refuses`]).
+pub const FREEZE_WALK: u32 = 32;
+
+/// The fix round of #654 (P2-2): how many of a name's last bytes the kernel
+/// reads to judge its class ([`code_name_tail`]).
+pub const CODE_TAIL: usize = 16;
+
+/// A name's last bytes as the kernel reads them, in two registers (no
+/// stack byte is indexed by a variable: 5.15's verifier refuses that) —
+/// `last`, its last 8 bytes, `prev`, the 8 before them, each with the
+/// byte nearer the end in the higher bits (the name's last byte in bits
+/// 56..63 of `last`); a name shorter than 8 fills the low bits with zeros.
+/// The `j`-th byte from the end (0: the last).
+#[inline(always)]
+pub const fn byte_from_end(last: u64, prev: u64, j: usize) -> u8 {
+    if j < 8 {
+        ((last >> (56 - 8 * j as u32)) & 0xff) as u8
+    } else if j < 16 {
+        ((prev >> (56 - 8 * (j as u32 - 8))) & 0xff) as u8
+    } else {
+        0
+    }
+}
+
+/// `s` (at most 8 bytes) as a little-endian word: its first byte lowest.
+const fn le(s: &[u8]) -> u64 {
+    let mut v = 0u64;
+    let mut i = 0;
+    while i < s.len() && i < 8 {
+        v |= (s[i] as u64) << (8 * i);
+        i += 1;
+    }
+    v
+}
+
+/// Whether the name of `n` bytes, its end in `last`, ends with the suffix
+/// whose little-endian word is `value` and whose length is `k` (1..=7).
+#[inline(always)]
+const fn ends_with_word(last: u64, n: usize, value: u64, k: u32) -> bool {
+    n >= k as usize && (last >> (64 - 8 * k)) == value
+}
+
+/// The name suffixes of the code a member loads without executing the file
+/// itself: shared objects, kernel modules (compressed too), the
+/// interpreters' modules and `.pth` start-up files, shell libraries — each
+/// as its little-endian word and its length (compared one by one, no table
+/// indexed in the kernel).
+const SO: (u64, u32) = (le(b".so"), 3);
+const KO: (u64, u32) = (le(b".ko"), 3);
+const KO_XZ: (u64, u32) = (le(b".ko.xz"), 6);
+const KO_GZ: (u64, u32) = (le(b".ko.gz"), 6);
+const KO_ZST: (u64, u32) = (le(b".ko.zst"), 7);
+const PY: (u64, u32) = (le(b".py"), 3);
+const PYC: (u64, u32) = (le(b".pyc"), 4);
+const PYO: (u64, u32) = (le(b".pyo"), 4);
+const PTH: (u64, u32) = (le(b".pth"), 4);
+const PL: (u64, u32) = (le(b".pl"), 3);
+const PM: (u64, u32) = (le(b".pm"), 3);
+const RB: (u64, u32) = (le(b".rb"), 3);
+const SH: (u64, u32) = (le(b".sh"), 3);
+const LUA: (u64, u32) = (le(b".lua"), 4);
+
+/// Whether a name of `n` bytes whose end is `last` and `prev`
+/// ([`byte_from_end`]) ends with one of the code suffixes, or with a
+/// versioned shared object's (`.so.6`, `.so.6.0.30`: `.so` then digits and
+/// dots only, a digit among them).
+#[inline(always)]
+pub fn code_name_tail(last: u64, prev: u64, n: usize) -> bool {
+    if n == 0 {
+        return false;
+    }
+    let e = |w: (u64, u32)| ends_with_word(last, n, w.0, w.1);
+    if e(SO)
+        || e(KO)
+        || e(KO_XZ)
+        || e(KO_GZ)
+        || e(KO_ZST)
+        || e(PY)
+        || e(PYC)
+        || e(PYO)
+        || e(PTH)
+        || e(PL)
+        || e(PM)
+        || e(RB)
+        || e(SH)
+        || e(LUA)
+    {
+        return true;
+    }
+    // a versioned shared object: the trailing digits and dots stripped
+    let seen = if n < CODE_TAIL { n } else { CODE_TAIL };
+    let mut j = 0;
+    let mut digit = false;
+    while j < CODE_TAIL {
+        if j >= seen {
+            return false;
+        }
+        let b = byte_from_end(last, prev, j);
+        if b.is_ascii_digit() {
+            digit = true;
+        } else if b != b'.' {
+            break;
+        }
+        j += 1;
+    }
+    // `j` bytes stripped; the first of them a dot, `.so` right before
+    digit
+        && j > 0
+        && j + 3 <= seen
+        && byte_from_end(last, prev, j - 1) == b'.'
+        && byte_from_end(last, prev, j) == b'o'
+        && byte_from_end(last, prev, j + 1) == b's'
+        && byte_from_end(last, prev, j + 2) == b'.'
+}
+
+/// [`code_name_tail`]'s two words of `name` (the host's tests, and what
+/// the kernel reads).
+pub const fn name_words_from_end(name: &[u8]) -> (u64, u64, usize) {
+    let len = name.len();
+    let mut last = 0u64;
+    let mut prev = 0u64;
+    let mut j = 0;
+    while j < len && j < CODE_TAIL {
+        let b = name[len - 1 - j] as u64;
+        if j < 8 {
+            last |= b << (56 - 8 * j);
+        } else {
+            prev |= b << (56 - 8 * (j - 8));
+        }
+        j += 1;
+    }
+    (last, prev, len)
+}
+
+/// `S_IFMT`, `S_IFREG` (include/uapi/linux/stat.h).
+const S_IFMT: u16 = 0o170000;
+const S_IFREG: u16 = 0o100000;
+
+/// The fix round of #654 (P2-2, decision 6): a code-class object — a
+/// regular file (`mode`, its `i_mode`; 0 for a name about to be made, then
+/// only `name_code` decides) owned by root (`uid`) that is executable by
+/// anyone, or whose name is code's ([`code_name_tail`]).
+#[inline(always)]
+pub const fn code_object(mode: u16, uid: u32, name_code: bool) -> bool {
+    if mode == 0 {
+        return name_code;
+    }
+    mode & S_IFMT == S_IFREG && uid == 0 && (mode & 0o111 != 0 || name_code)
+}
+
+/// `TMPFS_MAGIC`, `HUGETLBFS_MAGIC`, `SECRETMEM_MAGIC`, `BINFMTFS_MAGIC`
+/// (include/uapi/linux/magic.h).
+pub const TMPFS_MAGIC: u64 = 0x0102_1994;
+pub const HUGETLBFS_MAGIC: u64 = 0x9584_58f6;
+pub const SECRETMEM_MAGIC: u64 = 0x5345_434d;
+pub const BINFMTFS_MAGIC: u64 = 0x4249_4e4d;
+
+/// Whether a regular file whose dentry is its own parent (`IS_ROOT`) on a
+/// super block of `magic` is a pseudo file — a `memfd`, a SysV segment, a
+/// secret memory area: never a path's file, never frozen — rather than a
+/// disconnected dentry (`open_by_handle_at` of a cold inode), whose place
+/// the walk cannot read.
+#[inline(always)]
+pub const fn pseudo_file(magic: u64) -> bool {
+    matches!(magic, TMPFS_MAGIC | HUGETLBFS_MAGIC | SECRETMEM_MAGIC)
+}
+
+/// The fix round of #654 (P2-2): the freeze's verdict once the walk has
+/// ended — `marked`: a mark of the window froze the object on the way;
+/// `inconclusive`: the walk ended before the file system's root (its bound,
+/// a disconnected dentry, an unreadable parent); `code`: the object is
+/// code-class ([`code_object`]). An inconclusive walk refuses code only.
+#[inline(always)]
+pub const fn freeze_refuses(marked: bool, inconclusive: bool, code: bool) -> bool {
+    marked || (inconclusive && code)
+}
+
+/// `open_by_handle_at` on x86_64 (304), its x32 number, and on i386 (342,
+/// a number x86_64 does not use): refused to an outsider while a window is
+/// open (the fix round of #654, decision 6), at its `file_open`.
+pub const NR_OPEN_BY_HANDLE_AT: u64 = 304;
+pub const NR_OPEN_BY_HANDLE_AT_X32: u64 = 304 | 0x4000_0000;
+pub const NR_OPEN_BY_HANDLE_AT_I386: u64 = 342;
+
+/// Whether the system call `nr` (`pt_regs.orig_ax`) is `open_by_handle_at`.
+#[inline(always)]
+pub const fn is_handle_open(nr: u64) -> bool {
+    nr == NR_OPEN_BY_HANDLE_AT || nr == NR_OPEN_BY_HANDLE_AT_X32 || nr == NR_OPEN_BY_HANDLE_AT_I386
+}
 
 /// Lot 2.3b (D5, the freeze): whether the object at `level` directories
 /// above what an outsider changes (0: the object itself) is frozen by the
 /// window `generation`, its map value being `value` (`[generation,
-/// FROZEN_*]`): a subtree at any level, the object alone at level 0, and
-/// only for the generation in force (an earlier window's mark freezes
-/// nothing).
+/// FROZEN_*]`): a subtree at any level, the object alone at level 0, the
+/// code below a system prefix (the fix round of #654: `code`, the object
+/// is code-class, [`code_object`]) at any level, and only for the
+/// generation in force (an earlier window's mark freezes nothing).
 #[inline(always)]
-pub const fn frozen_verdict(value: Option<&[u64; 2]>, generation: u64, level: u32) -> bool {
+pub const fn frozen_verdict(
+    value: Option<&[u64; 2]>,
+    generation: u64,
+    level: u32,
+    code: bool,
+) -> bool {
     let v = match value {
         Some(v) => v,
         None => return false,
@@ -687,7 +884,8 @@ pub const fn frozen_verdict(value: Option<&[u64; 2]>, generation: u64, level: u3
     generation != 0
         && v[0] == generation
         && (v[1] & crate::wire::FROZEN_SUBTREE != 0
-            || (level == 0 && v[1] & crate::wire::FROZEN_SELF != 0))
+            || (level == 0 && v[1] & crate::wire::FROZEN_SELF != 0)
+            || (code && v[1] & crate::wire::FROZEN_CODE != 0))
 }
 
 // ── records ────────────────────────────────────────────────────────────
@@ -1535,18 +1733,130 @@ mod tests {
         use crate::wire::{FROZEN_SELF, FROZEN_SUBTREE};
         let sub = [5u64, FROZEN_SUBTREE];
         let own = [5u64, FROZEN_SELF];
-        assert!(frozen_verdict(Some(&sub), 5, 0) && frozen_verdict(Some(&sub), 5, 7));
-        assert!(frozen_verdict(Some(&own), 5, 0));
+        assert!(frozen_verdict(Some(&sub), 5, 0, false) && frozen_verdict(Some(&sub), 5, 7, false));
+        assert!(frozen_verdict(Some(&own), 5, 0, false));
         assert!(
-            !frozen_verdict(Some(&own), 5, 1),
+            !frozen_verdict(Some(&own), 5, 1, true),
             "an ancestor's own mark binds itself only"
         );
-        assert!(!frozen_verdict(Some(&sub), 6, 0), "another window's mark");
         assert!(
-            !frozen_verdict(Some(&[0, FROZEN_SUBTREE]), 0, 0),
+            !frozen_verdict(Some(&sub), 6, 0, false),
+            "another window's mark"
+        );
+        assert!(
+            !frozen_verdict(Some(&[0, FROZEN_SUBTREE]), 0, 0, true),
             "no window"
         );
-        assert!(!frozen_verdict(None, 5, 0));
-        assert!(!frozen_verdict(Some(&[5, 0]), 5, 0), "no flag");
+        assert!(!frozen_verdict(None, 5, 0, true));
+        assert!(!frozen_verdict(Some(&[5, 0]), 5, 0, true), "no flag");
+    }
+
+    /// The fix round of #654 (P2-2): a system prefix's mark freezes the
+    /// code below it at any level, and nothing else.
+    #[test]
+    fn a_code_mark_freezes_code_only_at_any_depth() {
+        use crate::wire::FROZEN_CODE;
+        let code = [5u64, FROZEN_CODE];
+        assert!(frozen_verdict(Some(&code), 5, 0, true));
+        assert!(frozen_verdict(Some(&code), 5, FREEZE_WALK - 1, true));
+        assert!(!frozen_verdict(Some(&code), 5, 3, false), "not code");
+        assert!(
+            !frozen_verdict(Some(&code), 5, 0, false),
+            "the prefix itself: a directory"
+        );
+        assert!(!frozen_verdict(Some(&code), 4, 3, true), "another window's");
+    }
+
+    fn words(name: &str) -> (u64, u64, usize) {
+        name_words_from_end(name.as_bytes())
+    }
+
+    /// The fix round of #654 (P2-2, decision 6): the names of shared
+    /// objects (versioned too), kernel modules (compressed too) and the
+    /// interpreters' modules are code; data and look-alikes are not.
+    #[test]
+    fn code_names_are_told_by_their_last_bytes() {
+        for n in [
+            "libc.so.6",
+            "libstdc++.so.6.0.30",
+            "libfoo.so",
+            "e1000e.ko",
+            "e1000e.ko.zst",
+            "nvme.ko.xz",
+            "x.ko.gz",
+            "sitecustomize.py",
+            "usercustomize.py",
+            "distutils-precedence.pth",
+            "x.cpython-312.pyc",
+            "Debconf.pm",
+            "sitecustomize.pl",
+            "x.rb",
+            "lib.sh",
+            "init.lua",
+            "a-very-long-module-name-for-the-tail.py",
+            "libx.so.1.2.3",
+        ] {
+            let (l, p, k) = words(n);
+            assert!(code_name_tail(l, p, k), "{n}");
+        }
+        for n in [
+            "libc.so.bak",
+            "README",
+            "x.json",
+            "so",
+            ".so.6x",
+            "x.py.orig",
+            "x.kobj",
+            "notes.6",
+            "x.so.",
+            "a.6",
+            "",
+        ] {
+            let (l, p, k) = words(n);
+            assert!(!code_name_tail(l, p, k), "{n}");
+        }
+        // the bytes from the end, as the kernel's two words hold them
+        let (l, p, _) = words("0123456789abcdefXYZ");
+        assert_eq!(byte_from_end(l, p, 0), b'Z');
+        assert_eq!(byte_from_end(l, p, 7), b'b');
+        assert_eq!(byte_from_end(l, p, 8), b'a');
+        assert_eq!(byte_from_end(l, p, 15), b'3');
+        assert_eq!(byte_from_end(l, p, 16), 0);
+    }
+
+    /// The fix round of #654: a code-class object is a root-owned regular
+    /// file, executable or named as code; a name about to be made is
+    /// judged by its name.
+    #[test]
+    fn a_code_object_is_a_root_owned_regular_file_executable_or_named_as_code() {
+        assert!(code_object(0o100755, 0, false));
+        assert!(code_object(0o100644, 0, true));
+        assert!(code_object(0o100001, 0, false), "any x bit");
+        assert!(!code_object(0o100644, 0, false), "data");
+        assert!(!code_object(0o100755, 1000, true), "not root's");
+        assert!(!code_object(0o040755, 0, true), "a directory");
+        assert!(!code_object(0o120777, 0, true), "a symlink inode");
+        assert!(
+            code_object(0, 0, true) && !code_object(0, 0, false),
+            "a name to be made"
+        );
+    }
+
+    /// The fix round of #654: an inconclusive walk refuses code only; a
+    /// pseudo file is no disconnected dentry; the handle-open numbers.
+    #[test]
+    fn an_inconclusive_walk_refuses_code_and_pseudo_files_are_told_apart() {
+        assert!(freeze_refuses(true, false, false));
+        assert!(freeze_refuses(false, true, true));
+        assert!(!freeze_refuses(false, true, false));
+        assert!(!freeze_refuses(false, false, true));
+        assert!(
+            pseudo_file(TMPFS_MAGIC)
+                && pseudo_file(HUGETLBFS_MAGIC)
+                && pseudo_file(SECRETMEM_MAGIC)
+        );
+        assert!(!pseudo_file(0xEF53) && !pseudo_file(BINFMTFS_MAGIC));
+        assert!(is_handle_open(304) && is_handle_open(342) && is_handle_open(304 | 0x4000_0000));
+        assert!(!is_handle_open(257) && !is_handle_open(303) && !is_handle_open(2));
     }
 }

@@ -676,6 +676,7 @@ fn verbs() -> Vec<Verb> {
                     interactive: false,
                     script_sha256: [0; 32],
                     accepted_foreign: Vec::new(),
+                    renew_generation: 0,
                 })
             },
             wrap: |payload, signatures| {

@@ -598,16 +598,21 @@ enum Cmd {
     /// number, for `window-stop` and `window-lease`). While the window is
     /// open, a process outside it cannot change the system's programs,
     /// libraries, the loader's configuration or the package managers'
-    /// hooks. The window is refused when such a hook or configuration file
-    /// is owned by no package or differs from the package database (the
-    /// refusal names each with its SHA-256). It ends when the command
-    /// exits, at --window-secs (600 s at most), or at the agent's next
-    /// start. The exit status is the command's.
+    /// hooks. The window is refused when such a hook is owned by no package
+    /// or differs from the package database (the refusal names each with
+    /// its SHA-256); a modified configuration file is only reported. It is
+    /// refused while another process runs a package transaction. The
+    /// command runs in its own session; a terminal hang-up does not stop
+    /// it, and SIGTERM or SIGINT is passed on to it. The window is renewed
+    /// while the command runs, up to 600 s from its opening; it ends when
+    /// the command exits, at that limit (said, and recorded), or at the
+    /// agent's next start. The exit status is the command's.
     WindowRun {
         /// Path to the operator's `trusted-installer`-role admin private key.
         #[arg(long)]
         key: PathBuf,
-        /// The window's longest span, in seconds (600 at most).
+        /// How long each step of the window lasts, in seconds: it is
+        /// renewed while the command runs, up to 600 s in all.
         #[arg(long = "window-secs", default_value_t = DEFAULT_TRUSTED_INSTALLER_WINDOW_SECS)]
         window_secs: u32,
         /// Path to the agent's per-install UUID file.
@@ -2490,6 +2495,7 @@ pub fn run<H: AdminHost>(host: &H) -> ExitCode {
             accept_foreign,
             command,
         } => run_window_run_cmd(
+            host,
             &socket,
             &key,
             &agent_id_file,
@@ -5919,7 +5925,21 @@ fn window_refusal_code(r: &nn_proto::admin_protocol::AdminResult) -> ExitCode {
 /// (`nn_core`'s `window_run_env` and `NN_WINDOW_GENERATION`), stdin from
 /// `/dev/null` unless `--interactive`; this process waits for it and exits
 /// with its status, which ends the window.
-fn run_window_run_cmd(
+///
+/// The fix round of #654 (decision 2), its lifecycle:
+/// - the command runs in its own session (no terminal hang-up reaches it,
+///   and it opens no controlling terminal); this process ignores `SIGHUP`;
+/// - `SIGTERM`, `SIGINT` and `SIGQUIT` are forwarded to the command's
+///   process group, and this process goes on waiting for it;
+/// - while the command runs, the window is renewed in steps of
+///   `--window-secs`, signed, up to its 600 s cap; at the cap the window
+///   closes — the agent signs a High finding naming the command — and this
+///   process says so in plain words, then waits for the command still;
+/// - a message that cannot be written (a terminal gone) is dropped, never
+///   a reason to exit: the window lives as long as this process.
+#[allow(clippy::too_many_arguments)]
+fn run_window_run_cmd<H: AdminHost>(
+    host: &H,
     socket: &std::path::Path,
     key: &std::path::Path,
     agent_id_file: &std::path::Path,
@@ -5945,16 +5965,24 @@ fn run_window_run_cmd(
         }
     };
     let max = nn_core::anti_tamper::trusted_installer::MAX_TRUSTED_INSTALLER_WINDOW_SECS;
+    let step = window_secs.clamp(1, max);
     let extra = TrustedInstallerTreeGrantExtra {
-        window_secs: window_secs.clamp(1, max),
+        window_secs: step,
         root_pid,
         root_start_ticks,
         root_kind: TreeRootKind::WindowRun,
         interactive,
         script_sha256: [0; 32],
         accepted_foreign: accepted,
+        renew_generation: 0,
     };
-    let generation = match tree_grant_reply("window-run", socket, key, agent_id_file, extra) {
+    // the signals this process waits on, blocked before the window opens
+    // (the child's mask is reset by the spawn)
+    let mut sup = host.supervisor();
+    sup.hold_signals();
+    let opened = std::time::Instant::now();
+    let generation = match tree_grant_reply("window-run", socket, key, agent_id_file, extra.clone())
+    {
         Ok(g) => g,
         Err(code) => return code,
     };
@@ -5969,9 +5997,91 @@ fn run_window_run_cmd(
         .env("NN_WINDOW_GENERATION", generation.to_string());
     if !interactive {
         cmd.stdin(std::process::Stdio::null());
+        // the review of #654 (P3-2): debconf asks nothing it cannot read
+        if std::env::var_os("DEBIAN_FRONTEND").is_none() {
+            cmd.env("DEBIAN_FRONTEND", "noninteractive");
+        }
     }
-    match cmd.status() {
-        Ok(status) => {
+    // its own session: no hang-up of this terminal reaches it
+    sup.own_session(&mut cmd);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            say(&format!("window-run: running {program}: {e}"));
+            return ExitCode::from(if e.kind() == std::io::ErrorKind::NotFound {
+                127
+            } else {
+                126
+            });
+        }
+    };
+    let shown = command.join(" ");
+    let mut renew = WindowRenewal::new(opened, step);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {}
+            Err(e) => {
+                say(&format!("window-run: waiting for {program}: {e}"));
+                break None;
+            }
+        }
+        let now = std::time::Instant::now();
+        if renew.due(now) {
+            let mut r = extra.clone();
+            r.renew_generation = generation;
+            match crate::admin_cli::run_trusted_installer_tree_grant(socket, key, agent_id_file, r)
+            {
+                Ok(reply)
+                    if matches!(reply.result, nn_proto::admin_protocol::AdminResult::Success) =>
+                {
+                    renew.renewed(now);
+                }
+                Ok(reply) => {
+                    renew.refused();
+                    say(&format!(
+                        "window-run: the agent refused to renew the window ({:?}): {}",
+                        reply.result, reply.detail
+                    ));
+                }
+                Err(e) => {
+                    renew.refused();
+                    say(&format!("window-run: the window's renewal failed: {e:#}"));
+                }
+            }
+        }
+        if renew.expired_now(now) {
+            say(&format!(
+                "window-run: the window has closed while `{shown}` is still running: its \
+                 {} s limit is over. The agent's protections are back on for it, so its \
+                 remaining changes to protected files will be refused. Let it finish, check \
+                 what it did, and run what is left in a new window-run. The agent recorded this \
+                 as a High finding.",
+                renew.cap_secs()
+            ));
+        }
+        match sup.wait_signal(renew.wait_for(now)) {
+            Some(sig @ (libc::SIGTERM | libc::SIGINT | libc::SIGQUIT)) => {
+                // its own process group (its session's leader)
+                if let Err(e) = sup.signal_group(child.id(), sig) {
+                    say(&format!(
+                        "window-run: {} not forwarded: {e}",
+                        signal_name(sig)
+                    ));
+                }
+                say(&format!(
+                    "window-run: {} forwarded to `{shown}`; waiting for it to end",
+                    signal_name(sig)
+                ));
+            }
+            Some(libc::SIGHUP) => {
+                say("window-run: the terminal hung up; the command goes on in its own session");
+            }
+            _ => {}
+        }
+    };
+    match status {
+        Some(status) => {
             use std::os::unix::process::ExitStatusExt;
             match (status.code(), status.signal()) {
                 (Some(c), _) => ExitCode::from(u8::try_from(c).unwrap_or(1)),
@@ -5979,14 +6089,117 @@ fn run_window_run_cmd(
                 (None, None) => ExitCode::from(1),
             }
         }
-        Err(e) => {
-            eprintln!("window-run: running {program}: {e}");
-            ExitCode::from(if e.kind() == std::io::ErrorKind::NotFound {
-                127
-            } else {
-                126
-            })
+        None => ExitCode::from(1),
+    }
+}
+
+/// The fix round of #654: a message on stderr that may not be written (a
+/// terminal gone, a closed pipe) — dropped then; never a panic, never an
+/// exit of the window's root.
+fn say(msg: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{msg}");
+}
+
+fn signal_name(sig: i32) -> &'static str {
+    match sig {
+        libc::SIGTERM => "SIGTERM",
+        libc::SIGINT => "SIGINT",
+        libc::SIGQUIT => "SIGQUIT",
+        libc::SIGHUP => "SIGHUP",
+        _ => "a signal",
+    }
+}
+
+/// The fix round of #654 (D6, decision 2): when `window-run` renews its
+/// window — `step` seconds a renewal, asked once less than
+/// [`WindowRenewal::lead`] is left, up to the cap (600 s from the
+/// opening, the agent's `WINDOW_MAX_NS`) — and when it tells the operator
+/// the cap is over. The times are this process's own (`Instant`), a little
+/// later than the agent's: never past its deadline.
+#[derive(Debug)]
+pub(crate) struct WindowRenewal {
+    opened: std::time::Instant,
+    step: std::time::Duration,
+    deadline: std::time::Instant,
+    cap: std::time::Instant,
+    /// The agent refused a renewal: no further one is asked.
+    stopped: bool,
+    told: bool,
+}
+
+impl WindowRenewal {
+    pub(crate) fn new(opened: std::time::Instant, step_secs: u32) -> Self {
+        let step = std::time::Duration::from_secs(u64::from(step_secs.max(1)));
+        let cap = opened
+            + std::time::Duration::from_secs(u64::from(
+                nn_core::anti_tamper::trusted_installer::MAX_TRUSTED_INSTALLER_WINDOW_SECS,
+            ));
+        Self {
+            opened,
+            step,
+            deadline: (opened + step).min(cap),
+            cap,
+            stopped: false,
+            told: false,
         }
+    }
+
+    /// How long before the deadline a renewal is asked: half a step, at
+    /// most 30 s.
+    fn lead(&self) -> std::time::Duration {
+        (self.step / 2).min(std::time::Duration::from_secs(30))
+    }
+
+    /// A renewal is due at `now`.
+    pub(crate) fn due(&self, now: std::time::Instant) -> bool {
+        !self.stopped
+            && self.deadline < self.cap
+            && now + self.lead() >= self.deadline
+            && now < self.deadline
+    }
+
+    /// The agent renewed at `now`.
+    pub(crate) fn renewed(&mut self, now: std::time::Instant) {
+        self.deadline = (now + self.step).min(self.cap).max(self.deadline);
+    }
+
+    /// The agent refused: the window ends at its deadline.
+    pub(crate) fn refused(&mut self) {
+        self.stopped = true;
+    }
+
+    /// The window's deadline has passed at `now` — said once.
+    pub(crate) fn expired_now(&mut self, now: std::time::Instant) -> bool {
+        if self.told || now < self.deadline {
+            return false;
+        }
+        self.told = true;
+        true
+    }
+
+    /// The window's longest span, in seconds, from its opening to `now`'s
+    /// deadline.
+    pub(crate) fn cap_secs(&self) -> u64 {
+        self.deadline
+            .saturating_duration_since(self.opened)
+            .as_secs()
+    }
+
+    /// How long to wait for a signal before looking again: until the next
+    /// renewal point or the deadline, at most 5 s.
+    pub(crate) fn wait_for(&self, now: std::time::Instant) -> std::time::Duration {
+        let next = if self.due(now) || self.told {
+            self.deadline.max(now + std::time::Duration::from_secs(5))
+        } else if now + self.lead() < self.deadline {
+            self.deadline - self.lead()
+        } else {
+            self.deadline
+        };
+        next.saturating_duration_since(now).clamp(
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_secs(5),
+        )
     }
 }
 
@@ -6044,6 +6257,7 @@ fn run_installer_window_cmd(
         interactive: false,
         script_sha256: digest,
         accepted_foreign: accepted,
+        renew_generation: 0,
     };
     match tree_grant_reply("installer-window", socket, key, agent_id_file, extra) {
         Ok(g) => {
@@ -8221,6 +8435,46 @@ mod audit_verify_source_tests {
             given
         );
     }
+}
+
+/// The fix round of #654 (D6, decision 2): `window-run` renews its window
+/// half a step (30 s at most) before each deadline, in steps of the signed
+/// span, up to 600 s from the opening; it stops renewing once the agent
+/// refuses; it says once that the window is over.
+#[test]
+fn window_run_renews_in_steps_up_to_the_cap_and_says_when_it_is_over() {
+    use std::time::{Duration, Instant};
+    let t0 = Instant::now();
+    let s = Duration::from_secs;
+    let mut r = WindowRenewal::new(t0, 120);
+    assert!(!r.due(t0) && !r.due(t0 + s(89)));
+    assert!(r.due(t0 + s(90)) && r.due(t0 + s(119)));
+    assert!(!r.due(t0 + s(120)), "past the deadline: too late");
+    r.renewed(t0 + s(95));
+    assert!(!r.due(t0 + s(184)) && r.due(t0 + s(185)));
+    // up to the cap, never past it
+    for at in [190, 290, 390, 490] {
+        r.renewed(t0 + s(at));
+    }
+    assert_eq!(r.cap_secs(), 600);
+    assert!(!r.due(t0 + s(590)), "the cap: no renewal past it");
+    assert!(!r.expired_now(t0 + s(599)));
+    assert!(r.expired_now(t0 + s(600)));
+    assert!(!r.expired_now(t0 + s(601)), "said once");
+    // a refusal stops the renewals
+    let mut r = WindowRenewal::new(t0, 60);
+    assert!(r.due(t0 + s(30)));
+    r.refused();
+    assert!(!r.due(t0 + s(31)));
+    assert!(r.expired_now(t0 + s(60)));
+    // the waits: at most 5 s, at least 50 ms, up to the next renewal point
+    let r = WindowRenewal::new(t0, 120);
+    assert_eq!(r.wait_for(t0), s(5));
+    assert_eq!(r.wait_for(t0 + s(89)), s(1));
+    assert!(r.wait_for(t0 + s(95)) >= Duration::from_millis(50));
+    // a short step: half of it ahead
+    let r = WindowRenewal::new(t0, 10);
+    assert!(!r.due(t0 + s(4)) && r.due(t0 + s(5)));
 }
 
 /// Lot 2.3b: the window verbs parse as documented — `window-run` needs its

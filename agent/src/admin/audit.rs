@@ -52,6 +52,11 @@ pub(crate) struct AuditClient {
     /// `/proc/<pid>/exe`: the program the kernel says the peer runs
     /// (external audit ASK-013). `None` when it could not be read.
     pub exe: Option<String>,
+    /// The fix round of #654 (decision 7): a pidfd on the peer itself —
+    /// `SO_PEERPIDFD` from Linux 6.5, before it `pidfd_open` of its
+    /// `SO_PEERCRED` pid at the accept — the pin the window verbs
+    /// authenticate their requester by. `None`: none could be had.
+    pub peer_pidfd: Option<std::sync::Arc<std::os::fd::OwnedFd>>,
 }
 
 /// What a dispatcher learned that neither the request nor the reply

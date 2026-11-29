@@ -143,6 +143,15 @@ pub mod stop_flags {
     /// process the map names, so that the agent's stop, its crash's next
     /// start and the boot's recovery can always resume it.
     pub const MAP_FULL: u32 = 1 << 7;
+    /// The fix round of #654 (P2-5): the exec ran under a tracer (`ptrace`:
+    /// a debugger, `strace`, a `PTRACE_TRACEME` child) — recorded in observe
+    /// mode. The agent traces no process: any tracer is another's.
+    pub const TRACED: u32 = 1 << 8;
+    /// The fix round of #654 (P2-5): the candidate ran under a tracer and
+    /// the guard enforces: refused at its pass (`-EPERM`), not stopped — a
+    /// tracer is told of the hold's `SIGSTOP` and may discard it
+    /// (`PTRACE_CONT` with no signal), which no hook judges.
+    pub const TRACED_REFUSED: u32 = 1 << 9;
 }
 
 /// `EXECQ_COUNTERS` slots (per-CPU `u64`, summed by the agent).
@@ -168,8 +177,10 @@ pub mod counter {
     /// The re-check of #547 (G5): the oldest candidates removed for a newer
     /// one, the candidates' map full — their execs run unheld.
     pub const CAND_EVICTED: u32 = 9;
+    /// The fix round of #654 (P2-5): candidates refused under a tracer.
+    pub const TRACED_REFUSED: u32 = 10;
     /// Slots in the map.
-    pub const SLOTS: u32 = 10;
+    pub const SLOTS: u32 = 11;
 }
 
 /// Key of `EXECQ_KNOWN` and `EXECQ_ROOTS`: an inode as the exec sensor
@@ -507,9 +518,17 @@ impl ExecqStopRaw {
                 | stop_flags::SIGNAL_FAILED
                 | stop_flags::HEARTBEAT_STALE
                 | stop_flags::SCRIPT_REFUSED
+                | stop_flags::TRACED_REFUSED
                 | stop_flags::MAP_FULL)
             == 0
             && self.stop_rc == 0
+    }
+
+    /// The fix round of #654: whether the kernel refused the exec at its
+    /// pass (a script at its interpreter's, a candidate under a tracer) —
+    /// nothing held, nothing to resume.
+    pub const fn refused_at_exec(&self) -> bool {
+        self.flags & (stop_flags::SCRIPT_REFUSED | stop_flags::TRACED_REFUSED) != 0
     }
 }
 
@@ -742,6 +761,13 @@ mod tests {
         r.stop_rc = 0;
         r.flags = stop_flags::SCRIPT | stop_flags::SCRIPT_REFUSED;
         assert!(!r.stopped());
+        assert!(r.refused_at_exec());
+        // the fix round of #654: a candidate refused under a tracer neither
+        r.flags = stop_flags::TRACED_REFUSED;
+        assert!(!r.stopped() && r.refused_at_exec());
+        // a traced exec recorded in observe mode was refused nothing
+        r.flags = stop_flags::TRACED | stop_flags::OBSERVE;
+        assert!(!r.stopped() && !r.refused_at_exec());
     }
 
     #[test]

@@ -163,6 +163,27 @@ can fail any more, and the task has not returned to user mode. There:
 3. A `SIGCONT` that arrives before the task has processed the pending
    `SIGSTOP` removes it from the queue (`prepare_signal`): a fast resume is
    still a resume. A `SIGKILL` kills a stopped task.
+   - Lot 2.3b refuses an outsider's `SIGCONT` to a held process, its
+     `F_SETSIG` `SIGCONT` through a file's owner and a tracer's attach.
+     Two resumes no hook judges remain: the kernel's own `SIGCONT` to an
+     orphaned process group with a stopped member (its creator exits) and
+     a terminal's hang-up. The fix round of #654 (decision 9): the agent
+     reads each held process's state at every pass of its controller (at
+     most every 250 ms) and at its verdict; one found running before its
+     verdict (stopped no more, no stop pending; read twice, 10 ms apart)
+     is killed in enforce mode, signed High ("running before its
+     verdict"), never resumed on a verdict it outran. The process runs,
+     unjudged, from that `SIGCONT` to the next pass: a declared residual
+     of at most about a quarter of a second.
+   - The fix round of #654 (P2-5): a tracer is told of the hold's
+     `SIGSTOP` (a signal-delivery stop) and may discard it with
+     `PTRACE_CONT` and no signal, which no hook judges. So in enforce mode
+     a candidate exec'd under a tracer (a debugger, `strace -f`, a
+     `PTRACE_TRACEME` child) is refused at its pass, `EPERM`, signed
+     ("refused at exec"); in observe mode it is recorded ("ran under a
+     tracer"). The agent traces no process: any tracer is another's. A
+     traced exec of a file already judged (in `EXECQ_KNOWN`) is no
+     candidate and runs as before.
 
 Why not stop at `bprm_check_security`: the exec can still fail after that
 hook (a later LSM, `ENOEXEC`, memory), and the stop would then hold the
