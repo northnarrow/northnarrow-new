@@ -833,9 +833,12 @@ fn watchdog_respawns_agent_3_cycles_with_backoff() {
 /// Lot 297 (external bug hunt BUG58, BUG67): the exec backend respawns the
 /// agent with its first launch's argv byte for byte — an empty argument
 /// and one that is not UTF-8 included. The empty one was dropped (the
-/// respawned agent's parser refused `--ade-prompt --ade-model …` and it
-/// never came back) and the other rewritten with U+FFFD. The two removed
-/// advisor flags take any value and are ignored with a WARN. The lab's
+/// respawned agent's parser refused an empty value and it never came
+/// back) and the other rewritten with U+FFFD. Since lot M10 the removed
+/// advisor flags (`--ade-*`) are refused at the start, so the two
+/// arguments ride on `--net-fanout-exempt` (a program name: an empty one
+/// exempts nothing) and an overlay-path flag whose file is absent: a
+/// missing overlay means none, whatever the path's spelling. The lab's
 /// first run of this test found the agent itself aborting at the start on
 /// the non-UTF-8 argument (its self-integrity check read
 /// `std::env::args()`): fixed with it.
@@ -845,9 +848,9 @@ fn a_respawned_agent_has_its_first_launchs_argv_byte_for_byte() {
     let non_utf8 = std::ffi::OsString::from_vec(b"/nonexistent/mod\xe8le".to_vec());
     let mut fx = E2eFixture::setup();
     let pid0 = fx.spawn_agent_with(&[
-        std::ffi::OsStr::new("--ade-prompt"),
+        std::ffi::OsStr::new("--net-fanout-exempt"),
         std::ffi::OsStr::new(""),
-        std::ffi::OsStr::new("--ade-model"),
+        std::ffi::OsStr::new("--netflow-comm-allowlist-local"),
         &non_utf8,
     ]);
     let cmdline = |pid: u32| -> Vec<u8> {
@@ -859,7 +862,7 @@ fn a_respawned_agent_has_its_first_launchs_argv_byte_for_byte() {
         out.stdout
     };
     let first = cmdline(pid0);
-    let mut tail = b"--ade-prompt\0\0--ade-model\0".to_vec();
+    let mut tail = b"--net-fanout-exempt\0\0--netflow-comm-allowlist-local\0".to_vec();
     tail.extend_from_slice(non_utf8.as_bytes());
     tail.push(0);
     assert!(

@@ -125,6 +125,17 @@ pub fn main() -> Result<()> {
     // unit, is ignored before anything reads it — the command line's
     // `env =` arguments included (one thread here).
     let _ = nn_linux::self_integrity::ignore_manager_weakening("northnarrow-agent.service");
+    // Pre-v0.2.0 cleanup: a flag of the removed LLM advisor is not accepted
+    // (it comes from the protected unit files); the refusal names the
+    // removal (clap alone would only say "unexpected argument"). A removed
+    // ENVIRONMENT variable never refuses (review of #652, P2): it is
+    // ignored, named in a WARN and signed (`self_integrity`).
+    if let Some(msg) = northnarrow_agent::removed_settings::refusal(
+        &northnarrow_agent::removed_settings::removed_flags_in(std::env::args_os().skip(1)),
+    ) {
+        eprintln!("{msg}");
+        std::process::exit(2);
+    }
     let cli = Cli::parse();
     if cli.build_features {
         let features = northnarrow_agent::build_info::build_features();
@@ -253,7 +264,7 @@ async fn run(
     // called in the order their code always ran. Each takes what the phases
     // before it produced and returns what the ones after it read; what the
     // agent keeps until it stops is this function's, as it was.
-    logging::init(&cli, undumpable);
+    logging::init(undumpable);
     // Lot 353: a view the start could not anchor (a mount over `/proc`,
     // `/sys` or `/sys/fs/cgroup` before the agent started: a restart under
     // it) — its kernel state is not read, and that is signed.
