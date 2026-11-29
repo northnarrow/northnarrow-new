@@ -19,6 +19,28 @@ tag makes this block that version's dated section. What changes for an
 operator is in `UPGRADE_NOTES_0.2.md`.
 
 #### Changed
+- Lot 2.4a: `install.sh`, `uninstall.sh` and the package hooks use the
+  trusted-installer window per process tree, never the host-wide one,
+  when the installed `nn-admin` knows it: the package hooks ask
+  `installer-window --for-package`, the package's own copy
+  `--script <its path>`, a release tarball's or a source tree's copy runs
+  itself again under `nn-admin window-run`, and a run already inside
+  `window-run` asks nothing. The units stop through `nn-admin
+  window-stop`; `uninstall.sh` leases each enablement link before its
+  `systemctl disable`, then stops the units (a refused stop enables them
+  again); a rollback takes the new agent down inside a `window-run` of
+  the new `nn-admin`. A root login shell's exported functions (RHEL's
+  `BASH_FUNC_which%%`) never reach the window: the script runs itself
+  again in a clean environment first. The tree's agent runs from a
+  root-owned staged copy. An upgrade from v0.1.1-alpha keeps the old
+  agent's host-wide window, said on one line; the path taken is recorded
+  in the system log. The pre-removal hook disables the units only once
+  their pins are gone. The rpm hooks name their package to install.sh (rpm
+  4.16 gives scriptlets no `RPM_*` variable); the tree's agent is staged on
+  a file system that allows exec (Ubuntu's `/run` is noexec); the
+  uninstall removes the tracker's pins before the pin root. Known limit:
+  under `apt-get` the agent still refuses the package window (apt holds
+  dpkg's lock above it): `dpkg` or `nn-admin window-run -- apt-get …`.
 - Lot M10 (external-audit quick wins): `NN_ALLOW_UNVERIFIED_BINARY=1`, the
   development override of the boot manifest check, is honoured only by a
   build with the cargo feature `dev-unverified` (off by default, named

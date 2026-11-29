@@ -324,3 +324,27 @@ passed on 5.15 and 7.0 (186 passed, 0 failed, on each); on 7.0 the exec
 fallback recorded 10 of 10 execs on each of the 4 CPUs; the `.rpm` passed
 30 of 30 package steps on AlmaLinux 9. These are our own guests, not a
 third party's.
+
+## 12. The scripts' window per process tree (lot 2.4a)
+
+- **What changes.** With an installed release that knows the window per
+  process tree, `install.sh`, `uninstall.sh` and the package hooks no
+  longer open the host-wide window: the window covers the script's (or
+  the package manager's) own processes, and the units stop through the
+  agent's controlled stop. Which window each run gets:
+  `INSTALL_UPGRADE_UNINSTALL.md`, "The window per process tree (lot 2.4a)".
+- **A release tarball or a source tree** runs itself again under
+  `nn-admin window-run` before it stops anything; its output shows
+  `running again under nn-admin window-run`. Its standard input is then
+  `/dev/null` (`uninstall.sh` asks its confirmation before).
+- **Opening a window by hand around a package command** is now
+  `sudo nn-admin window-run --key <key> -- apt-get install …` (or `dnf …`).
+- **`NN_GRANT_KEY=… apt-get …` between two releases that know the window
+  per tree** is refused by the agent for now (apt holds dpkg's lock above
+  the window's root): use `dpkg -i`/`dpkg -r` with `NN_GRANT_KEY`, or the
+  `window-run` above. `dnf` and `rpm` are not affected.
+- **An upgrade from v0.1.1-alpha** still uses the old agent's host-wide
+  window (one line says so); the next upgrade uses the new one.
+- **`uninstall.sh`** disables the units before it stops them (each link
+  leased); a stop the agent refuses enables them again.
+

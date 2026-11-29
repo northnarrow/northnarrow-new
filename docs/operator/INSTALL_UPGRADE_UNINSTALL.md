@@ -217,14 +217,18 @@ start — left the host without a working agent. What it does now, in order:
    whichever agent starts. A backup that fails (a full disk) is a refusal,
    with nothing stopped;
 3. records which units are active, opens the **trusted-installer window**
-   (300 s) through the running agent's socket with `--grant-key` — a
-   signed, audited grant that lets the next steps touch what the
-   anti-tamper protects (binaries, units, `/etc/northnarrow`, the pin
-   root), granted to the script itself (§2.1) — and only then executes
-   anything from the tree it installs (the new agent's `--version`, for
-   the installed → new line it prints); then stops the **watchdog first**
-   (stopping the agent alone makes the watchdog respawn it), then the agent,
-   and checks that neither still runs;
+   through the running agent's socket with `--grant-key` — a signed,
+   audited grant that lets the next steps touch what the anti-tamper
+   protects (binaries, units, `/etc/northnarrow`, the pin root), granted
+   to the script's own process tree (§2.1, "The window per process tree")
+   — and only then executes anything from the tree it installs (the new
+   agent's `--version`, for the installed → new line it prints, from a
+   root-owned copy staged for the run); then stops both units — with an
+   agent that knows the window per process tree, by the agent's own
+   controlled stop (`nn-admin window-stop`: both roles stand down);
+   with an older one, the **watchdog first** (stopping the agent alone
+   makes the watchdog respawn it), then the agent — and checks that
+   neither still runs;
 4. removes `/sys/fs/bpf/northnarrow`: the LSM programs survive agent
    restarts only through their pinned links, so dropping the pin root
    detaches them; the pin root is in the protected-inode set, so this
@@ -488,14 +492,43 @@ user-writable path, R009's match. What the running agent does with them:
   over running units) opens none and executes nothing from it.
 - **In COMBAT** R009 kills the script's own exec, as before this lot. To
   upgrade a host in COMBAT from a tree in a home or `/tmp`, open the window
-  first from the root shell that will run the script, so that the script is
-  that shell's child: `sudo -s`, then `nn-admin trusted-installer-grant
-  --for-installer --key <key> --window-secs 300`, then `./deploy/install.sh
-  --upgrade --grant-key <key>`. Or install the release where root owns the tree (`/opt`,
+  first around the script: `sudo nn-admin window-run --key <key> -- bash
+  ./deploy/install.sh --upgrade --grant-key <key>` (an installed release
+  older than the window per process tree: `sudo -s`, then `nn-admin
+  trusted-installer-grant --for-installer --key <key> --window-secs 300`,
+  then the script). Or install the release where root owns the tree (`/opt`,
   `/usr/local/src`), or release COMBAT first (`COMBAT_RECOVERY.md`).
 - `enforce R009` in the per-rule policy kills R009's matches in every
   posture: automation must then run the scripts at a terminal under `sudo`
   or from a root-owned tree.
+
+#### The window per process tree (lot 2.4a)
+
+With an installed nn-admin
+that lists `installer-window` (every release after v0.1.1-alpha) the
+scripts never ask for the host-wide window: the window lifts the
+protections for the script's own process tree only, and PID 1 gets
+nothing from it. Which window, by who runs the script:
+
+| Run | Window |
+|---|---|
+| the package's hooks (`--package-stop` in the `.deb` preinst/prerm, the `.rpm` `%pre`/`%preun`) | `nn-admin installer-window --for-package`: rooted at the package manager's process (dpkg, rpm, dnf), our scriptlet on the line |
+| the package's own copy run by hand (`/usr/share/northnarrow/deploy/*.sh`) | `nn-admin installer-window --script <its path>` |
+| a release tarball's or a source tree's copy (no package vouches for it) | the script runs itself again under `nn-admin window-run --key <key> -- …`, its settings handed on, before anything is stopped |
+| already inside `nn-admin window-run` (`NN_WINDOW_GENERATION` set) | that window: the script asks none of its own |
+| an installed nn-admin older than the window per tree (an upgrade **from** v0.1.1-alpha) | its deprecated host-wide grant, said on one line |
+
+The path taken is recorded in the system log (`auth.notice`, tag
+`northnarrow-install`). Inside a window per tree the units stop through
+`nn-admin window-stop`; `uninstall.sh` disables the units first, each
+enablement link leased just before its `systemctl disable` (`nn-admin
+window-lease`, armed by the running agent), then stops them — a stop the
+agent refuses enables them again. A rollback after the new agent started
+takes it down inside a `window-run` of the new `nn-admin` (the first
+window was the replaced agent's). A root login shell's environment (RHEL's
+exported `BASH_FUNC_which%%`) would take every process of the window out
+of it at its first exec: the script runs itself again with a clean
+environment before its grant.
 
 The window ends with the agent that granted it: the new agent of an upgrade
 starts with none (it zeroes the grants at every start), and opens it again
@@ -871,11 +904,11 @@ now registers the pin root and every pin in the protected-inode set:
 unlink, rmdir, rename and setattr — and a new pin or directory in the
 root (external audit EBPF-015) — are denied to any process that is not
 the agent or the watchdog, unless the **trusted-installer window** is open.
-That window is the authorised way to purge: `nn-admin
-trusted-installer-grant --key <key with the trusted-installer role>
---window-secs 300` while the agent runs (the grant is signed, single-use
-and audited, and lives in a pinned map, so it outlasts the agent's stop),
-then stop the units and remove the pin root. `install.sh --upgrade
+That window is the authorised way to purge: `nn-admin window-run --key
+<key with the trusted-installer role> -- <the commands>` while the agent
+runs (the grant is signed, single-use and audited, and lives in a pinned
+map, so it outlasts the agent's stop): inside it, `nn-admin window-stop`,
+then remove the pin root. `install.sh --upgrade
 --grant-key` and `uninstall.sh --grant-key` do exactly this. A reboot also
 clears bpffs. The key `install.sh` bootstraps carries the role; a key
 created earlier needs `trusted-installer` added to its `admin.pub` line
@@ -1922,9 +1955,20 @@ current version:
 
 ```sh
 sudo NN_GRANT_KEY=/path/to/admin.key apt-get install ./northnarrow_<ver>-<rel>_amd64.deb
-# or open the window first, then use the package manager as usual
-sudo nn-admin trusted-installer-grant --key /path/to/admin.key --window-secs 600
+# or run the package command inside a window
+sudo nn-admin window-run --key /path/to/admin.key -- apt-get install ./northnarrow_<ver>-<rel>_amd64.deb
 ```
+
+With `NN_GRANT_KEY` the hooks ask the window for the package manager's
+process tree (`installer-window --for-package`, lot 2.4a); an installed
+v0.1.1-alpha knows only its host-wide window, which the hooks then ask
+for (said on one line). Known limit until the next lot: under `apt-get`
+(or `apt`) the agent refuses that window — apt holds dpkg's frontend lock
+above the window's root ("a package transaction is running … apt-get") —
+and the package stays as it was. Use `dpkg -i <file>` / `dpkg -r
+northnarrow` with `NN_GRANT_KEY`, or open the window around apt:
+`sudo nn-admin window-run --key <key> -- apt-get …`. `dnf` and `rpm` are
+not affected.
 
 This applies to unattended upgrades too: without the key they fail
 cleanly and leave the agent running. Neither an attacker nor an

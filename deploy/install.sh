@@ -55,6 +55,17 @@
 #   needs no operator action.
 
 set -euo pipefail
+# Lot 2.4a: this script's own path and arguments, for a run again under the
+# window per process tree (the tree_window block below), and the settings
+# such a run keeps (a test holds every `NAME=${NAME:-…}` below in the list).
+NN_ARGS=("$@")
+NN_SCRIPT_PATH=$(readlink -f -- "$0")
+NN_SCRIPT_ENV=(REPO_ROOT TARGET_DIR BIN_DIR UNIT_DIR DROPIN_ROOT ETC_DIR STATE_DIR BPFFS_ROOT RUN_DIR
+    JOURNALD_NS_CONF UPGRADE_TXN_ROOT HEALTH_TIMEOUT ROLLBACK_MARKER PKG_RESTART_FILE NN_AUDIT_GROUP HOST_BTF
+    HOST_LSM HOST_SYSTEMD_DIR HOST_OS_RELEASE HOST_BPFFS LOGIN_DEFS PROC_ROOT NFT_DIRS ADMIN_SOCKET
+    ADMIN_SOCKET_WAIT BCC_TOOL_GLOBS BPF_TOOL_PATH OWN_IDS_FILE LSM_DRAIN_TIMEOUT EXPORT_DIR ENABLE_LINK_ROOT
+    STAGE_ROOT)
+NN_REEXEC_ARGS=()
 
 # ── configuration ───────────────────────────────────────────────────
 REPO_ROOT=${REPO_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}
@@ -1355,6 +1366,8 @@ txn_on_exit() {
     local rc=$?
     set +e
     trap - EXIT
+    # lot 2.4a: the staged copy of the tree's agent (stage_tree_agent)
+    [[ -n ${TREE_AGENT:-} ]] && rm -rf "${TREE_AGENT%/*}"
     if (( rc == 0 )) || [[ $TXN_PHASE == committed || $TXN_PHASE == prepared ]]; then
         trap - INT TERM HUP
         # done, or refused before anything was stopped or changed: only the copies go
@@ -1367,27 +1380,62 @@ txn_on_exit() {
 }
 # The new units down, through the new agent's own window: the files are
 # its protected inodes until its hooks are gone.
+# Lot 2.4a: the window this run had was the replaced agent's. A copy of this
+# script no package vouches for (a release tarball, a source tree) gets the
+# new agent's window from `nn-admin window-run`: the controlled stop and the
+# pin root's removal run inside it, as its command.
+txn_new_window() {
+    local code
+    WINDOW_PATH=""
+    NN_WINDOW_INHERITED=0
+    if nn_admin_knows window-run && ! under_our_scriptlet && ! script_is_packaged; then
+        code="$(declare -p BIN_DIR BPFFS_ROOT; declare -f nn_unit_has_procs rm_pin_root)
+set -u
+\"\$BIN_DIR/nn-admin\" window-stop || exit 1
+for ((i = 0; i < 20; i++)); do
+    nn_unit_has_procs northnarrow-agent || nn_unit_has_procs northnarrow-watchdog || break
+    sleep 0.5
+done
+for u in northnarrow-watchdog northnarrow-agent; do systemctl reset-failed \"\$u.service\" 2>/dev/null || true; done
+rm_pin_root
+[[ ! -d \"\$BPFFS_ROOT\" ]]"
+        echo "install.sh: taking the new units down inside nn-admin window-run (the new agent's window)"
+        "$BIN_DIR/nn-admin" window-run --key "$GRANT_KEY" --window-secs 120 -- /bin/bash -c "$code" || return 1
+        nn_record_window window-run "the new agent's take-down"
+        return 0
+    fi
+    NN_REEXEC_OK=0
+    open_trusted_installer_window "$GRANT_KEY"
+}
 txn_take_down_new() {
     local ids u
     ids=$(read_own_prog_ids)
     if systemctl is-active --quiet northnarrow-agent.service; then
-        open_trusted_installer_window "$GRANT_KEY" || return 1
+        txn_new_window || return 1
     elif [[ -d "$BPFFS_ROOT" ]]; then
         rm_pin_root
         if [[ -d "$BPFFS_ROOT" ]]; then
             # its pins outlive it (DEP-020): the installed (new) agent once more, for its window
-            if ! { start_agent_for_window && open_trusted_installer_window "$GRANT_KEY"; }; then
-                return 1
-            fi
+            start_agent_for_window || return 1
             ids=$(read_own_prog_ids)
+            txn_new_window || return 1
         fi
     fi
-    for u in northnarrow-watchdog northnarrow-agent; do
-        if nn_unit_has_procs "$u"; then
-            echo "install.sh: stopping the new $u"
-            stop_nn_unit "$u"
-        fi
-    done
+    case "$WINDOW_PATH" in
+        window-run) ;;
+        tree)
+            if nn_unit_has_procs northnarrow-agent || nn_unit_has_procs northnarrow-watchdog; then
+                echo "install.sh: stopping the new units (the agent's controlled stop)"
+                stop_nn_units || return 1
+            fi ;;
+        *)
+            for u in northnarrow-watchdog northnarrow-agent; do
+                if nn_unit_has_procs "$u"; then
+                    echo "install.sh: stopping the new $u"
+                    stop_nn_unit "$u"
+                fi
+            done ;;
+    esac
     purge_pin_root || return 1
     wait_own_programs_unloaded "$ids" || return 1
     ! nn_unit_has_procs northnarrow-agent && ! nn_unit_has_procs northnarrow-watchdog
@@ -2230,8 +2278,47 @@ build_label() { # <binary> [the release tree's root, which holds README-RELEASE.
     echo "${build:+build $build, }sha256 ${sha:-unknown}"
 }
 
+# Lot 2.4a: the tree's agent runs from a root-owned copy staged for this
+# run, never from the tree a user may have unpacked: a member of a window
+# per process tree that runs such a binary leaves the window (its exec
+# rule), and the drop-in quarantine below needs the window. STAGE_ROOT:
+# the directories tried in order, the first one on a file system that
+# allows exec (Ubuntu mounts /run noexec: the lot's lab round there found
+# the staged copy refused, exit 126).
+STAGE_ROOT=${STAGE_ROOT:-/run /var/lib}
+TREE_AGENT=""
+# whether the file system of <dir> lets its files run (not noexec); without
+# findmnt, assumed so
+exec_allowed_under() {   # <dir>
+    local opts
+    opts=$(findmnt -no OPTIONS --target "$1" 2>/dev/null) || return 0
+    [[ ",$opts," != *,noexec,* ]]
+}
+stage_tree_agent() {
+    local d="" root
+    [[ -n $TREE_AGENT && -x $TREE_AGENT ]] && return 0
+    for root in $STAGE_ROOT; do
+        exec_allowed_under "$root" || continue
+        d=$(mktemp -d "$root/nn-install-stage.XXXXXX") && break
+        d=""
+    done
+    [[ -n $d ]] || return 1
+    chmod 0700 "$d"
+    install -m 0755 "$AGENT_BIN" "$d/northnarrow-agent" || { rm -rf "$d"; return 1; }
+    TREE_AGENT="$d/northnarrow-agent"
+    (( ${TXN:-0} )) || trap unstage_tree_agent EXIT
+}
+unstage_tree_agent() {
+    if [[ -n $TREE_AGENT ]]; then rm -rf "${TREE_AGENT%/*}"; fi
+    TREE_AGENT=""
+}
 tree_version() {
-    new_ver=$(exec "$AGENT_BIN" --version 2>/dev/null) || true
+    if ! stage_tree_agent; then
+        echo "install.sh: could not stage the tree's agent in a directory that allows exec (tried: $STAGE_ROOT;" >&2
+        echo "install.sh: STAGE_ROOT=<a root-owned directory> names another)" >&2
+        exit 1
+    fi
+    new_ver=$(exec "$TREE_AGENT" --version 2>/dev/null) || true
     new_ver=${new_ver%%$'\n'*}
     new_ver=${new_ver:-unknown}
     new_build=$(build_label "$AGENT_BIN" "${REPO_ROOT:-}")
@@ -2241,13 +2328,13 @@ tree_version() {
     # own_dropins_preflight reads them. Exit 3: some, 0: none, else the
     # tree's agent has no such check (an older release).
     DROPINS_RC=0
-    DROPINS_FOUND=$(exec "$AGENT_BIN" --own-dropins check 2>/dev/null) || DROPINS_RC=$?
+    DROPINS_FOUND=$(exec "$TREE_AGENT" --own-dropins check 2>/dev/null) || DROPINS_RC=$?
     # Lot 341: this release's verdict on the running kernel (host_support):
     # 0 supported (degraded included), 2 not supported, 3 unreadable
     BTF_RC=0
     BTF_VERDICT=""
     if [[ -r "$HOST_BTF" ]]; then
-        BTF_VERDICT=$(exec "$AGENT_BIN" --btf-check "$HOST_BTF" 2>&1) || BTF_RC=$?
+        BTF_VERDICT=$(exec "$TREE_AGENT" --btf-check "$HOST_BTF" 2>&1) || BTF_RC=$?
         # the verdict's own line (`btf-check <file>: NOT SUPPORTED — …`)
         BTF_VERDICT=$(grep -m1 -E '^btf-check .*(SUPPORTED|UNREADABLE|UNPARSEABLE)' <<<"$BTF_VERDICT" | cut -c1-240 || true)
     fi
@@ -2257,7 +2344,8 @@ tree_version() {
 # exec, as tree_version).
 tree_dropins_quarantine() {
     DROPINS_RC=0
-    DROPINS_MOVED=$(exec "$AGENT_BIN" --own-dropins quarantine 2>&1) || DROPINS_RC=$?
+    stage_tree_agent || { DROPINS_RC=1; return 0; }
+    DROPINS_MOVED=$(exec "$TREE_AGENT" --own-dropins quarantine 2>&1) || DROPINS_RC=$?
 }
 # Run once, right after tree_version and before anything is stopped or
 # changed: the operator's drop-ins this release's agent would quarantine
@@ -2364,14 +2452,10 @@ own_dropins_warn() {
     echo "install.sh: remove them, or move them out inside a trusted-installer window (docs/operator/UPGRADE_NOTES_WAVE4.md section 9)." >&2
     return 0
 }
-open_trusted_installer_window() {
+# The deprecated host-wide window: an installed nn-admin (and agent) older
+# than the window per process tree — an upgrade from v0.1.1-alpha.
+legacy_trusted_installer_grant() {
     local key=$1
-    [[ -r "$key" ]] || { echo "install.sh: --grant-key $key is not readable" >&2; return 1; }
-    if ! systemctl is-active --quiet northnarrow-agent.service; then
-        echo "install.sh: the agent is not running — the trusted-installer window can only be opened" >&2
-        echo "install.sh: through its socket. Start it (systemctl start northnarrow-agent) and re-run." >&2
-        return 1
-    fi
     echo "install.sh: opening the trusted-installer window (300 s) with $key"
     # Lot 278: for this script's own tree (--for-installer: the agent names
     # this shell the window's installer, and R009 records what its tree runs
@@ -2390,6 +2474,228 @@ open_trusted_installer_window() {
         return 1
     fi
 }
+# >>> tree_window (the same text in install.sh and uninstall.sh; xtask/tests/install_scripts.rs keeps them equal)
+# Lot 2.4a: the trusted-installer window is a window per process tree (lot
+# 2.3b; the design: https://github.com/northnarrow/northnarrow-new/blob/main/docs/design/ANTITAMPER_TRUST_MODEL.md,
+# "Trusted-installer window per process tree"). The installed nn-admin's own help says which window its
+# agent gives:
+#   - inside `nn-admin window-run` (NN_WINDOW_GENERATION set when this script
+#     started): that window is this script's; no grant of its own;
+#   - `installer-window` known: the window for this script's tree —
+#     `--for-package` under our package's scriptlet (the package manager's
+#     process is the root), `--script <this script>` for the package's own
+#     copy, and otherwise (a release tarball, a source tree: no package
+#     vouches for the script) this script runs again under `nn-admin
+#     window-run`, its own settings passed on;
+#   - an older nn-admin (an upgrade from v0.1.1-alpha: the old agent knows
+#     only the host-wide grant): the deprecated host-wide window, said on one
+#     line.
+# The path is recorded in the system log (auth.notice). In a window per
+# tree the units stop through `nn-admin window-stop` (PID 1's signals stay
+# refused) and each enablement link PID 1 removes needs a lease, armed by
+# the running agent (`nn-admin window-lease`, just before `systemctl
+# disable`). Before its grant the script runs again in a clean environment
+# when its own carries a variable the window's exec rule judges dangerous
+# (a RHEL root login shell's `BASH_FUNC_which%%`): every process of the
+# tree would leave the window at its first exec.
+NN_WINDOW_INHERITED=0
+[[ ${NN_WINDOW_GENERATION:-} =~ ^[0-9]+$ ]] && NN_WINDOW_INHERITED=1
+WINDOW_PATH=""
+WINDOW_PATH_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ENABLE_LINK_ROOT=${ENABLE_LINK_ROOT:-/etc/systemd/system}
+# whether the installed nn-admin lists <verb> among its commands
+nn_admin_knows() {   # <verb>
+    local help
+    help=$("$BIN_DIR/nn-admin" --help 2>/dev/null || true)
+    [[ $help == *$'\n'"  $1 "* ]]
+}
+under_our_scriptlet() {
+    [[ ${DPKG_MAINTSCRIPT_PACKAGE:-} == northnarrow || ${RPM_PACKAGE_NAME:-} == northnarrow ]]
+}
+# whether this script is our package's own copy (the agent admits a script
+# root for that copy only)
+script_is_packaged() {
+    local owner=""
+    case "$NN_SCRIPT_PATH" in /usr/share/northnarrow/deploy/*) ;; *) return 1 ;; esac
+    if command -v dpkg-query >/dev/null 2>&1; then
+        owner=$(dpkg-query -S -- "$NN_SCRIPT_PATH" 2>/dev/null | cut -d: -f1 || true)
+    fi
+    if [[ -z $owner ]] && command -v rpm >/dev/null 2>&1; then
+        owner=$(rpm -qf --qf '%{NAME}\n' -- "$NN_SCRIPT_PATH" 2>/dev/null | head -1 || true)
+    fi
+    [[ $owner == northnarrow ]]
+}
+# the variables a member's exec must not carry (common/src/window_tree.rs,
+# DANGEROUS_ENV; a test keeps the lists equal): the first one this script's
+# children would get, if any — an environment past the kernel's bounds
+# (ENV_MAX_VARS, ENV_MAX_BYTES, ENV_VAR_MAX) counts too
+NN_DANGEROUS_ENV_PREFIXES="LD_ MALLOC_ BASH_FUNC_ LUA_INIT LUA_PATH LUA_CPATH"
+NN_DANGEROUS_ENV_NAMES="BASH_ENV ENV PYTHONPATH PYTHONSTARTUP PERL5LIB PERL5OPT PERLLIB GCONV_PATH GETCONF_DIR
+GLIBC_TUNABLES HOSTALIASES LOCALDOMAIN LOCPATH NIS_PATH NLSPATH RESOLV_HOST_CONF RES_OPTIONS TZDIR SHELLOPTS
+BASHOPTS APT_CONFIG NODE_OPTIONS NODE_PATH RUBYOPT RUBYLIB JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS
+PYTHONHOME PERL5DB GIT_EXEC_PATH GIT_SSH GIT_SSH_COMMAND GIT_ASKPASS GIT_PROXY_COMMAND GIT_EXTERNAL_DIFF
+GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM"
+dangerous_env_var() {
+    local -a vars=()
+    local v n p bytes=0
+    mapfile -d '' vars < <(env -0)
+    (( ${#vars[@]} > 128 )) && { echo "more than 128 variables"; return 0; }
+    for v in "${vars[@]}"; do
+        n=${v%%=*}
+        bytes=$(( bytes + ${#v} + 1 ))
+        (( ${#v} > 4096 )) && { echo "$n (longer than 4096 bytes)"; return 0; }
+        for p in $NN_DANGEROUS_ENV_PREFIXES; do
+            [[ $n == "$p"* ]] && { echo "$n"; return 0; }
+        done
+        for p in $NN_DANGEROUS_ENV_NAMES; do
+            [[ $n == "$p" ]] && { echo "$n"; return 0; }
+        done
+    done
+    (( bytes > 32768 )) && { echo "more than 32 KiB of variables"; return 0; }
+    return 1
+}
+# what a run of this script again keeps: window-run's list (nn_core's
+# WINDOW_RUN_ENV_KEPT, the LC_* family), our scriptlet's variables and this
+# script's own settings (NN_SCRIPT_ENV)
+nn_kept_env() {
+    local v
+    NN_KEPT=()
+    for v in HOME USER LOGNAME TERM LANG LANGUAGE TZ NO_COLOR NN_GRANT_KEY DEBIAN_FRONTEND DEBIAN_PRIORITY \
+             DEBCONF_NONINTERACTIVE_SEEN http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY \
+             DPKG_MAINTSCRIPT_PACKAGE DPKG_MAINTSCRIPT_NAME DPKG_MAINTSCRIPT_ARCH DPKG_RUNNING_VERSION \
+             RPM_PACKAGE_NAME RPM_PACKAGE_VERSION RPM_PACKAGE_RELEASE RPM_ARCH \
+             ${NN_SCRIPT_ENV[@]+"${NN_SCRIPT_ENV[@]}"}; do
+        [[ -v $v ]] && NN_KEPT+=("$v=${!v}")
+    done
+    for v in $(compgen -e); do
+        [[ $v == LC_* ]] && NN_KEPT+=("$v=${!v}")
+    done
+    return 0
+}
+# Run this script again (never returns): its upgrade transaction's copies
+# and the agent started for the window handed on, the settings kept.
+nn_reexec() {   # <command and its options, before this script's own run>...
+    nn_kept_env
+    NN_KEPT+=("NN_STARTED_FOR_WINDOW=${STARTED_FOR_WINDOW:-0}")
+    if (( ${TXN:-0} )); then
+        trap - EXIT INT TERM HUP
+        rm -rf "$TXN_DIR"
+    fi
+    if [[ -n ${TREE_AGENT:-} ]]; then rm -rf "${TREE_AGENT%/*}"; fi
+    exec "$@" "${NN_KEPT[@]}" /bin/bash "$NN_SCRIPT_PATH" ${NN_ARGS[@]+"${NN_ARGS[@]}"} ${NN_REEXEC_ARGS[@]+"${NN_REEXEC_ARGS[@]}"}
+}
+# a root login shell's environment (RHEL: BASH_FUNC_which%%): run again with
+# the kept variables only, before the grant
+clean_env_before_grant() {
+    local why
+    why=$(dangerous_env_var) || return 0
+    if [[ ${NN_CLEAN_ENV:-} == 1 ]]; then
+        echo "$NN_SELF: the environment still carries $why after its clean re-run: no window" >&2
+        return 1
+    fi
+    echo "$NN_SELF: the environment carries $why, which would take every process of the window out of it:"
+    echo "$NN_SELF: running again with a clean environment"
+    nn_reexec env -i PATH="$WINDOW_PATH_PATH" NN_CLEAN_ENV=1
+}
+nn_record_window() {   # <path> <detail>
+    WINDOW_PATH=$1
+    logger -p auth.notice -t northnarrow-install -- "$NN_SELF: trusted-installer window: $1 ($2)" 2>/dev/null || true
+}
+# The window for this script's tree, or the host-wide one with an older
+# nn-admin. 0: open (WINDOW_PATH says which), 1: refused. With
+# NN_REEXEC_OK=1 a script no package vouches for runs again under
+# window-run (never returns then).
+open_trusted_installer_window() {
+    local key=$1 out gen
+    local -a root=()
+    if (( NN_WINDOW_INHERITED )) && [[ -z $WINDOW_PATH ]]; then
+        echo "$NN_SELF: inside the trusted-installer window $NN_WINDOW_GENERATION (nn-admin window-run): no grant of its own"
+        nn_record_window inherited "window $NN_WINDOW_GENERATION"
+        return 0
+    fi
+    [[ -r "$key" ]] || { echo "$NN_SELF: --grant-key $key is not readable" >&2; return 1; }
+    if ! systemctl is-active --quiet northnarrow-agent.service; then
+        echo "$NN_SELF: the agent is not running — the trusted-installer window can only be opened" >&2
+        echo "$NN_SELF: through its socket. Start it (systemctl start northnarrow-agent) and re-run." >&2
+        return 1
+    fi
+    if ! nn_admin_knows installer-window; then
+        echo "$NN_SELF: the installed nn-admin predates the window per process tree: using its deprecated host-wide window"
+        legacy_trusted_installer_grant "$key" || return 1
+        nn_record_window host-wide "the installed nn-admin knows no installer-window"
+        return 0
+    fi
+    if under_our_scriptlet; then
+        root=(--for-package)
+    elif script_is_packaged; then
+        root=(--script "$NN_SCRIPT_PATH")
+    elif [[ ${NN_REEXEC_OK:-0} == 1 ]]; then
+        # no package vouches for this copy: its tree's window is window-run's
+        # (which gives its command a clean environment) — once: the run
+        # under it that finds no window number never runs again
+        if [[ ${NN_WINDOW_RUN_AGAIN:-} == 1 ]]; then
+            echo "$NN_SELF: this run is the one under nn-admin window-run, but it was given no window number (NN_WINDOW_GENERATION): no window" >&2
+            return 1
+        fi
+        echo "$NN_SELF: running again under nn-admin window-run (this copy of $NN_SELF is not the package's)"
+        nn_reexec "$BIN_DIR/nn-admin" window-run --key "$key" --window-secs 600 -- /usr/bin/env NN_WINDOW_RUN_AGAIN=1
+    else
+        echo "$NN_SELF: this copy of $NN_SELF is not the package's: run it under" >&2
+        echo "$NN_SELF:   $BIN_DIR/nn-admin window-run --key $key -- bash $NN_SCRIPT_PATH ..." >&2
+        return 1
+    fi
+    clean_env_before_grant || return 1
+    echo "$NN_SELF: opening the trusted-installer window for this script's process tree (${root[0]}) with $key"
+    out=$(mktemp)
+    if ! "$BIN_DIR/nn-admin" installer-window --key "$key" --window-secs 600 "${root[@]}" > "$out"; then
+        rm -f "$out"
+        echo "$NN_SELF: the window was REFUSED (its reason above) — the key needs the trusted-installer role on" >&2
+        echo "$NN_SELF: its admin.pub line (docs/operator/COMBAT_RECOVERY.md section 1.1)." >&2
+        return 1
+    fi
+    gen=$(sed -n 's/^NN_WINDOW_GENERATION=\([0-9][0-9]*\)$/\1/p' "$out" | tail -1)
+    rm -f "$out"
+    if [[ -z $gen ]]; then
+        echo "$NN_SELF: nn-admin installer-window printed no window number" >&2
+        return 1
+    fi
+    export NN_WINDOW_GENERATION=$gen
+    nn_record_window tree "installer-window ${root[0]}, window $gen"
+}
+# Both units down for the window: in a window per tree the agent's own
+# controlled stop (both roles stand down), else systemd's signals.
+stop_nn_units() {
+    local i u
+    case "$WINDOW_PATH" in
+        tree|inherited)
+            "$BIN_DIR/nn-admin" window-stop || return 1
+            for ((i = 0; i < 20; i++)); do
+                nn_unit_has_procs northnarrow-agent || nn_unit_has_procs northnarrow-watchdog || break
+                sleep 0.5
+            done
+            for u in northnarrow-watchdog northnarrow-agent; do
+                systemctl reset-failed "$u.service" 2>/dev/null || true
+            done ;;
+        *)
+            for u in northnarrow-watchdog northnarrow-agent; do
+                stop_nn_unit "$u"
+            done ;;
+    esac
+}
+# `systemctl disable <unit>`: in a window per tree, each of its enablement
+# links leased first (the running agent arms the lease; void after 5 s)
+disable_nn_unit() {   # <unit>
+    local u=$1 l
+    if [[ $WINDOW_PATH == tree || $WINDOW_PATH == inherited ]]; then
+        for l in "$ENABLE_LINK_ROOT"/*.wants/"$u.service" "$ENABLE_LINK_ROOT"/*.requires/"$u.service"; do
+            [[ -L $l ]] || continue
+            "$BIN_DIR/nn-admin" window-lease --link "$l" >/dev/null ||
+                echo "$NN_SELF: WARNING: no lease for $l: its removal may be refused" >&2
+        done
+    fi
+    systemctl disable "$u.service" 2>/dev/null || true
+}
+# <<< tree_window
 # >>> rm_pin_root (the same text in install.sh and uninstall.sh; xtask/tests/install_scripts.rs keeps them equal)
 # Lot 359 (the re-check 3 of #567, N4): the pin root is locked — bound onto
 # itself, private and unbindable, as the child of the host's bpffs (the agent
@@ -2414,8 +2720,8 @@ purge_pin_root() {
     if [[ -d "$BPFFS_ROOT" ]]; then
         echo "install.sh: $BPFFS_ROOT is PROTECTED by the anti-tamper and no trusted-installer window" >&2
         echo "install.sh: is open (review entry 39). Re-run with --grant-key <admin.key carrying the trusted-installer" >&2
-        echo "install.sh: role> (a stopped agent is started for the window), or open the window yourself while the" >&2
-        echo "install.sh: agent runs: nn-admin trusted-installer-grant --key <key> --window-secs 300" >&2
+        echo "install.sh: role> (a stopped agent is started for the window), or run this script inside a window" >&2
+        echo "install.sh: while the agent runs: nn-admin window-run --key <key> -- bash $NN_SCRIPT_PATH ..." >&2
         return 1
     fi
 }
@@ -2467,12 +2773,24 @@ if [[ $MODE == configure ]]; then
         UPGRADE=1
     fi
 else
+STARTED_FOR_WINDOW=0
 for u in northnarrow-watchdog northnarrow-agent; do
     state=$(systemctl is-active "$u.service" 2>/dev/null || true)
     if [[ -n "$state" && "$state" != inactive ]]; then
         UNITS_TO_RESTART+=("$u")
     fi
 done
+# Lot 2.4a: this run again under window-run, after its first run started
+# the installed agent for the window (stale pins, below): that agent is
+# not one to restart
+if (( NN_WINDOW_INHERITED )) && [[ ${NN_STARTED_FOR_WINDOW:-0} == 1 ]]; then
+    STARTED_FOR_WINDOW=1
+    nn_units_kept=()
+    for u in ${UNITS_TO_RESTART[@]+"${UNITS_TO_RESTART[@]}"}; do
+        [[ $u == northnarrow-agent ]] || nn_units_kept+=("$u")
+    done
+    UNITS_TO_RESTART=(${nn_units_kept[@]+"${nn_units_kept[@]}"})
+fi
 if [[ $MODE == stop ]]; then
     # Written before anything is stopped: if a later step fails, the
     # package's abort hook still knows what to start again.
@@ -2489,8 +2807,7 @@ fi
 # started for it is stopped on the path below and stays out of
 # UNITS_TO_RESTART (and of the package's restart list): the units end as
 # they were.
-STARTED_FOR_WINDOW=0
-if (( ! ${#UNITS_TO_RESTART[@]} )) && [[ -d "$BPFFS_ROOT" ]]; then
+if (( ! ${#UNITS_TO_RESTART[@]} && ! STARTED_FOR_WINDOW )) && [[ -d "$BPFFS_ROOT" ]]; then
     echo "install.sh: units inactive but $BPFFS_ROOT exists — purging the stale pins first"
     rm_pin_root
     if [[ -d "$BPFFS_ROOT" ]]; then
@@ -2538,7 +2855,11 @@ if (( ${#UNITS_TO_RESTART[@]} || STARTED_FOR_WINDOW )); then
     # agent's --version below): the window is granted to this shell, and
     # R009 records what its process tree executes from the tree at Low. The
     # refusals above open none, and execute nothing from the tree.
-    if [[ -n "$GRANT_KEY" ]]; then
+    # Lot 2.4a: the window for this script's tree (the tree_window block;
+    # a tarball's copy runs again under window-run from here, the checks
+    # above repeated, nothing changed yet), or the one it runs inside
+    if [[ -n "$GRANT_KEY" ]] || (( NN_WINDOW_INHERITED )); then
+        NN_REEXEC_OK=1
         if ! open_trusted_installer_window "$GRANT_KEY"; then
             (( STARTED_FOR_WINDOW )) &&
                 echo "install.sh: the agent started for the window keeps running (its stop needs the window)" >&2
@@ -2575,10 +2896,12 @@ if (( ${#UNITS_TO_RESTART[@]} || STARTED_FOR_WINDOW )); then
     # Lab PR 220: from here on a failure rolls back (txn_on_exit).
     TXN_PHASE=stop
     # Watchdog first: stopping the agent alone makes it respawn it.
+    # Lot 2.4a: in a window per tree, the agent's controlled stop (both
+    # roles stand down; PID 1's signals stay refused there).
     for u in northnarrow-watchdog northnarrow-agent; do
         echo "install.sh: stopping $u ($(systemctl is-active "$u.service" 2>/dev/null | tr -d '\n'))"
-        stop_nn_unit "$u"
     done
+    stop_nn_units || { TXN_REASON="the agent refused its controlled stop"; exit 1; }
     # A unit the stop did not reach (no window: the signals are refused)
     # still holds its hooks: stop here, before its pin root goes.
     for u in northnarrow-watchdog northnarrow-agent; do
@@ -2602,6 +2925,7 @@ if [[ $MODE == full ]]; then
     # (an upgrade checked it above, before its stop)
     if (( ! UPGRADE )); then host_support_check || exit 1; fi
     own_dropins_preflight || exit 1
+    unstage_tree_agent
 fi
 
 if [[ $MODE == stop ]]; then
