@@ -1384,8 +1384,11 @@ lists the known false positives of each rule.
   AlmaLinux 9, R018 rates a module load from a tree outside the running
   kernel's High, not Critical: el9's kmod decompresses a `.ko.xz` itself
   and loads it with `init_module`, so the kernel sees no file (R011 still
-  acts on the `modprobe`). *Evidence:* lot 1.10;
-  `deploy/lab/expected-failures.tsv`; internal check Phase 8 §7 (residual
+  acts on the `modprobe`). The same image decompressed loads by its file
+  and is rated Critical. *Evidence:* lot 1.10; lot M11
+  (`r011_records_a_name_and_kills_a_moved_tree_or_modprobe_options`
+  checks both on a kernel without module decompression, no longer an
+  expected failure of the nightly); internal check Phase 8 §7 (residual
   R066).
 - **AlmaLinux 9: a module the kernel asks for after the agent's start is
   refused, the isolation's own included.** For the same reason (kmod hands
