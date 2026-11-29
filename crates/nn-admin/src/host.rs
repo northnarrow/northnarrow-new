@@ -85,6 +85,27 @@ pub trait AdminHost {
         configs: &Path,
         proc_root: &Path,
     ) -> Vec<serde_json::Value>;
+
+    /// The fix round of #654 (decision 2): `window-run`'s supervisor.
+    fn supervisor(&self) -> Box<dyn Supervisor>;
+}
+
+/// The fix round of #654 (decision 2): what `window-run` needs of the
+/// kernel to supervise its command — the signal calls nn-admin's code,
+/// which has no unsafe code, cannot make (the agent's
+/// `admin_host::AgentSupervisor` makes them).
+pub trait Supervisor {
+    /// `SIGCHLD`, `SIGTERM`, `SIGINT`, `SIGQUIT` and `SIGHUP` held for
+    /// [`Supervisor::wait_signal`] in the calling thread (blocked: never a
+    /// handler, and a hang-up never ends the process). Before any thread.
+    fn hold_signals(&mut self);
+    /// `cmd` starts its own session (`setsid`: no terminal's hang-up, no
+    /// controlling terminal) with those signals at their default actions.
+    fn own_session(&self, cmd: &mut std::process::Command);
+    /// One held signal delivered within `wait` (`None`: none).
+    fn wait_signal(&mut self, wait: std::time::Duration) -> Option<i32>;
+    /// `sig` to the process group `pgid`.
+    fn signal_group(&self, pgid: u32, sig: i32) -> std::io::Result<()>;
 }
 
 /// The host's hardening checks (the agent's `host_hardening`).

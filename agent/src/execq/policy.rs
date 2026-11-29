@@ -84,6 +84,15 @@ pub enum Basis {
     /// cannot vouch for what it reads: refused at exec in enforce mode,
     /// "would refuse" in observe mode.
     ScriptRefused,
+    /// The fix round of #654 (P2-5): an unverified file exec'd under a
+    /// tracer — the tracer is told of the hold's `SIGSTOP` and may discard
+    /// it: refused at exec in enforce mode (`EPERM`).
+    TracedRefused,
+    /// The fix round of #654 (decision 9): a held process found running
+    /// before its verdict — resumed by a signal no hook judges (the
+    /// kernel's own `SIGCONT` to an orphaned process group, a terminal's
+    /// hang-up). Killed in enforce mode (fails closed).
+    RunningBeforeVerdict,
 }
 
 /// The decision.
@@ -219,6 +228,34 @@ pub fn decide(policy: &Policy, basis: &Basis) -> Outcome {
                   in between): refused at exec"
                 .into(),
             refused: true,
+        },
+        Basis::TracedRefused => Outcome {
+            action: Action::Resume,
+            quarantine: false,
+            cache: None,
+            known_clean: false,
+            record: true,
+            severity: Severity::Medium,
+            why: "an unverified file exec'd under a tracer (the tracer may discard the hold's \
+                  stop): refused at exec"
+                .into(),
+            refused: true,
+        },
+        Basis::RunningBeforeVerdict => Outcome {
+            action: if policy.enforce {
+                Action::Kill
+            } else {
+                Action::Resume
+            },
+            quarantine: false,
+            cache: None,
+            known_clean: false,
+            record: true,
+            severity: Severity::High,
+            why: "a held process found running before its verdict (resumed by a signal no hook \
+                  judges): killed, fail-closed"
+                .into(),
+            refused: false,
         },
     }
 }
@@ -360,6 +397,29 @@ mod tests {
         }
         let o = decide(&p(Action::Kill, Action::Kill), &Basis::Recovered);
         assert_eq!(o.action, Action::Resume, "never kill blind at boot");
+    }
+
+    /// The fix round of #654 (P2-5, decision 9): a traced exec is refused
+    /// at exec, nothing cached; a held process found running before its
+    /// verdict is killed in enforce mode, High.
+    #[test]
+    fn a_traced_exec_is_refused_and_an_early_run_is_killed() {
+        let o = decide(&Policy::default(), &Basis::TracedRefused);
+        assert!(o.refused && o.record && !o.quarantine && o.cache.is_none());
+        assert!(o.why.contains("tracer"));
+        let o = decide(&Policy::default(), &Basis::RunningBeforeVerdict);
+        assert_eq!(o.action, Action::Kill);
+        assert_eq!(o.severity, Severity::High);
+        assert!(o.record && o.cache.is_none() && !o.known_clean);
+        let observe = Policy {
+            enforce: false,
+            ..Policy::default()
+        };
+        assert_eq!(
+            decide(&observe, &Basis::RunningBeforeVerdict).action,
+            Action::Resume,
+            "observe: recorded only"
+        );
     }
 
     /// Lab PR 226: a script is refused, never resumed on a scan of a file

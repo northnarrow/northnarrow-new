@@ -52,6 +52,9 @@ pub mod fail_open;
 pub mod filesystem;
 pub mod mount_guard;
 pub mod network_isolate;
+/// The fix round of #654 (decision 3): no window opens in the middle of
+/// another process's package transaction.
+pub mod package_lock;
 /// Lot 359 (the re-check 3 of #567, N4): the lock of the pin directory.
 pub mod pin_lock;
 /// Lot 2.2 (the review of #644): the preloaded libraries in the role

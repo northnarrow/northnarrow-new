@@ -230,12 +230,40 @@ pub async fn serve_with_marker_path(
     // slack umask never widens the socket (socket_watch::bind).
     // Lot 353 (re-check 2 of #563, R2-1): bound on a helper thread with a
     // deadline — never by path on this task's worker
+    // Lot 2.3b (the privileged suites of #654): a socket a crashed start left
+    // there is in the protected set: its key out before the bind removes it
+    let pin_root = installer_override
+        .as_ref()
+        .and_then(|o| o.bpffs_root().map(std::path::Path::to_path_buf));
+    if let Some(root) = pin_root.as_deref() {
+        if let Err(e) =
+            nn_linux::anti_tamper::filesystem::release_admin_socket(Some(root), &socket_path)
+        {
+            warn!(
+                error = format!("{e:#}"),
+                "a stale admin socket's key not released from the protected set"
+            );
+        }
+    }
     let (mut listener, bound) =
         socket_watch::bind_within(&socket_path, socket_watch::BIND_DEADLINE).await?;
     info!(
         path = %socket_path.display(),
         "admin socket listening (mode 0600)"
     );
+    // Lot 2.3b (scaffold+): the socket in the protected set, its directory
+    // never renamed; the watch's rebind below stays the fallback
+    let protect = |p: &std::path::Path| {
+        if let Some(root) = pin_root.as_deref() {
+            if let Err(e) = nn_linux::anti_tamper::filesystem::protect_admin_socket(root, p) {
+                warn!(
+                    error = format!("{e:#}"),
+                    "admin socket not added to the protected set"
+                );
+            }
+        }
+    };
+    protect(&socket_path);
     // External audit WDG-007 (NN-AUD-358): the path is outside the deny
     // hooks; a socket removed or replaced while the agent runs is a signed
     // finding and is bound again at the next check.
@@ -278,6 +306,7 @@ pub async fn serve_with_marker_path(
                 if let Ok(looked) = looked {
                     if let Some(rebound) = watch.finish(looked, audit_log.as_ref()) {
                         listener = rebound;
+                        protect(&socket_path);
                     }
                 }
                 continue;
@@ -378,6 +407,14 @@ pub async fn serve_with_marker_path(
 /// dangling link at the path was left behind.
 pub fn unlink_socket(path: &Path) {
     socket_watch::retire(path);
+    // Lot 2.3b (the privileged suites of #654): the socket's key out of the
+    // protected set first — its inode number, freed, is never left protected
+    if let Err(e) = nn_linux::anti_tamper::filesystem::release_admin_socket(None, path) {
+        warn!(
+            error = format!("{e:#}"),
+            "the admin socket's key not released from the protected set"
+        );
+    }
     if let Err(e) = socket_watch::clear(path) {
         warn!(
             error = format!("{e:#}"),
@@ -964,6 +1001,7 @@ pub(super) fn peer_identity(sock: std::os::unix::io::RawFd, cred: &PeerCred) -> 
         uid: cred.uid,
         comm: "<unknown>".to_string(),
         exe: None,
+        peer_pidfd: None,
     };
     // pid 0: a peer in a pid namespace this one cannot see.
     if cred.pid == 0 {
@@ -993,6 +1031,10 @@ pub(super) fn peer_identity(sock: std::os::unix::io::RawFd, cred: &PeerCred) -> 
         client.comm = comm;
     }
     client.exe = exe;
+    // the fix round of #654 (decision 7): kept, the window verbs' pin
+    if let PeerPidfd::Open(fd) = pidfd {
+        client.peer_pidfd = Some(std::sync::Arc::new(fd));
+    }
     client
 }
 

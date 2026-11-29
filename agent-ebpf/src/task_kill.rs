@@ -37,6 +37,7 @@
 //!   (`FS_OP_FATAL_SIGNAL`: PID 1 under the grant or as `systemd-shutdown`,
 //!   the agent's family, the process itself) — lot 330 (a).
 use northnarrow_common::window_tree::fatal_or_stop_by_default;
+use northnarrow_common::wire::execq::ExecqStopped;
 use northnarrow_common::wire::{InodeKey, KillGrant, FS_OP_FATAL_SIGNAL, FS_OP_SIGNAL};
 use aya_ebpf::{
     cty::{c_int, c_void},
@@ -46,7 +47,9 @@ use aya_ebpf::{
     programs::LsmContext,
 };
 
-use crate::btf_offsets::{TASK_STRUCT_REAL_PARENT_OFFSET, TASK_STRUCT_START_TIME_OFFSET, TASK_STRUCT_TGID_OFFSET};
+use crate::btf_offsets::{
+    TASK_STRUCT_GROUP_LEADER_OFFSET, TASK_STRUCT_REAL_PARENT_OFFSET, TASK_STRUCT_START_TIME_OFFSET, TASK_STRUCT_TGID_OFFSET,
+};
 
 /// Lot 2.3a (a new instance): `task` (thread group `tgid`; `raw` the same
 /// pointer as a scalar, for the global functions) runs the agent's or the
@@ -329,6 +332,15 @@ unsafe fn try_task_kill(ctx: &LsmContext) -> i32 {
                 return -EPERM;
             }
             // Lab PR 225: a stop or kill of another security tool, reported.
+            // Lot 2.3b (scaffold+): a process the exec quarantine holds is
+            // resumed by the agent's verdict only (a SIGCONT from anyone else
+            // refused). Not written as a refused signal: NN-L-AT-001 judges
+            // that an attack on the agent and kills its sender — the user's
+            // own shell at an `fg` (the lab's case 6c); the held process's
+            // verdict is the quarantine's record
+            if execq_held_resume(target as *const u8, target_tgid, sig, caller_tgid) {
+                return -EPERM;
+            }
             observe_defender(target_tgid, sig);
             return 0;
         }
@@ -370,6 +382,79 @@ unsafe fn try_task_kill(ctx: &LsmContext) -> i32 {
         // by caller and signal: lot 2.3a).
         crate::inode_protect::emit_signal(FS_OP_SIGNAL, sig as u32, target_tgid);
         -EPERM
+    }
+}
+
+/// Lot 2.3b (scaffold+; `northnarrow_common::wire::execq::execq_resume_refused`):
+/// whether `sig` from `caller` to `target` (thread group `tgid`), a process
+/// `EXECQ_STOPPED` names for its own start, would resume it before the
+/// agent's verdict.
+#[inline(always)]
+unsafe fn execq_held_resume(target: *const u8, tgid: u32, sig: c_int, caller: u32) -> bool {
+    // SAFETY: the body's 2021 unsafe context, made explicit (main.rs, "Unsafe code").
+    unsafe {
+        if sig != 18 {
+            return false;
+        }
+        let Some((held, start)) = execq_held_of(target, tgid) else {
+            return false;
+        };
+        northnarrow_common::wire::execq::execq_resume_refused(sig, Some(&held), start, is_exempt_pid(caller))
+    }
+}
+
+/// Lot 2.3b (scaffold+, "any resume"): the `EXECQ_STOPPED` entry of `tgid`
+/// and `target`'s group leader's start (a SIGCONT to any thread resumes the
+/// group; `de_thread` gave the exec'ing thread the leader's start), or none
+/// when the process is not held. Shared by the routes that could resume a
+/// held process: `task_kill`'s SIGCONT, the SIGIO path's `F_SETSIG`
+/// SIGCONT (`sigio_guard`), a tracer's attach (`ptrace_check`).
+#[inline(always)]
+pub(crate) unsafe fn execq_held_of(target: *const u8, tgid: u32) -> Option<(ExecqStopped, u64)> {
+    // SAFETY: the body's 2021 unsafe context, made explicit (main.rs, "Unsafe code").
+    unsafe {
+        let held = *crate::execq::EXECQ_STOPPED.get(&tgid)?;
+        let leader = bpf_probe_read_kernel::<*const u8>(target.add(off!(TASK_STRUCT_GROUP_LEADER_OFFSET)) as *const *const u8)
+            .unwrap_or(target);
+        let start = bpf_probe_read_kernel::<u64>(leader.add(off!(TASK_STRUCT_START_TIME_OFFSET)) as *const u64).unwrap_or(0);
+        Some((held, start))
+    }
+}
+
+/// Lot 2.3b (scaffold+, "any resume"): whether the SIGIO path's signal
+/// `delivered` (the owner's `F_SETSIG` one) to `task` (thread group `tgid`)
+/// would resume a held process. No sender to tell the agent's family by (a
+/// softirq raises it in whatever task runs): the agent never resumes
+/// through a file's owner, so every one is refused.
+#[inline(always)]
+pub(crate) unsafe fn execq_held_sigio(task: *const u8, tgid: u32, delivered: c_int) -> bool {
+    // SAFETY: the body's 2021 unsafe context, made explicit (main.rs, "Unsafe code").
+    unsafe {
+        if delivered != 18 {
+            return false;
+        }
+        let Some((held, start)) = execq_held_of(task, tgid) else {
+            return false;
+        };
+        northnarrow_common::wire::execq::execq_resume_refused(delivered, Some(&held), start, false)
+    }
+}
+
+/// Lot 2.3b (scaffold+, "any resume";
+/// `northnarrow_common::wire::execq::execq_access_refused`): whether an
+/// ATTACH-mode ptrace check (`attach`) of `target` (thread group `tgid`) by
+/// `caller` reaches a held process from outside the agent's family.
+#[inline(always)]
+pub(crate) unsafe fn execq_held_attach(target: *const u8, tgid: u32, attach: bool, caller: u32) -> bool {
+    // SAFETY: the body's 2021 unsafe context, made explicit (main.rs, "Unsafe code").
+    unsafe {
+        if !attach {
+            return false;
+        }
+        let Some((held, start)) = execq_held_of(target, tgid) else {
+            return false;
+        };
+        northnarrow_common::wire::execq::execq_access_refused(attach, Some(&held), start, is_exempt_pid(caller))
     }
 }
 

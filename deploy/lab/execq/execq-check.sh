@@ -19,8 +19,9 @@
 #   5. the exec time of new binaries, first sight and cached, with the guard
 #      on, and with it off;
 #   6. the scanner stopped (SIGSTOP) during a decision: the budget runs out,
-#      the default policy resumes, signed; the scanner killed (SIGKILL)
-#      during a scan: a signed degradation and a decision.
+#      the default policy resumes, signed; while it is held, its session's
+#      and root's SIGCONT are refused (lot 2.3b); the scanner killed
+#      (SIGKILL) during a scan: a signed degradation and a decision.
 # Then it puts the guest back (drop-in and list removed, agent restarted).
 # Verdicts come from the signed detection chain, the signed audit log and
 # the signed status (`nn-admin status --key`), never from journal text.
@@ -273,6 +274,71 @@ if [[ -n $spid ]]; then
     sudo kill -CONT "$spid" 2>/dev/null
 else
     bad "6  no running scanner to stop"
+fi
+
+# ── 6c. lot 2.3b: a held process is resumed by the agent's verdict only — a
+# SIGCONT from its own session (this shell, its parent) and from root refused;
+# "any resume": root's F_SETSIG SIGCONT through a pipe's owner (the SIGIO
+# path) and root's ptrace seize (a tracer's PTRACE_CONT runs a group-stopped
+# tracee) refused too. The controls: both routes work on a stopped sleep.
+# <pid>: a pipe owned by <pid> with SIGCONT as its signal, a byte written;
+# then a ptrace seize (detached at once). Prints: <state after the SIGIO
+# path> <seize: 0 done, 1 refused (EPERM), 2 another error> <state after>
+ROOT_ROUTES='import ctypes, fcntl, os, sys, time
+p = int(sys.argv[1])
+def st():
+    try:
+        return open("/proc/%d/stat" % p).read().rsplit(")", 1)[1].split()[0]
+    except OSError:
+        return "gone"
+r, w = os.pipe()
+fcntl.fcntl(r, fcntl.F_SETOWN, p)
+fcntl.fcntl(r, 10, 18)
+fcntl.fcntl(r, fcntl.F_SETFL, fcntl.fcntl(r, fcntl.F_GETFL) | os.O_ASYNC)
+os.write(w, b"x")
+time.sleep(0.1)
+s1 = st()
+libc = ctypes.CDLL(None, use_errno=True)
+libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
+if libc.ptrace(0x4206, p, None, None) == 0:
+    libc.ptrace(17, p, None, None)
+    a = 0
+else:
+    a = 1 if ctypes.get_errno() == 1 else 2
+time.sleep(0.1)
+print(s1, a, st())'
+sleep 30 </dev/null >/dev/null 2>&1 & sp=$!
+sleep 1; kill -STOP "$sp"; sleep 0.3
+read -r ctl_sio ctl_att _ < <(sudo timeout 10 python3 -B -c "$ROOT_ROUTES" "$sp" </dev/null 2>/dev/null)
+kill -KILL "$sp" 2>/dev/null; wait "$sp" 2>/dev/null
+spid=$(scanner_pid)
+# (its own name kept: uutils' multicall binary runs no utility under another)
+mkdir -p "$WORK/nn-cont"
+{ cat /usr/bin/true; head -c 32 /dev/urandom; } > "$WORK/nn-cont/true" && chmod 0755 "$WORK/nn-cont/true"
+C=$WORK/nn-cont/true
+if [[ -n $spid ]]; then
+    sudo kill -STOP "$spid"
+    "$C" </dev/null >/dev/null 2>&1 & cp=$!
+    st0=""; for _ in $(seq 1 25); do st0=$(awk '{print $3}' "/proc/$cp/stat" 2>/dev/null); [[ $st0 == T ]] && break; sleep 0.2; done
+    kill -CONT "$cp" 2>/dev/null; own=$?
+    sudo kill -CONT "$cp" 2>/dev/null; root=$?
+    sleep 0.2; st1=$(awk '{print $3}' "/proc/$cp/stat" 2>/dev/null)
+    read -r st2 att st3 < <(sudo timeout 10 python3 -B -c "$ROOT_ROUTES" "$cp" </dev/null 2>/dev/null)
+    wait "$cp"; rc=$?
+    sudo kill -CONT "$spid" 2>/dev/null
+    if [[ $st0 == T && $own -ne 0 && $root -ne 0 && $st1 == T && $rc -eq 0 ]]; then
+        pass "6c held: its session's and root's SIGCONT refused (still stopped), the budget's verdict resumed it"
+    else
+        bad "6c held: state $st0 -> $st1, SIGCONT from its session rc $own, from root rc $root, exit $rc"
+    fi
+    if [[ -n $ctl_sio && $ctl_sio != T && $ctl_att == 0 && $st2 == T && $att == 1 && $st3 == T ]]; then
+        pass "6d held: root's F_SETSIG SIGCONT and ptrace seize refused (still stopped; on a stopped sleep both worked: $ctl_sio, seize rc $ctl_att)"
+    else
+        bad "6d held: F_SETSIG SIGCONT -> $st2, seize rc $att -> $st3 (control: sleep after F_SETSIG $ctl_sio, seize rc $ctl_att)"
+    fi
+    sleep 6
+else
+    bad "6c no running scanner to stop"
 fi
 
 # ── 6b. the scanner killed during a scan

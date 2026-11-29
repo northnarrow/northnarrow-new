@@ -15431,3 +15431,49 @@ no level changed.
   flows keep the host-wide window until lots 2.3b and 2.4. The lot's full
   note, its lab and its gates are in its PR, for the stage's documents
   lot.
+- **Lot 2.3b — the trusted-installer window per process tree, the user
+  flows (stage S2, lane K; no level change).** `nn-admin window-run --
+  <command>` opens a window for that command's process tree only (its
+  environment sanitised, stdin `/dev/null` unless `--interactive`, which is
+  refused where `TIOCSTI` is open to everyone and degraded elsewhere); the
+  agent admits only three kinds of root (the installed `nn-admin`, our
+  `install.sh` by its signed digest, a package manager running our
+  scriptlet), through pidfds, each refusal signed. Inside the window a
+  member stops or restarts the agent through the agent (`window-stop`; the
+  watchdog stands down on the window's signed grant) and leases PID 1 one
+  removal of an enablement link (`window-lease`); the system's code is
+  frozen against outsiders (programs, libraries, the loader's
+  configuration, the package managers' hooks, systemd's configuration,
+  `binfmt_misc`), PID 1's environment is watched, and foreign hooks or
+  loader configuration refuse the window before it opens. Two new
+  programs: the eBPF object holds 148. `trusted-installer-grant` (the
+  host-wide window) is deprecated; `install.sh` and the package scriptlets
+  move in lot 2.4. Two hardening items besides: a process the exec
+  quarantine holds is resumed by the agent's verdict only (an outsider's
+  `SIGCONT`, an `F_SETSIG` `SIGCONT` through a file's owner and a tracer's
+  attach refused), and the admin socket is in the protected set (its
+  unlink and rename, its directory's rename, refused outside a window; a
+  mount on it was already the mount guard's). The lot's full note, its lab
+  and its gates are in its PR, for the stage's documents lot.
+  - The review's fix round (no level change): no self-DoS of the host's
+    own maintenance. A mount is frozen only where the members run (PID 1's
+    mount namespace, or one propagating into it): systemd's unit sandboxes
+    and containers mount freely. The freeze judges the code by its class
+    at any depth (root-owned executables, shared objects, kernel modules,
+    the interpreters' modules and `.pth` files below `/usr`, `/etc`,
+    `/opt`, `/boot`), a write through an old descriptor, `binfmt_misc` by
+    its file system and an outsider's `open_by_handle_at`. The window is
+    refused while another process holds dpkg's or rpm's lock; it is armed
+    pending first (the freeze in force, nobody lifted) while the agent
+    checks the code planted before it, and only an executable hook no
+    package vouches for refuses it (a modified configuration is an
+    advisory). PID 1's environment is read with retries, and only a change
+    read on both sides closes the window. `window-run` runs its command in
+    its own session, ignores a hang-up, forwards `SIGTERM`/`SIGINT`, and
+    renews its window, signed, up to 600 s (past them: a High finding naming
+    the command). The window verbs know their requester by the socket's
+    pidfd (6.5+), the stand-down lasts the signed span, a script root runs
+    our packaged script for one of its operations. The exec quarantine
+    refuses a candidate under a tracer and kills a held process found
+    running before its verdict (the orphaned group's `SIGCONT`). Its lab and
+    gates are in the PR.

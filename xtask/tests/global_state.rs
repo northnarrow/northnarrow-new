@@ -518,6 +518,13 @@ const STATICS: &[Kept] = &[
     ),
     kept(
         "crates/nn-linux/src/anti_tamper/filesystem.rs",
+        "ADMIN_SOCKET",
+        Kernel,
+        "lot 2.3b: the admin socket's key this start registered in the pinned \
+         PROTECTED_INODES (one socket per agent process), released before the agent removes it",
+    ),
+    kept(
+        "crates/nn-linux/src/anti_tamper/filesystem.rs",
         "ENABLEMENT_KEYS",
         Kernel,
         "lot 2.3a: the units' enablement links this start registered in the pinned \
