@@ -19,10 +19,13 @@
 # nss-resolve (lab PR 164) — was removed when lab PR 229 fixed it (the
 # uprobe on systemd-resolved's NSS module).
 #
-# AlmaLinux 9 (lot 1.10, the guest's first nightly): el9's kmod decompresses
-# a .ko.xz in user space and loads it with init_module, so the kernel sees no
-# file and R018 rates a load from a staged module tree High, not Critical
-# (R011 still kills modprobe; measured twice on 5.14.0-741 el9_9).
+# AlmaLinux 9's line (lot 1.10, the guest's first nightly: el9's kmod
+# decompresses a .ko.xz in user space and loads it with init_module, so the
+# kernel sees no file and R018 rates a load from a staged module tree High,
+# not Critical) was removed when lot M11 made the test encode that declared
+# behaviour: the Critical case stages the image decompressed (a load by its
+# file), and the compressed image's load is checked High, "no file:
+# init_module" (KNOWN_LIMITATIONS, "RHEL family"). The rest of the test
+# after that assertion had never run on AlmaLinux 9.
 #
 # distro	suite	test	follow-up
-alma9	detection_rules_at_scale_privileged_e2e	r011_records_a_name_and_kills_a_moved_tree_or_modprobe_options	lab PR lot 1.10: R018 on el9 sees no file for an init_module load (kmod decompresses .ko.xz itself): a staged-tree load is High, not Critical

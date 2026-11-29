@@ -78,7 +78,10 @@ and how an operator tunes it. The sources' terms are in
   up to 4,096 bytes. The parse worker computes its JA3, JA4, SNI and ALPN.
   Each is an `Event::TlsClientHello`; the fingerprint is also attached to
   the flow, so its open-flow snapshots and its closed row in the netflow
-  log carry `ja3`, `ja4` and `sni`.
+  log carry `ja3`, `ja4` and `sni`. A hello read before its connect reached
+  the flow tracker (the connect's pump waits for the DNS pumps first) is
+  kept for that connect, up to 1,024 at once, the oldest going first (lot
+  M11: until then such a flow's row had no `ja3`).
 - **Rule:** NN-L-NET-003 judges the hello: a JA3 or a JA4 in the
   operator's signed `netflow-ja3-blocklist.local` (one fingerprint a line,
   either form; list a client's JA4 when it permutes its extensions, as

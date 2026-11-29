@@ -302,6 +302,12 @@ experimental, off by default).
 - **Landlock (lot 399).** On a kernel with Landlock ABI 10 or later the
   worker declares ABI 9, the rights it asks for; before, the core would
   have refused every worker's hello there. No lab kernel has ABI 10.
+- **A ClientHello read before its connect (lot M11).** The TLS pump can
+  read a flow's ClientHello before the connect's pump has handed the
+  connect to the flow tracker (it waits for the DNS pumps first); the
+  fingerprint was then dropped. It is now kept for the connect (at most
+  1,024 at once): more closed rows in `netflow.jsonl` and more open-flow
+  snapshots carry `ja3`, `ja4` and `sni` (`NETWORK_TELEMETRY.md` §3).
 - Nothing to configure.
 
 ## 11. What the stage's lab round measured

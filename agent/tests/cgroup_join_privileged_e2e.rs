@@ -1236,7 +1236,7 @@ fn process_vm_writev_revokes() {
 fn the_child_of_a_tainted_process_is_not_exempt() {
     use std::io::BufRead;
     use std::os::unix::process::CommandExt;
-    let _fx = Fixture::setup();
+    let fx = Fixture::setup();
     let mut parent = Command::new("python3")
         .args(["-I", "-c", FORK_ON_LINE])
         .process_group(0)
@@ -1261,11 +1261,19 @@ fn the_child_of_a_tainted_process_is_not_exempt() {
     out.read_line(&mut line).expect("the child's pid");
     let child: u32 = line.trim().parse().expect("a pid");
     let cm = mark(child);
+    let (child_lost, parent_lost) = (lost(child), lost(ppid));
+    let epoch = nn_linux::cgroup_join::pinned_epoch(root());
     let _ = parent.kill();
     let _ = parent.wait();
     let pm = pm.expect("the parent tainted");
     assert_ne!(pm.how & ::common::cgroup_join::HOW_INJECTED, 0, "{pm:?}");
-    let cm = cm.expect("the child marked at its fork");
+    let cm = cm.unwrap_or_else(|| {
+        panic!(
+            "the child marked at its fork (child not known: {child_lost}, parent not known: \
+             {parent_lost}, the marks' epoch [monotonic, boot] ns: {epoch:?}):\n{}",
+            tail(&fx.log_text())
+        )
+    });
     assert_eq!(
         (cm.how, cm.by),
         (::common::cgroup_join::HOW_TAINT_INHERITED, ppid),
