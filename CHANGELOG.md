@@ -19,6 +19,11 @@ tag makes this block that version's dated section. What changes for an
 operator is in `UPGRADE_NOTES_0.2.md`.
 
 #### Changed
+- Lot M14: the signing library curve25519-dalek moves from 5.0.0 to 5.1.0 for
+  RUSTSEC-2026-0620 (a scalar-multiplication bug in its AVX-512 backend);
+  NorthNarrow never selects that backend (release builds target x86-64-v2 and
+  set no dalek backend cfg), so the signatures were not affected, and the
+  update keeps `cargo audit` clean.
 - Lot M10 (external-audit quick wins): `NN_ALLOW_UNVERIFIED_BINARY=1`, the
   development override of the boot manifest check, is honoured only by a
   build with the cargo feature `dev-unverified` (off by default, named
