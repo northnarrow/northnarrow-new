@@ -19,6 +19,24 @@ tag makes this block that version's dated section. What changes for an
 operator is in `UPGRADE_NOTES_0.2.md`.
 
 #### Fixed
+- Lot M13: four tests that failed now and then, each traced to its cause.
+  `nn-admin chain verify` (and every full check of a rotating log) could
+  report a set `OK` with rows missing, or a false break, when the agent
+  rotated the log during the check: it listed the archives, then read the
+  active file after the rotation, and verified a prefix of the chain. It
+  now takes the archives' names before and after each pass, verifies
+  again a set that changed (four passes at most,
+  then `BROKEN`: "rotated during each of 4 passes"), and reports as broken
+  an archive whose rotation the signed manifest records but which is gone
+  with no eviction recorded (before, it went unnoticed when the active file
+  after it was empty and no checkpoint named it). The agent's stop no
+  longer overruns its deadline at the event bus: the wait for the sensor
+  pumps to end is bounded by what the stop's drain budget leaves, the pumps
+  still running then are named (WARN), and a stop cut at its deadline names
+  each stage it entered and when. In the tests: a namespace test's child no
+  longer waits forever on a lock another test held at the fork (the CI test
+  job held for hours twice), every such child is bounded, and the CI test
+  job has a 45-minute bound.
 - Lot M9: a start of the agent whose binary its predecessor did not mark
   (an upgrade's, a test's fresh copy) keeps its role. The nightly lab run
   of 28/11 on AlmaLinux 9 refused such a start at the sensors gate: once

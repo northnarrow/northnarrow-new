@@ -3255,6 +3255,22 @@ pub enum LogSetError {
          terminator: lines replayed or appended after it)"
     )]
     LineAfterTerminator { file: String, idx: usize },
+    /// Lot M13: the manifest records the rotation of archive `seq`, past
+    /// the newest archive on disk, and no eviction of it: the newest
+    /// archives were removed.
+    #[error(
+        "{file}: archive {seq} was sealed and recorded (its `Rotated` row) and is not on disk, \
+         with no `Evicted` row: the newest archives were removed"
+    )]
+    RotatedArchiveMissing { file: String, seq: u64 },
+    /// Lot M13: the set rotated during each of `passes` passes of the
+    /// verifier ([`verify_log_set`]): not verified as one state — verify
+    /// again.
+    #[error(
+        "{file}: the log set rotated during each of {passes} passes of the verifier — not \
+         verified as one state; verify again"
+    )]
+    SetKeptRotating { file: String, passes: u32 },
     /// External audit NN-AUD-109: the active file is gone after a completed
     /// rotation (see [`active_missing`]).
     #[error("active file {file} is missing: {reason}")]
@@ -3316,7 +3332,49 @@ struct ManifestFacts {
 /// untagged one for v1/v2 lines) and, for v3, its canonical bytes; no line in
 /// the old format may follow a v3 line of the set (data lines and
 /// terminators) or of the manifest.
+///
+/// Lot M13: the set is read while its writer may rotate it — an archive
+/// renamed, the fresh active file created, the oldest archive evicted.
+/// A pass that listed the archives before a rotation and read the active
+/// file after it verified a prefix of the chain: every row of the archive
+/// it did not list was missing from an `Ok` report (the actions chain's
+/// test saw 446 of 482 rows, its rotation thread rotating at the verify).
+/// So the archives' names are taken before and after each pass, and a pass
+/// during which they changed is done again ([`VERIFY_PASSES`] at most; then [`LogSetError::SetKeptRotating`]):
+/// the report is of one state of the set, never of two.
 pub fn verify_log_set<P: Serialize + DeserializeOwned + ChainPayload>(
+    active_path: &Path,
+    pubkey: &VerifyingKey,
+) -> Result<LogSetReport, LogSetError> {
+    let mut before = set_state(active_path);
+    for _ in 0..VERIFY_PASSES {
+        let pass = verify_log_set_once::<P>(active_path, pubkey);
+        let after = set_state(active_path);
+        if after == before {
+            return pass;
+        }
+        before = after;
+    }
+    Err(LogSetError::SetKeptRotating {
+        file: active_path.display().to_string(),
+        passes: VERIFY_PASSES,
+    })
+}
+
+/// Lot M13: the passes [`verify_log_set`] makes at most over a set that
+/// rotates while it is read.
+pub const VERIFY_PASSES: u32 = 4;
+
+/// Lot M13: what each rotation changes in a set — its archives' names (its
+/// rename adds one, its eviction removes the oldest). A pass that saw the
+/// same names before and after it read one state: no rename came between
+/// its listing and its read of the active file.
+fn set_state(active_path: &Path) -> Result<Vec<u64>, String> {
+    list_archive_seqs(active_path).map_err(|e| format!("{e:#}"))
+}
+
+/// One pass of [`verify_log_set`] over the set as it is now.
+fn verify_log_set_once<P: Serialize + DeserializeOwned + ChainPayload>(
     active_path: &Path,
     pubkey: &VerifyingKey,
 ) -> Result<LogSetReport, LogSetError> {
@@ -3427,6 +3485,22 @@ pub fn verify_log_set<P: Serialize + DeserializeOwned + ChainPayload>(
                 seq,
             })?;
         prev_seq = Some(seq);
+    }
+
+    // Lot M13: a `Rotated` row past the newest archive on disk, that no
+    // `Evicted` row answers: that archive was sealed and recorded, and is
+    // gone — with an empty active file after it (a rotation's state until
+    // the next row), nothing else in the set said so.
+    let newest = seqs.last().copied().unwrap_or(0);
+    if let Some(&seq) = facts
+        .rotated
+        .range(newest.saturating_add(1)..)
+        .find(|s| !evicted.contains_key(s))
+    {
+        return Err(LogSetError::RotatedArchiveMissing {
+            file: active_path.display().to_string(),
+            seq,
+        });
     }
 
     // Active file (no terminator). External audit NN-AUD-109: missing is an
@@ -5718,6 +5792,121 @@ mod tests {
         assert!(matches!(err, LogSetError::ActiveMissing { .. }), "{err:?}");
         let tail = manifest_tail_events::<PortableHost>(&active, TestPayload::KIND, &pk);
         assert!(active_missing(&active, &tail).is_some());
+    }
+
+    /// Lot M13: `n` rows, then a rotation that leaves the active file empty
+    /// (the actions chain's rotation thread's), as the writer does them.
+    fn rows_then_rotation(log: &mut RotatingChainLog<TestPayload, TestKey>, from: u64, n: u64) {
+        for i in from..from + n {
+            log.append(payload(i)).unwrap();
+        }
+        log.rotate().unwrap();
+    }
+
+    /// Lot M13 (the actions chain's test in the CI of #652: 446 rows of
+    /// 482 verified, `Ok`): the newest archive removed while the active
+    /// file after it is empty — its state from a rotation to the next row —
+    /// and no checkpoint in its generation (one each 1000 rows or 10 min):
+    /// the set verified `Ok`, its rows not counted, although the signed
+    /// manifest records that archive's rotation.
+    #[test]
+    fn a_recorded_archive_gone_before_an_empty_active_is_detected() {
+        let dir = TempDir::new().unwrap();
+        let active = dir.path().join("test.jsonl");
+        let kp = dir.path().join("key");
+        let pk = key_at(&kp).verifying_key();
+        let mut log = open_log(&active, &kp, 1 << 30);
+        rows_then_rotation(&mut log, 0, 5);
+        rows_then_rotation(&mut log, 5, 5);
+        drop(log);
+        assert!(checkpoints(&active).is_empty(), "no checkpoint names it");
+        let whole = verify_log_set::<TestPayload>(&active, &pk).unwrap();
+        assert_eq!((whole.archives_verified, whole.total_records), (2, 10));
+        fs::remove_file(archive_path(&active, 2)).unwrap();
+        let err = verify_log_set::<TestPayload>(&active, &pk).unwrap_err();
+        assert!(
+            matches!(err, LogSetError::RotatedArchiveMissing { seq: 2, .. }),
+            "{err:?}"
+        );
+        // an evicted archive is no removal: its `Evicted` row answers it
+        let dir = TempDir::new().unwrap();
+        let active = dir.path().join("test.jsonl");
+        let mut log = RotatingChainLog::<TestPayload, _>::open(
+            &active,
+            key_at(&kp),
+            cfg(1 << 30, 1),
+            std::sync::Arc::new(NoProtection),
+        )
+        .unwrap();
+        rows_then_rotation(&mut log, 0, 5);
+        rows_then_rotation(&mut log, 5, 5);
+        drop(log);
+        let kept = verify_log_set::<TestPayload>(&active, &pk).unwrap();
+        assert_eq!((kept.earliest_retained_seq, kept.total_records), (2, 5));
+    }
+
+    /// Lot M13 (the actions chain's test in the CI of #652): the verifier
+    /// lists the archives, then reads the manifest, the archives and the
+    /// active file; a rotation between the two — here held at the
+    /// manifest's open (a FIFO) — had it verify a prefix: the archives it
+    /// listed and the fresh active file, `Ok`, the rotated archive's rows
+    /// missing. It verifies again a set that changed during its pass.
+    #[test]
+    fn a_rotation_during_the_verify_is_not_a_shorter_chain() {
+        use std::sync::mpsc;
+        let dir = TempDir::new().unwrap();
+        let active = dir.path().join("test.jsonl");
+        let kp = dir.path().join("key");
+        let pk = key_at(&kp).verifying_key();
+        let manifest = manifest_path(&active);
+        let mut log = open_log(&active, &kp, 1 << 30);
+        rows_then_rotation(&mut log, 0, 5);
+        rows_then_rotation(&mut log, 5, 5);
+        // the manifest as the verifier read it: before the third rotation
+        let read_before = fs::read(&manifest).unwrap();
+        rows_then_rotation(&mut log, 10, 3);
+        drop(log);
+        assert_eq!(
+            verify_log_set::<TestPayload>(&active, &pk)
+                .unwrap()
+                .total_records,
+            13
+        );
+        // the set as the verifier lists it: archive 3 not renamed yet
+        let held = dir.path().join("held");
+        fs::rename(archive_path(&active, 3), &held).unwrap();
+        let real = dir.path().join("manifest.real");
+        fs::rename(&manifest, &real).unwrap();
+        // a FIFO where the manifest is (this crate builds anywhere: a host
+        // without `mkfifo` has no FIFO to hold the verifier on)
+        let Ok(made) = std::process::Command::new("mkfifo").arg(&manifest).status() else {
+            eprintln!("skipped: no mkfifo on this host");
+            return;
+        };
+        assert!(made.success(), "mkfifo");
+        let (a, m) = (active.clone(), manifest.clone());
+        let rotor = std::thread::spawn(move || {
+            // the verifier has listed the archives and opens the manifest
+            let mut w = OpenOptions::new().write(true).open(&m).unwrap();
+            // the rotation's rename, its `Rotated` row not read
+            fs::rename(&held, archive_path(&a, 3)).unwrap();
+            w.write_all(&read_before).unwrap();
+            fs::rename(&real, &m).unwrap();
+        });
+        let (tx, rx) = mpsc::channel();
+        let a = active.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(verify_log_set::<TestPayload>(&a, &pk));
+        });
+        let r = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the verifier ends");
+        rotor.join().unwrap();
+        assert!(
+            r.as_ref()
+                .is_ok_and(|r| (r.archives_verified, r.total_records) == (3, 13)),
+            "{r:?}"
+        );
     }
 
     /// The newest archive and the active file both removed: the manifest

@@ -23,6 +23,10 @@ fn in_userns(body: impl FnOnce() -> i32) -> Option<i32> {
     let pid = unsafe { libc::fork() };
     assert!(pid >= 0, "fork");
     if pid == 0 {
+        // lot M13: a child held (a lock another test's thread held at the
+        // fork) ends, failing its test, never holding the run
+        // SAFETY: alarm has no preconditions.
+        unsafe { libc::alarm(60) };
         // SAFETY: the child's own namespaces; no data.
         let refused = unsafe {
             libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) != 0

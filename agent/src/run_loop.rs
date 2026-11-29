@@ -224,7 +224,9 @@ pub(crate) async fn run(
         }
     }
     stop.stage("bus");
-    sensor.stop_bus();
+    // lot M13: the pumps' end waited for within the drain's bound, as the
+    // stages before it
+    sensor.stop_bus(stop.drain_bound(nn_linux::sensors::pump::STOP_WITHIN));
     Stopped {
         stop_reason,
         loop_started,

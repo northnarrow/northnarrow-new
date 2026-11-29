@@ -32,6 +32,11 @@ jobs:
     name: ${{ matrix.task }} (${{ matrix.os }})
     if: github.event_name != 'schedule'
     runs-on: ${{ matrix.os }}
+    # Lot M13: the test job held 5 h on #653 and 70 min on #647 (a
+    # namespace test's child waiting on a lock forever) and blocked the
+    # merge queue; it takes 12-16 min. About 3x that, so a hang fails the
+    # job instead; the other tasks take a few minutes.
+    timeout-minutes: ${{ matrix.task == 'test' && 45 || 30 }}
     strategy:
       fail-fast: false
       matrix:

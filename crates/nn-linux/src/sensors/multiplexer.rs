@@ -1019,7 +1019,12 @@ impl<G: ExecGuards> SensorMultiplexer<G> {
     /// more and refuses the pumps' sends; the events still queued are
     /// counted in a signed `event_bus_stop` row, and every drop not yet
     /// signed is signed ([`BusLosses::stop`]). The counts, P0 first.
-    pub fn stop_bus(&mut self) -> [u64; nn_core::bus::QUEUES] {
+    ///
+    /// Lot M13: the pumps' end is waited for at most `wait` — what the
+    /// stop's drain bound leaves of [`crate::sensors::pump::STOP_WITHIN`];
+    /// the pumps still running then are named (WARN): a batch one reads
+    /// after it is not in the stop row.
+    pub fn stop_bus(&mut self, wait: std::time::Duration) -> [u64; nn_core::bus::QUEUES] {
         let Some(rx) = self.rx.as_mut() else {
             // the receiver is still the decision thread's (a caller that did
             // not give it back): nothing to close or count here
@@ -1036,14 +1041,14 @@ impl<G: ExecGuards> SensorMultiplexer<G> {
                 t.stop();
             }
         }
-        let deadline = std::time::Instant::now() + crate::sensors::pump::STOP_WITHIN;
-        while std::time::Instant::now() < deadline
-            && self
-                .pumps
-                .iter()
-                .any(|(_, p)| matches!(p, Pump::Thread(t) if !t.is_finished()))
-        {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        let running = crate::sensors::pump::wait_for_threads(&self.pumps, wait);
+        if !running.is_empty() {
+            warn!(
+                pumps = ?running,
+                wait_ms = wait.as_millis() as u64,
+                "event bus: pumps still running at the stop's bound — a batch they read after it \
+                 is not in the stop row"
+            );
         }
         self.bus_losses.stop(&self.bus_stats, queued);
         queued

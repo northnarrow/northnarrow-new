@@ -75,6 +75,40 @@ fn a_stop_that_ends_in_time_is_never_cut() {
     assert!(notes.lock().is_empty());
 }
 
+/// Lot M13 (a 6.8 guest's signed shutdown cut in `bus` at 1500 ms, the
+/// stages before it unsaid): the note names each stage the stop entered
+/// and when, from its begin — the one that took the budget is attributable.
+#[test]
+fn the_note_names_each_stage_and_when_it_began() {
+    let (exits, exit) = recorder();
+    let stop = StopDeadline::start_with(SHORT, exit);
+    let (notes, note) = noted();
+    stop.stage("loop");
+    stop.begin("admin_shutdown", note);
+    stop.stage("decision");
+    std::thread::sleep(Duration::from_millis(120));
+    stop.stage("bus");
+    assert!(first_exit(&exits, SHORT.total + SLACK).is_some(), "cut");
+    let notes = notes.lock();
+    let (e, _) = notes.first().expect("noted");
+    assert_eq!(e.stage, "bus");
+    let said: Vec<(&str, u64)> = e
+        .stages
+        .split(", ")
+        .map(|s| {
+            let (name, ms) = s.split_once(' ').unwrap();
+            (name, ms.trim_end_matches(" ms").parse().unwrap())
+        })
+        .collect();
+    assert_eq!(
+        said.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+        ["decision", "bus"],
+        "the stages since the begin, in order: {}",
+        e.stages
+    );
+    assert!(said[0].1 < 100 && said[1].1 >= 120, "{}", e.stages);
+}
+
 /// Lot 388 (the triage of #595, a): the watchdog round's handle tells the
 /// agent's stop from the run — false until the event loop ends (the stop
 /// begun), true from then on, for every clone.
@@ -334,6 +368,7 @@ fn expired(stop_signed: bool) -> Expired {
         after: Duration::from_millis(1500),
         stop_signed,
         budget: BUDGET,
+        stages: String::new(),
     }
 }
 
@@ -522,7 +557,7 @@ fn the_agent_s_stop_runs_under_its_deadline() {
             "stop.stage(\"canary\");",
             "d.flush(stop.drain_bound(Duration::from_secs(5)))",
             "stop.stage(\"bus\");",
-            "sensor.stop_bus();",
+            "sensor.stop_bus(stop.drain_bound(nn_linux::sensors::pump::STOP_WITHIN));",
             "dispatcher.stop_by(STOP_WAIT, stop.drain_until())",
         ],
     );

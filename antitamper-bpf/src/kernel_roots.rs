@@ -2421,6 +2421,10 @@ mod tests {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork");
         if pid == 0 {
+            // lot M13: a child held (a lock another test's thread held at
+            // the fork) ends, failing its test, never holding the run
+            // SAFETY: alarm has no preconditions.
+            unsafe { libc::alarm(60) };
             let rc = covered_child(&want);
             // SAFETY: _exit in the child.
             unsafe { libc::_exit(rc) };
@@ -2779,6 +2783,10 @@ mod tests {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork");
         if pid == 0 {
+            // lot M13: a child held (a lock another test's thread held at
+            // the fork) ends, failing its test, never holding the run
+            // SAFETY: alarm has no preconditions.
+            unsafe { libc::alarm(60) };
             let rc = (|| {
                 // SAFETY: the child's own namespaces; no data.
                 let refused = unsafe {
@@ -3005,6 +3013,10 @@ mod tests {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork");
         if pid == 0 {
+            // lot M13: a child held (a lock another test's thread held at
+            // the fork) ends, failing its test, never holding the run
+            // SAFETY: alarm has no preconditions.
+            unsafe { libc::alarm(60) };
             let rc = walked_child();
             // SAFETY: _exit in the child.
             unsafe { libc::_exit(rc) };
@@ -3349,6 +3361,10 @@ mod tests {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork");
         if pid == 0 {
+            // lot M13: a child held (a lock another test's thread held at
+            // the fork) ends, failing its test, never holding the run
+            // SAFETY: alarm has no preconditions.
+            unsafe { libc::alarm(60) };
             let rc = dotdot_child();
             // SAFETY: _exit in the child.
             unsafe { libc::_exit(rc) };
