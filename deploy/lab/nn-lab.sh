@@ -61,7 +61,7 @@
 #   deploy/lab/nn-lab.sh execq-check     # lab PR 223 (EXPERIMENTAL): exec quarantine at first sight, six cases, guest put back
 #   deploy/lab/nn-lab.sh malsim-exec-check # lab PR 226 (EXPERIMENTAL): exec policy and exec environment, MS-01/02/03/32 before and after, negatives, guest put back
 #   deploy/lab/nn-lab.sh policy-check    # lab PR 236: the signed per-rule policy — MS-23 held built in, killed under `enforce NN-L-IMP-001` (set live, then at boot), a bad policy refused, back to built in
-#   deploy/lab/nn-lab.sh test-one <target> # lot 277: one privileged test target of the agent on a purged pin root
+#   deploy/lab/nn-lab.sh test-one <target> [<filter>] # lot 277: one privileged test target of the agent on a purged pin root (lot M11: only the tests matching <filter>)
 #   deploy/lab/nn-lab.sh tracker-persist-check  # lot 277: the tracker's marks outlive an agent stop and install.sh --upgrade; its pins refuse root
 #   deploy/lab/nn-lab.sh fork-cost       # lot 277: the tracker's cost a fork + exit (BPF stats per call; wall clock attached / detached)
 #   deploy/lab/nn-lab.sh sysctl-check    # lot 280a: the guarded sysctls judged on the kernel's copy (cgroup/sysctl on the root cgroup): the race, octal/hex, the signed opt-out, a child cgroup's program, the cost a write
@@ -1929,10 +1929,16 @@ cmd_test_one() {
     # agent (`nn-lab.sh test-one cgroup_join_privileged_e2e`), on a purged
     # pin root as test-ignored runs it: the tracker's behaviour test, and
     # its mutations, without the whole suite.
+    # Lot M11: an optional name filter (libtest's), to repeat one test of
+    # the target without the others (`test-one cgroup_join_privileged_e2e
+    # the_child_of_a_tainted_process_is_not_exempt`); a filter that is not
+    # a plain test name is refused rather than passed to the guest's shell.
     vm_running || die "guest is not running"
-    local t=${1:?test target}
+    local t=${1:?test target} filter=${2:-}
+    [[ $t =~ ^[A-Za-z0-9_]+$ ]] || die "test-one: '$t' is not a test target's name"
+    [[ -z $filter || $filter =~ ^[A-Za-z0-9_:]+$ ]] || die "test-one: '$filter' is not a test name filter"
     lab_purge_pins >/dev/null
-    lab_ignored_run 1/1 "$t" "sudo -E env \"PATH=\$PATH\" cargo test --release $LAB_CARGO_LOCKED -p northnarrow-agent --features test-privileged,debug-trigger --test $t -- --ignored --test-threads=1"
+    lab_ignored_run 1/1 "$t${filter:+ $filter}" "sudo -E env \"PATH=\$PATH\" cargo test --release $LAB_CARGO_LOCKED -p northnarrow-agent --features test-privileged,debug-trigger --test $t -- --ignored --test-threads=1${filter:+ $filter}"
 }
 
 cmd_exempt_check() {

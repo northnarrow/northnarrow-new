@@ -224,6 +224,15 @@ pub struct TcpConnectInfo {
 /// How many close-synthesised corr_ids to remember for late connects.
 const RECENT_SYNTH_CAP: usize = 256;
 
+/// Lot M11: how many ClientHello fingerprints read before their connect
+/// reached the tracker are kept for it ([`FlowTracker::attach_tls_pending`]).
+/// The connect pump feeds the tracker after its DNS barrier, the TLS pump
+/// attaches at once: a hello sent right after its connect is often read
+/// first. The window is the connect pump's lag (well under a second); a
+/// fingerprint past the bound goes, oldest first (its flow's rows carry
+/// none, as before the lot), so a flood cannot grow the stash.
+pub const EARLY_TLS_CAP: usize = 1024;
+
 #[derive(Debug, Clone)]
 pub struct TcpCloseInfo {
     pub end_ns: u64,
@@ -335,6 +344,12 @@ pub struct FlowTracker<H: DecisionHost> {
     /// pending connect existed yet; a connect arriving afterwards for
     /// one of these must not open a pending entry that never closes.
     recent_synth: VecDeque<CorrId>,
+    /// Lot M11: the fingerprints read before their connect, by corr_id,
+    /// and their order (oldest first), at most [`EARLY_TLS_CAP`]; the
+    /// connect ([`Self::on_tcp_connect_named`]) or a close-synthesised row
+    /// takes its own.
+    early_tls: HashMap<CorrId, TlsFingerprint>,
+    early_tls_order: VecDeque<CorrId>,
     evicted: LossCounter,
     /// Lab PR 246: woken when the connect pump announces connects
     /// ([`Self::announce`]); the drain's [`crate::net::drain`] close
@@ -368,6 +383,8 @@ impl<H: DecisionHost> FlowTracker<H> {
             weight: BTreeSet::new(),
             next_seq: 0,
             recent_synth: VecDeque::new(),
+            early_tls: HashMap::new(),
+            early_tls_order: VecDeque::new(),
             capacity,
             evicted: LossCounter::new(&PENDING_EVICTIONS),
             announced: Arc::new(H::FlowNotify::default()),
@@ -490,10 +507,12 @@ impl<H: DecisionHost> FlowTracker<H> {
             let old_pid = old.pid;
             self.unlink(old_pid, &key);
         }
+        // Lot M11: a ClientHello the TLS pump read first is this flow's.
+        let tls = self.take_early_tls(&key);
         self.pending.insert(
             key,
             PendingFlow {
-                tls: None,
+                tls,
                 hostname: hostname.clone(),
                 announced: false,
                 last_snapshot_ns: 0,
@@ -694,15 +713,51 @@ impl<H: DecisionHost> FlowTracker<H> {
 
     /// Lot 275: the ClientHello fingerprint of the pending flow `corr`; its
     /// snapshots and closed row carry it. `false` when no such flow is
-    /// pending (its close came first, or its connect predates the agent).
+    /// pending.
+    ///
+    /// Lot M11: a fingerprint whose connect has not reached the tracker yet
+    /// is kept for it (at most [`EARLY_TLS_CAP`]): the connect pump feeds
+    /// the tracker after its DNS barrier, the TLS pump at once, and a hello
+    /// read first was dropped — the closed row of a flow whose ClientHello
+    /// was parsed had no `ja3` (the nightly's flake of
+    /// `net_tls_client_hello_fingerprint_on_the_flow_row`, AlmaLinux 9 and
+    /// Ubuntu 24.04). Its connect, or the close-synthesised row when the
+    /// close comes first, takes it. A flow whose row is out already (a row
+    /// synthesised at its close) keeps nothing.
     pub fn attach_tls_pending(&mut self, corr: &CorrId, fp: TlsFingerprint) -> bool {
-        match self.pending.get_mut(corr) {
-            Some(p) => {
-                p.tls = Some(fp);
-                true
-            }
-            None => false,
+        if let Some(p) = self.pending.get_mut(corr) {
+            p.tls = Some(fp);
+            return true;
         }
+        if *corr != [0u8; 16] && !self.recent_synth.contains(corr) {
+            if self.early_tls.insert(*corr, fp).is_none() {
+                self.early_tls_order.push_back(*corr);
+            }
+            while self.early_tls.len() > EARLY_TLS_CAP {
+                match self.early_tls_order.pop_front() {
+                    Some(old) => {
+                        self.early_tls.remove(&old);
+                    }
+                    None => break,
+                }
+            }
+        }
+        false
+    }
+
+    /// Lot M11: the fingerprint kept for `corr`'s flow, taken.
+    fn take_early_tls(&mut self, corr: &CorrId) -> Option<TlsFingerprint> {
+        if self.early_tls.is_empty() {
+            return None;
+        }
+        let fp = self.early_tls.remove(corr)?;
+        self.early_tls_order.retain(|c| c != corr);
+        Some(fp)
+    }
+
+    /// Lot M11: how many fingerprints wait for their connect.
+    pub fn early_tls_len(&self) -> usize {
+        self.early_tls.len()
     }
 
     /// Close arrived with a kernel-side flow id but no pending connect:
@@ -735,6 +790,9 @@ impl<H: DecisionHost> FlowTracker<H> {
             self.recent_synth.pop_front();
         }
         self.recent_synth.push_back(info.corr_id);
+        // Lot M11: its ClientHello, read before the close (the drain waits
+        // for the TLS pump), when its connect never reached the tracker.
+        let tls_fingerprint = self.take_early_tls(&info.corr_id);
         let start_ns = match Self::corr_start_ns(&info.corr_id) {
             0 => info.end_ns,
             connect => connect.min(info.end_ns),
@@ -766,7 +824,7 @@ impl<H: DecisionHost> FlowTracker<H> {
             bytes_sent: info.bytes_sent,
             bytes_recv: info.bytes_recv,
             resolved_hostname: None,
-            tls_fingerprint: None,
+            tls_fingerprint,
             flow_id,
             close_reason: info.close_reason,
             phase: FlowPhase::Closed,
@@ -1076,6 +1134,206 @@ mod tests {
         assert_eq!(row.tls_fingerprint, Some(fp.clone()));
         // gone: nothing to attach to
         assert!(!t.attach_tls_pending(&corr, fp));
+    }
+
+    fn tls_fixture(sni: &str) -> TlsFingerprint {
+        TlsFingerprint {
+            ja3: "b".repeat(32),
+            ja3_raw: "771,4865,0-10-11,29,0".into(),
+            ja4: "t13d1516h2_8daaf6152771_02713d6af862".into(),
+            sni: Some(sni.into()),
+            alpn: vec![],
+        }
+    }
+
+    /// Lot M11 (the nightly of 29/11, AlmaLinux 9): the TLS pump read the
+    /// ClientHello before the connect pump fed the tracker (it waits for
+    /// the DNS pumps first) — the fingerprint was dropped and the closed
+    /// row of a flow whose hello was parsed had no `ja3`. It is kept for
+    /// the connect: on the flow's snapshots and its closed row.
+    #[test]
+    fn a_fingerprint_read_before_its_connect_is_the_flow_s() {
+        let mut t = FlowTracker::default();
+        const S: u64 = 1_000_000_000;
+        let corr = FlowTracker::corr_id(10 * S, 0xdef);
+        let fp = tls_fixture("early.example");
+        assert!(
+            !t.attach_tls_pending(&corr, fp.clone()),
+            "no flow pending yet"
+        );
+        assert_eq!(t.early_tls_len(), 1);
+        let row = t
+            .on_tcp_connect(&connect_fixture(
+                10 * S,
+                0xdef,
+                42,
+                v4(198, 51, 100, 8),
+                443,
+            ))
+            .expect("the connect row");
+        // the connect-time row stays what it was: no hello before a connect
+        assert_eq!(row.tls_fingerprint, None);
+        assert_eq!(t.early_tls_len(), 0, "taken by its connect");
+        let snap = t.due_snapshots(
+            100 * S,
+            &SnapshotPolicy {
+                interval_ns: S,
+                min_age_ns: S,
+                max_per_tick: 8,
+            },
+        );
+        assert_eq!(snap.flows[0].tls_fingerprint.as_ref(), Some(&fp));
+        let closed = t
+            .on_tcp_close(&close_fixture(200 * S, corr, 517, 0, 0))
+            .expect("closed");
+        assert_eq!(closed.tls_fingerprint, Some(fp));
+        // another flow's connect takes nothing
+        let other = FlowTracker::corr_id(11 * S, 0xdef);
+        t.on_tcp_connect(&connect_fixture(
+            11 * S,
+            0xdef,
+            42,
+            v4(198, 51, 100, 8),
+            443,
+        ));
+        let closed = t
+            .on_tcp_close(&close_fixture(201 * S, other, 1, 0, 0))
+            .expect("closed");
+        assert_eq!(closed.tls_fingerprint, None);
+    }
+
+    /// Lot M11: a flow whose close came before its connect (a row
+    /// synthesised at the close) carries the fingerprint read before both;
+    /// one read after that row is out is kept for nothing.
+    #[test]
+    fn a_close_first_flow_s_row_carries_its_early_fingerprint() {
+        let mut t = FlowTracker::default();
+        const S: u64 = 1_000_000_000;
+        let corr = FlowTracker::corr_id(10 * S, 0x5a5a);
+        let fp = tls_fixture("close-first.example");
+        assert!(!t.attach_tls_pending(&corr, fp.clone()));
+        let close = TcpCloseInfo {
+            dst_addr: v4(198, 51, 100, 9),
+            dst_port: 443,
+            pid: 42,
+            ..close_fixture(12 * S, corr, 517, 0, 0)
+        };
+        let row = t.on_tcp_close(&close).expect("synthesised");
+        assert_eq!(row.exe, None, "synthesised from the close");
+        assert_eq!(row.tls_fingerprint, Some(fp.clone()));
+        assert_eq!(t.early_tls_len(), 0);
+        // its late connect opens nothing, and a hello after the row keeps nothing
+        assert!(
+            t.on_tcp_connect(&connect_fixture(
+                10 * S,
+                0x5a5a,
+                42,
+                v4(198, 51, 100, 9),
+                443
+            ))
+            .is_none()
+        );
+        assert!(!t.attach_tls_pending(&corr, fp));
+        assert_eq!(t.early_tls_len(), 0);
+        // nor does a hello with no correlator (a connect the agent did not see)
+        assert!(!t.attach_tls_pending(&[0u8; 16], tls_fixture("none")));
+        assert_eq!(t.early_tls_len(), 0);
+    }
+
+    /// Lot M11: the early fingerprints are bounded, the oldest going first
+    /// (a flood of hellos with no connect cannot grow the stash); the same
+    /// flow's second hello replaces its first without a second place.
+    #[test]
+    fn the_early_fingerprints_are_bounded_oldest_first() {
+        let mut t = FlowTracker::default();
+        const S: u64 = 1_000_000_000;
+        let n = EARLY_TLS_CAP as u64 + 10;
+        for i in 0..n {
+            t.attach_tls_pending(&FlowTracker::corr_id(S + i, 0x1000), tls_fixture("flood"));
+        }
+        assert_eq!(t.early_tls_len(), EARLY_TLS_CAP);
+        // the last one's second hello: replaced, still one place
+        let last = FlowTracker::corr_id(S + n - 1, 0x1000);
+        t.attach_tls_pending(&last, tls_fixture("again"));
+        assert_eq!(t.early_tls_len(), EARLY_TLS_CAP);
+        assert_eq!(t.early_tls_order.len(), EARLY_TLS_CAP, "one place a flow");
+        // the first ten went
+        t.on_tcp_connect(&connect_fixture(S, 0x1000, 42, v4(198, 51, 100, 10), 443));
+        let first = t
+            .on_tcp_close(&close_fixture(
+                500 * S,
+                FlowTracker::corr_id(S, 0x1000),
+                1,
+                0,
+                0,
+            ))
+            .expect("closed");
+        assert_eq!(first.tls_fingerprint, None);
+        // the newest is there, replaced
+        t.on_tcp_connect(&connect_fixture(
+            S + n - 1,
+            0x1000,
+            42,
+            v4(198, 51, 100, 10),
+            443,
+        ));
+        let newest = t
+            .on_tcp_close(&close_fixture(501 * S, last, 1, 0, 0))
+            .expect("closed");
+        assert_eq!(
+            newest.tls_fingerprint.and_then(|f| f.sni),
+            Some("again".to_string())
+        );
+        // the oldest kept one goes at the next hello, the order intact
+        t.attach_tls_pending(&FlowTracker::corr_id(S + n, 0x1000), tls_fixture("next"));
+        t.attach_tls_pending(
+            &FlowTracker::corr_id(S + n + 1, 0x1000),
+            tls_fixture("next"),
+        );
+        assert_eq!(t.early_tls_len(), EARLY_TLS_CAP);
+        t.on_tcp_connect(&connect_fixture(
+            S + 10,
+            0x1000,
+            42,
+            v4(198, 51, 100, 10),
+            443,
+        ));
+        let gone = t
+            .on_tcp_close(&close_fixture(
+                502 * S,
+                FlowTracker::corr_id(S + 10, 0x1000),
+                1,
+                0,
+                0,
+            ))
+            .expect("closed");
+        assert_eq!(gone.tls_fingerprint, None, "the oldest kept one went first");
+        assert_eq!(t.early_tls_order.len(), t.early_tls_len());
+    }
+
+    /// Lot M11: a fingerprint its connect took leaves nothing behind — the
+    /// common case (each hello read first, then its connect) must not grow
+    /// the stash's order past what it holds.
+    #[test]
+    fn a_taken_early_fingerprint_leaves_nothing() {
+        let mut t = FlowTracker::default();
+        const S: u64 = 1_000_000_000;
+        for i in 0..(3 * EARLY_TLS_CAP as u64) {
+            let corr = FlowTracker::corr_id(S + i, 0x2000);
+            t.attach_tls_pending(&corr, tls_fixture("taken"));
+            t.on_tcp_connect(&connect_fixture(
+                S + i,
+                0x2000,
+                42,
+                v4(198, 51, 100, 11),
+                443,
+            ));
+            let row = t
+                .on_tcp_close(&close_fixture(S + i + 1, corr, 1, 0, 0))
+                .expect("closed");
+            assert!(row.tls_fingerprint.is_some());
+        }
+        assert_eq!((t.early_tls_len(), t.early_tls_order.len()), (0, 0));
     }
 
     /// N3 test #1 — same connect inputs MUST hash to the same
