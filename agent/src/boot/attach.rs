@@ -526,6 +526,10 @@ pub(crate) async fn load(
 /// What [`self_test`] measured.
 pub(crate) struct SelfTested {
     pub(crate) self_test: northnarrow_agent::boot::deny_selftest::SelfTestOutcome,
+    /// Lot 2.4b: the handover self-test's outcome (`run_handover`: its
+    /// target protected in this start's set only) — `None` without a
+    /// handover pending.
+    pub(crate) handover_test: Option<northnarrow_agent::boot::deny_selftest::SelfTestOutcome>,
     /// R11c (lab PR 264): the self-test's own denial, which the event loop
     /// takes (a process-wide slot until then).
     pub(crate) expected_denial: northnarrow_agent::boot::deny_selftest::ExpectedDenial,
@@ -549,6 +553,7 @@ pub(crate) fn self_test(
     bpf_lsm_state: &northnarrow_agent::boot::lsm::BpfLsm,
     detect_only: bool,
     anti_tamper: &northnarrow_agent::anti_tamper::AttachReport,
+    handover_pending: bool,
 ) -> Result<SelfTested> {
     // Lab PR 218 (external review AR-09 / G-12): one deny hook exercised
     // against the agent itself — an unprotected child signals it and must
@@ -614,6 +619,35 @@ pub(crate) fn self_test(
             northnarrow_agent::boot::degradation::report("move_guard_self_test", &detail);
         }
     }
+    // Lot 2.4b (after lab round r3): with a handover pending, the proof's
+    // own self-test — a target protected in this start's set only, which
+    // the predecessor's set lets be signalled: its refusal is this start's
+    let handover_test = handover_pending.then(|| {
+        let bpffs = std::path::Path::new(northnarrow_agent::anti_tamper::DEFAULT_BPFFS_ROOT);
+        let target = northnarrow_agent::boot::deny_selftest::handover_target();
+        let (outcome, armed) = match (&own_image, target) {
+            (Ok(exe), Some(target)) => northnarrow_agent::boot::deny_selftest::run_handover(
+                exe,
+                target,
+                &northnarrow_agent::boot::deny_selftest::PinnedMoveRoles(bpffs),
+            ),
+            (Err(e), _) => (
+                northnarrow_agent::boot::deny_selftest::SelfTestOutcome::Inconclusive(format!(
+                    "the agent's image cannot be named: {e}"
+                )),
+                northnarrow_agent::boot::deny_selftest::ExpectedDenial::default(),
+            ),
+            (_, None) => (
+                northnarrow_agent::boot::deny_selftest::SelfTestOutcome::Inconclusive(
+                    "no sleep binary for the handover self-test's target".to_string(),
+                ),
+                northnarrow_agent::boot::deny_selftest::ExpectedDenial::default(),
+            ),
+        };
+        expected_denial.also(&armed);
+        info!(outcome = %outcome.describe(), "anti-tamper handover: the handover self-test ran");
+        outcome
+    });
     let trust_inputs = {
         let deny = anti_tamper.deny.clone().unwrap_or_default();
         northnarrow_agent::boot::trust::TrustInputs {
@@ -627,6 +661,7 @@ pub(crate) fn self_test(
     boot.done(BootStep::DenySelfTest)?;
     Ok(SelfTested {
         self_test,
+        handover_test,
         expected_denial,
         trust_inputs,
     })
@@ -704,7 +739,7 @@ fn run_handover_release(
     let until = std::time::Instant::now() + HANDOVER_PROOF_WAIT;
     loop {
         drain.drain(&mut sign_one);
-        if expected.signal_refusal_seen() || std::time::Instant::now() >= until {
+        if expected.handover_refusal_seen() || std::time::Instant::now() >= until {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -998,7 +1033,7 @@ mod tests {
         let release = body("fn run_handover_release(");
         let release = &release[..release.find("\n}\n").unwrap()];
         let drained = at(release, "drain.drain(&mut sign_one);");
-        let waited = at(release, "expected.signal_refusal_seen()");
+        let waited = at(release, "expected.handover_refusal_seen()");
         let proof = at(release, "deny_selftest::handover_proof(");
         assert!(drained < waited && waited < proof);
         // the predecessor's window renewed until the proof, no longer
@@ -1025,11 +1060,20 @@ mod tests {
         let boot = boot_src();
         let spawn = at(boot, "attach::spawn_handover_release(");
         assert!(spawn < at(boot, "crate::run_loop::run("));
+        // lot 2.4b (after lab round r3): the proof is the handover self-test's
+        // (a target protected in this start's set only), never the ordinary
+        // self-test's (the agent, protected by the predecessor's set too)
         assert!(
             at(
                 boot,
-                "let handover_self_test = handover.as_ref().map(|_| self_test.clone());"
+                "let handover_self_test = handover.as_ref().and(handover_test);"
             ) < spawn
         );
+        assert!(!boot.contains("handover.as_ref().map(|_| self_test.clone())"));
+        let st = body("pub(crate) fn self_test(");
+        let ran = at(st, "let handover_test = handover_pending.then(|| {");
+        let run = at(st, "deny_selftest::run_handover(");
+        let armed = at(st, "expected_denial.also(&armed);");
+        assert!(ran < run && run < armed);
     }
 }

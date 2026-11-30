@@ -3104,6 +3104,9 @@ handover_start_agent() {
                 return 0 ;;
             kept\ *)
                 HANDOVER_FAILURE="the new agent kept the old set enforcing: ${st#kept }"
+                # it exits on its own once its refusal is signed and its own
+                # pins are dropped: the rollback waits for that exit
+                handover_wait_exit
                 return 1 ;;
             alone\ *)
                 echo "$NN_SELF: the new agent did not take the old set (${st#alone }): it enforces alone on its own set"
@@ -3151,6 +3154,24 @@ handover_drop_leftover() {
     fi
     return 0
 }
+# Lot 2.4b (lab round r3): a new agent that said `kept` exits on its own
+# (exit 78, its own pins dropped) a moment later — the rollback waited for
+# nothing, found it still active, took the path of a new agent that runs
+# (its window: refused, the socket gone with it) and left the host with the
+# old set partial and both units down. 0 once the unit is not active, 1
+# past HANDOVER_EXIT_WAIT.
+HANDOVER_EXIT_WAIT=${HANDOVER_EXIT_WAIT:-30}
+handover_wait_exit() {
+    local j
+    for ((j = 0; j < HANDOVER_EXIT_WAIT * 2; j++)); do
+        case $(systemctl is-active northnarrow-agent.service 2>/dev/null) in
+            active|activating|deactivating|reloading) sleep 0.5 ;;
+            *) return 0 ;;
+        esac
+    done
+    echo "$NN_SELF: the new agent did not exit within ${HANDOVER_EXIT_WAIT}s of its refusal" >&2
+    return 1
+}
 # The rollback of a handover the new agent did not complete: it exited
 # without its proof (its own pins dropped), the old set still in
 # $(handover_dir). Its empty root goes (best effort: the restored agent
@@ -3159,9 +3180,16 @@ handover_drop_leftover() {
 # Non-zero when the new agent still runs: its own window takes it down
 # (txn_take_down_new).
 handover_take_down() {
-    if systemctl is-active --quiet northnarrow-agent.service || [[ ! -d "$(handover_dir)" ]]; then
+    local st
+    [[ -d "$(handover_dir)" ]] || return 1
+    st=$(head -n 1 -- "$HANDOVER_STATE" 2>/dev/null) || st=""
+    # a refusal said: its exit follows (never the window of an agent that
+    # is going)
+    [[ $st == kept\ * ]] && handover_wait_exit
+    if systemctl is-active --quiet northnarrow-agent.service; then
         return 1
     fi
+    # its exit 78 leaves the unit failed: `systemctl --failed` stays empty
     systemctl reset-failed northnarrow-agent.service 2>/dev/null || true
     rm_pin_root
     echo "$NN_SELF: the new agent kept the old set in $(handover_dir): the restored agent adopts it again"

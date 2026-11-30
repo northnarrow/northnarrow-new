@@ -60,6 +60,13 @@ pub(crate) struct Cli {
     )]
     pub(crate) move_guard_self_test: Option<Vec<String>>,
 
+    // Lot 2.4b.
+    /// Internal: the handover self-test's signaller — send one SIGURG to
+    /// PID (a target protected in the new set only), exit with what kill(2)
+    /// said.
+    #[arg(long = "handover-self-test", hide = true, value_name = "PID")]
+    pub(crate) handover_self_test: Option<String>,
+
     // Multi-kernel level 2.
     /// Check this agent's compatibility with a kernel, and exit: resolve
     /// every kernel structure field and value the agent's kernel programs

@@ -152,6 +152,11 @@ pub fn main() -> Result<()> {
     if cli.deny_self_test {
         std::process::exit(northnarrow_agent::boot::deny_selftest::run_child());
     }
+    if let Some(pid) = &cli.handover_self_test {
+        std::process::exit(northnarrow_agent::boot::deny_selftest::run_handover_child(
+            pid,
+        ));
+    }
     if cli.move_guard_self_test_target {
         std::process::exit(northnarrow_agent::boot::deny_selftest::run_move_target());
     }
@@ -382,6 +387,7 @@ async fn run(
     let resolved_for_beat = Arc::clone(&resolved);
     let attach::SelfTested {
         self_test,
+        handover_test,
         expected_denial,
         trust_inputs,
     } = attach::self_test(
@@ -392,9 +398,11 @@ async fn run(
         &bpf_lsm_state,
         detect_only,
         &anti_tamper,
+        handover.is_some(),
     )?;
-    // Lot 2.4b: the self-test's outcome, for an upgrade's handover proof
-    let handover_self_test = handover.as_ref().map(|_| self_test.clone());
+    // Lot 2.4b: the handover self-test's outcome (its target protected in
+    // this start's set only), for an upgrade's handover proof
+    let handover_self_test = handover.as_ref().and(handover_test);
     let evidence::Attested {
         chain_anchor,
         audit_log,

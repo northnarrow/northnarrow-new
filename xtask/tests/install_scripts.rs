@@ -8885,6 +8885,60 @@ fn handover_run(dir: &Path, prelude: &str, cmd: &str) -> (i32, String, String) {
     )
 }
 
+/// Named test (lot 2.4b, lab round r3: ROLLBACK INCOMPLETE): a new agent
+/// that said `kept` exits on its own a moment later (exit 78, its own pins
+/// dropped). The rollback waits for that exit — the unit `activating`,
+/// then `active`, then `failed` — and takes the handover's path: the unit's
+/// failure reset (`systemctl --failed` empty), its root gone, the old set
+/// adopted again by the restored agent; never the window of an agent that
+/// is going (`txn_take_down_new`: its socket refused). The state read
+/// alone, an agent that never exits still takes its own window's path.
+#[test]
+fn a_refused_handover_s_rollback_waits_for_the_new_agent_s_exit() {
+    let dir = handover_case("handover-kept-exit", 0);
+    fs::create_dir_all(dir.join("bpf/northnarrow-handover")).unwrap();
+    fs::write(dir.join("handover.state"), "kept 7 no proof\n").unwrap();
+    // `is-active`: activating, active, active, then failed (exit 3)
+    let going = "HANDOVER_EXIT_WAIT=5\n\
+        systemctl() { case \"$1\" in is-active) n=$(cat \"$T/n\" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > \"$T/n\"; \
+        case $n in 1) w=activating ;; 2|3) w=active ;; *) w=failed ;; esac; \
+        [ \"$2\" = --quiet ] || echo $w; [ $w = failed ] && return 3; return 0 ;; \
+        *) echo \"systemctl $*\" >> \"$T/calls\" ;; esac; }";
+    let (_, out, err) = handover_run(&dir, going, "handover_take_down; echo rc=$?");
+    assert!(
+        out.contains("rc=0") && out.contains("adopts it again"),
+        "{out}{err}"
+    );
+    let calls = fs::read_to_string(dir.join("calls")).unwrap();
+    assert!(
+        calls.contains("systemctl reset-failed northnarrow-agent.service"),
+        "{calls}"
+    );
+    assert!(calls.contains("rm_pin_root"), "{calls}");
+    assert!(
+        fs::read_to_string(dir.join("n"))
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap()
+            >= 4
+    );
+    // the wait in handover_start_agent's `kept` too, before its failure
+    let start = block("deploy/install.sh", "upgrade_handover");
+    let sa = &start[start.find("handover_start_agent() {").unwrap()..];
+    let kept = &sa[sa.find("kept\\ *)").unwrap()..];
+    let kept = &kept[..kept.find(";;").unwrap()];
+    assert!(kept.contains("handover_wait_exit"), "{kept}");
+    // an agent that never exits: its own window's path (rc 1), said
+    let dir = handover_case("handover-kept-stuck", 0);
+    fs::create_dir_all(dir.join("bpf/northnarrow-handover")).unwrap();
+    fs::write(dir.join("handover.state"), "kept 7 no proof\n").unwrap();
+    let stuck = "HANDOVER_EXIT_WAIT=1\nsystemctl() { [ \"$1\" = is-active ] && { [ \"$2\" = --quiet ] || echo active; return 0; }; }";
+    let (_, out, err) = handover_run(&dir, stuck, "handover_take_down; echo rc=$?");
+    assert!(out.contains("rc=1"), "{out}{err}");
+    assert!(err.contains("did not exit within 1s"), "{err}");
+}
+
 /// A case for the handover: the installed role binaries, the tree's, a
 /// stub nn-admin answering `rc` (and its words).
 fn handover_case(name: &str, admin_rc: i32) -> PathBuf {
