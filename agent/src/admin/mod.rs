@@ -334,6 +334,11 @@ pub struct AdminHandles {
     /// Lot 341: today's records by severity and the suppressed responses
     /// (`None`: no detection store).
     pub records_today: Option<RecordsTodaySource>,
+    /// Lot 2.4b (lab round 4, H1): the state directory's dance (its
+    /// `chattr +i` lifted for one write, serialized with the rotating
+    /// logs'), for the handover manifest an upgrade's stop writes there
+    /// (`None`: no dance — tests, a start without the protected inodes).
+    pub state_dir: Option<Arc<dyn crate::chainlog::ProtectionManager>>,
 }
 
 /// Lot 341: where the status reads today's records.

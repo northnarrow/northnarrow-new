@@ -169,10 +169,16 @@ impl Manifest {
 
 /// Lot 2.4b (the old agent, before its controlled stop with successors
 /// registered): the set pinned at `root`, signed and written to `path`
-/// (replaced atomically, root's only), its handed-over rings pinned there
-/// first ([`pin_rings`]). The manifest written, or why not — then the stop
-/// is refused: no handover without it.
-pub fn write_for_stop(root: &Path, generation: u64, path: &Path) -> Result<Manifest, String> {
+/// (replaced atomically, root's only, inside the state directory's dance
+/// `dir`: [`write_manifest`]), its handed-over rings pinned there first
+/// ([`pin_rings`]). The manifest written, or why not — then the stop is
+/// refused: no handover without it.
+pub fn write_for_stop(
+    root: &Path,
+    generation: u64,
+    path: &Path,
+    dir: &dyn crate::chainlog::ProtectionManager,
+) -> Result<Manifest, String> {
     let signer = SIGNER
         .get()
         .ok_or("the agent's key is not held by this start: no manifest can be signed")?;
@@ -187,9 +193,50 @@ pub fn write_for_stop(root: &Path, generation: u64, path: &Path) -> Result<Manif
         pins,
     };
     let text = m.signed_with(signer.as_ref())?;
-    antitamper_bpf::atomic_file::replace(path, text.as_bytes(), 0o600)
-        .map_err(|e| format!("writing {}: {e}", path.display()))?;
+    write_manifest(path, &text, dir)?;
     Ok(m)
+}
+
+/// Lot 2.4b (lab round 4, H1: every first upgrade of an agent's process
+/// was refused, "writing /var/lib/northnarrow/handover.manifest: Operation
+/// not permitted"): the manifest `text` written at `path`, replaced
+/// atomically, root's only — inside `dir`'s dance. The state directory is
+/// `chattr +i` from each start on, and `+i` refuses a new entry (the
+/// temporary file, the rename over the name) to everyone, the agent
+/// included: a plain write passed only after a rolled-back upgrade, whose
+/// restore lifts the flag for good while the agent keeps running.
+pub fn write_manifest(
+    path: &Path,
+    text: &str,
+    dir: &dyn crate::chainlog::ProtectionManager,
+) -> Result<(), String> {
+    dir.with_mutable_dir(&mut || {
+        antitamper_bpf::atomic_file::replace(path, text.as_bytes(), 0o600)
+            .map_err(anyhow::Error::from)
+    })
+    .map_err(|e| format!("writing {}: {e:#}", path.display()))
+}
+
+/// Lot 2.4b (lab round 4, H1): the manifest at `path` removed — inside
+/// `dir`'s dance, as [`write_manifest`] writes it (`+i` refuses the unlink
+/// too: a released or refused handover left its manifest behind, and the
+/// next upgrade's rename over it was refused). True when one was there.
+pub fn remove_manifest(
+    path: &Path,
+    dir: &dyn crate::chainlog::ProtectionManager,
+) -> Result<bool, String> {
+    match antitamper_bpf::kernel_roots::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+    dir.with_mutable_dir(&mut || match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    })
+    .map(|()| true)
+    .map_err(|e| format!("removing {}: {e:#}", path.display()))
 }
 
 /// Lot 2.4b (the new agent): the manifest at `path`, read without
@@ -1145,9 +1192,90 @@ mod tests {
     #[test]
     fn no_manifest_without_the_agent_s_key() {
         let dir = std::env::temp_dir().join(format!("nn-handover-m-{}", std::process::id()));
-        let e = write_for_stop(&dir, 1, &dir.join("m")).unwrap_err();
+        let e =
+            write_for_stop(&dir, 1, &dir.join("m"), &crate::chainlog::NoProtection).unwrap_err();
         assert!(e.contains("key is not held"), "{e}");
         assert!(!dir.join("m").exists());
+    }
+
+    /// A state directory that takes no new entry outside the dance: mode
+    /// 0500, opened to 0700 for the dance only (`chattr +i`'s shape for a
+    /// process without CAP_DAC_OVERRIDE), as `combat::reconcile`'s tests.
+    struct ClosedDir {
+        dir: std::path::PathBuf,
+        dances: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ClosedDir {
+        fn new(dir: &Path) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            Self {
+                dir: dir.to_path_buf(),
+                dances: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+        fn dances(&self) -> usize {
+            self.dances.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl crate::chainlog::ProtectionManager for ClosedDir {
+        fn with_mutable_dir(
+            &self,
+            f: &mut dyn FnMut() -> anyhow::Result<()>,
+        ) -> anyhow::Result<()> {
+            use std::os::unix::fs::PermissionsExt;
+            self.dances
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700))?;
+            let r = f();
+            std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o500))?;
+            r
+        }
+        fn register_active(&self, _path: &Path) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Named test (lot 2.4b, lab round 4, H1: an agent's first upgrade was
+    /// refused at its stop, "writing /var/lib/northnarrow/handover.manifest:
+    /// Operation not permitted" — the state directory is `chattr +i` from
+    /// each start on; only a rolled-back upgrade's restore had lifted it):
+    /// in a directory that takes no new entry, the manifest is written and
+    /// removed inside the state directory's dance, once each, and replaced
+    /// over an existing one (a released handover's) the same way.
+    #[test]
+    fn the_manifest_is_written_and_removed_inside_the_state_dir_s_dance() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root writes into a 0500 directory");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("handover.manifest");
+        let closed = ClosedDir::new(dir.path());
+        // a plain write is what the closed directory refuses
+        let plain = antitamper_bpf::atomic_file::replace(&p, b"x", 0o600).unwrap_err();
+        assert_eq!(plain.kind(), std::io::ErrorKind::PermissionDenied);
+        write_manifest(&p, "one\n", &closed).expect("written inside the dance");
+        assert_eq!(closed.dances(), 1);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "one\n");
+        write_manifest(&p, "two\n", &closed).expect("replaced inside the dance");
+        assert_eq!(closed.dances(), 2);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "two\n");
+        assert!(
+            std::fs::remove_file(&p).is_err(),
+            "a plain unlink is refused"
+        );
+        assert_eq!(remove_manifest(&p, &closed), Ok(true));
+        assert_eq!(closed.dances(), 3);
+        assert!(!p.exists());
+        // none there: no dance, nothing to say
+        assert_eq!(remove_manifest(&p, &closed), Ok(false));
+        assert_eq!(closed.dances(), 3);
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     /// Named test (lot 2.4b, B4): the state the installer waits on, line

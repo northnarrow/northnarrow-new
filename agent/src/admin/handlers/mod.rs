@@ -284,6 +284,10 @@ pub(super) fn dispatch(
                 (client.pid, client.peer_pidfd.as_deref()),
                 marker_path,
                 shutdown_signal,
+                handles
+                    .state_dir
+                    .as_deref()
+                    .unwrap_or(&crate::chainlog::NoProtection),
             ))
         }
         AdminMessage::WindowLeaseRequest(req) => {

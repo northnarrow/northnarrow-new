@@ -511,6 +511,55 @@ const STATICS: &[Kept] = &[
          F9): the sensor, the quarantine and the policy each ensure it, once per object",
     ),
     kept(
+        "antitamper-bpf/src/lib.rs",
+        "SET_ROOT",
+        Kernel,
+        "lot 2.4b: the pin root this boot pins its set of LSM programs in (one boot per process, \
+         set once by the attach): not set, a test's or a tool's attach lives with its process",
+    ),
+    kept(
+        "crates/nn-linux/src/anti_tamper/handover.rs",
+        "SIGNER",
+        Process,
+        "lot 2.4b: the agent's own key (a trait object that only signs), for the one handover \
+         manifest its controlled stop signs; one key per process",
+    ),
+    kept(
+        "crates/nn-linux/src/anti_tamper/handover.rs",
+        "RING_FDS",
+        Kernel,
+        "lot 2.4b: the descriptors of the one eBPF object's rings an upgrade hands over, \
+         duplicated at the load (a handle taken again by id at the stop was refused on 5.15/6.8)",
+    ),
+    kept(
+        "crates/nn-linux/src/anti_tamper/handover.rs",
+        "ADOPTED",
+        Kernel,
+        "lot 2.4b: the predecessor's pins this boot adopted (one handover per boot), which the \
+         census reports as the predecessor's until they are released",
+    ),
+    kept(
+        "crates/nn-linux/src/anti_tamper/successor.rs",
+        "MAP",
+        Kernel,
+        "lot 2.4b: the one eBPF object's pinned map of an upgrade's successor inodes, written \
+         by the admin verb and cleared by the one-second ticker",
+    ),
+    kept(
+        "crates/nn-linux/src/anti_tamper/successor.rs",
+        "STAGED",
+        Kernel,
+        "lot 2.4b: what that map holds (the window's generation, the successors), the stop's \
+         and the ticker's view of it: one map per process",
+    ),
+    kept(
+        "crates/nn-linux/src/anti_tamper/successor.rs",
+        "REFUSALS",
+        Telemetry,
+        "lot 2.4b: the budget of the successors' signed refusals, one per process (a flood of \
+         refused requests is counted, not signed one by one)",
+    ),
+    kept(
         "crates/nn-linux/src/anti_tamper/filesystem.rs",
         "BOOT_KEYS",
         Kernel,
@@ -1133,6 +1182,16 @@ const START_CALLS: &[(&str, &str)] = &[
         "filesystem::withdraw_enablement_links",
         "lot 2.3a: a refused start withdraws the enablement links it registered in the pinned \
          PROTECTED_INODES (its one start's), before its own pid leaves PROTECTED_PIDS",
+    ),
+    (
+        "handover::install_signer",
+        "lot 2.4b: the agent's key handed once to the handover manifest's signer (a trait \
+         object that only signs), the controlled stop's, deep in the admin verb",
+    ),
+    (
+        "successor::retain_window",
+        "lot 2.4b: the one-second ticker drops an upgrade's successors once the window they \
+         were named in is no longer the one open (the map is the one eBPF object's)",
     ),
     (
         "loop_progress::start",

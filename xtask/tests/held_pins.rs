@@ -269,9 +269,91 @@ fn the_handover_manifest_is_written_before_the_stand_down() {
     let refusal = &w[stand_down..];
     let refusal = &refusal[..refusal.find("return refused(ov, what, why);").unwrap()];
     assert!(
-        refusal.contains("std::fs::remove_file(nn_linux::anti_tamper::handover::MANIFEST_PATH)"),
+        refusal.contains("remove_manifest(state_dir);"),
         "a refused stop leaves its manifest"
     );
+}
+
+/// Named test (lot 2.4b, lab round 4, H1: every first upgrade of an agent's
+/// process was refused at its stop, "writing /var/lib/northnarrow/
+/// handover.manifest: Operation not permitted" — the state directory is
+/// `chattr +i` from each start on, and only a rolled-back upgrade's restore
+/// had lifted it): the manifest is written and removed only inside the
+/// state directory's dance — `write_manifest` and `remove_manifest` hold
+/// `with_mutable_dir`, the stop's write and every removal go through them
+/// with the start's dance, and no plain file call names the manifest.
+#[test]
+fn the_handover_manifest_changes_only_inside_the_state_dir_s_dance() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let code = |rel: &str| {
+        std::fs::read_to_string(root.join(rel))
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let body = |c: &str, f: &str| {
+        let b = &c[c.find(f).unwrap_or_else(|| panic!("no `{f}`"))..];
+        b[..b.find("\n}\n").unwrap()].to_string()
+    };
+    let ho = code("crates/nn-linux/src/anti_tamper/handover.rs");
+    let ho = &ho[..ho.find("#[cfg(test)]").unwrap()];
+    for f in ["pub fn write_manifest(", "pub fn remove_manifest("] {
+        assert!(
+            body(ho, f).contains("dir.with_mutable_dir(&mut ||"),
+            "{f} outside the dance"
+        );
+    }
+    // the manifest's write, and the state's (`/run/northnarrow`, no `+i`)
+    assert_eq!(
+        ho.matches("atomic_file::replace(").count(),
+        2,
+        "a second write of the manifest"
+    );
+    assert!(body(ho, "pub fn write_manifest(").contains("atomic_file::replace("));
+    assert!(body(ho, "pub fn write_state(").contains("atomic_file::replace("));
+    assert!(body(ho, "pub fn write_for_stop(").contains("write_manifest(path, &text, dir)?;"));
+    // the callers: the stop's handler with the start's dance (the admin
+    // handles'), the start's finished-manifest removal and the release
+    let mods = code("agent/src/admin/handlers/mod.rs");
+    assert!(
+        mods.contains(".state_dir\n                    .as_deref()"),
+        "the stop's dance"
+    );
+    let boot = code("agent/src/boot/mod.rs");
+    assert!(
+        boot.contains("state_dir: state_protection"),
+        "the admin handles' dance"
+    );
+    let attach = code("agent/src/boot/attach.rs");
+    assert!(body(&attach, "fn run_handover_release(").contains("ho::remove_manifest("));
+    assert!(
+        body(&attach, "pub(crate) fn remove_finished_manifest(").contains("ho::remove_manifest(")
+    );
+    // no plain file call names the manifest anywhere in the agent's code
+    for rel in [
+        "agent/src/admin/handlers/window.rs",
+        "agent/src/boot/attach.rs",
+        "agent/src/boot/mod.rs",
+        "crates/nn-linux/src/anti_tamper/handover.rs",
+    ] {
+        let c = code(rel);
+        for l in c.lines() {
+            let plain = [
+                "remove_file(",
+                "fs::write(",
+                "File::create(",
+                "atomic_file::replace(",
+            ]
+            .iter()
+            .any(|f| l.contains(f));
+            assert!(
+                !(plain && (l.contains("MANIFEST_PATH") || l.contains("manifest_path"))),
+                "{rel}: a plain file call on the manifest: {l}"
+            );
+        }
+    }
 }
 
 /// Lot 2.4b (the coordinator's decision, the unpinned links): the places an

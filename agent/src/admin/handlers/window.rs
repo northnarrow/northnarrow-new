@@ -34,6 +34,15 @@ fn refused(ov: &TrustedInstallerOverride, what: &str, why: String) -> WindowRepl
     WindowReply::new(AdminResult::ActionFailed, 0, &why)
 }
 
+/// Lot 2.4b: the manifest of a stop that did not happen removed (inside the
+/// state directory's dance: `+i` refuses a plain unlink); a failure said.
+fn remove_manifest(state_dir: &dyn crate::chainlog::ProtectionManager) {
+    let path = Path::new(nn_linux::anti_tamper::handover::MANIFEST_PATH);
+    if let Err(e) = nn_linux::anti_tamper::handover::remove_manifest(path, state_dir) {
+        warn!(error = %e, "the handover manifest of a refused stop not removed");
+    }
+}
+
 /// Lot 2.3b (D1): the controlled stop or restart asked by `requester` (the
 /// socket's peer). A member of the window `req.generation` gets it: the
 /// record naming it is signed, then — for a stop — the watchdog's
@@ -47,6 +56,7 @@ pub(in crate::admin) fn dispatch_window_control(
     (requester, peer): (u32, Option<&std::os::fd::OwnedFd>),
     marker_path: &Path,
     shutdown_signal: Option<&ShutdownSignal>,
+    state_dir: &dyn crate::chainlog::ProtectionManager,
 ) -> WindowReply {
     let Some(ov) = installer_override else {
         return WindowReply::new(AdminResult::UnknownOperation, 0, "");
@@ -93,6 +103,7 @@ pub(in crate::admin) fn dispatch_window_control(
                     root,
                     req.generation,
                     Path::new(nn_linux::anti_tamper::handover::MANIFEST_PATH),
+                    state_dir,
                 )
             });
         match written {
@@ -105,7 +116,7 @@ pub(in crate::admin) fn dispatch_window_control(
         Err(why) => {
             // no stop, no handover: the manifest written for it goes
             if handover.is_some() {
-                let _ = std::fs::remove_file(nn_linux::anti_tamper::handover::MANIFEST_PATH);
+                remove_manifest(state_dir);
             }
             return refused(ov, what, why);
         }
@@ -120,7 +131,7 @@ pub(in crate::admin) fn dispatch_window_control(
         if let Err(why) = written {
             ov.withdraw_controlled_stop();
             if handover.is_some() {
-                let _ = std::fs::remove_file(nn_linux::anti_tamper::handover::MANIFEST_PATH);
+                remove_manifest(state_dir);
             }
             return refused(ov, what, why);
         }

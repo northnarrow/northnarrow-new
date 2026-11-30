@@ -676,6 +676,10 @@ async fn run(
                 Arc::new(move || sink.records_today())
                     as northnarrow_agent::admin_socket::RecordsTodaySource
             }),
+            // lot 2.4b: the handover manifest's writes, inside the dance
+            state_dir: state_protection
+                .clone()
+                .map(|p| p as Arc<dyn northnarrow_agent::chainlog::ProtectionManager>),
         },
         armed_for_admin,
     );
@@ -783,6 +787,11 @@ async fn run(
     // Armed, the start beat written (or the heartbeat off, said): the admin
     // socket is bound now — every admin row follows the run's start rows.
     let _ = admin_armed.send(true);
+    // Lot 2.4b (lab round 4, H1): no handover and no leftover — a manifest
+    // there is a finished upgrade's, removed inside the state dir's dance
+    if handover.is_none() && leftover.is_none() {
+        attach::remove_finished_manifest(state_protection.as_deref().map(|p| p as _));
+    }
     // Lot 2.4b: a handover directory this start did not take — signed, the
     // installer told (`alone`): this start enforces on its own set
     attach::note_handover_leftover(leftover, &audit_log);
@@ -796,6 +805,9 @@ async fn run(
             outcome,
             expected_denial.clone(),
             audit_log.clone(),
+            state_protection
+                .clone()
+                .map(|p| p as std::sync::Arc<dyn northnarrow_agent::chainlog::ProtectionManager>),
         );
     }
     let stopped = crate::run_loop::run(

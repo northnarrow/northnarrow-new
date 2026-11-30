@@ -97,13 +97,10 @@ fn adopt_handover(
     let Some(dir) = antitamper_bpf::handover_dir(root) else {
         return (None, None);
     };
+    // no handover directory: a manifest there is a finished or rolled-back
+    // upgrade's — removed once the state directory's dance is held
+    // ([`remove_finished_manifest`])
     if !antitamper_bpf::kernel_roots::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-        if manifest_path.exists() {
-            let _ = std::fs::remove_file(manifest_path);
-            info!(
-                "anti-tamper handover: a manifest without a handover directory removed (a finished or rolled-back upgrade)"
-            );
-        }
         return (None, None);
     }
     let state = ho::read_state(std::path::Path::new(ho::STATE_PATH));
@@ -154,6 +151,31 @@ fn adopt_handover(
         }),
         None,
     )
+}
+
+/// Lot 2.4b (lab round 4, H1): no handover taken and no leftover — a
+/// manifest in the state directory is a finished or rolled-back upgrade's,
+/// removed inside the state directory's dance (`state_dir`; `+i` refuses a
+/// plain unlink: the start's own removal was refused, and the next
+/// upgrade's rename over the stale manifest with it). No dance (a start
+/// without the protected inodes): a plain removal, which `+i` may refuse.
+pub(crate) fn remove_finished_manifest(
+    state_dir: Option<&dyn northnarrow_agent::chainlog::ProtectionManager>,
+) {
+    use northnarrow_agent::anti_tamper::handover as ho;
+    let path = std::path::Path::new(ho::MANIFEST_PATH);
+    match ho::remove_manifest(
+        path,
+        state_dir.unwrap_or(&northnarrow_agent::chainlog::NoProtection),
+    ) {
+        Ok(true) => info!(
+            "anti-tamper handover: a manifest without a handover directory removed (a finished or rolled-back upgrade)"
+        ),
+        Ok(false) => {}
+        Err(e) => {
+            warn!(error = %e, "anti-tamper handover: a finished upgrade's manifest not removed")
+        }
+    }
 }
 
 /// Lot 2.4b (the coordinator's rule): a handover directory this start did
@@ -687,6 +709,7 @@ pub(crate) fn spawn_handover_release(
     self_test: northnarrow_agent::boot::deny_selftest::SelfTestOutcome,
     expected: northnarrow_agent::boot::deny_selftest::ExpectedDenial,
     audit_log: super::evidence::AuditHandle,
+    state_dir: Option<std::sync::Arc<dyn northnarrow_agent::chainlog::ProtectionManager>>,
 ) {
     let Some(pending) = pending else {
         return;
@@ -695,7 +718,11 @@ pub(crate) fn spawn_handover_release(
     let spawned = std::thread::Builder::new()
         .name("nn-handover".into())
         .spawn(move || {
-            let code = run_handover_release(pending, &deny, &self_test, &expected, &audit_log);
+            let state_dir = state_dir
+                .as_deref()
+                .unwrap_or(&northnarrow_agent::chainlog::NoProtection);
+            let code =
+                run_handover_release(pending, &deny, &self_test, &expected, &audit_log, state_dir);
             if let Some(code) = code {
                 // the start refused after its attach: the refusal's exit
                 refusal::exit_refused(code);
@@ -713,6 +740,7 @@ fn run_handover_release(
     self_test: &northnarrow_agent::boot::deny_selftest::SelfTestOutcome,
     expected: &northnarrow_agent::boot::deny_selftest::ExpectedDenial,
     audit_log: &super::evidence::AuditHandle,
+    state_dir: &dyn northnarrow_agent::chainlog::ProtectionManager,
 ) -> Option<i32> {
     use northnarrow_agent::anti_tamper::handover as ho;
     let PendingHandover {
@@ -787,7 +815,10 @@ fn run_handover_release(
             let count = drain.count;
             drop(drain);
             ho::forget_adopted();
-            let _ = std::fs::remove_file(ho::MANIFEST_PATH);
+            if let Err(e) = ho::remove_manifest(std::path::Path::new(ho::MANIFEST_PATH), state_dir)
+            {
+                warn!(error = %e, "anti-tamper handover: the released set's manifest not removed");
+            }
             let mut fields =
                 ho::outcome_fields(&manifest, span, Ok(&released), &count, &foreign, &missing);
             fields["window_renewals"] = renewals.fields();
