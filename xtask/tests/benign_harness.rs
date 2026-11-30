@@ -127,7 +127,11 @@ fn every_benign_scenario_refuses_a_host_that_is_not_a_lab_guest() {
             }
             let out = cmd.output().unwrap();
             assert_eq!(out.status.code(), Some(2), "{s} {opt_in:?}: {}", text(&out));
-            assert!(text(&out).contains("refusing to run"), "{s}: {}", text(&out));
+            assert!(
+                text(&out).contains("refusing to run"),
+                "{s}: {}",
+                text(&out)
+            );
             assert!(
                 !calls.exists(),
                 "{s} {opt_in:?}: ran {:?}",
@@ -171,10 +175,16 @@ fn every_benign_scenario_is_run_expected_and_documented() {
     };
     let mut ran: BTreeSet<String> = list("WORKLOADS").into_iter().collect();
     ran.extend(list("FAULTS"));
-    assert!(run.contains("list+=($WORKLOADS $FAULTS bench)"), "run.sh all");
+    assert!(
+        run.contains("list+=($WORKLOADS $FAULTS bench)"),
+        "run.sh all"
+    );
     ran.insert("bench".to_string());
     for s in ["f-upgrade-n2", "f-reboot-upgrade"] {
-        assert!(host.contains(&format!("deploy/lab/benign/{s}.sh")), "host-run.sh runs {s}");
+        assert!(
+            host.contains(&format!("deploy/lab/benign/{s}.sh")),
+            "host-run.sh runs {s}"
+        );
         ran.insert(s.to_string());
     }
     assert_eq!(ran, want, "the runner and the host driver");
