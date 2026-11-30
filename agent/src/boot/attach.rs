@@ -691,7 +691,79 @@ pub(crate) fn self_test(
 
 /// Lot 2.4b: how long the release waits for the self-test's refusal read
 /// from this start's own ring (the event loop takes it): past it, no proof.
-pub(crate) const HANDOVER_PROOF_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Lab round r7 (alma9 under load): 15 s and one probe lost the refusal
+/// once (the upgrade rolled back) — 30 s now, the self-test made again
+/// every `deny_selftest::HANDOVER_PROBE_EVERY` while it is unread
+/// (`deny_selftest::HANDOVER_REPROBES` more at most).
+pub(crate) const HANDOVER_PROOF_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Lot 2.4b: what the release thread says when the proof is late or
+/// missing — the tamper queue's drops and decisions and the denials'
+/// kernel ring's drops since it started waiting (a refusal lost, or the
+/// event loop behind): the next failure is attributable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProofLosses {
+    pub(crate) p0_dropped: u64,
+    pub(crate) p0_decided: u64,
+    pub(crate) ring_dropped: u64,
+}
+
+impl ProofLosses {
+    pub(crate) fn now(bus: Option<&nn_linux::sensors::bus::BusStats>) -> ProofLosses {
+        let (p0_dropped, p0_decided) = bus
+            .and_then(|b| {
+                b.snapshot()
+                    .into_iter()
+                    .find(|q| q.priority == nn_core::bus::Priority::P0)
+            })
+            .map_or((0, 0), |q| (q.stats.dropped, q.decided));
+        let ring_dropped = nn_linux::sensors::ring_drops::snapshot()
+            .into_iter()
+            .find(|(n, _)| *n == "fs_protect")
+            .map_or(0, |(_, c)| c);
+        ProofLosses {
+            p0_dropped,
+            p0_decided,
+            ring_dropped,
+        }
+    }
+
+    /// The counts since `self`, for a line.
+    pub(crate) fn since(&self, later: ProofLosses) -> String {
+        format!(
+            "tamper queue: {} dropped, {} decided; denials' kernel ring: {} dropped",
+            later.p0_dropped.saturating_sub(self.p0_dropped),
+            later.p0_decided.saturating_sub(self.p0_decided),
+            later.ring_dropped.saturating_sub(self.ring_dropped)
+        )
+    }
+}
+
+/// Lot 2.4b: the handover self-test made again from the release thread —
+/// its expectation armed beside the start's (`expected`, shared with the
+/// event loop), its outcome returned.
+fn reprobe_handover(
+    expected: &northnarrow_agent::boot::deny_selftest::ExpectedDenial,
+) -> northnarrow_agent::boot::deny_selftest::SelfTestOutcome {
+    use northnarrow_agent::boot::deny_selftest as st;
+    let exe = match antitamper_bpf::kernel_roots::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            return st::SelfTestOutcome::Inconclusive(format!(
+                "the agent's image cannot be named: {e}"
+            ));
+        }
+    };
+    let Some(target) = st::handover_target() else {
+        return st::SelfTestOutcome::Inconclusive(
+            "no sleep binary for the handover self-test's target".to_string(),
+        );
+    };
+    let bpffs = std::path::Path::new(northnarrow_agent::anti_tamper::DEFAULT_BPFFS_ROOT);
+    let (outcome, armed) = st::run_handover(&exe, target, &st::PinnedMoveRoles(bpffs));
+    expected.also(&armed);
+    outcome
+}
 
 /// Lot 2.4b (B4, requirements 1 and 5): the predecessor's set released —
 /// only on the proof the deny self-test makes (`handover_proof`: every
@@ -710,6 +782,7 @@ pub(crate) fn spawn_handover_release(
     expected: northnarrow_agent::boot::deny_selftest::ExpectedDenial,
     audit_log: super::evidence::AuditHandle,
     state_dir: Option<std::sync::Arc<dyn northnarrow_agent::chainlog::ProtectionManager>>,
+    bus: Option<nn_linux::sensors::bus::BusStats>,
 ) {
     let Some(pending) = pending else {
         return;
@@ -724,8 +797,15 @@ pub(crate) fn spawn_handover_release(
             let state_dir = state_dir
                 .as_deref()
                 .unwrap_or(&northnarrow_agent::chainlog::NoProtection);
-            let code =
-                run_handover_release(pending, &deny, &self_test, &expected, &audit_log, state_dir);
+            let code = run_handover_release(
+                pending,
+                &deny,
+                &self_test,
+                &expected,
+                &audit_log,
+                state_dir,
+                bus.as_ref(),
+            );
             if let Some(code) = code {
                 // the start refused after its attach: the refusal's exit
                 refusal::exit_refused(code);
@@ -744,8 +824,10 @@ fn run_handover_release(
     expected: &northnarrow_agent::boot::deny_selftest::ExpectedDenial,
     audit_log: &super::evidence::AuditHandle,
     state_dir: &dyn northnarrow_agent::chainlog::ProtectionManager,
+    bus: Option<&nn_linux::sensors::bus::BusStats>,
 ) -> Option<i32> {
     use northnarrow_agent::anti_tamper::handover as ho;
+    use northnarrow_agent::boot::deny_selftest as st;
     let PendingHandover {
         manifest,
         predecessor,
@@ -767,11 +849,28 @@ fn run_handover_release(
         }
     };
     let mut sign_one = |v: serde_json::Value| sign(ho::PREDECESSOR_RECORD_OP, "detected", v);
-    let until = std::time::Instant::now() + HANDOVER_PROOF_WAIT;
+    let started = std::time::Instant::now();
+    let until = started + HANDOVER_PROOF_WAIT;
+    let losses = ProofLosses::now(bus);
+    // the outcome the proof judges: refused only while every probe is
+    let mut outcome = self_test.clone();
+    let (mut reprobes, mut last_probe) = (0u32, started);
     loop {
         drain.drain(&mut sign_one);
         if expected.handover_refusal_seen() || std::time::Instant::now() >= until {
             break;
+        }
+        if st::reprobe_due(false, last_probe.elapsed(), reprobes, &outcome) {
+            reprobes += 1;
+            let again = reprobe_handover(expected);
+            warn!(
+                probe = reprobes,
+                outcome = %again.describe(),
+                since = %losses.since(ProofLosses::now(bus)),
+                "anti-tamper handover: the self-test's refusal not read yet — the handover self-test made again"
+            );
+            outcome = st::combined_outcome(&outcome, &again);
+            last_probe = std::time::Instant::now();
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
@@ -779,9 +878,17 @@ fn run_handover_release(
     let mut proof = northnarrow_agent::boot::deny_selftest::handover_proof(
         deny.attached,
         &deny.missing,
-        self_test,
+        &outcome,
         expected,
-    );
+    )
+    .map_err(|why| {
+        format!(
+            "{why}; {} probe(s) in {} s; {}",
+            reprobes + 1,
+            started.elapsed().as_secs(),
+            losses.since(ProofLosses::now(bus))
+        )
+    });
     // the lab's failure injection (a debug-trigger build only)
     #[cfg(feature = "debug-trigger")]
     if debug_trigger(HANDOVER_REFUSE_TRIGGER) {
@@ -1079,6 +1186,29 @@ mod tests {
         let waited = at(release, "expected.handover_refusal_seen()");
         let proof = at(release, "deny_selftest::handover_proof(");
         assert!(drained < waited && waited < proof);
+        // lab round r7 (alma9 under load): while the refusal is unread the
+        // self-test is made again, its outcome joining the one the proof
+        // judges (every probe refused, or no proof), the losses said
+        let due = at(
+            release,
+            "st::reprobe_due(false, last_probe.elapsed(), reprobes, &outcome)",
+        );
+        let again = at(release, "let again = reprobe_handover(expected);");
+        let joined = at(release, "outcome = st::combined_outcome(&outcome, &again);");
+        assert!(waited < due && due < again && again < joined && joined < proof);
+        assert!(
+            release.contains("&outcome,\n        expected,"),
+            "the joined outcome judged"
+        );
+        assert!(release.contains("losses.since(ProofLosses::now(bus))"));
+        let rp = body("fn reprobe_handover(");
+        assert!(at(rp, "st::run_handover(") < at(rp, "expected.also(&armed);"));
+        assert!(
+            northnarrow_agent::boot::deny_selftest::HANDOVER_PROBE_EVERY
+                * (northnarrow_agent::boot::deny_selftest::HANDOVER_REPROBES + 1)
+                < super::HANDOVER_PROOF_WAIT,
+            "the last probe's refusal has time to be read"
+        );
         // the predecessor's window renewed until the proof, no longer
         let renewals = at(release, "let renewals = renewal.finish();");
         assert!(proof < renewals);

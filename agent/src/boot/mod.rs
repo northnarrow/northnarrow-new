@@ -808,6 +808,7 @@ async fn run(
             state_protection
                 .clone()
                 .map(|p| p as std::sync::Arc<dyn northnarrow_agent::chainlog::ProtectionManager>),
+            Some(sensor.bus_stats()),
         );
     }
     let stopped = crate::run_loop::run(

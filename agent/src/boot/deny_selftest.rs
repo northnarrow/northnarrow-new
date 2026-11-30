@@ -606,6 +606,51 @@ pub fn handover_target() -> Option<&'static Path> {
     HANDOVER_TARGETS.iter().map(Path::new).find(|p| p.is_file())
 }
 
+/// Lot 2.4b (lab round r7, alma9 under load): how long the release thread
+/// waits for the handover self-test's refusal before it probes again. A
+/// refusal record is one event: a full tamper queue drops it after 50 ms
+/// (`nn_core::bus::when_full`), a full kernel ring or a spent budget never
+/// writes it — each a moment's state, so a fresh attempt a moment later is
+/// recorded; the proof stays the same (a target protected in this start's
+/// set only, its refusal read from this start's own ring).
+pub const HANDOVER_PROBE_EVERY: Duration = Duration::from_secs(5);
+
+/// Lot 2.4b: the most probes the release thread makes after the start's
+/// own, within its wait.
+pub const HANDOVER_REPROBES: u32 = 4;
+
+/// Lot 2.4b: the outcome the handover's proof judges once `next` was made
+/// after the probes judged `so_far`: refused only when every probe was —
+/// one attempt delivered, or one not measured, is no proof, whichever
+/// refusal was read (fail-closed: the old set stays enforcing).
+pub fn combined_outcome(so_far: &SelfTestOutcome, next: &SelfTestOutcome) -> SelfTestOutcome {
+    match (so_far, next) {
+        (SelfTestOutcome::NotDenied, _) | (_, SelfTestOutcome::NotDenied) => {
+            SelfTestOutcome::NotDenied
+        }
+        (SelfTestOutcome::Inconclusive(why), _) | (_, SelfTestOutcome::Inconclusive(why)) => {
+            SelfTestOutcome::Inconclusive(why.clone())
+        }
+        (SelfTestOutcome::Denied, SelfTestOutcome::Denied) => SelfTestOutcome::Denied,
+    }
+}
+
+/// Lot 2.4b: whether the release thread probes again now — the refusal not
+/// read yet (`seen`), the last probe [`HANDOVER_PROBE_EVERY`] ago or more,
+/// fewer than [`HANDOVER_REPROBES`] made, and every probe so far refused
+/// (`so_far`: one that was not is no proof whatever follows).
+pub fn reprobe_due(
+    seen: bool,
+    since_last: Duration,
+    reprobes: u32,
+    so_far: &SelfTestOutcome,
+) -> bool {
+    !seen
+        && since_last >= HANDOVER_PROBE_EVERY
+        && reprobes < HANDOVER_REPROBES
+        && *so_far == SelfTestOutcome::Denied
+}
+
 /// Lot 273b: the journal line for the move guard's `outcome`, and the
 /// signed detail when it is not [`SelfTestOutcome::Denied`].
 pub fn report_move(outcome: &SelfTestOutcome) -> Option<String> {
@@ -700,6 +745,66 @@ mod tests {
             operation: FsProtectOperation::Signal,
             timestamp_ns: ts,
         }
+    }
+
+    /// Named test (lot 2.4b, lab round r7 on alma9: a proof lost under
+    /// load rolled the upgrade back): the release thread probes again —
+    /// only while the refusal is unread, every HANDOVER_PROBE_EVERY, at
+    /// most HANDOVER_REPROBES times, and only while every probe so far was
+    /// refused; one probe delivered or not measured makes the outcome no
+    /// proof, whatever refusal is read later.
+    #[test]
+    fn the_handover_probes_again_while_its_refusal_is_unread() {
+        let every = HANDOVER_PROBE_EVERY;
+        let d = SelfTestOutcome::Denied;
+        assert!(reprobe_due(false, every, 0, &d));
+        assert!(reprobe_due(false, every * 3, HANDOVER_REPROBES - 1, &d));
+        assert!(!reprobe_due(true, every, 0, &d), "read: no probe");
+        assert!(
+            !reprobe_due(false, every - Duration::from_millis(1), 0, &d),
+            "too soon"
+        );
+        assert!(!reprobe_due(false, every, HANDOVER_REPROBES, &d), "bounded");
+        assert!(!reprobe_due(false, every, 0, &SelfTestOutcome::NotDenied));
+        assert!(!reprobe_due(
+            false,
+            every,
+            0,
+            &SelfTestOutcome::Inconclusive("x".into())
+        ));
+        // every probe refused: a refusal; any other: none
+        assert_eq!(combined_outcome(&d, &d), d);
+        for other in [
+            SelfTestOutcome::NotDenied,
+            SelfTestOutcome::Inconclusive("spawn".into()),
+        ] {
+            assert_eq!(combined_outcome(&d, &other), other);
+            assert_eq!(combined_outcome(&other, &d), other);
+        }
+        assert_eq!(
+            combined_outcome(
+                &SelfTestOutcome::Inconclusive("a".into()),
+                &SelfTestOutcome::NotDenied
+            ),
+            SelfTestOutcome::NotDenied
+        );
+        // a later probe's refusal read is a proof only with every outcome
+        // refused
+        let expected = ExpectedDenial::default();
+        expected.arm_handover(4242, 100, 1_000, 2_000);
+        expected.arm_handover(4343, 101, 3_000, 4_000);
+        let sig = SELFTEST_SIGNAL as u64;
+        assert!(expected.take(&denial(4343, sig, 101, 3_500)));
+        assert!(handover_proof(30, &[], &combined_outcome(&d, &d), &expected).is_ok());
+        assert!(
+            handover_proof(
+                30,
+                &[],
+                &combined_outcome(&d, &SelfTestOutcome::NotDenied),
+                &expected
+            )
+            .is_err()
+        );
     }
 
     /// Named test (lot 2.4b, requirement 5): the handover's proof needs
