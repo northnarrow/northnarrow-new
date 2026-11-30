@@ -1479,7 +1479,7 @@ mod tests {
     fn the_set_pinned_by_name_names_lsm_programs_of_the_object() {
         let dir = Path::new(concat!(env!("NN_REPO_ROOT"), "/agent-ebpf/src"));
         let mut lsm = std::collections::HashSet::new();
-        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
             let text = std::fs::read_to_string(e.path()).unwrap_or_default();
             let mut rest = text.as_str();
             while let Some(i) = rest.find("#[lsm(") {

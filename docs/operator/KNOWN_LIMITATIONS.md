@@ -66,14 +66,21 @@ how.
   | upgrade | Ubuntu 22.04, 5.15 | Ubuntu 24.04, 6.8 | AlmaLinux 9, 5.14 |
   |---|---|---|---|
   | before this release: `install.sh --upgrade` (lot 2.4a's measure: none of our programs loaded) | not measured | 2.3 s | 29.9–30.6 s |
-  | this release → this release, `install.sh --upgrade` of a release tree (the handover) | no sample missing a program (157–224 samples per run); both sets attached ~4.1 s | the same (144–224 samples); both sets ~5.5 s | ALMA_HANDOVER |
-  | v0.1.1-alpha → this release (`.deb` / `.rpm`, the old package stops its agent) | below the old set's 32 hooks for 6.2 s, never fewer than 3 | below them for at least 14.2 s, never fewer than 3 | ALMA_V1 |
+  | this release → this release, `install.sh --upgrade` of a release tree (the handover) | no sample missing a link (`bpftool`, 115–137 samples per run, 3 runs; `/proc/kallsyms`, no program missing in 157–224); both sets attached ~4.7 s | the same (`bpftool`, 100–120 samples, 3 runs); both sets ~6.2 s | ALMA_HANDOVER |
+  | v0.1.1-alpha → this release (`.deb` / `.rpm`, the old package stops its agent) | below the old set's 32 hooks for 6.2 s, never fewer than 3 | below them for at least 14.2 s, never fewer than 3 | below them for at least 40.2 s (the first readable sample 7.6 s in: the old enforcing guard refuses `bpftool` before), never fewer than 3 |
   | a controlled restart (`nn-admin window-stop --restart`), before this release | 16 links detached for 6.7 s | 10.2 s | not measured |
-  | the same, this release | one sample (of 176) with the exploit guard's three links and the `inode_setattr` observer missing; every deny hook at every sample | one sample (of 125), the same four | ALMA_R0 |
+  | the same, this release | no sample missing a link (545 samples, 3 restarts) | no sample missing a link (383 samples, 3 restarts) | ALMA_R0 |
 
-  A sample read from `/proc/kallsyms` while many programs unload (the
-  release of the old set) can skip names: such samples (one in ~150, the
-  same read counting trampolines twice) are not counted as missing.
+  Samples `bpftool` could not list whole (a program unloaded while it
+  listed them) are not judged and are counted apart: 4 of 549 on 5.15, 29
+  of 412 on 6.8 in the restarts above. A sample read from
+  `/proc/kallsyms` while many programs unload (the release of the old
+  set) can skip names: such samples (one in ~150, the same read counting
+  trampolines twice) are not counted as missing. An earlier count of "one
+  sample with four links missing" at a restart was the sampler's own:
+  `bpftool link show` prints a tracing link without its line end when it
+  cannot read the link's program at that instant, and the sampler read one
+  link per line — the same links were in that listing.
   *For you:* upgrade from this release on with `install.sh --upgrade` of
   the release tarball, inside a maintenance window for the package path.
   *Evidence:* lot 2.4b lab rounds; `the_upgrade_runs_the_handover_s_steps_in_order`,

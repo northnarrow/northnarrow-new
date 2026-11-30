@@ -1120,6 +1120,34 @@ mod tests {
     /// `released` after, signs one record; without the proof it says
     /// `kept`, signs, drops its own pins and exits by the refusal's exit.
     /// Removing any step fails here.
+    /// Named test (lot 2.4b, lab round r7): a late or missing proof says
+    /// what the tamper queue and the denials' ring lost since the wait
+    /// began, and how many tamper events were decided (lost or slow).
+    #[test]
+    fn a_late_proof_says_what_was_lost_since_the_wait_began() {
+        let before = super::ProofLosses {
+            p0_dropped: 3,
+            p0_decided: 10,
+            ring_dropped: 1,
+        };
+        let after = super::ProofLosses {
+            p0_dropped: 7,
+            p0_decided: 15,
+            ring_dropped: 2,
+        };
+        assert_eq!(
+            before.since(after),
+            "tamper queue: 4 dropped, 5 decided; denials' kernel ring: 1 dropped"
+        );
+        // a counter read as 0 (no bus) never underflows
+        assert_eq!(
+            after.since(super::ProofLosses::default()),
+            "tamper queue: 0 dropped, 0 decided; denials' kernel ring: 0 dropped"
+        );
+        // no bus: the kernel ring's count alone, never a panic
+        let _ = super::ProofLosses::now(None);
+    }
+
     #[test]
     fn the_handover_is_adopted_before_the_load_and_released_only_on_the_proof() {
         fn boot_src() -> &'static str {
