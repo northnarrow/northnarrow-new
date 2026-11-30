@@ -571,17 +571,28 @@ neither.
    window, dropped when the window closes. A mismatch drops the entry.
    Only the window root's script may ask; each refusal is signed
    (rate-limited).
-2. The controlled stop: the old agent pins its event rings and writes a
-   signed handover manifest (`/var/lib/northnarrow/handover.manifest`: its
-   pins by kind and id), then stops. Its links stay. The state directory
+2. The controlled stop: the old agent pins its event rings, makes its
+   successor's pin root itself (`/sys/fs/bpf/northnarrow-next`, created
+   exclusively and kept by its own set: outside the window only the
+   agent's family may make entries there, nobody may rename or remove it)
+   and writes a signed handover manifest
+   (`/var/lib/northnarrow/handover.manifest`: its pins by kind and id, the
+   boot, the next root's device and inode), then stops. Its links stay. The state directory
    is `chattr +i` while an agent runs: the manifest is written, and later
    removed, with that flag lifted for the moment it takes, as the rotating
    logs are (any other writer is still refused by the deny hooks).
 3. The pin root is moved aside to `/sys/fs/bpf/northnarrow-handover` (its
-   lock unmounted first): the old set keeps enforcing.
-4. The new agent starts on a fresh pin root. It verifies the manifest with
-   the agent key and adopts only the pins it names (anything else there is
-   foreign, and reported), renews the old window's heartbeat while it
+   lock unmounted first): the old set keeps enforcing. The next root takes
+   the name at once (a name taken in between fails the upgrade: rollback).
+4. The new agent starts on that next root and only on it: it verifies the
+   manifest with the agent key (another boot's is none) and requires the
+   pin root to be the directory the manifest names, by device and inode.
+   Another directory at that name (made while the root was moved aside,
+   empty or holding maps) is never reused: it is set aside
+   (`northnarrow-taken-<n>`, its entries kept and each signed as a foreign
+   pin), the name is made again, and the start goes on alone (the
+   `upgrade_handover_leftover` finding says so). It adopts only the pins
+   the manifest names (anything else there is foreign, and reported), renews the old window's heartbeat while it
    loads (never its 600 s deadline), attaches its own set and runs its
    deny self-test. The proof is every program attached and the self-test's
    signal refused **and read from the new set's own ring**: with both sets

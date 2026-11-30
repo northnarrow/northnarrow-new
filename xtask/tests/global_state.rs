@@ -541,6 +541,14 @@ const STATICS: &[Kept] = &[
     ),
     kept(
         "crates/nn-linux/src/anti_tamper/handover.rs",
+        "NEXT_ROOT",
+        Kernel,
+        "lot 2.4b (the fix round of #662, F3): the one next pin root this agent made for its \
+         successor and registered in its own set (one controlled stop per process), released \
+         when a later stop makes it again",
+    ),
+    kept(
+        "crates/nn-linux/src/anti_tamper/handover.rs",
         "ADOPTED",
         Kernel,
         "lot 2.4b: the predecessor's pins this boot adopted (one handover per boot), which the \

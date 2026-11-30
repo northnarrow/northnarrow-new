@@ -134,6 +134,38 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   `a_restart_attaches_before_it_retires_the_previous_pins` (every
   function that attaches a program again attaches it before the previous
   start's pins go, and pins it after).
+- Lot 2.4b (the fix round of #662, from its review and adversarial pass):
+  - **the census took any planted pin pair for a previous start's.** A
+    `link_<p>` + `prog_<p>` pair of a name of the set pinned by name, in
+    any `/sys/fs/bpf/northnarrow*` directory and of any program type, was
+    registered as the agent's own (no `foreign_pin`, hidden from the
+    cross-view, its handles refused to others) at every start. A previous
+    start's pair is now taken only in the start's own pin root, for an LSM
+    program whose kernel tag is this start's program of that name (loaded
+    for that, not attached) behind an LSM tracing link running it; any
+    other is a signed `foreign_pin`, never registered, and one holding a
+    name of the set in the root is moved aside (still pinned), never
+    unpinned by this start (`a_set_pin_pair_beside_the_pin_root_is_foreign`,
+    `a_set_pin_pair_in_the_root_must_be_this_start_s_code`);
+  - **an upgrade's staged successor could be rewritten after its digest
+    check.** Its inode is now written into the running set first (no role
+    yet), then checked for a shared mapping, then hashed through the same
+    descriptor, then given its role; while its entry exists every write
+    (each one: a descriptor opened before too), a truncation, a new mode
+    or owner and a shared mapping are refused to every caller, and a
+    rename, removal or new link outside the window
+    (`a_successor_is_protected_before_its_hash_and_given_its_role_after`,
+    `a_successor_mapped_shared_is_refused`, ratchet
+    `a_staged_successor_is_kept_from_every_write_after_its_check`);
+  - **the new agent's "fresh" pin root was a one-time look, and a state
+    line any root could write made a planted root "this handover's own".**
+    The old agent now makes its successor's root itself before its stop
+    (`<root>-next`, exclusive, kept by its set) and names its device and
+    inode, and the boot, in the signed manifest; the installer renames it
+    to the root's name at once; the new agent pins only there. Another
+    directory at that name is set aside (its entries foreign, signed) and
+    the name made again (`the_new_root_is_the_one_the_predecessor_made`,
+    `the_old_agent_s_next_root_takes_the_name_at_once`).
 - Lot 2.4b: the set pinned by name is pinned after the BPF guard's
   census, and its objects joined the guard's own ids (`OWN_BPF_IDS`) only
   at the start's late pass: for the seconds in between, a foreign root

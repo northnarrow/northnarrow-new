@@ -103,12 +103,10 @@ fn adopt_handover(
     if !antitamper_bpf::kernel_roots::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
         return (None, None);
     }
-    let state = ho::read_state(std::path::Path::new(ho::STATE_PATH));
     let taken = ho::take(
         &dir,
         root,
         manifest_path,
-        state.as_ref(),
         refusals.key.verifying_half(),
         |dir, pins| {
             antitamper_bpf::held::adopt_predecessor(dir, pins).map_err(|e| format!("{e:#}"))
@@ -1222,9 +1220,12 @@ mod tests {
         let take = &ho_src[at(ho_src, "pub fn take_with<P>(")..];
         let take = &take[..take.find("\n}\n").unwrap()];
         let read = at(take, "let manifest = match read() {");
-        let fresh = at(take, "fresh_root(root, g, state)");
+        // the fix round of #662 (F3): the root fresh = the one the
+        // predecessor made (the signed manifest's next root), of this boot
+        let boot = at(take, "this_boot(&manifest)");
+        let fresh = at(take, "the_next_root(root, &manifest)");
         let adopted = at(take, "match adopt(dir, &manifest.pins) {");
-        assert!(read < fresh && fresh < adopted);
+        assert!(read < boot && boot < fresh && fresh < adopted);
         assert_eq!(take.matches("return leftover(").count(), 2, "{take}");
         let note = at(
             boot_src(),

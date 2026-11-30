@@ -363,9 +363,11 @@ fn installer_manifest(
         .and_then(Path::parent)
         .ok_or_else(|| format!("the script {} is in no tree", script.display()))?;
     let path = tree.join("MANIFEST.sha256");
+    // the fix round of #662 (P3): never blocking — a FIFO put there is
+    // refused below (not a regular file), never waited on by the handler
     let mut f = antitamper_bpf::kernel_roots::open(
         &path,
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
     )
     .map_err(|e| {
         format!(

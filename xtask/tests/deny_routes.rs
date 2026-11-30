@@ -639,6 +639,14 @@ const SITES: &[(&str, &str, usize, Route)] = &[
     ),
     (
         "inode_protect.rs",
+        "protected_link_deny",
+        1,
+        Enforced(
+            "a new link to an upgrade's staged successor (the role binary the running set takes for its successor, by inode) outside the trusted-installer window: through a link it would be renamed or replaced past the installer (lot 2.4b, the fix round of #662, F2)",
+        ),
+    ),
+    (
+        "inode_protect.rs",
         "deny_xattr",
         1,
         Enforced(FROZEN_SYSTEM_CODE),

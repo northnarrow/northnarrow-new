@@ -28,7 +28,7 @@ use crate::keys::Signer;
 pub const MANIFEST_PATH: &str = "/var/lib/northnarrow/handover.manifest";
 
 /// The manifest's first line.
-const MAGIC: &str = "northnarrow-handover 1";
+const MAGIC: &str = "northnarrow-handover 2";
 
 /// The longest manifest read (a set has about a hundred pins).
 pub const MANIFEST_MAX_BYTES: u64 = 256 << 10;
@@ -51,6 +51,14 @@ pub struct Manifest {
     pub stopped_boot_ns: u64,
     /// The old agent's pid.
     pub agent_pid: u32,
+    /// Fix round of #662: the boot it was written in
+    /// (`/proc/sys/kernel/random/boot_id`) — another boot's is no
+    /// handover's (a pin directory never outlives its boot).
+    pub boot_id: String,
+    /// Fix round of #662 (F3): the next pin root the old agent made for its
+    /// successor ([`make_next_root`]), `(dev, ino)` as the kernel packs
+    /// them: the new agent pins only into that directory.
+    pub next_root: (u64, u64),
     /// Every pin of the set.
     pub pins: Vec<PinEntry>,
 }
@@ -70,9 +78,17 @@ impl Manifest {
     pub fn body(&self) -> Result<String, String> {
         let mut pins = self.pins.clone();
         pins.sort();
+        if self.boot_id.is_empty() || self.boot_id.chars().any(|c| !c.is_ascii_graphic()) {
+            return Err(format!("the boot id {:?} cannot be named", self.boot_id));
+        }
         let mut out = format!(
-            "{MAGIC}\ngeneration {}\nstopped_boot_ns {}\nagent_pid {}\n",
-            self.generation, self.stopped_boot_ns, self.agent_pid
+            "{MAGIC}\ngeneration {}\nstopped_boot_ns {}\nagent_pid {}\nboot_id {}\nnext_root {} {}\n",
+            self.generation,
+            self.stopped_boot_ns,
+            self.agent_pid,
+            self.boot_id,
+            self.next_root.0,
+            self.next_root.1
         );
         for p in &pins {
             if !nameable(&p.rel) {
@@ -136,6 +152,18 @@ impl Manifest {
         let generation = field("generation")?;
         let stopped_boot_ns = field("stopped_boot_ns")?;
         let agent_pid = u32::try_from(field("agent_pid")?).map_err(|_| "agent_pid")?;
+        let boot_id = lines
+            .next()
+            .and_then(|l| l.strip_prefix("boot_id "))
+            .filter(|v| !v.is_empty())
+            .ok_or("the manifest's boot_id line")?
+            .to_string();
+        let next_root = lines
+            .next()
+            .and_then(|l| l.strip_prefix("next_root "))
+            .and_then(|v| v.split_once(' '))
+            .and_then(|(d, i)| Some((d.parse::<u64>().ok()?, i.parse::<u64>().ok()?)))
+            .ok_or("the manifest's next_root line")?;
         let mut pins = Vec::new();
         for l in lines {
             let mut w = l.splitn(4, ' ');
@@ -162,6 +190,8 @@ impl Manifest {
             generation,
             stopped_boot_ns,
             agent_pid,
+            boot_id,
+            next_root,
             pins,
         })
     }
@@ -186,15 +216,80 @@ pub fn write_for_stop(
     pin_rings(root)?;
     let pins = antitamper_bpf::held::inventory(root)
         .map_err(|e| format!("the pins of {}: {e:#}", root.display()))?;
+    // fix round of #662 (F3): the successor's pin root, made now and kept
+    // by this set until its successor takes it
+    let next_root = make_next_root(root)?;
     let m = Manifest {
         generation,
         stopped_boot_ns: super::trusted_installer::boottime_ns(),
         agent_pid: std::process::id(),
+        boot_id: boot_id()?,
+        next_root,
         pins,
     };
     let text = m.signed_with(signer.as_ref())?;
     write_manifest(path, &text, dir)?;
     Ok(m)
+}
+
+/// This boot's id (`/proc/sys/kernel/random/boot_id`).
+pub fn boot_id() -> Result<String, String> {
+    let raw = antitamper_bpf::kernel_roots::read_all("/proc/sys/kernel/random/boot_id")
+        .map_err(|e| format!("the boot id: {e}"))?;
+    let id = String::from_utf8_lossy(&raw).trim().to_string();
+    if id.is_empty() {
+        return Err("the boot id is empty".to_string());
+    }
+    Ok(id)
+}
+
+/// The next root this agent made and keeps ([`make_next_root`]): its pin
+/// root and the key it registered.
+static NEXT_ROOT: std::sync::Mutex<Option<(PathBuf, (u64, u64))>> = std::sync::Mutex::new(None);
+
+/// Lot 2.4b (fix round of #662, F3: the fresh root was a one-time check,
+/// and between the installer's move of the pin root aside and the new
+/// set's registration of its own nothing kept the name: a root watching
+/// bpffs made it and pinned maps of the agent's names there, and the new
+/// agent took them): the old agent, before its controlled stop, makes its
+/// successor's pin root itself — `<root>-next`, created exclusively (an
+/// empty one an earlier refused stop left is removed first; one holding
+/// anything refuses the stop) — and registers its inode in its own set (no
+/// new entry, no rename or removal: outside the window only the agent's
+/// family, the successor included, may pin there). The installer renames
+/// it to the root's name after the move; the signed manifest names its
+/// `(dev, ino)`, and the new agent pins only into that directory.
+pub fn make_next_root(root: &Path) -> Result<(u64, u64), String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let next = antitamper_bpf::next_root_dir(root).ok_or("the pin root has no name")?;
+    let earlier = NEXT_ROOT.lock().unwrap_or_else(|p| p.into_inner()).take();
+    if let Some((r, key)) = earlier {
+        let _ = super::filesystem::release_runtime_inodes(&r, &[key]);
+    }
+    match std::fs::remove_dir(&next) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "{} is there and cannot be removed ({e}): not made by this stop",
+                next.display()
+            ));
+        }
+    }
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&next)
+        .map_err(|e| format!("making {}: {e}", next.display()))?;
+    let m = antitamper_bpf::kernel_roots::symlink_metadata(&next)
+        .map_err(|e| format!("{}: {e}", next.display()))?;
+    let key = (super::filesystem::stat_dev_to_kernel_dev(m.dev()), m.ino());
+    super::filesystem::register_runtime_inodes(
+        root,
+        &[(key, super::filesystem::PROTECTED_DIR_FLAGS)],
+    )
+    .map_err(|e| format!("protecting {}: {e:#}", next.display()))?;
+    *NEXT_ROOT.lock().unwrap_or_else(|p| p.into_inner()) = Some((root.to_path_buf(), key));
+    Ok(key)
 }
 
 /// Lot 2.4b (lab round 4, H1: every first upgrade of an agent's process
@@ -463,35 +558,95 @@ fn entries_below(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// The most entries [`fresh_root`] reads.
+/// The most entries [`entries_below`] reads.
 const FRESH_WALK_MAX: usize = 4096;
 
-/// Lot 2.4b (requirement 4, "the new root fresh"): with a handover of the
-/// window `generation` pending, this start pins into `root` only when it
-/// holds no object — absent, or directories only (an empty lock the
-/// installer left) — or when `state` says an earlier start of this same
-/// handover attached there (a crash between its attach and its release:
-/// the maps are that start's own). Anything else is a root this start did
-/// not make: it refuses to reuse its maps (why).
-pub fn fresh_root(root: &Path, generation: u64, state: Option<&State>) -> Result<(), String> {
-    let entries = match entries_below(root) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("{}: {e}", root.display())),
-    };
-    if entries.is_empty() {
-        return Ok(());
+/// Fix round of #662: a manifest of this boot only.
+fn this_boot(m: &Manifest) -> Result<(), String> {
+    let now = boot_id()?;
+    if m.boot_id != now {
+        return Err(format!(
+            "its manifest is another boot's ({}, this boot {now}): no handover of this one",
+            m.boot_id
+        ));
     }
-    match state {
-        Some(State::Attached(g) | State::Releasing(g)) if *g == generation => Ok(()),
-        _ => Err(format!(
-            "{} holds {} object(s) no start of this handover (window {generation}) pinned \
-             (e.g. {}): its maps are not reused",
+    Ok(())
+}
+
+/// Lot 2.4b (fix round of #662, F3: requirement 4, "the new root fresh",
+/// was a one-time look at the root, and a state file any root could write
+/// made a planted root "this handover's own"): with a handover pending,
+/// this start pins only into the directory its predecessor made for it
+/// ([`make_next_root`], kept by the predecessor's set: only the agent's
+/// family and the window's members make entries there) — `root` must be
+/// that directory, by the `(dev, ino)` the signed manifest names. What
+/// this start or an earlier start of the same handover (a crash's) pinned
+/// there is its own. Any other directory at that name is not reused.
+pub fn the_next_root(root: &Path, m: &Manifest) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = antitamper_bpf::kernel_roots::symlink_metadata(root).map_err(|e| {
+        format!(
+            "{}: {e} — not the pin root the predecessor made for this handover",
+            root.display()
+        )
+    })?;
+    let key = (
+        super::filesystem::stat_dev_to_kernel_dev(meta.dev()),
+        meta.ino(),
+    );
+    if !meta.is_dir() || key != m.next_root {
+        return Err(format!(
+            "{} ({}:{}) is not the pin root the predecessor made for this handover ({}:{}): its \
+             maps are never reused",
             root.display(),
-            entries.len(),
-            entries[0].display()
-        )),
+            key.0,
+            key.1,
+            m.next_root.0,
+            m.next_root.1
+        ));
     }
+    Ok(())
+}
+
+/// Lot 2.4b (fix round of #662, F3): the pin root's name taken by a
+/// directory this start may not reuse — renamed aside (`<root>-taken-<boot
+/// ns>`: its entries stay, still pinned, each a signed `foreign_pin` of the
+/// census), then the name made again, exclusively (a directory made there
+/// in between is set aside too, three times at most). What was done, for
+/// the signed finding.
+pub fn take_back_root(root: &Path) -> String {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut said = Vec::new();
+    for _ in 0..3 {
+        if antitamper_bpf::kernel_roots::symlink_metadata(root).is_ok() {
+            let mut n = root.file_name().unwrap_or_default().to_os_string();
+            n.push(format!(
+                "-taken-{}",
+                super::trusted_installer::boottime_ns()
+            ));
+            let aside = root.with_file_name(n);
+            match std::fs::rename(root, &aside) {
+                Ok(()) => said.push(format!("set aside to {}", aside.display())),
+                Err(e) => {
+                    said.push(format!("NOT set aside ({e})"));
+                    return said.join(", ");
+                }
+            }
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(root) {
+            Ok(()) => {
+                said.push(format!("{} made again, empty", root.display()));
+                return said.join(", ");
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                said.push(format!("{} NOT made again ({e})", root.display()));
+                return said.join(", ");
+            }
+        }
+    }
+    said.push(format!("{} kept being made by another", root.display()));
+    said.join(", ")
 }
 
 /// Lot 2.4b (a start that cannot prove itself while a handover is
@@ -540,6 +695,9 @@ pub struct Leftover {
     pub entries: Vec<String>,
     /// How many entries it holds (all of them).
     pub total: usize,
+    /// Fix round of #662 (F3): the pin root's name was taken by a directory
+    /// the predecessor did not make — what [`take_back_root`] did.
+    pub root_set_aside: Option<String>,
 }
 
 impl Leftover {
@@ -556,6 +714,7 @@ impl Leftover {
             why,
             entries,
             total: found.len(),
+            root_set_aside: None,
         }
     }
 
@@ -575,7 +734,11 @@ impl Leftover {
             } else {
                 ""
             },
-        )
+        ) + &self
+            .root_set_aside
+            .as_ref()
+            .map(|a| format!("; the pin root's name was taken by a directory the predecessor did not make: {a}"))
+            .unwrap_or_default()
     }
 }
 
@@ -596,9 +759,10 @@ pub enum Taken<P> {
 
 /// Lot 2.4b (the coordinator's rule: a leftover `-handover` never blocks
 /// protection): the handover directory `dir` taken — the manifest at
-/// `manifest_path` verified with `key` (`Ok(None)`: no key), the new pin
-/// root `root` fresh for its window (`state`: this handover's earlier
-/// start, a crash's restart), then `adopt` (the predecessor's pins per the
+/// `manifest_path` verified with `key` (`Ok(None)`: no key) and of this
+/// boot, the pin root `root` the directory its predecessor made for it
+/// ([`the_next_root`]; another one is set aside and the name made again:
+/// [`take_back_root`]), then `adopt` (the predecessor's pins per the
 /// manifest), in that order. Any step failing makes it a [`Leftover`] —
 /// nothing of `dir` adopted, nothing released — and this start goes on
 /// alone on its own root: a start refused here would leave the host with
@@ -607,7 +771,6 @@ pub fn take<P>(
     dir: &Path,
     root: &Path,
     manifest_path: &Path,
-    state: Option<&State>,
     key: Result<Option<VerifyingKey>, String>,
     adopt: impl FnOnce(&Path, &[PinEntry]) -> Result<P, String>,
 ) -> Taken<P> {
@@ -622,20 +785,13 @@ pub fn take<P>(
         }
         Err(e) => return Taken::Leftover(Leftover::at(dir, 0, format!("the agent key: {e}"))),
     };
-    take_with(
-        dir,
-        root,
-        state,
-        || read_verified(manifest_path, &vk),
-        adopt,
-    )
+    take_with(dir, root, || read_verified(manifest_path, &vk), adopt)
 }
 
 /// [`take`] with the manifest read by `read`.
 pub fn take_with<P>(
     dir: &Path,
     root: &Path,
-    state: Option<&State>,
     read: impl FnOnce() -> Result<Manifest, String>,
     adopt: impl FnOnce(&Path, &[PinEntry]) -> Result<P, String>,
 ) -> Taken<P> {
@@ -645,8 +801,17 @@ pub fn take_with<P>(
         Err(why) => return leftover(0, format!("its manifest: {why}")),
     };
     let g = manifest.generation;
-    if let Err(why) = fresh_root(root, g, state) {
+    if let Err(why) = this_boot(&manifest) {
         return leftover(g, why);
+    }
+    if let Err(why) = the_next_root(root, &manifest) {
+        // fix round of #662 (F3): the root's name taken by a directory the
+        // predecessor did not make — set aside (its entries foreign,
+        // signed), the name made again exclusively: never reused
+        let aside = take_back_root(root);
+        let mut l = Leftover::at(dir, g, why);
+        l.root_set_aside = Some(aside);
+        return Taken::Leftover(l);
     }
     match adopt(dir, &manifest.pins) {
         Ok(predecessor) => Taken::Adopted {
@@ -1290,6 +1455,8 @@ mod tests {
             generation: 42,
             stopped_boot_ns: 9_000_000_000,
             agent_pid: 811,
+            boot_id: boot_id().unwrap(),
+            next_root: (0, 0),
             pins: vec![
                 e("prog_task_kill", ObjKind::Prog, 41),
                 e("link_task_kill", ObjKind::Link, 7),
@@ -1317,8 +1484,8 @@ mod tests {
             "a b",
         ] {
             let body = format!(
-                "northnarrow-handover 1\ngeneration 42\nstopped_boot_ns 1\nagent_pid 7\n\
-                 pin link 7 link_task_kill\npin link 3 {rel}\n"
+                "northnarrow-handover 2\ngeneration 42\nstopped_boot_ns 1\nagent_pid 7\n\
+                 boot_id b\nnext_root 1 2\npin link 7 link_task_kill\npin link 3 {rel}\n"
             );
             let text = format!(
                 "{body}sig {}\n",
@@ -1339,10 +1506,20 @@ mod tests {
         let mut sorted = m.clone();
         sorted.pins.sort();
         assert_eq!(got, sorted);
+        // fix round of #662: format 2 — the boot and the next pin root
+        // signed with the rest
         assert!(
-            text.starts_with("northnarrow-handover 1\ngeneration 42\n"),
+            text.starts_with("northnarrow-handover 2\ngeneration 42\n"),
             "{text}"
         );
+        assert!(text.contains(&format!(
+            "\nboot_id {}\nnext_root 0 0\n",
+            boot_id().unwrap()
+        )));
+        let reboot = text.replacen("\nboot_id ", "\nboot_id x", 1);
+        assert!(Manifest::verify(&reboot, &key.verifying_key()).is_err());
+        let other_root = text.replacen("\nnext_root 0 0\n", "\nnext_root 0 1\n", 1);
+        assert!(Manifest::verify(&other_root, &key.verifying_key()).is_err());
 
         let e = Manifest::verify(&text, &other.verifying_key()).unwrap_err();
         assert!(e.contains("not the agent key's"), "{e}");
@@ -1533,33 +1710,85 @@ mod tests {
         assert_eq!(State::parse(""), None);
     }
 
-    /// Named test (lot 2.4b, requirement 4): the new root is fresh — absent
-    /// or directories only — or the one an earlier start of the SAME
-    /// handover attached at (a crash between its attach and its release);
-    /// a root holding objects otherwise (planted while the canonical root
-    /// was moved aside) is refused, its maps never reused.
+    /// The `(dev, ino)` of the directory at `p`, as the manifest names it.
+    fn dir_key(p: &Path) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(p).unwrap();
+        (
+            super::super::filesystem::stat_dev_to_kernel_dev(m.dev()),
+            m.ino(),
+        )
+    }
+
+    /// Named test (lot 2.4b fix round of #662, F3; requirement 4): the new
+    /// agent pins only into the directory its predecessor made for it
+    /// (`next_root` of the signed manifest, by device and inode) — with what
+    /// an earlier start of the same handover pinned there (a crash's
+    /// restart); a directory planted at that name while the pin root was
+    /// moved aside (empty or holding maps) is never reused: set aside, its
+    /// entries kept (foreign), the name made again empty and exclusively;
+    /// another boot's manifest is no handover's. The head took a planted
+    /// root for "this handover's own" on a state line any root could write.
     #[test]
-    fn the_new_root_is_fresh_or_this_handover_s_own() {
+    fn the_new_root_is_the_one_the_predecessor_made() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().join("northnarrow");
-        assert!(fresh_root(&root, 5, None).is_ok(), "absent");
+        let mut m = manifest();
+        assert!(the_next_root(&root, &m).is_err(), "absent");
         std::fs::create_dir_all(root.join("sub")).unwrap();
-        assert!(fresh_root(&root, 5, None).is_ok(), "directories only");
+        m.next_root = dir_key(&root);
+        assert!(the_next_root(&root, &m).is_ok());
         std::fs::write(root.join("sub/FS_GRANTS"), "").unwrap();
-        let e = fresh_root(&root, 5, None).unwrap_err();
-        assert!(e.contains("not reused") && e.contains("FS_GRANTS"), "{e}");
-        assert!(fresh_root(&root, 5, Some(&State::Attached(5))).is_ok());
-        assert!(fresh_root(&root, 5, Some(&State::Releasing(5))).is_ok());
-        assert!(fresh_root(&root, 5, Some(&State::Attached(4))).is_err());
-        assert!(fresh_root(&root, 5, Some(&State::Released(5))).is_err());
-        assert!(fresh_root(&root, 5, Some(&State::Kept(5, String::new()))).is_err());
+        assert!(the_next_root(&root, &m).is_ok(), "a crash's own pins");
+        // planted at the name: another directory
+        let planted = d.path().join("planted");
+        std::fs::create_dir_all(&planted).unwrap();
+        std::fs::write(planted.join("PROTECTED_PIDS"), "").unwrap();
+        std::fs::rename(&root, d.path().join("moved")).unwrap();
+        std::fs::rename(&planted, &root).unwrap();
+        let e = the_next_root(&root, &m).unwrap_err();
+        assert!(e.contains("never reused"), "{e}");
+        let said = take_back_root(&root);
+        assert!(
+            said.contains("set aside to") && said.contains("made again, empty"),
+            "{said}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            0,
+            "made again empty"
+        );
+        let aside: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("northnarrow-taken-")
+            })
+            .collect();
+        assert_eq!(aside.len(), 1);
+        assert!(
+            aside[0].path().join("PROTECTED_PIDS").exists(),
+            "kept, not removed"
+        );
+        assert!(
+            the_next_root(&root, &m).is_err(),
+            "the new one is not the manifest's"
+        );
+        // another boot's manifest
+        let mut other = manifest();
+        other.boot_id = "00000000-0000-0000-0000-000000000000".into();
+        assert!(this_boot(&other).unwrap_err().contains("another boot's"));
+        assert!(this_boot(&manifest()).is_ok());
         // a start that cannot prove itself drops its own pins, the
         // directories stay (the unit's lock)
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/FS_GRANTS"), "").unwrap();
         std::fs::write(root.join("link_x"), "").unwrap();
         let (n, left) = drop_own_pins(&root);
         assert_eq!((n, left.len()), (2, 0));
         assert!(root.join("sub").is_dir());
-        assert!(fresh_root(&root, 5, None).is_ok());
         assert_eq!(drop_own_pins(&d.path().join("absent")), (0, vec![]));
     }
 
@@ -1654,7 +1883,6 @@ mod tests {
         let l = leftover(take_with(
             &dir,
             &root,
-            None,
             || Manifest::verify(&corrupt, &vk),
             never,
         ));
@@ -1669,7 +1897,6 @@ mod tests {
         let l = leftover(take_with(
             &dir,
             &root,
-            None,
             || Manifest::verify("garbage\n", &vk),
             never,
         ));
@@ -1678,40 +1905,42 @@ mod tests {
         leftover(take_with(
             &dir,
             &root,
-            None,
             || Manifest::verify(&theirs, &vk),
             never,
         ));
         let gone = d.path().join("no-manifest");
-        leftover(take(&dir, &root, &gone, None, Ok(Some(vk)), never));
+        leftover(take(&dir, &root, &gone, Ok(Some(vk)), never));
         // no key, or a key that cannot be read
-        leftover(take(&dir, &root, &gone, None, Ok(None), never));
-        leftover(take(&dir, &root, &gone, None, Err("closed".into()), never));
+        leftover(take(&dir, &root, &gone, Ok(None), never));
+        leftover(take(&dir, &root, &gone, Err("closed".into()), never));
 
         // a verified manifest, but a root that is not fresh: a leftover of
-        // its window, the adoption never tried
+        // its window, the adoption never tried (fix round of #662: a root
+        // the predecessor did not make, by the manifest's `next_root`; set
+        // aside, the name made again)
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("prog_planted"), b"").unwrap();
         let l = leftover(take_with(
             &dir,
             &root,
-            None,
             || Manifest::verify(&text, &vk),
             never,
         ));
         assert_eq!(l.generation, 42);
-        std::fs::remove_file(root.join("prog_planted")).unwrap();
+        // the predecessor's own next root from here on
+        let mut m = manifest();
+        m.next_root = dir_key(&root);
+        let ours = m.signed_with(&key).unwrap();
         // the adoption failing: a leftover too
         let l = leftover(take_with(
             &dir,
             &root,
-            None,
-            || Manifest::verify(&text, &vk),
+            || Manifest::verify(&ours, &vk),
             |_: &Path, _: &[PinEntry]| Err::<usize, String>("held refused".into()),
         ));
         assert!(l.why.contains("held refused"), "{}", l.why);
         // the one way in: verified, fresh, adopted
-        match take_with(&dir, &root, None, || Manifest::verify(&text, &vk), adopt_ok) {
+        match take_with(&dir, &root, || Manifest::verify(&ours, &vk), adopt_ok) {
             Taken::Adopted {
                 manifest,
                 predecessor,

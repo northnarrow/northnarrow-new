@@ -1918,8 +1918,10 @@ fn a_staged_successor_is_kept_from_every_write_after_its_check() {
     assert!(body(&ip, "protected_link_deny").contains(
         "if let Some(old_inode) = inode_from_dentry(ctx.arg(0), hook::INODE_LINK) {\n            if deny_if_protected(FS_OP_LINK, old_inode, hook::INODE_LINK) {"
     ));
-    assert!(body(&ip, "try_protected_write_deny")
-        .contains("protected_verdict(FS_OP_WRITE, inode, hook::FILE_PERMISSION)"));
+    assert!(
+        body(&ip, "try_protected_write_deny")
+            .contains("protected_verdict(FS_OP_WRITE, inode, hook::FILE_PERMISSION)")
+    );
     let rm = code("agent-ebpf/src/role_maps.rs");
     in_order(
         body(&rm, "nn_shared_map_refused"),
@@ -1943,11 +1945,86 @@ fn a_staged_successor_is_kept_from_every_write_after_its_check() {
     )
     .unwrap();
     assert!(body(&su, "open_staged").contains("libc::O_NONBLOCK"));
-    assert!(body(&su, "stage_opened")
-        .contains("register_in(&mut *map, generation, &mut opened, &shared_mappings)?"));
+    assert!(
+        body(&su, "stage_opened")
+            .contains("register_in(&mut *map, generation, &mut opened, &shared_mappings)?")
+    );
     let w = code("agent/src/admin/handlers/window.rs");
     assert!(w.contains("successor::stage_opened(ov.bpffs_root(), req.generation, out)"));
-    assert!(!su.contains("pub fn stage("), "no registration outside that order");
+    // the tree's manifest, opened never blocking too (P3)
+    assert!(
+        body(&w, "installer_manifest")
+            .contains("libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,")
+    );
+    assert!(
+        !su.contains("pub fn stage("),
+        "no registration outside that order"
+    );
+}
+
+/// Named test (lot 2.4b, the fix round of #662, F3): the new agent never
+/// reuses a pin root it did not get from its predecessor. The old agent
+/// makes the next root itself before its stop — exclusively, registered in
+/// its own set — and signs its device and inode, and the boot, in the
+/// manifest; the start pins only into that directory (checked before any
+/// adoption), sets any other aside and makes the name again; no state line
+/// any root could write decides it any more; the installer gives the name
+/// to the next root right after the move.
+#[test]
+fn the_successor_pins_only_into_the_root_its_predecessor_made() {
+    let h = code("crates/nn-linux/src/anti_tamper/handover.rs");
+    in_order(
+        body(&h, "write_for_stop"),
+        &[
+            "pin_rings(root)?;",
+            "let next_root = make_next_root(root)?;",
+            "boot_id: boot_id()?,",
+            "let text = m.signed_with(signer.as_ref())?;",
+        ],
+    )
+    .unwrap();
+    let make = body(&h, "make_next_root");
+    in_order(
+        make,
+        &[
+            "std::fs::remove_dir(&next)",
+            ".create(&next)",
+            "super::filesystem::register_runtime_inodes(",
+            "super::filesystem::PROTECTED_DIR_FLAGS",
+        ],
+    )
+    .unwrap();
+    assert!(!make.contains("recursive(true)"), "created exclusively");
+    in_order(
+        body(&h, "take_with"),
+        &[
+            "if let Err(why) = this_boot(&manifest) {",
+            "if let Err(why) = the_next_root(root, &manifest) {",
+            "let aside = take_back_root(root);",
+            "match adopt(dir, &manifest.pins) {",
+        ],
+    )
+    .unwrap();
+    assert!(
+        !h.contains("fn fresh_root("),
+        "no one-time look at the root"
+    );
+    assert!(
+        !body(&h, "take_with").contains("State::"),
+        "no state line decides it"
+    );
+    assert!(body(&h, "the_next_root").contains("key != m.next_root"));
+    let i = fs::read_to_string(repo_root().join("deploy/install.sh")).unwrap();
+    let mv = &i[i.find("handover_move_root() {").unwrap()..];
+    let mv = &mv[..mv.find("\n}\n").unwrap()];
+    in_order(
+        mv,
+        &[
+            "mv -T -- \"$BPFFS_ROOT\" \"$(handover_dir)\" || return 1",
+            "mv -T -- \"$(handover_next_dir)\" \"$BPFFS_ROOT\" || {",
+        ],
+    )
+    .unwrap();
 }
 
 /// Named test (lot 2.4b): the role of an executable is our binaries'

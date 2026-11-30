@@ -202,12 +202,18 @@ const KNOWN: &[(&str, &str, &str)] = &[
     // lot 2.4b: the handover's state file, read at a start that finds a
     // handover directory
     (
+        "crates/nn-linux/src/anti_tamper/bpf_defense.rs",
+        "read_to_string(format!(\"/proc/self/fdinfo/{fd}\"))",
+        "lot 2.4b (the fix round of #662, F1): the facts of a pinned object that would vouch \
+         for a previous start's pair (its program's tag, type, link type): unread, nothing \
+         vouches — the pair stays foreign (signed), never registered as the agent's own",
+    ),
+    (
         "crates/nn-linux/src/anti_tamper/handover.rs",
         "read_to_string(path)",
-        "lot 2.4b: the handover's state (`/run/northnarrow/handover.state`), read when a start \
-         finds a handover directory: unreadable is judged absent, so a new pin root that is not \
-         empty is not this handover's and its maps are never reused — the directory is a \
-         leftover (signed) and the start enforces on its own set; never a wider adoption",
+        "lot 2.4b: the handover's state (`/run/northnarrow/handover.state`): unreadable is \
+         judged absent — never a wider adoption (since the fix round of #662 no start's pin \
+         root is decided on it: only the signed manifest's next root is reused)",
     ),
     // lot 2.3a: the block devices behind the agent's files, read at the
     // start: a failed read leaves a device out of the set (the start's warn

@@ -785,6 +785,11 @@ tracker_pin_dirs() {
         [[ -d "$d" ]] && echo "$d"
     done
     [[ -d "$BPFFS_ROOT"-handover ]] && echo "$BPFFS_ROOT-handover"
+    # fix round of #662 (F3): the next root an old agent made for an
+    # upgrade, and a root set aside by a start that would not reuse it
+    for d in "$BPFFS_ROOT"-next "$BPFFS_ROOT"-taken-*; do
+        [[ -d "$d" ]] && echo "$d"
+    done
     return 0
 }
 # >>> rm_pin_root (the same text in install.sh and uninstall.sh; xtask/tests/install_scripts.rs keeps them equal)

@@ -439,9 +439,10 @@ const KNOWN: &[(&str, usize, &str)] = &[
     ),
     (
         "antitamper-bpf/src/lib.rs",
-        1,
-        "lot 2.4b: a pin root's name suffix (`-handover`, the directory a predecessor's set \
-         waits in): no option",
+        2,
+        "lot 2.4b: a pin root's name suffixes (`-handover`, the directory a predecessor's set \
+         waits in; `-next`, the one an old agent makes for its successor, the fix round of \
+         #662): no option",
     ),
     (
         "agent/src/cow/fanotify.rs",

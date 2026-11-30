@@ -387,12 +387,15 @@ pub fn shared_mappings(key: &InodeKey) -> Vec<String> {
         let Some(pid) = pid.to_str().and_then(|p| p.parse::<u32>().ok()) else {
             continue;
         };
-        let Ok(text) = antitamper_bpf::kernel_roots::read_to_string(format!("/proc/{pid}/maps"))
-        else {
-            continue;
-        };
-        if maps_share(&text, key) {
-            out.push(format!("pid {pid}"));
+        match antitamper_bpf::kernel_roots::read_to_string(format!("/proc/{pid}/maps")) {
+            Ok(text) if maps_share(&text, key) => out.push(format!("pid {pid}")),
+            Ok(_) => {}
+            // gone meanwhile: it maps nothing any more
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(libc::ESRCH) => {}
+            // unread: not known to map nothing (refused)
+            Err(e) => out.push(format!("pid {pid} (its mappings unread: {e})")),
         }
     }
     out
@@ -844,7 +847,11 @@ mod tests {
             return;
         }
         let _serial = STAGED_TEST.lock();
-        assert!(stage_opened(None, 1, Vec::new()).unwrap_err().contains("not held"));
+        assert!(
+            stage_opened(None, 1, Vec::new())
+                .unwrap_err()
+                .contains("not held")
+        );
         assert!(images().is_empty());
         assert!(staged().is_empty());
         assert!(!retain_window(None), "nothing staged, nothing cleared");
@@ -861,7 +868,8 @@ mod tests {
     impl EntryMap for FakeMap {
         fn put(&mut self, key: &InodeKey, entry: SuccessorEntry) -> Result<(), String> {
             self.now.insert(key.ino, entry.role);
-            self.log.push(format!("put {} role {}", key.ino, entry.role));
+            self.log
+                .push(format!("put {} role {}", key.ino, entry.role));
             Ok(())
         }
         fn drop_key(&mut self, key: &InodeKey) {
@@ -922,7 +930,10 @@ mod tests {
         );
         assert_eq!(*seen.lock(), [11, 12], "checked once protected");
         use sha2::Digest;
-        assert_eq!(got[0].sha256, <[u8; 32]>::from(sha2::Sha256::digest(b"agent")));
+        assert_eq!(
+            got[0].sha256,
+            <[u8; 32]>::from(sha2::Sha256::digest(b"agent"))
+        );
 
         // rewritten after the protection began: in the hash, refused
         let mut map = FakeMap::default();

@@ -1449,7 +1449,11 @@ fn set_aside(foreign: &mut [String], misnamed: &[(usize, PathBuf)]) {
             .find(|t| antitamper_bpf::kernel_roots::symlink_metadata(t).is_err());
         let moved = target
             .ok_or_else(|| "no free name".to_string())
-            .and_then(|t| std::fs::rename(path, &t).map(|()| t).map_err(|e| e.to_string()));
+            .and_then(|t| {
+                std::fs::rename(path, &t)
+                    .map(|()| t)
+                    .map_err(|e| e.to_string())
+            });
         *entry = match moved {
             Ok(t) => format!(
                 "{}: {why} — it held the set's pin name {} and was moved aside (still pinned, \
@@ -4023,7 +4027,10 @@ mod tests {
         assert_eq!(pins.previous, 0, "{:?}", pins.foreign);
         assert!(previous_own_ids(&pins.previous_objs).is_empty());
         assert_eq!(pins.foreign.len(), 4, "{:?}", pins.foreign);
-        assert!(pins.misnamed.is_empty(), "not in the root: left where it is");
+        assert!(
+            pins.misnamed.is_empty(),
+            "not in the root: left where it is"
+        );
     }
 
     /// Named test (lot 2.4b fix round, F1): in the pin root itself, a pair
@@ -4037,18 +4044,47 @@ mod tests {
         let facts_with = |prog: &'static str, link: &'static str| {
             move |p: &Path| -> Option<PinFacts> {
                 let n = p.file_name()?.to_str()?;
-                Some(parse_pin_facts(if n.starts_with("link_") { link } else { prog }))
+                Some(parse_pin_facts(if n.starts_with("link_") {
+                    link
+                } else {
+                    prog
+                }))
             }
         };
         let good_prog = "prog_type:\t29\nprog_tag:\t00000000000000aa\n";
         let good_link = "link_type:\ttracing\nprog_tag:\t00000000000000aa\nattach_type:\t27\n";
         let cases: [(&str, &str, &str, bool); 6] = [
             ("this start's", good_prog, good_link, true),
-            ("another tag", "prog_type:\t29\nprog_tag:\t00000000000000bb\n", "link_type:\ttracing\nprog_tag:\t00000000000000bb\nattach_type:\t27\n", false),
-            ("cgroup_skb", "prog_type:\t8\nprog_tag:\t00000000000000aa\n", good_link, false),
-            ("not tracing", good_prog, "link_type:\tcgroup\nprog_tag:\t00000000000000aa\nattach_type:\t27\n", false),
-            ("lsm cgroup", good_prog, "link_type:\ttracing\nprog_tag:\t00000000000000aa\nattach_type:\t43\n", false),
-            ("no attach type", good_prog, "link_type:\ttracing\nprog_tag:\t00000000000000aa\n", false),
+            (
+                "another tag",
+                "prog_type:\t29\nprog_tag:\t00000000000000bb\n",
+                "link_type:\ttracing\nprog_tag:\t00000000000000bb\nattach_type:\t27\n",
+                false,
+            ),
+            (
+                "cgroup_skb",
+                "prog_type:\t8\nprog_tag:\t00000000000000aa\n",
+                good_link,
+                false,
+            ),
+            (
+                "not tracing",
+                good_prog,
+                "link_type:\tcgroup\nprog_tag:\t00000000000000aa\nattach_type:\t27\n",
+                false,
+            ),
+            (
+                "lsm cgroup",
+                good_prog,
+                "link_type:\ttracing\nprog_tag:\t00000000000000aa\nattach_type:\t43\n",
+                false,
+            ),
+            (
+                "no attach type",
+                good_prog,
+                "link_type:\ttracing\nprog_tag:\t00000000000000aa\n",
+                false,
+            ),
         ];
         for (label, prog, link, ours) in cases {
             let bpffs = tempfile::tempdir().unwrap();
@@ -4095,8 +4131,38 @@ mod tests {
                 );
             }
             assert!(!root.join("link_socket_connect_deny").exists(), "{label}");
-            assert!(root.join("foreign-link_socket_connect_deny").exists(), "{label}");
+            assert!(
+                root.join("foreign-link_socket_connect_deny").exists(),
+                "{label}"
+            );
         }
+    }
+
+    /// Named test (lot 2.4b fix round of #662, F1): the census loads this
+    /// start's programs of the set that have pins in the root before it
+    /// reads its own programs' ids and tags, vouches with those tags, and
+    /// moves an unvouched set name aside before the foreign pins are kept
+    /// for their signed findings.
+    #[test]
+    fn the_census_vouches_with_this_start_s_tags_and_sets_unvouched_names_aside() {
+        let src = include_str!("bpf_defense.rs");
+        let reg = &src[src.find("pub(crate) fn register_own_objects(").unwrap()..];
+        let reg = &reg[..reg.find("\n}\n").unwrap()];
+        let at = |n: &str| reg.find(n).unwrap_or_else(|| panic!("{n}"));
+        assert!(
+            at("preload_vouching_programs(ebpf, root);") < at("let our_tags = our_set_tags(ebpf);")
+        );
+        assert!(
+            at("let our_tags = our_set_tags(ebpf);") < at("for (name, prog) in ebpf.programs() {")
+        );
+        assert!(
+            at("root: pin_root,")
+                < at("let pins = split_pins(&walk, &own_maps, &own_progs, &vouch);")
+        );
+        assert!(
+            at("set_aside(&mut foreign, &misnamed);")
+                < at("*guard.0.foreign_pins.lock() = foreign;")
+        );
     }
 
     /// Named test (lot 2.4b, the unpinned links): a previous start's pin

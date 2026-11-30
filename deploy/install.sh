@@ -3090,6 +3090,33 @@ handover_move_root() {
     fi
     mv -T -- "$BPFFS_ROOT" "$(handover_dir)" || return 1
     echo "$NN_SELF: $BPFFS_ROOT moved to $(handover_dir): the old set stays attached until the new agent releases it"
+    # fix round of #662 (F3): the pin root the old agent made for its
+    # successor (kept by the old set, named in its signed manifest) takes
+    # the name at once — the new agent pins only there
+    if [[ -d "$(handover_next_dir)" ]]; then
+        mv -T -- "$(handover_next_dir)" "$BPFFS_ROOT" || {
+            echo "$NN_SELF: $(handover_next_dir) could not take the name $BPFFS_ROOT" >&2
+            return 1
+        }
+    else
+        echo "$NN_SELF: no $(handover_next_dir): the new agent will not take the old set (its pin root is not the one the old agent made)" >&2
+    fi
+}
+# Lot 2.4b (fix round of #662, F3): the next pin root the old agent made.
+handover_next_dir() {
+    echo "${BPFFS_ROOT%/}-next"
+}
+# Lot 2.4b (fix round of #662, F3): the new agent's pins in its root gone,
+# the directory kept — the one the old agent made for this handover: the
+# restored agent takes it again by the inode its manifest names.
+handover_empty_root() {
+    local i
+    for ((i = 0; i < 4; i++)); do
+        mountpoint -q -- "$BPFFS_ROOT" 2>/dev/null || break
+        umount -- "$BPFFS_ROOT" 2>/dev/null || umount -l -- "$BPFFS_ROOT" 2>/dev/null || break
+    done
+    [[ -d "$BPFFS_ROOT" ]] && find "$BPFFS_ROOT" -mindepth 1 -delete 2>/dev/null
+    return 0
 }
 # Start the new agent beside the old set and wait for its word.
 handover_start_agent() {
@@ -3174,9 +3201,10 @@ handover_wait_exit() {
 }
 # The rollback of a handover the new agent did not complete: it exited
 # without its proof (its own pins dropped), the old set still in
-# $(handover_dir). Its empty root goes (best effort: the restored agent
-# accepts one with directories only), the old role binaries come back by
-# their own inodes, and the restored agent adopts its own set again.
+# $(handover_dir). Its root is emptied, the directory kept (the one the old
+# agent made for the handover: the restored agent pins only there), the old
+# role binaries come back by their own inodes, and the restored agent
+# adopts its own set again.
 # Non-zero when the new agent still runs: its own window takes it down
 # (txn_take_down_new).
 handover_take_down() {
@@ -3191,7 +3219,7 @@ handover_take_down() {
     fi
     # its exit 78 leaves the unit failed: `systemctl --failed` stays empty
     systemctl reset-failed northnarrow-agent.service 2>/dev/null || true
-    rm_pin_root
+    handover_empty_root
     echo "$NN_SELF: the new agent kept the old set in $(handover_dir): the restored agent adopts it again"
     return 0
 }

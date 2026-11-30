@@ -8885,6 +8885,44 @@ fn handover_run(dir: &Path, prelude: &str, cmd: &str) -> (i32, String, String) {
     )
 }
 
+/// Named test (lot 2.4b, the fix round of #662, F3): the pin root moved
+/// aside, the next root the old agent made (kept by the old set, named in
+/// its signed manifest) takes the name at once — no instant where the name
+/// is free for a directory no set keeps; a name taken in between fails the
+/// move (the rollback), never a planted root kept.
+#[test]
+fn the_old_agent_s_next_root_takes_the_name_at_once() {
+    use std::os::unix::fs::MetadataExt;
+    let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+    let dir = handover_case("handover-next-root", 0);
+    fs::create_dir_all(dir.join("bpf/northnarrow/sub")).unwrap();
+    fs::create_dir_all(dir.join("bpf/northnarrow-next")).unwrap();
+    let next = ino(&dir.join("bpf/northnarrow-next"));
+    let ok = "mountpoint() { return 1; }";
+    let (_, out, err) = handover_run(&dir, ok, "handover_move_root; echo rc=$?");
+    assert!(out.contains("rc=0"), "{out}{err}");
+    assert!(
+        dir.join("bpf/northnarrow-handover/sub").is_dir(),
+        "the old set aside"
+    );
+    assert_eq!(
+        ino(&dir.join("bpf/northnarrow")),
+        next,
+        "the next root took the name"
+    );
+    assert!(!dir.join("bpf/northnarrow-next").exists());
+    // the name taken in between (a directory holding a map): the move fails
+    fs::remove_dir_all(dir.join("bpf/northnarrow-handover")).unwrap();
+    fs::create_dir_all(dir.join("bpf/northnarrow-next")).unwrap();
+    let racer = "mountpoint() { return 1; }\n\
+        mv() { command mv \"$@\" || return; [ \"$4\" = \"$(handover_dir)\" ] && mkdir -p \"$BPFFS_ROOT\" && : > \"$BPFFS_ROOT/PROTECTED_PIDS\"; return 0; }";
+    let (_, out, err) = handover_run(&dir, racer, "handover_move_root; echo rc=$?");
+    assert!(
+        out.contains("rc=1") && err.contains("could not take the name"),
+        "{out}{err}"
+    );
+}
+
 /// Named test (lot 2.4b, lab round r3: ROLLBACK INCOMPLETE): a new agent
 /// that said `kept` exits on its own a moment later (exit 78, its own pins
 /// dropped). The rollback waits for that exit — the unit `activating`,
@@ -8897,6 +8935,8 @@ fn handover_run(dir: &Path, prelude: &str, cmd: &str) -> (i32, String, String) {
 fn a_refused_handover_s_rollback_waits_for_the_new_agent_s_exit() {
     let dir = handover_case("handover-kept-exit", 0);
     fs::create_dir_all(dir.join("bpf/northnarrow-handover")).unwrap();
+    fs::create_dir_all(dir.join("bpf/northnarrow")).unwrap();
+    fs::write(dir.join("bpf/northnarrow/link_x"), "").unwrap();
     fs::write(dir.join("handover.state"), "kept 7 no proof\n").unwrap();
     // `is-active`: activating, active, active, then failed (exit 3)
     let going = "HANDOVER_EXIT_WAIT=5\n\
@@ -8914,7 +8954,9 @@ fn a_refused_handover_s_rollback_waits_for_the_new_agent_s_exit() {
         calls.contains("systemctl reset-failed northnarrow-agent.service"),
         "{calls}"
     );
-    assert!(calls.contains("rm_pin_root"), "{calls}");
+    // fix round of #662 (F3): emptied, the directory kept
+    assert!(!calls.contains("rm_pin_root"), "{calls}");
+    assert!(dir.join("bpf/northnarrow").is_dir(), "the root kept");
     assert!(
         fs::read_to_string(dir.join("n"))
             .unwrap()
@@ -9293,8 +9335,11 @@ fn a_failed_handover_restores_the_role_binaries_by_their_own_inodes() {
         "not switched: dropped"
     );
 
-    // the take-down: the new agent stopped, the old set aside
+    // the take-down: the new agent stopped, the old set aside, its root
+    // (the one the old agent made) holding its pins
     fs::create_dir_all(dir.join("bpf/northnarrow-handover")).unwrap();
+    fs::create_dir_all(dir.join("bpf/northnarrow/sub")).unwrap();
+    fs::write(dir.join("bpf/northnarrow/sub/link_x"), "").unwrap();
     let stopped = "systemctl() { [ \"$1\" = is-active ] && return 3; echo \"systemctl $*\" >> \"$BPFFS_ROOT/../../calls\"; }";
     let (_, out, err) = handover_run(&dir, stopped, "handover_take_down; echo rc=$?");
     assert!(
@@ -9302,7 +9347,15 @@ fn a_failed_handover_restores_the_role_binaries_by_their_own_inodes() {
         "{out}{err}"
     );
     let calls = fs::read_to_string(dir.join("calls")).unwrap();
-    assert!(calls.contains("rm_pin_root"), "{calls}");
+    // fix round of #662 (F3): the root emptied, its directory kept — the
+    // one the old agent made (the restored agent pins only there)
+    assert!(!calls.contains("rm_pin_root"), "{calls}");
+    assert!(dir.join("bpf/northnarrow").is_dir(), "the root kept");
+    assert_eq!(
+        fs::read_dir(dir.join("bpf/northnarrow")).unwrap().count(),
+        0,
+        "emptied"
+    );
     assert!(!calls.contains("systemctl start"), "{calls}");
     let running = "systemctl() { [ \"$1\" = is-active ] && return 0; }";
     let (_, out, _) = handover_run(&dir, running, "handover_take_down; echo rc=$?");

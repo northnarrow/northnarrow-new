@@ -546,6 +546,20 @@ pub fn handover_dir(root: &Path) -> Option<PathBuf> {
     Some(root.with_file_name(n))
 }
 
+/// Lot 2.4b (the fix round of #662, F3): the suffix of the pin root an old
+/// agent makes for its successor before its controlled stop
+/// ([`next_root_dir`]).
+pub const NEXT_SUFFIX: &str = "-next";
+
+/// Lot 2.4b (the fix round of #662, F3): the next pin root's path beside
+/// `root` (`<root>-next`): made and kept by the old set, renamed to the
+/// root's name by the installer once the root is moved aside.
+pub fn next_root_dir(root: &Path) -> Option<PathBuf> {
+    let mut n = root.file_name()?.to_os_string();
+    n.push(NEXT_SUFFIX);
+    Some(root.with_file_name(n))
+}
+
 /// `statfs(2)` magic for a BPF filesystem mount (`uapi/linux/magic.h`
 /// `BPF_FS_MAGIC`). Used to fail *soft* with an actionable message
 /// when `/sys/fs/bpf` isn't a bpffs mount, rather than letting aya
@@ -924,7 +938,10 @@ pub fn attach_set_lsm(
     // fix round (F1): on its listed hook only — the census may have loaded
     // it there already
     if set_hook(program_name) != Some(hook_name) {
-        anyhow::bail!("{program_name} attaches on {:?}, not {hook_name}", set_hook(program_name));
+        anyhow::bail!(
+            "{program_name} attaches on {:?}, not {hook_name}",
+            set_hook(program_name)
+        );
     }
     let Some(root) = set_root() else {
         return attach_transient(ebpf, program_name, hook_name, btf);
