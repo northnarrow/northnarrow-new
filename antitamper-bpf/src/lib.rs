@@ -530,6 +530,22 @@ pub const PROTECTED_OBSERVERS_MAP_NAME: &str = "PROTECTED_OBSERVERS";
 /// sharing one root.
 pub const DEFAULT_BPFFS_ROOT: &str = "/sys/fs/bpf/northnarrow";
 
+/// Lot 2.4b: the suffix of the handover directory ([`handover_dir`]).
+pub const HANDOVER_SUFFIX: &str = "-handover";
+
+/// Lot 2.4b: where an upgrade moves the predecessor's pin root instead of
+/// removing it (`<root>-handover`, beside it: under the prefix the BPF
+/// guard keeps from foreign handles). Its links stay pinned, its deny hooks
+/// enforcing, until the new agent has attached and verified every one of
+/// its programs in a fresh `root` and releases them
+/// ([`held::release_predecessor`]). `None` for a root with no name.
+pub fn handover_dir(root: &Path) -> Option<PathBuf> {
+    let name = root.file_name()?;
+    let mut n = name.to_os_string();
+    n.push(HANDOVER_SUFFIX);
+    Some(root.with_file_name(n))
+}
+
 /// `statfs(2)` magic for a BPF filesystem mount (`uapi/linux/magic.h`
 /// `BPF_FS_MAGIC`). Used to fail *soft* with an actionable message
 /// when `/sys/fs/bpf` isn't a bpffs mount, rather than letting aya

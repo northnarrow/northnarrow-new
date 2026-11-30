@@ -393,6 +393,169 @@ fn obj_get(path: &Path) -> Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
 }
 
+// ── Lot 2.4b: an upgrade with no protection gap ─────────────────────────
+//
+// An upgrade moves the predecessor's pin root aside ([`crate::handover_dir`],
+// `<root>-handover`) instead of removing it: its links stay pinned and its
+// deny hooks enforcing while the new agent loads into a fresh pin root
+// (fresh maps: an upgrade's maps may not be the predecessor's layout). The
+// new agent holds a descriptor of each of the predecessor's links
+// ([`adopt_predecessor`]: they stay attached if a pin is removed or hidden
+// meanwhile) and releases them ([`release_predecessor`]) only with a
+// [`Verified`]: every one of its own programs attached and its deny
+// self-test passed. There is no instant with neither set attached.
+
+/// Lot 2.4b: the predecessor's pins found in the handover directory, its
+/// links held.
+pub struct Predecessor {
+    dir: PathBuf,
+    /// The entries, in the order they are released ([`release_order`]).
+    entries: Vec<PathBuf>,
+    /// A descriptor of each link pin that could be opened.
+    links: Vec<OwnedFd>,
+}
+
+impl Predecessor {
+    /// The handover directory.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+    /// How many pins it holds, and how many of its links are held.
+    pub fn counts(&self) -> (usize, usize) {
+        (self.entries.len(), self.links.len())
+    }
+}
+
+/// Lot 2.4b: the proof that this start attached every one of its programs
+/// and passed its deny self-test — the only way to [`release_predecessor`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct Verified {
+    programs: usize,
+}
+
+impl Verified {
+    /// `attached` programs attached, `missing` the ones that are not, the
+    /// deny self-test passed or not: a proof only with nothing missing, at
+    /// least one program attached and the self-test passed — else why not.
+    pub fn of(
+        attached: usize,
+        missing: &[String],
+        selftest_passed: bool,
+    ) -> std::result::Result<Verified, String> {
+        if !missing.is_empty() {
+            return Err(format!(
+                "{} of this start's programs not attached ({})",
+                missing.len(),
+                missing.join("; ")
+            ));
+        }
+        if attached == 0 {
+            return Err("no program of this start attached".to_string());
+        }
+        if !selftest_passed {
+            return Err("the deny self-test did not pass".to_string());
+        }
+        Ok(Verified { programs: attached })
+    }
+    /// The programs attached.
+    pub fn programs(&self) -> usize {
+        self.programs
+    }
+}
+
+/// Lot 2.4b: what [`release_predecessor`] removed.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Released {
+    pub links: usize,
+    pub programs: usize,
+    pub others: usize,
+    /// The entries that could not be removed (path: error).
+    pub left: Vec<String>,
+}
+
+/// Lot 2.4b: the order the predecessor's pins are released in — its links
+/// first (each one detaches a hook of the old set: the new set is attached),
+/// then its programs, then the rest (maps), by name within each.
+pub fn release_order(mut names: Vec<PathBuf>) -> Vec<PathBuf> {
+    let rank = |p: &PathBuf| {
+        let n = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if n.starts_with("link_") {
+            0
+        } else if n.starts_with("prog_") {
+            1
+        } else {
+            2
+        }
+    };
+    names.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.cmp(b)));
+    names
+}
+
+/// Lot 2.4b: the predecessor's pins in `dir` (the handover directory),
+/// each of its links held by a descriptor of this process. A link that
+/// cannot be opened is kept by its pin alone (said); `Err` when `dir`
+/// cannot be read.
+pub fn adopt_predecessor(dir: &Path) -> Result<Predecessor> {
+    let mut entries = Vec::new();
+    for e in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        entries.push(e.with_context(|| format!("reading {}", dir.display()))?.path());
+    }
+    let entries = release_order(entries);
+    let mut links = Vec::new();
+    for p in &entries {
+        let is_link = p
+            .file_name()
+            .is_some_and(|n| n.as_bytes().starts_with(b"link_"));
+        if !is_link {
+            continue;
+        }
+        match obj_get(p) {
+            Ok(fd) => links.push(fd),
+            Err(e) => warn!(
+                path = %p.display(),
+                error = format!("{e:#}"),
+                "upgrade handover: a link of the predecessor not held (kept by its pin alone)"
+            ),
+        }
+    }
+    Ok(Predecessor {
+        dir: dir.to_path_buf(),
+        entries,
+        links,
+    })
+}
+
+/// Lot 2.4b: release the predecessor — only with `verified` (every one of
+/// this start's programs attached, its deny self-test passed). Each pin is
+/// unlinked in [`release_order`], then the descriptors held are dropped and
+/// the directory removed. What was removed, and what was left.
+pub fn release_predecessor(p: Predecessor, verified: Verified) -> Released {
+    let _ = verified;
+    let mut out = Released::default();
+    for e in &p.entries {
+        let n = e.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let removed = if crate::kernel_roots::symlink_metadata(e).is_ok_and(|m| m.is_dir()) {
+            std::fs::remove_dir_all(e)
+        } else {
+            std::fs::remove_file(e)
+        };
+        match removed {
+            Ok(()) if n.starts_with("link_") => out.links += 1,
+            Ok(()) if n.starts_with("prog_") => out.programs += 1,
+            Ok(()) => out.others += 1,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => out.left.push(format!("{}: {err}", e.display())),
+        }
+    }
+    drop(p.links);
+    if let Err(err) = std::fs::remove_dir(&p.dir) {
+        if err.kind() != io::ErrorKind::NotFound {
+            out.left.push(format!("{}: {err}", p.dir.display()));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,5 +746,62 @@ mod tests {
         assert_eq!(release(&base.join("missing")), 0);
         assert_eq!(release(base), 2);
         assert!(ours(&held()).is_empty());
+    }
+
+    /// Named test (lot 2.4b): the predecessor's links are released first
+    /// (each detaches a hook of the old set), then its programs, then its
+    /// maps — by name within each kind.
+    #[test]
+    fn the_predecessor_is_released_links_first() {
+        let got = release_order(
+            ["PROTECTED_PIDS", "prog_task_kill", "link_task_kill", "link_bpf", "prog_bpf", "EXEC_MARKS"]
+                .iter()
+                .map(|n| PathBuf::from(format!("/h/{n}")))
+                .collect(),
+        );
+        let names: Vec<_> = got
+            .iter()
+            .map(|p| p.file_name().unwrap().to_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            names,
+            ["link_bpf", "link_task_kill", "prog_bpf", "prog_task_kill", "EXEC_MARKS", "PROTECTED_PIDS"]
+        );
+    }
+
+    /// Named test (lot 2.4b): the proof of a verified start — nothing
+    /// missing, at least one program attached, the deny self-test passed;
+    /// each lack refuses it with its reason.
+    #[test]
+    fn only_a_whole_verified_start_may_release_the_predecessor() {
+        assert_eq!(Verified::of(30, &[], true).unwrap().programs(), 30);
+        let e = Verified::of(30, &["task_kill not attached".to_string()], true).unwrap_err();
+        assert!(e.contains("1 of this start's programs not attached"), "{e}");
+        assert!(Verified::of(0, &[], true).unwrap_err().contains("no program"));
+        assert!(Verified::of(30, &[], false).unwrap_err().contains("self-test"));
+    }
+
+    /// Named test (lot 2.4b): the release removes every pin of the
+    /// handover directory and the directory itself, counted by kind; the
+    /// handover directory is the pin root's sibling.
+    #[test]
+    fn the_release_removes_the_handover_directory() {
+        let base = std::env::temp_dir().join(format!("nn-handover-{}", std::process::id()));
+        let root = base.join("northnarrow");
+        let dir = crate::handover_dir(&root).unwrap();
+        assert_eq!(dir, base.join("northnarrow-handover"));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for n in ["link_a", "link_b", "prog_a", "MAP"] {
+            std::fs::write(dir.join(n), b"").unwrap();
+        }
+        let p = adopt_predecessor(&dir).unwrap();
+        // plain files: no link is held
+        assert_eq!(p.counts(), (5, 0));
+        let r = release_predecessor(p, Verified::of(1, &[], true).unwrap());
+        assert_eq!((r.links, r.programs, r.others), (2, 1, 2));
+        assert!(r.left.is_empty(), "{:?}", r.left);
+        assert!(!dir.exists());
+        assert!(crate::handover_dir(Path::new("/")).is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
