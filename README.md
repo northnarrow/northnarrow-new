@@ -88,7 +88,9 @@ Refreshed as work lands. Stages are in the [roadmap after the alpha](ROADMAP.md#
   - done: the stage's scaffold and the design of the installer window per process tree, checked by an adversarial review and a second model before any of its code;
   - done: role marks (only our own signed binaries hold the agent and watchdog roles; system libraries are judged when they are mapped, so a distribution upgrade keeps the roles) and a guard against foreign BPF programs on our cgroups, counted and signed when present;
   - done: the installer window per process tree. Only the process tree that asked for it gets its powers; everyone else is refused and recorded. A window is opened for one command, the agent stops itself on a verified request instead of systemd's signals, and system code is frozen for outsiders while the window is open, without breaking a normal package upgrade;
-  - next: upgrades with no protection gap, the installer moved to the new window, then the watchdog, integrity and systemd lots and the stage's lab round.
+  - done: `install.sh`, `uninstall.sh` and the package hooks use the window per process tree (`apt`, `dpkg`, `dnf` and `rpm` checked in the lab on Ubuntu 24.04 and AlmaLinux 9) ([#658](https://github.com/northnarrow/northnarrow-new/pull/658));
+  - done along the way: a full check of a rotating evidence log can no longer say `OK` with rows missing ([#659](https://github.com/northnarrow/northnarrow-new/pull/659)); the TLS fingerprint is kept when the hello is read before its connect ([#656](https://github.com/northnarrow/northnarrow-new/pull/656)); the signing library is updated for RUSTSEC-2026-0620, which NorthNarrow's builds were not exposed to ([#660](https://github.com/northnarrow/northnarrow-new/pull/660));
+  - in progress: upgrades with no protection gap (the old protections stay in place until the new ones are attached and verified); then the watchdog, integrity and systemd lots and the stage's lab round.
 <!-- working-on:end -->
 
 ---
