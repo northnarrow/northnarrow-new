@@ -9061,6 +9061,27 @@ fn the_upgrade_goes_on_only_once_the_new_agent_released_the_old_set() {
         out.contains("rc=1") && out.contains("inconclusive"),
         "{out}"
     );
+    // its word read at once while it still runs (not after the wait)
+    let (_, out, _) = run(Some("kept 5 the self-test: inconclusive\n"), "active", 2);
+    assert!(
+        out.contains("rc=1") && out.contains("kept the old set enforcing: 5 the self-test"),
+        "{out}"
+    );
+    // its word written as it exits, read once more after the exit
+    let _ = fs::remove_file(dir.join("handover.state"));
+    fs::write(dir.join("handover.state"), "attached 5\n").unwrap();
+    let (_, out, _) = handover_run(
+        &dir,
+        "systemctl() { case $1 in is-active) [ \"${2:-}\" = --quiet ] && return 1; \
+         echo 'kept 5 no proof: timeout' > \"$HANDOVER_STATE\"; echo failed;; esac; }\nsleep() { :; }",
+        "HANDOVER_WAIT=2\nhandover_start_agent; echo \"rc=$? why=$HANDOVER_FAILURE\"",
+    );
+    assert!(
+        out.contains("rc=1")
+            && out.contains("kept the old set enforcing: 5 no proof: timeout")
+            && !out.contains("stopped before"),
+        "{out}"
+    );
     let (_, out, _) = run(None, "failed", 2);
     assert!(
         out.contains("rc=1") && out.contains("stopped before its handover"),
@@ -9274,8 +9295,12 @@ fn the_upgrade_runs_the_handover_s_steps_in_order() {
     let units = at("    start_units \"${UNITS_TO_RESTART[@]}\"\n    if [[ $MODE == configure ]]");
     assert!(start < waited && waited < units);
     let rollback = &s[at("txn_rollback() {")..];
+    // the call itself, not a comment naming it (mutant: the call gone)
     assert!(
-        rollback.find("handover_take_down").unwrap() < rollback.find("txn_take_down_new").unwrap()
+        rollback
+            .find("if (( ${HANDOVER:-0} )) && handover_take_down; then")
+            .unwrap()
+            < rollback.find("txn_take_down_new").unwrap()
     );
     let restore = &s[at("txn_restore() {")..];
     let restore = &restore[..restore.find("\n}\n").unwrap()];
@@ -9285,4 +9310,53 @@ fn the_upgrade_runs_the_handover_s_steps_in_order() {
     );
     let commit = &s[at("txn_commit() {")..];
     assert!(commit[..commit.find("\n}\n").unwrap()].contains("handover_commit"));
+}
+
+/// Named test (lot 2.4b, lab round 1 on ubuntu2204/2404: every upgrade took
+/// the purge path, "the requester … is not asked by the window's script
+/// (its parent … is not the window-run root's script)"): the agent takes
+/// the successors only from the window root's script itself — the
+/// requester's parent — so `nn-admin window-successor` runs in the
+/// script's own shell, never inside a command substitution (a subshell:
+/// another parent). The stub records its parent; the block's shell has an
+/// EXIT trap like install.sh's.
+#[test]
+fn the_successors_are_asked_by_the_script_s_own_shell_never_a_subshell() {
+    let dir = handover_case("handover-parent", 0);
+    write_exec(
+        &dir.join("bin/nn-admin"),
+        &format!(
+            "echo \"parent=$PPID\" >> \"{}/calls\"\necho 'taken'\nexit 0",
+            dir.display()
+        ),
+    );
+    let (st, out, err) = handover_run(
+        &dir,
+        "trap ':' EXIT",
+        "handover_prepare; echo \"rc=$? HANDOVER=$HANDOVER main=$$\"",
+    );
+    assert_eq!(st, 0, "{out}{err}");
+    assert!(out.contains("rc=0 HANDOVER=1"), "{out}{err}");
+    let main = out
+        .split("main=")
+        .nth(1)
+        .and_then(|m| m.split_whitespace().next())
+        .expect("the shell's pid")
+        .to_string();
+    let calls = fs::read_to_string(dir.join("calls")).unwrap();
+    assert!(
+        calls.contains(&format!("parent={main}\n")),
+        "window-successor's parent is not the script's shell {main}: {calls}"
+    );
+    // and nowhere a `$(` around the request, in either script
+    for rel in ["deploy/install.sh", "deploy/uninstall.sh"] {
+        let t = read(rel);
+        for (i, line) in t.lines().enumerate() {
+            assert!(
+                !(line.contains("window-successor") && line.contains("$(")),
+                "{rel}:{}: window-successor inside a command substitution",
+                i + 1
+            );
+        }
+    }
 }

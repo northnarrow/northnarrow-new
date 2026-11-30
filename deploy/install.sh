@@ -3027,7 +3027,7 @@ handover_dir() {
 # successors through the installed nn-admin (the tree's binaries never run
 # here). 0 with HANDOVER=1, or 0 with HANDOVER=0 and the reason said.
 handover_prepare() {
-    local r out rc=0
+    local r out outf rc=0
     HANDOVER=0
     if ! nn_admin_knows window-successor; then
         echo "$NN_SELF: the installed nn-admin does not know window-successor (a release before the handover): the purge path (a gap until the new agent attaches)" >&2
@@ -3051,8 +3051,13 @@ handover_prepare() {
         handover_forget
         return 1
     fi
-    out=$("$BIN_DIR/nn-admin" window-successor --agent "$BIN_DIR/northnarrow-agent.nn-new" \
-        --watchdog "$BIN_DIR/northnarrow-watchdog.nn-new" 2>&1) || rc=$?
+    # asked by this script's own shell, never from a command substitution:
+    # the agent takes the successors only from the window root's script
+    # itself (the requester's parent), and a `$(...)` is a subshell
+    outf=$(mktemp) || { echo "$NN_SELF: no temporary file for the agent's answer: no handover — the purge path" >&2; handover_forget; return 0; }
+    "$BIN_DIR/nn-admin" window-successor --agent "$BIN_DIR/northnarrow-agent.nn-new" \
+        --watchdog "$BIN_DIR/northnarrow-watchdog.nn-new" >"$outf" 2>&1 || rc=$?
+    out=$(cat -- "$outf"); rm -f -- "$outf"
     if (( rc != 0 )); then
         echo "$NN_SELF: the running agent did not take the successors (signed by it): ${out//$'\n'/ } — no handover, the purge path (a gap until the new agent attaches)" >&2
         handover_forget
