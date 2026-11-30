@@ -800,9 +800,9 @@ impl<G: ExecGuards> SensorMultiplexer<G> {
                     // the bus's lineage barrier ([`mark_known_probe_on_host`]);
                     // lot 2.4b: an upgrade's handover proof read here, before
                     // the bus, from this start's own ring
-                    |_: &FsProtectDenialRaw, e: Event| {
+                    |raw: &FsProtectDenialRaw, e: Event| {
                         crate::anti_tamper::handover::PROOF_TAP.observe(&e);
-                        (e, [None, None])
+                        no_carry(raw, e)
                     },
                 )?),
             ),
