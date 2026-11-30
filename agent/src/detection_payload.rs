@@ -200,9 +200,9 @@ pub fn held_sample(event: &Event) -> (String, String) {
         ..
     } = event
     {
-        let what = format!("{operation} {target_dev}:{target_ino}");
-        let text = format!("{comm} (pid {pid}) {what}");
-        return (what, text);
+        // one helper with the bus's held repeats, capped refusals and
+        // evicted windows (review of lot M15, F4)
+        return nn_core::bus::refusal_held_sample(*pid, comm, *operation, *target_dev, *target_ino);
     }
     let p = Principal::from_event(event);
     match file_from_event(event).or_else(|| exe_from_event(event)) {
