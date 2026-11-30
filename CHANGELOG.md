@@ -18,6 +18,27 @@ tagged `[0.1.1-alpha]`, which `verify-release-tag.sh version` and
 tag makes this block that version's dated section. What changes for an
 operator is in `UPGRADE_NOTES_0.2.md`.
 
+#### Added
+- Lot 2.8a: the benign-workload and fault-injection harness for the lab
+  guests (`deploy/lab/benign/`, driven from the host by `host-run.sh`).
+  Workloads: an apt/dnf package storm, `daemon-reload`/`daemon-reexec`
+  loops and an operator's unit file, podman churn, SQLite with root's
+  tar/rsync backups, logrotate and cron bursts, SELinux/AppArmor reloads, a
+  fork/exec storm. Faults: the agent SIGKILLed and OOM-killed (through a
+  signed window: no test hook), a clock jump, flooded rings, the state
+  directory on a small filesystem of its own, an N-2 upgrade with a
+  rollback (the published `v0.1.0-alpha`), a reboot in the middle of an
+  upgrade; and a syscall micro-benchmark with and without the agent. Per
+  scenario: the false positives with their rules, the drops by ring and
+  queue, the agent's CPU and RSS p50/p95/p99, the health after each fault,
+  held against `expected.tsv`; `xtask/tests/benign_harness.rs` checks its
+  lists, its guard and its parser. First results on Ubuntu 24.04 (6.8) and
+  AlmaLinux 9 (5.14): `docs/validation/results/benign-2026-11-30-*.md`.
+  It measures only: the false positives it found (root's backup of `/etc`
+  refused, an administrator's `bpftool` listing as 99 Highs, unit-file and
+  cron-drop-in installs as persistence, a COMBAT with kills on AlmaLinux)
+  are listed there for the lots that own the rules; no product change.
+
 #### Changed
 - Lot 2.4a: `install.sh`, `uninstall.sh` and the package hooks use the
   trusted-installer window per process tree, never the host-wide one,

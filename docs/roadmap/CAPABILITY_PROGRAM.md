@@ -15626,3 +15626,25 @@ no level changed.
   deadline's note names each stage and when it began. The posture image
   test's `None`: not reproduced (240 of 240 under 24 parallel copies); its
   failure now says the child's status, state and link.
+- Lot 2.8a (lane L, the benign-workload and fault-injection harness; no
+  level change, lab only, as measured on 30/11 with the branch's agent).
+  `deploy/lab/benign/` runs the work a server does and the faults it meets
+  on a leased guest, and records per scenario the false positives, the
+  drops, the agent's CPU/RSS and the health after each fault
+  (`docs/validation/results/benign-2026-11-30-{ubuntu2404,alma9}.md`).
+
+  | | Ubuntu 24.04, 6.8 | AlmaLinux 9.9, 5.14 |
+  |---|---|---|
+  | workloads without a false positive | 2 of 7 (`w-mac`, `w-forkexec`) | 1 of 7 (`w-forkexec`) |
+  | root's `tar czf /etc` | fails: `agent.sig.key` refused (`NN-L-AT-001` ×2) | the same; with a backup's mass `touch` it led to COMBAT and a signed kill + quarantine of two (exited) trees |
+  | root's `bpftool prog show` | `NN-L-BPF-002` High ×99 | ×99 |
+  | events dropped by the workloads | 4 025 exec events under the fork/exec storm | 0 |
+  | agent CPU p99 / RSS, workloads | 11–64 % / 84–95 MiB | 6–39 % / 74–83 MiB |
+  | syscall overhead, open / exec / connect | +23 / +22 / +31 % | +42 / +20 / +19 % |
+  | SIGKILL, OOM kill, clock jump, ring flood | back and healthy after each | the same |
+  | N-2 (`v0.1.0-alpha`) → N → rollback → N | rc 0, healthy at each step | the same (`utempter` killed under `script`: `NN-L-FIM-019`) |
+  | reboot in the middle of an upgrade | the old agent came back healthy; the upgrade run again went through | the same |
+  | state directory on its own filesystem | the agent refuses to start (`agent_mounts`, by design); once the window is gone its unmount is refused too: a reboot is the only way back | the agent refuses to start; unmounted at once, it came back (the late unmount not tried) |
+
+  The two guests ran at the same time on one host: the CPU and benchmark
+  figures carry that noise.
