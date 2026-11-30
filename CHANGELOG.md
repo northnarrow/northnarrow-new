@@ -19,6 +19,47 @@ tag makes this block that version's dated section. What changes for an
 operator is in `UPGRADE_NOTES_0.2.md`.
 
 #### Changed
+- Lot 2.4a: `install.sh`, `uninstall.sh` and the package hooks use the
+  trusted-installer window per process tree, never the host-wide one,
+  when the installed `nn-admin` knows it: the package hooks ask
+  `installer-window --for-package`, the package's own copy
+  `--script <its path>`, a release tarball's or a source tree's copy runs
+  itself again under `nn-admin window-run`, and a run already inside
+  `window-run` asks nothing. The units stop through `nn-admin
+  window-stop`; `uninstall.sh` leases each enablement link before its
+  `systemctl disable`, then stops the units (a refused stop enables them
+  again); a rollback takes the new agent down inside a `window-run` of
+  the new `nn-admin`. A root login shell's exported functions (RHEL's
+  `BASH_FUNC_which%%`) never reach the window: the script runs itself
+  again in a clean environment first. The tree's agent runs from a
+  root-owned staged copy. An upgrade from v0.1.1-alpha keeps the old
+  agent's host-wide window, said on one line; the path taken is recorded
+  in the system log. The pre-removal hook disables the units only once
+  their pins are gone. The rpm hooks name their package to install.sh (rpm
+  4.16 gives scriptlets no `RPM_*` variable); the tree's agent is staged on
+  a file system that allows exec (Ubuntu's `/run` is noexec); the
+  uninstall removes the tracker's pins before the pin root. The review's
+  fix round (#658): under `apt-get`, `apt` and `aptitude` the agent lets
+  through the front end holding dpkg's front-end lock above the window's
+  dpkg — its own parent, a packaged front end, `DPKG_FRONTEND_LOCKED` set,
+  pinned by its pidfd and untraced — named in the signed open record, so
+  `NN_GRANT_KEY=… apt-get install|upgrade|remove` works; any other holder
+  is still refused ("wait for it to end"). The scripts ask the RUNNING
+  agent (its pin root) which window it gives and stop, never falling back
+  to the host-wide window, when that or the installed `nn-admin --help`
+  cannot be read. The hooks' `--for-package` window is closed at the end
+  of our scriptlet (the agent's controlled restart when it still runs).
+  `NN_ACCEPT_FOREIGN="<sha256> …"` passes `--accept-foreign` to the
+  window from the scripts and the hooks. A refused lease keeps its unit
+  enabled and fails the run; each link systemd names for the unit is
+  leased; between the disable and the stop any exit enables the units
+  again; the hooks start again the units they stopped when they fail
+  afterwards (rpm has no abort hook), and the pre-removal hook keeps the
+  restart list until the pins are gone. The staged agent must have the
+  digest of the verified `MANIFEST.sha256`, an agent that prints no
+  version stops the run, the rollback never asks a window with an empty
+  key, and the scripts' test settings are ignored on a real host. A
+  refusal names what to do for its reason.
 - Lot M14: the signing library curve25519-dalek moves from 5.0.0 to 5.1.0 for
   RUSTSEC-2026-0620 (a scalar-multiplication bug in its AVX-512 backend);
   NorthNarrow never selects that backend (release builds target x86-64-v2 and

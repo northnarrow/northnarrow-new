@@ -342,3 +342,47 @@ passed on 5.15 and 7.0 (186 passed, 0 failed, on each); on 7.0 the exec
 fallback recorded 10 of 10 execs on each of the 4 CPUs; the `.rpm` passed
 30 of 30 package steps on AlmaLinux 9. These are our own guests, not a
 third party's.
+
+## 12. The scripts' window per process tree (lot 2.4a)
+
+- **What changes.** With an installed release that knows the window per
+  process tree, `install.sh`, `uninstall.sh` and the package hooks no
+  longer open the host-wide window: the window covers the script's (or
+  the package manager's) own processes, and the units stop through the
+  agent's controlled stop. Which window each run gets:
+  `INSTALL_UPGRADE_UNINSTALL.md`, "The window per process tree (lot 2.4a)".
+- **A release tarball or a source tree** runs itself again under
+  `nn-admin window-run` before it stops anything; its output shows
+  `running again under nn-admin window-run`. Its standard input is then
+  `/dev/null` (`uninstall.sh` asks its confirmation before).
+- **Opening a window by hand around a package command** is now
+  `sudo nn-admin window-run --key <key> -- apt-get install …` (or `dnf …`).
+- **`NN_GRANT_KEY=… apt-get …`** (install, `--reinstall`, upgrade,
+  remove, purge; `apt`, `aptitude`) works between two releases that know
+  the window per tree: the agent lets through the apt front end above the
+  window's dpkg (its own parent, packaged, `DPKG_FRONTEND_LOCKED` set),
+  named in the window's signed record. Any other holder of a package lock
+  still refuses the window ("wait for it to end, then ask again").
+- **An upgrade from v0.1.1-alpha** still uses the old agent's host-wide
+  window (one line says so); the next upgrade uses the new one. The
+  scripts tell the two apart by the RUNNING agent (its pin root); a help
+  they cannot read, a pin root they cannot read or a newer agent beside
+  an older `nn-admin` stops the run instead of falling back.
+- **A hook or loader file no package vouches for** refuses the window by
+  its SHA-256; `NN_ACCEPT_FOREIGN="<sha256> …"` accepts it for the run,
+  through the hooks and the scripts (each one named and recorded).
+- **The hooks' window** (`--for-package`) is closed by our scriptlet when
+  its work ends; a hook that fails with the agent still running closes it
+  through the agent's controlled restart (said, recorded).
+- **`uninstall.sh`** disables the units before it stops them (each link
+  systemd names for the unit leased; a refused lease keeps the unit enabled
+  and fails the run); a stop the agent refuses, a failure or a signal
+  before the stop enables them again, read back.
+- **Test settings** (`PROC_ROOT`, `STAGE_ROOT`, `BPFFS_ROOT`, … — every
+  `install.sh`/`uninstall.sh` environment setting but the layout's
+  `REPO_ROOT`, `TARGET_DIR`, `BIN_DIR`, `UNIT_DIR`, `EXPORT_DIR`,
+  `NN_AUDIT_GROUP`) are ignored on a real host, each said on a line.
+- **The release's agent is checked before it runs**: its staged copy must
+  have the digest of the tree's verified `MANIFEST.sha256`, and an agent
+  that prints no version stops the run (it used to go on as "unknown").
+

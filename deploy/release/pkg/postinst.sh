@@ -5,7 +5,7 @@
 # and start again the units the pre-unpack hook stopped. A first install does
 # not start anything: the operator enables the units explicitly.
 set -e
-# >>> restart_stopped (the same text in postinst.sh and postrm.sh; a test keeps them equal)
+# >>> restart_stopped (the same text in every package hook; a test keeps them equal)
 # A failed package operation started again the units the pre-unpack hook
 # stopped (their names in the restart list), agent first. External audit
 # DEP-010 (NN-AUD-382): each start was `|| true`, so a unit that did not
@@ -15,7 +15,9 @@ set -e
 # system log (auth.err), the hook fails — the package manager reports the
 # rollback as failed — and the list stays for the next attempt.
 restart_stopped() {
-    list=${PKG_RESTART_FILE:-/run/northnarrow-pkg-restart}
+    list=/run/northnarrow-pkg-restart
+    # test knob: honoured only off root, never on a real host
+    [ "$(id -u)" = 0 ] || list=${PKG_RESTART_FILE:-$list}
     [ -s "$list" ] || return 0
     for u in northnarrow-agent northnarrow-watchdog; do
         grep -qx "$u" "$list" || continue

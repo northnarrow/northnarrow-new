@@ -215,8 +215,18 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
   and never stops a lease, a stop or the window.
 - **Other package managers.** The window is refused while another
   process runs a package transaction (it holds dpkg's or rpm's lock):
-  "a package transaction is running (pid, name), retry later" — a window
-  opened in the middle of one would freeze the system code under it. While
+  "a package transaction is running (pid, name): wait for it to end, then
+  ask for the window again" — a window opened in the middle of one would
+  freeze the system code under it. One holder is let through: the apt
+  front end (`apt-get`, `apt`, `aptitude`, their packaged programs) that
+  holds dpkg's front-end lock while the dpkg that runs our maintainer
+  script — the window's root — runs under it. It must be that dpkg's own
+  parent (pinned by its pidfd), dpkg must carry `DPKG_FRONTEND_LOCKED` (apt
+  sets it), and the front end passes the line's checks (not traced, no
+  seccomp filter, the initial namespaces); it is named in the window's
+  signed open record and is not a member. Any other holder, and
+  `unattended-upgrade` (whose Python script nothing here verifies), is
+  still refused. While
   the window is open its own package manager holds the lock, so an
   `unattended-upgrades`, a PackageKit or a `dnf-automatic` that starts
   meanwhile waits for it, as for any transaction; one that does not wait

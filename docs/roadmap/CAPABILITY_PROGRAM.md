@@ -15523,6 +15523,94 @@ no level changed.
     refuses a candidate under a tracer and kills a held process found
     running before its verdict (the orphaned group's `SIGCONT`). Its lab and
     gates are in the PR.
+- **Lot 2.4a — the installer and the package hooks in the window per
+  process tree (stage S2, lane K; no level change).** With an installed
+  `nn-admin` that knows the window per tree, `install.sh`, `uninstall.sh`
+  and the package hooks never ask for the host-wide window: the hooks ask
+  `installer-window --for-package` (the rpm hooks name their package
+  themselves: rpm 4.16 gives its scriptlets no `RPM_*` variable), the
+  package's own copy `--script`, a tarball's or a source tree's copy runs
+  itself again under `nn-admin window-run`, and a run already inside one
+  asks nothing. The units stop through `window-stop`; `uninstall.sh`
+  leases each enablement link before its `systemctl disable` and removes
+  the tracker's pins before the pin root; a root login shell's exported
+  functions never reach the window (a clean re-run first); the tree's agent
+  runs from a root-owned copy staged on a file system that allows exec
+  (Ubuntu mounts `/run` noexec). An upgrade from v0.1.1-alpha keeps the old
+  agent's host-wide window, said on one line; the path taken is in the
+  system log.
+  - Lab, as measured (2026-11-29, our own guests, the second round after
+    the first round's three fixes; the branch built on the guest, the lab
+    build packed with `NN_PKG_LAB_FEATURES=1`; the published
+    `0.1.1~alpha-1` packages, their `SHA256SUMS` signature checked). LSM
+    gap: the longest run of samples with none of our LSM programs loaded,
+    `bpftool prog show` sampled every 100 ms (a sample takes longer on
+    AlmaLinux 9), the baseline for lot 2.4b:
+
+    | case | Ubuntu 24.04, 6.8.0-151 | AlmaLinux 9.9, 5.14.0-741 |
+    |---|---|---|
+    | fresh install (source tree, `enable --now`) | both units, 152 pins | both units, 152 pins |
+    | `install.sh --upgrade --grant-key` (source tree) | runs again under `window-run`, upgrade complete, gap 2.3 s | the same, gap 30.6 s |
+    | `nn-admin window-run -- install.sh --upgrade` | inherited window, gap 2.3 s | the same, gap 29.9 s |
+    | `install.sh --upgrade` from `sudo -i` (exports `BASH_FUNC_which%%`) | — | runs again under `window-run`, gap 29.9 s |
+    | cold boot after the upgrades | both units, 152 pins, the same 30 s later | the same |
+    | `uninstall.sh --purge --grant-key` | runs again under `window-run`, links leased, nothing left | the same |
+    | `0.1.1~alpha-1` → branch (`apt-get` / `dnf`) | the old agent's host-wide window, the deprecated line, gap 3.0 s | the same, gap 25.1 s |
+    | branch → branch, `NN_GRANT_KEY` (`apt-get` / `dnf`) | **refused by the agent** (below); with `dpkg -i`: `--for-package`, gap 4.5 s | `--for-package` (dnf the root), gap 33.0 s |
+    | `nn-admin window-run -- apt-get/dnf reinstall` | inherited window, gap 4.7 s | the same, gap 30.2 s |
+    | `NN_GRANT_KEY dnf reinstall` from `sudo -i` | — | `BASH_FUNC_which%%` said, clean re-run, `--for-package`, gap 28.9 s |
+    | cold boot after the packages | both units, 152 pins, the same 30 s later | the same |
+    | removal (`apt-get remove` / `dnf remove`) | **refused by the agent** (below); `dpkg -r`: `--for-package`, pins and hooks gone | `--for-package`, pins and hooks gone |
+    | purge | nothing left, `systemctl --failed` empty | the same |
+
+    Every new-to-new run used a window per tree (`trusted_installer_tree_grant`
+    rows, the audit chain verified), never the host-wide one;
+    `systemctl --failed` stayed empty. On AlmaLinux 9 dnf runs as
+    `/usr/bin/python3.9 /bin/dnf …` (no `-s`): recognised. Left for lot
+    2.4b (agent side): under `apt-get` the agent refuses `--for-package`
+    with "a package transaction is running (apt-get, holding
+    /var/lib/dpkg/lock-frontend)" — apt-get is dpkg's parent, above the
+    window's line; `dpkg` alone, `dnf` and `rpm` pass, and `window-run`
+    around `apt-get` works. The first round found three script bugs (the
+    staged agent under Ubuntu's noexec `/run`, the tracker's pins left by
+    the uninstall, no `RPM_*` variable under rpm), fixed with a named test
+    each.
+  - Host: the full gates, all green.
+  - The review's fix round (#658). Agent side (`package_lock.rs`): the apt
+    front end that holds dpkg's front-end lock above the window's dpkg is
+    let through when it is that dpkg's own parent (pinned by its pidfd), a
+    packaged apt front end, untraced, unfiltered, in the initial
+    namespaces, with `DPKG_FRONTEND_LOCKED` in dpkg's environment, and
+    still the holder once read; it is named in the signed open record and
+    is not a member; any other holder is still refused, with what to do.
+    Scripts: the running agent (its pin root's `TREE_MEMBERS`) decides
+    between the window per tree and the old agent's host-wide one, and a
+    run that cannot tell stops; the hooks' `--for-package` window is
+    closed at the end of our scriptlet; `NN_ACCEPT_FOREIGN`; leases of the
+    links PID 1 names (`systemctl show`: the lab found systemd's `--dry-run
+    disable` is no dry run — PID 1's is refused by the live hooks, and
+    client side, measured on systemd 255, it removes the links); fail-safe
+    prerm and uninstall order; the staged agent checked against the
+    verified manifest; the test settings ignored on a real host.
+    - Lab, as measured (2026-11-29, our own guests, the branch packed on
+      the guest; the published `0.1.1~alpha-1` packages, `SHA256SUMS`
+      signature checked):
+
+      | case | Ubuntu 24.04, 6.8 (`.deb`, systemd 255) | AlmaLinux 9.9, 5.14 (`.rpm`, systemd 252) |
+      |---|---|---|
+      | `uninstall.sh --purge --grant-key` (source tree) | runs again under `window-run`, the links PID 1 names leased, rc 0, nothing left | the same |
+      | v0.1.1-alpha's agent | its pin root has no `TREE_MEMBERS` (113 pins) | the same |
+      | `0.1.1~alpha-1` → branch (`NN_GRANT_KEY apt-get` / `dnf`) | the old agent's host-wide window, the deprecated line | the same |
+      | `NN_GRANT_KEY apt-get install --reinstall` | `--for-package`, the apt front end named in the signed open record | — |
+      | `NN_GRANT_KEY apt-get upgrade`: northnarrow + two other packages, one needing ours | rc 0, the three upgraded, `dpkg --audit` empty; the other package's configure step writing into `/etc/northnarrow` refused and its signed record observed (`NN-L-AT-001`, High): not a member | `dnf install` of ours and such a package: the second package's write refused (observed); its signed record was NOT observed (the probe counted 0 records), to be confirmed in the next AlmaLinux round |
+      | an unrelated holder of dpkg's front-end lock (`python3`, `DPKG_FRONTEND_LOCKED` set) running `dpkg -i` | refused, signed; the package left configured | — |
+      | a dnf plugin no package vouches for | — | refused, named with its SHA-256 and the `NN_ACCEPT_FOREIGN` advice; with `NN_ACCEPT_FOREIGN=<it>` accepted, named in the reply and the signed record |
+      | cold boot after the packages | both units, 152 pins, the same 30 s later | the same |
+      | `apt-get remove` without the key | refused; the agent keeps running, the package stays configured | — |
+      | removal with the key (`apt-get remove` / `dnf remove`), then purge | `--for-package`, pins and hooks gone, nothing left | the same |
+
+      Every new-to-new run used a window per tree (audit chain verified),
+      never the host-wide one; `systemctl --failed` stayed empty.
 - Lot M13 (lane M, the flaky tests root-caused; no level change, host
   only, no lab round). The actions chain's rotation test: the full verifier
   read a torn set (the archives listed before a rotation, the active file
