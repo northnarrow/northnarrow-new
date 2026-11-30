@@ -9,9 +9,8 @@
 //!   absolute one with the mount table, before any consumer reads the
 //!   event (review 61: the exec rules read `exe.path_or(filename)`).
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use aya::Ebpf;
-use aya::programs::Lsm;
 use common::btf_offsets::{BTF_OFFSETS_ABSENT, slot};
 use nn_model::Event;
 use tracing::{info, warn};
@@ -132,16 +131,9 @@ fn tracepoint_fallback(points: &AttachPoints, why: &str) {
 fn attach_lsm(ebpf: &mut Ebpf) -> Result<()> {
     let btf = antitamper_bpf::kernel_roots::vmlinux_btf()
         .context("loading vmlinux BTF for the exec sensor")?;
-    let prog: &mut Lsm = ebpf
-        .program_mut(EXEC_LSM_PROGRAM)
-        .ok_or_else(|| anyhow!("program {EXEC_LSM_PROGRAM} missing from eBPF object"))?
-        .try_into()
-        .with_context(|| format!("program {EXEC_LSM_PROGRAM} is not LSM"))?;
-    prog.load("bprm_check_security", &btf)
-        .with_context(|| format!("verifier rejected `{EXEC_LSM_PROGRAM}`"))?;
-    prog.attach()
-        .with_context(|| format!("attaching `{EXEC_LSM_PROGRAM}`"))?;
-    Ok(())
+    // lot 2.4b: pinned by name in the start's pin root
+    antitamper_bpf::attach_set_lsm(ebpf, EXEC_LSM_PROGRAM, "bprm_check_security", &btf)
+        .with_context(|| format!("attaching `{EXEC_LSM_PROGRAM}`"))
 }
 
 /// The error chain with a long verifier log cut to its last lines (the

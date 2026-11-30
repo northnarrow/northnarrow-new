@@ -199,6 +199,23 @@ pub(crate) fn note_handover_leftover(
 /// integrity phase opened); what attached before it stays pinned — the deny
 /// hooks that did attach keep protecting the agent's files.
 #[allow(clippy::too_many_arguments)]
+/// Lot 2.4b: once the start attached its set (the FIM observers last), a
+/// previous start's pin of a program of the set pinned by name that this
+/// start does not run (its option off now, its attach refused) is retired:
+/// what the operator turned off does not go on running from a pin.
+pub(crate) fn retire_unattached_set() {
+    let Some(root) = antitamper_bpf::set_root() else {
+        return;
+    };
+    let retired = antitamper_bpf::retire_unattached_set(root);
+    if !retired.is_empty() {
+        warn!(
+            pins = ?retired,
+            "a previous start's pins of programs this start does not run retired"
+        );
+    }
+}
+
 pub(crate) async fn load(
     cli: &Cli,
     boot: &mut BootSequence,
@@ -219,6 +236,13 @@ pub(crate) async fn load(
     // Lot 2.4b (B4): an upgrade's handover — adopted before this start pins
     // anything into the fresh root
     let (mut handover, leftover) = adopt_handover(refusals);
+    // Lot 2.4b: every LSM program of the set pinned — the observers and
+    // guards that lived with the process are pinned by name in the pin root
+    // from here on (`antitamper_bpf::attach_set_lsm`): a restart, an
+    // upgrade or a crash no longer detaches them
+    if let Some(root) = northnarrow_agent::anti_tamper::prepare_pin_root() {
+        antitamper_bpf::pin_set_in(root);
+    }
     // Process-lineage cache shared by the posture triggers and the FIM
     // rules' package-manager carve-out (review 49): "does this writer
     // descend from dpkg/rpm/dnf?". Fed from Event::ProcessSpawn by the

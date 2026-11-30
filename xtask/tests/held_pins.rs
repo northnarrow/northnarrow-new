@@ -273,3 +273,157 @@ fn the_handover_manifest_is_written_before_the_stand_down() {
         "a refused stop leaves its manifest"
     );
 }
+
+/// Lot 2.4b (the coordinator's decision, the unpinned links): the places an
+/// LSM program may be attached other than through the set's helpers —
+/// `(file, function)`, each one's reason said. Everything else attaches through `reattach_fresh*` (the deny
+/// hooks, pinned by hook), `attach_set_lsm` (the observers and guards,
+/// pinned by program) or `held` directly (the tree window's): a restart, an
+/// upgrade or a crash detached about twenty links that lived with the
+/// process (6.7 s on 5.15, 10.2 s on 6.8, measured).
+const UNPINNED_LSM_ATTACH: [(&str, &str); 7] = [
+    // the helpers: `attach_transient` itself, and the no-pin-root fallback
+    ("antitamper-bpf/src/lib.rs", "*"),
+    // an observing BPF guard (debug-trigger builds, NN_BPF_DEFENSE_OBSERVE=1)
+    // lives with the agent: its type refusals would outlive a stopped lab
+    // or test agent; an enforcing one is pinned (reattach_fresh)
+    (
+        "crates/nn-linux/src/anti_tamper/bpf_defense.rs",
+        "attach_guard_hook",
+    ),
+    // no pin root: the history's program for the process's life
+    ("crates/nn-linux/src/module_writes.rs", "attach"),
+    // no pin root: the tracker for the process's life (pin_fresh pins)
+    ("crates/nn-linux/src/cgroup_join.rs", "load_attach"),
+    // the tracker's programs with a pin root: attached, then pinned through
+    // `held` in the tracker's directory
+    ("crates/nn-linux/src/cgroup_join.rs", "pin_fresh"),
+    // the sensor-feasibility probe (a diagnostic run, not the agent's set)
+    ("crates/nn-linux/src/sensor_feasibility.rs", "load_lsm"),
+    // the tree window's programs: attached, then pinned through `held`
+    (
+        "crates/nn-linux/src/anti_tamper/window_tree.rs",
+        "attach_one",
+    ),
+];
+
+/// The name of the function `at` is in (the last `fn <name>` before it).
+fn enclosing_fn(code: &str, at: usize) -> String {
+    let before = &code[..at];
+    let Some(f) = before.rfind("fn ") else {
+        return String::new();
+    };
+    before[f + 3..]
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect()
+}
+
+/// The functions of `code` that attach an LSM program without a pin of the
+/// set: a call of `attach_transient(`, or a function that names the `Lsm`
+/// program type and calls `.attach(`.
+fn unpinned_lsm_attaches(code: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(at) = code[from..].find("attach_transient(") {
+        let at = from + at;
+        let f = enclosing_fn(code, at);
+        if f != "attach_transient" {
+            out.push(f);
+        }
+        from = at + 1;
+    }
+    for ty in ["&mut Lsm", "&mut aya::programs::Lsm", "Lsm>::try_from"] {
+        let mut from = 0;
+        while let Some(at) = code[from..].find(ty) {
+            let at = from + at;
+            let fstart = code[..at].rfind("fn ").unwrap_or(0);
+            let open = fstart + code[fstart..].find('{').unwrap_or(0);
+            let body = &code[open..open + matching_brace(&code[open..]).max(1)];
+            if body.contains(".attach(") {
+                out.push(enclosing_fn(code, at));
+            }
+            from = at + 1;
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Named ratchet (lot 2.4b): every LSM link the agent makes is pinned under
+/// its pin root — no LSM attach outside [`UNPINNED_LSM_ATTACH`]; the lab
+/// round's `pinmap` case checks the same on a running agent (every link of
+/// ours held by a pin) and its `R0` that a controlled restart keeps every
+/// hook at every sample.
+#[test]
+fn every_lsm_link_of_the_agent_is_pinned() {
+    let root = repo_root();
+    let mut bad = Vec::new();
+    for (rel, code) in product_code(&root) {
+        if !makes_pins(&rel) {
+            continue;
+        }
+        for f in unpinned_lsm_attaches(&code) {
+            if !UNPINNED_LSM_ATTACH
+                .iter()
+                .any(|(file, func)| *file == rel && (*func == "*" || *func == f))
+            {
+                bad.push(format!("{rel}: fn {f}"));
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "an LSM program attached for the process's life only (attach it with \
+         antitamper_bpf::attach_set_lsm and list it in SET_PINNED_BY_NAME, or \
+         reattach_fresh for a deny hook):\n{}",
+        bad.join("\n")
+    );
+    // the start pins its set before the load, and retires a previous start's
+    // set pins it does not run once the FIM observers (the last) attached
+    let attach = std::fs::read_to_string(root.join("agent/src/boot/attach.rs")).unwrap();
+    let set = attach
+        .find("antitamper_bpf::pin_set_in(root);")
+        .expect("pin_set_in");
+    assert!(set < attach.find("SensorMultiplexer::start_with_net(").unwrap());
+    let boot = std::fs::read_to_string(root.join("agent/src/boot/mod.rs")).unwrap();
+    let fim = boot.find("let fim_admin_state = fim::start(").unwrap();
+    let sweep = boot
+        .find("attach::retire_unattached_set();")
+        .expect("the sweep");
+    assert!(fim < sweep);
+    let lib = std::fs::read_to_string(root.join("antitamper-bpf/src/lib.rs")).unwrap();
+    let a = lib.find("pub fn attach_set_lsm(").unwrap();
+    let open = a + lib[a..].find('{').unwrap();
+    let body = &lib[open..open + matching_brace(&lib[open..])];
+    for step in [
+        "if !SET_PINNED_BY_NAME.contains(&program_name) {",
+        "reattach_fresh_as(ebpf, program_name, hook_name, btf, root, program_name)",
+    ] {
+        assert!(body.contains(step), "attach_set_lsm: {step}");
+    }
+}
+
+/// The rule, failing on planted violations.
+#[test]
+fn the_lsm_pin_rule_catches_planted_violations() {
+    for planted in [
+        "fn arm(ebpf: &mut Ebpf) -> Result<()> {\n    antitamper_bpf::attach_transient(ebpf, P, H, &btf)?;\n    Ok(())\n}",
+        "fn attach_lsm(ebpf: &mut Ebpf) -> Result<()> {\n    let prog: &mut Lsm = ebpf.program_mut(P).unwrap().try_into()?;\n    prog.load(\"h\", &btf)?;\n    prog.attach()?;\n    Ok(())\n}",
+        "fn x(ebpf: &mut Ebpf) {\n    let p = <&mut Lsm>::try_from(prog).unwrap();\n    p.attach().unwrap();\n}",
+    ] {
+        assert_eq!(
+            unpinned_lsm_attaches(planted).len(),
+            1,
+            "not caught: {planted}"
+        );
+    }
+    // naming the type to unload, or attaching through the set, is not one
+    for quiet in [
+        "fn unload_all(ebpf: &mut Ebpf) {\n    if let Some(Ok(p)) = ebpf.program_mut(prog).map(<&mut Lsm>::try_from) {\n        let _ = p.unload();\n    }\n}",
+        "fn load_lsm(ebpf: &mut Ebpf) -> Result<(), String> {\n    antitamper_bpf::attach_set_lsm(ebpf, prog, hook, btf).map_err(|e| e.to_string())\n}",
+    ] {
+        assert!(unpinned_lsm_attaches(quiet).is_empty(), "flagged: {quiet}");
+    }
+}

@@ -1193,11 +1193,29 @@ pub(crate) fn register_own_objects(
     // of ours, a link that runs none of our programs) is reported
     // (`foreign_pin`), never registered or removed.
     let PinSplit {
-        names: pin_names,
+        names: mut pin_names,
         foreign,
         predecessor,
+        previous,
         ..
     } = pins;
+    // lot 2.4b: the link pins of the set pinned by name, from the census on
+    // — some attach after it (the FIM observers, the exploit guard, the
+    // connect deny), a foreign `OBJ_GET` of one is refused once it is there
+    for program in antitamper_bpf::SET_PINNED_BY_NAME {
+        if let Some(k) = pin_name_key(&format!("link_{program}")) {
+            if !pin_names.contains(&k) {
+                pin_names.push(k);
+            }
+        }
+    }
+    if previous > 0 {
+        info!(
+            pins = previous,
+            "BPF self-defence: a previous start's pins of the set pinned by name — replaced \
+             when this start attaches their programs, retired once it attached its set"
+        );
+    }
     if predecessor > 0 {
         info!(
             pins = predecessor,
@@ -1942,6 +1960,41 @@ struct PinSplit {
     foreign: Vec<String>,
     /// Lot 2.4b: the pending handover's adopted pins (the predecessor's).
     predecessor: usize,
+    /// Lot 2.4b: a previous start's pins of a program of the set pinned by
+    /// name ([`previous_set_pair`]): replaced when this start attaches it,
+    /// retired at the end of the start when it does not.
+    previous: usize,
+}
+
+/// Lot 2.4b: whether `p` is one of a previous start's pin pair of a program
+/// of the set pinned by name (`antitamper_bpf::SET_PINNED_BY_NAME`): its
+/// name is `link_<program>` or `prog_<program>`, and its object and its
+/// sibling's are that pair — the link runs the program the `prog_` pin
+/// holds. Anything else of that name (a planted pin, one alone, a link of
+/// another program) stays foreign.
+fn previous_set_pair(walk: &PinWalk, p: &Pinned) -> bool {
+    let (Some(dir), Some(name)) = (p.path.parent(), p.path.file_name().and_then(|n| n.to_str()))
+    else {
+        return false;
+    };
+    let Some(program) = antitamper_bpf::previous_set_pin(name) else {
+        return false;
+    };
+    let obj_at = |n: String| {
+        let path = dir.join(n);
+        walk.entries
+            .iter()
+            .find(|e| e.path == path)
+            .and_then(|e| e.obj.as_ref().ok())
+    };
+    let (link, prog) = (
+        obj_at(format!("link_{program}")),
+        obj_at(format!("prog_{program}")),
+    );
+    matches!(
+        (link, prog),
+        (Some(BpfObj::Link(_, runs)), Some(BpfObj::Prog(id))) if *runs != 0 && runs == id
+    )
 }
 
 impl PinSplit {
@@ -1999,6 +2052,10 @@ fn split_pins(walk: &PinWalk, maps: &HashSet<u32>, progs: &HashSet<u32>) -> PinS
             // (anything else under the handover directory still is)
             if super::handover::is_adopted(&p.path) {
                 out.predecessor += 1;
+                continue;
+            }
+            if previous_set_pair(walk, p) {
+                out.previous += 1;
                 continue;
             }
             out.foreign.push(format!("{}: {why}", p.path.display()));
@@ -2109,8 +2166,9 @@ pub const ROLE_MMAP_PROGRAM: &str = "role_mmap_file";
 pub const ROLE_MMAP_HOOK: &str = "mmap_file";
 pub const ROLE_MPROTECT_PROGRAM: &str = "role_file_mprotect";
 pub const ROLE_MPROTECT_HOOK: &str = "file_mprotect";
-/// Lot 2.2: the kernel-read option's programs. The `locked_down` one lives
-/// with the agent (the hook's pin is the content judge's before 6.9).
+/// Lot 2.2: the kernel-read option's programs. The `locked_down` one is
+/// pinned under its own name (lot 2.4b; the hook's pin is the content
+/// judge's before 6.9).
 pub const KERNEL_READ_PROGRAM: &str = "kernel_read_guard";
 pub const KERNEL_READ_HOOK: &str = "locked_down";
 pub const PERF_GUARD_PROGRAM: &str = "perf_event_guard";
@@ -2203,8 +2261,9 @@ pub fn kernel_read_armed(
 /// always, each a no-op while the option names none of its classes (one
 /// array lookup per question): the signed policy is applied after the
 /// load, and a `policy set` changes the configuration at once. `perf_event_guard`
-/// is pinned where the guard enforces; `kernel_read_guard` lives with the
-/// agent (the hook's pin is the content judge's before 6.9). The
+/// is pinned where the guard enforces; `kernel_read_guard` is pinned under
+/// its own name (lot 2.4b: the hook's pin is the content judge's before
+/// 6.9). The
 /// configuration the policy holds now is written. Why a guard is not
 /// attached, if one is not.
 pub(crate) fn arm_kernel_read(
@@ -2215,7 +2274,7 @@ pub(crate) fn arm_kernel_read(
 ) -> std::result::Result<(), String> {
     let mut guards = 0;
     let mut missing = Vec::new();
-    match antitamper_bpf::attach_transient(ebpf, KERNEL_READ_PROGRAM, KERNEL_READ_HOOK, btf) {
+    match antitamper_bpf::attach_set_lsm(ebpf, KERNEL_READ_PROGRAM, KERNEL_READ_HOOK, btf) {
         Ok(()) => guards |= GUARD_LOCKDOWN,
         Err(e) => {
             dump_verifier_log(KERNEL_READ_PROGRAM, &e);
@@ -3584,6 +3643,71 @@ mod tests {
         assert_eq!(walk.entries.len(), PIN_WALK_MAX);
         let pins = split_pins(&walk, &HashSet::new(), &HashSet::new());
         assert!(pins.foreign.last().unwrap().contains("the rest not judged"));
+    }
+
+    /// Named test (lot 2.4b, the unpinned links): a previous start's pin
+    /// pair of a program of the set pinned by name (its link running the
+    /// program its `prog_` pin holds) is that start's, replaced or retired
+    /// by this one — not foreign; a lone pin of that name, a pair that does
+    /// not match, or a name outside the set stays a `foreign_pin`; and the
+    /// link pin names of the whole set are registered from the census on.
+    #[test]
+    fn a_previous_start_s_pinned_set_program_is_not_foreign() {
+        let bpffs = tempfile::tempdir().unwrap();
+        let root = bpffs.path().join("northnarrow");
+        std::fs::create_dir_all(&root).unwrap();
+        for n in [
+            "link_fim_unlink_observe",
+            "prog_fim_unlink_observe",
+            "link_epg_lite_exec",
+            "prog_epg_lite_exec",
+            "link_nn_task_free",
+            "link_planted_observe",
+            "prog_planted_observe",
+        ] {
+            std::fs::write(root.join(n), "").unwrap();
+        }
+        let open = |p: &Path| {
+            Ok(match p.file_name().unwrap().to_str().unwrap() {
+                "link_fim_unlink_observe" => BpfObj::Link(1, 10),
+                "prog_fim_unlink_observe" => BpfObj::Prog(10),
+                // a link that does not run the pinned program
+                "link_epg_lite_exec" => BpfObj::Link(2, 99),
+                "prog_epg_lite_exec" => BpfObj::Prog(20),
+                // alone
+                "link_nn_task_free" => BpfObj::Link(3, 30),
+                "link_planted_observe" => BpfObj::Link(4, 40),
+                _ => BpfObj::Prog(40),
+            })
+        };
+        let walk = walk_pins(&own_pin_dirs(&root), &open);
+        let pins = split_pins(&walk, &HashSet::new(), &HashSet::new());
+        assert_eq!(pins.previous, 2, "{:?}", pins.foreign);
+        assert_eq!(pins.foreign.len(), 5, "{:?}", pins.foreign);
+        for f in [
+            "link_epg_lite_exec",
+            "prog_epg_lite_exec",
+            "link_nn_task_free",
+            "_planted_",
+        ] {
+            assert!(
+                pins.foreign.iter().any(|x| x.contains(f)),
+                "{f}: {:?}",
+                pins.foreign
+            );
+        }
+        let src = include_str!("bpf_defense.rs");
+        let reg = &src[src
+            .find("for program in antitamper_bpf::SET_PINNED_BY_NAME {")
+            .unwrap()..];
+        assert!(reg[..400].contains("pin_name_key(&format!(\"link_{program}\"))"));
+        assert!(
+            src.find("for program in antitamper_bpf::SET_PINNED_BY_NAME {")
+                .unwrap()
+                < src
+                    .find("let mut names: HashMap<&mut MapData, u64, u8> =")
+                    .unwrap()
+        );
     }
 
     /// Named test (lot 2.4b, requirement 4): with a handover pending, the

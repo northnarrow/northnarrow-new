@@ -553,7 +553,7 @@ fn the_quarantine_s_candidate_is_never_evicted() {
     let em = code("agent/src/execq/mod.rs");
     assert!(em.contains("pub const FAILED_EXEC_PROGRAM: &str = \"execq_exec_failed\";"));
     assert!(body(&em, "install").contains(
-        "antitamper_bpf::attach_transient(ebpf, FAILED_EXEC_PROGRAM, \"file_free_security\", &btf)"
+        "antitamper_bpf::attach_set_lsm(ebpf, FAILED_EXEC_PROGRAM, \"file_free_security\", &btf)"
     ));
     // a dropped candidate ran unheld: counted with the not-held, signed
     let ctl = code("agent/src/execq/controller.rs");
@@ -847,7 +847,7 @@ fn the_fim_sensor_keeps_its_buffer_for_the_task_s_life() {
     in_order(
         &a,
         &[
-            "attach_transient(ebpf, OPEN_SENSOR_PROGRAM, hook, btf)",
+            "attach_set_lsm(ebpf, OPEN_SENSOR_PROGRAM, hook, btf)",
             "crate::sensors::task_free::ensure(ebpf, btf)",
         ],
     );
@@ -859,9 +859,9 @@ fn the_fim_sensor_keeps_its_buffer_for_the_task_s_life() {
         &[
             "if attached() {",
             "return Ok(false);",
-            "let loaded = ebpf.program(PROGRAM).is_some_and(|p| p.fd().is_ok());",
-            "prog.attach().context(\"attaching task_free\")?;",
-            "antitamper_bpf::attach_transient(ebpf, PROGRAM, HOOK, btf)?;",
+            // lot 2.4b: one call, pinned by name; a loaded program is
+            // attached without a second load (`reattach_fresh_as`)
+            "antitamper_bpf::attach_set_lsm(ebpf, PROGRAM, HOOK, btf).context(\"attaching task_free\")?;",
             "arr.set(0, &1, 0)",
             "ATTACHED.store(true, std::sync::atomic::Ordering::Release);",
         ],
@@ -1018,7 +1018,7 @@ fn the_environment_has_its_own_program() {
     assert!(m.contains("pub const ENV_PROGRAM: &str = \"exec_env_lsm\";"));
     in_order(
         body(&m, "attach_env_lsm"),
-        &["prog.load(\"bprm_check_security\", &btf)", "prog.attach()"],
+        &["antitamper_bpf::attach_set_lsm(ebpf, ENV_PROGRAM, \"bprm_check_security\", &btf)"],
     );
     in_order(
         body(&m, "install"),

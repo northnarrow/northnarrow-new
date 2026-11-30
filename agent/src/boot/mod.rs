@@ -584,6 +584,9 @@ async fn run(
         &signing_key,
         telemetry_probe.as_ref().map(|p| p.tag()),
     );
+    // Lot 2.4b: the set attached (the FIM observers last) — a previous
+    // start's pins of a program of the set this start does not run retired
+    attach::retire_unattached_set();
     // Lot 280c: the sensor self-test's FIM step creates its file in the
     // probe directory, watched through the FIM's own watch.
     if let (Some(probe), Some(fim)) = (&telemetry_probe, &fim_admin_state) {

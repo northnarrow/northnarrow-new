@@ -30,7 +30,6 @@ use aya::{
         Array, MapData,
         lpm_trie::{Key, LpmTrie},
     },
-    programs::Lsm,
 };
 use common::wire::NET_BLOCK_MAX_ENTRIES;
 
@@ -248,21 +247,13 @@ pub fn arm(ebpf: &mut Ebpf, blocklist: &NetBlocklist) -> Result<ArmReport> {
     }
     let btf = antitamper_bpf::kernel_roots::vmlinux_btf()
         .context("loading vmlinux BTF for the connect deny")?;
-    let prog: &mut Lsm = ebpf
-        .program_mut(PROGRAM)
-        .ok_or_else(|| anyhow!("program {PROGRAM} missing from the eBPF object"))?
-        .try_into()
-        .with_context(|| format!("program {PROGRAM} is not LSM"))?;
-    prog.load(HOOK, &btf)
-        .map_err(anyhow::Error::from)
-        .map_err(|e| {
-            anyhow!(
-                "verifier rejected `{PROGRAM}`: {}",
-                super::exe_identity::verifier_tail(&e)
-            )
-        })?;
-    prog.attach()
-        .with_context(|| format!("attaching `{PROGRAM}`"))?;
+    // lot 2.4b: pinned by name in the start's pin root
+    antitamper_bpf::attach_set_lsm(ebpf, PROGRAM, HOOK, &btf).map_err(|e| {
+        anyhow!(
+            "attaching `{PROGRAM}`: {}",
+            super::exe_identity::verifier_tail(&e)
+        )
+    })?;
     ARMED.store(true, Ordering::Relaxed);
     Ok(ArmReport {
         v4: entries.v4.len(),
