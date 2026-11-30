@@ -3140,6 +3140,48 @@ exit: 2
 |
 | For more information, try '--help'.
 
+### clap.handover-state.unknown-flag
+$ nn-admin handover-state --no-such-flag
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: unexpected argument '--no-such-flag' found
+|
+| Usage: nn-admin handover-state [OPTIONS]
+|
+| For more information, try '--help'.
+
+### clap.handover-state.state.missing-value
+$ nn-admin handover-state --state
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: a value is required for '--state <PATH>' but none was supplied
+|
+| For more information, try '--help'.
+
+### clap.handover-state.generation.missing-value
+$ nn-admin handover-state --generation
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: a value is required for '--generation <GENERATION>' but none was supplied
+|
+| For more information, try '--help'.
+
+### clap.handover-state.agent-sig-key.missing-value
+$ nn-admin handover-state --agent-sig-key
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: a value is required for '--agent-sig-key <AGENT_SIG_KEY>' but none was supplied
+|
+| For more information, try '--help'.
+
 ### clap.window-lease.unknown-flag
 $ nn-admin window-lease --no-such-flag
 exit: 2
