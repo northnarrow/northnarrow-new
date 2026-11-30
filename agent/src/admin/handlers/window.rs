@@ -285,15 +285,16 @@ pub(in crate::admin) fn dispatch_window_successor(
                 .and_then(|n| n.to_str())
                 .ok_or_else(|| format!("{} has no name", installed.display()))?;
             let want = successor::manifest_digest(&manifest, name)?;
-            out.push(successor::verify_staged(
+            out.push(successor::open_staged(
                 role,
                 Path::new(path),
                 &installed,
-                &want,
+                want,
             )?);
         }
-        successor::stage(ov.bpffs_root(), req.generation, out.clone())?;
-        Ok(out)
+        // fix round of #662 (F2): each inode protected first, then hashed
+        // through its descriptor, then committed
+        successor::stage_opened(ov.bpffs_root(), req.generation, out)
     })();
     let staged = match staged {
         Ok(s) => s,

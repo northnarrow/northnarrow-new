@@ -9,15 +9,22 @@
 //! registration, its loads and its pin lock refused. So, inside the signed
 //! trusted-installer window, our installer (the window's root's own line:
 //! [`installer_line`]) names the two staged binaries before it asks the
-//! controlled stop. The agent opens each, reads its facts, its inode
-//! generation and its SHA-256 through that one descriptor, holds the digest
-//! to the tree's `MANIFEST.sha256` line for the role binary
-//! ([`manifest_digest`]: the manifest the installer verified, the tree of
-//! the script the window runs), and writes the descriptor's inode into
-//! `SUCCESSOR_EXE_INODES` (by role, with its generation and the window's)
-//! and marks it in the pinned `EXEC_MARKS` (`MARK_ROLE`: the inode hooks
-//! keep it from writes, renames, truncation and links by anyone outside the
-//! window): the hooks it leaves behind take them for the roles' successors.
+//! controlled stop. The agent opens each (never blocking), reads its facts
+//! and its inode generation through that one descriptor, and then, in this
+//! order ([`register_in`], fix round of #662, F2): writes the inode into
+//! `SUCCESSOR_EXE_INODES` with no role — from then on the running set's
+//! inode hooks refuse every write to it to every caller (root, the window's
+//! members, the agent's family; each write is judged, a descriptor opened
+//! before included), a truncation or another mode or owner, a shared
+//! mapping, and to every caller outside the window its rename, removal and
+//! links; refuses it when a process maps it shared already (such a mapping
+//! writes past every hook); hashes it through the same descriptor and holds
+//! the digest to the line of the tree's `MANIFEST.sha256` for the role
+//! binary ([`manifest_digest`]: the manifest of the tree whose script the
+//! window runs — root's, not writable by others; not signed); and only then
+//! gives the entry its role (with its generation and the window's) and
+//! marks it in the pinned `EXEC_MARKS` (`MARK_ROLE`, the mapping verdict):
+//! the hooks it leaves behind take them for the roles' successors.
 //! One per role. The entry is void in the kernel once the window slot no
 //! longer holds its window, and cleared here when the window closes
 //! ([`retain_window`]); it dies with the predecessor set (the new agent's
@@ -181,25 +188,32 @@ fn inode_generation(file: &std::fs::File) -> std::io::Result<u32> {
     Ok(g as u32)
 }
 
-/// Lot 2.4b: the successor `path` for `role`, opened once (no symbolic
-/// link followed): its facts read from the descriptor, judged
-/// ([`judge_facts`]) against `installed`'s, then its generation and its
-/// SHA-256 read through the same descriptor, the digest held to `want`
-/// (the manifest's). A file written in place after the check is the
-/// registered inode's: the role mark set at once keeps everyone outside
-/// the window from writing it.
-pub fn verify_staged(
+/// Lot 2.4b (fix round, F2): one staged role binary opened for its
+/// registration — its descriptor, what was read of it through that
+/// descriptor before its hash (owner, mode, device, inode, generation), and
+/// the digest the tree's `MANIFEST.sha256` gives it.
+#[derive(Debug)]
+pub struct Opened {
+    pub file: std::fs::File,
+    pub successor: Successor,
+    pub want: [u8; 32],
+}
+
+/// Open `path`, the staged binary for `role` (no symbolic link followed,
+/// never blocking: a FIFO put there is refused, not waited on), and read
+/// its facts and its inode generation through that descriptor, judged
+/// ([`judge_facts`]) against `installed`'s. Nothing is hashed yet: the
+/// inode is protected first ([`register_in`]).
+pub fn open_staged(
     role: u8,
     path: &Path,
     installed: &Path,
-    want: &[u8; 32],
-) -> Result<Successor, String> {
-    use sha2::Digest;
-    use std::io::Read;
+    want: [u8; 32],
+) -> Result<Opened, String> {
     let what = role_name(role);
-    let mut file = antitamper_bpf::kernel_roots::open(
+    let file = antitamper_bpf::kernel_roots::open(
         path,
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
     )
     .map_err(|e| format!("{what} {}: {e}", path.display()))?;
     let m = file
@@ -221,20 +235,191 @@ pub fn verify_staged(
             path.display()
         )
     })?;
+    Ok(Opened {
+        file,
+        successor: s,
+        want,
+    })
+}
+
+/// The SHA-256 of what `file` holds, read through it from its start.
+fn digest_of(file: &mut std::fs::File) -> std::io::Result<[u8; 32]> {
+    use sha2::Digest;
+    use std::io::{Read, Seek};
+    file.seek(std::io::SeekFrom::Start(0))?;
     let mut h = sha2::Sha256::new();
     let mut buf = vec![0u8; 1 << 16];
     loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| format!("{what} {}: {e}", path.display()))?;
+        let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
         h.update(&buf[..n]);
     }
-    s.sha256 = h.finalize().into();
-    held_to_manifest(what, path, &s.sha256, want)?;
-    Ok(s)
+    Ok(h.finalize().into())
+}
+
+/// Lot 2.4b (fix round, F2): the kernel map's two operations, as
+/// [`register_in`] uses them (a fake one in the tests).
+pub trait EntryMap {
+    fn put(&mut self, key: &InodeKey, entry: SuccessorEntry) -> Result<(), String>;
+    fn drop_key(&mut self, key: &InodeKey);
+}
+
+impl EntryMap for HashMap<MapData, AyaInodeKey, PodSuccessor> {
+    fn put(&mut self, key: &InodeKey, entry: SuccessorEntry) -> Result<(), String> {
+        self.insert(&AyaInodeKey(*key), &PodSuccessor(entry), 0)
+            .map_err(|e| e.to_string())
+    }
+    fn drop_key(&mut self, key: &InodeKey) {
+        let _ = self.remove(&AyaInodeKey(*key));
+    }
+}
+
+/// Lot 2.4b (fix round, F2): the registration of the opened successors for
+/// the window `generation`, in the order that keeps what is hashed what
+/// the kernel keeps:
+/// 1. each inode PROTECTED first — its entry written with no role (role
+///    0: no process is taken for a successor by it yet): from here the
+///    running set's hooks refuse every write to it (each write: a
+///    descriptor opened before too), a shared mapping, a truncation, its
+///    attributes, and outside the window its rename, removal and links;
+/// 2. a shared mapping of it made before (`shared`: what such a mapping
+///    writes no hook judges) refuses the registration;
+/// 3. then hashed through the same descriptor, the digest held to the
+///    tree's manifest;
+/// 4. then committed: the entry given its role.
+///
+/// Any failure drops every entry written: nothing is left half registered.
+pub fn register_in(
+    map: &mut dyn EntryMap,
+    generation: u64,
+    opened: &mut [Opened],
+    shared: &dyn Fn(&InodeKey) -> Vec<String>,
+) -> Result<Vec<Successor>, String> {
+    if generation == 0 {
+        return Err("no window named: no successor is staged".to_string());
+    }
+    for (i, o) in opened.iter().enumerate() {
+        if opened[..i]
+            .iter()
+            .any(|p| p.successor.role == o.successor.role)
+        {
+            return Err(format!(
+                "two successors for one role ({})",
+                role_name(o.successor.role)
+            ));
+        }
+    }
+    let keys: Vec<InodeKey> = opened.iter().map(|o| o.successor.key).collect();
+    let undo = |map: &mut dyn EntryMap, why: String| {
+        for k in &keys {
+            map.drop_key(k);
+        }
+        Err(why)
+    };
+    let entry = |o: &Opened, role: u32| SuccessorEntry {
+        role,
+        i_generation: o.successor.i_generation,
+        window_generation: generation,
+    };
+    // 1. protected first
+    for o in opened.iter() {
+        if let Err(e) = map.put(&o.successor.key, entry(o, 0)) {
+            return undo(
+                map,
+                format!("{SUCCESSOR_MAP_NAME}: {}: {e}", o.successor.path.display()),
+            );
+        }
+    }
+    // 2. no shared mapping made before
+    for o in opened.iter() {
+        let by = shared(&o.successor.key);
+        if !by.is_empty() {
+            return undo(
+                map,
+                format!(
+                    "{} {} is mapped shared ({}): a write through that mapping is judged by no \
+                     hook — not registered",
+                    role_name(o.successor.role),
+                    o.successor.path.display(),
+                    by.join(", ")
+                ),
+            );
+        }
+    }
+    // 3. hashed through the same descriptor
+    for o in opened.iter_mut() {
+        let what = role_name(o.successor.role);
+        let got = match digest_of(&mut o.file) {
+            Ok(d) => d,
+            Err(e) => {
+                let why = format!("{what} {}: {e}", o.successor.path.display());
+                return undo(map, why);
+            }
+        };
+        if let Err(why) = held_to_manifest(what, &o.successor.path, &got, &o.want) {
+            return undo(map, why);
+        }
+        o.successor.sha256 = got;
+    }
+    // 4. committed
+    for o in opened.iter() {
+        if let Err(e) = map.put(&o.successor.key, entry(o, u32::from(o.successor.role))) {
+            return undo(
+                map,
+                format!("{SUCCESSOR_MAP_NAME}: {}: {e}", o.successor.path.display()),
+            );
+        }
+    }
+    Ok(opened.iter().map(|o| o.successor.clone()).collect())
+}
+
+/// Lot 2.4b (fix round, F2): every process that maps the inode `key`
+/// shared (`/proc/<pid>/maps`: an `s` mapping of its device and inode), as
+/// "pid <n>".
+pub fn shared_mappings(key: &InodeKey) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(pids) = antitamper_bpf::kernel_roots::read_dir("/proc") else {
+        return vec!["/proc unreadable".to_string()];
+    };
+    for pid in pids {
+        let Some(pid) = pid.to_str().and_then(|p| p.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Ok(text) = antitamper_bpf::kernel_roots::read_to_string(format!("/proc/{pid}/maps"))
+        else {
+            continue;
+        };
+        if maps_share(&text, key) {
+            out.push(format!("pid {pid}"));
+        }
+    }
+    out
+}
+
+/// Whether a `/proc/<pid>/maps` text has a shared mapping of `key` (its
+/// device printed `major:minor` in hex, the kernel's `dev_t` packing
+/// `major << 20 | minor`).
+fn maps_share(text: &str, key: &InodeKey) -> bool {
+    text.lines().any(|line| {
+        let mut f = line.split_whitespace();
+        let (Some(_), Some(perms), Some(_), Some(dev), Some(ino)) =
+            (f.next(), f.next(), f.next(), f.next(), f.next())
+        else {
+            return false;
+        };
+        if perms.as_bytes().get(3) != Some(&b's') || ino.parse::<u64>().ok() != Some(key.ino) {
+            return false;
+        }
+        let Some((maj, min)) = dev.split_once(':') else {
+            return false;
+        };
+        match (u64::from_str_radix(maj, 16), u64::from_str_radix(min, 16)) {
+            (Ok(maj), Ok(min)) => (maj << 20 | min) == key.dev,
+            _ => false,
+        }
+    })
 }
 
 /// The digest read through the descriptor (`got`) held to the manifest's
@@ -414,55 +599,33 @@ pub fn install_kernel_map(map: HashMap<MapData, AyaInodeKey, PodSuccessor>) {
     let _ = MAP.set(Mutex::new(map));
 }
 
-/// Write `successors` for the window `generation` (replacing any earlier
-/// ones; one per role): into the kernel's map by role, with each inode's
-/// generation and the window's, and marked in the pinned `EXEC_MARKS` of
-/// `pin_root`. The successors written, or why not (nothing is left half
-/// written: an entry written before a failure is removed again).
-pub fn stage(
+/// Register the opened successors for the window `generation` (replacing
+/// any earlier ones; one per role) in the kernel's map, in
+/// [`register_in`]'s order — protected, checked for a shared mapping,
+/// hashed through their descriptors, committed — then marked in the pinned
+/// `EXEC_MARKS` of `pin_root`. The successors written, or why not (nothing
+/// is left half written).
+pub fn stage_opened(
     pin_root: Option<&Path>,
     generation: u64,
-    successors: Vec<Successor>,
-) -> Result<usize, String> {
-    if generation == 0 {
-        return Err("no window named: no successor is staged".to_string());
-    }
-    for (i, s) in successors.iter().enumerate() {
-        if successors[..i].iter().any(|o| o.role == s.role) {
-            return Err(format!(
-                "two successors for one role ({})",
-                role_name(s.role)
-            ));
-        }
-    }
+    mut opened: Vec<Opened>,
+) -> Result<Vec<Successor>, String> {
     let lock = MAP
         .get()
         .ok_or_else(|| format!("{SUCCESSOR_MAP_NAME} is not held by this start"))?;
     clear();
-    {
+    let successors = {
         let mut map = lock.lock();
-        for s in &successors {
-            let v = PodSuccessor(SuccessorEntry {
-                role: u32::from(s.role),
-                i_generation: s.i_generation,
-                window_generation: generation,
-            });
-            if let Err(e) = map.insert(&AyaInodeKey(s.key), &v, 0) {
-                for w in &successors {
-                    let _ = map.remove(&AyaInodeKey(w.key));
-                }
-                return Err(format!("{SUCCESSOR_MAP_NAME}: {}: {e}", s.path.display()));
-            }
-        }
-    }
-    *STAGED.lock() = (generation, successors);
+        register_in(&mut *map, generation, &mut opened, &shared_mappings)?
+    };
+    *STAGED.lock() = (generation, successors.clone());
     if let Some(root) = pin_root {
         if let Err(e) = super::bpf_defense::mark_successors(root, &images()) {
             clear();
             return Err(format!("marking the successors: {e}"));
         }
     }
-    Ok(STAGED.lock().1.len())
+    Ok(successors)
 }
 
 /// The successors staged now, as role images (what the role marks keep).
@@ -681,21 +844,127 @@ mod tests {
             return;
         }
         let _serial = STAGED_TEST.lock();
-        let s = Successor {
-            key: InodeKey { dev: 1, ino: 2 },
-            role: ROLE_AGENT,
-            path: PathBuf::from("/usr/local/bin/northnarrow-agent.nn-new"),
-            i_generation: 9,
-            sha256: [1; 32],
-        };
-        assert!(
-            stage(None, 1, vec![s.clone()])
-                .unwrap_err()
-                .contains("not held")
-        );
+        assert!(stage_opened(None, 1, Vec::new()).unwrap_err().contains("not held"));
         assert!(images().is_empty());
         assert!(staged().is_empty());
         assert!(!retain_window(None), "nothing staged, nothing cleared");
+    }
+
+    /// The kernel map, as [`register_in`] uses it: what it holds (inode →
+    /// role) and each operation in order.
+    #[derive(Default)]
+    struct FakeMap {
+        now: std::collections::BTreeMap<u64, u32>,
+        log: Vec<String>,
+    }
+
+    impl EntryMap for FakeMap {
+        fn put(&mut self, key: &InodeKey, entry: SuccessorEntry) -> Result<(), String> {
+            self.now.insert(key.ino, entry.role);
+            self.log.push(format!("put {} role {}", key.ino, entry.role));
+            Ok(())
+        }
+        fn drop_key(&mut self, key: &InodeKey) {
+            self.now.remove(&key.ino);
+            self.log.push(format!("drop {}", key.ino));
+        }
+    }
+
+    /// A staged file holding `body`, opened for `role`, its manifest digest
+    /// that of `want_body`.
+    fn opened(dir: &Path, role: u8, ino: u64, body: &[u8], want_body: &[u8]) -> Opened {
+        use sha2::Digest;
+        let path = dir.join(format!("staged-{ino}"));
+        std::fs::write(&path, body).unwrap();
+        Opened {
+            file: std::fs::File::open(&path).unwrap(),
+            successor: Successor {
+                key: InodeKey { dev: 1, ino },
+                role,
+                path,
+                i_generation: 7,
+                sha256: [0; 32],
+            },
+            want: sha2::Sha256::digest(want_body).into(),
+        }
+    }
+
+    /// Named test (lot 2.4b fix round of #662, F2): each successor's inode
+    /// is protected (its entry written, no role yet) BEFORE it is hashed
+    /// through its descriptor, and given its role only once its digest is
+    /// the manifest's — a write that lands between the protection and the
+    /// hash (here: made while the shared-mapping check runs, after the
+    /// protection) is in what is hashed, so the registration is refused and
+    /// every entry dropped. Hashing first and protecting after (the head's
+    /// order) registered the rewritten inode.
+    #[test]
+    fn a_successor_is_protected_before_its_hash_and_given_its_role_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut map = FakeMap::default();
+        let mut ok = vec![
+            opened(dir.path(), ROLE_AGENT, 11, b"agent", b"agent"),
+            opened(dir.path(), ROLE_WATCHDOG, 12, b"watchdog", b"watchdog"),
+        ];
+        let seen = parking_lot::Mutex::new(Vec::new());
+        let shared = |k: &InodeKey| {
+            seen.lock().push(k.ino);
+            Vec::new()
+        };
+        let got = register_in(&mut map, 5, &mut ok, &shared).unwrap();
+        assert_eq!(
+            map.log,
+            [
+                "put 11 role 0",
+                "put 12 role 0",
+                "put 11 role 2",
+                "put 12 role 1"
+            ]
+        );
+        assert_eq!(*seen.lock(), [11, 12], "checked once protected");
+        use sha2::Digest;
+        assert_eq!(got[0].sha256, <[u8; 32]>::from(sha2::Sha256::digest(b"agent")));
+
+        // rewritten after the protection began: in the hash, refused
+        let mut map = FakeMap::default();
+        let mut late = vec![opened(dir.path(), ROLE_AGENT, 21, b"agent", b"agent")];
+        let target = late[0].successor.path.clone();
+        let rewrite = |_: &InodeKey| {
+            std::fs::write(&target, b"planted").unwrap();
+            Vec::new()
+        };
+        let e = register_in(&mut map, 5, &mut late, &rewrite).unwrap_err();
+        assert!(e.contains("is not the tree's"), "{e}");
+        assert!(map.now.is_empty(), "every entry dropped: {:?}", map.log);
+        assert_eq!(map.log, ["put 21 role 0", "drop 21"]);
+    }
+
+    /// Named test (lot 2.4b fix round of #662, F2): a successor a process
+    /// maps shared already — a mapping that writes past every hook — is
+    /// refused, its protection dropped, nothing hashed or given a role.
+    #[test]
+    fn a_successor_mapped_shared_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut map = FakeMap::default();
+        let mut o = vec![opened(dir.path(), ROLE_AGENT, 31, b"agent", b"agent")];
+        let shared = |_: &InodeKey| vec!["pid 4242".to_string()];
+        let e = register_in(&mut map, 5, &mut o, &shared).unwrap_err();
+        assert!(e.contains("mapped shared (pid 4242)"), "{e}");
+        assert!(map.now.is_empty());
+        assert_eq!(o[0].successor.sha256, [0; 32], "not hashed");
+        // what /proc/<pid>/maps prints: a shared mapping of the device and
+        // inode, a private one is not
+        let key = InodeKey {
+            dev: 0xfd << 20 | 1,
+            ino: 1234,
+        };
+        let line = |perms: &str, dev: &str, ino: u64| {
+            format!("7f00-7f10 {perms} 00000000 {dev} {ino} /usr/local/bin/x.nn-new\n")
+        };
+        assert!(maps_share(&line("rw-s", "fd:01", 1234), &key));
+        assert!(maps_share(&line("r--s", "fd:01", 1234), &key));
+        assert!(!maps_share(&line("r-xp", "fd:01", 1234), &key));
+        assert!(!maps_share(&line("rw-s", "fd:02", 1234), &key));
+        assert!(!maps_share(&line("rw-s", "fd:01", 1235), &key));
     }
 
     /// Named test (lot 2.4b, the hardened design's item 3): one successor
@@ -712,10 +981,21 @@ mod tests {
         };
         let mut twin = s.clone();
         twin.key.ino = 3;
-        let e = stage(None, 4, vec![s.clone(), twin]).unwrap_err();
+        // fix round of #662: through the registration's order
+        let dir = tempfile::tempdir().unwrap();
+        let file = || std::fs::File::open(dir.path()).unwrap();
+        let o = |s: &Successor| Opened {
+            file: file(),
+            successor: s.clone(),
+            want: [0; 32],
+        };
+        let mut map = FakeMap::default();
+        let none = |_: &InodeKey| Vec::new();
+        let e = register_in(&mut map, 4, &mut [o(&s), o(&twin)], &none).unwrap_err();
         assert!(e.contains("two successors for one role"), "{e}");
-        let e = stage(None, 0, vec![s]).unwrap_err();
+        let e = register_in(&mut map, 0, &mut [o(&s)], &none).unwrap_err();
         assert!(e.contains("no window named"), "{e}");
+        assert!(map.log.is_empty(), "refused before anything is written");
     }
 
     /// Named test (lot 2.4b, item 2): the digest is the manifest's one line

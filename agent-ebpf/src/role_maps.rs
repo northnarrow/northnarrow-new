@@ -213,6 +213,13 @@ pub extern "C" fn nn_shared_map_refused(file: u64) -> u64 {
             crate::fail_open::bump(northnarrow_common::fail_open::hook::FILE_PERMISSION);
             return 0;
         };
+        // Lot 2.4b (fix round of #662, F2): an upgrade's staged successor
+        // while its entry exists — refused to every caller, the family and
+        // the window's members included
+        if crate::bpf_defense::SUCCESSOR_EXE_INODES.get(&key).is_some() {
+            crate::inode_protect::emit_attempt(FS_OP_SHARED_MAP, key);
+            return 1;
+        }
         let protected = match crate::inode_protect::PROTECTED_INODES.get(&key) {
             Some(f) => *f & FS_PROTECT_WRITE != 0,
             None => false,

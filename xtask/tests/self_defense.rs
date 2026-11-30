@@ -1881,6 +1881,75 @@ fn a_held_process_is_resumed_by_the_agent_only_and_the_socket_is_protected() {
     );
 }
 
+/// Named test (lot 2.4b, the fix round of #662, F2): an upgrade's staged
+/// successor is kept from what would change it after its digest check,
+/// while its entry exists — a write-open and each write (`file_permission`:
+/// a descriptor opened before too), a truncation or another mode or owner,
+/// and a shared mapping of it, refused to every caller, before any family
+/// or window exemption is read; its rename, removal and a new link to it to
+/// every caller outside the trusted-installer window (the installer renames
+/// it into place). The agent writes the entry FIRST (no role), then checks
+/// for a shared mapping made before, then hashes through the same
+/// descriptor, then gives the entry its role; it opens the staged file
+/// without blocking.
+#[test]
+fn a_staged_successor_is_kept_from_every_write_after_its_check() {
+    let ip = code("agent-ebpf/src/inode_protect.rs");
+    let refuses = body(&ip, "successor_refuses");
+    in_order(
+        refuses,
+        &[
+            "if crate::bpf_defense::SUCCESSOR_EXE_INODES.get(key).is_none() {",
+            "FS_OP_WRITE | FS_OP_SETATTR => true,",
+            "FS_OP_RENAME | FS_OP_UNLINK | FS_OP_LINK => !override_active(),",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&ip, "protected_verdict"),
+        &[
+            "if successor_refuses(operation, &key) {\n            return Some((operation, key));\n        }",
+            "let flags = match PROTECTED_INODES.get(&key) {",
+            "if override_active() && !window_kept(&key) {",
+            "crate::task_kill::is_exempt_pid(caller_tgid)",
+        ],
+    )
+    .unwrap();
+    assert!(body(&ip, "protected_link_deny").contains(
+        "if let Some(old_inode) = inode_from_dentry(ctx.arg(0), hook::INODE_LINK) {\n            if deny_if_protected(FS_OP_LINK, old_inode, hook::INODE_LINK) {"
+    ));
+    assert!(body(&ip, "try_protected_write_deny")
+        .contains("protected_verdict(FS_OP_WRITE, inode, hook::FILE_PERMISSION)"));
+    let rm = code("agent-ebpf/src/role_maps.rs");
+    in_order(
+        body(&rm, "nn_shared_map_refused"),
+        &[
+            "if fmode & FMODE_WRITE == 0 {",
+            "if crate::bpf_defense::SUCCESSOR_EXE_INODES.get(&key).is_some() {\n            crate::inode_protect::emit_attempt(FS_OP_SHARED_MAP, key);\n            return 1;\n        }",
+            "if crate::task_kill::is_exempt_pid(tgid) {",
+        ],
+    )
+    .unwrap();
+    let su = code("crates/nn-linux/src/anti_tamper/successor.rs");
+    in_order(
+        body(&su, "register_in"),
+        &[
+            "map.put(&o.successor.key, entry(o, 0))",
+            "let by = shared(&o.successor.key);",
+            "digest_of(&mut o.file)",
+            "held_to_manifest(what, &o.successor.path, &got, &o.want)",
+            "map.put(&o.successor.key, entry(o, u32::from(o.successor.role)))",
+        ],
+    )
+    .unwrap();
+    assert!(body(&su, "open_staged").contains("libc::O_NONBLOCK"));
+    assert!(body(&su, "stage_opened")
+        .contains("register_in(&mut *map, generation, &mut opened, &shared_mappings)?"));
+    let w = code("agent/src/admin/handlers/window.rs");
+    assert!(w.contains("successor::stage_opened(ov.bpffs_root(), req.generation, out)"));
+    assert!(!su.contains("pub fn stage("), "no registration outside that order");
+}
+
 /// Named test (lot 2.4b): the role of an executable is our binaries'
 /// (`OWN_EXE_INODES`, frozen at the registration), then an upgrade's
 /// staged successors' (`SUCCESSOR_EXE_INODES`) — in every place the hooks

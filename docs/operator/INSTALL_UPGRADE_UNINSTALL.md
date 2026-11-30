@@ -555,14 +555,22 @@ neither.
    the installed ones (`<name>.nn-new`), keeps the installed ones by
    their own inodes (`.<name>.nn-prev`, for a rollback) and names the
    staged files to the running agent (`nn-admin window-successor`, run by
-   the script's own shell). The agent opens each one, hashes it through
-   that descriptor against the tree's `MANIFEST.sha256` and registers its
-   inode (device, inode number and `i_generation`, resolved from the
-   kernel's BTF) for its role — one per role, bound to the window,
-   dropped when the window closes. From then on the old set treats that
-   inode as the role's binary and refuses writes, renames, truncation and
-   links to it. Only the window root's script may ask; each refusal is
-   signed (rate-limited).
+   the script's own shell). The agent opens each one (never blocking: a
+   FIFO there is refused) and, in this order: writes its inode (device,
+   inode number and `i_generation`, resolved from the kernel's BTF) into
+   the running set with no role yet — from then on that set refuses to
+   every caller, root, the window's members and the agent included, a
+   write-open of it, each write to it (a descriptor opened before
+   included), its truncation, a new mode or owner, and a shared mapping
+   of it, and to every caller outside the window its rename, removal and
+   a new link to it; refuses the registration when a process already maps
+   it shared; hashes it through the same descriptor against the line of
+   the tree's `MANIFEST.sha256` (the manifest of the tree whose script
+   runs the window: root's and not writable by others, not signed); and
+   only then registers it for its role — one per role, bound to the
+   window, dropped when the window closes. A mismatch drops the entry.
+   Only the window root's script may ask; each refusal is signed
+   (rate-limited).
 2. The controlled stop: the old agent pins its event rings and writes a
    signed handover manifest (`/var/lib/northnarrow/handover.manifest`: its
    pins by kind and id), then stops. Its links stay. The state directory

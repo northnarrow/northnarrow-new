@@ -2237,6 +2237,7 @@ pub(crate) struct SetVouch<'a> {
     pub facts: &'a dyn Fn(&Path) -> Option<PinFacts>,
 }
 
+#[cfg(test)]
 impl SetVouch<'_> {
     /// Nothing vouched for: no pin is a previous start's.
     pub fn none() -> SetVouch<'static> {

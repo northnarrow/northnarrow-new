@@ -802,6 +802,34 @@ unsafe fn deny_if_protected(operation: u8, target: *const c_void, hook: u32) -> 
     }
 }
 
+/// Lot 2.4b (fix round, F2): whether `operation` on `key` is refused because
+/// the inode is an upgrade's staged successor (in
+/// `bpf_defense::SUCCESSOR_EXE_INODES`, the role binaries the running set
+/// takes for its successors) while its entry exists. Its content and its
+/// attributes — a write-open, each write (`file_permission`: a descriptor
+/// opened before the registration too), a truncation, a mode, an owner —
+/// are refused to every caller: root, the window's members and the agent's
+/// family included. Its rename, its removal and a new link to it are
+/// refused to every caller outside the trusted-installer window: the
+/// installer renames it into place. A shared mapping of it is refused in
+/// `role_maps::nn_shared_map_refused`. The entry is written first, before
+/// the agent hashes the file through its descriptor (the hash then reads
+/// what the kernel keeps).
+#[inline(always)]
+unsafe fn successor_refuses(operation: u8, key: &InodeKey) -> bool {
+    // SAFETY: a lookup of this program's map, nothing kept.
+    unsafe {
+        if crate::bpf_defense::SUCCESSOR_EXE_INODES.get(key).is_none() {
+            return false;
+        }
+    }
+    match operation {
+        FS_OP_WRITE | FS_OP_SETATTR => true,
+        FS_OP_RENAME | FS_OP_UNLINK | FS_OP_LINK => !override_active(),
+        _ => false,
+    }
+}
+
 /// [`deny_if_protected`]'s decision without the record: the operation to
 /// sign and the inode when `operation` on `target` must be refused.
 #[inline(always)]
@@ -822,6 +850,11 @@ unsafe fn protected_verdict(operation: u8, target: *const c_void, hook: u32) -> 
         // `FS_PROTECT_MUTATE`, which the loader sets on every member, for
         // every other op. `operation` is a constant at each call site, so the
         // match folds away.
+        // Lot 2.4b (fix round, F2): an upgrade's staged successor, while its
+        // entry exists
+        if successor_refuses(operation, &key) {
+            return Some((operation, key));
+        }
         let flags = match PROTECTED_INODES.get(&key) {
             Some(f) => *f,
             None => {
@@ -1749,6 +1782,14 @@ pub fn protected_link_deny(ctx: LsmContext) -> i32 {
         // the frozen file)
         if frozen(crate::window_tree::raw_arg(&ctx, 0), FS_OP_LINK, 0, false) {
             return -EPERM;
+        }
+        // Lot 2.4b (fix round, F2): nor for an upgrade's staged successor,
+        // outside the trusted-installer window (only it is judged here: a
+        // protected file carries no NOCREATE bit)
+        if let Some(old_inode) = inode_from_dentry(ctx.arg(0), hook::INODE_LINK) {
+            if deny_if_protected(FS_OP_LINK, old_inode, hook::INODE_LINK) {
+                return -EPERM;
+            }
         }
         0
     }
