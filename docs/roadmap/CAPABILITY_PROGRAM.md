@@ -15678,4 +15678,17 @@ no level changed.
     stops at what is read with a last row (`witness_chain_full`); appends
     to a path that does not answer share one wait. A controlled restart in
     a script's window is still `role_vacated` (High) until lot 2.4c
-    (KNOWN_LIMITATIONS). No level change.
+    (KNOWN_LIMITATIONS). No level change. Lab, as measured (2026-11-30,
+    our own guest, cleaned before and after, left powered off): Ubuntu
+    24.04 (6.8, systemd 255), the guard enforcing (the agent's
+    `mode="enforce"`): six stops of the agent in 61 s, each under a
+    short host-wide window of its own, tripped the restart ceiling's
+    hold; the role armed at each of the five respawns and through the
+    hold, which went on 46 s past the last window with no renewal
+    failed; meanwhile a transient unit running the agent's binary exited
+    78 before it took any role, the agent's unit and the hold untouched;
+    the operator's `systemctl start` outside a window ended the hold
+    (`supervision resumed`, the role disarmed), both roles active,
+    `systemctl --failed` empty, two `watchdog_hold` records signed. The
+    first round could not reach the hold: each agent start closes the
+    host-wide window the probe stopped it under.
