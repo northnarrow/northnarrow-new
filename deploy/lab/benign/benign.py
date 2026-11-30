@@ -507,8 +507,12 @@ def cmd_summary(a):
         v, why, unexp = verdict(r, e)
         bad += v != "PASS"
         print(row_line(r, e))
+        grouped = {}
         for f in unexp:
-            fp_lines.append("  %-18s %-7s %s %s" % (r["scenario"][:18], f.get("kind"), f.get("rule"), (f.get("detail") or f.get("who") or "")[:90] + (" ×%s" % f["count"] if f.get("count") else "")))
+            k = (f.get("kind"), str(f.get("rule")), str(f.get("who") or f.get("detail") or "")[:70], str(f.get("response") or "")[:60])
+            grouped[k] = grouped.get(k, 0) + (f.get("count") or 1)
+        for (kind, rule, who, resp), n in sorted(grouped.items(), key=lambda x: -x[1]):
+            fp_lines.append("  %-18s %-7s %s ×%d %s%s" % (r["scenario"][:18], kind, rule, n, who, (" [%s]" % resp) if resp and resp != "none" else ""))
     missing = [k for k in exp if k not in {r.get("scenario") for r in rows}]
     if fp_lines:
         print("false positives (each a bug for its owning lot, or a known limitation):")

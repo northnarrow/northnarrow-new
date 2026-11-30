@@ -3,7 +3,8 @@
 # the host. 40 daemon-reloads, 3 daemon-reexecs, 30 transient units, an
 # operator's unit file installed, enabled, started, disabled and removed 5
 # times; then the inspection tools root runs on a server: systemctl status,
-# journalctl, ss, lsof and the packaged bpftool listing the BPF programs.
+# journalctl, ss, lsof and the packaged bpftool listing the BPF programs,
+# maps and cgroup attachments.
 # Lab guests only; see benign-lib.sh.
 # usage: w-systemd-reload.sh
 set -u
@@ -53,8 +54,14 @@ inspect() {
     sudo journalctl -q -n 200 --no-pager >/dev/null
     sudo ss -tanp >/dev/null
     command -v lsof >/dev/null && sudo lsof -n -P >/dev/null 2>&1
-    if command -v bpftool >/dev/null; then sudo bpftool prog show >/dev/null; else echo "no bpftool"; fi
+    if command -v bpftool >/dev/null; then
+        sudo bpftool prog show >/dev/null
+        sudo bpftool map list >/dev/null
+        sudo bpftool cgroup tree >/dev/null
+    else
+        echo "no bpftool"
+    fi
     true
 }
-bn_step "an admin's inspection (systemctl, journalctl, ss, lsof, bpftool prog show)" 300 -- inspect
+bn_step "an admin's inspection (systemctl, journalctl, ss, lsof, bpftool prog/map/cgroup)" 300 -- inspect
 bn_finish

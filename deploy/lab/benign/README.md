@@ -31,7 +31,7 @@ that owns the rule, or a known limitation.
 | Script | Kind | What it does |
 |---|---|---|
 | `w-pkg-storm.sh` | workload | apt or dnf: a pinned set of small packages installed, reinstalled twice, upgraded, removed, installed again; a dpkg trigger (man-db) or `rpm -V` |
-| `w-systemd-reload.sh` | workload | 40 `daemon-reload`, 3 `daemon-reexec`, 30 transient units, an operator's unit file installed, enabled, started, disabled and removed 5 times; an administrator's inspection as root (`systemctl status`, `journalctl`, `ss`, `lsof`, the packaged `bpftool prog show`) |
+| `w-systemd-reload.sh` | workload | 40 `daemon-reload`, 3 `daemon-reexec`, 30 transient units, an operator's unit file installed, enabled, started, disabled and removed 5 times; an administrator's inspection as root (`systemctl status`, `journalctl`, `ss`, `lsof`, the packaged `bpftool prog show`, `map list`, `cgroup tree`) |
 | `w-containers.sh` | workload | podman (installed for the run if the guest has no engine) or docker, as root: pull, 20 `run --rm`, 10 detached containers stopped and removed, 3 builds without cache, `rmi` |
 | `w-db-backup.sh` | workload | SQLite: 300 000 rows, index, update, `VACUUM`, online backup, integrity check; root's backups: `tar` of `/etc` and of the agent's state (read, never written), `rsync` of `/usr/share` twice, a restore into a scratch tree |
 | `w-logrotate-cron.sh` | workload | logrotate forced 5 times over 50 logs (compress, copytruncate), the host's `logrotate.service`, a cron burst (10 `/etc/cron.d` lines and a crontab, two minutes), 20 systemd timers |
