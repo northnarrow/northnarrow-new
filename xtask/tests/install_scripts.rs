@@ -9265,6 +9265,21 @@ fn a_forged_handover_state_never_removes_the_old_set() {
         assert!(out.contains("rc=1"), "{forged:?}: {out}{err}");
         assert!(old.join("sub/link_task_kill").exists(), "{forged:?}");
     }
+    // a word not verified may be a refusal: the rollback waits for the new
+    // agent's exit (activating, active, then failed) and takes the
+    // handover's path, never the window of an agent that is going
+    fs::write(dir.join("handover.state"), "kept 5 forged\n").unwrap();
+    let _ = fs::remove_file(dir.join("n"));
+    let going = "HANDOVER_EXIT_WAIT=5\n\
+        systemctl() { case \"$1\" in is-active) n=$(cat \"$T/n\" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > \"$T/n\"; \
+        case $n in 1) w=activating ;; 2|3) w=active ;; *) w=failed ;; esac; \
+        [ \"$2\" = --quiet ] || echo $w; [ $w = failed ] && return 3; return 0 ;; \
+        *) echo \"systemctl $*\" >> \"$T/calls\" ;; esac; }";
+    let (_, out, err) = handover_run(&dir, going, "handover_take_down; echo rc=$?");
+    assert!(
+        out.contains("rc=0") && out.contains("adopts it again"),
+        "{out}{err}"
+    );
     // the old set released by the new agent, its word hidden: goes on
     fs::remove_dir_all(&old).unwrap();
     let _ = fs::remove_file(dir.join("handover.state"));
