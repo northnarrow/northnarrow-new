@@ -4671,11 +4671,13 @@ mod tests {
                 action,
             }));
         }
-        roundtrip(AdminMessage::WindowSuccessorRequest(WindowSuccessorRequest {
-            generation: 7,
-            agent: "/usr/local/bin/.northnarrow-agent.nn-new".to_string(),
-            watchdog: "/usr/local/bin/.northnarrow-watchdog.nn-new".to_string(),
-        }));
+        roundtrip(AdminMessage::WindowSuccessorRequest(
+            WindowSuccessorRequest {
+                generation: 7,
+                agent: "/usr/local/bin/.northnarrow-agent.nn-new".to_string(),
+                watchdog: "/usr/local/bin/.northnarrow-watchdog.nn-new".to_string(),
+            },
+        ));
         roundtrip(AdminMessage::WindowReply(WindowReply::new(
             AdminResult::ActionFailed,
             3,

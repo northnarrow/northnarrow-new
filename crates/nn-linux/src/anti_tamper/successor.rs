@@ -158,12 +158,20 @@ fn inode_generation(file: &std::fs::File) -> std::io::Result<u32> {
 /// (the manifest's). A file written in place after the check is the
 /// registered inode's: the role mark set at once keeps everyone outside
 /// the window from writing it.
-pub fn verify_staged(role: u8, path: &Path, installed: &Path, want: &[u8; 32]) -> Result<Successor, String> {
+pub fn verify_staged(
+    role: u8,
+    path: &Path,
+    installed: &Path,
+    want: &[u8; 32],
+) -> Result<Successor, String> {
     use sha2::Digest;
     use std::io::Read;
     let what = role_name(role);
-    let mut file = antitamper_bpf::kernel_roots::open(path, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .map_err(|e| format!("{what} {}: {e}", path.display()))?;
+    let mut file = antitamper_bpf::kernel_roots::open(
+        path,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    )
+    .map_err(|e| format!("{what} {}: {e}", path.display()))?;
     let m = file
         .metadata()
         .map_err(|e| format!("{what} {}: {e}", path.display()))?;
@@ -369,13 +377,20 @@ pub fn install_kernel_map(map: HashMap<MapData, AyaInodeKey, PodSuccessor>) {
 /// generation and the window's, and marked in the pinned `EXEC_MARKS` of
 /// `pin_root`. The successors written, or why not (nothing is left half
 /// written: an entry written before a failure is removed again).
-pub fn stage(pin_root: Option<&Path>, generation: u64, successors: Vec<Successor>) -> Result<usize, String> {
+pub fn stage(
+    pin_root: Option<&Path>,
+    generation: u64,
+    successors: Vec<Successor>,
+) -> Result<usize, String> {
     if generation == 0 {
         return Err("no window named: no successor is staged".to_string());
     }
     for (i, s) in successors.iter().enumerate() {
         if successors[..i].iter().any(|o| o.role == s.role) {
-            return Err(format!("two successors for one role ({})", role_name(s.role)));
+            return Err(format!(
+                "two successors for one role ({})",
+                role_name(s.role)
+            ));
         }
     }
     let lock = MAP
@@ -550,7 +565,11 @@ mod tests {
             i_generation: 9,
             sha256: [1; 32],
         };
-        assert!(stage(None, 1, vec![s.clone()]).unwrap_err().contains("not held"));
+        assert!(
+            stage(None, 1, vec![s.clone()])
+                .unwrap_err()
+                .contains("not held")
+        );
         assert!(images().is_empty());
         assert!(staged().is_empty());
         assert!(!retain_window(None), "nothing staged, nothing cleared");
@@ -587,15 +606,33 @@ mod tests {
             "{a}  ./target/release/northnarrow-agent\n{b}  ./target/release/northnarrow-watchdog\n\
              {b}  ./target/release/northnarrow-agent-helper\n"
         );
-        assert_eq!(manifest_digest(&text, "northnarrow-agent").unwrap(), [0xab; 32]);
-        assert_eq!(manifest_digest(&text, "northnarrow-watchdog").unwrap(), [0xcd; 32]);
+        assert_eq!(
+            manifest_digest(&text, "northnarrow-agent").unwrap(),
+            [0xab; 32]
+        );
+        assert_eq!(
+            manifest_digest(&text, "northnarrow-watchdog").unwrap(),
+            [0xcd; 32]
+        );
         let star = format!("{a} *./bin/northnarrow-agent\n");
-        assert_eq!(manifest_digest(&star, "northnarrow-agent").unwrap(), [0xab; 32]);
+        assert_eq!(
+            manifest_digest(&star, "northnarrow-agent").unwrap(),
+            [0xab; 32]
+        );
         for (t, why) in [
-            (format!("{a}  ./x/northnarrow-agent\n{b}  ./y/northnarrow-agent\n"), "twice"),
-            (format!("{b}  ./target/release/northnarrow-watchdog\n"), "names no"),
+            (
+                format!("{a}  ./x/northnarrow-agent\n{b}  ./y/northnarrow-agent\n"),
+                "twice",
+            ),
+            (
+                format!("{b}  ./target/release/northnarrow-watchdog\n"),
+                "names no",
+            ),
             (format!("{a}  /abs/northnarrow-agent\n"), "names no"),
-            ("zz  ./target/release/northnarrow-agent\n".to_string(), "no SHA-256"),
+            (
+                "zz  ./target/release/northnarrow-agent\n".to_string(),
+                "no SHA-256",
+            ),
         ] {
             let e = manifest_digest(&t, "northnarrow-agent").unwrap_err();
             assert!(e.contains(why), "{t}: {e}");
@@ -610,10 +647,14 @@ mod tests {
     #[test]
     fn only_the_window_s_installer_script_names_the_successors() {
         // 900 = nn-admin (requester) -> 800 (the script's shell) -> 700 (root)
-        let procs: std::collections::HashMap<u32, (u32, u64)> =
-            [(900, (800, 90)), (800, (700, 80)), (700, (1, 70)), (950, (900, 95))]
-                .into_iter()
-                .collect();
+        let procs: std::collections::HashMap<u32, (u32, u64)> = [
+            (900, (800, 90)),
+            (800, (700, 80)),
+            (700, (1, 70)),
+            (950, (900, 95)),
+        ]
+        .into_iter()
+        .collect();
         let hop = |p: u32| procs.get(&p).copied().ok_or_else(|| format!("{p} gone"));
         let shell = |p: u32| Ok(p == 800);
         assert_eq!(
@@ -625,11 +666,36 @@ mod tests {
             800
         );
         for (req, root, kind, why) in [
-            (950, (700, 70), "window-run", "not asked by the window's script"),
-            (900, (700, 71), "window-run", "not asked by the window's script"),
-            (900, (700, 70), "install-script", "not asked by the window's script"),
-            (900, (800, 81), "install-script", "not asked by the window's script"),
-            (900, (700, 70), "package-manager", "names no upgrade's successors"),
+            (
+                950,
+                (700, 70),
+                "window-run",
+                "not asked by the window's script",
+            ),
+            (
+                900,
+                (700, 71),
+                "window-run",
+                "not asked by the window's script",
+            ),
+            (
+                900,
+                (700, 70),
+                "install-script",
+                "not asked by the window's script",
+            ),
+            (
+                900,
+                (800, 81),
+                "install-script",
+                "not asked by the window's script",
+            ),
+            (
+                900,
+                (700, 70),
+                "package-manager",
+                "names no upgrade's successors",
+            ),
         ] {
             let e = installer_line(req, root, kind, &hop, &shell).unwrap_err();
             assert!(e.contains(why), "{req} {kind}: {e}");

@@ -310,7 +310,9 @@ fn installer_manifest(
             path.display()
         )
     })?;
-    let m = f.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+    let m = f
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     if !m.file_type().is_file() || m.uid() != 0 || m.mode() & 0o022 != 0 {
         return Err(format!(
             "{} is not root's regular file, or others may write it",

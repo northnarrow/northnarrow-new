@@ -1916,7 +1916,11 @@ fn the_role_of_an_executable_is_ours_then_an_upgrades_successor() {
     let o = code("agent-ebpf/src/btf_offsets.rs");
     in_order(
         body(&o, "rt_armed"),
-        &["Some(v) if *v == BTF_OFFSETS_ABSENT => None,", "None => None,", "_ => None,"],
+        &[
+            "Some(v) if *v == BTF_OFFSETS_ABSENT => None,",
+            "None => None,",
+            "_ => None,",
+        ],
     )
     .unwrap();
     let w = code("agent-ebpf/src/window_tree.rs");
