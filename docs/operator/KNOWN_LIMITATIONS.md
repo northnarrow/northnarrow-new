@@ -58,9 +58,22 @@ how.
     the next lot);
   - **a tree without `MANIFEST.sha256`** (a build from source) or one the
     running agent refuses (signed): the purge path, said on one line.
-  Measured in the lab (lot 2.4b, a sampler of `bpftool link show` every
-  ~130 ms; a "hook below" is a hook with no program of ours attached):
-  GAP_TABLE_PLACEHOLDER
+  Measured in the lab (lot 2.4b, 30/11; a sampler every 100–400 ms of
+  `bpftool link show`, and of `/proc/kallsyms` where an enforcing BPF
+  guard refuses `bpftool`; "missing" is a program or link of our set
+  absent from a sample):
+
+  | upgrade | Ubuntu 22.04, 5.15 | Ubuntu 24.04, 6.8 | AlmaLinux 9, 5.14 |
+  |---|---|---|---|
+  | before this release: `install.sh --upgrade` (lot 2.4a's measure: none of our programs loaded) | not measured | 2.3 s | 29.9–30.6 s |
+  | this release → this release, `install.sh --upgrade` of a release tree (the handover) | no sample missing a program (157–224 samples per run); both sets attached ~4.1 s | the same (144–224 samples); both sets ~5.5 s | ALMA_HANDOVER |
+  | v0.1.1-alpha → this release (`.deb` / `.rpm`, the old package stops its agent) | below the old set's 32 hooks for 6.2 s, never fewer than 3 | below them for at least 14.2 s, never fewer than 3 | ALMA_V1 |
+  | a controlled restart (`nn-admin window-stop --restart`), before this release | 16 links detached for 6.7 s | 10.2 s | not measured |
+  | the same, this release | one sample (of 176) with the exploit guard's three links and the `inode_setattr` observer missing; every deny hook at every sample | one sample (of 125), the same four | ALMA_R0 |
+
+  A sample read from `/proc/kallsyms` while many programs unload (the
+  release of the old set) can skip names: such samples (one in ~150, the
+  same read counting trampolines twice) are not counted as missing.
   *For you:* upgrade from this release on with `install.sh --upgrade` of
   the release tarball, inside a maintenance window for the package path.
   *Evidence:* lot 2.4b lab rounds; `the_upgrade_runs_the_handover_s_steps_in_order`,

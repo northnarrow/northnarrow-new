@@ -565,7 +565,10 @@ neither.
    signed (rate-limited).
 2. The controlled stop: the old agent pins its event rings and writes a
    signed handover manifest (`/var/lib/northnarrow/handover.manifest`: its
-   pins by kind and id), then stops. Its links stay.
+   pins by kind and id), then stops. Its links stay. The state directory
+   is `chattr +i` while an agent runs: the manifest is written, and later
+   removed, with that flag lifted for the moment it takes, as the rotating
+   logs are (any other writer is still refused by the deny hooks).
 3. The pin root is moved aside to `/sys/fs/bpf/northnarrow-handover` (its
    lock unmounted first): the old set keeps enforcing.
 4. The new agent starts on a fresh pin root. It verifies the manifest with

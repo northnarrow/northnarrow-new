@@ -15611,6 +15611,36 @@ no level changed.
 
       Every new-to-new run used a window per tree (audit chain verified),
       never the host-wide one; `systemctl --failed` stayed empty.
+- **Lot 2.4b — an upgrade with no instant without our LSM set (stage S2,
+  lane K; no level change).** `install.sh --upgrade` of a release tree
+  hands the running agent's BPF-LSM set over to the new agent: the new
+  role binaries are registered with the old agent by the SHA-256 of
+  `MANIFEST.sha256`, their inode and `i_generation`, one per role, bound
+  to the window; the old agent signs a handover manifest and stops with
+  its links; its pin root is moved to `-handover`; the new agent adopts
+  only the pins the manifest names, attaches its own set on a fresh root,
+  proves it with a refusal only its own set can make (read from its own
+  ring), then releases the old set, drains and signs the old set's ring
+  records and signs one `upgrade_handover` record. No proof keeps the old
+  set enforcing and rolls back; a crash between the attach and the
+  release re-adopts; a leftover never blocks a start. Also: every LSM
+  program of the set is pinned by its name (on `main`, 16 production
+  links lived with the process: a controlled restart left them detached
+  6.7 s on 5.15, 10.2 s on 6.8), and the handover manifest is written
+  inside the state directory's `chattr +i` dance (the lab's first rounds:
+  every first upgrade of an agent process was refused at the stop).
+  - Lab, as measured (2026-11-30, our own guests, the branch built on the
+    guest and packed as a release tree with `NN_PKG_LAB_FEATURES=1`; the
+    sampler reads `/proc/kallsyms` every 100–150 ms — the BPF guard
+    enforcing refuses `bpftool` — and, with the guard observing,
+    `bpftool link show` too; "missing" is a program or link of our set
+    absent from a sample):
+
+LAB_TABLE_2_4B
+
+  - Host: the full gates; mutants of the new code: 16 of 16 (Rust) and 4
+    of 4 (`install.sh`) caught by a named test, plus the earlier rounds'
+    38 and 23.
 - Lot M13 (lane M, the flaky tests root-caused; no level change, host
   only, no lab round). The actions chain's rotation test: the full verifier
   read a torn set (the archives listed before a rotation, the active file

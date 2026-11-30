@@ -121,8 +121,12 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   own program's name (`attach_set_lsm`): this start's program is attached
   before the previous start's pins go, a previous start's pins of a
   program this start does not run are retired once it attached its set,
-  and their pin names are registered with the BPF guard. Lab: a
-  controlled restart keeps every one of them at every 100 ms sample. Only
+  and their pin names are registered with the BPF guard. Lab (`bpftool
+  link show` every ~250 ms through a controlled restart, Ubuntu 22.04 and
+  24.04): every deny hook at every sample; one sample of each restart
+  (of 176 and 125) still showed the exploit guard's three links and the
+  `inode_setattr` observer missing while the new start attached its set,
+  their programs loaded (being looked at in the next lot). Only
   a `debug-trigger` build's observing BPF guard (six programs, the lab's
   and the tests' builds) still lives with the process. Ratchet:
   `every_lsm_link_of_the_agent_is_pinned`.
