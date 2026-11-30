@@ -777,9 +777,11 @@ units_inactive() {
 # removes them with it). Lot 280a: and the cgroup/sysctl judge's, whose
 # link removed detaches it from the root cgroup. Lot 285: and the module
 # files' write history's (its maps, its observer on file_open).
+# (lot 2.4b: and an upgrade's leftover handover directory, `-handover`:
+# its set's pins go inside this script's window as the tracker's do)
 tracker_pin_dirs() {
     local d
-    for d in "$BPFFS_ROOT"-cgroup-join-v* "$BPFFS_ROOT"-sysctl "$BPFFS_ROOT"-module-writes; do
+    for d in "$BPFFS_ROOT"-cgroup-join-v* "$BPFFS_ROOT"-sysctl "$BPFFS_ROOT"-module-writes "$BPFFS_ROOT"-handover; do
         [[ -d "$d" ]] && echo "$d"
     done
     return 0

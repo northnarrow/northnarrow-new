@@ -11,8 +11,9 @@
 //! only the pins the manifest names, holding the object it names
 //! (`antitamper_bpf::held::adopt_predecessor`): anything else under the
 //! handover directory is foreign (censused, signed), never released by it.
-//! A manifest that does not verify adopts nothing: the predecessor's set
-//! stays attached, the new start refuses to release it.
+//! A manifest that does not verify adopts nothing and never blocks the
+//! start: the directory is a leftover ([`take`]), its pins foreign (signed,
+//! High), and the new start enforces alone on its own root.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -289,6 +290,9 @@ pub enum State {
     Released(u64),
     /// Not released (why): the predecessor's set stays enforcing.
     Kept(u64, String),
+    /// Not taken (why: a [`Leftover`]): this start runs alone on its own
+    /// set, attached and self-tested; the installer removes the leftover.
+    Alone(u64, String),
 }
 
 impl State {
@@ -299,6 +303,7 @@ impl State {
             State::Releasing(g) => format!("releasing {g}\n"),
             State::Released(g) => format!("released {g}\n"),
             State::Kept(g, why) => format!("kept {g} {}\n", why.replace('\n', " ")),
+            State::Alone(g, why) => format!("alone {g} {}\n", why.replace('\n', " ")),
         }
     }
 
@@ -312,6 +317,7 @@ impl State {
             "releasing" => State::Releasing(g),
             "released" => State::Released(g),
             "kept" => State::Kept(g, w.next().unwrap_or("").to_string()),
+            "alone" => State::Alone(g, w.next().unwrap_or("").to_string()),
             _ => return None,
         })
     }
@@ -319,7 +325,11 @@ impl State {
     /// The window's generation.
     pub fn generation(&self) -> u64 {
         match self {
-            State::Attached(g) | State::Releasing(g) | State::Released(g) | State::Kept(g, _) => *g,
+            State::Attached(g)
+            | State::Releasing(g)
+            | State::Released(g)
+            | State::Kept(g, _)
+            | State::Alone(g, _) => *g,
         }
     }
 }
@@ -438,6 +448,313 @@ pub fn drop_own_pins(root: &Path) -> (usize, Vec<String>) {
         Err(e) => left.push(format!("{}: {e}", root.display())),
     }
     (n, left)
+}
+
+// ── A leftover never blocks protection (lot 2.4b, the coordinator's rule) ──
+
+/// The `integrity_drift` kind (High, signed) of a handover directory a
+/// start did not take: its manifest missing, invalid or not verified, its
+/// new root not fresh, or its adoption failed. Its pins are foreign (the
+/// census signs each), never adopted, never released by the agent; the
+/// installer's purge path and `uninstall.sh` remove it inside their window.
+pub const HANDOVER_LEFTOVER_KIND: &str = "upgrade_handover_leftover";
+
+/// The most entries a [`Leftover`] names (the rest counted).
+pub const LEFTOVER_NAMED_MAX: usize = 64;
+
+/// A handover directory this start did not take.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Leftover {
+    /// The window's generation its verified manifest named (0: none did).
+    pub generation: u64,
+    /// Why it was not taken.
+    pub why: String,
+    /// Its entries (relative), at most [`LEFTOVER_NAMED_MAX`].
+    pub entries: Vec<String>,
+    /// How many entries it holds (all of them).
+    pub total: usize,
+}
+
+impl Leftover {
+    /// The leftover at `dir`: its entries read now.
+    pub fn at(dir: &Path, generation: u64, why: String) -> Leftover {
+        let found = entries_below(dir).unwrap_or_default();
+        let entries = found
+            .iter()
+            .take(LEFTOVER_NAMED_MAX)
+            .map(|p| p.strip_prefix(dir).unwrap_or(p).display().to_string())
+            .collect();
+        Leftover {
+            generation,
+            why,
+            entries,
+            total: found.len(),
+        }
+    }
+
+    /// Its signed finding's detail.
+    pub fn detail(&self, dir: &Path) -> String {
+        format!(
+            "{} left by an upgrade, not taken ({}): {} entr{} foreign ({}{}) — never adopted, \
+             never released by the agent; this start enforces alone on its own pin root, the \
+             installer's purge path or uninstall.sh removes it",
+            dir.display(),
+            self.why,
+            self.total,
+            if self.total == 1 { "y" } else { "ies" },
+            self.entries.join(", "),
+            if self.total > self.entries.len() {
+                ", …"
+            } else {
+                ""
+            },
+        )
+    }
+}
+
+/// What a start makes of a pending handover directory.
+#[derive(Debug)]
+pub enum Taken<P> {
+    /// Its signed manifest verified, the new root fresh, the predecessor
+    /// adopted per the manifest.
+    Adopted {
+        /// The verified manifest.
+        manifest: Manifest,
+        /// What `adopt` made of it.
+        predecessor: P,
+    },
+    /// Not taken: this start goes on alone on its own root.
+    Leftover(Leftover),
+}
+
+/// Lot 2.4b (the coordinator's rule: a leftover `-handover` never blocks
+/// protection): the handover directory `dir` taken — the manifest at
+/// `manifest_path` verified with `key` (`Ok(None)`: no key), the new pin
+/// root `root` fresh for its window (`state`: this handover's earlier
+/// start, a crash's restart), then `adopt` (the predecessor's pins per the
+/// manifest), in that order. Any step failing makes it a [`Leftover`] —
+/// nothing of `dir` adopted, nothing released — and this start goes on
+/// alone on its own root: a start refused here would leave the host with
+/// no new set, a worse gap than the one the handover closes.
+pub fn take<P>(
+    dir: &Path,
+    root: &Path,
+    manifest_path: &Path,
+    state: Option<&State>,
+    key: Result<Option<VerifyingKey>, String>,
+    adopt: impl FnOnce(&Path, &[PinEntry]) -> Result<P, String>,
+) -> Taken<P> {
+    let vk = match key {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            return Taken::Leftover(Leftover::at(
+                dir,
+                0,
+                "no agent key to verify its manifest".into(),
+            ));
+        }
+        Err(e) => return Taken::Leftover(Leftover::at(dir, 0, format!("the agent key: {e}"))),
+    };
+    take_with(
+        dir,
+        root,
+        state,
+        || read_verified(manifest_path, &vk),
+        adopt,
+    )
+}
+
+/// [`take`] with the manifest read by `read`.
+pub fn take_with<P>(
+    dir: &Path,
+    root: &Path,
+    state: Option<&State>,
+    read: impl FnOnce() -> Result<Manifest, String>,
+    adopt: impl FnOnce(&Path, &[PinEntry]) -> Result<P, String>,
+) -> Taken<P> {
+    let leftover = |g: u64, why: String| Taken::Leftover(Leftover::at(dir, g, why));
+    let manifest = match read() {
+        Ok(m) => m,
+        Err(why) => return leftover(0, format!("its manifest: {why}")),
+    };
+    let g = manifest.generation;
+    if let Err(why) = fresh_root(root, g, state) {
+        return leftover(g, why);
+    }
+    match adopt(dir, &manifest.pins) {
+        Ok(predecessor) => Taken::Adopted {
+            manifest,
+            predecessor,
+        },
+        Err(why) => leftover(g, format!("adopting {}: {why}", dir.display())),
+    }
+}
+
+// ── The window outlasts the new agent's load (lot 2.4b) ────────────────
+
+/// How often the successor renews the predecessor's window heartbeat (the
+/// kernel ends a window [`common::wire::WINDOW_AGENT_GRACE_NS`] after the
+/// last one).
+pub const WINDOW_RENEW_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Lot 2.4b: the predecessor's window slot `slot` with its heartbeat
+/// renewed at `now_boot_ns` by its successor — only the window of the
+/// verified manifest (`generation`), only while the grant is before its
+/// deadline; the deadline and the first grant never move (the window's
+/// renewals' cap, 600 s from its first grant, stays its bound), the
+/// heartbeat never goes back. `Err` why not (the renewals stop).
+pub fn renewed_heartbeat(
+    slot: common::wire::FsGrantV2,
+    generation: u64,
+    now_boot_ns: u64,
+) -> Result<common::wire::FsGrantV2, String> {
+    if slot.nonce == 0 || slot.generation == 0 {
+        return Err("the predecessor's window slot holds no window".into());
+    }
+    if slot.generation != generation {
+        return Err(format!(
+            "the predecessor's window slot holds window {}, not the manifest's {generation}",
+            slot.generation
+        ));
+    }
+    if now_boot_ns >= slot.expires_boot_ns {
+        return Err(format!(
+            "window {generation} reached its deadline (its 600 s cap from the first grant)"
+        ));
+    }
+    Ok(common::wire::FsGrantV2 {
+        heartbeat_boot_ns: now_boot_ns.max(slot.heartbeat_boot_ns),
+        ..slot
+    })
+}
+
+/// The predecessor's window slot (`FS_GRANT_V2[0]` pinned in `dir`).
+type GrantBytes = [u8; std::mem::size_of::<common::wire::FsGrantV2>()];
+
+fn grant_slot(dir: &Path) -> Result<aya::maps::Array<aya::maps::MapData, GrantBytes>, String> {
+    let name = common::wire::FS_GRANT_V2_MAP_NAME;
+    let data = aya::maps::MapData::from_pin(dir.join(name))
+        .map_err(|e| format!("opening the predecessor's {name}: {e}"))?;
+    aya::maps::Array::try_from(aya::maps::Map::Array(data)).map_err(|e| e.to_string())
+}
+
+/// Lot 2.4b: renew the heartbeat of the window `generation` in the
+/// predecessor's set pinned at `dir` ([`renewed_heartbeat`]); the slot as
+/// written.
+pub fn renew_predecessor_window(
+    dir: &Path,
+    generation: u64,
+    now_boot_ns: u64,
+) -> Result<common::wire::FsGrantV2, String> {
+    let mut a = grant_slot(dir)?;
+    let bytes = a.get(&0, 0).map_err(|e| e.to_string())?;
+    let slot: common::wire::FsGrantV2 = bytemuck::pod_read_unaligned(&bytes);
+    let renewed = renewed_heartbeat(slot, generation, now_boot_ns)?;
+    let mut out: GrantBytes = [0; std::mem::size_of::<common::wire::FsGrantV2>()];
+    out.copy_from_slice(bytemuck::bytes_of(&renewed));
+    a.set(0, &out, 0).map_err(|e| e.to_string())?;
+    Ok(renewed)
+}
+
+/// What the successor's renewals of the predecessor's window did — in the
+/// handover's signed record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Renewals {
+    /// Heartbeats written.
+    pub count: u64,
+    /// The first and the last (`CLOCK_BOOTTIME` ns; 0: none).
+    pub first_boot_ns: u64,
+    pub last_boot_ns: u64,
+    /// The window's deadline, as the slot holds it (never moved).
+    pub expires_boot_ns: u64,
+    /// Why they stopped before the handover ended (`None`: they did not).
+    pub stopped: Option<String>,
+}
+
+impl Renewals {
+    /// One renewal's outcome at `now_boot_ns`; `false` once they stop.
+    pub fn note(&mut self, now_boot_ns: u64, r: Result<common::wire::FsGrantV2, String>) -> bool {
+        match r {
+            Ok(g) => {
+                self.count += 1;
+                if self.first_boot_ns == 0 {
+                    self.first_boot_ns = now_boot_ns;
+                }
+                self.last_boot_ns = now_boot_ns;
+                self.expires_boot_ns = g.expires_boot_ns;
+                true
+            }
+            Err(why) => {
+                self.stopped = Some(why);
+                false
+            }
+        }
+    }
+
+    /// Its fields in the signed record.
+    pub fn fields(&self) -> serde_json::Value {
+        serde_json::json!({
+            "count": self.count,
+            "first_boot_ns": self.first_boot_ns,
+            "last_boot_ns": self.last_boot_ns,
+            "expires_boot_ns": self.expires_boot_ns,
+            "stopped": self.stopped,
+        })
+    }
+}
+
+/// The successor's renewals of the predecessor's window, running from the
+/// adoption until [`WindowRenewal::finish`] (the proof made or refused).
+pub struct WindowRenewal {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    seen: Arc<std::sync::Mutex<Renewals>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WindowRenewal {
+    /// Start renewing the window `generation` of the set at `dir`: one
+    /// heartbeat now, then every [`WINDOW_RENEW_EVERY`], until finished
+    /// or refused ([`renewed_heartbeat`]).
+    pub fn start(dir: PathBuf, generation: u64) -> WindowRenewal {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::new(std::sync::Mutex::new(Renewals::default()));
+        let (s, n) = (stop.clone(), seen.clone());
+        let thread = std::thread::Builder::new()
+            .name("nn-handover-win".into())
+            .spawn(move || {
+                use std::sync::atomic::Ordering;
+                while !s.load(Ordering::SeqCst) {
+                    let now = super::trusted_installer::boottime_ns();
+                    let r = renew_predecessor_window(&dir, generation, now);
+                    if let Err(why) = &r {
+                        tracing::warn!(error = %why, "anti-tamper handover: the predecessor's window no longer renewed");
+                    }
+                    if !n.lock().unwrap_or_else(|p| p.into_inner()).note(now, r) {
+                        return;
+                    }
+                    let until = std::time::Instant::now() + WINDOW_RENEW_EVERY;
+                    while !s.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                }
+            })
+            .map_err(|e| {
+                seen.lock().unwrap_or_else(|p| p.into_inner()).stopped =
+                    Some(format!("the renewal thread did not start: {e}"));
+            })
+            .ok();
+        WindowRenewal { stop, seen, thread }
+    }
+
+    /// Stop renewing (before the predecessor's pins go, or with its set
+    /// kept): what the renewals did.
+    pub fn finish(mut self) -> Renewals {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        self.seen.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
 }
 
 /// The span of a handover (`CLOCK_BOOTTIME` ns): the old agent's stop,
@@ -876,5 +1193,178 @@ mod tests {
         assert_eq!(kept["outcome"], "kept");
         assert_eq!(kept["why"], "no proof");
         assert_eq!(kept["both_sets_attached_ms"], 0);
+    }
+    /// Named test (lot 2.4b, the coordinator's rule "a leftover never blocks
+    /// protection"): a handover directory whose manifest is corrupt (a byte
+    /// changed), signed by another key, missing, or whose new root is not
+    /// fresh, or whose adoption fails, is a leftover — `adopt` never called
+    /// for a manifest that did not verify, nothing adopted, its entries
+    /// named (foreign) — never a refused start; only a verified manifest
+    /// with a fresh root reaches the adoption.
+    #[test]
+    fn a_corrupt_handover_manifest_leaves_a_leftover_never_a_refused_start() {
+        let key = Key(ed25519_dalek::SigningKey::from_bytes(&[0x24; 32]));
+        let other = Key(ed25519_dalek::SigningKey::from_bytes(&[0x25; 32]));
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("northnarrow-handover");
+        std::fs::create_dir_all(dir.join("sysctl")).unwrap();
+        std::fs::write(dir.join("link_task_kill"), b"").unwrap();
+        std::fs::write(dir.join("sysctl/link_sysctl"), b"").unwrap();
+        let root = d.path().join("northnarrow");
+        let text = manifest().signed_with(&key).unwrap();
+        let vk = key.verifying_key();
+        let adopt_ok = |_: &Path, pins: &[PinEntry]| Ok::<usize, String>(pins.len());
+        let never = |_: &Path, _: &[PinEntry]| -> Result<usize, String> {
+            panic!("adopted per a manifest that did not verify")
+        };
+        let leftover = |t: Taken<usize>| match t {
+            Taken::Leftover(l) => l,
+            Taken::Adopted { .. } => panic!("adopted"),
+        };
+
+        // corrupt: one byte of an id changed
+        let corrupt = text.replacen("pin link 7 ", "pin link 9 ", 1);
+        let l = leftover(take_with(
+            &dir,
+            &root,
+            None,
+            || Manifest::verify(&corrupt, &vk),
+            never,
+        ));
+        assert!(l.why.starts_with("its manifest: "), "{}", l.why);
+        assert_eq!(l.generation, 0);
+        assert_eq!(l.total, 2);
+        let mut names = l.entries.clone();
+        names.sort();
+        assert_eq!(names, ["link_task_kill", "sysctl/link_sysctl"]);
+        assert!(l.detail(&dir).contains("never adopted, never released"));
+        // garbage, another key's, no file at all
+        let l = leftover(take_with(
+            &dir,
+            &root,
+            None,
+            || Manifest::verify("garbage\n", &vk),
+            never,
+        ));
+        assert!(l.why.starts_with("its manifest: "), "{}", l.why);
+        let theirs = manifest().signed_with(&other).unwrap();
+        leftover(take_with(
+            &dir,
+            &root,
+            None,
+            || Manifest::verify(&theirs, &vk),
+            never,
+        ));
+        let gone = d.path().join("no-manifest");
+        leftover(take(&dir, &root, &gone, None, Ok(Some(vk)), never));
+        // no key, or a key that cannot be read
+        leftover(take(&dir, &root, &gone, None, Ok(None), never));
+        leftover(take(&dir, &root, &gone, None, Err("closed".into()), never));
+
+        // a verified manifest, but a root that is not fresh: a leftover of
+        // its window, the adoption never tried
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("prog_planted"), b"").unwrap();
+        let l = leftover(take_with(
+            &dir,
+            &root,
+            None,
+            || Manifest::verify(&text, &vk),
+            never,
+        ));
+        assert_eq!(l.generation, 42);
+        std::fs::remove_file(root.join("prog_planted")).unwrap();
+        // the adoption failing: a leftover too
+        let l = leftover(take_with(
+            &dir,
+            &root,
+            None,
+            || Manifest::verify(&text, &vk),
+            |_: &Path, _: &[PinEntry]| Err::<usize, String>("held refused".into()),
+        ));
+        assert!(l.why.contains("held refused"), "{}", l.why);
+        // the one way in: verified, fresh, adopted
+        match take_with(&dir, &root, None, || Manifest::verify(&text, &vk), adopt_ok) {
+            Taken::Adopted {
+                manifest,
+                predecessor,
+            } => {
+                assert_eq!(manifest.generation, 42);
+                assert_eq!(predecessor, 4);
+            }
+            Taken::Leftover(l) => panic!("{}", l.why),
+        }
+        // the installer reads the leftover's word
+        let alone = State::Alone(0, l.why.clone());
+        assert_eq!(State::parse(&alone.line()), Some(alone));
+    }
+
+    /// Named test (lot 2.4b, the coordinator's rule "the window outlasts the
+    /// new agent's load"): the successor renews only the heartbeat of the
+    /// manifest's window, never its deadline nor its first grant (the 600 s
+    /// cap stays its bound), never backwards; another window, an empty slot
+    /// or a deadline reached stop the renewals, said in the signed record.
+    #[test]
+    fn the_successor_renews_only_the_heartbeat_of_its_manifest_s_window() {
+        const S: u64 = 1_000_000_000;
+        let slot = common::wire::FsGrantV2 {
+            nonce: 7,
+            root_tgid: 900,
+            generation: 42,
+            expires_boot_ns: 600 * S,
+            root_start_ticks: 5,
+            heartbeat_boot_ns: 30 * S,
+            first_grant_boot_ns: 1,
+        };
+        let r = renewed_heartbeat(slot, 42, 80 * S).unwrap();
+        assert_eq!(r.heartbeat_boot_ns, 80 * S);
+        assert_eq!(
+            common::wire::FsGrantV2 {
+                heartbeat_boot_ns: slot.heartbeat_boot_ns,
+                ..r
+            },
+            slot,
+            "only the heartbeat moves"
+        );
+        // never backwards
+        assert_eq!(
+            renewed_heartbeat(slot, 42, 10 * S)
+                .unwrap()
+                .heartbeat_boot_ns,
+            30 * S
+        );
+        assert!(
+            renewed_heartbeat(slot, 43, 80 * S)
+                .unwrap_err()
+                .contains("not the manifest's 43")
+        );
+        assert!(
+            renewed_heartbeat(slot, 42, 600 * S)
+                .unwrap_err()
+                .contains("deadline")
+        );
+        let empty = common::wire::FsGrantV2::default();
+        assert!(renewed_heartbeat(empty, 0, 80 * S).is_err());
+        // the record
+        let mut n = Renewals::default();
+        assert!(n.note(80 * S, renewed_heartbeat(slot, 42, 80 * S)));
+        assert!(n.note(85 * S, renewed_heartbeat(slot, 42, 85 * S)));
+        assert!(!n.note(600 * S, renewed_heartbeat(slot, 42, 600 * S)));
+        assert_eq!(
+            (n.count, n.first_boot_ns, n.last_boot_ns),
+            (2, 80 * S, 85 * S)
+        );
+        assert_eq!(n.expires_boot_ns, 600 * S);
+        let f = n.fields();
+        assert_eq!(f["count"], 2);
+        assert!(f["stopped"].as_str().unwrap().contains("deadline"));
+        // a set that is not there: refused, never a panic
+        let d = tempfile::tempdir().unwrap();
+        assert!(renew_predecessor_window(d.path(), 42, 80 * S).is_err());
+        let w = WindowRenewal::start(d.path().to_path_buf(), 42);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let seen = w.finish();
+        assert_eq!(seen.count, 0);
+        assert!(seen.stopped.is_some());
     }
 }

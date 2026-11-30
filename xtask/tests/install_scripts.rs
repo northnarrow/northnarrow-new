@@ -9078,6 +9078,93 @@ fn the_upgrade_goes_on_only_once_the_new_agent_released_the_old_set() {
     );
 }
 
+/// Named test (lot 2.4b, the coordinator's rule "a leftover never blocks
+/// protection"): a new agent that did not take the old set (`alone`: its
+/// manifest did not verify) enforces on its own set — the upgrade goes on
+/// and the leftover handover directory goes inside the window; one its
+/// own hooks keep is said, never a failure. The purge path drops an
+/// earlier upgrade's leftover before the root, and the uninstall removes
+/// it with the tracker's directories.
+#[test]
+fn a_leftover_handover_directory_never_blocks_the_upgrade_and_goes_with_the_purge() {
+    let dir = handover_case("handover-leftover", 0);
+    let leftover = dir.join("bpf/northnarrow-handover");
+    let plant = || {
+        fs::create_dir_all(leftover.join("sub")).unwrap();
+        fs::write(leftover.join("sub/link_planted"), "").unwrap();
+    };
+    plant();
+    fs::write(
+        dir.join("handover.state"),
+        "alone 0 its manifest: a bad signature\n",
+    )
+    .unwrap();
+    let active = "systemctl() { case $1 in is-active) [ \"${2:-}\" = --quiet ] && return 0; echo active;; esac; }\nsleep() { :; }";
+    let (_, out, err) = handover_run(
+        &dir,
+        active,
+        "HANDOVER_WAIT=2\nhandover_start_agent; echo \"rc=$? why=$HANDOVER_FAILURE\"",
+    );
+    assert!(
+        out.contains("rc=0 why=\n") || out.ends_with("rc=0 why="),
+        "{out}{err}"
+    );
+    assert!(out.contains("enforces alone on its own set"), "{out}");
+    assert!(out.contains("leftover"), "{out}");
+    assert!(!leftover.exists(), "the leftover goes: {out}{err}");
+    // its last word after its exit counts too
+    plant();
+    let gone = "systemctl() { case $1 in is-active) [ \"${2:-}\" = --quiet ] && return 3; echo failed;; esac; }\nsleep() { :; }";
+    let (_, out, _) = handover_run(
+        &dir,
+        gone,
+        "HANDOVER_WAIT=2\nhandover_start_agent; echo \"rc=$?\"",
+    );
+    assert!(out.contains("rc=0") && !leftover.exists(), "{out}");
+    // one its own hooks keep: said, rc 0 (a read-only directory stands in)
+    plant();
+    let (_, out, err) = handover_run(
+        &dir,
+        "rm() { return 1; }",
+        "handover_drop_leftover; echo \"rc=$?\"",
+    );
+    assert!(out.contains("rc=0"), "{out}{err}");
+    assert!(err.contains("goes at the next reboot"), "{err}");
+    assert!(leftover.exists());
+    // the purge path: the leftover dropped before the root is purged
+    let s = read("deploy/install.sh");
+    let purge = s
+        .find("        purge_pin_root || { TXN_REASON=\"the pin root could not be removed\"; exit 1; }")
+        .expect("the purge path");
+    let dropped = s[..purge]
+        .rfind("        handover_drop_leftover\n")
+        .expect("dropped");
+    assert!(purge - dropped < 120, "right before the purge");
+    // the uninstall: with the tracker's directories, before the root
+    let fns = [
+        "tracker_pin_dirs",
+        "pins_present",
+        "rm_pin_root",
+        "remove_pins",
+    ]
+    .map(|f| shell_fn("deploy/uninstall.sh", f))
+    .join("\n");
+    let script = format!(
+        "set -uo pipefail\nBPFFS_ROOT=$1/bpf/northnarrow\n{fns}\ntracker_pin_dirs\nremove_pins\npins_present || echo gone"
+    );
+    let o = Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .arg("bash")
+        .arg(&dir)
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains(&leftover.display().to_string()), "{out}");
+    assert!(out.contains("gone"), "{out}");
+    assert!(!leftover.exists() && !dir.join("bpf/northnarrow").exists());
+}
+
 /// Named test (lot 2.4b, B5): a handover the new agent did not complete
 /// rolls back with the old set: the role binaries come back by their own
 /// inodes (the ones the old set knows — a copy would be a stranger to

@@ -57,6 +57,10 @@ pub(crate) struct Attached {
     /// — released by [`spawn_handover_release`] once this start proves
     /// itself.
     pub(crate) handover: Option<PendingHandover>,
+    /// Lot 2.4b: a handover directory this start did not take (a
+    /// leftover): signed once the audit log is open
+    /// ([`note_handover_leftover`]).
+    pub(crate) leftover: Option<northnarrow_agent::anti_tamper::handover::Leftover>,
 }
 
 /// Lot 2.4b (B4): the predecessor's set this start adopted per its signed
@@ -65,46 +69,34 @@ pub(crate) struct PendingHandover {
     manifest: northnarrow_agent::anti_tamper::handover::Manifest,
     predecessor: antitamper_bpf::held::Predecessor,
     attached_boot_ns: u64,
+    /// The predecessor's window kept alive until the proof.
+    renewal: northnarrow_agent::anti_tamper::handover::WindowRenewal,
 }
 
-/// Lot 2.4b: refuse this start during a handover (why), the state said
-/// first (`kept`): the predecessor's set stays enforcing, the installer
-/// rolls back.
-fn refuse_handover(
-    refusals: &refusal::Context<'_>,
-    audit: &mut checks::AuditOpen,
-    generation: Option<u64>,
-    why: String,
-) -> ! {
-    use northnarrow_agent::anti_tamper::handover as ho;
-    if let Some(g) = generation {
-        if let Err(e) = ho::write_state(
-            std::path::Path::new(ho::STATE_PATH),
-            &ho::State::Kept(g, why.clone()),
-        ) {
-            warn!(error = %e, "anti-tamper handover: the state not written");
-        }
-    }
-    error!(error = %why, "refusing to start: an upgrade's handover is pending and cannot be taken — the predecessor's set stays enforcing");
-    refusals.refuse(audit.log_mut(), Refusal::new("upgrade_handover", why))
-}
-
-/// Lot 2.4b (B4, requirements 4 and 5): an upgrade's handover pending —
-/// the predecessor's pin root moved aside (`antitamper_bpf::handover_dir`).
-/// Its signed manifest verified with the agent's key, the new pin root
-/// fresh (or this handover's own after a crash), only the pins the
-/// manifest names adopted (each link held), the rest foreign. Any of it
-/// failing refuses the start, signed: the predecessor's set stays. A
-/// manifest left without a handover (a rollback's) is removed. Before
-/// anything of this start is pinned.
+/// Lot 2.4b (B4, requirements 4 and 5, and the coordinator's rule "a
+/// leftover never blocks protection"): an upgrade's handover pending — the
+/// predecessor's pin root moved aside (`antitamper_bpf::handover_dir`).
+/// Taken (`handover::take`) only with its signed manifest verified with
+/// the agent's key, the new pin root fresh (or this handover's own after a
+/// crash) and only the pins the manifest names adopted (each link held),
+/// the rest foreign; then the predecessor's window renewed while the
+/// handover is pending. Any of it failing makes the directory a leftover:
+/// nothing adopted nor released, this start goes on alone on its own root
+/// (its finding signed once the audit log is open). A manifest left
+/// without a handover (a rollback's) is removed. Before anything of this
+/// start is pinned.
 fn adopt_handover(
     refusals: &refusal::Context<'_>,
-    audit: &mut checks::AuditOpen,
-) -> Option<PendingHandover> {
+) -> (
+    Option<PendingHandover>,
+    Option<northnarrow_agent::anti_tamper::handover::Leftover>,
+) {
     use northnarrow_agent::anti_tamper::handover as ho;
     let root = std::path::Path::new(northnarrow_agent::anti_tamper::DEFAULT_BPFFS_ROOT);
     let manifest_path = std::path::Path::new(ho::MANIFEST_PATH);
-    let dir = antitamper_bpf::handover_dir(root)?;
+    let Some(dir) = antitamper_bpf::handover_dir(root) else {
+        return (None, None);
+    };
     if !antitamper_bpf::kernel_roots::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
         if manifest_path.exists() {
             let _ = std::fs::remove_file(manifest_path);
@@ -112,56 +104,86 @@ fn adopt_handover(
                 "anti-tamper handover: a manifest without a handover directory removed (a finished or rolled-back upgrade)"
             );
         }
-        return None;
+        return (None, None);
     }
-    let vk = match refusals.key.verifying_half() {
-        Ok(Some(v)) => v,
-        Ok(None) => refuse_handover(
-            refusals,
-            audit,
-            None,
-            "no agent key to verify the handover manifest".into(),
-        ),
-        Err(e) => refuse_handover(refusals, audit, None, format!("the agent key: {e}")),
-    };
-    let manifest = match ho::read_verified(manifest_path, &vk) {
-        Ok(m) => m,
-        Err(why) => refuse_handover(
-            refusals,
-            audit,
-            None,
-            format!("the handover manifest: {why}"),
-        ),
-    };
-    let g = manifest.generation;
     let state = ho::read_state(std::path::Path::new(ho::STATE_PATH));
-    if let Err(why) = ho::fresh_root(root, g, state.as_ref()) {
-        refuse_handover(refusals, audit, Some(g), why);
-    }
-    let predecessor = match antitamper_bpf::held::adopt_predecessor(&dir, &manifest.pins) {
-        Ok(p) => p,
-        Err(e) => refuse_handover(
-            refusals,
-            audit,
-            Some(g),
-            format!("adopting {}: {e:#}", dir.display()),
-        ),
+    let taken = ho::take(
+        &dir,
+        root,
+        manifest_path,
+        state.as_ref(),
+        refusals.key.verifying_half(),
+        |dir, pins| {
+            antitamper_bpf::held::adopt_predecessor(dir, pins).map_err(|e| format!("{e:#}"))
+        },
+    );
+    let (manifest, predecessor) = match taken {
+        ho::Taken::Adopted {
+            manifest,
+            predecessor,
+        } => (manifest, predecessor),
+        ho::Taken::Leftover(l) => {
+            error!(
+                dir = %dir.display(),
+                why = %l.why,
+                entries = l.total,
+                "anti-tamper handover: a leftover, not taken — this start enforces alone on its own pin root; its pins are foreign (signed), never adopted nor released"
+            );
+            return (None, Some(l));
+        }
     };
     ho::note_adopted(predecessor.adopted());
     let (pins, links) = predecessor.counts();
     info!(
-        generation = g,
+        generation = manifest.generation,
         pins,
         links,
         foreign = predecessor.foreign().len(),
         missing = predecessor.missing().len(),
         "anti-tamper handover: the predecessor's set adopted per its signed manifest (it stays enforcing until this start proves itself)"
     );
-    Some(PendingHandover {
-        manifest,
-        predecessor,
-        attached_boot_ns: 0,
-    })
+    // its window kept alive while this start loads (renewed, never past
+    // its deadline)
+    let renewal = ho::WindowRenewal::start(dir.clone(), manifest.generation);
+    (
+        Some(PendingHandover {
+            manifest,
+            predecessor,
+            attached_boot_ns: 0,
+            renewal,
+        }),
+        None,
+    )
+}
+
+/// Lot 2.4b (the coordinator's rule): a handover directory this start did
+/// not take — one High finding, signed, naming it and its entries (the
+/// census signs each as a foreign pin), and the installer's word
+/// (`alone`): this start runs on its own set, attached and self-tested;
+/// the installer removes the leftover inside its window.
+pub(crate) fn note_handover_leftover(
+    leftover: Option<northnarrow_agent::anti_tamper::handover::Leftover>,
+    audit_log: &super::evidence::AuditHandle,
+) {
+    use northnarrow_agent::anti_tamper::handover as ho;
+    let Some(l) = leftover else {
+        return;
+    };
+    let root = std::path::Path::new(northnarrow_agent::anti_tamper::DEFAULT_BPFFS_ROOT);
+    let dir = antitamper_bpf::handover_dir(root).unwrap_or_default();
+    northnarrow_agent::self_integrity::report_event(
+        audit_log.as_ref(),
+        &northnarrow_agent::self_integrity::Finding {
+            kind: ho::HANDOVER_LEFTOVER_KIND,
+            detail: l.detail(&dir),
+        },
+    );
+    if let Err(e) = ho::write_state(
+        std::path::Path::new(ho::STATE_PATH),
+        &ho::State::Alone(l.generation, l.why.clone()),
+    ) {
+        warn!(error = %e, "anti-tamper handover: the state not written");
+    }
 }
 
 /// `BootPhase::Attach`: the eBPF object loads and the sensors attach
@@ -196,7 +218,7 @@ pub(crate) async fn load(
     let workers = super::workers::start(cli, image, export_on);
     // Lot 2.4b (B4): an upgrade's handover — adopted before this start pins
     // anything into the fresh root
-    let mut handover = adopt_handover(refusals, audit);
+    let (mut handover, leftover) = adopt_handover(refusals);
     // Process-lineage cache shared by the posture triggers and the FIM
     // rules' package-manager carve-out (review 49): "does this writer
     // descend from dpkg/rpm/dnf?". Fed from Event::ProcessSpawn by the
@@ -473,6 +495,7 @@ pub(crate) async fn load(
         anti_tamper,
         workers,
         handover,
+        leftover,
     })
 }
 
@@ -637,6 +660,7 @@ fn run_handover_release(
         manifest,
         predecessor,
         attached_boot_ns,
+        renewal,
     } = pending;
     let g = manifest.generation;
     let state_path = std::path::Path::new(ho::STATE_PATH);
@@ -675,6 +699,9 @@ fn run_handover_release(
             "debug trigger {HANDOVER_REFUSE_TRIGGER}: the proof refused"
         ));
     }
+    // the predecessor's window renewed no more: its set goes, or stays for
+    // the installer's rollback (the kernel's grace from the last renewal)
+    let renewals = renewal.finish();
     let foreign = predecessor.foreign().to_vec();
     let missing = predecessor.missing().to_vec();
     let mut span = ho::Span {
@@ -687,6 +714,13 @@ fn run_handover_release(
             if let Err(e) = ho::write_state(state_path, &ho::State::Releasing(g)) {
                 warn!(error = %e, "anti-tamper handover: the state not written");
             }
+            // the lab's crash between the attach and the release (a
+            // debug-trigger build only; one shot: the restart re-adopts)
+            #[cfg(feature = "debug-trigger")]
+            if std::fs::remove_file(HANDOVER_CRASH_TRIGGER).is_ok() {
+                error!("debug trigger {HANDOVER_CRASH_TRIGGER}: aborting before the release");
+                std::process::abort();
+            }
             let released = antitamper_bpf::held::release_predecessor(predecessor, verified);
             span.released_boot_ns = nn_linux::anti_tamper::trusted_installer::boottime_ns();
             // what the predecessor's hooks recorded up to their release
@@ -695,8 +729,9 @@ fn run_handover_release(
             drop(drain);
             ho::forget_adopted();
             let _ = std::fs::remove_file(ho::MANIFEST_PATH);
-            let fields =
+            let mut fields =
                 ho::outcome_fields(&manifest, span, Ok(&released), &count, &foreign, &missing);
+            fields["window_renewals"] = renewals.fields();
             info!(record = %fields, "anti-tamper handover: the predecessor's set released — this start's set alone is attached");
             sign(ho::HANDOVER_OP, "success", fields);
             if let Err(e) = ho::write_state(state_path, &ho::State::Released(g)) {
@@ -710,7 +745,9 @@ fn run_handover_release(
             if let Err(e) = ho::write_state(state_path, &ho::State::Kept(g, why.clone())) {
                 warn!(error = %e, "anti-tamper handover: the state not written");
             }
-            let fields = ho::outcome_fields(&manifest, span, Err(&why), &count, &foreign, &missing);
+            let mut fields =
+                ho::outcome_fields(&manifest, span, Err(&why), &count, &foreign, &missing);
+            fields["window_renewals"] = renewals.fields();
             error!(record = %fields, "anti-tamper handover: no proof — the predecessor's set stays enforcing; this start drops its own pins and exits");
             sign(ho::HANDOVER_OP, "refused", fields);
             let (n, left) = ho::drop_own_pins(std::path::Path::new(
@@ -726,6 +763,12 @@ fn run_handover_release(
 /// debug-trigger build refuses its handover proof.
 #[cfg(feature = "debug-trigger")]
 pub(crate) const HANDOVER_REFUSE_TRIGGER: &str = "/run/nn-debug-handover-refuse";
+
+/// Lot 2.4b: the lab's crash between the attach and the release — with
+/// this file present, a debug-trigger build removes it and aborts once its
+/// state says `releasing`, before any unlink (its restart re-adopts).
+#[cfg(feature = "debug-trigger")]
+pub(crate) const HANDOVER_CRASH_TRIGGER: &str = "/run/nn-debug-handover-crash";
 
 /// External audit DEP-006: where the ids of the agent's loaded BPF programs
 /// go — next to `--pid-file` (the unit: `/run/northnarrow/bpf-own-ids`).
@@ -869,6 +912,9 @@ mod tests {
     /// Removing any step fails here.
     #[test]
     fn the_handover_is_adopted_before_the_load_and_released_only_on_the_proof() {
+        fn boot_src() -> &'static str {
+            include_str!(concat!(env!("NN_REPO_ROOT"), "/agent/src/boot/mod.rs"))
+        }
         let src = include_str!(concat!(env!("NN_REPO_ROOT"), "/agent/src/boot/attach.rs"));
         let code = &src[..src.find("#[cfg(test)]").expect("the tests")];
         let body = |name: &str| {
@@ -877,35 +923,73 @@ mod tests {
         };
         let load = body("pub(crate) async fn load(");
         let at = |hay: &str, what: &str| hay.find(what).unwrap_or_else(|| panic!("{what}"));
-        let adopted = at(load, "let mut handover = adopt_handover(refusals, audit);");
+        let adopted = at(
+            load,
+            "let (mut handover, leftover) = adopt_handover(refusals);",
+        );
         assert!(adopted < at(load, "SensorMultiplexer::start_with_net("));
         let attached = at(load, "&ho::State::Attached(h.manifest.generation)");
         assert!(at(load, ".attach_anti_tamper(") < attached);
         assert!(at(load, "boot.done(BootStep::AntiTamper)?;") < attached);
         let adopt = body("fn adopt_handover(");
-        let verified = at(adopt, "ho::read_verified(manifest_path, &vk)");
-        let fresh = at(adopt, "ho::fresh_root(root, g, state.as_ref())");
-        let taken = at(
-            adopt,
-            "antitamper_bpf::held::adopt_predecessor(&dir, &manifest.pins)",
-        );
+        let adopt = &adopt[..adopt.find("\n}\n").unwrap()];
+        let taken = at(adopt, "let taken = ho::take(");
+        let held = at(adopt, "antitamper_bpf::held::adopt_predecessor(dir, pins)");
         let noted = at(adopt, "ho::note_adopted(predecessor.adopted());");
-        assert!(verified < fresh && fresh < taken && taken < noted);
+        let renewed = at(
+            adopt,
+            "ho::WindowRenewal::start(dir.clone(), manifest.generation)",
+        );
+        assert!(taken < held && held < noted && noted < renewed);
+        // the coordinator's rule: a leftover never refuses the start
+        for refusal in [
+            "refusals.refuse(",
+            "exit_refused",
+            "process::exit",
+            "Refusal::new",
+        ] {
+            assert!(!adopt.contains(refusal), "adopt_handover: {refusal}");
+        }
+        let leftover = at(adopt, "ho::Taken::Leftover(l) => {");
+        assert!(at(&adopt[leftover..], "return (None, Some(l));") < at(&adopt[leftover..], "}"));
+        // the handover module's order: the manifest verified, the root
+        // fresh, then the adoption — each failing a leftover
+        let ho_src = include_str!(concat!(
+            env!("NN_REPO_ROOT"),
+            "/crates/nn-linux/src/anti_tamper/handover.rs"
+        ));
+        let take = &ho_src[at(ho_src, "pub fn take_with<P>(")..];
+        let take = &take[..take.find("\n}\n").unwrap()];
+        let read = at(take, "let manifest = match read() {");
+        let fresh = at(take, "fresh_root(root, g, state)");
+        let adopted = at(take, "match adopt(dir, &manifest.pins) {");
+        assert!(read < fresh && fresh < adopted);
+        assert_eq!(take.matches("return leftover(").count(), 2, "{take}");
+        let note = at(
+            boot_src(),
+            "attach::note_handover_leftover(leftover, &audit_log);",
+        );
+        assert!(at(boot_src(), "} = evidence::attest(") < note);
         let release = body("fn run_handover_release(");
         let release = &release[..release.find("\n}\n").unwrap()];
         let drained = at(release, "drain.drain(&mut sign_one);");
         let waited = at(release, "expected.signal_refusal_seen()");
         let proof = at(release, "deny_selftest::handover_proof(");
         assert!(drained < waited && waited < proof);
+        // the predecessor's window renewed until the proof, no longer
+        let renewals = at(release, "let renewals = renewal.finish();");
+        assert!(proof < renewals);
         let releasing = at(release, "&ho::State::Releasing(g)");
         let released = at(release, "release_predecessor(predecessor, verified)");
         let signed = at(release, "sign(ho::HANDOVER_OP, \"success\", fields);");
         let done = at(release, "&ho::State::Released(g)");
+        assert!(renewals < releasing);
         assert!(proof < releasing && releasing < released && released < signed && signed < done);
         let kept = at(release, "&ho::State::Kept(g, why.clone())");
         let refused = at(release, "sign(ho::HANDOVER_OP, \"refused\", fields);");
         let dropped = at(release, "ho::drop_own_pins(");
         let exit = at(release, "Some(refusal::EX_CONFIG)");
+        assert!(renewals < kept);
         assert!(proof < kept && kept < refused && refused < dropped && dropped < exit);
         // the predecessor's records never make this start's proof
         assert!(
@@ -913,7 +997,7 @@ mod tests {
             "the drain takes no expected denial"
         );
         // the release thread is started before the event loop
-        let boot = include_str!(concat!(env!("NN_REPO_ROOT"), "/agent/src/boot/mod.rs"));
+        let boot = boot_src();
         let spawn = at(boot, "attach::spawn_handover_release(");
         assert!(spawn < at(boot, "crate::run_loop::run("));
         assert!(

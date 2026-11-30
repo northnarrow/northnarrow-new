@@ -363,6 +363,7 @@ async fn run(
         anti_tamper,
         workers,
         handover,
+        leftover,
     } = attach::load(
         &cli,
         &mut boot,
@@ -771,6 +772,9 @@ async fn run(
     // Armed, the start beat written (or the heartbeat off, said): the admin
     // socket is bound now — every admin row follows the run's start rows.
     let _ = admin_armed.send(true);
+    // Lot 2.4b: a handover directory this start did not take — signed, the
+    // installer told (`alone`): this start enforces on its own set
+    attach::note_handover_leftover(leftover, &audit_log);
     // Lot 2.4b (B4): an upgrade's handover — the predecessor's set released
     // once the event loop has read the self-test's refusal from this
     // start's own ring (or kept, signed, and this start exits)

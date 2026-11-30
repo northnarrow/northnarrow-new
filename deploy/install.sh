@@ -3100,6 +3100,10 @@ handover_start_agent() {
             kept\ *)
                 HANDOVER_FAILURE="the new agent kept the old set enforcing: ${st#kept }"
                 return 1 ;;
+            alone\ *)
+                echo "$NN_SELF: the new agent did not take the old set (${st#alone }): it enforces alone on its own set"
+                handover_drop_leftover
+                return 0 ;;
         esac
         case $(systemctl is-active northnarrow-agent.service 2>/dev/null) in
             active|activating|reloading) ;;
@@ -3108,6 +3112,7 @@ handover_start_agent() {
             st=$(head -n 1 -- "$HANDOVER_STATE" 2>/dev/null) || st=""
             [[ $st == kept\ * ]] && { HANDOVER_FAILURE="the new agent kept the old set enforcing: ${st#kept }"; return 1; }
             [[ $st == released\ * ]] && return 0
+            [[ $st == alone\ * ]] && { handover_drop_leftover; return 0; }
             HANDOVER_FAILURE="the new agent stopped before its handover (${st:-no state}): the old set stays enforcing"
             return 1 ;;
         esac
@@ -3115,6 +3120,21 @@ handover_start_agent() {
     done
     HANDOVER_FAILURE="no handover within ${HANDOVER_WAIT}s (${st:-no state}): the old set stays enforcing"
     return 1
+}
+# Lot 2.4b (a leftover never blocks protection): a handover directory no
+# agent took — an earlier upgrade's, or one whose manifest the new agent
+# could not verify (`alone`: it enforces on its own set, attached) — goes,
+# inside this script's window. Refused by its own hooks (their window
+# gone), it is said and stays until the next reboot: never a failure.
+handover_drop_leftover() {
+    [[ -e "$(handover_dir)" || -L "$(handover_dir)" ]] || return 0
+    rm -rf -- "$(handover_dir)" 2>/dev/null || true
+    if [[ -e "$(handover_dir)" || -L "$(handover_dir)" ]]; then
+        echo "$NN_SELF: the leftover $(handover_dir) could not be removed (its own hooks refuse it): it goes at the next reboot" >&2
+    else
+        echo "$NN_SELF: the leftover $(handover_dir) removed"
+    fi
+    return 0
 }
 # The rollback of a handover the new agent did not complete: it exited
 # without its proof (its own pins dropped), the old set still in
@@ -3351,6 +3371,8 @@ if (( ${#UNITS_TO_RESTART[@]} || STARTED_FOR_WINDOW )); then
         # lot 2.4b: moved aside, never removed — its hooks stay enforcing
         handover_move_root || { TXN_REASON="the pin root could not be moved aside for the handover"; exit 1; }
     else
+        # lot 2.4b: an earlier upgrade's leftover handover directory too
+        handover_drop_leftover
         purge_pin_root || { TXN_REASON="the pin root could not be removed"; exit 1; }
         wait_own_programs_unloaded "$own_ids" || { TXN_REASON="the previous BPF programs did not unload"; exit 1; }
     fi
