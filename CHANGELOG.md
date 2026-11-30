@@ -26,8 +26,10 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   registered by the SHA-256 of `MANIFEST.sha256`, the inode and its
   `i_generation`, one per role, bound to the window), the old set's pins
   are moved to `<pin root>-handover` and stay attached, and the new agent
-  releases them only after its whole set attached and its deny self-test
-  was refused by its own hooks (read from its own ring). The old set's
+  releases them only after its whole set attached and a self-test only
+  its own set can refuse was refused (a target protected in the new set
+  alone, so the old set lets the signal through; the refusal read from
+  its own ring). The old set's
   ring records are drained and signed until the release; one signed
   `upgrade_handover` record names the span. No proof: the old set stays,
   the refusal is signed and the upgrade rolls back to the old binaries
@@ -101,6 +103,37 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   resumed by its own session before the verdict.
 
 #### Fixed
+- Lot 2.4b: **about twenty of the agent's BPF-LSM links were not pinned
+  and dropped at every restart or crash.** The FIM observers and the
+  file-open sensor's programs (ten), the exploit guard's three LSM
+  programs, the exec sensor's `bprm_check_security` program, `task_free`'s
+  buffer release and the kernel-read option's `locked_down` guard (and,
+  when their options are on, the exec policy's two checks, the exec
+  quarantine's failed-exec program and the connect deny) were attached
+  for the agent process's life only: a controlled restart, an upgrade or
+  a crash detached them until the next start attached its own — measured
+  in the lab, a controlled restart left 30 of the 66 LSM programs of a lab
+  build (16 of them in a production build) detached for 6.7 s on 5.15 and
+  10.2 s on 6.8; after a crash, for as long as the agent stayed down. The
+  deny hooks proper (`task_kill`, `ptrace_access_check`, the `inode_*` and
+  mount guards, the BPF guard of a production build) were pinned and kept
+  enforcing. Now every LSM program of the set is pinned and held under its
+  own program's name (`attach_set_lsm`): this start's program is attached
+  before the previous start's pins go, a previous start's pins of a
+  program this start does not run are retired once it attached its set,
+  and their pin names are registered with the BPF guard. Lab: a
+  controlled restart keeps every one of them at every 100 ms sample. Only
+  a `debug-trigger` build's observing BPF guard (six programs, the lab's
+  and the tests' builds) still lives with the process. Ratchet:
+  `every_lsm_link_of_the_agent_is_pinned`.
+- Lot 2.4b: a refused upgrade handover (`kept`) rolled back incompletely:
+  the installer found the refusing new agent still running (it exits on
+  its own a moment after its refusal), took the path of an agent that
+  runs, and could not open its window — both units down, the old set
+  partial. It now waits for that exit, resets the failed unit and lets the
+  restored agent adopt its own set again
+  (`a_refused_handover_s_rollback_waits_for_the_new_agent_s_exit`).
+
 - Lot M13: four tests that failed now and then, each traced to its cause.
   `nn-admin chain verify` (and every full check of a rotating log) could
   report a set `OK` with rows missing, or a false break, when the agent

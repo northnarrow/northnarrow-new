@@ -2600,6 +2600,53 @@ object the agent cannot prove its own by id (an earlier build's map left in
 a pin directory) is reported, not protected by id; its path stays refused by
 the prefix.
 
+### Lot 2.4b — every LSM program of the set is pinned
+
+Until lot 2.4b "pinned links survive agent restarts" held for the deny
+hooks only. About twenty LSM programs of the set were attached for the
+agent process's life: the FIM observers and the file-open sensor's, the
+exploit guard's three, the exec sensor's `bprm_check_security` program,
+`task_free`'s buffer release, the kernel-read option's `locked_down` guard
+(and the exec policy's, the exec quarantine's and the connect deny's when
+their options are on). A controlled restart, an upgrade or a crash
+detached them until the next start attached its own: in the lab, 30 of a
+lab build's 66 LSM programs (16 in a production build) for 6.7 s on 5.15
+and 10.2 s on 6.8 per controlled restart, and for as long as the agent
+stayed down after a crash.
+
+- **Mechanism.** `antitamper_bpf::attach_set_lsm` attaches each of them
+  (`SET_PINNED_BY_NAME`) as the deny hooks are: this start's program first,
+  then the previous start's pins go, then the new program and link are
+  pinned and held under the program's own name (`prog_<program>`,
+  `link_<program>`; several share a hook with a deny hook, whose pin is
+  named by the hook).
+- **Census.** Some attach after the BPF guard's census (the FIM observers,
+  the exploit guard, the connect deny): a previous start's pin pair of one
+  of them (its link running the program its `prog_` pin holds) is that
+  start's, not a `foreign_pin`; any other entry of that name stays foreign.
+  Their link pins' names are registered from the census on.
+- **Retirement.** Once the start attached its set (the FIM observers
+  last), a previous start's pins of a program this start does not run
+  (its option off now, its attach refused) are unlinked: what the operator
+  turned off does not go on running from a pin.
+- **Ratchet and lab.** `xtask/tests/held_pins.rs`
+  `every_lsm_link_of_the_agent_is_pinned` allows an LSM attach outside the
+  set's helpers in a short, reasoned list only; the lab's `pinmap` case
+  checks that every LSM link of a running agent is held by a pin, and its
+  controlled restart that none of our LSM programs is missing at any
+  100 ms sample (with the BPF guard enforcing, from the kernel's own view,
+  `/proc/kallsyms`).
+- **Residual.** A `debug-trigger` build's observing BPF guard (six
+  programs; the lab's and the tests' builds) still lives with the process:
+  its type refusals would otherwise outlive a stopped lab or test agent. A
+  production build's enforcing guard is pinned. The sensors' tracing
+  programs (fentry, kprobes, tracepoints) still live with the process:
+  their events have no reader while the agent is down. The links of the
+  programs attached after the census are not in `OWN_BPF_IDS` (as before
+  this lot, when they were not pinned either): their pins' names are
+  registered, their ids are not — a foreign root outside a window can still
+  ask for one of them by id (lot 2.4c).
+
 ## Lot 304 — the known system programs: told by their loader, never by their name
 
 **Goal.** A systemd host loads two BPF programs at boot, before the agent

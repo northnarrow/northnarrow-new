@@ -640,7 +640,7 @@ independent validation.
 | Layer | Technology |
 |---|---|
 | Language | Rust, end to end: userland, CLI, watchdog and the eBPF programs ([aya](https://aya-rs.dev)) |
-| Kernel side | eBPF tracepoints, kprobes, uprobes, fentry/fexit and BPF-LSM hooks; pinned maps and links survive agent restarts |
+| Kernel side | eBPF tracepoints, kprobes, uprobes, fentry/fexit and BPF-LSM hooks; pinned maps and links (every BPF-LSM program of the set since lot 2.4b) survive agent restarts |
 | Detection | deterministic: compiled rules, chain correlation, an adaptive posture and the COMBAT ladder; no model on the host |
 | Cryptography | Ed25519 (admin keys, the agent's signing key), SHA-256 hash chains |
 | Runtime | dedicated OS threads for the ring pumps, the decision and the responses; Tokio for the rest; `tracing` logs in a capped journald namespace |
