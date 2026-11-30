@@ -209,9 +209,21 @@ bn_agent_off() { # [purge]
     ! systemctl is-active --quiet northnarrow-agent
 }
 
+# The agent started again, as an operator does. Measured (30/11): the first
+# start right after both units were stopped is refused now and then (exit
+# 78, the agent's own read of its signing key denied); one a few seconds
+# later goes through. That is noted each time — a finding, not hidden — and
+# the start tried again twice, so what follows runs with the agent on.
 bn_agent_on() {
-    sudo systemctl reset-failed northnarrow-agent northnarrow-watchdog 2>/dev/null
-    sudo systemctl start northnarrow-agent </dev/null || return 1
+    local try st
+    for try in 1 2 3; do
+        sudo systemctl reset-failed northnarrow-agent northnarrow-watchdog 2>/dev/null
+        sudo systemctl start northnarrow-agent </dev/null && break
+        st=$(systemctl show -p ExecMainStatus --value northnarrow-agent 2>/dev/null)
+        bn_note "agent start $try refused (exit ${st:-?}): $(sudo journalctl --namespace=northnarrow -n 60 --no-pager -o cat 2>/dev/null </dev/null | grep -m1 -oE 'start refused gate="[a-z_]+"|reading [^ ]+: [A-Za-z ]+' | head -1)"
+        ((try < 3)) || return 1
+        sleep 5
+    done
     sleep 3
     sudo systemctl start northnarrow-watchdog </dev/null
     sleep 10

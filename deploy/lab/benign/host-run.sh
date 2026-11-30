@@ -46,6 +46,18 @@ case $what in
         args=${*:-all}
         [[ $args =~ ^[a-z0-9\ -]+$ ]] || { echo "host-run.sh: scenarios: $args" >&2; exit 2; }
         g 21600 "$G bash deploy/lab/benign/run.sh $args"
+        # f-disk-full left the state on its loop fs (the unmount refused with
+        # no agent running): the reboot puts it back; then what was left
+        if g 30 'mountpoint -q /var/lib/northnarrow'; then
+            echo "   (the state is still on the loop fs: rebooting the guest)"
+            g 30 'sudo systemctl reboot' >/dev/null 2>&1
+            sleep 20
+            wait_ssh 900 || { echo "=== CASE recover-reboot: rc=1 the guest did not come back in 900 s"; exit 1; }
+            sleep 30
+            g 120 'echo "=== CASE recover-reboot: rc=0 agent=$(systemctl is-active northnarrow-agent) watchdog=$(systemctl is-active northnarrow-watchdog) state_mount=$(findmnt -n -o SOURCE /var/lib/northnarrow || echo none) failed=$(systemctl --failed --no-legend --plain | awk "{print \$1}" | paste -sd, -)"'
+            left=$(g 30 'cat /var/tmp/nn-benign/skipped 2>/dev/null')
+            [[ $left =~ ^[a-z0-9\ -]+$ ]] && g 21600 "$G bash deploy/lab/benign/run.sh $left"
+        fi
         ;;
     upgrade)
         copy_rel "${1:?REL}" || exit 1

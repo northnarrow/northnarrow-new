@@ -43,10 +43,27 @@ pull() {
     sudo "$E" image inspect "$BASE" >/dev/null 2>&1 && return 0
     sudo "$E" pull -q "$BASE" && sudo touch "$PULLED"
 }
-runs() { local i; for i in $(seq 1 20); do sudo "$E" run --rm --name "nn-benign-r$i" "$BASE" sh -c 'echo hi; ls / >/dev/null' || return 1; done; }
+# The engine's default network, or none where the guest cannot make it (a
+# kernel without the bridge module: netavark's "create bridge: Operation not
+# supported" on AlmaLinux 9's cloud kernel without kernel-modules) — the
+# churn is the containers', not their network's.
+NET=()
+net_probe() {
+    local out
+    out=$(timeout 120 sudo "$E" run --rm --name nn-benign-p "$BASE" true 2>&1 </dev/null) && return 0
+    if grep -qiE 'netavark|create bridge|Operation not supported' <<<"$out"; then
+        NET=(--network=none)
+        bn_note "the engine's default network cannot be made here ($(head -1 <<<"$out" | cut -c1-120)): --network=none"
+        sudo "$E" rm -f nn-benign-p >/dev/null 2>&1
+        return 0
+    fi
+    echo "$out" | tail -3
+    return 1
+}
+runs() { local i; for i in $(seq 1 20); do sudo "$E" run "${NET[@]}" --rm --name "nn-benign-r$i" "$BASE" sh -c 'echo hi; ls / >/dev/null' || return 1; done; }
 detached() {
     local i
-    for i in $(seq 1 10); do sudo "$E" run -d --name "nn-benign-d$i" "$BASE" sleep 300 >/dev/null || return 1; done
+    for i in $(seq 1 10); do sudo "$E" run "${NET[@]}" -d --name "nn-benign-d$i" "$BASE" sleep 300 >/dev/null || return 1; done
     for i in $(seq 1 10); do sudo "$E" stop -t 1 "nn-benign-d$i" >/dev/null && sudo "$E" rm "nn-benign-d$i" >/dev/null || return 1; done
 }
 builds() {
@@ -54,12 +71,13 @@ builds() {
     mkdir -p "$W/ctx"
     printf 'FROM %s\nRUN echo built > /built && apk --version >/dev/null 2>&1; true\nCMD ["cat", "/built"]\n' "$BASE" > "$W/ctx/Containerfile"
     for i in 1 2 3; do
-        sudo "$E" build -q --no-cache -t "nn-benign:$i" -f "$W/ctx/Containerfile" "$W/ctx" >/dev/null || return 1
-        sudo "$E" run --rm --name "nn-benign-b$i" "nn-benign:$i" >/dev/null || return 1
+        sudo "$E" build "${NET[@]}" -q --no-cache -t "nn-benign:$i" -f "$W/ctx/Containerfile" "$W/ctx" >/dev/null || return 1
+        sudo "$E" run "${NET[@]}" --rm --name "nn-benign-b$i" "nn-benign:$i" >/dev/null || return 1
     done
 }
 rmi() { local i; for i in 1 2 3; do sudo "$E" rmi -f "nn-benign:$i" >/dev/null || return 1; done; }
 bn_step "pull $BASE" 600 -- pull
+net_probe
 bn_step "20 x run --rm" 600 -- runs
 bn_step "10 detached containers started, stopped, removed" 600 -- detached
 bn_step "3 builds (no cache) and a run each" 900 -- builds

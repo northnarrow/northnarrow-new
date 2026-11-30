@@ -42,8 +42,21 @@ done
 export NN_BENIGN_RUN=${NN_BENIGN_RUN:-$(date -u +%Y%m%dT%H%M%SZ)}
 echo "== run $NN_BENIGN_RUN: ${list[*]}"
 echo "   failed units before the run: $(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | paste -sd, -)"
+# A scenario that left the agent's state on a mount of its own (f-disk-full,
+# the unmount refused with no agent running) leaves the guest needing a
+# reboot: what is left is not run, its names go to SKIPPED, and host-run.sh
+# reboots the guest and runs them.
+SKIPPED=${RESULTS%/*}/skipped
+rm -f "$SKIPPED"
+left=()
 for s in "${list[@]}"; do
+    if mountpoint -q /var/lib/northnarrow; then
+        left+=("$s")
+        echo "=== CASE $s: rc=3 not run: /var/lib/northnarrow is still a mount of its own; the guest needs a reboot"
+        continue
+    fi
     timeout --kill-after=60 "$(limit "$s")" bash "$here/$s.sh" </dev/null
     echo "=== CASE $s: rc=$?"
 done
+((${#left[@]})) && echo "${left[*]}" > "$SKIPPED"
 python3 -I "$here/benign.py" summary --results "$RESULTS" --expected "$here/expected.tsv" --run "$NN_BENIGN_RUN"
