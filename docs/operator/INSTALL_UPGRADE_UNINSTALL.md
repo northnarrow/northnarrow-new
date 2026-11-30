@@ -543,6 +543,60 @@ The window ends with the agent that granted it: the new agent of an upgrade
 starts with none (it zeroes the grants at every start), and opens it again
 only for a rollback; nothing after the restart executes from the tree.
 
+#### The handover: no instant without the LSM programs (lot 2.4b)
+
+An `install.sh --upgrade` of a release tree (one that carries its
+`MANIFEST.sha256`) inside the window per process tree hands the running
+agent's BPF-LSM set over to the new agent instead of removing it first.
+Both sets are attached for a few seconds; there is no instant with
+neither.
+
+1. Before the stop, the script stages the new agent and watchdog beside
+   the installed ones (`<name>.nn-new`), keeps the installed ones by
+   their own inodes (`.<name>.nn-prev`, for a rollback) and names the
+   staged files to the running agent (`nn-admin window-successor`, run by
+   the script's own shell). The agent opens each one, hashes it through
+   that descriptor against the tree's `MANIFEST.sha256` and registers its
+   inode (device, inode number and `i_generation`, resolved from the
+   kernel's BTF) for its role — one per role, bound to the window,
+   dropped when the window closes. From then on the old set treats that
+   inode as the role's binary and refuses writes, renames, truncation and
+   links to it. Only the window root's script may ask; each refusal is
+   signed (rate-limited).
+2. The controlled stop: the old agent pins its event rings and writes a
+   signed handover manifest (`/var/lib/northnarrow/handover.manifest`: its
+   pins by kind and id), then stops. Its links stay.
+3. The pin root is moved aside to `/sys/fs/bpf/northnarrow-handover` (its
+   lock unmounted first): the old set keeps enforcing.
+4. The new agent starts on a fresh pin root. It verifies the manifest with
+   the agent key and adopts only the pins it names (anything else there is
+   foreign, and reported), renews the old window's heartbeat while it
+   loads (never its 600 s deadline), attaches its own set and runs its
+   deny self-test. The proof is every program attached and the self-test's
+   signal refused **and read from the new set's own ring**: with both sets
+   attached the newest program runs first and a refusal stops the rest,
+   so a refusal only the old set recorded means the new set did not
+   refuse.
+5. With the proof it releases the old set (links first), drains and signs
+   the old set's ring records up to the release, and signs one
+   `upgrade_handover` record: the span (old stop → new attach → release),
+   the time both sets were attached, what was released, how many of the
+   old set's records were drained. `/run/northnarrow/handover.state` says
+   `released <window>` and the script goes on (the watchdog, the health
+   check).
+
+When it cannot hand over:
+
+| Case | What happens |
+|---|---|
+| the installed `nn-admin` predates the handover (v0.1.1-alpha and older), a tree without `MANIFEST.sha256` (a source tree), the agent refuses the successors (signed), a `-handover` directory already there | the purge path, as before: the old set is removed before the new agent loads — a gap until it attaches, said on one line (KNOWN_LIMITATIONS) |
+| no proof (a self-test refused, inconclusive or timed out) | the new agent keeps the old set enforcing, signs why (`upgrade_handover`, result `refused`), drops its own pins and exits (78); the script rolls back — the role binaries come back by their own inodes, and the old agent adopts its own set again |
+| the new agent dies after its attach, before the release | the script starts it once more; it adopts the old set again per the manifest |
+| a leftover `-handover` (an earlier upgrade's, a manifest that does not verify) | it never blocks a start: the agent runs alone on its own set and signs a High `upgrade_handover_leftover`; its pins are foreign; `install.sh`'s purge path and `uninstall.sh` remove it inside their window |
+
+A package upgrade (`apt`, `dnf`) still stops the agent before the unpack:
+it keeps the gap (KNOWN_LIMITATIONS, "Install and upgrade").
+
 ### 2.2 From `v0.1.0-alpha` to `v0.1.1-alpha`
 
 Nothing to prepare beyond a key with the `trusted-installer` role: the

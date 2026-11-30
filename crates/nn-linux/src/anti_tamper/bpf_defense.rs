@@ -1039,8 +1039,14 @@ impl BpfGuard {
         for (name, map) in ebpf.maps() {
             match map_data(map).info() {
                 Ok(info) => {
-                    // lot 2.4b: the rings an upgrade hands over, by id
-                    super::handover::remember_ring(name, info.id());
+                    // lot 2.4b: the rings an upgrade hands over — the load's
+                    // own descriptor kept (never a handle by id at the stop)
+                    if let Err(e) = super::handover::remember_ring(
+                        name,
+                        std::os::fd::AsFd::as_fd(map_data(map).fd()),
+                    ) {
+                        warn!(error = %e, "anti-tamper handover: a ring not kept — an upgrade's stop is refused without it");
+                    }
                     ids.push(info.id())
                 }
                 Err(e) => unreadable.push(format!("{name}: {e}")),

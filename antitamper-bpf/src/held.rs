@@ -154,6 +154,14 @@ pub fn pin_fd(kind: Kind, fd: BorrowedFd<'_>, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Lot 2.4b: pin the map behind `fd` — a descriptor this process already
+/// holds (the old agent's event rings at its stop, for the handover) — at
+/// `path` (`BPF_OBJ_PIN`). No handle is taken by id: the descriptor is the
+/// load's own.
+pub fn pin_map_fd(fd: BorrowedFd<'_>, path: &Path) -> Result<()> {
+    obj_pin(fd, path).with_context(|| format!("pinning a map to {}", path.display()))
+}
+
 /// [`pin_fd`] for a program.
 pub fn pin_prog(prog: &ProgramFd, path: &Path) -> Result<()> {
     pin_fd(Kind::Prog, prog.as_fd(), path)
@@ -678,6 +686,16 @@ pub fn match_manifest(
     (adopted, foreign, missing)
 }
 
+/// Lot 2.4b: of the descriptors opened in the handover directory, the
+/// adopted links' only — a foreign link pin's object is never held by this
+/// process (it stays the planter's: named in `foreign`, left alone).
+pub fn adopted_links<F>(fds: Vec<(PathBuf, ObjKind, F)>, adopted: &[PathBuf]) -> Vec<F> {
+    fds.into_iter()
+        .filter(|(rel, kind, _)| *kind == ObjKind::Link && adopted.contains(rel))
+        .map(|(_, _, fd)| fd)
+        .collect()
+}
+
 /// Lot 2.4b: adopt the predecessor's pins in `dir` (the handover
 /// directory) that its signed manifest names (`listed`, verified by the
 /// caller), each of its links held by a descriptor of this process. Every
@@ -696,11 +714,7 @@ pub fn adopt_predecessor(dir: &Path, listed: &[PinEntry]) -> Result<Predecessor>
         }
     }
     let (adopted, foreign, missing) = match_manifest(found, listed);
-    let links = fds
-        .into_iter()
-        .filter(|(rel, kind, _)| *kind == ObjKind::Link && adopted.contains(rel))
-        .map(|(_, _, fd)| fd)
-        .collect();
+    let links = adopted_links(fds, &adopted);
     Ok(Predecessor {
         dir: dir.to_path_buf(),
         entries: release_order(adopted.iter().map(|r| dir.join(r)).collect()),
@@ -1021,6 +1035,23 @@ mod tests {
     /// are adopted; a pin it does not name, or one holding another object
     /// (a pin replaced), or one that cannot be told, is foreign; the
     /// manifest's pins not found are named.
+    #[test]
+    fn only_the_adopted_links_are_held() {
+        let p = PathBuf::from;
+        let fds = vec![
+            (p("link_task_kill"), ObjKind::Link, "own link"),
+            (p("prog_task_kill"), ObjKind::Prog, "own prog"),
+            (p("link_planted"), ObjKind::Link, "planted link"),
+            (p("sub/link_x"), ObjKind::Link, "own link below"),
+        ];
+        let adopted = [p("link_task_kill"), p("prog_task_kill"), p("sub/link_x")];
+        assert_eq!(
+            adopted_links(fds, &adopted),
+            ["own link", "own link below"],
+            "a planted link is never held, a program is no link"
+        );
+    }
+
     #[test]
     fn only_the_signed_manifest_s_pins_are_adopted() {
         let e = |rel: &str, kind, id| PinEntry {

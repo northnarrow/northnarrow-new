@@ -19,6 +19,21 @@ tag makes this block that version's dated section. What changes for an
 operator is in `UPGRADE_NOTES_0.2.md`.
 
 #### Changed
+- Lot 2.4b: `install.sh --upgrade` of a release tree hands the running
+  agent's BPF-LSM set over to the new agent instead of removing it first:
+  the new role binaries are named to the old agent before its stop
+  (`nn-admin window-successor`, new admin request `WindowSuccessorRequest`;
+  registered by the SHA-256 of `MANIFEST.sha256`, the inode and its
+  `i_generation`, one per role, bound to the window), the old set's pins
+  are moved to `<pin root>-handover` and stay attached, and the new agent
+  releases them only after its whole set attached and its deny self-test
+  was refused by its own hooks (read from its own ring). The old set's
+  ring records are drained and signed until the release; one signed
+  `upgrade_handover` record names the span. No proof: the old set stays,
+  the refusal is signed and the upgrade rolls back to the old binaries
+  by their own inodes. A leftover `-handover` never blocks a start (a High
+  `upgrade_handover_leftover`). Package upgrades and upgrades from a
+  release before this one keep their gap (KNOWN_LIMITATIONS).
 - Lot 2.4a: `install.sh`, `uninstall.sh` and the package hooks use the
   trusted-installer window per process tree, never the host-wide one,
   when the installed `nn-admin` knows it: the package hooks ask

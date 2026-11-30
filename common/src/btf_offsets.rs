@@ -2342,7 +2342,7 @@ pub mod slot {
     pub const TASK_STRUCT_PTRACE_OFFSET: u32 = 168;
     pub const TASK_STRUCT_SECCOMP_MODE_OFFSET: u32 = 169;
     pub const INODE_I_GENERATION_OFFSET: u32 = 170;
-    // enum slots 170–171 (`ITER_UBUF_VALUE_SLOT`, `ITER_IOVEC_VALUE_SLOT`)
+    // enum slots 171–172 (`ITER_UBUF_VALUE_SLOT`, `ITER_IOVEC_VALUE_SLOT`)
     pub const TP_SCHED_EXEC_FILENAME_OFFSET: u32 = 173;
     pub const TP_SYS_ENTER_EXECVE_FILENAME_OFFSET: u32 = 174;
     pub const TP_SYS_ENTER_OPENAT_FILENAME_OFFSET: u32 = 175;
@@ -2591,10 +2591,11 @@ pub const INODE_I_CTIME_NSEC_OFFSET: usize = 144;
 /// offset would read another field) — hence no `INODE_I_GENERATION_OFFSET`
 /// constant: `off!` cannot name it (`xtask/tests/self_defense.rs`). This
 /// value only tells a drift in the boot's report: the 6.8 build kernel's.
-/// Measured: 5.15 (Ubuntu 22.04) 592, 6.18 124 (moved by the packing of
+/// Measured in the lab from each kernel's BTF: 6.8 (Ubuntu 24.04) 592,
+/// 5.15 (Ubuntu 22.04) 592, 6.18 (WSL2) 124 (moved by the packing of
 /// `struct inode` in 6.12); resolved at boot on every kernel, the
 /// successor refused where it is not (`anti_tamper::successor`).
-pub const INODE_I_GENERATION_EXPECTED: usize = 124;
+pub const INODE_I_GENERATION_EXPECTED: usize = 592;
 /// `task_struct.signal` and `signal_struct.tty` (lab PR 226, EXPERIMENTAL
 /// exec policy): the caller's controlling terminal. Compiled values:
 /// `signal` three pointers after `files` on 6.8 (`files`, `io_uring`,

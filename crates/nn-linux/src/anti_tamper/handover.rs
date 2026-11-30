@@ -237,17 +237,37 @@ pub const RING_PIN_PREFIX: &str = "ring_";
 /// are counted, and the count is signed in the handover record.
 pub const DRAIN_SIGNED_MAX: u64 = 256;
 
-/// The ids of this start's rings an upgrade hands over, by name (the load
-/// records them: `bpf_defense::BpfGuard::remember_loaded_maps`).
-static RING_IDS: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
+/// This start's rings an upgrade hands over, by name: a duplicate of the
+/// load's own descriptor of each (`bpf_defense::BpfGuard::
+/// remember_loaded_maps`). Lab round 1 of lot 2.4b: a handle taken again
+/// by id at the stop (`BPF_MAP_GET_FD_BY_ID`) was refused on 5.15 and 6.8,
+/// and every stop with successors was refused with it.
+static RING_FDS: std::sync::Mutex<Vec<(String, std::os::fd::OwnedFd)>> =
+    std::sync::Mutex::new(Vec::new());
 
-/// Record the id of a loaded map, if it is one of [`HANDOVER_RINGS`].
-pub fn remember_ring(name: &str, id: u32) {
-    if HANDOVER_RINGS.contains(&name) {
-        let mut ids = RING_IDS.lock().unwrap_or_else(|p| p.into_inner());
-        ids.retain(|(n, _)| n != name);
-        ids.push((name.to_string(), id));
+/// Keep a duplicate of the descriptor `fd` of a loaded map, if it is one
+/// of [`HANDOVER_RINGS`] (the latest load's replaces an earlier one's).
+pub fn remember_ring(name: &str, fd: std::os::fd::BorrowedFd<'_>) -> Result<(), String> {
+    if !HANDOVER_RINGS.contains(&name) {
+        return Ok(());
     }
+    let own = fd
+        .try_clone_to_owned()
+        .map_err(|e| format!("the ring {name}: its descriptor not kept: {e}"))?;
+    let mut fds = RING_FDS.lock().unwrap_or_else(|p| p.into_inner());
+    fds.retain(|(n, _)| n != name);
+    fds.push((name.to_string(), own));
+    Ok(())
+}
+
+/// The names of the rings kept for a handover ([`remember_ring`]).
+pub fn rings_kept() -> Vec<String> {
+    RING_FDS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .map(|(n, _)| n.clone())
+        .collect()
 }
 
 /// The pin of the ring `name` in `root`.
@@ -259,21 +279,21 @@ pub fn ring_pin(root: &Path, name: &str) -> PathBuf {
 /// its handed-over rings by id in `root` (a pin there already is replaced:
 /// a restart's), so the manifest names them and the successor drains what
 /// the old set's hooks record until it releases them. Each ring not pinned
-/// is said; none known (`RING_IDS` empty) is an error — no handover would
+/// is said; none known (`RING_FDS` empty) is an error — no handover would
 /// keep the records.
 pub fn pin_rings(root: &Path) -> Result<Vec<String>, String> {
-    let ids = RING_IDS.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    if ids.is_empty() {
+    use std::os::fd::AsFd;
+    let fds = RING_FDS.lock().unwrap_or_else(|p| p.into_inner());
+    if fds.is_empty() {
         return Err("no ring of this start is known: its records would be lost".to_string());
     }
     let mut pinned = Vec::new();
-    for (name, id) in ids {
-        let path = ring_pin(root, &name);
+    for (name, fd) in fds.iter() {
+        let path = ring_pin(root, name);
         let _ = std::fs::remove_file(&path);
-        let md = aya::maps::MapData::from_id(id).map_err(|e| format!("the ring {name}: {e}"))?;
-        md.pin(&path)
-            .map_err(|e| format!("pinning the ring {name}: {e}"))?;
-        pinned.push(name);
+        antitamper_bpf::held::pin_map_fd(fd.as_fd(), &path)
+            .map_err(|e| format!("pinning the ring {name}: {e:#}"))?;
+        pinned.push(name.clone());
     }
     Ok(pinned)
 }
@@ -1011,6 +1031,31 @@ mod tests {
     /// id moved), a signature cut or a pin path that climbs out of the
     /// root are refused.
     #[test]
+    fn a_signed_manifest_naming_a_pin_outside_its_directory_is_refused() {
+        // signed by the agent key, yet naming a path the adoption would
+        // leave the handover directory by (or an absolute one): refused
+        // when read, whatever signed it
+        let key = Key(ed25519_dalek::SigningKey::from_bytes(&[0x24; 32]));
+        for rel in [
+            "../northnarrow/link_x",
+            "/sys/fs/bpf/x",
+            "sub/../../x",
+            "a b",
+        ] {
+            let body = format!(
+                "northnarrow-handover 1\ngeneration 42\nstopped_boot_ns 1\nagent_pid 7\n\
+                 pin link 7 link_task_kill\npin link 3 {rel}\n"
+            );
+            let text = format!(
+                "{body}sig {}\n",
+                hex::encode(key.sign(body.as_bytes()).to_bytes())
+            );
+            let e = Manifest::verify(&text, &key.verifying_key()).unwrap_err();
+            assert!(e.contains("the manifest line"), "{rel}: {e}");
+        }
+    }
+
+    #[test]
     fn the_handover_manifest_is_the_old_agent_s_signed_one() {
         let key = Key(ed25519_dalek::SigningKey::from_bytes(&[0x24; 32]));
         let other = Key(ed25519_dalek::SigningKey::from_bytes(&[0x25; 32]));
@@ -1066,6 +1111,33 @@ mod tests {
         nowin.generation = 0;
         let t = nowin.signed_with(&key).unwrap();
         assert!(Manifest::verify(&t, &key.verifying_key()).is_err());
+    }
+
+    /// Named test (lot 2.4b, lab round 1): the rings an upgrade hands over
+    /// are kept by a duplicate of the load's own descriptor — only those,
+    /// the latest load's replacing an earlier one's — and pinned from it at
+    /// the stop (never a handle taken again by id, which the stop was
+    /// refused on 5.15 and 6.8).
+    #[test]
+    fn the_handed_over_rings_are_kept_by_the_load_s_own_descriptor() {
+        let f = std::fs::File::open("/dev/null").unwrap();
+        use std::os::fd::AsFd;
+        remember_ring("NOT_A_HANDED_OVER_RING", f.as_fd()).unwrap();
+        assert!(!rings_kept().contains(&"NOT_A_HANDED_OVER_RING".to_string()));
+        remember_ring("WINDOW_EVENTS", f.as_fd()).unwrap();
+        remember_ring("WINDOW_EVENTS", f.as_fd()).unwrap();
+        let kept = rings_kept();
+        assert_eq!(
+            kept.iter().filter(|n| *n == "WINDOW_EVENTS").count(),
+            1,
+            "{kept:?}"
+        );
+        // a descriptor that is no map: the pin is refused, said by the ring's name
+        let dir = std::env::temp_dir().join(format!("nn-handover-r-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let e = pin_rings(&dir).unwrap_err();
+        assert!(e.contains("pinning the ring"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Named test (lot 2.4b): no manifest is written without the agent's

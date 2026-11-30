@@ -224,3 +224,30 @@ fn only_the_deny_self_test_makes_the_handover_s_proof() {
     assert!(!release.contains("let _ = verified"), "the proof unused");
     assert!(release.contains("verified.programs()"), "the proof unused");
 }
+
+/// Named test (lot 2.4b, lab round 1: the old agent's stop with successors
+/// was refused on 5.15 and 6.8 — "the ring BPF_SYSCALL_EVENTS:
+/// `bpf_map_get_fd_by_id` failed"): the handover's rings are pinned from
+/// the descriptors the load kept (`held::pin_map_fd`), never from a handle
+/// taken again by id.
+#[test]
+fn the_handover_rings_are_pinned_from_the_load_s_descriptors() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let h =
+        std::fs::read_to_string(root.join("crates/nn-linux/src/anti_tamper/handover.rs")).unwrap();
+    let code: String = h
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!code.contains("from_id("), "a handle by id in handover.rs");
+    let pin = &code[code.find("pub fn pin_rings(").expect("pin_rings")..];
+    let pin = &pin[..pin.find("\n}\n").unwrap()];
+    assert!(
+        pin.contains("antitamper_bpf::held::pin_map_fd(fd.as_fd(), &path)"),
+        "{pin}"
+    );
+    let d = std::fs::read_to_string(root.join("crates/nn-linux/src/anti_tamper/bpf_defense.rs"))
+        .unwrap();
+    assert!(d.contains("super::handover::remember_ring(\n                        name,\n                        std::os::fd::AsFd::as_fd(map_data(map).fd()),"));
+}
