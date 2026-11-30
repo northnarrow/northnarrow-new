@@ -15669,7 +15669,12 @@ no level changed.
     red on 6.8, 6.1 and 7.0): every pin of the agent registers its objects
     with the BPF guard before it names them (a registrar the census sets
     in `held`), the census registers a previous start's pins of the set,
-    and the start says when its set is pinned. Lab: LAB_P9_LINE
+    and the start says when its set is pinned. Lab, ubuntu2404 (6.8): the
+    e2e alone on a purged pin root, then again with the first run's 28 pins
+    of the set still there — green both times (39 s, 35 s); a
+    `bpftool -j link show` sampler (one link per id) through the second
+    run: 244 samples (6 unreadable, unjudged), `fim_unlink_observe`'s link
+    present at every one (its id replaced, 104 → 215), its pin too.
 - Lot M13 (lane M, the flaky tests root-caused; no level change, host
   only, no lab round). The actions chain's rotation test: the full verifier
   read a torn set (the archives listed before a rotation, the active file
