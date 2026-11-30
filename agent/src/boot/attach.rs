@@ -505,6 +505,14 @@ pub(crate) async fn load(
     if let Some(h) = handover.as_mut() {
         use northnarrow_agent::anti_tamper::handover as ho;
         h.attached_boot_ns = nn_linux::anti_tamper::trusted_installer::boottime_ns();
+        // fix round of #662 (F4): its word is signed — the key, open to this
+        // start now that it is registered with both sets' hooks
+        match refusals.key.dyn_signer() {
+            Ok(s) => ho::install_signer(s),
+            Err(e) => {
+                warn!(error = %e, "anti-tamper handover: the agent's key not held: no signed state")
+            }
+        }
         if let Err(e) = ho::write_state(
             std::path::Path::new(ho::STATE_PATH),
             &ho::State::Attached(h.manifest.generation),

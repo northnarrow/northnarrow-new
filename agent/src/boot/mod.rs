@@ -299,13 +299,6 @@ async fn run(
         boot_chains,
         rollback_floor,
     } = preflight::check(&cli, &self_check)?;
-    // Lot 2.4b: the agent's key, for the handover manifest an upgrade's
-    // controlled stop signs and (the fix round of #662, F4) the state a
-    // handover's start writes from its attach on (`anti_tamper::handover`;
-    // a trait object that only signs, R14c).
-    if let Ok(s) = signing_key.dyn_signer() {
-        northnarrow_agent::anti_tamper::handover::install_signer(s);
-    }
     let state_ready = state::bootstrap(&cli, &heads_file, refused.is_some(), &signing_key);
     let identity::Identity {
         identity,
@@ -746,6 +739,16 @@ async fn run(
         &workers,
         export.clone(),
     )?;
+    // Lot 2.4b: the agent's key, for the handover manifest an upgrade's
+    // controlled stop signs (`anti_tamper::handover`; a trait object that
+    // only signs, R14c). Not before the attach: during a handover or after
+    // a restart the previous set's hooks close the key to this process
+    // until it is registered with them (`keys::NoKey::Closed`) — a
+    // handover's start installs it at its attach already (attach.rs, before
+    // its first signed state).
+    if let Ok(s) = signing_key.dyn_signer() {
+        northnarrow_agent::anti_tamper::handover::install_signer(s);
+    }
     // R12c-2 (lab PR 270): the signed heartbeat, once the agent is armed —
     // its `start` beat first, then one every interval; the stop writes its
     // `stop` beat.
@@ -1502,8 +1505,11 @@ mod tests {
     /// Named test (lot 2.4b, the fix round of #662, F4): the handover's
     /// state is signed with the agent's key, and a handover's start writes
     /// its first one (`attached`) in its attach — the key is installed for
-    /// it before the attach, or that word is never written (the installer
-    /// reads only signed ones) and every handover would time out.
+    /// it there, before that word, or the word is never written (the
+    /// installer reads only signed ones) and every handover would time out.
+    /// Not at the preflight (lab, fix round: the previous set's hooks close
+    /// the key to a start not yet registered with them, the key was never
+    /// installed and every controlled stop with successors was refused).
     #[test]
     fn the_handover_s_key_is_held_before_the_attach_writes_its_state() {
         let src = include_str!(concat!(env!("NN_REPO_ROOT"), "/agent/src/boot/mod.rs"));
@@ -1512,11 +1518,20 @@ mod tests {
             run.find(needle)
                 .unwrap_or_else(|| panic!("run: `{needle}` not found"))
         };
+        // the stop's manifest: once the start is registered with its hooks
         assert_eq!(run.matches("handover::install_signer(").count(), 1);
-        assert!(at("preflight::check(") < at("handover::install_signer("));
-        assert!(at("handover::install_signer(") < at("attach::load("));
+        assert!(at("attach::load(") < at("handover::install_signer("));
+        // the handover's start: at its attach, before its first word
         let attach = include_str!(concat!(env!("NN_REPO_ROOT"), "/agent/src/boot/attach.rs"));
-        assert!(attach.contains("&ho::State::Attached(h.manifest.generation)"));
+        let load = function(attach, "pub(crate) async fn load(");
+        let key = load
+            .find("ho::install_signer(s)")
+            .expect("the key installed in the attach");
+        let word = load
+            .find("&ho::State::Attached(h.manifest.generation)")
+            .expect("the attached word");
+        assert!(key < word, "the first word written before the key is held");
+        assert!(load[..key].contains("refusals.key.dyn_signer()"));
     }
 
     /// #482's CI (ubuntu2404): a signed shutdown answered before the run's
