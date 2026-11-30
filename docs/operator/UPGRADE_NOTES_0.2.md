@@ -386,3 +386,23 @@ third party's.
   have the digest of the tree's verified `MANIFEST.sha256`, and an agent
   that prints no version stops the run (it used to go on as "unknown").
 
+
+## 16. A flood never drowns the refusal it hides (lot M15)
+
+- **What changes.** The event bus's tamper queue splits its flood slots
+  into two lanes, the refused operations' and the `bpf()` records': a
+  `bpf()` flood (root's `bpftool` loops) no longer makes the refusals wait
+  and be dropped. On a lane that already dropped a refusal for want of room
+  in the last second, an actor (uid and `comm`) holding an eighth of the
+  refusals' lane is not made to wait: its refusal is counted as a drop at
+  once, and another actor's refusal takes the next free slot.
+- **A new signed row, `event_bus_refusals`.** Each sample (10 s) and at the
+  stop, the refusals the queue did not take (dropped, or capped with their
+  uid's flood) are named per actor, object
+  and hook (pid, uid, `comm`, operation, device and inode, with the count
+  and the first and last record time), then per object and hook and per
+  hook with their first and last actor. A tool that alerts on
+  `event_bus_drop` keeps working: the same drops are still counted there
+  and still raise `TelemetryLoss`. The design: [the event bus, §2c-2](https://github.com/northnarrow/northnarrow-new/blob/main/docs/architecture/EVENT_BUS.md).
+- **Nothing to do** for an operator; the row is in the audit log
+  (`nn-admin audit read`).

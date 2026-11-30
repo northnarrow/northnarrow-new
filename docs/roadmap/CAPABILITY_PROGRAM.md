@@ -15626,3 +15626,46 @@ no level changed.
   deadline's note names each stage and when it began. The posture image
   test's `None`: not reproduced (240 of 240 under 24 parallel copies); its
   failure now says the child's status, state and link.
+- Lot M15 (lane M, self-protection evidence: a flood never drowns the
+  refusal it hides; no level change). Lot 2.4b's lab saw the event bus's
+  tamper queue drop every refused operation under a sustained `bpf()`
+  flood (the `bpf()` records took every flood slot; each refusal waited
+  50 ms and was dropped): the deny held, the chain only counted the drops.
+  P0's flood slots are now two lanes, each leaving the other a quarter of
+  them (720 of 960 at most per lane); on a saturated lane an actor (uid and
+  `comm`) holding an eighth of the refusals' lane is not made to wait; every
+  refusal not queued is named in a signed `event_bus_refusals` row per
+  (actor, object, hook), then per (object, hook) and per hook, at a bounded
+  size (`docs/architecture/EVENT_BUS.md` §2c-2). Host tests: 6 in nn-core,
+  6 in nn-linux; `a_bpf_flood_leaves_the_refusals_their_lane` and the
+  flooder's wait (50 refusals: 1.07 s on `main`, none made to wait here)
+  fail on `main`. Two older bus tests changed their input, not their
+  assertions: the waiting refusal is another actor's, and a `bpf()` record
+  fills the `bpf()` lane's reserve for "P0 full but the reserve". The lab
+  round also found the record budget's variant: a root flood of refusals
+  spent uid 0's NN-L-AT-001 budget and another program's refusals were held
+  under their `comm` alone; a held refusal's sample is now its hook and
+  object (`a_held_refusal_is_named_by_its_hook_and_object`). Mutants: 40 of
+  40 caught (5 survivors of the first rounds got tests).
+
+  Lab, ubuntu2404 (6.8), the same probe on this branch and on `main`: 4
+  root `bpftool` loops and 2 root loops of refused `chmod`s of `admin.pub`
+  (CPUs 0–1), the decision thread stalled 25 s (the lab trigger, as at a
+  start), and from another program on CPU 3, three `chattr -i` of the state
+  directory and three `chmod` of `admin.pub` during the stall:
+
+  | | `main` | this branch |
+  |---|---|---|
+  | P0 refusals dropped (signed `event_bus_drop`) | 474 | 2,351 (2,326 not made to wait) |
+  | the 6 attempts in the signed chain with pid, hook and object | 0 | 6 (`event_bus_refusals`, per actor) |
+  | the flood named | `event_bus_capped` (bpftool, chmod) | the same, and `event_bus_refusals` (8 keys of `chmod`, the rest per object: 2,321 with first and last pid) |
+  | audit chain | verified | verified |
+
+  Without the stall (rounds 1–3: the flood alone, or a stall trigger the
+  agent's run directory refused outside a window), P0 never filled on 6.8 —
+  the cap kept the `bpftool` flood within the consumer; its kernel ring
+  dropped 17,000 records a second instead — and every attempt was judged
+  on both: an NN-L-AT-001 record each with the `bpftool` flood alone
+  (rounds 1–2); with the `chmod` flood (round 3, before the held-sample
+  change) held by uid 0's record budget, 2 of 6 named by `comm` and first
+  pid, 4 only counted.

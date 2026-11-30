@@ -184,7 +184,26 @@ pub(crate) fn operation_from_event(event: &Event) -> Option<String> {
 /// ([`crate::detection_budget`]): `(key, text)`. The key is what the
 /// detection is about — its file, else its executable, else the acting
 /// `comm` — so a flood cannot crowd the report out by renaming itself.
+///
+/// Lot M15: a refused operation is about its hook and its object (the
+/// operation, `target_dev:target_ino`): a root flood of refusals that spent
+/// the uid's record budget no longer hides another program's refusal of
+/// another operation or object behind the flood's `comm` — each (hook,
+/// object) is a sample of its own, its text naming who (`comm`, pid).
 pub fn held_sample(event: &Event) -> (String, String) {
+    if let Event::FsProtectDenial {
+        pid,
+        comm,
+        operation,
+        target_dev,
+        target_ino,
+        ..
+    } = event
+    {
+        let what = format!("{operation} {target_dev}:{target_ino}");
+        let text = format!("{comm} (pid {pid}) {what}");
+        return (what, text);
+    }
     let p = Principal::from_event(event);
     match file_from_event(event).or_else(|| exe_from_event(event)) {
         Some(t) => {
@@ -484,4 +503,45 @@ impl crate::chainlog::ChainPayload for DetectionRecord {
 /// v3 pre-images.
 impl crate::chainlog::ChainPayload for StatusEvent {
     const KIND: &'static str = "status_events";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refusal(pid: u32, comm: &str, operation: nn_model::FsProtectOperation, ino: u64) -> Event {
+        Event::FsProtectDenial {
+            pid,
+            uid: 0,
+            comm: comm.into(),
+            target_dev: 8,
+            target_ino: ino,
+            operation,
+            timestamp_ns: 0,
+        }
+    }
+
+    /// Lot M15 (its lab round): with uid 0's NN-L-AT-001 budget spent by a
+    /// root flood of refused `chmod`s, another program's refusals were held
+    /// under its `comm` alone — the held report named neither the hook nor
+    /// the object. A refusal's sample is now its (hook, object), its text
+    /// naming who: a flood that renames itself on one object is one sample,
+    /// another refusal of another hook or object is a sample of its own.
+    #[test]
+    fn a_held_refusal_is_named_by_its_hook_and_object() {
+        use nn_model::FsProtectOperation::{Ioctl, Setattr};
+        let (key, text) = held_sample(&refusal(41, "m15attacker", Ioctl, 7));
+        assert_eq!(key, format!("{Ioctl} 8:7"));
+        assert_eq!(text, format!("m15attacker (pid 41) {Ioctl} 8:7"));
+        let flood: std::collections::BTreeSet<String> = (0..50)
+            .map(|i| held_sample(&refusal(100 + i, &format!("f{i}"), Setattr, 9)).0)
+            .collect();
+        assert_eq!(flood.len(), 1, "a flood renaming itself on one object");
+        assert!(!flood.contains(&key), "the other refusal keeps its sample");
+        assert_ne!(
+            held_sample(&refusal(41, "chmod", Setattr, 9)).0,
+            held_sample(&refusal(41, "chmod", Setattr, 10)).0,
+            "another object"
+        );
+    }
 }

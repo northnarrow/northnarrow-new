@@ -294,6 +294,24 @@ how.
   ([EVIDENCE_CHAINS.md](EVIDENCE_CHAINS.md)). *Evidence:*
   `a_rotation_during_the_verify_is_not_a_shorter_chain` (the same race, on
   the verifier).
+- **Under a flood, a refused operation can reach the chain as part of a
+  summary (lot M15).** When the event bus's tamper queue cannot take a
+  refusal, the refusal is named in a signed `event_bus_refusals` row per
+  actor, object and hook, with its count and first and last time — not
+  judged on its own, and not an `NN-L-AT-001` record. The row names at
+  most 128 (actor, object, hook) keys per sample, 8 per actor (uid and
+  `comm`); a flood that changes its `comm` in more than 16 ways pushes a
+  later actor's refusal to the per-(object, hook) keys, which keep its
+  object, hook and count but only the first and last actor of the key.
+  The row of a sample is lost with an agent that crashes before it (the
+  drops are signed within a second). A refusal the kernel never recorded
+  (its ring full, or its per-CPU budget of 50 attempt records a second,
+  shared by every process on that CPU) never reaches the bus: only its
+  count is signed. *For you:* `event_bus_drop` and `TelemetryLoss` still
+  say that a flood was on; read the sample's `event_bus_refusals` row for
+  who tried what. *Evidence:*
+  `every_refusal_not_queued_is_signed_by_actor_object_and_hook`,
+  `past_every_bound_the_summary_is_bounded_and_counts_all`.
 
 ## Self-protection against root
 

@@ -1228,6 +1228,357 @@ impl FloodCap {
     }
 }
 
+// ── Lot M15: a flood never drowns the refusal it hides ──────────────────
+
+/// Lot M15: of P0's flood slots (its capacity less [`P0_RESERVE`]: the
+/// slots the events that can flood it share, [`floods_p0`]), the slots
+/// each [`FloodLane`] keeps out of the other's reach — a quarter of them
+/// at most. Under a `bpf()` flood (any user's on 6.x; root's `bpftool`
+/// loop) the `bpf()` records waited for room ahead of the refusals and
+/// took every flood slot: a refusal waited its 50 ms and was dropped — the
+/// real attack's among them, signed only as a count. Each lane now takes
+/// at most the flood slots less this reserve, so a flood of one kind
+/// leaves the other at least this many.
+pub const P0_LANE_RESERVE: usize = 256;
+
+/// Lot M15: the two kinds of event that can flood P0 ([`floods_p0`]), each
+/// with a lane of P0's flood slots ([`lane_slots`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum FloodLane {
+    /// `FsProtectDenial` but a sole trace: the refusals.
+    Denial,
+    /// `BpfSyscall`: every `bpf()` record ([`FloodKind::Bpf`] and
+    /// [`FloodKind::BpfOwn`]).
+    Bpf,
+}
+
+impl FloodLane {
+    /// Both lanes, by [`Self::index`].
+    pub const ALL: [FloodLane; 2] = [FloodLane::Denial, FloodLane::Bpf];
+
+    /// Its index in [`Self::ALL`].
+    pub const fn index(self) -> usize {
+        match self {
+            FloodLane::Denial => 0,
+            FloodLane::Bpf => 1,
+        }
+    }
+
+    /// The lane of `event`; `None` when it does not flood P0.
+    pub fn of(event: &Event) -> Option<FloodLane> {
+        if !floods_p0(event) {
+            return None;
+        }
+        match event {
+            Event::FsProtectDenial { .. } => Some(FloodLane::Denial),
+            Event::BpfSyscall { .. } => Some(FloodLane::Bpf),
+            _ => None,
+        }
+    }
+}
+
+/// Lot M15: the most of P0's `flood_slots` one lane may hold — all of them
+/// but the other lane's reserve ([`P0_LANE_RESERVE`], a quarter of a small
+/// queue's at most); at least one.
+pub fn lane_slots(flood_slots: usize) -> usize {
+    let flood = flood_slots.max(1);
+    (flood - P0_LANE_RESERVE.min(flood / 4)).max(1)
+}
+
+/// Lot M15: the fair share of the refusals' lane. While the lane has no
+/// free slot and is saturated ([`DENIAL_SATURATED_NS`]), an actor
+/// ([`DenialGroup`]) that already holds this fraction of it queued is not
+/// made to wait: its refusal is counted as a P0 drop
+/// and named in the summary at once ([`RefusalSummary`]), so the pump of
+/// the refusals' ring is not held 50 ms per refusal of the flooder and
+/// every other actor's refusal finds the next free slot.
+pub const DENIAL_SHARE_DIV: usize = 8;
+
+/// Lot M15: the fair share bites only on a saturated lane — one where a
+/// refusal waited its whole wait in vain within this time. A burst the
+/// consumer absorbs within the wait is queued and judged as before; a lane
+/// that dropped a refusal for want of room stops making the actor that
+/// holds its share wait, for this long after each such drop.
+pub const DENIAL_SATURATED_NS: u64 = 1_000_000_000;
+
+/// Lot M15: the refusals of the denials' lane of `lane` slots one actor
+/// may hold queued before its share is spent ([`DENIAL_SHARE_DIV`]); at
+/// least one.
+pub fn denial_share(lane: usize) -> usize {
+    (lane / DENIAL_SHARE_DIV).max(1)
+}
+
+/// Lot M15: the actor whose fair share a refusal counts against — its uid
+/// and its `comm`, not its pid: a fork loop names each refusal by a new
+/// process, never by a new uid or program unless it changes them. Kept as
+/// the kernel's 16 bytes (no allocation per refusal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DenialGroup {
+    pub uid: u32,
+    pub comm: [u8; 16],
+}
+
+impl DenialGroup {
+    /// The group of `uid` and `comm` (its first 16 bytes: the kernel's
+    /// `TASK_COMM_LEN`).
+    pub fn new(uid: u32, comm: &str) -> DenialGroup {
+        let mut c = [0u8; 16];
+        let b = comm.as_bytes();
+        let n = b.len().min(c.len());
+        c[..n].copy_from_slice(&b[..n]);
+        DenialGroup { uid, comm: c }
+    }
+
+    /// The group of a refusal of the denials' lane ([`FloodLane::Denial`]);
+    /// `None` for any other event.
+    pub fn of(event: &Event) -> Option<DenialGroup> {
+        match event {
+            Event::FsProtectDenial { uid, comm, .. }
+                if FloodLane::of(event) == Some(FloodLane::Denial) =>
+            {
+                Some(DenialGroup::new(*uid, comm))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Lot M15: the (actor, object, hook) keys one summary row names (its
+/// first tier, [`RefusalSummary`]).
+pub const SUMMARY_ACTOR_KEYS: usize = 128;
+/// Of them, the most one actor group ([`DenialGroup`]) takes: a fork loop
+/// of one program, or one process refused on many objects, leaves the
+/// other actors their keys.
+pub const SUMMARY_GROUP_KEYS: usize = 8;
+/// Past an actor's keys, the (object, hook) keys a row names (its second
+/// tier), each with its first and last actor.
+pub const SUMMARY_OBJECT_KEYS: usize = 128;
+
+/// Why the bus did not queue a refusal (lot M15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotQueued {
+    /// Its actor held its fair share of a full lane ([`denial_share`]): it
+    /// was not made to wait.
+    OverShare,
+    /// It waited its queue's wait and found no room.
+    NoRoom,
+    /// It was past its key's allowance of the second ([`FloodCap`]):
+    /// counted and named in the capped row too, not a drop.
+    Capped,
+}
+
+/// Lot M15: one refusal the bus did not queue — who (the process, its uid
+/// and `comm`), what (the hook: the refused operation) and on what (the
+/// object: `target_dev`, `target_ino`), at the record's kernel time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub pid: u32,
+    pub uid: u32,
+    pub comm: String,
+    pub operation: nn_model::FsProtectOperation,
+    pub dev: u64,
+    pub ino: u64,
+    pub ts_ns: u64,
+    pub why: NotQueued,
+}
+
+impl Refusal {
+    /// The refusal `event` is (`None` for any other event).
+    pub fn of(event: &Event, why: NotQueued) -> Option<Refusal> {
+        match event {
+            Event::FsProtectDenial {
+                pid,
+                uid,
+                comm,
+                target_dev,
+                target_ino,
+                operation,
+                timestamp_ns,
+            } => Some(Refusal {
+                pid: *pid,
+                uid: *uid,
+                comm: comm.clone(),
+                operation: *operation,
+                dev: *target_dev,
+                ino: *target_ino,
+                ts_ns: *timestamp_ns,
+                why,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// One entry of a summary: the refusals counted under one key, those of
+/// them not made to wait and those capped, and the first and the last
+/// (their time, actor and object).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusalEntry {
+    pub count: u64,
+    pub over_share: u64,
+    pub capped: u64,
+    pub first: Refusal,
+    pub last: Refusal,
+}
+
+impl RefusalEntry {
+    fn new(r: Refusal) -> RefusalEntry {
+        RefusalEntry {
+            count: 1,
+            over_share: u64::from(r.why == NotQueued::OverShare),
+            capped: u64::from(r.why == NotQueued::Capped),
+            first: r.clone(),
+            last: r,
+        }
+    }
+
+    fn add(&mut self, r: Refusal) {
+        self.count += 1;
+        self.over_share += u64::from(r.why == NotQueued::OverShare);
+        self.capped += u64::from(r.why == NotQueued::Capped);
+        self.last = r;
+    }
+}
+
+/// The first tier's key: who, what and on what.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct ActorKey {
+    group: DenialGroup,
+    pid: u32,
+    operation: nn_model::FsProtectOperation,
+    dev: u64,
+    ino: u64,
+}
+
+/// What [`RefusalSummary::take`] took: each tier's entries (the most
+/// counted first) and their sum.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RefusalRows {
+    /// Per (actor, object, hook).
+    pub actors: Vec<RefusalEntry>,
+    /// Per (object, hook), past an actor group's or the row's keys.
+    pub objects: Vec<RefusalEntry>,
+    /// Per hook, past the objects' keys.
+    pub hooks: Vec<RefusalEntry>,
+    pub counted: u64,
+    pub over_share: u64,
+    pub capped: u64,
+}
+
+impl RefusalRows {
+    /// Nothing counted.
+    pub fn is_empty(&self) -> bool {
+        self.counted == 0
+    }
+}
+
+/// Lot M15: the refusals the bus did not queue — dropped, not made to
+/// wait, or capped — coalesced between two signed rows at a bounded cost — per (actor, object, hook) up to
+/// [`SUMMARY_ACTOR_KEYS`] keys, at most [`SUMMARY_GROUP_KEYS`] of them per
+/// actor group; past those, per (object, hook) up to
+/// [`SUMMARY_OBJECT_KEYS`] with its first and last actor; past those, per
+/// hook (a closed list) with its first and last actor and object. A key
+/// keeps its place once it has one (first come): a later flood never
+/// evicts a refusal already named. Pure: the caller passes the refusals.
+#[derive(Debug, Default)]
+pub struct RefusalSummary {
+    actors: std::collections::HashMap<ActorKey, RefusalEntry>,
+    group_keys: std::collections::HashMap<DenialGroup, usize>,
+    objects: std::collections::BTreeMap<(nn_model::FsProtectOperation, u64, u64), RefusalEntry>,
+    hooks: std::collections::BTreeMap<nn_model::FsProtectOperation, RefusalEntry>,
+    counted: u64,
+    over_share: u64,
+    capped: u64,
+    total: u64,
+    over_share_total: u64,
+}
+
+impl RefusalSummary {
+    /// Count one refusal the bus did not queue.
+    pub fn note(&mut self, r: Refusal) {
+        self.counted += 1;
+        self.total += 1;
+        if r.why == NotQueued::OverShare {
+            self.over_share += 1;
+            self.over_share_total += 1;
+        }
+        self.capped += u64::from(r.why == NotQueued::Capped);
+        let group = DenialGroup::new(r.uid, &r.comm);
+        let key = ActorKey {
+            group,
+            pid: r.pid,
+            operation: r.operation,
+            dev: r.dev,
+            ino: r.ino,
+        };
+        if let Some(e) = self.actors.get_mut(&key) {
+            e.add(r);
+            return;
+        }
+        let held = self.group_keys.get(&group).copied().unwrap_or(0);
+        if self.actors.len() < SUMMARY_ACTOR_KEYS && held < SUMMARY_GROUP_KEYS {
+            *self.group_keys.entry(group).or_default() += 1;
+            self.actors.insert(key, RefusalEntry::new(r));
+            return;
+        }
+        let object = (r.operation, r.dev, r.ino);
+        if let Some(e) = self.objects.get_mut(&object) {
+            e.add(r);
+            return;
+        }
+        if self.objects.len() < SUMMARY_OBJECT_KEYS {
+            self.objects.insert(object, RefusalEntry::new(r));
+            return;
+        }
+        match self.hooks.entry(r.operation) {
+            std::collections::btree_map::Entry::Occupied(mut e) => e.get_mut().add(r),
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(RefusalEntry::new(r));
+            }
+        }
+    }
+
+    /// What was counted since the last call, each tier the most counted
+    /// first; the keys start again.
+    pub fn take(&mut self) -> RefusalRows {
+        fn sorted(mut v: Vec<RefusalEntry>) -> Vec<RefusalEntry> {
+            v.sort_by(|a, b| {
+                b.count.cmp(&a.count).then_with(|| {
+                    (
+                        a.first.uid,
+                        a.first.pid,
+                        a.first.operation,
+                        a.first.dev,
+                        a.first.ino,
+                    )
+                        .cmp(&(
+                            b.first.uid,
+                            b.first.pid,
+                            b.first.operation,
+                            b.first.dev,
+                            b.first.ino,
+                        ))
+                })
+            });
+            v
+        }
+        self.group_keys.clear();
+        RefusalRows {
+            actors: sorted(self.actors.drain().map(|(_, e)| e).collect()),
+            objects: sorted(std::mem::take(&mut self.objects).into_values().collect()),
+            hooks: sorted(std::mem::take(&mut self.hooks).into_values().collect()),
+            counted: std::mem::take(&mut self.counted),
+            over_share: std::mem::take(&mut self.over_share),
+            capped: std::mem::take(&mut self.capped),
+        }
+    }
+
+    /// Every refusal counted since boot, and those not made to wait.
+    pub fn totals(&self) -> (u64, u64) {
+        (self.total, self.over_share_total)
+    }
+}
+
 /// Where on its path an event can be lost (plan §3.4), in the order it
 /// meets them. R12a counts 1 to 4 (`nn-admin status`), R12b (lab PR 269)
 /// 5 (the decision's delay from the record's kernel time against its
@@ -2367,5 +2718,254 @@ mod tests {
             (480_000_000..=540_000_000).contains(&q),
             "p50 {q} us: not within its bucket"
         );
+    }
+
+    // ── Lot M15 ──
+
+    fn refusal(pid: u32, comm: &str, ino: u64, ts_ns: u64, why: NotQueued) -> Refusal {
+        Refusal {
+            pid,
+            uid: 0,
+            comm: comm.into(),
+            operation: nn_model::FsProtectOperation::Unlink,
+            dev: 1,
+            ino,
+            ts_ns,
+            why,
+        }
+    }
+
+    /// Lot M15: each lane of P0's flood slots keeps the other's reserve out
+    /// of its reach — at the plan's sizes a `bpf()` flood leaves the
+    /// refusals 240 of the 960 flood slots, and a small test queue's lane
+    /// is the whole of it but a quarter.
+    #[test]
+    fn each_flood_lane_leaves_the_other_its_reserve() {
+        let flood = SPECS[0].capacity - P0_RESERVE;
+        assert_eq!(flood, 960);
+        assert_eq!(
+            lane_slots(flood),
+            720,
+            "960 less a quarter (under the 256 cap)"
+        );
+        assert_eq!(flood - lane_slots(flood), 240, "the other lane's room");
+        assert_eq!(
+            lane_slots(8_000),
+            8_000 - P0_LANE_RESERVE,
+            "the reserve's cap"
+        );
+        assert_eq!(lane_slots(2), 2, "a quarter of 2 is none");
+        assert_eq!(lane_slots(4), 3);
+        assert_eq!(lane_slots(1), 1);
+        assert_eq!(lane_slots(0), 1, "at least one");
+        // two full lanes never hold more than the flood slots between them
+        // once the shared slots bound them: each lane alone never takes the
+        // other's reserve
+        for f in 1..2_000usize {
+            assert!(lane_slots(f) <= f, "{f}");
+            assert!(f - lane_slots(f) >= (f / 4).min(P0_LANE_RESERVE), "{f}");
+        }
+    }
+
+    /// Lot M15: the lanes are the floods' — a refusal and a `bpf()` record
+    /// each have theirs; a sole trace and every other event have none.
+    #[test]
+    fn the_lanes_are_the_two_floods_of_p0() {
+        assert_eq!(FloodLane::of(&denial_of(1, 0)), Some(FloodLane::Denial));
+        assert_eq!(FloodLane::of(&bpf(1, 0)), Some(FloodLane::Bpf));
+        let sole = Event::FsProtectDenial {
+            pid: 1,
+            uid: 0,
+            comm: "x".into(),
+            target_dev: 0,
+            target_ino: 0,
+            operation: nn_model::FsProtectOperation::BpfHeldLoad,
+            timestamp_ns: 0,
+        };
+        assert_eq!(FloodLane::of(&sole), None, "a sole trace takes the reserve");
+        assert_eq!(DenialGroup::of(&sole), None);
+        let mass = Event::MassWrite {
+            pid: 1,
+            uid: 0,
+            comm: String::new(),
+            count: 1,
+            filename: String::new(),
+            timestamp_ns: 0,
+            overwrites: false,
+            cgroup_window: false,
+            small_files: false,
+            cgroup_id: 0,
+            own_data: 0,
+        };
+        assert_eq!(FloodLane::of(&mass), None);
+        assert_eq!(DenialGroup::of(&bpf(1, 0)), None);
+        for (i, l) in FloodLane::ALL.iter().enumerate() {
+            assert_eq!(l.index(), i);
+        }
+    }
+
+    /// Lot M15: an actor is its uid and its program: a fork loop's
+    /// processes are one actor, another uid or `comm` another; a name past
+    /// the kernel's 16 bytes is its first 16.
+    #[test]
+    fn an_actor_is_its_uid_and_its_program() {
+        let g = |pid, uid, comm: &str| {
+            DenialGroup::of(&Event::FsProtectDenial {
+                pid,
+                uid,
+                comm: comm.into(),
+                target_dev: 1,
+                target_ino: 2,
+                operation: nn_model::FsProtectOperation::Unlink,
+                timestamp_ns: 0,
+            })
+            .unwrap()
+        };
+        assert_eq!(g(1, 0, "rm"), g(2, 0, "rm"), "a fork loop is one actor");
+        assert_ne!(g(1, 0, "rm"), g(1, 1, "rm"), "another uid");
+        assert_ne!(g(1, 0, "rm"), g(1, 0, "rmdir"), "another program");
+        assert_eq!(
+            g(1, 0, "abcdefghijklmnopq"),
+            g(1, 0, "abcdefghijklmnopZ"),
+            "the kernel's 16 bytes"
+        );
+        assert_eq!(&g(1, 0, "rm").comm[..3], b"rm\0");
+        assert_eq!(denial_share(720), 90);
+        assert_eq!(denial_share(2), 1, "at least one");
+        assert_eq!(denial_share(0), 1);
+    }
+
+    /// Lot M15: each (actor, object, hook) not queued is named with its
+    /// count, its first and last time and why; a repeat adds to its key.
+    #[test]
+    fn a_refusal_not_queued_is_named_by_actor_object_and_hook() {
+        let mut s = RefusalSummary::default();
+        s.note(refusal(7, "rm", 2, 100, NotQueued::NoRoom));
+        s.note(refusal(7, "rm", 2, 300, NotQueued::OverShare));
+        s.note(refusal(8, "rm", 2, 200, NotQueued::NoRoom));
+        s.note(refusal(9, "rm", 2, 250, NotQueued::Capped));
+        s.note(refusal(9, "rm", 2, 260, NotQueued::Capped));
+        let rows = s.take();
+        assert_eq!((rows.counted, rows.over_share, rows.capped), (5, 1, 2));
+        let capped = rows.actors.iter().find(|e| e.first.pid == 9).unwrap();
+        assert_eq!((capped.count, capped.capped, capped.over_share), (2, 2, 0));
+        assert!(rows.objects.is_empty() && rows.hooks.is_empty());
+        assert_eq!(rows.actors.len(), 3);
+        let a = rows.actors.iter().find(|e| e.first.pid == 7).unwrap();
+        assert_eq!((a.count, a.over_share, a.capped), (2, 1, 0));
+        assert_eq!((a.first.pid, a.first.ts_ns, a.last.ts_ns), (7, 100, 300));
+        let b = rows.actors.iter().find(|e| e.first.pid == 8).unwrap();
+        assert_eq!(b.count, 1);
+        assert_eq!(s.totals(), (5, 1));
+        // the keys start again; the totals stay
+        assert!(s.take().is_empty());
+        s.note(refusal(7, "rm", 2, 400, NotQueued::NoRoom));
+        let rows = s.take();
+        assert_eq!((rows.actors.len(), rows.actors[0].count), (1, 1));
+        assert_eq!(s.totals(), (6, 1));
+    }
+
+    /// Lot M15: one actor's flood takes at most its group's keys; the
+    /// refusal of another actor that comes after it keeps a key of its own
+    /// with its pid and object — the flooder's other refusals are counted
+    /// per (object, hook) with their first and last actor.
+    #[test]
+    fn a_flood_by_one_actor_leaves_another_actor_its_key() {
+        let mut s = RefusalSummary::default();
+        for i in 0..1_000u32 {
+            // a fork loop of `flood` on one inode: a new pid each time
+            s.note(refusal(
+                1_000 + i,
+                "flood",
+                2,
+                u64::from(i),
+                NotQueued::OverShare,
+            ));
+        }
+        s.note(refusal(42, "attacker", 9, 5_000, NotQueued::NoRoom));
+        let rows = s.take();
+        assert_eq!(rows.counted, 1_001);
+        let flood = rows
+            .actors
+            .iter()
+            .filter(|e| e.first.comm == "flood")
+            .count();
+        assert_eq!(flood, SUMMARY_GROUP_KEYS, "the flooder's keys are bounded");
+        let a = rows
+            .actors
+            .iter()
+            .find(|e| e.first.comm == "attacker")
+            .expect("the other actor's refusal keeps its key");
+        assert_eq!((a.first.pid, a.first.ino, a.count), (42, 9, 1));
+        assert_eq!(rows.objects.len(), 1, "the flood's rest on its one object");
+        let o = &rows.objects[0];
+        assert_eq!(o.count, 1_000 - SUMMARY_GROUP_KEYS as u64);
+        assert_eq!(
+            (o.first.pid, o.last.pid),
+            (1_000 + SUMMARY_GROUP_KEYS as u32, 1_999)
+        );
+        assert_eq!(
+            (o.first.ts_ns, o.last.ts_ns),
+            (SUMMARY_GROUP_KEYS as u64, 999)
+        );
+        let sum: u64 = rows.actors.iter().map(|e| e.count).sum::<u64>()
+            + rows.objects.iter().map(|e| e.count).sum::<u64>();
+        assert_eq!(sum, 1_001, "every refusal counted once");
+        // the next row gives every actor its keys again
+        for i in 0..SUMMARY_GROUP_KEYS as u32 {
+            s.note(refusal(5_000 + i, "flood", 2, 0, NotQueued::NoRoom));
+        }
+        let rows = s.take();
+        assert_eq!(
+            rows.actors.len(),
+            SUMMARY_GROUP_KEYS,
+            "keys of their own again"
+        );
+        assert!(rows.objects.is_empty());
+    }
+
+    /// Lot M15: past every bound the cost stays bounded — at most the
+    /// actor keys, the object keys and one entry per hook — and every
+    /// refusal is still counted, a key once named never evicted.
+    #[test]
+    fn past_every_bound_the_summary_is_bounded_and_counts_all() {
+        let mut s = RefusalSummary::default();
+        let mut n = 0u64;
+        // many programs (a `comm` changed per process), each on many inodes
+        for c in 0..100u32 {
+            for ino in 0..50u64 {
+                let ino = u64::from(c) * 50 + ino;
+                s.note(refusal(c, &format!("p{c}"), ino, n, NotQueued::NoRoom));
+                n += 1;
+            }
+        }
+        // a hook no flood used
+        let mut late = refusal(9_999, "late", 77, n, NotQueued::NoRoom);
+        late.operation = nn_model::FsProtectOperation::Ptrace;
+        s.note(late);
+        n += 1;
+        let rows = s.take();
+        assert_eq!(rows.actors.len(), SUMMARY_ACTOR_KEYS);
+        assert_eq!(rows.objects.len(), SUMMARY_OBJECT_KEYS);
+        assert_eq!(rows.hooks.len(), 2, "the flood's hook and the late one");
+        // the first keys are the first come's: p0's first inodes
+        assert!(
+            rows.actors
+                .iter()
+                .any(|e| e.first.comm == "p0" && e.first.ino == 0)
+        );
+        let ptrace = rows
+            .hooks
+            .iter()
+            .find(|e| e.first.operation == nn_model::FsProtectOperation::Ptrace)
+            .expect("the late hook is named");
+        assert_eq!((ptrace.first.pid, ptrace.first.ino), (9_999, 77));
+        let sum: u64 = [&rows.actors, &rows.objects, &rows.hooks]
+            .iter()
+            .flat_map(|t| t.iter())
+            .map(|e| e.count)
+            .sum();
+        assert_eq!(sum, n);
+        assert_eq!(rows.counted, n);
     }
 }

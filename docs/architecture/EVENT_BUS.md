@@ -273,6 +273,69 @@ root fork loop's (EXP-13e) and any user's `bpf()` loop's (EXP-13d) share of
 the consumer falls from two thirds to 256 decisions a second per target or
 command.
 
+## 2c-2. A flood never drowns the refusal it hides (lot M15)
+
+Lot 2.4b's lab found the "volume" way to blind the signed evidence:
+under a sustained `bpf()` flood (root's `bpftool` loops), the `bpf()`
+records waited for room ahead of the refusals and took every flood slot of
+P0; each `FsProtectDenial` waited its 50 ms and was dropped — about 20 a
+second, the real attack's among them. The deny held, but the chain only
+counted the drops: who tried what on what was lost. Three changes:
+
+- **Lanes.** P0's flood slots (its capacity less the rare events' reserve:
+  960) are shared by two lanes (`FloodLane`): the refusals and the `bpf()`
+  records. Each lane takes at most the flood slots less a quarter of them
+  (`lane_slots`, `P0_LANE_RESERVE` 256 at most: 720), so a flood of one
+  kind leaves the other at least 240. A flood event takes its lane's slot
+  first, then a flood slot, then the queue's slot; a refusal keeps its
+  50 ms bound over all three, a `bpf()` record waits as before.
+- **A fair share per actor.** Inside the refusals' lane, an actor is its
+  uid and its `comm` (`DenialGroup`: a fork loop is one actor). When the
+  lane is under pressure (no lane or flood slot free at once) and
+  saturated — a refusal waited its whole wait in vain within the last
+  second (`DENIAL_SATURATED_NS`) — an actor that holds an eighth of the
+  lane queued (`denial_share`: 90) is not made to wait: its refusal is
+  counted as a P0 drop and named at once. The ring's pump is no longer
+  held 50 ms per refusal of the flooder, and another actor's refusal waits
+  for room as before and takes the next free slot. A burst the consumer
+  absorbs within the wait (the lane not saturated) is queued and judged as
+  before.
+- **The refusals not queued are named.** Every refusal the bus does not
+  queue — no room after its wait, not made to wait, or capped (§2c, whose
+  row names at most 8 processes per key) — is counted in a summary (`RefusalSummary`) signed each sample (10 s)
+  and at the flush, in an `event_bus_refusals` row: per (actor, object,
+  hook) — pid, uid, `comm`, operation, device and inode — the count, how
+  many were not made to wait, the first and last record time, up to 128
+  keys, at most 8 per actor (a fork loop of one program, or one process
+  refused on many objects, leaves the other actors their keys); past them
+  per (object, hook) with the first and last actor, up to 128; past those
+  per hook (a closed list) with the first and last actor and object. A key
+  keeps its place once it has one: a later flood never evicts a refusal
+  already named. A WARN says how many were not queued. The dropped ones
+  are still P0's drops — in its signed `event_bus_drop` rows and the
+  posture's `TelemetryLoss` —, the capped ones still in `event_bus_capped`.
+
+The refusals the bus queues are judged; past NN-L-AT-001's record budget
+of their uid (`detection_budget`: 100, then one a second) a record is
+held, counted in the signed `detections_held` row with up to 8 samples.
+Lot M15's lab: a root flood of refused `chmod`s spent uid 0's budget and
+another program's refusals were held under their `comm` alone. A
+refusal's sample is now its hook and object (`detection_payload::
+held_sample`: the operation and `target_dev:target_ino`, its text naming
+the `comm` and pid), so a flood that renames itself on one object is one
+sample and a refusal of another hook or object keeps its own.
+
+What it costs: two semaphores and a map of the actors with refusals queued
+(at most the lane's 720), one summary of at most 128 + 128 keys and one
+per hook between two rows, one signed row per sample while refusals are
+not queued. What it does not do: a flood that changes its `comm` per
+process past 16 actors pushes a later actor's refusal to the (object,
+hook) keys, which keep its object, hook and count but only the first and
+last actor; the row of a sample is lost with an agent that crashes before
+it (the drops themselves are signed within a second). Refusals the kernel
+did not record (its ring full, or its per-CPU budget of attempt records:
+stage 1 and 2 of §5) never reach the bus.
+
 ## 2d. The decision thread (R12b-2)
 
 The decision runs on an OS thread of its own, `nn-decision`
@@ -817,6 +880,10 @@ threads to end and waits for them (at most two of their waits) before it
 signs. Lot M13: the stop waits for its pumps within its drain bound;
 pumps still running then are named in the row (`pumps_running`, with
 `complete: false`): a batch one reads after it is not in the count.
+
+Lot M15 (§2c-2): a refusal dropped on P0 is also named — per (actor,
+object, hook), with its count and its first and last time — in the
+sample's signed `event_bus_refusals` row.
 
 Coalesced denials (§2) are not lost: each sample signs the repeats counted
 since the last row (`event_bus_coalesced`: the key — pid, operation, inode
