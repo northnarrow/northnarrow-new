@@ -1,0 +1,27 @@
+# Lot 2.8a — what each scenario of the harness must show (benign.py summary).
+# scenario	kind	fp_max	drops	allow	note
+# fp_max: false positives tolerated (kills, denials, would-have responses,
+#   acting or Medium+ verdicts, anti-tamper refusals, refusal/kill/containment
+#   ops of the audit chain) after `allow` is applied — 0 everywhere: each one
+#   is a bug for its owning lot or a known limitation, listed by the summary.
+# drops: 0 (no event dropped by any ring or queue) or any (counted, allowed:
+#   the scenario is a flood).
+# allow: a regex over "<rule> <detail>" of the records that are the fault's
+#   own signature, not a false positive ("-": none).
+# Every scenario must end healthy: both units active, our LSM programs
+# loaded, not detect-only, every signed chain verifying, no failed unit —
+# also at each health check in its middle.
+w-pkg-storm	workload	0	0	-	apt/dnf install, reinstall x2, upgrade, remove of a pinned set
+w-systemd-reload	workload	0	0	-	40 daemon-reloads, 3 daemon-reexecs, transient units, a unit file cycled
+w-containers	workload	0	0	-	podman/docker pull, run, detach/stop, build, rmi
+w-db-backup	workload	0	0	-	sqlite 300k rows + root tar/rsync backups and a restore
+w-logrotate-cron	workload	0	0	-	logrotate x5, logrotate.service, a cron burst, 20 timers
+w-mac	workload	0	0	-	SELinux restorecon + semodule -B (alma9), AppArmor reloads (Ubuntu)
+w-forkexec	workload	0	any	-	~36 000 execs in bounded loops (user and root)
+f-ringbuf	fault	0	any	-	8 nn-bench floods at once, 90 s at most
+f-clock-jump	fault	0	any	-	wall clock +2 h, back, -10 min, back (NTP off for the run)
+f-agent-kill	fault	0	any	-	SIGKILL, then a cgroup OOM kill, through a signed window
+f-disk-full	fault	0	any	-	the state dir on a full loop ext4, then freed and moved back
+f-upgrade-n2	fault	0	any	-	N-2 release installed, -> N, rolled back to N-2, -> N
+f-reboot-upgrade	fault	0	any	-	a reboot between the upgrade's stop and start (N-2 -> N)
+bench	bench	0	any	-	nn-bench getppid/open/exec/connect, agent off (pins purged) / on, 3 rounds

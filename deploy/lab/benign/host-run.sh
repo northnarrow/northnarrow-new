@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Lot 2.8a — the harness's host driver, for one running guest
+# (NN_LAB_DISTRO), through nn-lab.sh ssh: the guest scenarios (run.sh), the
+# upgrade faults with a published release, the reboot in the middle of an
+# upgrade, and the results fetched with their summary. The guest must be
+# leased, up, synced and installed (nn-lab.sh sync, install) first.
+#   host-run.sh OUT guest [scenario…]   run.sh on the guest (default: all)
+#   host-run.sh OUT upgrade REL         f-upgrade-n2 with REL (a directory
+#                                       from `gh release download vX -p
+#                                       '*x86_64-linux.tar.gz' -p 'SHA256SUMS*'`)
+#   host-run.sh OUT reboot REL          f-reboot-upgrade: start, the guest
+#                                       rebooting, after
+#   host-run.sh OUT fetch               results → OUT/results-<distro>.jsonl,
+#                                       summary → OUT/summary-<distro>.txt
+# NN_BENIGN_RUN names the run: give every call of one round the same.
+set -u
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+NNLAB=$here/../nn-lab.sh
+OUTD=${1:?usage: host-run.sh OUT guest|upgrade|reboot|fetch …}
+what=${2:?usage: host-run.sh OUT guest|upgrade|reboot|fetch …}
+shift 2
+D=${NN_LAB_DISTRO:-ubuntu2404}
+RUN=${NN_BENIGN_RUN:?set NN_BENIGN_RUN (one name for the whole round)}
+[[ $RUN =~ ^[A-Za-z0-9T._-]+$ ]] || { echo "host-run.sh: NN_BENIGN_RUN '$RUN': letters, digits, T . _ - only" >&2; exit 2; }
+mkdir -p "$OUTD"
+G="cd ~/northnarrow && NN_BENIGN_RUN=$RUN NN_BENIGN_GUEST=$D"
+g() { local t=$1; shift; timeout "$t" "$NNLAB" ssh "$@" </dev/null; }
+wait_ssh() { # <secs>
+    local i
+    for i in $(seq 1 $(($1 / 10))); do
+        sleep 10
+        timeout 30 "$NNLAB" ssh true </dev/null >/dev/null 2>&1 && return 0
+    done
+    return 1
+}
+copy_rel() { # <REL>
+    local f
+    g 60 'rm -rf /var/tmp/nn-benign-rel-in && mkdir -m 0700 /var/tmp/nn-benign-rel-in' || return 1
+    for f in "$1"/northnarrow-*-x86_64-linux.tar.gz "$1"/SHA256SUMS "$1"/SHA256SUMS.asc; do
+        [[ -f $f ]] || { echo "host-run.sh: $f missing" >&2; return 1; }
+        timeout 600 "$NNLAB" ssh "cat > /var/tmp/nn-benign-rel-in/$(basename "$f")" < "$f" || return 1
+    done
+}
+case $what in
+    guest)
+        args=${*:-all}
+        [[ $args =~ ^[a-z0-9\ -]+$ ]] || { echo "host-run.sh: scenarios: $args" >&2; exit 2; }
+        g 21600 "$G bash deploy/lab/benign/run.sh $args"
+        ;;
+    upgrade)
+        copy_rel "${1:?REL}" || exit 1
+        g 5400 "$G bash deploy/lab/benign/f-upgrade-n2.sh /var/tmp/nn-benign-rel-in"
+        echo "=== CASE f-upgrade-n2: rc=$?"
+        ;;
+    reboot)
+        copy_rel "${1:?REL}" || exit 1
+        g 3600 "$G bash deploy/lab/benign/f-reboot-upgrade.sh start /var/tmp/nn-benign-rel-in"
+        echo "   (the guest reboots; waiting for ssh)"
+        wait_ssh 900 || { echo "=== CASE f-reboot-upgrade: rc=1 the guest did not come back in 900 s"; exit 1; }
+        g 3600 "$G bash deploy/lab/benign/f-reboot-upgrade.sh after /var/tmp/nn-benign-rel-in"
+        echo "=== CASE f-reboot-upgrade: rc=$?"
+        ;;
+    fetch)
+        g 120 'cat /var/tmp/nn-benign/results.jsonl' > "$OUTD/results-$D.jsonl" || exit 1
+        python3 -I "$here/benign.py" summary --results "$OUTD/results-$D.jsonl" --expected "$here/expected.tsv" --run "$RUN" | tee "$OUTD/summary-$D.txt"
+        ;;
+    *) echo "usage: host-run.sh OUT guest|upgrade|reboot|fetch …" >&2; exit 2 ;;
+esac
