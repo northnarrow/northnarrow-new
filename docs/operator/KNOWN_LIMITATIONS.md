@@ -831,10 +831,18 @@ not cause as an incident.
   path, `ld.so.cache` resolving a release library to another file, an
   `ld.so.conf.d` directory holding a 64-bit library of such a name. Each is
   the `loader_next_start` degradation while it holds; no write of these
-  files is refused and no start is stopped. Not recorded: anything while a
-  package database (`/var/lib/dpkg/status`, the rpm database) changed after
-  the agent's start, so a replacement made together with a package
-  transaction, or with that file touched, is not seen; a library of the
+  files is refused and no start is stopped. Excused (no line raised): a
+  file replaced before the last write of a package database or journal
+  (dpkg's `status` and `updates/`, the rpm database and its journal, dnf's
+  history) made after the agent's start, or while one was written in the
+  last two minutes — so a replacement followed within the minute by such a
+  write (a `touch` of dpkg's status) is taken for a package's; its
+  content is not compared with the package's digest. A line once raised
+  stays until what it says no longer holds, whatever is written since.
+  What the judge cannot read — the cache past 16 MiB or not of glibc's
+  format, a configuration file or directory on a file system not asked
+  (FUSE, network, automount) — is a `loader_next_start` line saying it was
+  not judged (unverifiable). A library of the
   release's names is told by its name or its versioned file's
   (`libgcc_s-<gcc>.so.1`); the loader's `glibc-hwcaps` choice follows the
   CPU's x86-64 level as `/proc/cpuinfo` shows it, and a `GLIBC_TUNABLES`

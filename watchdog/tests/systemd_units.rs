@@ -1042,8 +1042,9 @@ fn a_rollback_that_brings_the_units_back_succeeds() {
 
 /// Lot 2.7 (named; R12c-3): the units' slice weighs more than a
 /// default slice against an external CPU flood, and not so much that a
-/// runaway agent could take the host — at most two thirds of a host flooded
-/// by system.slice and user.slice (100 each) — and never below the slices'
+/// runaway agent could take the host — at most one half of a host flooded
+/// by system.slice and user.slice (100 each), two thirds against one of
+/// them — and never below the slices'
 /// floor, which a lower value would not be registered at. On main it set
 /// no weight (100: a flood of the host's services took its share).
 #[test]
@@ -1058,10 +1059,7 @@ fn the_units_slice_weighs_more_than_a_flood_and_never_takes_the_host() {
         .and_then(|f| f.parse().ok())
         .expect("a weight floor");
     assert!(w > 100 && w >= floor, "more than a default slice: {w}");
-    assert!(
-        w <= 200,
-        "at most two thirds against two default slices: {w}"
-    );
+    assert!(w <= 200, "at most one half against two default slices: {w}");
     for name in ["northnarrow-agent.service", "northnarrow-watchdog.service"] {
         let u = directives(&unit(name));
         assert_eq!(

@@ -101,16 +101,34 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     entry of the highest x86-64 level the CPU has, as the loader takes it),
     an `ld.so.conf.d` directory holding a 64-bit library of such a name.
     Each is the
-    `loader_next_start` degradation while it holds, unless a package
-    database changed since the agent's start. A record only: no start is
-    stopped for it.
+    `loader_next_start` degradation while it holds. A record only: no start
+    is stopped for it.
+  - The review of #666: every read of these judges — the preload list, the
+    cache, `ld.so.conf` and the directories its `include`s list, PID 1's
+    `system.conf.d`, the drop-ins and the paths their conditions name — goes
+    through the judged walk: a FUSE daemon that never answers on an
+    `include`'s directory no longer holds the agent's start before READY
+    (a ratchet forbids the plain reads there); what is not asked is a
+    record that it was not judged. A `..` is taken after the links before
+    it; the cache's header is found where glibc finds it, and a cache the
+    judge cannot read is not judged, never "no cache"; the `glibc-hwcaps`
+    subdirectories of the default and configured directories are searched;
+    the interpreter's `PT_INTERP` link is compared; a preload list is split
+    byte for byte as glibc splits it, and a `$ORIGIN` name is not judged. A
+    package transaction no longer silences the comparison until the agent
+    restarts: a file replaced after the last transaction is recorded, and a
+    line once raised stays until its difference ends.
   - PID 1's `system.conf` and `system.conf.d` are judged like a type-wide
     drop-in: a `Default…=` setting that reaches our units (one they do not
-    set themselves: `DefaultLimitNOFILE=`, `DefaultEnvironment=` with an
-    `NN_`/`LD_` variable) or an inherited one (`CPUAffinity=`,
-    `CapabilityBoundingSet=`) is `unit_dropin_harmful`.
+    set themselves: `DefaultLimitNOFILE=`, `DefaultEnvironment=` with a
+    variable of the judged list — `NN_`, `NORTHNARROW_`, the loader's) or an
+    inherited `CapabilityBoundingSet=` is `unit_dropin_harmful`; PID 1's
+    `CPUAffinity=` and NUMA policy (a tuning profile's, such as tuned's
+    `cpu-partitioning`) are a record only (`unit_dropin_breaks_agent`),
+    never a reload withheld.
   - `northnarrow.slice` sets `CPUWeight=200`: a CPU flood of the host's
-    other services no longer takes the units' share (two thirds at most).
+    other services no longer takes the units' share (one half at most
+    against both default slices, two thirds against one).
 #### Fixed
 - Lot M13: four tests that failed now and then, each traced to its cause.
   `nn-admin chain verify` (and every full check of a rotating log) could

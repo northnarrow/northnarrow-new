@@ -433,7 +433,6 @@ fn condition(key: &str, value: &str, host: &HostLimits) -> Option<bool> {
         // an empty assignment resets the conditions
         return Some(true);
     }
-    let path = Path::new(p);
     let holds = match base {
         "Virtualization" => {
             let virt = host.virtualization.as_deref()?;
@@ -501,7 +500,7 @@ fn condition(key: &str, value: &str, host: &HostLimits) -> Option<bool> {
         // root holds every capability
         "Capability" => true,
         "FirstBoot" => {
-            let first = Path::new("/run/systemd/first-boot").exists();
+            let first = walked_exists("/run/systemd/first-boot")?;
             // the re-check of #582 (the mini-hunt of N0)
             match systemd_bool(p) {
                 Some(true) => first,
@@ -509,23 +508,73 @@ fn condition(key: &str, value: &str, host: &HostLimits) -> Option<bool> {
                 None => return None,
             }
         }
-        "PathExists" => path.exists(),
-        "PathIsDirectory" => path.is_dir(),
+        // the review of #666: every path a condition names is
+        // reached by the judged walk — one on a file system not asked (a
+        // FUSE daemon that never answers) is not evaluated (`None`), never
+        // waited on
+        "PathExists" => walked_exists(p)?,
+        "PathIsDirectory" => walked_kind(p)? == Some(libc::S_IFDIR),
         "FileNotEmpty" => {
-            crate::kernel_roots::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+            walked_kind(p)? == Some(libc::S_IFREG)
+                && crate::preload::found_walked(Path::new("/"), p)
+                    .ok()?
+                    .is_some_and(|w| w.file.metadata().is_ok_and(|m| m.len() > 0))
         }
-        "DirectoryNotEmpty" => std::fs::read_dir(path).is_ok_and(|mut d| d.next().is_some()),
+        "DirectoryNotEmpty" => match crate::preload::list_walked(Path::new("/"), p, 1) {
+            Ok((_, names)) => !names.is_empty(),
+            Err(e) if not_there(&e) => false,
+            Err(_) => return None,
+        },
         "FileIsExecutable" => {
-            use std::os::unix::fs::PermissionsExt;
-            crate::kernel_roots::metadata(path)
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            walked_kind(p)? == Some(libc::S_IFREG)
+                && crate::preload::found_walked(Path::new("/"), p)
+                    .ok()?
+                    .is_some_and(|w| w.cached.mode & 0o111 != 0)
         }
-        "PathIsSymbolicLink" => {
-            crate::kernel_roots::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
-        }
+        "PathIsSymbolicLink" => crate::preload::is_link_walked(Path::new("/"), p).ok()?,
         _ => return None,
     };
     Some(holds != neg)
+}
+
+/// Lot 2.7 (the review of #666): what a file the judge cannot read
+/// is — harmful as a whole (the review of #538, G1), except one on a file
+/// system the judge does not ask ([`crate::preload::NOT_ASKED`]: a FUSE,
+/// network or automounted one, which may never answer): that is a record
+/// that it was not judged, never a reload withheld for it (an NFS-root
+/// host's whole `/etc` is one).
+fn unjudgeable_kind(why: &str) -> Kind {
+    if why.starts_with(crate::preload::NOT_ASKED) {
+        Kind::BreaksAgent
+    } else {
+        Kind::Harmful
+    }
+}
+
+/// Lot 2.7 (the review of #666): something is at `p` (links
+/// followed), by the judged walk; `None` when it cannot be told.
+fn walked_exists(p: &str) -> Option<bool> {
+    Some(walked_kind(p)?.is_some())
+}
+
+/// The kind (`S_IFMT` bits) of what is at `p`, links followed, by the
+/// judged walk: `Some(None)` for nothing there, `None` when it cannot be
+/// told (a file system not asked, a refusal).
+fn walked_kind(p: &str) -> Option<Option<u32>> {
+    match crate::preload::found_walked(Path::new("/"), p) {
+        Ok(w) => Some(w.map(|w| w.cached.mode & libc::S_IFMT)),
+        Err(e) if not_there(&e) => Some(None),
+        Err(_) => None,
+    }
+}
+
+/// A walk that ended because nothing is there for anyone (too many links,
+/// a name too long).
+fn not_there(e: &std::io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP | libc::ENAMETOOLONG)
+    ) || (e.raw_os_error().is_none() && e.kind() == std::io::ErrorKind::InvalidInput)
 }
 
 /// The re-check of #582 (N0): a boolean as systemd's `parse_boolean`
@@ -705,7 +754,7 @@ pub fn harms(reach: Reach, key: &str, value: &str, host: &HostLimits) -> Option<
             // review of #538 (G1): what the judge cannot read — a FIFO
             // systemd reads from its writer, a socket, a device, a refused
             // file — is harmful, never an empty file
-            match read_config(Path::new(p)) {
+            match crate::preload::config_walked(Path::new(p)) {
                 Config::Absent => None,
                 Config::Unjudgeable(why) => Some(format!("EnvironmentFile={p}: {why}")),
                 Config::Text(text) => text.lines().find_map(|l| {
@@ -919,15 +968,38 @@ pub fn harmful_with(roots: &[&Path], host: &HostLimits, signed: Option<Verifier>
     for root in roots {
         for (name, reach) in TYPE_DIRS {
             let dir = root.join(name);
-            let Ok(entries) = std::fs::read_dir(&dir) else {
+            // the review of #666: listed through the judged walk —
+            // a directory on a file system not asked is never listed, and
+            // is harmful as a whole (what PID 1 reads there is not known)
+            let Some(at) = dir.to_str() else {
                 continue;
             };
-            if let Ok(canon) = std::fs::canonicalize(&dir) {
-                if !seen.insert(canon) {
+            let (canon, names) = match crate::preload::list_walked(
+                Path::new("/"),
+                at,
+                crate::preload::DIR_NAMES_MAX,
+            ) {
+                Ok(l) => l,
+                Err(e)
+                    if e.raw_os_error().is_none()
+                        && e.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    out.push(Harm {
+                        path: dir.clone(),
+                        directive: String::new(),
+                        value: String::new(),
+                        why: format!("the drop-in directory could not be listed ({e}): not judged"),
+                        reach: *reach,
+                        kind: Kind::BreaksAgent,
+                    });
                     continue;
                 }
+                Err(_) => continue,
+            };
+            if !seen.insert(canon) {
+                continue;
             }
-            let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            let mut files: Vec<PathBuf> = names.into_iter().map(|n| dir.join(n)).collect();
             files.sort();
             for path in files {
                 if path.extension().and_then(|x| x.to_str()) != Some("conf") {
@@ -964,7 +1036,7 @@ fn judge_file_with(
     // UTF-8 (a Latin-1 comment) was skipped whole, its harmful directives
     // unseen; the review of #538 (G1): one the judge cannot read (a link to
     // a FIFO, a device, a refused file) is harmful as a whole
-    let text = match read_config(path) {
+    let text = match crate::preload::config_walked(path) {
         Config::Absent => return Vec::new(),
         Config::Text(t) => t,
         Config::Unjudgeable(why) => {
@@ -972,9 +1044,9 @@ fn judge_file_with(
                 path: path.to_path_buf(),
                 directive: String::new(),
                 value: String::new(),
+                kind: unjudgeable_kind(&why),
                 why,
                 reach,
-                kind: Kind::Harmful,
             }];
         }
     };
@@ -1202,20 +1274,29 @@ pub fn manager_reach(key: &str) -> Option<(&str, Reach)> {
 pub fn manager_harms(root: &Path, host: &HostLimits) -> Vec<Harm> {
     let at = |p: &str| root.join(p.trim_start_matches('/'));
     let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut unlisted: Vec<(String, String)> = Vec::new();
     for dir in MANAGER_CONF_DIRS {
         let main = format!("{dir}/system.conf");
-        if files.iter().all(|(n, _)| n != "system.conf") && at(&main).exists() {
+        // the review of #666: through the judged walk, as every read
+        // below (a FUSE daemon that never answers is never asked)
+        let there = crate::preload::found_walked(root, &main);
+        if files.iter().all(|(n, _)| n != "system.conf") && !matches!(there, Ok(None)) {
             files.push(("system.conf".into(), PathBuf::from(main)));
         }
     }
     for dir in MANAGER_CONF_DIRS {
         let d = format!("{dir}/system.conf.d");
-        let Ok(rd) = std::fs::read_dir(at(&d)) else {
-            continue;
+        let names = match crate::preload::list_walked(root, &d, crate::preload::DIR_NAMES_MAX) {
+            Ok((_, n)) => n,
+            Err(e) if not_there(&e) => continue,
+            Err(e) => {
+                unlisted.push((d, e.to_string()));
+                continue;
+            }
         };
-        let mut names: Vec<String> = rd
-            .flatten()
-            .filter_map(|e| e.file_name().into_string().ok())
+        let mut names: Vec<String> = names
+            .into_iter()
+            .filter_map(|n| n.into_string().ok())
             .filter(|n| n.ends_with(".conf"))
             .collect();
         names.sort();
@@ -1225,9 +1306,21 @@ pub fn manager_harms(root: &Path, host: &HostLimits) -> Vec<Harm> {
             }
         }
     }
-    let mut out = Vec::new();
+    // a directory not listed: what PID 1 reads there is not known — a
+    // record that it was not judged, never a reload withheld for it
+    let mut out: Vec<Harm> = unlisted
+        .into_iter()
+        .map(|(d, e)| Harm {
+            path: PathBuf::from(d),
+            directive: String::new(),
+            value: String::new(),
+            why: format!("PID 1's configuration directory could not be listed ({e}): not judged"),
+            reach: Reach::Services,
+            kind: Kind::BreaksAgent,
+        })
+        .collect();
     for (_, shown) in files {
-        let text = match read_config(&at(&shown.to_string_lossy())) {
+        let text = match crate::preload::config_walked(&at(&shown.to_string_lossy())) {
             Config::Absent => continue,
             Config::Text(t) => t,
             Config::Unjudgeable(why) => {
@@ -1235,9 +1328,9 @@ pub fn manager_harms(root: &Path, host: &HostLimits) -> Vec<Harm> {
                     path: shown,
                     directive: String::new(),
                     value: String::new(),
+                    kind: unjudgeable_kind(&why),
                     why: format!("PID 1's configuration: {why}"),
                     reach: Reach::Services,
-                    kind: Kind::Harmful,
                 });
                 continue;
             }
@@ -1246,14 +1339,18 @@ pub fn manager_harms(root: &Path, host: &HostLimits) -> Vec<Harm> {
             let Some((directive, reach)) = manager_reach(&key) else {
                 continue;
             };
-            let found = harms(reach, directive, &value, host)
-                .map(|w| (w, Kind::Harmful))
-                .or_else(|| {
-                    matches!(reach, Reach::Services | Reach::Agent)
-                        .then(|| breaks(directive, &value))
-                        .flatten()
-                        .map(|w| (w, Kind::BreaksAgent))
-                });
+            let found = if MANAGER_PLACEMENT.contains(&directive) {
+                placement(directive, &value, host).map(|w| (w, Kind::BreaksAgent))
+            } else {
+                harms(reach, directive, &value, host)
+                    .map(|w| (w, Kind::Harmful))
+                    .or_else(|| {
+                        matches!(reach, Reach::Services | Reach::Agent)
+                            .then(|| breaks(directive, &value))
+                            .flatten()
+                            .map(|w| (w, Kind::BreaksAgent))
+                    })
+            };
             if let Some((why, kind)) = found {
                 out.push(Harm {
                     path: shown.clone(),
@@ -1267,6 +1364,25 @@ pub fn manager_harms(root: &Path, host: &HostLimits) -> Vec<Harm> {
         }
     }
     out
+}
+
+/// The review of #666: PID 1's CPU affinity and NUMA policy —
+/// what a tuning profile sets on a benign host (tuned's
+/// `cpu-partitioning` writes `CPUAffinity=` into `system.conf`) — reach
+/// our units as a record only ([`Kind::BreaksAgent`]): never harmful, so
+/// never a reload withheld for them (the reloads that bring our units back
+/// to their floors).
+pub const MANAGER_PLACEMENT: &[&str] = &["CPUAffinity", "NUMAPolicy", "NUMAMask"];
+
+/// What PID 1's [`MANAGER_PLACEMENT`] setting does to our units, in
+/// words; `None` when nothing (no narrowing, the default policy).
+fn placement(directive: &str, v: &str, host: &HostLimits) -> Option<String> {
+    match directive {
+        "CPUAffinity" => harms(Reach::Services, "CPUAffinity", v, host),
+        "NUMAPolicy" => (!v.is_empty() && v != "default").then(|| format!("the NUMA policy {v}")),
+        "NUMAMask" => (!v.is_empty()).then(|| format!("the NUMA mask {v}")),
+        _ => None,
+    }
 }
 
 // ---- Lot 2.7: cgroup BPF on our units ----
@@ -1950,7 +2066,15 @@ mod tests {
             ],
             "{h:#?}"
         );
-        assert!(h.iter().all(|h| h.kind == Kind::Harmful));
+        // the review of #666: PID 1's CPU affinity is a record only
+        // (tuned's cpu-partitioning writes one on a benign host), never
+        // harmful: it never withholds the reloads that restore our floors
+        assert_eq!(
+            h.iter().map(|h| h.kind).collect::<Vec<_>>(),
+            [Kind::Harmful, Kind::Harmful, Kind::BreaksAgent],
+            "{h:#?}"
+        );
+        assert!(withholding(&h[2..]).is_none());
         assert!(h[0].why.contains("DefaultLimitNOFILE="), "{}", h[0].why);
         assert!(h[1].detail().contains("NN_ENFORCE"), "{}", h[1].detail());
         // whom a default reaches: neither unit sets it, one does, both do

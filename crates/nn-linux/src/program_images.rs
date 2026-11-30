@@ -524,19 +524,28 @@ pub const NEXT_START_DEGRADATION: &str = "loader_next_start";
 /// ([`antitamper_bpf::preload::next_start_differs`]) — against what this
 /// agent maps, at its start and every minute: each difference a
 /// degradation while it holds (`nn-admin status --key`, the manifest, the
-/// heartbeat; signed), withdrawn once it no longer does. Nothing while a
-/// package database changed after this agent's start (an upgrade; the
-/// next start's own check judges it). A record only: no start is stopped
-/// for it. Returns how many differences hold.
+/// heartbeat; signed), withdrawn once it no longer does. The review of
+/// #666: a file a package transaction accounts for is excused (no
+/// line raised for it), the judgment stays live after any number of
+/// transactions, and a line once raised is withdrawn only when what it
+/// says no longer holds — never because a package database was written
+/// since ([`next_start_keep`]). Every read goes through the judged walk:
+/// nothing here can wait on a file system that does not answer. A record
+/// only: no start is stopped for it. Returns how many differences hold.
 pub fn judge_next_start() -> usize {
     match antitamper_bpf::preload::next_start_of_this_process() {
         Ok(changes) => {
-            let lines = next_start_lines(&changes);
-            crate::boot::degradation::withdraw(NEXT_START_DEGRADATION, &lines);
+            let raised: Vec<String> = crate::boot::degradation::entries()
+                .into_iter()
+                .filter(|d| d.source == NEXT_START_DEGRADATION)
+                .map(|d| d.detail)
+                .collect();
+            let (lines, keep) = next_start_keep(&changes, &raised);
+            crate::boot::degradation::withdraw(NEXT_START_DEGRADATION, &keep);
             for l in &lines {
                 crate::boot::degradation::report(NEXT_START_DEGRADATION, l);
             }
-            lines.len()
+            keep.len()
         }
         Err(e) => {
             // what was found before stays as it was: judged again next minute
@@ -544,6 +553,25 @@ pub fn judge_next_start() -> usize {
             0
         }
     }
+}
+
+/// The review of #666: of `changes`, the lines to report (each
+/// difference that degrades), and the lines to keep — those, and each line
+/// already `raised` whose difference still holds, excused since or not (a
+/// package database written after a line was raised never withdraws it).
+fn next_start_keep(
+    changes: &[antitamper_bpf::preload::LoaderChange],
+    raised: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let lines = next_start_lines(changes);
+    let holds: Vec<String> = changes.iter().map(|c| c.unexcused().detail()).collect();
+    let mut keep = lines.clone();
+    for r in raised {
+        if holds.contains(r) && !keep.contains(r) {
+            keep.push(r.clone());
+        }
+    }
+    (lines, keep)
 }
 
 /// [`judge_next_start`]'s lines: each difference that degrades.
@@ -1233,7 +1261,7 @@ fn runtime_clone_read(
         // the process runs another file now (it executed again, or its pid
         // is another process's): nothing kept, R004's fileless Critical as
         // before — a runtime's copy never re-executes; the review of #588
-        //: a thread of it still runs, its copy not read: not exited
+        // a thread of it still runs, its copy not read: not exited
         Copy::Replaced | Copy::Running => return (CloneRead::Lost, None),
         Copy::Exited => return gone_unverified(event, parent, parent_kind, seen),
     };
@@ -3694,5 +3722,33 @@ mod tests {
             "withdrawn once it no longer holds"
         );
         crate::boot::degradation::reset_for_tests();
+    }
+
+    /// The review of #666: a line raised for a replaced library
+    /// stays while the library is still replaced, even once a package
+    /// database was written after it (a `touch` of dpkg's status withdrew
+    /// it); it leaves when the difference no longer holds; an excused
+    /// difference raises nothing new.
+    #[test]
+    fn a_raised_next_start_line_is_withdrawn_only_when_it_no_longer_holds() {
+        use antitamper_bpf::preload::LoaderChange;
+        let replaced = |packaged| LoaderChange::Replaced {
+            path: "/lib/x86_64-linux-gnu/libgcc_s.so.1".into(),
+            packaged,
+        };
+        let (lines, keep) = next_start_keep(&[replaced(false)], &[]);
+        assert_eq!(lines, [replaced(false).detail()]);
+        assert_eq!(keep, lines);
+        let raised = lines;
+        // a package database written since: the same difference, excused
+        let (lines, keep) = next_start_keep(&[replaced(true)], &raised);
+        assert!(lines.is_empty(), "nothing new raised for an upgrade");
+        assert_eq!(keep, raised, "never withdrawn by a database's write");
+        // the library back: withdrawn
+        let (lines, keep) = next_start_keep(&[], &raised);
+        assert!(lines.is_empty() && keep.is_empty());
+        // an excused difference never raised: nothing kept
+        let (_, keep) = next_start_keep(&[replaced(true)], &[]);
+        assert!(keep.is_empty());
     }
 }
