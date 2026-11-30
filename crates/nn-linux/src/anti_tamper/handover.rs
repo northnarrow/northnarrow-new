@@ -1918,6 +1918,51 @@ mod tests {
         );
         assert_eq!(v["counted"], DRAIN_SUMMARY_KEYS as u64 + 11 + 256);
         assert!(DrainSummary::default().fields(7).is_none());
+        // the hooks bounded too: past them, one count
+        let mut summary = DrainSummary::default();
+        for i in 0..DRAIN_SUMMARY_KEYS as u64 {
+            note_record(
+                7,
+                &mut count,
+                &mut summary,
+                "FS_PROTECT_EVENTS",
+                &rec(2, 500 + i, 0),
+                &mut sign_one,
+            );
+        }
+        for op in 1..=100u8 {
+            note_record(
+                7,
+                &mut count,
+                &mut summary,
+                "FS_PROTECT_EVENTS",
+                &rec(3, 9, op),
+                &mut sign_one,
+            );
+        }
+        let v = summary.fields(7).unwrap();
+        assert_eq!(
+            v["past_the_keys_by_hook"].as_array().unwrap().len(),
+            DRAIN_SUMMARY_HOOKS
+        );
+        assert_eq!(v["past_the_hooks"], 100 - DRAIN_SUMMARY_HOOKS as u64);
+    }
+
+    /// Fix round of #662 (F3): the next root is made exclusively — an
+    /// existing directory at its name (made by a racer between the removal
+    /// of an empty leftover and the creation) fails the stop, never becomes
+    /// the successor's root. Only a race tells it apart: read in the code.
+    #[test]
+    fn the_next_root_is_created_exclusively() {
+        let src = include_str!("handover.rs");
+        let at = src.find("pub fn make_next_root(").unwrap();
+        let body = &src[at..at + src[at..].find("\n}\n").unwrap()];
+        assert!(body.contains(".create(&next)"), "{body}");
+        assert!(
+            !body.contains("recursive("),
+            "an existing directory taken: {body}"
+        );
+        assert!(!body.contains("create_dir_all"), "{body}");
     }
 
     /// Named test (lot 2.4b, B4; the fix round of #662, F4): the state the
