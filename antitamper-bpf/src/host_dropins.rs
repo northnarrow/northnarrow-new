@@ -1429,6 +1429,34 @@ pub fn cgroup_bpf_directives(text: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// The review of #666: a file on a file system the judge does not ask
+    /// is a record that it was not judged — never harmful, so never a
+    /// reload withheld for it (an NFS-root host's whole `/etc` is one) —
+    /// any other unreadable file stays harmful as a whole; PID 1's NUMA
+    /// policy is judged (a record), its default is nothing.
+    #[test]
+    fn what_is_not_asked_is_a_record_and_pid1_s_placement_is_judged() {
+        assert_eq!(
+            unjudgeable_kind(&format!("{} (mount 7)", crate::preload::NOT_ASKED)),
+            Kind::BreaksAgent
+        );
+        assert_eq!(
+            unjudgeable_kind("a FIFO, not a regular file"),
+            Kind::Harmful
+        );
+        let h = HostLimits::default();
+        assert_eq!(placement("NUMAPolicy", "default", &h), None);
+        assert_eq!(placement("NUMAPolicy", "", &h), None);
+        assert!(placement("NUMAPolicy", "bind", &h).is_some_and(|w| w.contains("bind")));
+        assert_eq!(placement("NUMAMask", "", &h), None);
+        assert!(placement("NUMAMask", "0-1", &h).is_some());
+        assert!(
+            MANAGER_INHERITED
+                .iter()
+                .all(|k| *k == "CapabilityBoundingSet" || MANAGER_PLACEMENT.contains(k))
+        );
+    }
+
     fn host() -> HostLimits {
         HostLimits {
             mem_total: 16 << 30,

@@ -2706,7 +2706,7 @@ mod review_666 {
         judge_in(root, Path::new(PRELOAD_PATH))
     }
 
-    /// a `..` after a symbolic link is taken where the
+    /// A `..` after a symbolic link is taken where the
     /// kernel takes it (merged /usr: `/lib -> usr/lib`, `/lib/../x.so` is
     /// `/usr/x.so`), never by its text (`/x.so`).
     #[test]
@@ -2732,7 +2732,7 @@ mod review_666 {
         assert_eq!(conf_in(r).dirs, ["/opt/b"]);
     }
 
-    /// a bare name in a default directory's glibc-hwcaps
+    /// A bare name in a default directory's glibc-hwcaps
     /// subdirectory (searched by glibc >= 2.33 before the directory, no
     /// cache entry needed) loads.
     #[test]
@@ -2753,7 +2753,7 @@ mod review_666 {
         );
     }
 
-    /// a cache the loader reads whole but the judge cannot
+    /// A cache the loader reads whole but the judge cannot
     /// (past [`LD_CACHE_MAX`], not a cache) is no "no cache": not judged.
     #[test]
     fn a_cache_the_judge_cannot_read_is_never_no_cache() {
@@ -2784,7 +2784,7 @@ mod review_666 {
         assert!(cache_in(r).is_err());
     }
 
-    /// the new header is taken where glibc takes it —
+    /// The new header is taken where glibc takes it —
     /// right after the old format's entries — never at a decoy magic
     /// inside them.
     #[test]
@@ -2843,7 +2843,7 @@ mod review_666 {
         );
     }
 
-    /// a form feed is part of a name (glibc splits on
+    /// A form feed is part of a name (glibc splits on
     /// `": \t\n"` only); the list read as a C string up to its first NUL,
     /// its last unterminated name on its own.
     #[test]
@@ -2864,7 +2864,7 @@ mod review_666 {
         assert_eq!(names(b"/a.so # x\n#y\n/b.so:"), [&b"/a.so"[..], b"/b.so"]);
     }
 
-    /// the interpreter's `PT_INTERP` link retargeted to
+    /// The interpreter's `PT_INTERP` link retargeted to
     /// another file differs from what runs (maps shows the link's target,
     /// unchanged).
     #[test]
@@ -2934,7 +2934,7 @@ mod review_666 {
         m
     }
 
-    /// an `include` whose directory is on a file system not
+    /// An `include` whose directory is on a file system not
     /// asked (a FUSE daemon that never answers, an automount) is never
     /// listed — `conf_in` answers at once, the directory unread (not
     /// judged), never "no such configuration".
@@ -2980,7 +2980,7 @@ mod review_666 {
         assert!(c.unread.iter().any(|u| u.contains("not verified")), "{c:?}");
     }
 
-    /// a package transaction no longer silences the judgment until
+    /// A package transaction no longer silences the judgment until
     /// the agent restarts — a file replaced after the last transaction is
     /// judged, however many ran since the start; one replaced before the
     /// transaction's last write, or while one still runs, is excused.
@@ -3042,7 +3042,81 @@ mod review_666 {
         assert_eq!(replaced(true).unexcused(), replaced(false));
     }
 
-    /// a cache the judge cannot read is a record that the next
+    /// The mutants of the fix round: no new header where glibc looks (a
+    /// header without its magic there) is no cache; a configuration that
+    /// cannot be read leaves a bare name not judged; the default
+    /// directories' hwcaps are taken by the CPU's level; a symbolic link is
+    /// told by the judged walk.
+    #[test]
+    fn the_judges_edges_hold() {
+        let mut old = OLD_CACHE_MAGIC.to_vec();
+        old.push(0);
+        old.extend_from_slice(&0u32.to_le_bytes());
+        let mut unmarked = cache(&[], "a.so", "/a.so");
+        unmarked[..CACHE_MAGIC.len()].fill(0);
+        old.extend(unmarked);
+        assert!(cache_entries(&old).is_err());
+
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        put(r, PRELOAD_PATH, b"libnnrev.so\n");
+        let fifo = std::ffi::CString::new(
+            r.join("etc/ld.so.conf")
+                .into_os_string()
+                .into_encoded_bytes(),
+        )
+        .unwrap();
+        // SAFETY: a NUL-terminated path in the test's own tree.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(
+            matches!(&verdict(r), Verdict::Unjudged(w) if w.contains(LD_CONF)),
+            "{:?}",
+            verdict(r)
+        );
+
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        let plain = "/lib/x86_64-linux-gnu/libgcc_s.so.1";
+        let v3 = "/lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v3/libgcc_s.so.1";
+        put(r, "/usr/local/bin/northnarrow-agent", b"bin");
+        put(r, plain, b"gcc");
+        put(r, v3, b"gcc v3");
+        let m = std::fs::metadata(r.join(plain.trim_start_matches('/'))).unwrap();
+        let maps = format!(
+            "7f0000000000-7f0000001000 r-xp 00000000 {:02x}:{:02x} {} {plain}\n",
+            libc::major(m.dev()),
+            libc::minor(m.dev()),
+            m.ino()
+        );
+        let exe = "/usr/local/bin/northnarrow-agent";
+        let start = std::time::SystemTime::now();
+        assert_eq!(
+            next_start_differs(r, &maps, exe, start, 2),
+            [],
+            "a CPU below v3"
+        );
+        assert_eq!(
+            next_start_differs(r, &maps, exe, start, 3),
+            [LoaderChange::Resolves {
+                lib: "libgcc_s.so.1".into(),
+                before: vec![plain.into()],
+                now: vec![v3.into()],
+            }]
+        );
+
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        put(r, "/a/f", b"");
+        std::os::unix::fs::symlink("f", r.join("a/l")).unwrap();
+        std::os::unix::fs::symlink("a", r.join("b")).unwrap();
+        assert!(is_link_walked(r, "/a/l").unwrap());
+        assert!(is_link_walked(r, "/b").unwrap());
+        assert!(!is_link_walked(r, "/a/f").unwrap());
+        assert!(!is_link_walked(r, "/b/f").unwrap());
+        assert!(!is_link_walked(r, "/a/none").unwrap());
+    }
+
+    /// A cache the judge cannot read is a record that the next
     /// start was not judged.
     #[test]
     fn an_unreadable_cache_is_an_unjudged_next_start() {
