@@ -15675,6 +15675,31 @@ no level changed.
     `bpftool -j link show` sampler (one link per id) through the second
     run: 244 samples (6 unreadable, unjudged), `fim_unlink_observe`'s link
     present at every one (its id replaced, 104 → 215), its pin too.
+  - The fix round of #662 (F1–F4, the drain's per-ring budgets, P3s;
+    then the lab's own finding, HPR). Lab, ubuntu2404 (6.8) and alma9
+    (5.14), branch → branch through a release-shaped tree, the BPF guard
+    enforcing for the successor cases: every upgrade that completed did
+    with no sample missing a link of the production set (bpftool, 66–146
+    samples per upgrade); a forged `handover.state` (51–67 raw words, over
+    the signed one too) ignored; a window member's descriptor opened before
+    the registration: write, `ftruncate`, a shared writable mapping and
+    `fchmod` refused (EPERM), and by path outside the window write-open,
+    truncate, chmod, link and rename refused; a shared mapping made before
+    the registration refuses it (signed; the purge path, its gap said). A
+    canonical root planted in the move's gap (a racer outside the window):
+    won once, set aside and the upgrade completed; won at every try, the
+    stop rolled back (exit 3), the next root took the name back, the
+    restored agent adopted its own set (released, no link missing) and
+    signed `upgrade_rolled_back`; a refused proof (H2) the same. Before the
+    HPR fix both rollbacks ended ROLLBACK INCOMPLETE on both kernels: the F2
+    refusals were keyed by inode number, and ext4 gave the removed
+    successors' numbers to the rollback's own copies. Cold boot after:
+    units active, 184 pins, 70 links, `systemctl --failed` empty. The
+    verifier on ubuntu2204 (5.15): 148 programs, none failing, highest
+    `module_read_file_observe` 466831 (51.9% of the 900k gate); 6.8's
+    highest `execmap_check` 261797 (29.1%). Mutants of the fix round: 36
+    of 36 and 3 of 3 (per ring), and 10 of 10 for the HPR fix, each caught
+    by a named test.
 - Lot M13 (lane M, the flaky tests root-caused; no level change, host
   only, no lab round). The actions chain's rotation test: the full verifier
   read a torn set (the archives listed before a rotation, the active file
