@@ -15700,6 +15700,29 @@ no level changed.
     highest `execmap_check` 261797 (29.1%). Mutants of the fix round: 36
     of 36 and 3 of 3 (per ring), and 10 of 10 for the HPR fix, each caught
     by a named test.
+  - Fix rounds 2 and 3 of #662 (the re-check's N1–N4; then the lab's own
+    finding, HGB). Lab, alma9 (5.14, XFS) and ubuntu2404 (6.8, ext4),
+    branch → branch: a member holding the staged successor read-write from
+    before its registration made the registration refused (signed; the
+    purge path, the upgrade complete); during a handover `XFS_IOC_SWAPEXT`,
+    `EXT4_IOC_MOVE_EXT` and a new generation on the successor were refused
+    (EPERM), no longer refused by our hooks after; a racer into the next root won its
+    window once on 6.8 (the stop refused, signed, the old agent running,
+    no link missing) and never on 5.14. HGB, a racer re-making the
+    canonical name that won all 6 tries of the move and of the rollback's
+    give-back: on fix round 2's code the restored agent kept the old set
+    as a leftover, which refused the restored watchdog (exit 11, ROLLBACK
+    INCOMPLETE, no agent after the next restart); with fix round 3 on both
+    kernels the restored agent adopted the old set on a root it proved its
+    own and released it (exit 3, a clean rollback; the watchdog active, no
+    exit 11, no link of the production set missing in 67 and 106 samples;
+    `upgrade_handover_root_taken` signed), and its restart kept that root.
+    HOL (6.8): an orphaned set of ours (moved to the handover's name in a
+    window, no manifest) beside a start alone: the watchdog started after
+    it was made family there (11 s after the start's leftover finding), no
+    exit 11, its witness opened. Cold boots after: units active, 184 pins, 70 links,
+    `systemctl --failed` empty. Mutants: 13 of 13 (fix round 2) and 9 of 9
+    (fix round 3), each caught by a named test.
 - Lot M13 (lane M, the flaky tests root-caused; no level change, host
   only, no lab round). The actions chain's rotation test: the full verifier
   read a torn set (the archives listed before a rotation, the active file
