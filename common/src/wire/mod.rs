@@ -1130,6 +1130,23 @@ impl SuccessorEntry {
             _ => 0,
         }
     }
+
+    /// Lot 2.4b (the fix round's lab, HPR): whether this entry protects
+    /// the inode whose `i_generation` is `i_generation` (the F2 refusals:
+    /// its writes, its attributes, its shared mappings, its names). Only
+    /// the inode it was named with: a successor removed (a rollback's
+    /// `rm` of the staged binary, a window member's) frees its number, and
+    /// the file system hands it to the next file made (ext4 at once: the
+    /// rollback's own copy of `nn-admin` was refused, ROLLBACK INCOMPLETE)
+    /// — another file, with another generation. Unread (`None`): the
+    /// entry's, as before (fail closed).
+    #[inline(always)]
+    pub const fn holds(&self, i_generation: Option<u32>) -> bool {
+        match i_generation {
+            Some(g) => g == self.i_generation,
+            None => true,
+        }
+    }
 }
 
 /// Lot 2.2: the agent-absent grace (N = 60 s, the design's section 5).
@@ -3485,6 +3502,35 @@ mod tests {
         let wide = SuccessorEntry { role: 256, ..e };
         assert_eq!(wide.role_for(Some(0xdead_beef), 7), 0, "no such role");
         assert_eq!(core::mem::size_of::<SuccessorEntry>(), 16);
+    }
+
+    /// Named test (lot 2.4b, the fix round's lab: HPR and a refused stop
+    /// ended ROLLBACK INCOMPLETE on 6.8 and 5.14): the F2 refusals hold for
+    /// the staged successor's own inode only. The rollback removed the
+    /// staged binaries, ext4 handed their inode numbers to its next copies
+    /// (`nn-admin.nn-rollback`, `northnarrow-scan.nn-rollback`), and the
+    /// entry, keyed by number, refused their write-open to the installer.
+    /// Another generation is another file; an unread one stays refused.
+    #[test]
+    fn a_successor_s_protection_ends_with_its_inode() {
+        let e = SuccessorEntry {
+            role: 2,
+            i_generation: 0x1234_5678,
+            window_generation: 3,
+        };
+        assert!(e.holds(Some(0x1234_5678)), "the staged binary itself");
+        assert!(
+            !e.holds(Some(0x1234_5679)),
+            "its number handed to a new file"
+        );
+        assert!(!e.holds(Some(0)), "a new file of generation 0");
+        assert!(e.holds(None), "unread: refused, as before");
+        // the window's state is the role's test, not the protection's
+        let closed = SuccessorEntry {
+            window_generation: 0,
+            ..e
+        };
+        assert!(closed.holds(Some(0x1234_5678)));
     }
 
     /// Lot 2.2: a renewal moves the deadline later only, never past

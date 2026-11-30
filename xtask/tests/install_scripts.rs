@@ -8911,16 +8911,119 @@ fn the_old_agent_s_next_root_takes_the_name_at_once() {
         "the next root took the name"
     );
     assert!(!dir.join("bpf/northnarrow-next").exists());
-    // the name taken in between (a directory holding a map): the move fails
+    // the name taken in between (a directory holding a map) at every try
+    // (the fix round's lab: a racer that keeps making it): the move fails,
+    // never a planted root kept under the name. The input changed with the
+    // set-aside below (a racer that wins once no longer fails the move):
+    // it now makes the directory again after each of the installer's
+    // renames, so all its tries meet one.
     fs::remove_dir_all(dir.join("bpf/northnarrow-handover")).unwrap();
     fs::create_dir_all(dir.join("bpf/northnarrow-next")).unwrap();
-    let racer = "mountpoint() { return 1; }\n\
-        mv() { command mv \"$@\" || return; [ \"$4\" = \"$(handover_dir)\" ] && mkdir -p \"$BPFFS_ROOT\" && : > \"$BPFFS_ROOT/PROTECTED_PIDS\"; return 0; }";
+    let racer = "mountpoint() { return 1; }\nlogger() { :; }\n\
+        mv() { command mv \"$@\" || return; [ \"$4\" = \"$BPFFS_ROOT\" ] || { mkdir -p \"$BPFFS_ROOT\" && : > \"$BPFFS_ROOT/PROTECTED_PIDS\"; }; return 0; }";
     let (_, out, err) = handover_run(&dir, racer, "handover_move_root; echo rc=$?");
     assert!(
         out.contains("rc=1") && err.contains("could not take the name"),
         "{out}{err}"
     );
+    assert!(
+        dir.join("bpf/northnarrow-next").is_dir(),
+        "the next root kept"
+    );
+}
+
+/// Named test (lot 2.4b, the fix round's lab: HPR on 6.8 and 5.14). A root
+/// outside the window won the race for the canonical name between the two
+/// renames (a directory with an entry in it): the next root's rename failed
+/// (`Directory not empty`) and the upgrade rolled back. What it made is set
+/// aside under a name of its own, kept with its entry (the census signs it),
+/// never reused; the next root takes the name (by its inode), said. The
+/// rollback of a stop whose root was moved aside gives the name back to the
+/// next root the same way (`handover_root_back`), so that the restored
+/// agent adopts its own set again; it never moves a root when there is no
+/// handover directory.
+#[test]
+fn a_root_planted_during_the_move_is_set_aside_never_reused() {
+    use std::os::unix::fs::MetadataExt;
+    let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+    let dir = handover_case("handover-planted-root", 0);
+    fs::create_dir_all(dir.join("bpf/northnarrow-next")).unwrap();
+    let next = ino(&dir.join("bpf/northnarrow-next"));
+    // wins once: right after the old root moved aside
+    let once = "mountpoint() { return 1; }\nlogger() { :; }\n\
+        mv() { command mv \"$@\" || return; if [ \"$4\" = \"$(handover_dir)\" ]; then mkdir -p \"$BPFFS_ROOT/planted\" && : > \"$BPFFS_ROOT/PROTECTED_PIDS\"; fi; return 0; }";
+    let (_, out, err) = handover_run(&dir, once, "handover_move_root; echo rc=$?");
+    assert!(out.contains("rc=0"), "{out}{err}");
+    assert!(
+        err.contains("made by another") && err.contains("never reused"),
+        "{err}"
+    );
+    assert_eq!(
+        ino(&dir.join("bpf/northnarrow")),
+        next,
+        "the next root has the name"
+    );
+    assert!(
+        !dir.join("bpf/northnarrow/planted").exists(),
+        "never reused"
+    );
+    let aside: Vec<PathBuf> = fs::read_dir(dir.join("bpf"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("northnarrow-planted-")
+        })
+        .collect();
+    assert_eq!(aside.len(), 1, "{aside:?}");
+    assert!(
+        aside[0].join("planted").is_dir() && aside[0].join("PROTECTED_PIDS").exists(),
+        "kept whole"
+    );
+    assert!(
+        dir.join("bpf/northnarrow-handover/sub").is_dir(),
+        "the old set aside"
+    );
+    // the rollback of the stop: the next root (still beside a planted name)
+    // takes the name back, the old set stays where the manifest says
+    fs::remove_dir_all(dir.join("bpf/northnarrow")).unwrap();
+    fs::create_dir_all(dir.join("bpf/northnarrow/planted")).unwrap();
+    fs::create_dir_all(dir.join("bpf/northnarrow-next")).unwrap();
+    let next = ino(&dir.join("bpf/northnarrow-next"));
+    let (_, out, err) = handover_run(
+        &dir,
+        "mountpoint() { return 1; }",
+        "handover_root_back; echo rc=$?",
+    );
+    assert!(
+        out.contains("rc=0") && out.contains("adopts its own set"),
+        "{out}{err}"
+    );
+    assert_eq!(ino(&dir.join("bpf/northnarrow")), next);
+    assert!(dir.join("bpf/northnarrow-handover/sub").is_dir());
+    // no handover directory: nothing moved
+    fs::remove_dir_all(dir.join("bpf/northnarrow-handover")).unwrap();
+    fs::create_dir_all(dir.join("bpf/northnarrow-next")).unwrap();
+    let root = ino(&dir.join("bpf/northnarrow"));
+    let (_, out, err) = handover_run(
+        &dir,
+        "mountpoint() { return 1; }",
+        "handover_root_back; echo rc=$?",
+    );
+    assert!(out.contains("rc=0"), "{out}{err}");
+    assert_eq!(ino(&dir.join("bpf/northnarrow")), root);
+    assert!(dir.join("bpf/northnarrow-next").is_dir());
+    // the stop's rollback asks for it, with a handover only, before the files
+    let rb = shell_fn("deploy/install.sh", "txn_rollback");
+    let stop = &rb[rb.find("        stop)").expect("a stop case")..];
+    let stop = &stop[..stop.find(";;").unwrap()];
+    assert!(
+        stop.contains("if (( ${HANDOVER:-0} )); then handover_root_back || true; fi"),
+        "{stop}"
+    );
+    assert!(rb.find("        stop)").unwrap() < rb.find("txn_restore ||").unwrap());
 }
 
 /// Named test (lot 2.4b, lab round r3: ROLLBACK INCOMPLETE): a new agent

@@ -216,7 +216,7 @@ pub extern "C" fn nn_shared_map_refused(file: u64) -> u64 {
         // Lot 2.4b (fix round of #662, F2): an upgrade's staged successor
         // while its entry exists — refused to every caller, the family and
         // the window's members included
-        if crate::bpf_defense::SUCCESSOR_EXE_INODES.get(&key).is_some() {
+        if crate::bpf_defense::successor_holds(&key, inode as *const u8) {
             crate::inode_protect::emit_attempt(FS_OP_SHARED_MAP, key);
             return 1;
         }

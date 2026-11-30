@@ -317,7 +317,6 @@ pub(crate) fn exe_role(k: &InodeKey, task: *const u8) -> u8 {
 unsafe fn task_exe_generation(task: *const u8) -> Option<u32> {
     // SAFETY: the body's 2021 unsafe context, made explicit (main.rs, "Unsafe code").
     unsafe {
-        let off = crate::btf_offsets::rt_armed(crate::btf_offsets::slot::INODE_I_GENERATION_OFFSET)?;
         if task.is_null() {
             return None;
         }
@@ -330,10 +329,39 @@ unsafe fn task_exe_generation(task: *const u8) -> Option<u32> {
             return None;
         }
         let inode = bpf_probe_read_kernel::<*const u8>(file.add(off!(FILE_F_INODE_OFFSET)) as *const *const u8).ok()?;
+        inode_generation(inode)
+    }
+}
+
+/// Lot 2.4b (the fix round's lab, HPR): `inode`'s `i_generation` (`None`:
+/// unread, or the field's offset not resolved on this kernel).
+#[inline(always)]
+unsafe fn inode_generation(inode: *const u8) -> Option<u32> {
+    // SAFETY: the inode is read through the helper only.
+    unsafe {
+        let off = crate::btf_offsets::rt_armed(crate::btf_offsets::slot::INODE_I_GENERATION_OFFSET)?;
         if inode.is_null() {
             return None;
         }
         bpf_probe_read_kernel::<u32>(inode.add(off) as *const u32).ok()
+    }
+}
+
+/// Lot 2.4b (the fix round's lab, HPR): whether `inode` (its key `k`) is
+/// an upgrade's staged successor the F2 refusals hold for — its
+/// [`SUCCESSOR_EXE_INODES`] entry, for the inode generation it was named
+/// with (`SuccessorEntry::holds`: a number the successor's removal freed
+/// and the file system handed to a new file is another file). The one
+/// test of every F2 refusal (a ratchet in `xtask/tests` keeps it so).
+#[inline(always)]
+pub(crate) unsafe fn successor_holds(k: &InodeKey, inode: *const u8) -> bool {
+    // SAFETY: a lookup of this program's map, the value copied out at once;
+    // the inode read through the helper only.
+    unsafe {
+        match SUCCESSOR_EXE_INODES.get(k).copied() {
+            Some(e) => e.holds(inode_generation(inode)),
+            None => false,
+        }
     }
 }
 

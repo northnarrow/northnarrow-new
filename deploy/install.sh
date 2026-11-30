@@ -1579,6 +1579,11 @@ txn_rollback() {   # <exit status of the failure>
     echo "install.sh: rolling back to $old_ver from $TXN_DIR" >&2
     logger -p auth.err -t northnarrow-install -- "upgrade $old_ver -> $new_ver failed ($stage: $reason): rolling back" 2>/dev/null || true
     case $stage in
+        stop)
+            # lot 2.4b (the fix round's lab, HPR): the old set moved aside
+            # and its successor never started
+            if (( ${HANDOVER:-0} )); then handover_root_back || true; fi
+            ;;
         start|health_check)
             # lot 2.4b: a handover the new agent did not complete leaves it
             # stopped and the old set enforcing (handover_take_down)
@@ -3095,13 +3100,51 @@ handover_move_root() {
     # successor (kept by the old set, named in its signed manifest) takes
     # the name at once — the new agent pins only there
     if [[ -d "$(handover_next_dir)" ]]; then
-        mv -T -- "$(handover_next_dir)" "$BPFFS_ROOT" || {
-            echo "$NN_SELF: $(handover_next_dir) could not take the name $BPFFS_ROOT" >&2
-            return 1
-        }
+        handover_next_takes_name || return 1
     else
         echo "$NN_SELF: no $(handover_next_dir): the new agent will not take the old set (its pin root is not the one the old agent made)" >&2
     fi
+}
+# Lot 2.4b (the fix round's lab, HPR): the next root takes the canonical
+# name. The name is free for an instant between the two renames, and a
+# root outside the window can make a directory there (the lab won that
+# race on 6.8 and 5.14): what it made is set aside under a name of its own
+# — kept, never reused nor removed (the new agent's census signs what it
+# holds as foreign pins) — and the rename tried again, 3 times at most.
+# 1 when the name could not be taken (said).
+HANDOVER_NAME_TRIES=3
+handover_next_takes_name() {
+    local i aside
+    for ((i = 0; i < HANDOVER_NAME_TRIES; i++)); do
+        if mv -T -- "$(handover_next_dir)" "$BPFFS_ROOT" 2>/dev/null; then
+            return 0
+        fi
+        [[ -e "$BPFFS_ROOT" || -L "$BPFFS_ROOT" ]] || continue
+        aside="${BPFFS_ROOT%/}-planted-$(date +%s%N)"
+        if mv -T -- "$BPFFS_ROOT" "$aside" 2>/dev/null; then
+            echo "$NN_SELF: WARNING: $BPFFS_ROOT was made by another while the old root moved aside (not the old agent's): set aside to $aside, never reused" >&2
+            logger -p auth.warning -t northnarrow-install -- "a pin root made by another during the handover set aside to $aside" 2>/dev/null || true
+        fi
+    done
+    echo "$NN_SELF: $(handover_next_dir) could not take the name $BPFFS_ROOT" >&2
+    return 1
+}
+# Lot 2.4b (the fix round's lab, HPR): the rollback of a stop whose pin
+# root was moved aside and whose next root did not take the name — the old
+# agent stopped, its set enforcing in $(handover_dir). The next root takes
+# the name (handover_next_takes_name), and the restored agent adopts its
+# own set again by the signed manifest, as after a refused proof. 1 when
+# it could not: the restored agent then runs alone on a root of its own,
+# the old set a leftover (said, signed by it).
+handover_root_back() {
+    [[ -d "$(handover_dir)" ]] || return 0
+    [[ -d "$(handover_next_dir)" ]] || return 0
+    if handover_next_takes_name; then
+        echo "$NN_SELF: $BPFFS_ROOT is the old agent's next root again: the restored agent adopts its own set"
+        return 0
+    fi
+    echo "$NN_SELF: WARNING: the restored agent will run alone on a root of its own; the old set stays a leftover in $(handover_dir) until the next reboot" >&2
+    return 1
 }
 # Lot 2.4b (fix round of #662, F3): the next pin root the old agent made.
 handover_next_dir() {

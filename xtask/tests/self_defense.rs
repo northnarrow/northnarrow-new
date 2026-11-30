@@ -1899,7 +1899,7 @@ fn a_staged_successor_is_kept_from_every_write_after_its_check() {
     in_order(
         refuses,
         &[
-            "if crate::bpf_defense::SUCCESSOR_EXE_INODES.get(key).is_none() {",
+            "if !crate::bpf_defense::successor_holds(key, inode as *const u8) {",
             "FS_OP_WRITE | FS_OP_SETATTR => true,",
             "FS_OP_RENAME | FS_OP_UNLINK | FS_OP_LINK => !override_active(),",
         ],
@@ -1908,7 +1908,7 @@ fn a_staged_successor_is_kept_from_every_write_after_its_check() {
     in_order(
         body(&ip, "protected_verdict"),
         &[
-            "if successor_refuses(operation, &key) {\n            return Some((operation, key));\n        }",
+            "if successor_refuses(operation, &key, target) {\n            return Some((operation, key));\n        }",
             "let flags = match PROTECTED_INODES.get(&key) {",
             "if override_active() && !window_kept(&key) {",
             "crate::task_kill::is_exempt_pid(caller_tgid)",
@@ -1927,7 +1927,7 @@ fn a_staged_successor_is_kept_from_every_write_after_its_check() {
         body(&rm, "nn_shared_map_refused"),
         &[
             "if fmode & FMODE_WRITE == 0 {",
-            "if crate::bpf_defense::SUCCESSOR_EXE_INODES.get(&key).is_some() {\n            crate::inode_protect::emit_attempt(FS_OP_SHARED_MAP, key);\n            return 1;\n        }",
+            "if crate::bpf_defense::successor_holds(&key, inode as *const u8) {\n            crate::inode_protect::emit_attempt(FS_OP_SHARED_MAP, key);\n            return 1;\n        }",
             "if crate::task_kill::is_exempt_pid(tgid) {",
         ],
     )
@@ -1959,6 +1959,66 @@ fn a_staged_successor_is_kept_from_every_write_after_its_check() {
     assert!(
         !su.contains("pub fn stage("),
         "no registration outside that order"
+    );
+}
+
+/// Named test (lot 2.4b, the fix round's lab: HPR and a refused stop ended
+/// ROLLBACK INCOMPLETE, rc 4, on 6.8 and 5.14). The F2 refusals were keyed
+/// by the inode's number alone: the rollback removed the staged successors
+/// (a window member may), ext4 handed their numbers to its next copies, and
+/// the old set refused the installer the write-open of `nn-admin` and
+/// `northnarrow-scan` — for every caller, members included. Every F2
+/// refusal now asks `successor_holds` (the entry, for the inode generation
+/// it was named with: `SuccessorEntry::holds`); the map is read nowhere
+/// else but the role's own test, which checks the generation too.
+#[test]
+fn the_successor_s_protection_ends_with_its_own_inode() {
+    let bd = code("agent-ebpf/src/bpf_defense.rs");
+    in_order(
+        body(&bd, "successor_holds"),
+        &[
+            "match SUCCESSOR_EXE_INODES.get(k).copied() {",
+            "Some(e) => e.holds(inode_generation(inode)),",
+            "None => false,",
+        ],
+    )
+    .unwrap();
+    assert!(
+        body(&bd, "inode_generation")
+            .contains("rt_armed(crate::btf_offsets::slot::INODE_I_GENERATION_OFFSET)?")
+    );
+    assert!(
+        body(&bd, "exe_role").contains(
+            "e.role_for(task_exe_generation(task), crate::window_tree::slot_generation())"
+        )
+    );
+    // the map, read only there: never by number alone
+    let dir = repo_root().join("agent-ebpf/src");
+    let mut seen = Vec::new();
+    for e in fs::read_dir(&dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.extension().and_then(|x| x.to_str()) != Some("rs") {
+            continue;
+        }
+        let name = p.file_name().unwrap().to_string_lossy().to_string();
+        let src = code(&format!("agent-ebpf/src/{name}"));
+        for (i, _) in src.match_indices("SUCCESSOR_EXE_INODES.get(") {
+            let f = src[..i].rfind("fn ").map(|j| &src[j..]).unwrap_or("");
+            let f = f[3..].split('(').next().unwrap_or("").to_string();
+            seen.push(format!("{name}:{f}"));
+        }
+    }
+    seen.sort();
+    assert_eq!(
+        seen,
+        ["bpf_defense.rs:exe_role", "bpf_defense.rs:successor_holds"],
+        "SUCCESSOR_EXE_INODES read by number alone"
+    );
+    let ip = code("agent-ebpf/src/inode_protect.rs");
+    assert!(body(&ip, "successor_refuses").contains("successor_holds(key, inode as *const u8)"));
+    let rm = code("agent-ebpf/src/role_maps.rs");
+    assert!(
+        body(&rm, "nn_shared_map_refused").contains("successor_holds(&key, inode as *const u8)")
     );
 }
 

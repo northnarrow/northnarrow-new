@@ -816,10 +816,12 @@ unsafe fn deny_if_protected(operation: u8, target: *const c_void, hook: u32) -> 
 /// the agent hashes the file through its descriptor (the hash then reads
 /// what the kernel keeps).
 #[inline(always)]
-unsafe fn successor_refuses(operation: u8, key: &InodeKey) -> bool {
-    // SAFETY: a lookup of this program's map, nothing kept.
+unsafe fn successor_refuses(operation: u8, key: &InodeKey, inode: *const c_void) -> bool {
+    // SAFETY: a lookup of this program's map, nothing kept; the inode read
+    // through the helper only. The fix round's lab (HPR): its own inode only
+    // — a number its removal freed is another file's.
     unsafe {
-        if crate::bpf_defense::SUCCESSOR_EXE_INODES.get(key).is_none() {
+        if !crate::bpf_defense::successor_holds(key, inode as *const u8) {
             return false;
         }
     }
@@ -852,7 +854,7 @@ unsafe fn protected_verdict(operation: u8, target: *const c_void, hook: u32) -> 
         // match folds away.
         // Lot 2.4b (fix round, F2): an upgrade's staged successor, while its
         // entry exists
-        if successor_refuses(operation, &key) {
+        if successor_refuses(operation, &key, target) {
             return Some((operation, key));
         }
         let flags = match PROTECTED_INODES.get(&key) {
