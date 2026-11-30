@@ -309,10 +309,13 @@ open for the alpha, and the record it leaves. The full analysis is in the
 *For you, for this whole section:* treat any of these records that you did
 not cause as an incident.
 
-- **A trusted-installer window opens the whole host.** While a window is
-  open (an upgrade, an uninstall, `nn-admin trusted-installer-grant`),
-  every root process, not only the installer, may stop the agent, load
-  kernel modules or BPF programs and change the agent's files. A BPF
+- **A trusted-installer window opens the whole tree, or the whole host.**
+  `install.sh`, `uninstall.sh`, the package hooks and `nn-admin
+  window-run` open a window for one process tree: while it is open, that
+  tree (not every root process) may stop the agent, load kernel modules
+  or BPF programs and change the agent's files. The window is host-wide,
+  open to every root process, only for `nn-admin trusted-installer-grant`
+  (deprecated) and for an upgrade run by a `v0.1.1-alpha` agent. A BPF
   program loaded in the window that would be refused outside it is
   recorded High at its load (`bpf_held_load`). After the window it cannot
   be run or attached again, but what was attached inside the window keeps
@@ -822,6 +825,14 @@ not cause as an incident.
   `/etc/ld.so.preload` outside a window is not refused yet (a later lot of
   stage S2). *Evidence:* `a_preloaded_library_is_found_among_the_role_s_mappings`;
   `an_untrusted_mapping_takes_the_role_away_by_its_first_reason`.
+- **A guarded sysctl's value can be set past the hook.** The seven sysctls
+  judged by value are refused on the bytes the write carries. A second
+  thread that changes the bytes after the hook read them is not refused
+  (closed only where a cgroup/sysctl program is attached), and a harmful
+  value set at boot or inside a window stays until the integrity round
+  puts it back, about 30 seconds later. The write is recorded either way.
+  *For you:* keep windows short. *Evidence:* the lab case C106r measures
+  the race, in `deploy/lab/adversarial/anti-tamper.sh`.
 - **COMBAT's network isolation covers the host's network namespace only.**
   It is a set of iptables jumps in the host namespace's own chains. Traffic
   that does not cross them is not isolated: a container or any other
