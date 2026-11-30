@@ -718,6 +718,9 @@ pub(crate) fn spawn_handover_release(
     let spawned = std::thread::Builder::new()
         .name("nn-handover".into())
         .spawn(move || {
+            // the core's set, whoever starts it (the release drains rings,
+            // unlinks pins and signs records: the core's work, no role's)
+            nn_linux::caps::restore_core();
             let state_dir = state_dir
                 .as_deref()
                 .unwrap_or(&northnarrow_agent::chainlog::NoProtection);

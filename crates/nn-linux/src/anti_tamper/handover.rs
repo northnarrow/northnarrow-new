@@ -790,6 +790,9 @@ impl WindowRenewal {
             .name("nn-handover-win".into())
             .spawn(move || {
                 use std::sync::atomic::Ordering;
+                // the core's set, whoever starts it (a map of the
+                // predecessor's set written: the core's work, no role's)
+                crate::caps::restore_core();
                 while !s.load(Ordering::SeqCst) {
                     let now = super::trusted_installer::boottime_ns();
                     let r = renew_predecessor_window(&dir, generation, now);

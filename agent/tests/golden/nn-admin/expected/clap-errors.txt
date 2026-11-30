@@ -20,6 +20,8 @@ exit: 2
 --- stderr
 | error: unrecognized subcommand 'nosuch'
 |
+|   tip: a similar subcommand exists: 'window-successor'
+|
 | Usage: nn-admin <COMMAND>
 |
 | For more information, try '--help'.
@@ -3052,6 +3054,84 @@ exit: 2
 
 ### clap.window-stop.socket.missing-value
 $ nn-admin window-stop --socket
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: a value is required for '--socket <SOCKET>' but none was supplied
+|
+| For more information, try '--help'.
+
+### clap.window-successor.unknown-flag
+$ nn-admin window-successor --no-such-flag
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: unexpected argument '--no-such-flag' found
+|
+| Usage: nn-admin window-successor [OPTIONS] --agent <PATH> --watchdog <PATH>
+|
+| For more information, try '--help'.
+
+### clap.window-successor.missing-required
+$ nn-admin window-successor
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: the following required arguments were not provided:
+|   --agent <PATH>
+|   --watchdog <PATH>
+|
+| Usage: nn-admin window-successor --agent <PATH> --watchdog <PATH>
+|
+| For more information, try '--help'.
+
+### clap.window-successor.stray-positional
+$ nn-admin window-successor stray-argument
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: unexpected argument 'stray-argument' found
+|
+| Usage: nn-admin window-successor [OPTIONS] --agent <PATH> --watchdog <PATH>
+|
+| For more information, try '--help'.
+
+### clap.window-successor.agent.missing-value
+$ nn-admin window-successor --agent
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: a value is required for '--agent <PATH>' but none was supplied
+|
+| For more information, try '--help'.
+
+### clap.window-successor.watchdog.missing-value
+$ nn-admin window-successor --watchdog
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: a value is required for '--watchdog <PATH>' but none was supplied
+|
+| For more information, try '--help'.
+
+### clap.window-successor.generation.missing-value
+$ nn-admin window-successor --generation
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: a value is required for '--generation <GENERATION>' but none was supplied
+|
+| For more information, try '--help'.
+
+### clap.window-successor.socket.missing-value
+$ nn-admin window-successor --socket
 exit: 2
 --- stdout
 (empty)

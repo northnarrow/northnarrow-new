@@ -433,8 +433,15 @@ const KNOWN: &[(&str, usize, &str)] = &[
     ),
     (
         "agent/src/boot/deny_selftest.rs",
-        2,
-        "the deny self-test's own child flags: the agent's command line",
+        3,
+        "the deny self-test's own child flags: the agent's command line (lot 2.4b: \
+         `--handover-self-test`, the child that proves a new set before the old one goes)",
+    ),
+    (
+        "antitamper-bpf/src/lib.rs",
+        1,
+        "lot 2.4b: a pin root's name suffix (`-handover`, the directory a predecessor's set \
+         waits in): no option",
     ),
     (
         "agent/src/cow/fanotify.rs",

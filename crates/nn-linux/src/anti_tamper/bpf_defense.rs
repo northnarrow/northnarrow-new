@@ -1193,12 +1193,13 @@ pub(crate) fn register_own_objects(
     // of ours, a link that runs none of our programs) is reported
     // (`foreign_pin`), never registered or removed.
     let PinSplit {
-        names: mut pin_names,
+        names: pin_names,
         foreign,
         predecessor,
         previous,
         ..
     } = pins;
+    let mut pin_names = pin_names;
     // lot 2.4b: the link pins of the set pinned by name, from the census on
     // — some attach after it (the FIM observers, the exploit guard, the
     // connect deny), a foreign `OBJ_GET` of one is refused once it is there

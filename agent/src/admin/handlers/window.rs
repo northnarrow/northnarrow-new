@@ -266,8 +266,8 @@ pub(in crate::admin) fn dispatch_window_successor(
         let script_pid =
             successor::installer_line(requester, (root_tgid, root_start), &kind, &hop, &shell)?;
         let manifest = installer_manifest(&proc, script_pid)?;
-        let own = antitamper_bpf::kernel_roots::read_link("/proc/self/exe")
-            .map_err(|e| format!("/proc/self/exe: {e}"))?;
+        let own = antitamper_bpf::kernel_roots::current_exe()
+            .map_err(|e| format!("the agent's own image: {e}"))?;
         let dir = own
             .parent()
             .ok_or_else(|| format!("{} has no directory", own.display()))?;

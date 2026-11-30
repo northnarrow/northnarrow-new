@@ -199,6 +199,16 @@ const KNOWN: &[(&str, &str, &str)] = &[
          conffile is vouched for, so each is foreign and the window is refused — never a file let \
          through",
     ),
+    // lot 2.4b: the handover's state file, read at a start that finds a
+    // handover directory
+    (
+        "crates/nn-linux/src/anti_tamper/handover.rs",
+        "read_to_string(path)",
+        "lot 2.4b: the handover's state (`/run/northnarrow/handover.state`), read when a start \
+         finds a handover directory: unreadable is judged absent, so a new pin root that is not \
+         empty is not this handover's and its maps are never reused — the directory is a \
+         leftover (signed) and the start enforces on its own set; never a wider adoption",
+    ),
     // lot 2.3a: the block devices behind the agent's files, read at the
     // start: a failed read leaves a device out of the set (the start's warn
     // and the lab's case say which), never a refusal of the agent's own

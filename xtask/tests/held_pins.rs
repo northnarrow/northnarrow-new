@@ -509,3 +509,91 @@ fn the_lsm_pin_rule_catches_planted_violations() {
         assert!(unpinned_lsm_attaches(quiet).is_empty(), "flagged: {quiet}");
     }
 }
+
+/// The functions of `code` that attach a program and retire pins in the
+/// same body (a previous start's of what they attach again), each with
+/// whether its order holds: the first `.attach(` before the first
+/// `purge_stale_pin(`, and every pin through `held` after that purge.
+fn reattach_orders(code: &str) -> Vec<(String, bool)> {
+    let b = code.as_bytes();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(at) = code[from..].find("fn ") {
+        let fstart = from + at;
+        let word = fstart == 0 || !(b[fstart - 1].is_ascii_alphanumeric() || b[fstart - 1] == b'_');
+        let Some(rel) = code[fstart..].find(['{', ';']) else {
+            break;
+        };
+        let open = fstart + rel;
+        if !word || b[open] == b';' {
+            from = fstart + 3;
+            continue;
+        }
+        let len = matching_brace(&code[open..]).max(1);
+        let body = &code[open..open + len];
+        if let (Some(a), Some(p)) = (body.find(".attach("), body.find("purge_stale_pin(")) {
+            let pinned_after = body.match_indices("held::pin_").all(|(i, _)| i > p);
+            out.push((enclosing_fn(code, open), a < p && pinned_after));
+        }
+        from = open + len;
+    }
+    out
+}
+
+/// Named ratchet (lot 2.4b, a restart keeps every hook at every instant):
+/// a function that attaches a program again and retires a previous start's
+/// pins of it attaches FIRST — the old link, held by its pin alone since
+/// the old process exited, runs until the new one does (both attached for
+/// a moment: overlap, never a gap) — and pins the new one through `held`
+/// only after the old pins are gone. `reattach_fresh_as` (the deny hooks
+/// and the set pinned by name: the exploit guard's, the FIM observers'),
+/// the fexit and fentry variants, the role-exit hook, the tree window's
+/// programs and the tracker's all keep it. The lab round's R0 samples the
+/// same on a running agent (bpftool's links every 100 ms through a
+/// restart).
+#[test]
+fn a_restart_attaches_before_it_retires_the_previous_pins() {
+    let root = repo_root();
+    let mut seen = Vec::new();
+    let mut bad = Vec::new();
+    for (rel, code) in product_code(&root) {
+        for (f, ok) in reattach_orders(&code) {
+            if !ok {
+                bad.push(format!("{rel}: {f}"));
+            }
+            seen.push(format!("{rel}: {f}"));
+        }
+    }
+    for must in [
+        "antitamper-bpf/src/lib.rs: reattach_fresh_as",
+        "antitamper-bpf/src/lib.rs: reattach_fresh_fexit",
+        "antitamper-bpf/src/lib.rs: reattach_fresh_fentry",
+    ] {
+        assert!(seen.iter().any(|s| s == must), "{must} not found: {seen:?}");
+    }
+    assert!(
+        bad.is_empty(),
+        "a previous start's pins retired before the new program is attached (a gap), or \
+         the new one pinned before they go:\n{}",
+        bad.join("\n")
+    );
+}
+
+/// The order rule, failing on planted violations and quiet on the order.
+#[test]
+fn the_reattach_order_rule_catches_planted_violations() {
+    for planted in [
+        // the old pins first: a gap until the attach
+        "fn r(ebpf: &mut Ebpf) -> Result<()> {\n    purge_stale_pin(&link_path);\n    purge_stale_pin(&prog_path);\n    let id = prog.attach()?;\n    held::pin_prog(prog.fd()?, &prog_path)?;\n    Ok(())\n}",
+        // pinned before the old pins go
+        "fn r(ebpf: &mut Ebpf) -> Result<()> {\n    let id = prog.attach()?;\n    held::pin_prog(prog.fd()?, &prog_path)?;\n    purge_stale_pin(&link_path);\n    Ok(())\n}",
+    ] {
+        assert_eq!(
+            reattach_orders(planted),
+            vec![("r".to_string(), false)],
+            "not caught: {planted}"
+        );
+    }
+    let quiet = "fn r(ebpf: &mut Ebpf) -> Result<()> {\n    let id = prog.attach()?;\n    purge_stale_pin(&link_path);\n    purge_stale_pin(&prog_path);\n    held::pin_prog(prog.fd()?, &prog_path)?;\n    Ok(())\n}\nfn other() { purge_stale_pin(&p); }";
+    assert_eq!(reattach_orders(quiet), vec![("r".to_string(), true)]);
+}

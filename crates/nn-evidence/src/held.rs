@@ -244,6 +244,12 @@ pub const DEGRADATION_KINDS: &[&str] = &[
     // the pins of the agent's kernel objects
     "bpf_pin_vanished",
     "foreign_pin",
+    // lot 2.4b: a handover directory a start did not take (its manifest
+    // missing, invalid or not verified, its new root not fresh, its
+    // adoption failed): foreign pins left on the host until the
+    // installer's window removes them; the next start that no longer
+    // finds it ends the hold
+    "upgrade_handover_leftover",
     // the guarded sysctls: a harmful value set, restored or not
     "sysctl_restored",
     "sysctl_not_restored",
