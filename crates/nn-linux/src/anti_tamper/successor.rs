@@ -614,7 +614,10 @@ mod tests {
             ),
         ] {
             let e = judge(ROLE_AGENT, path, installed, stat(f)).unwrap_err();
-            assert!(e.contains(why), "{path:?}: the refusal does not say {why:?}");
+            assert!(
+                e.contains(why),
+                "{path:?}: the refusal does not say {why:?}"
+            );
         }
         let missing = |p: &Path| {
             if p == installed {
