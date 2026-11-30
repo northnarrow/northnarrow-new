@@ -634,4 +634,9 @@ fn the_proof_tap_is_fed_only_by_this_start_s_own_ring_pump() {
     let run = d.find("pub fn run_handover(").unwrap();
     let arm = d.find("PROOF_TAP.arm(").unwrap();
     assert!(run < arm && d[run..arm].contains("reap(&mut child"));
+    let end = arm + d[arm..].find("outcome\n").expect("the run's outcome");
+    assert!(
+        d[arm..end].contains("expected.2.store(true"),
+        "the run's expectation is marked tapped"
+    );
 }

@@ -831,6 +831,37 @@ mod tests {
         );
     }
 
+    /// Named test (lot 2.4b, lab round r10: under a `bpf()` flood the
+    /// tamper queue dropped every probe's refusal before the event loop):
+    /// the refusal read at this start's own denials' ring pump (the
+    /// process's proof tap) is the proof too — for an expectation the
+    /// handover self-test armed there (`tapped`), carried by `also`; never
+    /// for one it did not.
+    #[test]
+    fn a_handover_refusal_read_at_the_ring_pump_is_the_proof() {
+        let sig = SELFTEST_SIGNAL as u64;
+        let tap = &nn_linux::anti_tamper::handover::PROOF_TAP;
+        let expected = ExpectedDenial::default();
+        expected.arm_handover(4545, 77, 1_000, 2_000);
+        tap.open();
+        tap.observe(&denial(4545, sig, 77, 1_500));
+        tap.arm(4545, sig, 77, 1_000, 2_000);
+        assert!(tap.seen());
+        assert!(
+            !expected.handover_refusal_seen(),
+            "an expectation the run did not arm at the tap"
+        );
+        // what `run_handover` does once it armed the tap
+        expected.2.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(expected.handover_refusal_seen());
+        let shared = ExpectedDenial::default();
+        assert!(!shared.handover_refusal_seen());
+        shared.also(&expected);
+        assert!(shared.handover_refusal_seen(), "carried by also");
+        assert!(handover_proof(30, &[], &SelfTestOutcome::Denied, &shared).is_ok());
+        tap.close();
+    }
+
     /// Named test (lot 2.4b, requirement 5): the handover's proof needs
     /// the handover self-test's refusal READ from this start's own ring —
     /// the child's exit status alone is none; an inconclusive or delivered
