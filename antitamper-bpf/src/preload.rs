@@ -37,7 +37,11 @@ pub fn read_list(path: &Path) -> std::io::Result<Vec<u8>> {
 /// read through the walked descriptor (the same inode). `NotFound` when
 /// there is none.
 fn read_judged(root: &Path, path: &str, max: u64) -> std::io::Result<Vec<u8>> {
-    let w = walk_asked(root, path).map_err(|e| {
+    read_judged_with(root, path, max, &mut Mounts::read()?)
+}
+
+fn read_judged_with(root: &Path, path: &str, max: u64, m: &mut Mounts) -> std::io::Result<Vec<u8>> {
+    let w = walk_asked_with(root, path, m).map_err(|e| {
         if absent(&e) {
             std::io::Error::from(std::io::ErrorKind::NotFound)
         } else {
@@ -67,17 +71,52 @@ fn read_judged(root: &Path, path: &str, max: u64) -> std::io::Result<Vec<u8>> {
 }
 
 /// The re-check of #582 (N3): the names a preload list holds, as the
-/// loader splits it (white space and `:`; `#` starts a comment to the end
-/// of its line).
+/// loader splits it ([`preload_names_raw`]), each as text (a byte that is
+/// not UTF-8 replaced: the judges that need the exact bytes use
+/// [`preload_names_raw`]).
 pub fn preload_names(text: &[u8]) -> Vec<String> {
-    let text = String::from_utf8_lossy(text);
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let line = line.split('#').next().unwrap_or("");
-        for n in line.split(|c: char| c.is_ascii_whitespace() || c == ':') {
-            if !n.is_empty() && !out.iter().any(|o| o == n) {
-                out.push(n.to_string());
+    preload_names_raw(text)
+        .iter()
+        .map(|n| String::from_utf8_lossy(n).into_owned())
+        .collect()
+}
+
+/// Lot 2.7 (the review of #666): the names of a preload list byte for
+/// byte as glibc's `rtld` splits them: `#` turns the rest of its line into
+/// blanks; the names are separated by exactly `' '`, `'\t'`, `'\n'` and
+/// `':'` (a form feed, a carriage return, a byte that is not UTF-8 is part
+/// of a name); the list is read as a C string up to its first NUL, except
+/// its last name when the list does not end with a separator — that one is
+/// read on its own, up to its own first NUL.
+pub fn preload_names_raw(text: &[u8]) -> Vec<Vec<u8>> {
+    let mut f = text.to_vec();
+    let mut i = 0;
+    while i < f.len() {
+        if f[i] == b'#' {
+            while i < f.len() && f[i] != b'\n' {
+                f[i] = b' ';
+                i += 1;
             }
+        } else {
+            i += 1;
+        }
+    }
+    let sep = |b: &u8| matches!(*b, b' ' | b'\t' | b'\n' | b':');
+    let cut = |s: &[u8]| s[..s.iter().position(|&b| b == 0).unwrap_or(s.len())].to_vec();
+    let (main, last): (&[u8], Option<&[u8]>) = match f.last() {
+        None => return Vec::new(),
+        Some(b) if sep(b) => (&f[..f.len() - 1], None),
+        Some(_) => {
+            let p = f.iter().rposition(sep).map_or(0, |i| i + 1);
+            (&f[..p.saturating_sub(1)], Some(&f[p..]))
+        }
+    };
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let main = cut(main);
+    let names = main.split(sep).map(<[u8]>::to_vec).chain(last.map(cut));
+    for n in names {
+        if !n.is_empty() && !out.contains(&n) {
+            out.push(n);
         }
     }
     out
@@ -112,25 +151,51 @@ pub fn candidates(name: &str) -> Vec<String> {
 /// — any package's install runs one — makes loadable. Each path absolute
 /// as on the host (`root` is where they are read: `/`, or a test's tree).
 pub fn candidates_in(root: &Path, name: &str) -> Vec<String> {
+    match Mounts::read() {
+        Ok(mut m) => candidates_with(root, name, &mut m).0,
+        Err(_) => fixed_candidates(name),
+    }
+}
+
+/// [`candidates_in`] with the mount table of the judgment, and what could
+/// not be read (the cache, a configuration file or directory): the review
+/// of #666 — a cache or a configuration the judge cannot read is no
+/// "nothing there", it is what it could not judge.
+fn candidates_with(root: &Path, name: &str, m: &mut Mounts) -> (Vec<String>, Vec<String>) {
     let mut out = fixed_candidates(name);
+    let mut unread = Vec::new();
     if !name.contains('/') {
-        out.extend(
-            cache_in(root)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|(k, _)| k == name)
-                .map(|(_, v)| v),
-        );
-        out.extend(
-            conf_in(root)
-                .dirs
-                .iter()
-                .map(|d| format!("{}/{name}", d.trim_end_matches('/'))),
-        );
+        match cache_with(root, m) {
+            Ok(c) => out.extend(c.into_iter().filter(|(k, _)| k == name).map(|(_, v)| v)),
+            Err(e) => unread.push(format!("{LD_CACHE}: {e}")),
+        }
+        let conf = conf_with(root, m);
+        unread.extend(conf.unread);
+        out.extend(conf.dirs.iter().flat_map(|d| searched_in(d, name)));
     }
     let mut seen = std::collections::BTreeSet::new();
     out.retain(|p| seen.insert(p.clone()));
-    out
+    (out, unread)
+}
+
+/// Lot 2.7 (the review of #666): the `glibc-hwcaps` subdirectories glibc
+/// (2.33 and later) searches in each directory before the directory
+/// itself, the highest x86-64 level first.
+pub const HWCAPS_SUBDIRS: &[&str] = &[
+    "glibc-hwcaps/x86-64-v4",
+    "glibc-hwcaps/x86-64-v3",
+    "glibc-hwcaps/x86-64-v2",
+];
+
+/// The paths the loader tries for `name` in directory `dir`, in its order:
+/// each [`HWCAPS_SUBDIRS`], then `dir` itself.
+fn searched_in(dir: &str, name: &str) -> Vec<String> {
+    let dir = dir.trim_end_matches('/');
+    HWCAPS_SUBDIRS
+        .iter()
+        .map(|h| format!("{dir}/{h}/{name}"))
+        .chain(std::iter::once(format!("{dir}/{name}")))
+        .collect()
 }
 
 /// [`candidates_in`]'s paths that no file of the host decides: the name,
@@ -173,7 +238,10 @@ fn fixed_candidates(name: &str) -> Vec<String> {
             .collect();
     }
     if !name.contains('/') {
-        out = SEARCH_DIRS.iter().map(|d| format!("{d}/{name}")).collect();
+        out = SEARCH_DIRS
+            .iter()
+            .flat_map(|d| searched_in(d, name))
+            .collect();
     }
     out.dedup();
     out
@@ -198,6 +266,8 @@ pub const CONF_DEPTH_MAX: usize = 4;
 
 /// The cache's format since glibc 2.32 (alone, or after the old one).
 const CACHE_MAGIC: &[u8] = b"glibc-ld.so.cache1.1";
+/// The old format's magic (`CACHEMAGIC`, without its NUL).
+const OLD_CACHE_MAGIC: &[u8] = b"ld.so-1.7.0";
 const CACHE_HEADER: usize = 48;
 const CACHE_ENTRY: usize = 24;
 /// An entry's flags the x86-64 loader accepts: an ELF library for glibc
@@ -211,10 +281,29 @@ const FLAGS_X8664: u32 = 0x0303;
 /// offsets from its own header. `Err` when the bytes hold no cache of that
 /// format, or one cut short.
 pub fn cache_entries(b: &[u8]) -> Result<Vec<(String, String)>, String> {
-    let at = b
-        .windows(CACHE_MAGIC.len())
-        .position(|w| w == CACHE_MAGIC)
-        .ok_or("no cache of the format glibc reads")?;
+    // the review of #666: where glibc's `_dl_load_cache_lookup` takes the
+    // new header — at 0, or right after the old format's entries (16 bytes
+    // of header, 12 per entry, aligned to 8) — never the first bytes that
+    // look like one (a decoy in the old entries)
+    let at = if b.starts_with(CACHE_MAGIC) {
+        0
+    } else if b.starts_with(OLD_CACHE_MAGIC) {
+        let n = b
+            .get(12..16)
+            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize)
+            .ok_or("cut short")?;
+        let at = n
+            .checked_mul(12)
+            .and_then(|e| e.checked_add(16 + 7))
+            .map(|e| e & !7)
+            .ok_or("cut short")?;
+        if b.get(at..at + CACHE_MAGIC.len()) != Some(CACHE_MAGIC) {
+            return Err("an old-format cache with no entry of the format glibc reads".into());
+        }
+        at
+    } else {
+        return Err("no cache of the format glibc reads".into());
+    };
     let h = &b[at..];
     let word = |o: usize| {
         h.get(o..o + 4)
@@ -251,9 +340,16 @@ pub fn cache_entries(b: &[u8]) -> Result<Vec<(String, String)>, String> {
 
 /// Lot 2.7: [`cache_entries`] of the cache below `root`: `Ok(empty)`
 /// when there is none (the loader then searches the default directories
-/// only), `Err` when it cannot be read as one.
+/// only), `Err` when it cannot be read as one — larger than
+/// [`LD_CACHE_MAX`] (the loader maps it whole), on a file system not
+/// asked, not a cache of the format glibc reads: what the loader takes from
+/// it is then not known (the review of #666: never "no cache").
 pub fn cache_in(root: &Path) -> Result<Vec<(String, String)>, String> {
-    match read_judged(root, LD_CACHE, LD_CACHE_MAX) {
+    cache_with(root, &mut Mounts::read().map_err(|e| e.to_string())?)
+}
+
+fn cache_with(root: &Path, m: &mut Mounts) -> Result<Vec<(String, String)>, String> {
+    match read_judged_with(root, LD_CACHE, LD_CACHE_MAX, m) {
         Ok(b) => cache_entries(&b),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e.to_string()),
@@ -282,29 +378,32 @@ pub struct Conf {
 /// [`CONF_FILES_MAX`] files, [`CONF_DEPTH_MAX`] levels, each file
 /// [`LD_CONF_MAX`] bytes, a regular file only (never a FIFO waited on).
 pub fn conf_in(root: &Path) -> Conf {
+    match Mounts::read() {
+        Ok(mut m) => conf_with(root, &mut m),
+        Err(e) => Conf {
+            unread: vec![format!("this process's mount table was not read ({e})")],
+            ..Conf::default()
+        },
+    }
+}
+
+fn conf_with(root: &Path, m: &mut Mounts) -> Conf {
     let mut c = Conf::default();
-    conf_file(root, LD_CONF, 0, &mut c);
+    conf_file(root, LD_CONF, 0, &mut c, m);
     c
 }
 
-/// `p` with its `.` and `..` components resolved by their text (an
-/// include's `../ld.so.conf` is that file, read once).
-fn lexical(p: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    for c in p.split('/') {
-        match c {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            c => parts.push(c),
+fn conf_file(root: &Path, file: &str, depth: usize, c: &mut Conf, m: &mut Mounts) {
+    // the review of #666: a `..` taken after the links before it, as the
+    // kernel takes it (an include's `../ld.so.conf` is that file, read once)
+    let file = &match dots_resolved(root, file, m) {
+        Ok(f) => f,
+        Err(e) if absent(&e) => return,
+        Err(e) => {
+            c.unread.push(format!("{file}: {e}"));
+            return;
         }
-    }
-    format!("/{}", parts.join("/"))
-}
-
-fn conf_file(root: &Path, file: &str, depth: usize, c: &mut Conf) {
-    let file = &lexical(file);
+    };
     if c.files.iter().any(|f| f == file) {
         return;
     }
@@ -312,7 +411,7 @@ fn conf_file(root: &Path, file: &str, depth: usize, c: &mut Conf) {
         c.unread.push(format!("{file}: past the bounds followed"));
         return;
     }
-    let text = match read_judged(root, file, LD_CONF_MAX) {
+    let text = match read_judged_with(root, file, LD_CONF_MAX, m) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
         Err(e) => {
@@ -337,8 +436,8 @@ fn conf_file(root: &Path, file: &str, depth: usize, c: &mut Conf) {
                     } else {
                         format!("{}/{pat}", here.trim_end_matches('/'))
                     };
-                    for f in glob_last(root, &pat) {
-                        conf_file(root, &f, depth + 1, c);
+                    for f in glob_last(root, &pat, &mut c.unread, m) {
+                        conf_file(root, &f, depth + 1, c, m);
                     }
                 }
             }
@@ -358,25 +457,50 @@ fn conf_file(root: &Path, file: &str, depth: usize, c: &mut Conf) {
     }
 }
 
+/// The most names of one directory read by a judge (far above any
+/// `ld.so.conf.d` or drop-in directory).
+pub const DIR_NAMES_MAX: usize = 1 << 16;
+
 /// The files below `root` a pattern names whose wildcards (`*`, `?`) are
 /// in its last component, sorted (as `glob(3)` returns them); a pattern
-/// without one names itself.
-fn glob_last(root: &Path, pat: &str) -> Vec<String> {
+/// without one names itself. The review of #666 (P1-1): the directory is
+/// listed through the judged walk ([`list_walked`]) — one on a file system
+/// not asked (a FUSE daemon that never answers, an automount) is never
+/// listed: it goes to `unread`, as a directory that cannot be listed, a
+/// matching name that is not UTF-8 and matches past [`CONF_FILES_MAX`].
+fn glob_last(root: &Path, pat: &str, unread: &mut Vec<String>, m: &mut Mounts) -> Vec<String> {
     let (dir, last) = pat.rsplit_once('/').unwrap_or(("", pat));
     if !last.contains(['*', '?']) {
         return vec![pat.to_string()];
     }
-    let Ok(rd) = std::fs::read_dir(root.join(dir.trim_start_matches('/'))) else {
-        return Vec::new();
+    let listed = if dir.is_empty() { "/" } else { dir };
+    let names = match list_walked_with(root, listed, DIR_NAMES_MAX, m) {
+        Ok((_, n)) => n,
+        Err(e) if absent(&e) => return Vec::new(),
+        Err(e) => {
+            unread.push(format!("{listed}: {e}"));
+            return Vec::new();
+        }
     };
-    let mut out: Vec<String> = rd
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| !n.starts_with('.') && wild_match(last.as_bytes(), n.as_bytes()))
-        .take(CONF_FILES_MAX)
-        .map(|n| format!("{dir}/{n}"))
-        .collect();
+    if names.len() >= DIR_NAMES_MAX {
+        unread.push(format!("{listed}: more than {DIR_NAMES_MAX} names"));
+    }
+    let mut out: Vec<String> = Vec::new();
+    for n in names {
+        let b = n.as_encoded_bytes();
+        if b.starts_with(b".") || !wild_match(last.as_bytes(), b) {
+            continue;
+        }
+        match n.into_string() {
+            Ok(n) => out.push(format!("{dir}/{n}")),
+            Err(n) => unread.push(format!("{dir}/{}: a name that is not UTF-8", n.display())),
+        }
+    }
     out.sort();
+    if out.len() > CONF_FILES_MAX {
+        unread.push(format!("{pat}: more than {CONF_FILES_MAX} files"));
+        out.truncate(CONF_FILES_MAX);
+    }
     out
 }
 
@@ -455,12 +579,33 @@ fn judge_in_with(root: &Path, list: &Path, mounts: &mut Mounts) -> Verdict {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Verdict::Absent,
         Err(e) => return Verdict::Unjudged(e.to_string()),
     };
-    let names = preload_names(&text);
+    let names = preload_names_raw(&text);
     let mut found: Vec<String> = Vec::new();
     let mut unseen: Vec<(String, std::io::ErrorKind)> = Vec::new();
     let mut not_asked: Vec<String> = Vec::new();
     for n in &names {
-        for c in candidates_in(root, n) {
+        // the review of #666 (P2-6): what the loader takes from a name the
+        // judge cannot resolve to one path is not judged, never inert
+        let Ok(n) = std::str::from_utf8(n) else {
+            not_asked.push(format!(
+                "{}: a name that is not UTF-8",
+                String::from_utf8_lossy(n)
+            ));
+            continue;
+        };
+        if n.contains("$ORIGIN") || n.contains("${ORIGIN}") {
+            not_asked.push(format!(
+                "{n}: $ORIGIN is the directory of each program that starts"
+            ));
+            continue;
+        }
+        let (cands, unread) = candidates_with(root, n, mounts);
+        for u in unread {
+            if !not_asked.contains(&u) {
+                not_asked.push(u);
+            }
+        }
+        for c in cands {
             let c = if c.starts_with('/') {
                 c
             } else {
@@ -481,7 +626,8 @@ fn judge_in_with(root: &Path, list: &Path, mounts: &mut Mounts) -> Verdict {
         Verdict::Loads(found)
     } else if !not_asked.is_empty() {
         Verdict::Unjudged(format!(
-            "{}: on a file system that is not asked (FUSE, network, automount): not judged",
+            "{}: not judged (a file system that is not asked — FUSE, network, automount — \
+             or what the loader reads that could not be read)",
             not_asked.join(", ")
         ))
     } else if !unseen.is_empty() {
@@ -601,6 +747,16 @@ fn walk_asked_with(
     path: &str,
     mounts: &mut Mounts,
 ) -> std::io::Result<kernel_roots::Walked> {
+    let path = dots_resolved(root, path, mounts)?;
+    walk_plain(root, &path, mounts)
+}
+
+/// [`walk_asked_with`] of a path with no `..`.
+fn walk_plain(
+    root: &Path,
+    path: &str,
+    mounts: &mut Mounts,
+) -> std::io::Result<kernel_roots::Walked> {
     let r = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
@@ -608,10 +764,207 @@ fn walk_asked_with(
     kernel_roots::walk_judged(
         &r,
         root,
-        Path::new(lexical(path).trim_start_matches('/')),
+        Path::new(path.trim_start_matches('/')),
         true,
         &mut |c: &Cached| mounts.asked(c.mnt_id),
     )
+}
+
+/// The review of #666 (P2-1): `path` (absolute, as on the host) with each
+/// `..` taken where the kernel and the loader take it — after the
+/// symbolic links before it: the directory walked to so far (links
+/// followed, judged) is where its parent is taken, never its text
+/// (`/lib/../x.so` with `/lib -> usr/lib` is `/usr/x.so`). `.` and empty
+/// names dropped.
+fn dots_resolved(root: &Path, path: &str, mounts: &mut Mounts) -> std::io::Result<String> {
+    // the directory reached so far, as on the host ("" is `/`)
+    let mut done = String::new();
+    let mut pending: Vec<&str> = Vec::new();
+    for c in path.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                if !pending.is_empty() {
+                    let at = format!("{done}/{}", pending.join("/"));
+                    pending.clear();
+                    let w = walk_plain(root, &at, mounts)?;
+                    if w.cached.mode & libc::S_IFMT != libc::S_IFDIR {
+                        return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+                    }
+                    done = host_path(root, &w.path)?;
+                }
+                done.truncate(done.rfind('/').unwrap_or(0));
+            }
+            c => pending.push(c),
+        }
+    }
+    Ok(if pending.is_empty() && done.is_empty() {
+        "/".into()
+    } else {
+        format!("{done}/{}", pending.join("/"))
+            .trim_end_matches('/')
+            .to_string()
+    })
+}
+
+/// The path a walk below `root` reached (`walked`: `root` joined with
+/// what it walked), as on the host ("" for `/`); `Err` for a walk an
+/// absolute link took out of a test's tree.
+fn host_path(root: &Path, walked: &Path) -> std::io::Result<String> {
+    let rel = walked
+        .strip_prefix(root)
+        .map_err(|_| std::io::Error::other("a link leads out of the judged tree"))?;
+    let rel = rel.to_string_lossy();
+    Ok(if rel.is_empty() {
+        String::new()
+    } else {
+        format!("/{}", rel.trim_end_matches('/'))
+    })
+}
+
+/// Lot 2.7 (the review of #666, P1-1): the names in directory `dir`
+/// below `root` (at most `max`, not `.` and `..`), the directory reached by
+/// [`walk_asked`] and listed through the walked descriptor — a directory on
+/// a file system not asked is never listed (`PermissionDenied`, no OS
+/// error) — and where the walk found it (as on the host).
+pub fn list_walked(
+    root: &Path,
+    dir: &str,
+    max: usize,
+) -> std::io::Result<(String, Vec<std::ffi::OsString>)> {
+    list_walked_with(root, dir, max, &mut Mounts::read()?)
+}
+
+fn list_walked_with(
+    root: &Path,
+    dir: &str,
+    max: usize,
+    m: &mut Mounts,
+) -> std::io::Result<(String, Vec<std::ffi::OsString>)> {
+    let w = walk_asked_with(root, dir, m)?;
+    if w.cached.mode & libc::S_IFMT != libc::S_IFDIR {
+        return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+    }
+    let at = host_path(root, &w.path).unwrap_or_else(|_| dir.to_string());
+    let f = kernel_roots::reopen_fd(
+        &w.file,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+    )?;
+    Ok((at, kernel_roots::dir_names_max(f, max)?))
+}
+
+/// Lot 2.7 (the review of #666, P1-1): what is at `path` below `root`,
+/// reached by [`walk_asked`] (symbolic links followed): `Ok(None)` when the
+/// walk ends at no entry; its error when it could not be walked (a file
+/// system not asked: `PermissionDenied` with no OS error).
+pub fn found_walked(root: &Path, path: &str) -> std::io::Result<Option<kernel_roots::Walked>> {
+    match walk_asked(root, path) {
+        Ok(w) => Ok(Some(w)),
+        Err(e) if absent(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Lot 2.7 (the review of #666, P1-1): whether `path` below `root` is a
+/// symbolic link itself (its last name not followed), its directory
+/// reached by [`walk_asked`].
+pub fn is_link_walked(root: &Path, path: &str) -> std::io::Result<bool> {
+    let mut m = Mounts::read()?;
+    let path = dots_resolved(root, path, &mut m)?;
+    let Some((dir, name)) = path.rsplit_once('/').filter(|(_, n)| !n.is_empty()) else {
+        return Ok(false);
+    };
+    let d = match walk_plain(root, if dir.is_empty() { "/" } else { dir }, &mut m) {
+        Ok(d) => d,
+        Err(e) if absent(&e) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    match kernel_roots::walk_judged(
+        &d.file,
+        &d.path,
+        Path::new(name),
+        false,
+        &mut |c: &Cached| m.asked(c.mnt_id),
+    ) {
+        Ok(_) => Ok(false),
+        Err(e) if absent(&e) => Ok(false),
+        // the walk's own refusal of the link it may not follow
+        Err(e) if e.raw_os_error().is_none() && e.kind() == std::io::ErrorKind::InvalidInput => {
+            Ok(true)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// What [`config_walked`]'s [`crate::config_read::Config::Unjudgeable`]
+/// starts with for a file on a file system not asked.
+pub const NOT_ASKED: &str = "on a file system the judge does not ask (FUSE, network, automount)";
+
+/// Lot 2.7 (the review of #666, P1-1): a configuration file systemd reads
+/// (a drop-in, `system.conf`, an `EnvironmentFile=`) read as
+/// [`crate::config_read::read_config`] reads it — bytes, bounded, a regular
+/// file only, `/dev/null` empty — but reached by [`walk_asked`]: one on a
+/// file system not asked (a FUSE daemon that never answers) is never asked,
+/// it is [`crate::config_read::Config::Unjudgeable`].
+pub fn config_walked(path: &Path) -> crate::config_read::Config {
+    use crate::config_read::{Config, MAX_CONFIG_BYTES};
+    let Some(p) = path.to_str() else {
+        return Config::Unjudgeable(
+            "a path that is not UTF-8: what systemd reads there cannot be judged".into(),
+        );
+    };
+    let unjudgeable = |e: std::io::Error| {
+        Config::Unjudgeable(format!(
+            "it could not be read ({e}): what systemd reads there cannot be judged"
+        ))
+    };
+    let w = match walk_asked(Path::new("/"), p) {
+        Ok(w) => w,
+        Err(e)
+            if absent(&e)
+                || matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENAMETOOLONG))
+                || (e.raw_os_error().is_none() && e.kind() == std::io::ErrorKind::InvalidInput) =>
+        {
+            return Config::Absent;
+        }
+        Err(e) if refused(&e) => return Config::Unjudgeable(format!("{NOT_ASKED} ({e})")),
+        Err(e) => return unjudgeable(e),
+    };
+    match w.cached.mode & libc::S_IFMT {
+        libc::S_IFREG => {}
+        libc::S_IFCHR
+            if w.file
+                .metadata()
+                .is_ok_and(|m| m.rdev() == libc::makedev(1, 3)) =>
+        {
+            return Config::Text(String::new());
+        }
+        kind => {
+            let what = match kind {
+                libc::S_IFIFO => "a FIFO",
+                libc::S_IFSOCK => "a socket",
+                libc::S_IFCHR => "a character device",
+                libc::S_IFBLK => "a block device",
+                libc::S_IFDIR => "a directory",
+                _ => "not a regular file",
+            };
+            return Config::Unjudgeable(format!(
+                "{what}, not a regular file: what systemd reads from it cannot be judged"
+            ));
+        }
+    }
+    let f = match kernel_roots::reopen_fd(
+        &w.file,
+        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY,
+    ) {
+        Ok(f) => f,
+        Err(e) => return unjudgeable(e),
+    };
+    let mut bytes = Vec::new();
+    if let Err(e) = f.take(MAX_CONFIG_BYTES).read_to_end(&mut bytes) {
+        return unjudgeable(e);
+    }
+    Config::Text(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Lot 2.7: a file's identity as the loader would find it, without
@@ -637,15 +990,25 @@ pub enum FileId {
 /// loader opens it), reached by [`walk_asked`]: a file system that may not
 /// answer is not asked (`Unjudged`).
 pub fn file_id(root: &Path, path: &str) -> FileId {
-    let w = match walk_asked(root, path) {
-        Ok(w) => w,
-        Err(e) if absent(&e) => return FileId::Missing,
-        Err(e) => return FileId::Unjudged(e.to_string()),
-    };
-    if w.cached.mode & libc::S_IFMT != libc::S_IFREG {
-        return FileId::Unjudged("not a regular file".into());
+    match Mounts::read() {
+        Ok(mut m) => located(root, path, &mut m).0,
+        Err(e) => FileId::Unjudged(e.to_string()),
     }
-    match w.file.metadata() {
+}
+
+/// [`file_id`] with the judgment's mount table, and where the walk found
+/// the file (links followed, `..` taken after them; as on the host).
+fn located(root: &Path, path: &str, m: &mut Mounts) -> (FileId, Option<String>) {
+    let w = match walk_asked_with(root, path, m) {
+        Ok(w) => w,
+        Err(e) if absent(&e) => return (FileId::Missing, None),
+        Err(e) => return (FileId::Unjudged(format!("{path}: {e}")), None),
+    };
+    let at = host_path(root, &w.path).ok();
+    if w.cached.mode & libc::S_IFMT != libc::S_IFREG {
+        return (FileId::Unjudged(format!("{path}: not a regular file")), at);
+    }
+    let id = match w.file.metadata() {
         Ok(m) => FileId::File {
             dev: m.dev(),
             ino: m.ino(),
@@ -653,8 +1016,18 @@ pub fn file_id(root: &Path, path: &str) -> FileId {
             mtime_ns: i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec()),
             ctime_ns: i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec()),
         },
-        Err(e) => FileId::Unjudged(e.to_string()),
-    }
+        Err(e) => FileId::Unjudged(format!("{path}: {e}")),
+    };
+    (id, at)
+}
+
+/// The last change of what is at `path` below `root` (a file's or a
+/// directory's mtime, links followed), reached by the judged walk; `None`
+/// when nothing is there or it cannot be walked.
+fn mtime_walked(root: &Path, path: &str, m: &mut Mounts) -> Option<i128> {
+    let w = walk_asked_with(root, path, m).ok()?;
+    let md = w.file.metadata().ok()?;
+    Some(i128::from(md.mtime()) * 1_000_000_000 + i128::from(md.mtime_nsec()))
 }
 
 /// The release's program interpreter (`PT_INTERP`): opened by the kernel
@@ -669,6 +1042,26 @@ pub const PACKAGE_DBS: &[&str] = &[
     "/var/lib/rpm/rpmdb.sqlite",
     "/var/lib/rpm/Packages",
 ];
+
+/// Lot 2.7 (the review of #666, P2-4): what a package transaction writes,
+/// besides [`PACKAGE_DBS`], before or while it replaces files — dpkg's
+/// journal directory (a record per package's step, folded into `status`
+/// later), rpm's sqlite journal, dnf's history (written as a transaction
+/// starts): their last write tells when the last transaction ran.
+pub const PACKAGE_JOURNALS: &[&str] = &[
+    "/var/lib/dpkg/updates",
+    "/var/lib/rpm/rpmdb.sqlite-wal",
+    "/var/lib/dnf/history.sqlite",
+    "/var/lib/dnf/history.sqlite-wal",
+];
+
+/// Lot 2.7 (the review of #666, P2-4): a file a package transaction
+/// replaced is changed before the transaction's last write to its
+/// database; this much later still counts (a clock's step).
+pub const TRANSACTION_SLACK_NS: i128 = 5_000_000_000;
+/// … and while a transaction wrote this recently, a replaced file is not
+/// judged yet (the transaction may not have written its record of it).
+pub const TRANSACTION_SETTLE_NS: i128 = 120_000_000_000;
 
 /// Lot 2.7: what the dynamic loader gives a start of our binaries
 /// before their `main`, read without reading a library's contents.
@@ -689,20 +1082,36 @@ pub struct LoaderInputs {
     pub package_dbs: BTreeMap<String, FileId>,
     /// What could not be read: the cache, a configuration file.
     pub unread: Vec<String>,
+    /// The review of #666 (P2-3): the libraries of [`Self::resolved`]
+    /// with no entry in the cache — resolved by the default directories'
+    /// search, in its order (each directory's `glibc-hwcaps` first).
+    pub searched: std::collections::BTreeSet<String>,
 }
 
 /// Lot 2.7: [`LoaderInputs`] below `root` (`/`, or a test's tree).
 pub fn loader_inputs_in(root: &Path) -> LoaderInputs {
+    match Mounts::read() {
+        Ok(mut m) => loader_inputs_with(root, &mut m),
+        Err(e) => LoaderInputs {
+            unread: vec![format!("this process's mount table was not read ({e})")],
+            ..LoaderInputs::default()
+        },
+    }
+}
+
+fn loader_inputs_with(root: &Path, m: &mut Mounts) -> LoaderInputs {
     let mut li = LoaderInputs::default();
-    let cache = cache_in(root).unwrap_or_else(|e| {
+    let cache = cache_with(root, m).unwrap_or_else(|e| {
         li.unread.push(format!("{LD_CACHE}: {e}"));
         Vec::new()
     });
-    li.config.insert(LD_CACHE.into(), file_id(root, LD_CACHE));
-    let conf = conf_in(root);
-    li.config.insert(LD_CONF.into(), file_id(root, LD_CONF));
+    li.config
+        .insert(LD_CACHE.into(), located(root, LD_CACHE, m).0);
+    let conf = conf_with(root, m);
+    li.config
+        .insert(LD_CONF.into(), located(root, LD_CONF, m).0);
     for f in &conf.files {
-        li.config.insert(f.clone(), file_id(root, f));
+        li.config.insert(f.clone(), located(root, f, m).0);
     }
     li.unread.extend(conf.unread);
     li.conf_dirs = conf.dirs;
@@ -716,22 +1125,24 @@ pub fn loader_inputs_in(root: &Path) -> LoaderInputs {
             .map(|(_, v)| v.clone())
             .collect();
         if paths.is_empty() {
+            li.searched.insert((*name).to_string());
             paths = SEARCH_DIRS
                 .iter()
-                .map(|d| format!("{d}/{name}"))
-                .filter(|p| file_id(root, p) != FileId::Missing)
+                .flat_map(|d| searched_in(d, name))
+                .filter(|p| located(root, p, m).0 != FileId::Missing)
                 .collect();
         }
         let mut seen = std::collections::BTreeSet::new();
         paths.retain(|p| seen.insert(p.clone()));
         for p in &paths {
-            li.libs.insert(p.clone(), file_id(root, p));
+            li.libs.insert(p.clone(), located(root, p, m).0);
         }
         li.resolved.insert((*name).to_string(), paths);
     }
-    li.libs.insert(INTERP.into(), file_id(root, INTERP));
+    li.libs.insert(INTERP.into(), located(root, INTERP, m).0);
     for db in PACKAGE_DBS {
-        li.package_dbs.insert((*db).to_string(), file_id(root, db));
+        li.package_dbs
+            .insert((*db).to_string(), located(root, db, m).0);
     }
     li
 }
@@ -755,6 +1166,10 @@ pub enum LoaderChange {
     Replaced { path: String, packaged: bool },
     /// The cache or a configuration file changed, appeared or went.
     Config { path: String },
+    /// The review of #666: what the next start loads could not be judged
+    /// — the cache or a configuration the loader reads could not be read,
+    /// or is on a file system not asked: in words.
+    Unjudged { what: String },
 }
 
 impl LoaderChange {
@@ -766,6 +1181,20 @@ impl LoaderChange {
             LoaderChange::Resolves { .. } | LoaderChange::NewDir { .. } => true,
             LoaderChange::Replaced { packaged, .. } => !packaged,
             LoaderChange::Config { .. } => false,
+            LoaderChange::Unjudged { .. } => true,
+        }
+    }
+
+    /// The review of #666 (P2-4): this difference as it reads when no
+    /// package transaction accounts for it — what a line raised for it
+    /// says, whether a package database was written since or not.
+    pub fn unexcused(&self) -> LoaderChange {
+        match self {
+            LoaderChange::Replaced { path, .. } => LoaderChange::Replaced {
+                path: path.clone(),
+                packaged: false,
+            },
+            other => other.clone(),
         }
     }
 
@@ -802,6 +1231,10 @@ impl LoaderChange {
             LoaderChange::Config { path } => {
                 format!("the loader's configuration changed: {path}")
             }
+            LoaderChange::Unjudged { what } => format!(
+                "what the next start of our binaries loads could not be judged \
+                 (unverifiable): {what}"
+            ),
         }
     }
 }
@@ -967,18 +1400,30 @@ fn elf64_x86(root: &Path, path: &str) -> bool {
 /// binary's own file (`exe`) aside:
 /// - a file it maps replaced at its path (another inode there now, or
 ///   unlinked and another put in its place): [`LoaderChange::Replaced`];
-/// - a library of the release's names it maps that the loader now resolves
-///   (the cache, then the default directories) to a file it does not map —
-///   the cache rewritten, a link retargeted, or nothing found any more:
+/// - a library of the release's names it maps, or its interpreter's
+///   `PT_INTERP` link ([`INTERP`], followed: the review of #666, P2-5), that
+///   the loader now finds at another place (the cache, then the default
+///   directories and their `glibc-hwcaps`: the review of #666, P2-3) — the
+///   cache rewritten, a link retargeted, or nothing found any more:
 ///   [`LoaderChange::Resolves`];
-/// - a directory `ldconfig`'s configuration names holding a 64-bit x86-64
-///   library of such a name that it does not map: the next `ldconfig` may
-///   make it the one loaded ([`LoaderChange::NewDir`]).
+/// - a directory `ldconfig`'s configuration names (or one of its
+///   `glibc-hwcaps` the CPU reaches) holding a 64-bit x86-64 library of such
+///   a name that it does not map: the next `ldconfig` may make it the one
+///   loaded ([`LoaderChange::NewDir`]);
+/// - what could not be read — the cache, a configuration file or
+///   directory, a file system not asked: [`LoaderChange::Unjudged`] (the
+///   review of #666: never "nothing there").
 ///
-/// Nothing when a package database ([`PACKAGE_DBS`]) changed after
-/// `started` (the process's start, wall clock): a package's upgrade
-/// replaces libraries at their paths, and the next start is then judged by
-/// that start's own check. A record only: it never stops a start.
+/// The review of #666 (P2-4): a replaced file is excused
+/// (`packaged: true`) when a package transaction accounts for it — a
+/// package database or journal ([`PACKAGE_DBS`], [`PACKAGE_JOURNALS`])
+/// written after `started` (the process's start, wall clock) and after the
+/// file was changed ([`TRANSACTION_SLACK_NS`] later still counts), or
+/// written less than [`TRANSACTION_SETTLE_NS`] before `now` (a transaction
+/// still running). A file replaced after the last transaction is judged,
+/// however many transactions ran since the start. Every path is walked
+/// with the judgment's one mount table, nothing asked of a file system not
+/// asked. A record only: it never stops a start.
 pub fn next_start_differs(
     root: &Path,
     maps: &str,
@@ -986,19 +1431,51 @@ pub fn next_start_differs(
     started: std::time::SystemTime,
     cpu_level: u8,
 ) -> Vec<LoaderChange> {
-    let after_start = |id: &FileId| match id {
-        FileId::File { mtime_ns, .. } => {
-            let start_ns = started
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as i128)
-                .unwrap_or(0);
-            *mtime_ns > start_ns
+    next_start_differs_at(
+        root,
+        maps,
+        exe,
+        started,
+        cpu_level,
+        std::time::SystemTime::now(),
+    )
+}
+
+fn wall_ns(t: std::time::SystemTime) -> i128 {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0)
+}
+
+/// [`next_start_differs`] at wall clock `now`.
+pub fn next_start_differs_at(
+    root: &Path,
+    maps: &str,
+    exe: &str,
+    started: std::time::SystemTime,
+    cpu_level: u8,
+    now: std::time::SystemTime,
+) -> Vec<LoaderChange> {
+    let mut m = match Mounts::read() {
+        Ok(m) => m,
+        Err(e) => {
+            return vec![LoaderChange::Unjudged {
+                what: format!("this process's mount table was not read ({e})"),
+            }];
         }
-        _ => false,
     };
-    if PACKAGE_DBS.iter().any(|db| after_start(&file_id(root, db))) {
-        return Vec::new();
-    }
+    let (start_ns, now_ns) = (wall_ns(started), wall_ns(now));
+    let last_transaction = PACKAGE_DBS
+        .iter()
+        .chain(PACKAGE_JOURNALS)
+        .filter_map(|p| mtime_walked(root, p, &mut m))
+        .max();
+    let excused = |ctime_ns: i128| {
+        last_transaction.is_some_and(|t| {
+            (t > start_ns && ctime_ns <= t + TRANSACTION_SLACK_NS)
+                || now_ns - t < TRANSACTION_SETTLE_NS
+        })
+    };
     let mapped: Vec<Mapping> = executable_mappings(maps)
         .into_iter()
         .filter(|m| m.path != exe)
@@ -1008,54 +1485,111 @@ pub fn next_start_differs(
         _ => false,
     };
     let mut out = Vec::new();
-    for m in &mapped {
+    for mp in &mapped {
         // unlinked since it was mapped: whatever file is there now is
         // another, whatever its inode number (a freed number is reused)
-        if let FileId::File { dev, ino, .. } = file_id(root, &m.path) {
-            if m.deleted || (dev, ino) != (m.dev, m.ino) {
+        if let FileId::File {
+            dev, ino, ctime_ns, ..
+        } = located(root, &mp.path, &mut m).0
+        {
+            if mp.deleted || (dev, ino) != (mp.dev, mp.ino) {
                 out.push(LoaderChange::Replaced {
-                    path: m.path.clone(),
-                    packaged: false,
+                    path: mp.path.clone(),
+                    packaged: excused(ctime_ns),
                 });
             }
         }
     }
-    let li = loader_inputs_in(root);
-    let conf = conf_in(root);
-    for name in crate::start_check::EXPECTED_LIBS {
-        if INTERP.ends_with(&format!("/{name}")) {
-            continue;
+    let li = loader_inputs_with(root, &mut m);
+    for u in &li.unread {
+        out.push(LoaderChange::Unjudged { what: u.clone() });
+    }
+    // a file the loader would take for `name` at `p`: the mapped one, or
+    // one at a mapped path (replaced there: [`LoaderChange::Replaced`]'s);
+    // else where it is
+    let mut elsewhere = |p: &str, ours: &[&Mapping], out: &mut Vec<LoaderChange>| {
+        let (id, at) = located(root, p, &mut m);
+        match id {
+            FileId::Unjudged(why) => {
+                out.push(LoaderChange::Unjudged { what: why });
+                None
+            }
+            FileId::Missing => Some(None),
+            id if is_mapped(&id) => None,
+            _ if at
+                .as_deref()
+                .is_some_and(|a| ours.iter().any(|o| o.path == a)) =>
+            {
+                None
+            }
+            _ => Some(Some(at.unwrap_or_else(|| p.to_string()))),
         }
+    };
+    for name in crate::start_check::EXPECTED_LIBS {
         let ours = mapped_as(&mapped, name);
         if ours.is_empty() {
             continue;
         }
-        // what the loader opens ([`loader_pick`]), else a default
-        // directory's
-        let all = li.resolved.get(*name).cloned().unwrap_or_default();
-        let loads: Vec<String> = loader_pick(&all, cpu_level)
-            .or(all.first())
-            .cloned()
-            .into_iter()
-            .collect();
-        if !loads.iter().any(|p| is_mapped(&file_id(root, p))) {
-            out.push(LoaderChange::Resolves {
-                lib: (*name).to_string(),
-                before: ours.iter().map(|m| m.path.clone()).collect(),
-                now: loads,
-            });
-        }
-        for dir in &conf.dirs {
-            let p = format!("{}/{name}", dir.trim_end_matches('/'));
-            let id = file_id(root, &p);
-            if matches!(id, FileId::File { .. }) && !is_mapped(&id) && elf64_x86(root, &p) {
-                out.push(LoaderChange::NewDir {
-                    dir: dir.clone(),
-                    libs: vec![(*name).to_string()],
+        let before: Vec<String> = ours.iter().map(|o| o.path.clone()).collect();
+        if INTERP.ends_with(&format!("/{name}")) {
+            // the review of #666 (P2-5): the kernel opens the interpreter
+            // by its `PT_INTERP` path, link followed
+            if let Some(now) = elsewhere(INTERP, &ours, &mut out) {
+                out.push(LoaderChange::Resolves {
+                    lib: (*name).to_string(),
+                    before,
+                    now: now.into_iter().collect(),
                 });
+            }
+            continue;
+        }
+        // what the loader opens: the cache's pick ([`loader_pick`]), or the
+        // default directories' first the CPU's level takes
+        let all = li.resolved.get(*name).cloned().unwrap_or_default();
+        let pick = if li.searched.contains(*name) {
+            all.iter()
+                .find(|p| hwcaps_level(p).is_none_or(|l| l <= cpu_level))
+        } else {
+            loader_pick(&all, cpu_level).or(all.first())
+        };
+        match pick {
+            None => out.push(LoaderChange::Resolves {
+                lib: (*name).to_string(),
+                before: before.clone(),
+                now: Vec::new(),
+            }),
+            Some(p) => {
+                if let Some(now) = elsewhere(p, &ours, &mut out) {
+                    out.push(LoaderChange::Resolves {
+                        lib: (*name).to_string(),
+                        before: before.clone(),
+                        now: now.into_iter().collect(),
+                    });
+                }
+            }
+        }
+        for dir in &li.conf_dirs {
+            for p in searched_in(dir, name) {
+                if hwcaps_level(&p).is_some_and(|l| l > cpu_level) {
+                    continue;
+                }
+                if matches!(elsewhere(&p, &ours, &mut out), Some(Some(_))) && elf64_x86(root, &p) {
+                    out.push(LoaderChange::NewDir {
+                        dir: dir.clone(),
+                        libs: vec![(*name).to_string()],
+                    });
+                }
             }
         }
     }
+    let mut seen = Vec::new();
+    out.retain(|c| {
+        let new = !seen.contains(c);
+        if new {
+            seen.push(c.clone());
+        }
+        new
+    });
     out
 }
 
@@ -1217,9 +1751,17 @@ mod tests {
         // the mini-hunt's variants: CRLF lines, `${LIB}`, a list that is a
         // symbolic link to one (followed, as the loader opens it), a name
         // that is a dangling link (nothing loads)
+        // the review of #666 (P2-6): glibc splits on ": \t\n" only — a CR
+        // is part of the name, the file named with it is what loads
+        let crlf = tree(&libs, Some(b"libnnlog.so\r\n"));
+        std::fs::write(
+            crlf.path().join("usr/lib/x86_64-linux-gnu/libnnlog.so\r"),
+            b"",
+        )
+        .unwrap();
         assert_eq!(
-            judge(&tree(&libs, Some(b"libnnlog.so\r\n"))),
-            Verdict::Loads(vec!["/usr/lib/x86_64-linux-gnu/libnnlog.so".to_string()])
+            judge(&crlf),
+            Verdict::Loads(vec!["/usr/lib/x86_64-linux-gnu/libnnlog.so\r".to_string()])
         );
         assert_eq!(
             judge(&tree(&libs, Some(b"/opt/v/${LIB}/libv.so\n"))),
@@ -1305,7 +1847,18 @@ mod tests {
                 && p.iter().all(|(c, k)| c.starts_with("/secret/") && *k == PermissionDenied)),
             "through $LIB: {by_lib:?}"
         );
-        assert_eq!(bare, unseen("/usr/lib64/libhook2.so"), "a bare name");
+        // the review of #666 (P2-3): and its glibc-hwcaps subdirectories,
+        // searched before it
+        assert_eq!(
+            bare,
+            Verdict::Unseen(
+                searched_in("/usr/lib64", "libhook2.so")
+                    .into_iter()
+                    .map(|p| (p, PermissionDenied))
+                    .collect()
+            ),
+            "a bare name"
+        );
         assert_eq!(linked, unseen("/opt/v/link.so"), "through a link");
         assert_eq!(
             also_found,
@@ -1667,7 +2220,26 @@ mod tests {
             b"/lib/x86_64-linux-gnu\n",
         );
         put(&d, "/var/lib/dpkg/status", b"Package: libc6\n");
+        // the review of #666: the last package transaction ran an hour
+        // before the start (a database written just now is a transaction
+        // that may still run)
+        aged(&d, "/var/lib/dpkg/status", -3600);
         d
+    }
+
+    /// The file at `path` in the tree last modified `secs` from now.
+    fn aged(d: &tempfile::TempDir, path: &str, secs: i64) {
+        let t = if secs < 0 {
+            std::time::SystemTime::now() - std::time::Duration::from_secs(secs.unsigned_abs())
+        } else {
+            std::time::SystemTime::now() + std::time::Duration::from_secs(secs as u64)
+        };
+        std::fs::File::options()
+            .write(true)
+            .open(d.path().join(path.trim_start_matches('/')))
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
     }
 
     /// Lot 2.7 (named): what the loader gives our next start, read at
@@ -1938,13 +2510,24 @@ mod tests {
             "{ch:?}"
         );
         assert!(ch.iter().all(LoaderChange::degrades), "{ch:?}");
-        // the same once a package database moved after the start: nothing
+        // the same once a package database moved after the start (after
+        // the file was replaced): a package's transaction accounts for it —
+        // the difference stays, excused (the review of #666, P2-4: no
+        // silence of the whole judgment)
         put(
             &d,
             "/var/lib/dpkg/status",
             b"Package: libgcc-s1\nVersion: 2\n",
         );
-        assert_eq!(differs(&d, &m), [], "a package's transaction");
+        assert_eq!(
+            differs(&d, &m),
+            [LoaderChange::Replaced {
+                path: "/lib/x86_64-linux-gnu/libgcc_s.so.1".into(),
+                packaged: true
+            }],
+            "a package's transaction"
+        );
+        assert!(differs(&d, &m).iter().all(|c| !c.degrades()));
 
         // 2. the cache rewritten: libgcc_s.so.1 resolves to another file
         let d = loader_tree();
@@ -2080,5 +2663,399 @@ mod tests {
                 .any(|m| m.deleted && m.path.ends_with("/libc.so.6")),
             "{em:?}"
         );
+    }
+}
+
+/// The review of #666: its probes A–H, each a named regression test.
+#[cfg(test)]
+mod review_666 {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    fn put(root: &Path, path: &str, bytes: &[u8]) {
+        let p = root.join(path.trim_start_matches('/'));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, bytes).unwrap();
+    }
+
+    /// A new-format cache of one x86-64 entry `k` -> `v`, after `prefix`.
+    fn cache(prefix: &[u8], k: &str, v: &str) -> Vec<u8> {
+        let strings_at = CACHE_HEADER + CACHE_ENTRY;
+        let mut s = Vec::new();
+        let ko = strings_at as u32;
+        s.extend_from_slice(k.as_bytes());
+        s.push(0);
+        let vo = (strings_at + s.len()) as u32;
+        s.extend_from_slice(v.as_bytes());
+        s.push(0);
+        let mut b = prefix.to_vec();
+        b.extend_from_slice(CACHE_MAGIC);
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        b.extend_from_slice(&[2, 0, 0, 0]);
+        b.extend_from_slice(&[0u8; 16]);
+        b.extend_from_slice(&FLAGS_X8664.to_le_bytes());
+        b.extend_from_slice(&ko.to_le_bytes());
+        b.extend_from_slice(&vo.to_le_bytes());
+        b.extend_from_slice(&[0u8; 12]);
+        b.extend(s);
+        b
+    }
+
+    fn verdict(root: &Path) -> Verdict {
+        judge_in(root, Path::new(PRELOAD_PATH))
+    }
+
+    /// P2-1 (probe A): a `..` after a symbolic link is taken where the
+    /// kernel takes it (merged /usr: `/lib -> usr/lib`, `/lib/../x.so` is
+    /// `/usr/x.so`), never by its text (`/x.so`).
+    #[test]
+    fn a_dotdot_is_taken_after_the_links_before_it() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        std::fs::create_dir_all(r.join("usr/lib")).unwrap();
+        std::os::unix::fs::symlink("usr/lib", r.join("lib")).unwrap();
+        put(r, "/usr/x.so", b"");
+        put(r, PRELOAD_PATH, b"/lib/../x.so\n");
+        assert!(
+            std::fs::metadata(r.join("lib/../x.so")).is_ok(),
+            "the kernel finds it"
+        );
+        assert_eq!(verdict(r), Verdict::Loads(vec!["/lib/../x.so".into()]));
+        // the text's /x.so is not what loads
+        put(r, "/x.so", b"");
+        assert_eq!(file_id(r, "/lib/../x.so"), file_id(r, "/usr/x.so"));
+        assert_ne!(file_id(r, "/lib/../x.so"), file_id(r, "/x.so"));
+        // an include's `..` the same way
+        put(r, "/usr/conf/b.conf", b"/opt/b\n");
+        put(r, LD_CONF, b"include /lib/../conf/*.conf\n");
+        assert_eq!(conf_in(r).dirs, ["/opt/b"]);
+    }
+
+    /// P2-3 (probe B): a bare name in a default directory's glibc-hwcaps
+    /// subdirectory (searched by glibc >= 2.33 before the directory, no
+    /// cache entry needed) loads.
+    #[test]
+    fn a_bare_name_in_a_default_directory_s_hwcaps_loads() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        put(
+            r,
+            "/usr/lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v2/libnnrev.so",
+            b"",
+        );
+        put(r, PRELOAD_PATH, b"libnnrev.so\n");
+        assert_eq!(
+            verdict(r),
+            Verdict::Loads(vec![
+                "/usr/lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v2/libnnrev.so".into()
+            ])
+        );
+    }
+
+    /// P2-2 (probe C): a cache the loader reads whole but the judge cannot
+    /// (past [`LD_CACHE_MAX`], not a cache) is no "no cache": not judged.
+    #[test]
+    fn a_cache_the_judge_cannot_read_is_never_no_cache() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        put(r, "/opt/q/libnnrev.so", b"");
+        put(r, PRELOAD_PATH, b"libnnrev.so\n");
+        let mut c = cache(&[], "libnnrev.so", "/opt/q/libnnrev.so");
+        put(r, LD_CACHE, &c);
+        assert!(
+            matches!(verdict(r), Verdict::Loads(_)),
+            "control: {:?}",
+            verdict(r)
+        );
+        c.resize((LD_CACHE_MAX + 1) as usize, 0);
+        put(r, LD_CACHE, &c);
+        assert!(
+            matches!(&verdict(r), Verdict::Unjudged(w) if w.contains(LD_CACHE)),
+            "padded cache: {:?}",
+            verdict(r)
+        );
+        put(r, LD_CACHE, b"not a cache");
+        assert!(
+            matches!(verdict(r), Verdict::Unjudged(_)),
+            "{:?}",
+            verdict(r)
+        );
+        assert!(cache_in(r).is_err());
+    }
+
+    /// P2-2 (probe D): the new header is taken where glibc takes it —
+    /// right after the old format's entries — never at a decoy magic
+    /// inside them.
+    #[test]
+    fn the_cache_header_is_found_where_glibc_finds_it() {
+        let mut prefix = OLD_CACHE_MAGIC.to_vec();
+        prefix.push(0);
+        prefix.extend_from_slice(&2u32.to_le_bytes()); // 2 old entries = 24 bytes
+        prefix.extend_from_slice(CACHE_MAGIC); // 20 bytes of them
+        prefix.extend_from_slice(&0u32.to_le_bytes()); // the decoy's nlibs
+        assert_eq!(prefix.len(), 40);
+        let b = cache(&prefix, "libnnrev.so", "/opt/q/libnnrev.so");
+        assert_eq!(
+            cache_entries(&b).unwrap(),
+            vec![("libnnrev.so".to_string(), "/opt/q/libnnrev.so".to_string())]
+        );
+        // old entries not aligned: the header after the padding to 8
+        let mut odd = OLD_CACHE_MAGIC.to_vec();
+        odd.push(0);
+        odd.extend_from_slice(&1u32.to_le_bytes());
+        odd.extend_from_slice(&[0u8; 12 + 4]);
+        assert_eq!(odd.len(), 32);
+        assert_eq!(
+            cache_entries(&cache(&odd, "a.so", "/a.so")).unwrap().len(),
+            1
+        );
+        // no new header where glibc looks: none read (never one found later)
+        let mut late = OLD_CACHE_MAGIC.to_vec();
+        late.push(0);
+        late.extend_from_slice(&0u32.to_le_bytes());
+        late.extend_from_slice(&[0u8; 8]);
+        assert!(cache_entries(&cache(&late, "a.so", "/a.so")).is_err());
+        assert!(cache_entries(&cache(b"x", "a.so", "/a.so")).is_err());
+    }
+
+    /// P2-6 (probe E): `$ORIGIN` (the directory of each program that
+    /// starts) is not judged, never inert.
+    #[test]
+    fn an_origin_name_is_not_judged_never_inert() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        put(r, "/usr/local/bin/libnnrev.so", b"");
+        for list in [&b"$ORIGIN/libnnrev.so\n"[..], b"${ORIGIN}/libnnrev.so\n"] {
+            put(r, PRELOAD_PATH, list);
+            assert!(
+                matches!(&verdict(r), Verdict::Unjudged(w) if w.contains("ORIGIN")),
+                "{:?}",
+                verdict(r)
+            );
+        }
+        // a name that is not UTF-8: not judged either
+        put(r, PRELOAD_PATH, b"/opt/q/lib\xffx.so\n");
+        assert!(
+            matches!(verdict(r), Verdict::Unjudged(_)),
+            "{:?}",
+            verdict(r)
+        );
+    }
+
+    /// P2-6 (probe F): a form feed is part of a name (glibc splits on
+    /// `": \t\n"` only); the list read as a C string up to its first NUL,
+    /// its last unterminated name on its own.
+    #[test]
+    fn a_preload_name_is_split_as_glibc_splits_it() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        put(r, "/opt/q/lib\x0cnnrev.so", b"");
+        put(r, PRELOAD_PATH, b"/opt/q/lib\x0cnnrev.so\n");
+        assert_eq!(
+            verdict(r),
+            Verdict::Loads(vec!["/opt/q/lib\x0cnnrev.so".into()])
+        );
+        let names = |t: &[u8]| preload_names_raw(t);
+        assert_eq!(names(b"a\x0bb\rc:d"), [&b"a\x0bb\rc"[..], b"d"]);
+        assert_eq!(names(b"/a.so\0junk\n/b.so"), [&b"/a.so"[..], b"/b.so"]);
+        assert_eq!(names(b"/a.so\n/b\0c.so"), [&b"/a.so"[..], b"/b"]);
+        assert_eq!(names(b"\0/evil.so"), Vec::<Vec<u8>>::new());
+        assert_eq!(names(b"/a.so # x\n#y\n/b.so:"), [&b"/a.so"[..], b"/b.so"]);
+    }
+
+    /// P2-5 (probe G): the interpreter's `PT_INTERP` link retargeted to
+    /// another file differs from what runs (maps shows the link's target,
+    /// unchanged).
+    #[test]
+    fn a_retargeted_interpreter_link_differs_from_what_runs() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        put(r, "/usr/local/bin/northnarrow-agent", b"bin");
+        put(r, "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", b"real");
+        std::fs::create_dir_all(r.join("lib64")).unwrap();
+        let link = r.join("lib64/ld-linux-x86-64.so.2");
+        std::os::unix::fs::symlink("../usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", &link)
+            .unwrap();
+        let line = |p: &str| {
+            let m = std::fs::metadata(r.join(p.trim_start_matches('/'))).unwrap();
+            format!(
+                "7f0000000000-7f0000001000 r-xp 00000000 {:02x}:{:02x} {} {p}\n",
+                libc::major(m.dev()),
+                libc::minor(m.dev()),
+                m.ino()
+            )
+        };
+        let maps = line("/usr/local/bin/northnarrow-agent")
+            + &line("/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let start = std::time::SystemTime::now();
+        let exe = "/usr/local/bin/northnarrow-agent";
+        assert_eq!(next_start_differs(r, &maps, exe, start, 1), []);
+        put(r, "/usr/lib/ld-linux-x86-64.so.2", b"other");
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("../usr/lib/ld-linux-x86-64.so.2", &link).unwrap();
+        let ch = next_start_differs(r, &maps, exe, start, 1);
+        assert_eq!(
+            ch,
+            [LoaderChange::Resolves {
+                lib: "ld-linux-x86-64.so.2".into(),
+                before: vec!["/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2".into()],
+                now: vec!["/usr/lib/ld-linux-x86-64.so.2".into()],
+            }]
+        );
+        assert!(ch[0].degrades());
+        std::fs::remove_file(&link).unwrap();
+        let gone = next_start_differs(r, &maps, exe, start, 1);
+        assert!(
+            matches!(&gone[..], [LoaderChange::Resolves { now, .. }] if now.is_empty()),
+            "{gone:?}"
+        );
+    }
+
+    /// This process's mount table with the mount at `point` shown as a
+    /// FUSE one (never asked).
+    fn refusing(point: &str) -> Mounts {
+        let mi = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let text: String = mi
+            .lines()
+            .map(|l| {
+                if l.split(' ').nth(4) == Some(point) {
+                    let (a, b) = l.split_once(" - ").unwrap();
+                    let rest = b.split_once(' ').map_or("", |x| x.1);
+                    format!("{a} - fuse.nnstall {rest}\n")
+                } else {
+                    format!("{l}\n")
+                }
+            })
+            .collect();
+        let mut m = Mounts::of(&text);
+        m.reread = true;
+        m
+    }
+
+    /// P1-1 (probe H): an `include` whose directory is on a file system not
+    /// asked (a FUSE daemon that never answers, an automount) is never
+    /// listed — `conf_in` answers at once, the directory unread (not
+    /// judged), never "no such configuration".
+    #[test]
+    fn an_include_directory_on_a_file_system_not_asked_is_never_listed() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        std::fs::create_dir_all(r.join("etc")).unwrap();
+        std::os::unix::fs::symlink("/proc/self", r.join("etc/ld.so.conf.d")).unwrap();
+        put(r, LD_CONF, b"include /etc/ld.so.conf.d/*\n/opt/x\n");
+        let mut m = refusing("/proc");
+        let t = std::time::Instant::now();
+        let c = conf_with(r, &mut m);
+        assert!(t.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(c.dirs, ["/opt/x"]);
+        assert!(
+            c.unread
+                .iter()
+                .any(|u| u.starts_with("/etc/ld.so.conf.d:") && u.contains("not verified")),
+            "{c:?}"
+        );
+        // and a cache there: not judged
+        std::fs::remove_file(r.join("etc/ld.so.conf.d")).unwrap();
+        std::os::unix::fs::symlink("/proc/self/environ", r.join("etc/ld.so.cache")).unwrap();
+        assert!(cache_with(r, &mut refusing("/proc")).is_err());
+    }
+
+    /// P1-1 with a real FUSE daemon that answers INIT and nothing else:
+    /// `conf_in` below `NN_STALL_FUSE_ROOT` (whose `etc/ld.so.conf.d` is
+    /// such a mount) answers within 5 s. A no-op without the variable.
+    #[test]
+    fn an_include_on_a_stalled_fuse_never_blocks_the_judge() {
+        let Ok(root) = std::env::var("NN_STALL_FUSE_ROOT") else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(conf_in(Path::new(&root)));
+        });
+        let c = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("conf_in blocked on the include's FUSE directory");
+        assert!(c.unread.iter().any(|u| u.contains("not verified")), "{c:?}");
+    }
+
+    /// P2-4: a package transaction no longer silences the judgment until
+    /// the agent restarts — a file replaced after the last transaction is
+    /// judged, however many ran since the start; one replaced before the
+    /// transaction's last write, or while one still runs, is excused.
+    #[test]
+    fn a_replacement_after_the_last_transaction_is_judged() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        put(r, "/usr/local/bin/northnarrow-agent", b"bin");
+        put(r, "/lib/x86_64-linux-gnu/libgcc_s.so.1", b"gcc");
+        put(r, "/var/lib/dpkg/status", b"Package: libgcc-s1\n");
+        let lib = "/lib/x86_64-linux-gnu/libgcc_s.so.1";
+        let m = std::fs::metadata(r.join(lib.trim_start_matches('/'))).unwrap();
+        let maps = format!(
+            "7f0000000000-7f0000001000 r-xp 00000000 {:02x}:{:02x} {} {lib}\n",
+            libc::major(m.dev()),
+            libc::minor(m.dev()),
+            m.ino()
+        );
+        let exe = "/usr/local/bin/northnarrow-agent";
+        let now = std::time::SystemTime::now();
+        let ago = |s: u64| now - std::time::Duration::from_secs(s);
+        let start = ago(1200);
+        let db_at = |t: std::time::SystemTime| {
+            std::fs::File::options()
+                .write(true)
+                .open(r.join("var/lib/dpkg/status"))
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+        // a transaction ran 10 minutes ago, after the start; the library
+        // is replaced now
+        db_at(ago(600));
+        put(r, "/lib/x86_64-linux-gnu/x.new", b"trojan");
+        std::fs::rename(
+            r.join("lib/x86_64-linux-gnu/x.new"),
+            r.join(lib.trim_start_matches('/')),
+        )
+        .unwrap();
+        let replaced = |packaged| LoaderChange::Replaced {
+            path: lib.into(),
+            packaged,
+        };
+        let at = |t| next_start_differs_at(r, &maps, exe, start, 1, t);
+        assert_eq!(at(now), [replaced(false)], "judged after the transaction");
+        assert!(at(now)[0].degrades());
+        // a transaction written after the replacement accounts for it
+        db_at(now + std::time::Duration::from_secs(1));
+        let later = now + std::time::Duration::from_secs(600);
+        assert_eq!(at(later), [replaced(true)], "an upgrade");
+        // a transaction written 30 s ago (still running): not judged yet
+        db_at(ago(30));
+        assert_eq!(at(now), [replaced(true)], "a transaction still running");
+        // dpkg's journal directory counts as a write
+        db_at(ago(3600));
+        assert_eq!(at(now), [replaced(false)]);
+        std::fs::create_dir_all(r.join("var/lib/dpkg/updates")).unwrap();
+        assert_eq!(at(now), [replaced(true)], "a journal record now");
+        assert_eq!(replaced(true).unexcused(), replaced(false));
+    }
+
+    /// P2-2: a cache the judge cannot read is a record that the next
+    /// start was not judged.
+    #[test]
+    fn an_unreadable_cache_is_an_unjudged_next_start() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        put(r, "/usr/local/bin/northnarrow-agent", b"bin");
+        put(r, LD_CACHE, b"not a cache");
+        let exe = "/usr/local/bin/northnarrow-agent";
+        let ch = next_start_differs(r, "", exe, std::time::SystemTime::now(), 1);
+        assert!(
+            matches!(&ch[..], [LoaderChange::Unjudged { what }] if what.starts_with(LD_CACHE)),
+            "{ch:?}"
+        );
+        assert!(ch[0].degrades() && ch[0].detail().contains("unverifiable"));
     }
 }
