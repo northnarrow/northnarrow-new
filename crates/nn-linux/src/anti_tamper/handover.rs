@@ -375,8 +375,11 @@ pub const HANDOVER_RINGS: [&str; 3] = ["FS_PROTECT_EVENTS", "BPF_SYSCALL_EVENTS"
 /// The prefix of a ring's pin.
 pub const RING_PIN_PREFIX: &str = "ring_";
 
-/// How many of the predecessor's records are signed one by one; the rest
-/// are counted, and the count is signed in the handover record.
+/// How many of the predecessor's records of each ring are signed one by
+/// one; the rest are coalesced in the signed summary ([`DrainSummary`]).
+/// Per ring (the fix round's lab, 6.8: a foreign `bpftool` listing every
+/// 300 ms filled a shared budget with the BPF guard's records, and the deny
+/// hooks' refusals of the same handover were only counted).
 pub const DRAIN_SIGNED_MAX: u64 = 256;
 
 /// This start's rings an upgrade hands over, by name: a duplicate of the
@@ -1044,20 +1047,33 @@ pub fn sign(
 pub struct DrainCount {
     /// Records read.
     pub total: u64,
-    /// Of them, signed one by one ([`DRAIN_SIGNED_MAX`]).
+    /// Of them, signed one by one ([`DRAIN_SIGNED_MAX`] per ring).
     pub signed: u64,
     /// Of them, of a size this build does not decode (signed as bytes).
     pub undecoded: u64,
+    /// Signed one by one, per ring ([`ring_slot`]).
+    pub signed_by_ring: [u64; RING_SLOTS],
+}
+
+/// The rings' budget slots: one per handed-over ring, one for any other.
+pub const RING_SLOTS: usize = HANDOVER_RINGS.len() + 1;
+
+/// The budget slot of the ring `ring` (the last: a ring not handed over).
+pub fn ring_slot(ring: &str) -> usize {
+    HANDOVER_RINGS
+        .iter()
+        .position(|r| *r == ring)
+        .unwrap_or(HANDOVER_RINGS.len())
 }
 
 /// Fix round of #662 (the drain's cap): the most distinct (actor, object,
-/// hook) keys the signed summary of the records past [`DRAIN_SIGNED_MAX`]
-/// keeps — a flood of one trivial refusal is one key, so the refusal that
+/// hook) keys of each ring the signed summary of the records past
+/// [`DRAIN_SIGNED_MAX`] keeps — a flood of one trivial refusal is one key, so the refusal that
 /// matters keeps its own.
 pub const DRAIN_SUMMARY_KEYS: usize = 64;
 
-/// The most distinct (ring, hook) pairs the summary counts once its keys
-/// are full: every hook that refused stays named.
+/// The most distinct hooks of each ring the summary counts once that
+/// ring's keys are full: every hook that refused stays named.
 pub const DRAIN_SUMMARY_HOOKS: usize = 64;
 
 /// The op of the summary's signed record.
@@ -1135,13 +1151,16 @@ pub fn record_key(ring: &str, bytes: &[u8]) -> RecordKey {
 }
 
 /// Fix round of #662: the records counted past [`DRAIN_SIGNED_MAX`],
-/// coalesced — per (actor, object, hook) up to [`DRAIN_SUMMARY_KEYS`],
-/// then per (ring, hook) up to [`DRAIN_SUMMARY_HOOKS`], then one count:
-/// a bounded cost, one signed record at the end ([`Self::fields`]).
+/// coalesced — per (actor, object, hook) up to [`DRAIN_SUMMARY_KEYS`] of
+/// each ring, then per hook up to [`DRAIN_SUMMARY_HOOKS`] of each ring,
+/// then one count: a bounded cost (a flood in one ring takes no other
+/// ring's keys), one signed record at the end ([`Self::fields`]).
 #[derive(Debug, Default, Clone)]
 pub struct DrainSummary {
     keys: std::collections::BTreeMap<RecordKey, (u64, u64, u64)>,
     hooks: std::collections::BTreeMap<(String, String), u64>,
+    keys_by_ring: [usize; RING_SLOTS],
+    hooks_by_ring: [usize; RING_SLOTS],
     other: u64,
 }
 
@@ -1153,14 +1172,17 @@ impl DrainSummary {
             *last = rank;
             return;
         }
-        if self.keys.len() < DRAIN_SUMMARY_KEYS {
+        let slot = ring_slot(&key.ring);
+        if self.keys_by_ring[slot] < DRAIN_SUMMARY_KEYS {
+            self.keys_by_ring[slot] += 1;
             self.keys.insert(key, (1, rank, rank));
             return;
         }
         let hook = (key.ring, key.hook);
         if let Some(n) = self.hooks.get_mut(&hook) {
             *n += 1;
-        } else if self.hooks.len() < DRAIN_SUMMARY_HOOKS {
+        } else if self.hooks_by_ring[slot] < DRAIN_SUMMARY_HOOKS {
+            self.hooks_by_ring[slot] += 1;
             self.hooks.insert(hook, 1);
         } else {
             self.other += 1;
@@ -1320,7 +1342,7 @@ impl Drain {
     }
 }
 
-/// One drained record of `ring`: counted, signed while under
+/// One drained record of `ring`: counted, signed while its ring is under
 /// [`DRAIN_SIGNED_MAX`], coalesced into `summary` past it.
 pub fn note_record(
     generation: u64,
@@ -1334,7 +1356,9 @@ pub fn note_record(
     if describe_record(ring, bytes).is_none() {
         count.undecoded += 1;
     }
-    if count.signed < DRAIN_SIGNED_MAX {
+    let slot = ring_slot(ring);
+    if count.signed_by_ring[slot] < DRAIN_SIGNED_MAX {
+        count.signed_by_ring[slot] += 1;
         count.signed += 1;
         sign_one(record_fields(generation, ring, count.total, bytes));
     } else {
@@ -1819,6 +1843,84 @@ mod tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
+    /// Named test (the fix round of #662, its lab on 6.8): a foreign
+    /// `bpftool` listing every 300 ms during a handover made ~1300 records
+    /// on the predecessor's BPF guard ring; with one budget for all rings
+    /// they took the 256 signed records and the summary's 64 keys, and the
+    /// deny hooks' refusals of that handover (a window member's writes to
+    /// the successor) were only counted per hook. Each ring has its own
+    /// budgets: those refusals are signed one by one.
+    #[test]
+    fn a_flood_in_one_ring_cannot_hide_another_ring_s_records() {
+        use common::wire::{BpfSyscallRaw, FsProtectDenialRaw};
+        let bpf = |arg: u32| {
+            let mut r: BpfSyscallRaw = bytemuck::Zeroable::zeroed();
+            r.pid = 22205;
+            r.cmd = 0xffff_0001;
+            r.arg = arg;
+            r.comm[..7].copy_from_slice(b"bpftool");
+            bytemuck::bytes_of(&r).to_vec()
+        };
+        let fs = |op: u8| {
+            let mut r: FsProtectDenialRaw = bytemuck::Zeroable::zeroed();
+            r.attacker_pid = 17516;
+            r.target_dev = 8;
+            r.target_ino = 77;
+            r.operation = op;
+            bytemuck::bytes_of(&r).to_vec()
+        };
+        let (mut count, mut summary) = (DrainCount::default(), DrainSummary::default());
+        let signed = std::cell::RefCell::new(Vec::new());
+        let mut sign_one = |v: serde_json::Value| signed.borrow_mut().push(v);
+        for i in 0..5_000u32 {
+            note_record(
+                3,
+                &mut count,
+                &mut summary,
+                "BPF_SYSCALL_EVENTS",
+                &bpf(i),
+                &mut sign_one,
+            );
+        }
+        for op in [4u8, 6, 14] {
+            note_record(
+                3,
+                &mut count,
+                &mut summary,
+                "FS_PROTECT_EVENTS",
+                &fs(op),
+                &mut sign_one,
+            );
+        }
+        let signed = signed.into_inner();
+        let fs_signed: Vec<_> = signed
+            .iter()
+            .filter(|v| v["ring"] == "FS_PROTECT_EVENTS")
+            .collect();
+        assert_eq!(fs_signed.len(), 3, "the refusals signed one by one");
+        assert!(
+            fs_signed
+                .iter()
+                .all(|v| v["record"].as_str().unwrap().contains("17516"))
+        );
+        assert_eq!(signed.len() as u64, DRAIN_SIGNED_MAX + 3);
+        assert_eq!(
+            count.signed_by_ring[ring_slot("BPF_SYSCALL_EVENTS")],
+            DRAIN_SIGNED_MAX
+        );
+        let v = summary.fields(3).unwrap();
+        assert_eq!(v["counted"], 5_000 - DRAIN_SIGNED_MAX);
+        assert_eq!(v["keys"].as_array().unwrap().len(), DRAIN_SUMMARY_KEYS);
+        // past its keys, the flood is one hook's count
+        let hooks = v["past_the_keys_by_hook"].as_array().unwrap();
+        assert_eq!(hooks.len(), 1, "{v}");
+        assert_eq!(
+            hooks[0]["count"],
+            5_000 - DRAIN_SIGNED_MAX - DRAIN_SUMMARY_KEYS as u64
+        );
+        assert_eq!(ring_slot("EVENTS"), HANDOVER_RINGS.len());
+    }
+
     /// Named test (the fix round of #662, the drain's cap): past
     /// DRAIN_SIGNED_MAX the predecessor's records are coalesced per (actor,
     /// object, hook) — a flood of one trivial refusal cannot hide the one
@@ -1875,7 +1977,7 @@ mod tests {
         // past the keys: by hook, then one count — bounded
         let mut summary = DrainSummary::default();
         let mut count = DrainCount {
-            signed: DRAIN_SIGNED_MAX,
+            signed_by_ring: [DRAIN_SIGNED_MAX; RING_SLOTS],
             ..Default::default()
         };
         for i in 0..(DRAIN_SUMMARY_KEYS as u64 + 10) {
@@ -1907,7 +2009,11 @@ mod tests {
             );
         }
         let v = summary.fields(7).unwrap();
-        assert_eq!(v["keys"].as_array().unwrap().len(), DRAIN_SUMMARY_KEYS);
+        // the FS ring's keys full; the BPF ring's undecoded records its own key
+        let keys = v["keys"].as_array().unwrap();
+        let in_ring = |r: &str| keys.iter().filter(|k| k["ring"] == r).count();
+        assert_eq!(in_ring("FS_PROTECT_EVENTS"), DRAIN_SUMMARY_KEYS);
+        assert_eq!(in_ring("BPF_SYSCALL_EVENTS"), 1);
         let hooks = v["past_the_keys_by_hook"].as_array().unwrap();
         assert!(hooks.len() <= DRAIN_SUMMARY_HOOKS);
         assert!(
@@ -1944,6 +2050,33 @@ mod tests {
         assert_eq!(
             v["past_the_keys_by_hook"].as_array().unwrap().len(),
             DRAIN_SUMMARY_HOOKS
+        );
+        assert_eq!(v["past_the_hooks"], 100 - DRAIN_SUMMARY_HOOKS as u64);
+        // another ring's hooks have their own budget: the window's ring past
+        // its keys still names its hook
+        let win = |detail: u64| {
+            let mut r: common::wire::WindowEventRaw = bytemuck::Zeroable::zeroed();
+            r.detail = detail;
+            r.kind = 9;
+            bytemuck::bytes_of(&r).to_vec()
+        };
+        for d in 0..=DRAIN_SUMMARY_KEYS as u64 {
+            note_record(
+                7,
+                &mut count,
+                &mut summary,
+                "WINDOW_EVENTS",
+                &win(d),
+                &mut sign_one,
+            );
+        }
+        let v = summary.fields(7).unwrap();
+        let hooks = v["past_the_keys_by_hook"].as_array().unwrap();
+        assert!(
+            hooks
+                .iter()
+                .any(|h| h["ring"] == "WINDOW_EVENTS" && h["count"] == 1),
+            "{v}"
         );
         assert_eq!(v["past_the_hooks"], 100 - DRAIN_SUMMARY_HOOKS as u64);
     }
@@ -2120,6 +2253,7 @@ mod tests {
             total: 300,
             signed: DRAIN_SIGNED_MAX,
             undecoded: 0,
+            ..Default::default()
         };
         let r = antitamper_bpf::held::Released::default();
         let ok = outcome_fields(&m, span, Ok(&r), &drained, &[], &[]);

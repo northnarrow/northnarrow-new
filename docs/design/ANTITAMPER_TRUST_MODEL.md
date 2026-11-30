@@ -2704,9 +2704,10 @@ and what defends it:
   but there (`xtask/tests/held_pins.rs`, a lexed check: an alias or a
   function pointer names it too).
 - **The old set's records.** Drained from its pinned rings and signed as
-  the predecessor's: the first 256 one by one, the rest coalesced in one
-  signed summary per (actor, object, hook), bounded (64 keys, then 64
-  hooks, then one count).
+  the predecessor's: the first 256 of each ring one by one, the rest
+  coalesced in one signed summary per (actor, object, hook), bounded per
+  ring (64 keys, then 64 hooks, then one count): a flood in one ring (a
+  foreign `bpftool` listing, in the lab) takes no other ring's budget.
 - **Residual.** The tree's `MANIFEST.sha256` is not signed with a release
   key: a root member of the window could present its own tree. The proof
   tests the signal hook; another hook of the new set attached but inert is

@@ -179,10 +179,14 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     `the_installer_reads_only_the_agent_s_signed_state_of_its_window_and_boot`,
     `the_handover_s_key_is_held_before_the_attach_writes_its_state`);
   - **past 256 drained records of the old set only a count was signed:** a
-    flood of trivial refusals hid the one that mattered. The rest are now
-    coalesced in one signed `upgrade_handover_predecessor_summary` per
-    (actor, object, hook), bounded
-    (`a_flood_past_the_signed_records_cannot_hide_the_one_that_matters`);
+    flood of trivial refusals hid the one that mattered. The budgets are
+    now per ring (the fix round's lab: a foreign `bpftool` listing took
+    them all with the BPF guard's records, and the deny hooks' refusals of
+    the same handover were only counted), and the rest are coalesced in one
+    signed `upgrade_handover_predecessor_summary` per (actor, object,
+    hook), bounded
+    (`a_flood_past_the_signed_records_cannot_hide_the_one_that_matters`,
+    `a_flood_in_one_ring_cannot_hide_another_ring_s_records`);
   - the handover's proof maker (`Verified::from_selftest`) is now checked
     by name, lexed, in every product file (an alias, a function pointer or
     another function of the deny self-test escaped the textual rule); the

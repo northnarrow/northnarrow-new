@@ -606,10 +606,11 @@ neither.
    (and in the refusal's record) what the tamper queue and the denials'
    kernel ring dropped meanwhile.
 5. With the proof it releases the old set (links first), drains and signs
-   the old set's ring records up to the release — the first 256 one by
-   one, the rest coalesced in one signed `upgrade_handover_predecessor_summary`
-   record per (actor, object, hook), up to 64 keys, then per hook, then
-   one count: a flood of one trivial refusal cannot hide another one —
+   the old set's ring records up to the release — the first 256 of each
+   ring one by one, the rest coalesced in one signed
+   `upgrade_handover_predecessor_summary` record per (actor, object,
+   hook), up to 64 keys per ring, then per hook, then one count: a flood of
+   one trivial refusal, or of one ring's records, cannot hide another —
    and signs one `upgrade_handover` record: the span (old stop → new
    attach → release), the time both sets were attached, what was
    released, how many of the old set's records were drained. Its word
