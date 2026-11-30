@@ -1398,6 +1398,13 @@ mod tests {
             slot,
             "only the heartbeat moves"
         );
+        // a cleared grant (nonce 0) keeping the window's number: no window
+        let cleared = common::wire::FsGrantV2 { nonce: 0, ..slot };
+        assert!(
+            renewed_heartbeat(cleared, 42, 80 * S)
+                .unwrap_err()
+                .contains("holds no window")
+        );
         // never backwards
         assert_eq!(
             renewed_heartbeat(slot, 42, 10 * S)

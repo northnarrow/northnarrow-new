@@ -233,15 +233,27 @@ pub fn verify_staged(
         h.update(&buf[..n]);
     }
     s.sha256 = h.finalize().into();
-    if &s.sha256 != want {
+    held_to_manifest(what, path, &s.sha256, want)?;
+    Ok(s)
+}
+
+/// The digest read through the descriptor (`got`) held to the manifest's
+/// (`want`): another one is not the tree's file.
+fn held_to_manifest(
+    what: &str,
+    path: &Path,
+    got: &[u8; 32],
+    want: &[u8; 32],
+) -> Result<(), String> {
+    if got != want {
         return Err(format!(
             "{what} {} is not the tree's: its SHA-256 {} is not MANIFEST.sha256's {}",
             path.display(),
-            hex::encode(s.sha256),
+            hex::encode(got),
             hex::encode(want)
         ));
     }
-    Ok(s)
+    Ok(())
 }
 
 fn role_name(role: u8) -> &'static str {
@@ -621,10 +633,51 @@ mod tests {
     /// Named test (lot 2.4b): with no map held, nothing is staged and the
     /// refusal says so; the successors' images are the staged ones.
     #[test]
+    fn a_staged_file_is_the_tree_s_only_by_the_manifest_s_digest() {
+        let p = Path::new("/usr/local/bin/northnarrow-agent.nn-new");
+        assert!(held_to_manifest("the agent", p, &[3; 32], &[3; 32]).is_ok());
+        let e = held_to_manifest("the agent", p, &[3; 32], &[4; 32]).unwrap_err();
+        assert!(
+            e.contains("is not the tree's") && e.contains(&hex::encode([4u8; 32])),
+            "{e}"
+        );
+    }
+
+    /// Named test (lot 2.4b, the hardened design's item 3): the successors
+    /// live only while the window they were named in is the one open — a
+    /// window closed or another one opened clears them.
+    #[test]
+    fn the_successors_die_with_their_window() {
+        if MAP.get().is_some() {
+            return;
+        }
+        let s = Successor {
+            key: InodeKey { dev: 1, ino: 3 },
+            role: ROLE_WATCHDOG,
+            path: PathBuf::from("/usr/local/bin/northnarrow-watchdog.nn-new"),
+            i_generation: 9,
+            sha256: [1; 32],
+        };
+        let _serial = STAGED_TEST.lock();
+        *STAGED.lock() = (5, vec![s.clone()]);
+        assert!(!retain_window(Some(5)), "its own window open: kept");
+        assert_eq!(staged(), [s.clone()]);
+        assert!(retain_window(Some(6)), "another window: cleared");
+        assert!(staged().is_empty());
+        *STAGED.lock() = (5, vec![s]);
+        assert!(retain_window(None), "no window: cleared");
+        assert!(staged().is_empty() && images().is_empty());
+    }
+
+    /// The tests that write [`STAGED`] run one at a time.
+    static STAGED_TEST: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+    #[test]
     fn nothing_is_staged_without_the_kernel_map() {
         if MAP.get().is_some() {
             return;
         }
+        let _serial = STAGED_TEST.lock();
         let s = Successor {
             key: InodeKey { dev: 1, ino: 2 },
             role: ROLE_AGENT,
