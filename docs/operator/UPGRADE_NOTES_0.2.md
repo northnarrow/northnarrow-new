@@ -418,4 +418,13 @@ third party's.
 - **`northnarrow.slice` sets `CPUWeight=200`.** Under a full CPU flood of
   `system.slice` and `user.slice` our units get up to one half of the CPU
   if they ask for it (two thirds against one of them); without contention nothing changes.
+- **Our units' own drop-in directories on a FUSE, network or automounted
+  file system.** The integrity round, a window's close and
+  `northnarrow-agent --own-dropins check` no longer read them there: each
+  such directory (or drop-in) is an `own_dropin_not_moved` record that says
+  `unverifiable`, and the installer's check prints `cannot judge <path>`
+  and exits 3 (an upgrade stops there, as for a drop-in it would move).
+  *For you:* our units' drop-in directories belong on the root file system;
+  move them back. A drop-in of ours larger than 1 MiB is now quarantined as
+  one that cannot be judged whole.
 

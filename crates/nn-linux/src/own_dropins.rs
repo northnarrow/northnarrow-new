@@ -1182,12 +1182,43 @@ mod tests {
         assert!(found.iter().all(|h| !h.is_unverifiable()), "{why:#?}");
     }
 
+    /// Lot 2.7 (the re-check of #666): a directory of ours with more
+    /// names than the judged walk lists is unverifiable (the names listed
+    /// still judged) — and the installer's check names what it cannot
+    /// judge as such, never as a drop-in it would move, and is not clean.
+    #[test]
+    fn a_directory_with_more_names_than_the_walk_lists_is_unverifiable() {
+        let prefix = tempfile::tempdir().unwrap();
+        let q = tempfile::tempdir().unwrap();
+        let ag = prefix
+            .path()
+            .join("etc/systemd/system/northnarrow-agent.service.d");
+        std::fs::create_dir_all(&ag).unwrap();
+        for n in 0..DIR_NAMES_MAX {
+            std::fs::File::create(ag.join(format!("n{n}"))).unwrap();
+        }
+        let mut out = Vec::new();
+        let rc = installer_check(prefix.path(), &host(), q.path(), false, 7, &mut out);
+        let out = String::from_utf8_lossy(&out).to_string();
+        assert_eq!(rc, 3, "{out}");
+        assert_eq!(out.lines().count(), 1, "{out}");
+        assert_eq!(
+            out.lines().next().unwrap_or_default(),
+            format!(
+                "cannot judge {}: unverifiable: more than {DIR_NAMES_MAX} names: not every one \
+                 judged — what systemd reads there cannot be judged",
+                ag.display()
+            )
+        );
+    }
+
     /// With a real FUSE daemon that answers INIT and nothing else: the
     /// round's, a close's and the installer's passes over
     /// `NN_STALL_FUSE_PREFIX` (whose
-    /// `etc/systemd/system/northnarrow-agent.service.d` is such a mount)
-    /// answer within 5 s, the directory recorded unverifiable. A no-op
-    /// without the variable.
+    /// `etc/systemd/system/northnarrow-agent.service.d` is such a mount,
+    /// and so is `northnarrow-watchdog.service.d/50-stall.conf`, a file)
+    /// answer within 5 s, the directory and the drop-in recorded
+    /// unverifiable. A no-op without the variable.
     #[test]
     fn a_drop_in_directory_on_a_stalled_fuse_never_holds_the_judge() {
         let Ok(prefix) = std::env::var("NN_STALL_FUSE_PREFIX") else {
@@ -1222,10 +1253,14 @@ mod tests {
         let (moved, settings, pre, rc, out) = rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("a pass over our drop-in directories waited on the stalled FUSE");
-        assert!(
+        let unverifiable = |end: &str| {
             moved
                 .iter()
-                .any(|m| m.to.is_none() && m.why.starts_with(UNVERIFIABLE)),
+                .any(|m| m.to.is_none() && m.why.starts_with(UNVERIFIABLE) && m.from.ends_with(end))
+        };
+        assert!(unverifiable("northnarrow-agent.service.d"), "{moved:#?}");
+        assert!(
+            unverifiable("northnarrow-watchdog.service.d/50-stall.conf"),
             "{moved:#?}"
         );
         assert_eq!((settings, pre), (0, 0));

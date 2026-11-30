@@ -3063,6 +3063,51 @@ mod review_666 {
         m
     }
 
+    /// Lot 2.7 (the re-check of #666): an entry is taken as `lstat`
+    /// takes it, every step judged — one whose own mount is not asked
+    /// (`/proc` under `/`, shown as a FUSE one) is refused, its directory
+    /// asked; a symbolic link is the link; only a regular file is read
+    /// (a FIFO never opened), bounded; a configuration file below a mount
+    /// not asked is not judged.
+    #[test]
+    fn an_entry_is_taken_as_lstat_takes_it_through_the_judged_walk() {
+        let proc_ = std::ffi::OsStr::new("proc");
+        let e = entry_walked(Path::new("/"), "/", proc_).unwrap();
+        assert!(e.meta.is_dir());
+        let t = std::time::Instant::now();
+        let r = entry_walked_with(Path::new("/"), "/", proc_, &mut refusing("/proc"));
+        assert!(t.elapsed() < std::time::Duration::from_secs(2));
+        let e = r.unwrap_err();
+        assert!(refused(&e) && e.to_string().contains("not verified"), "{e}");
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        put(r, "/a/f", b"twelve bytes");
+        std::os::unix::fs::symlink("f", r.join("a/l")).unwrap();
+        let fifo = std::ffi::CString::new(r.join("a/p").to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path and a mode.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let at = |n: &str| entry_walked(r, "/a", std::ffi::OsStr::new(n));
+        let l = at("l").unwrap();
+        assert!(l.meta.file_type().is_symlink());
+        assert!(read_entry(&l, 64).is_err());
+        assert!(read_entry(&at("p").unwrap(), 64).is_err());
+        let f = at("f").unwrap();
+        assert_eq!(read_entry(&f, 12).unwrap(), b"twelve bytes");
+        assert!(read_entry(&f, 11).is_err());
+        assert!(walked_absent(&at("none").unwrap_err()));
+        assert!(at("..").is_err() && at("a/f").is_err());
+        assert_eq!(
+            resolved_walked(r, "/a/l", &mut Mounts::read().unwrap()).unwrap(),
+            "/a/f"
+        );
+        match config_walked_with(Path::new("/proc/self/status"), &mut refusing("/proc")) {
+            crate::config_read::Config::Unjudgeable(why) => {
+                assert!(why.starts_with(NOT_ASKED), "{why}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// An `include` whose directory is on a file system not
     /// asked (a FUSE daemon that never answers, an automount) is never
     /// listed — `conf_in` answers at once, the directory unread (not

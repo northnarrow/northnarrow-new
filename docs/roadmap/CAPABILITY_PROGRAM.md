@@ -15641,5 +15641,10 @@ no level changed.
   declare no setting that makes PID 1 attach a cgroup BPF program to them
   (ratchet), for lot 2.2. The drop-in judge can recognise a drop-in the
   agent signed, switched off until a later stage. `northnarrow.slice` sets
-  `CPUWeight=200` (R12c-3).
-
+  `CPUWeight=200` (R12c-3). The re-check of #666: the judge of our own
+  units' drop-in directories (integrity round, window close, installer
+  check) reads through the same judged walk; a directory of ours on a FUSE
+  that never answers is recorded `unverifiable` at once (measured on the
+  development host with a real FUSE daemon that answers only INIT: 0.03 s
+  for the round's, the close's and the installer's passes), never waited
+  on, never moved.

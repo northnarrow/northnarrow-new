@@ -118,6 +118,14 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     package transaction no longer silences the comparison until the agent
     restarts: a file replaced after the last transaction is recorded, and a
     line once raised stays until its difference ends.
+  - The re-check of #666: the judge of our own units' drop-in directories
+    (the integrity round, a trusted-installer window's close, the
+    installer's `--own-dropins` check) lists, inspects and reads them through
+    the same judged walk. A directory or a drop-in of ours on a file system
+    the judge does not ask is recorded `unverifiable` (`own_dropin_not_moved`;
+    `cannot judge <path>` in the installer's check, which exits 3), never
+    waited on and never moved; a drop-in of ours larger than 1 MiB cannot be
+    judged whole and is harmful, as one that cannot be read.
   - PID 1's `system.conf` and `system.conf.d` are judged like a type-wide
     drop-in: a `Default…=` setting that reaches our units (one they do not
     set themselves: `DefaultLimitNOFILE=`, `DefaultEnvironment=` with a
