@@ -8,11 +8,11 @@
 #   the scenario is a flood).
 # allow: a regex over "<rule> <detail>" of the records that are the fault's
 #   own signature, not a false positive ("-": none).
-# Every scenario must end healthy: both units active, our LSM programs
-# loaded, not detect-only, every signed chain verifying, no failed unit —
+# Every scenario must end healthy: both units active, the agent's pins in
+# place, nothing missing from its capability manifest, not detect-only, every signed chain verifying, no failed unit —
 # also at each health check in its middle.
 w-pkg-storm	workload	0	0	-	apt/dnf install, reinstall x2, upgrade, remove of a pinned set
-w-systemd-reload	workload	0	0	-	40 daemon-reloads, 3 daemon-reexecs, transient units, a unit file cycled
+w-systemd-reload	workload	0	0	-	40 daemon-reloads, 3 daemon-reexecs, transient units, a unit file cycled, an admin inspection
 w-containers	workload	0	0	-	podman/docker pull, run, detach/stop, build, rmi
 w-db-backup	workload	0	0	-	sqlite 300k rows + root tar/rsync backups and a restore
 w-logrotate-cron	workload	0	0	-	logrotate x5, logrotate.service, a cron burst, 20 timers

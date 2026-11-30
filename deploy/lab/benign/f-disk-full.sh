@@ -2,9 +2,9 @@
 # Lot 2.8a — fault: the agent's state directory full. Never the guest's
 # root: /var/lib/northnarrow is moved onto a small loop-mounted ext4 (its
 # size: what the state uses + 24 MiB) inside a signed trusted-installer
-# window with both units stopped, filled to the last block before the
-# agent starts on it, then 3 minutes of benign work (execs, opens, a
-# package query) while the agent writes its chains and heartbeat; the
+# window with both units stopped, the agent started on it, the fs filled
+# to the last block (a new window), then 3 minutes of benign work (execs,
+# opens, a package query) while the agent writes its chains; the
 # filler removed (a new window), 60 s, then the state copied back onto the
 # root filesystem, the loop unmounted and the agent started there. The
 # health is checked on the full disk and at the end. If the window or the
@@ -53,12 +53,15 @@ onto_loop() {
     sudo rsync -aHAX "$STATE_DIR/" "$TMP_MNT/" || { sudo umount "$TMP_MNT"; return 1; }
     sudo umount "$TMP_MNT" || return 1
     sudo mount -o loop "$IMG" "$STATE_DIR" || { echo "mount over $STATE_DIR refused"; return 1; }
-    # filled to the last block before the agent starts
+    bn_agent_on
+    systemctl is-active northnarrow-agent
+}
+fill() { # to the last block, the agent running (a new window: the restart ended the last)
+    bn_window 120 || { cat "$OUT/grant.log"; return 1; }
     sudo dd if=/dev/zero of="$STATE_DIR/nn-benign-filler" bs=1M status=none 2>/dev/null
     sudo sync
     df -h "$STATE_DIR" | tail -1
-    bn_agent_on
-    systemctl is-active northnarrow-agent
+    [[ $(df --output=avail -k "$STATE_DIR" | tail -1 | tr -d ' ') -lt 1024 ]]
 }
 work() {
     local i
@@ -74,9 +77,18 @@ free_it() {
     bn_window 120 || { cat "$OUT/grant.log"; return 1; }
     sudo rm -f "$STATE_DIR/nn-benign-filler" && df -h "$STATE_DIR" | tail -1 && sleep 60
 }
-back() { bn_cleanup; mountpoint -q "$STATE_DIR" && return 1; systemctl is-active northnarrow-agent; }
-bn_step "state onto a full loop fs, agent started on it" 600 -- onto_loop
-if grep -q '^active' "$OUT/step.log" && mountpoint -q "$STATE_DIR"; then
+back() {
+    bn_cleanup
+    if mountpoint -q "$STATE_DIR"; then
+        echo "the state is still on the loop fs (no window without a running agent): only a reboot puts it back (the loop mount does not survive one)"
+        return 1
+    fi
+    systemctl is-active northnarrow-agent
+}
+bn_step "state onto a loop fs, agent started on it" 600 -- onto_loop
+if mountpoint -q "$STATE_DIR"; then
+    grep -q '^active' "$OUT/step.log" || bn_note "the agent did not start on the loop fs: $(tail -1 "$OUT/step.log")"
+    bn_step "fill the state fs to the last block (window)" 300 -- fill
     bn_step "3 min of benign work on the full disk" 300 -- work
     bn_health_mid "on the full disk"
     bn_step "filler removed (window), 60 s" 300 -- free_it

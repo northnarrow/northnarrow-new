@@ -33,7 +33,6 @@ KEY=${NN_BENIGN_ADMIN_KEY:-/root/northnarrow-admin.key}
 ACT=/var/lib/northnarrow/detections/actions.jsonl
 DET=/var/lib/northnarrow/detections/detections.jsonl
 AUD=/etc/northnarrow/audit.log
-PIDFILE=/run/northnarrow/agent.pid
 PIN_ROOT=/sys/fs/bpf/northnarrow
 RESULTS_DIR=${NN_BENIGN_RESULTS:-/var/tmp/nn-benign}
 RESULTS=$RESULTS_DIR/results.jsonl
@@ -161,7 +160,13 @@ bn_admin() {
     ADMIN=$(dirname "${AG:-/usr/local/bin/x}")/nn-admin
     sudo test -x "$ADMIN" || ADMIN=/usr/local/bin/nn-admin
 }
-agent_pid() { cat "$PIDFILE" 2>/dev/null; }
+# the unit's main pid (the pidfile is not readable by the lab user); empty
+# when it is not running
+agent_pid() {
+    local p
+    p=$(systemctl show -p MainPID --value northnarrow-agent 2>/dev/null)
+    [[ $p =~ ^[1-9][0-9]*$ ]] && echo "$p"
+}
 posture() { bn_admin; sudo "$ADMIN" status 2>/dev/null </dev/null | awk -F': *' '/^posture/ {print $2; exit}'; }
 mono_ns() { python3 -I -c 'import time; print(time.monotonic_ns())'; }
 bn_status() { bn_admin; timeout 60 sudo "$ADMIN" status --key "$KEY" --json 2>/dev/null </dev/null | tail -1; }
@@ -235,7 +240,7 @@ bn_mark() {
 }
 
 bn_sampler_start() {
-    python3 -I "$BN_DIR/benign.py" sample --pidfile "$PIDFILE" --out "$OUT/samples.txt" \
+    python3 -I "$BN_DIR/benign.py" sample --out "$OUT/samples.txt" \
         --stop "$OUT/sample.stop" --interval 1 --max-secs 7200 </dev/null >/dev/null 2>&1 &
     SAMPLER=$!
 }
@@ -282,8 +287,9 @@ bn_step() {
 }
 
 # The health after the scenario: both units active (waiting up to 120 s for
-# a respawn), our LSM programs loaded (deploy/lab/lib/our-lsm.sh: by name,
-# never systemd's), every signed chain verifying, no failed unit.
+# a respawn), the agent's pins in place, no capability missing from its
+# signed manifest, not detect-only, every signed chain verifying, no
+# failed unit.
 bn_health() {
     local i a w n
     for i in $(seq 1 60); do
@@ -293,9 +299,10 @@ bn_health() {
         sleep 2
     done
     sleep 5
-    # shellcheck source=../lib/our-lsm.sh
-    . "$BN_DIR/../lib/our-lsm.sh"
-    n=$(our_progs_count 2>/dev/null) || n=unknown
+    # the pins, not `bpftool prog show`: a root bpftool handle on the
+    # agent's programs is itself a signed High (NN-L-BPF-002), which the
+    # measure would count
+    n=$(sudo find "$PIN_ROOT" -mindepth 1 2>/dev/null </dev/null | wc -l)
     bn_admin
     timeout 600 sudo "$ADMIN" chain verify > "$OUT/chain.txt" 2>&1 </dev/null
     local crc=$?
@@ -304,13 +311,17 @@ bn_health() {
         echo "agent=$(systemctl is-active northnarrow-agent 2>/dev/null)"
         echo "watchdog=$(systemctl is-active northnarrow-watchdog 2>/dev/null)"
         echo "agent_pid=$(agent_pid)"
-        echo "lsm_programs=$n"
+        echo "pins=$n"
         echo "chain_verify_rc=$crc"
         echo "chain_verify_tail=$(tail -2 "$OUT/chain.txt" | tr '\n\t' '  ' | cut -c1-240)"
         echo "failed_units=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | paste -sd, -)"
     } > "$OUT/health.txt"
     bn_status > "$OUT/status1.json"
-    echo "detect_only=$(python3 -I -c 'import json, sys; print(str(json.loads(open(sys.argv[1]).read().splitlines()[-1]).get("detect_only")).lower())' "$OUT/status1.json" 2>/dev/null)" >> "$OUT/health.txt"
+    python3 -I -c 'import json, sys
+d = json.loads(open(sys.argv[1]).read().splitlines()[-1])
+print("detect_only=" + str(d.get("detect_only")).lower())
+print("cap_missing=" + json.dumps((d.get("capabilities") or {}).get("missing")))
+print("degradations=" + json.dumps(d.get("degradations"))[:300])' "$OUT/status1.json" >> "$OUT/health.txt" 2>/dev/null
 }
 
 # A health check in the middle of a scenario (after one fault of several):
@@ -318,7 +329,7 @@ bn_health() {
 bn_health_mid() { # <label>
     BN_HEALTH_LABEL=$1 bn_health
     { cat "$OUT/health.txt"; echo "--"; } >> "$OUT/mid-health.txt"
-    echo "     health $1: $(grep -E '^(agent|watchdog|lsm_programs|chain_verify_rc|detect_only|failed_units)=' "$OUT/health.txt" | tr '\n' ' ')"
+    echo "     health $1: $(grep -E '^(agent|watchdog|pins|chain_verify_rc|detect_only|cap_missing|failed_units)=' "$OUT/health.txt" | tr '\n' ' ')"
 }
 
 # The anti-tamper refusals in the agent's journal since the mark, each inode

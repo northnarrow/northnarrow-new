@@ -4,10 +4,11 @@
 Standard library only; run it as `python3 -I benign.py …` (nothing is
 imported from the current directory or the environment), as the lab user.
 
-  sample --pidfile F --out F --stop F [--interval S] [--max-secs N]
-      every S seconds, one line "<monotonic ns> <agent pid> <ticks> <rss kB>"
-      for the agent (the pid its pidfile names) and its workers (its
-      children named nn-worker-*): utime+stime in clock ticks, VmRSS summed.
+  sample --out F --stop F [--interval S] [--max-secs N] [--procs F]
+      every S seconds, one line "<monotonic ns> <rss kB> <pid>:<ticks>,…"
+      for every process of the agent's unit cgroup (the agent and its
+      nn-worker-* children; its cgroup.procs is world-readable, its pidfile
+      is not): utime+stime in clock ticks, VmRSS summed.
       Ends when the stop file exists or after N seconds.
   result --scenario S --dir D --run R --guest G --kernel K --agent A --rc N
       one JSON object for a scenario run, from the files benign-lib.sh left
@@ -69,33 +70,35 @@ def rss_kb(pid):
     return 0
 
 
-def agent_sample(pidfile):
+AGENT_CGROUP = "/sys/fs/cgroup/northnarrow.slice/northnarrow-agent.service/cgroup.procs"
+
+
+def agent_sample(procs=AGENT_CGROUP):
+    """{pid: ticks} and the RSS (kB) summed over every process of the
+    agent's unit cgroup (the agent and its nn-worker-* children):
+    cgroup.procs is world-readable, the agent's pidfile is not."""
     try:
-        with open(pidfile) as fh:
-            pid = int(fh.read().split()[0])
-    except (OSError, ValueError, IndexError):
+        with open(procs) as fh:
+            pids = [int(x) for x in fh.read().split()]
+    except (OSError, ValueError):
         return None
-    me = proc_stat(pid)
-    if me is None:
-        return None
-    ticks, rss = me[2], rss_kb(pid)
-    for d in os.listdir("/proc"):
-        if not d.isdigit():
+    ticks, rss = {}, 0
+    for pid in pids:
+        st = proc_stat(pid)
+        if st is None:
             continue
-        s = proc_stat(int(d))
-        if s and s[1] == pid and s[0].startswith("nn-worker"):
-            ticks += s[2]
-            rss += rss_kb(int(d))
-    return pid, ticks, rss
+        ticks[pid] = st[2]
+        rss += rss_kb(pid)
+    return (ticks, rss) if ticks else None
 
 
 def cmd_sample(a):
     end = time.monotonic() + float(a["max-secs"])
     with open(a["out"], "a") as out:
         while time.monotonic() < end and not os.path.exists(a["stop"]):
-            s = agent_sample(a["pidfile"])
+            s = agent_sample(a.get("procs") or AGENT_CGROUP)
             if s:
-                out.write("%d %d %d %d\n" % (time.monotonic_ns(), s[0], s[1], s[2]))
+                out.write("%d %d %s\n" % (time.monotonic_ns(), s[1], ",".join("%d:%d" % kv for kv in sorted(s[0].items()))))
                 out.flush()
             time.sleep(float(a["interval"]))
     return 0
@@ -112,19 +115,25 @@ def pct(values, p):
 
 def sample_stats(lines, hz=HZ):
     """CPU % (one CPU = 100) per interval and RSS MiB: p50/p95/p99/max.
-    An interval across an agent restart (the pid changed) is skipped."""
+    A sample line: "<monotonic ns> <rss kB> <pid>:<ticks>,…". The CPU of an
+    interval: the ticks each process gained since the sample before (a
+    process new in it counts all of its ticks); an agent restart (a new
+    main process) is counted in `pid_changes`."""
     cpu, rss, prev, restarts = [], [], None, 0
     for line in lines:
+        f = line.split()
         try:
-            t, pid, ticks, kb = (int(x) for x in line.split())
-        except ValueError:
+            t, kb = int(f[0]), int(f[1])
+            ticks = dict((int(p), int(n)) for p, n in (x.split(":") for x in f[2].split(",")))
+        except (ValueError, IndexError):
             continue
         rss.append(kb / 1024.0)
-        if prev and prev[1] == pid and t > prev[0]:
-            cpu.append((ticks - prev[2]) / float(hz) / ((t - prev[0]) / 1e9) * 100.0)
-        elif prev and prev[1] != pid:
-            restarts += 1
-        prev = (t, pid, ticks)
+        if prev and t > prev[0]:
+            gained = sum(n - prev[1].get(p, 0) for p, n in ticks.items() if n >= prev[1].get(p, 0))
+            cpu.append(gained / float(hz) / ((t - prev[0]) / 1e9) * 100.0)
+            if min(ticks) not in prev[1]:
+                restarts += 1
+        prev = (t, ticks)
 
     def four(v):
         if not v:
@@ -185,6 +194,15 @@ def stages(status):
     return out
 
 
+def decision(status, field):
+    """{"P0": n, …}: one field of each queue's decision latency."""
+    out = {}
+    for q in ((status or {}).get("event_bus_decision") or {}).get("queues") or []:
+        if isinstance(q.get(field), (int, float)):
+            out[str(q.get("priority"))] = q[field]
+    return out
+
+
 def denial_counters(status):
     """The deny and would-deny counters of the exec quarantine and policy."""
     out = {}
@@ -211,6 +229,14 @@ def drops(s0, s1):
 
 def tsv_rows(text):
     return [line.split("\t") for line in text.splitlines() if line.startswith("TSV\t")]
+
+
+def refused(resp):
+    """An anti-tamper verdict's response that says the operation was
+    refused (`deny=<op>`, "refused …"), not one let through ("not refused:
+    … let through": the agent's family, PID 1 in a window)."""
+    r = resp.strip()
+    return not r.startswith("not refused") and ("deny=" in r or r.startswith("refused") or " refused" in r)
 
 
 def would_have(action_lines):
@@ -253,7 +279,7 @@ def false_positives(report, refusals, audit_lines, action_lines=()):
             fps.append({"kind": "combat", "rule": "COMBAT", "detail": r[4] if len(r) > 4 else ""})
         elif kind == "verdict" and len(r) >= 10:
             rule, sev, resp, n = r[4], r[5], r[6], int(r[8]) if r[8].isdigit() else 1
-            acting = resp not in PASSIVE or SEV_RANK.get(sev.lower(), 0) >= 2 or "deny" in rule.lower() or rule.startswith("NN-L-AT-")
+            acting = SEV_RANK.get(sev.lower(), 0) >= 2 or refused(resp) or (resp not in PASSIVE and not resp.startswith("not refused"))
             if acting:
                 fps.append({"kind": "verdict", "rule": rule, "severity": sev, "response": resp, "count": n, "who": r[9] if len(r) > 9 else "", "files": r[10] if len(r) > 10 else ""})
             else:
@@ -293,9 +319,11 @@ def health_of(h, s1):
         why.append("agent %s" % h.get("agent"))
     if h.get("watchdog") != "active":
         why.append("watchdog %s" % h.get("watchdog"))
-    n = h.get("lsm_programs", "unknown")
+    n = h.get("pins", "unknown")
     if not n.isdigit() or int(n) == 0:
-        why.append("our LSM programs: %s" % n)
+        why.append("pins: %s" % n)
+    if h.get("cap_missing") not in (None, "", "[]"):
+        why.append("capabilities missing: %s" % h.get("cap_missing"))
     do = h.get("detect_only")
     if do in ("true", "false"):
         if do == "true":
@@ -308,7 +336,7 @@ def health_of(h, s1):
         why.append("chain verify rc=%s" % h.get("chain_verify_rc"))
     if h.get("failed_units"):
         why.append("failed units: %s" % h.get("failed_units"))
-    return {"ok": not why, "why": why, "lsm_programs": n, "posture": (s1 or {}).get("posture"), "failed_units": h.get("failed_units", ""), "label": h.get("label", "")}
+    return {"ok": not why, "why": why, "pins": n, "degradations": h.get("degradations", ""), "posture": (s1 or {}).get("posture"), "failed_units": h.get("failed_units", ""), "label": h.get("label", "")}
 
 
 def cmd_result(a):
@@ -346,6 +374,8 @@ def cmd_result(a):
         "records_low": records,
         "audit_ops": ops,
         "drops": drops(s0, s1),
+        "decision_over_budget": delta_map(decision(s0, "over_budget"), decision(s1, "over_budget")),
+        "decision_delay_p99_us": decision(s1, "delay_p99_us"),
         "denial_counters": delta_map(denial_counters(s0), denial_counters(s1)),
         "resources": sample_stats(read(os.path.join(d, "samples.txt")).splitlines()),
         "health": health,
@@ -501,9 +531,9 @@ def selftest():
         if not cond:
             fails.append(what)
 
-    st = sample_stats(["1000000000 7 100 10240", "2000000000 7 150 20480", "3000000000 7 150 20480", "4000000000 9 5 1024", "5000000000 9 30 1024"], hz=100)
-    check(st["cpu_pct"]["max"] == 50.0 and st["cpu_pct"]["p50"] == 25.0, "cpu percentiles %s" % st)
-    check(st["pid_changes"] == 1 and st["rss_mib"]["max"] == 20.0, "restart and rss %s" % st)
+    st = sample_stats(["1000000000 10240 7:100,8:10", "2000000000 20480 7:140,8:20", "3000000000 20480 7:140,8:20", "4000000000 1024 9:5", "5000000000 1024 9:30", "junk"], hz=100)
+    check(st["cpu_pct"]["max"] == 50.0 and st["cpu_pct"]["p50"] == 5.0 and st["cpu_pct"]["p95"] == 50.0, "cpu percentiles %s" % st)
+    check(st["pid_changes"] == 1 and st["rss_mib"]["max"] == 20.0 and st["samples"] == 5, "restart and rss %s" % st)
     check(pct([], 50) is None and pct([3], 99) == 3, "pct edges")
     check(delta_map({"a": 5, "b": 2}, {"a": 7, "b": 1, "c": 0}) == {"a": 2, "b": 1}, "delta with a restart")
     s0 = {"ringbuf_drops": {"events": 3}, "event_bus": {"queues": [{"priority": "P2", "class": "file", "dropped": 1}]}}
@@ -513,6 +543,7 @@ def selftest():
         [
             "TSV\tverdict\tx\tstep a\tR009_RootExecFromUserPath\tHigh\tKillProcessTree\tObserving\t2\tfoo\t",
             "TSV\tverdict\tx\tstep a\tNN-L-PROC-001\tLow\tLog\tObserving\t5\tbar\t",
+            "TSV\tverdict\tx\tstep a\tNN-L-AT-001_AntiTamperDenial\tLow\tnot refused: signal 9 to protected pid 5 let through (the agent's family)\tObserving\t1\ttokio-rt-worker\t",
             "TSV\twould\tx\tKillProcessTree\t3",
             "TSV\tkill\tx\tstep b\tR009\t1\tfoo\tObserving\tkilled",
         ]
@@ -522,11 +553,12 @@ def selftest():
     check([f["rule"] for f in fps if f["kind"] == "would"] == ["R009_RootExecFromUserPath"], "would by rule %s" % fps)
     kinds = sorted(f["kind"] for f in fps)
     check(kinds == ["audit", "kill", "refusal", "verdict", "would"], "fp kinds %s" % kinds)
-    check(rec == 5 and ops == {"tamper_refused": 1, "agent_boot": 1}, "records and ops %s %s" % (rec, ops))
-    h = health_of({"agent": "active", "watchdog": "active", "lsm_programs": "19", "chain_verify_rc": "0", "failed_units": ""}, {"detect_only": False})
+    check(rec == 6 and ops == {"tamper_refused": 1, "agent_boot": 1}, "records and ops %s %s" % (rec, ops))
+    h = health_of({"agent": "active", "watchdog": "active", "pins": "153", "cap_missing": "[]", "chain_verify_rc": "0", "failed_units": ""}, {"detect_only": False})
     check(h["ok"], "healthy %s" % h)
-    h = health_of({"agent": "failed", "watchdog": "active", "lsm_programs": "unknown", "chain_verify_rc": "1", "failed_units": "x.service"}, {"detect_only": True})
-    check(not h["ok"] and len(h["why"]) == 5, "unhealthy %s" % h)
+    h = health_of({"agent": "failed", "watchdog": "active", "pins": "0", "cap_missing": '["deny_hooks"]', "chain_verify_rc": "1", "failed_units": "x.service"}, {"detect_only": True})
+    check(not h["ok"] and len(h["why"]) == 6, "unhealthy %s" % h)
+    check(not refused("not refused: signal 9 to protected pid 5 let through") and refused("deny=write") and refused("refused: kill"), "refused()")
     e = {"kind": "fault", "fp_max": 0, "drops": "any", "allow": "^agent_", "note": ""}
     r = {"rc": 0, "false_positives": [{"kind": "audit", "rule": "agent_killed"}], "drops": {"ring": {"a": 9}}, "health": {"ok": True}, "steps": [{"name": "x", "rc": 0}]}
     check(verdict(r, e)[0] == "PASS", "allowed signature %s" % (verdict(r, e),))
@@ -563,7 +595,7 @@ def main(argv):
     for k, v in defaults.get(cmd, {}).items():
         a.setdefault(k, v)
     need = {
-        "sample": ("pidfile", "out", "stop"),
+        "sample": ("out", "stop"),
         "result": ("scenario", "dir", "run", "guest", "kernel", "agent", "rc"),
         "line": ("results", "run", "scenario"),
         "summary": ("results", "expected"),
