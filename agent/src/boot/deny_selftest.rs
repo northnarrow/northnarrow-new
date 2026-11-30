@@ -149,8 +149,16 @@ struct Expected {
 /// The self-tests' own denials, which the event loop takes once each (R11c,
 /// lab PR 264: what [`run`] returns; clones share it; lot 273b: the move
 /// guard's too, [`ExpectedDenial::also`]).
+///
+/// Lot 2.4b: the second field says the signal's refusal was taken — from
+/// this start's own rings, the only ones the event loop hands to
+/// [`ExpectedDenial::take`] (a predecessor's ring drained during an
+/// upgrade's handover never is): the handover's proof ([`handover_proof`]).
 #[derive(Clone, Debug, Default)]
-pub struct ExpectedDenial(Arc<Mutex<Vec<Expected>>>);
+pub struct ExpectedDenial(
+    Arc<Mutex<Vec<Expected>>>,
+    Arc<std::sync::atomic::AtomicBool>,
+);
 
 /// `CLOCK_MONOTONIC` in nanoseconds, the clock of `bpf_ktime_get_ns`.
 fn monotonic_ns() -> u64 {
@@ -165,14 +173,17 @@ fn monotonic_ns() -> u64 {
 
 impl ExpectedDenial {
     fn arm(child: u32, target: u32, from_ns: u64, until_ns: u64) -> Self {
-        Self(Arc::new(Mutex::new(vec![Expected {
-            operation: FsProtectOperation::Signal,
-            child,
-            detail: SELFTEST_SIGNAL as u64,
-            target,
-            from_ns,
-            until_ns,
-        }])))
+        Self(
+            Arc::new(Mutex::new(vec![Expected {
+                operation: FsProtectOperation::Signal,
+                child,
+                detail: SELFTEST_SIGNAL as u64,
+                target,
+                from_ns,
+                until_ns,
+            }])),
+            Arc::default(),
+        )
     }
 
     /// Lot 273b: the move guard's self-test denial too (its mover `child`,
@@ -198,8 +209,50 @@ impl ExpectedDenial {
     /// `true` when `event` is the self-test's own denial (consumed: once).
     /// The event loop calls it first, before the posture and the rules.
     pub fn take(&self, event: &Event) -> bool {
-        take_expected_denial(&self.0, event)
+        let taken = take_expected_denial(&self.0, event);
+        if taken
+            && matches!(
+                event,
+                Event::FsProtectDenial {
+                    operation: FsProtectOperation::Signal,
+                    ..
+                }
+            )
+        {
+            self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        taken
     }
+
+    /// Lot 2.4b: the self-test's signal refusal was read from this start's
+    /// own ring.
+    pub fn signal_refusal_seen(&self) -> bool {
+        self.1.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Lot 2.4b (the hardened handover's requirement 5): the proof that frees
+/// the predecessor's set — made here only (`xtask/tests/held_pins.rs`):
+/// every program of this start attached (`attached`, none `missing`), the
+/// self-test's attempt refused (`outcome`) and that refusal read from this
+/// start's own ring (`expected`): with both sets attached, the newest link
+/// runs first and a refusal skips the rest, so a refusal recorded by the
+/// predecessor's hooks alone says this start's did not refuse. A timeout,
+/// an inconclusive or a delivered attempt is no proof (fail-closed: the old
+/// set stays enforcing).
+pub fn handover_proof(
+    attached: usize,
+    missing: &[String],
+    outcome: &SelfTestOutcome,
+    expected: &ExpectedDenial,
+) -> Result<antitamper_bpf::held::Verified, String> {
+    antitamper_bpf::held::Verified::from_selftest(
+        attached,
+        missing,
+        *outcome == SelfTestOutcome::Denied,
+        expected.signal_refusal_seen(),
+    )
+    .map_err(|why| format!("{why} (self-test: {})", outcome.describe()))
 }
 
 fn take_expected_denial(expected: &Mutex<Vec<Expected>>, event: &Event) -> bool {
@@ -530,6 +583,40 @@ mod tests {
             operation: FsProtectOperation::Signal,
             timestamp_ns: ts,
         }
+    }
+
+    /// Named test (lot 2.4b, requirement 5): the handover's proof needs
+    /// the self-test's refusal READ from this start's own ring — the
+    /// child's exit status alone (the predecessor's hooks may have refused
+    /// it) is none; an inconclusive or delivered attempt (a timeout) is
+    /// none; a program missing is none.
+    #[test]
+    fn the_handover_proof_needs_the_refusal_read_from_the_own_ring() {
+        let sig = SELFTEST_SIGNAL as u64;
+        let expected = ExpectedDenial::arm(4242, 100, 1_000, 2_000);
+        let e = handover_proof(30, &[], &SelfTestOutcome::Denied, &expected).unwrap_err();
+        assert!(e.contains("own ring"), "{e}");
+        // another child's refusal is not the self-test's
+        assert!(!expected.take(&denial(4243, sig, 100, 1_500)));
+        assert!(!expected.signal_refusal_seen());
+        assert!(expected.take(&denial(4242, sig, 100, 1_500)));
+        assert!(expected.signal_refusal_seen());
+        assert_eq!(
+            handover_proof(30, &[], &SelfTestOutcome::Denied, &expected)
+                .unwrap()
+                .programs(),
+            30
+        );
+        let timeout = SelfTestOutcome::Inconclusive("the child did not exit within 5 s".into());
+        let e = handover_proof(30, &[], &timeout, &expected).unwrap_err();
+        assert!(
+            e.contains("not refused") && e.contains("inconclusive"),
+            "{e}"
+        );
+        assert!(handover_proof(30, &[], &SelfTestOutcome::NotDenied, &expected).is_err());
+        assert!(handover_proof(30, &["x".into()], &SelfTestOutcome::Denied, &expected).is_err());
+        // a clone shares what was seen
+        assert!(expected.clone().signal_refusal_seen());
     }
 
     /// Lot 273b: the move guard's refusal is taken once, beside the
