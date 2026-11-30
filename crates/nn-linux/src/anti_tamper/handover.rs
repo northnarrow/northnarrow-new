@@ -440,77 +440,33 @@ pub fn pin_rings(root: &Path) -> Result<Vec<String>, String> {
     Ok(pinned)
 }
 
-/// How far the handover went ([`STATE_PATH`], one line).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum State {
-    /// This start attached (its set pinned in the fresh root) with the
-    /// predecessor's set adopted.
-    Attached(u64),
-    /// The proof made: the predecessor's pins are being released.
-    Releasing(u64),
-    /// Released: only this start's set is attached.
-    Released(u64),
-    /// Not released (why): the predecessor's set stays enforcing.
-    Kept(u64, String),
-    /// Not taken (why: a [`Leftover`]): this start runs alone on its own
-    /// set, attached and self-tested; the installer removes the leftover.
-    Alone(u64, String),
-}
+/// How far the handover went ([`STATE_PATH`]): signed with the agent's
+/// key and bound to the window and the boot (the fix round of #662, F4:
+/// `nn_proto::handover_state`).
+pub use nn_proto::handover_state::State;
 
-impl State {
-    /// Its line.
-    pub fn line(&self) -> String {
-        match self {
-            State::Attached(g) => format!("attached {g}\n"),
-            State::Releasing(g) => format!("releasing {g}\n"),
-            State::Released(g) => format!("released {g}\n"),
-            State::Kept(g, why) => format!("kept {g} {}\n", why.replace('\n', " ")),
-            State::Alone(g, why) => format!("alone {g} {}\n", why.replace('\n', " ")),
-        }
-    }
-
-    /// The state a line says, `None` for another text.
-    pub fn parse(text: &str) -> Option<State> {
-        let line = text.lines().next()?;
-        let mut w = line.splitn(3, ' ');
-        let (word, g) = (w.next()?, w.next()?.parse::<u64>().ok()?);
-        Some(match word {
-            "attached" => State::Attached(g),
-            "releasing" => State::Releasing(g),
-            "released" => State::Released(g),
-            "kept" => State::Kept(g, w.next().unwrap_or("").to_string()),
-            "alone" => State::Alone(g, w.next().unwrap_or("").to_string()),
-            _ => return None,
-        })
-    }
-
-    /// The window's generation.
-    pub fn generation(&self) -> u64 {
-        match self {
-            State::Attached(g)
-            | State::Releasing(g)
-            | State::Released(g)
-            | State::Kept(g, _)
-            | State::Alone(g, _) => *g,
-        }
-    }
-}
-
-/// Write `state` to `path` (replaced atomically, root-readable: the
-/// installer reads it).
+/// Write `state` to `path` (replaced atomically, root-readable): signed
+/// with the agent's key (the start's, [`install_signer`]) and bound to this
+/// boot — the installer reads it only through `nn-admin handover-state`,
+/// which verifies both and the window's generation. No key held: not
+/// written (the installer's `unknown`: the old set stays).
 pub fn write_state(path: &Path, state: &State) -> Result<(), String> {
-    antitamper_bpf::atomic_file::replace(path, state.line().as_bytes(), 0o644)
-        .map_err(|e| format!("writing {}: {e}", path.display()))
+    let signer = SIGNER
+        .get()
+        .ok_or("the agent's key is not held by this start: the state cannot be signed")?;
+    write_state_signed(path, state, signer.as_ref(), &boot_id()?)
 }
 
-/// The state at `path` — root's own regular file only, else `None`.
-pub fn read_state(path: &Path) -> Option<State> {
-    use std::os::unix::fs::MetadataExt;
-    let m = std::fs::symlink_metadata(path).ok()?;
-    if !m.file_type().is_file() || m.uid() != 0 || m.mode() & 0o022 != 0 || m.len() > 4096 {
-        return None;
-    }
-    State::parse(&std::fs::read_to_string(path).ok()?)
+/// [`write_state`] with `signer` and the boot `boot`.
+pub fn write_state_signed(
+    path: &Path,
+    state: &State,
+    signer: &dyn Signer,
+    boot: &str,
+) -> Result<(), String> {
+    let text = state.signed_with(boot, |m| signer.sign(m))?;
+    antitamper_bpf::atomic_file::replace(path, text.as_bytes(), 0o644)
+        .map_err(|e| format!("writing {}: {e}", path.display()))
 }
 
 /// The adopted pins of the pending handover (absolute paths): the census
@@ -1682,32 +1638,42 @@ mod tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
-    /// Named test (lot 2.4b, B4): the state the installer waits on, line
-    /// by line; another text is no state.
+    /// Named test (lot 2.4b, B4; the fix round of #662, F4): the state the
+    /// installer waits on is written signed by the agent's key for this
+    /// boot — one state line, the reason on it — and verifies only with
+    /// that key, for its window and boot.
     #[test]
-    fn the_handover_state_is_one_line_the_installer_reads() {
+    fn the_handover_state_is_signed_for_its_window_and_boot() {
+        let dir = std::env::temp_dir().join(format!("nn-ho-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("handover.state");
+        let boot = "b00t-1";
+        let key = Key(ed25519_dalek::SigningKey::from_bytes(&[0x24; 32]));
+        let other = Key(ed25519_dalek::SigningKey::from_bytes(&[0x25; 32]));
         for st in [
             State::Attached(7),
             State::Releasing(7),
             State::Released(7),
             State::Kept(7, "the self-test: inconclusive\n(timeout)".into()),
+            State::Alone(7, "its manifest: a bad signature".into()),
         ] {
-            let line = st.line();
-            assert!(
-                line.ends_with('\n') && line.matches('\n').count() == 1,
-                "{line:?}"
-            );
-            let back = State::parse(&line).unwrap();
+            write_state_signed(&path, &st, &key, boot).unwrap();
+            let raw = std::fs::read(&path).unwrap();
+            let back =
+                nn_proto::handover_state::judge(&raw, &key.verifying_key(), 7, boot).unwrap();
             assert_eq!(back.generation(), 7);
             if let State::Kept(_, why) = &back {
                 assert!(why.contains("inconclusive") && !why.contains('\n'));
             } else {
                 assert_eq!(back, st);
             }
+            assert!(
+                nn_proto::handover_state::judge(&raw, &other.verifying_key(), 7, boot).is_err()
+            );
+            assert!(nn_proto::handover_state::judge(&raw, &key.verifying_key(), 8, boot).is_err());
         }
-        assert_eq!(State::parse("released x\n"), None);
-        assert_eq!(State::parse("gone 7\n"), None);
-        assert_eq!(State::parse(""), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The `(dev, ino)` of the directory at `p`, as the manifest names it.

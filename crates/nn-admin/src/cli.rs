@@ -152,6 +152,9 @@ macro_rules! eprintln {
 const DEFAULT_SOCKET: &str = "/run/northnarrow/admin.sock";
 const DEFAULT_PUB_PATH: &str = "/etc/northnarrow/admin.pub";
 const DEFAULT_AUDIT_LOG_PATH: &str = "/etc/northnarrow/audit.log";
+/// Lot 2.4b (the fix round of #662, F4): where the new agent writes its
+/// signed word on an upgrade's handover.
+const DEFAULT_HANDOVER_STATE_PATH: &str = "/run/northnarrow/handover.state";
 const DEFAULT_SIGNING_KEY_PATH: &str = "/etc/northnarrow/agent.sig.key";
 /// Default path of the per-install agent UUID. Must match
 /// `Cli::agent_id_file` in `agent/src/main.rs` so nn-admin and the
@@ -712,6 +715,26 @@ enum Cmd {
         generation: Option<u64>,
         #[arg(long, default_value = DEFAULT_SOCKET)]
         socket: PathBuf,
+    },
+
+    // Lot 2.4b (the fix round of #662, F4).
+    /// For the installer's script during an upgrade: the new agent's word on
+    /// the handover (`attached`, `releasing`, `released`, `kept <why>`,
+    /// `alone <why>`), printed only when its signature verifies with the
+    /// agent's key and it is this window's and this boot's — otherwise
+    /// `unknown <why>` (exit 3), on which the installer never removes the
+    /// old set.
+    HandoverState {
+        /// The state file the new agent writes.
+        #[arg(long, value_name = "PATH", default_value = DEFAULT_HANDOVER_STATE_PATH)]
+        state: PathBuf,
+        /// The window's number (default: NN_WINDOW_GENERATION).
+        #[arg(long)]
+        generation: Option<u64>,
+        /// Signing-key file whose published `agent.sig.pub` (next to it)
+        /// verifies the state.
+        #[arg(long = "agent-sig-key", default_value = DEFAULT_SIGNING_KEY_PATH)]
+        agent_sig_key: PathBuf,
     },
 
     // Lot 2.3b: the single-use leases for PID 1's link removals.
@@ -2569,6 +2592,28 @@ pub fn run<H: AdminHost>(host: &H) -> ExitCode {
                     &watchdog.to_string_lossy(),
                 ),
             ),
+            Err(code) => code,
+        },
+        Cmd::HandoverState {
+            state,
+            generation,
+            agent_sig_key,
+        } => match window_generation(generation) {
+            Ok(g) => {
+                let judged = load_audit_pubkey(host, None, &agent_sig_key)
+                    .map_err(|e| format!("the agent's key: {e:#}"))
+                    .and_then(|k| crate::admin_cli::handover_state(&state, &k, g));
+                match judged {
+                    Ok(st) => {
+                        println!("{}", st.line());
+                        ExitCode::SUCCESS
+                    }
+                    Err(why) => {
+                        println!("unknown {}", why.replace('\n', " "));
+                        ExitCode::from(3)
+                    }
+                }
+            }
             Err(code) => code,
         },
         Cmd::WindowLease {

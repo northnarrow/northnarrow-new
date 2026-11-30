@@ -8937,7 +8937,7 @@ fn a_refused_handover_s_rollback_waits_for_the_new_agent_s_exit() {
     fs::create_dir_all(dir.join("bpf/northnarrow-handover")).unwrap();
     fs::create_dir_all(dir.join("bpf/northnarrow")).unwrap();
     fs::write(dir.join("bpf/northnarrow/link_x"), "").unwrap();
-    fs::write(dir.join("handover.state"), "kept 7 no proof\n").unwrap();
+    fs::write(dir.join("handover.state"), "signed kept 7 no proof\n").unwrap();
     // `is-active`: activating, active, active, then failed (exit 3)
     let going = "HANDOVER_EXIT_WAIT=5\n\
         systemctl() { case \"$1\" in is-active) n=$(cat \"$T/n\" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > \"$T/n\"; \
@@ -8974,7 +8974,7 @@ fn a_refused_handover_s_rollback_waits_for_the_new_agent_s_exit() {
     // an agent that never exits: its own window's path (rc 1), said
     let dir = handover_case("handover-kept-stuck", 0);
     fs::create_dir_all(dir.join("bpf/northnarrow-handover")).unwrap();
-    fs::write(dir.join("handover.state"), "kept 7 no proof\n").unwrap();
+    fs::write(dir.join("handover.state"), "signed kept 7 no proof\n").unwrap();
     let stuck = "HANDOVER_EXIT_WAIT=1\nsystemctl() { [ \"$1\" = is-active ] && { [ \"$2\" = --quiet ] || echo active; return 0; }; }";
     let (_, out, err) = handover_run(&dir, stuck, "handover_take_down; echo rc=$?");
     assert!(out.contains("rc=1"), "{out}{err}");
@@ -8997,7 +8997,13 @@ fn handover_case(name: &str, admin_rc: i32) -> PathBuf {
     write_exec(
         &dir.join("bin/nn-admin"),
         &format!(
-            "echo \"nn-admin $*\" >> \"{}/calls\"\n[ {admin_rc} = 0 ] || echo 'refused: no MANIFEST.sha256 in the tree' >&2\nexit {admin_rc}",
+            // the fix round of #662 (F4): `handover-state` stands for the
+            // real verb's check — a state line `signed <word>` is one whose
+            // signature, window and boot verified; anything else `unknown`
+            "if [ \"$1\" = handover-state ]; then l=$(head -n 1 -- \"$3\" 2>/dev/null); \
+             case $l in 'signed '*) echo \"${{l#signed }}\"; exit 0;; esac; \
+             echo \"unknown the state's signature is not the agent key's\"; exit 3; fi\n\
+             echo \"nn-admin $*\" >> \"{}/calls\"\n[ {admin_rc} = 0 ] || echo 'refused: no MANIFEST.sha256 in the tree' >&2\nexit {admin_rc}",
             dir.display()
         ),
     );
@@ -9147,29 +9153,37 @@ fn the_upgrade_goes_on_only_once_the_new_agent_released_the_old_set() {
             ),
         )
     };
-    let (_, out, _) = run(Some("released 5\n"), "active", 2);
+    let (_, out, _) = run(Some("signed released 5\n"), "active", 2);
     assert!(
         out.contains("rc=0") && out.contains("released the old set"),
         "{out}"
     );
-    let (_, out, _) = run(Some("kept 5 the self-test: inconclusive\n"), "failed", 2);
+    let (_, out, _) = run(
+        Some("signed kept 5 the self-test: inconclusive\n"),
+        "failed",
+        2,
+    );
     assert!(
         out.contains("rc=1") && out.contains("inconclusive"),
         "{out}"
     );
     // its word read at once while it still runs (not after the wait)
-    let (_, out, _) = run(Some("kept 5 the self-test: inconclusive\n"), "active", 2);
+    let (_, out, _) = run(
+        Some("signed kept 5 the self-test: inconclusive\n"),
+        "active",
+        2,
+    );
     assert!(
         out.contains("rc=1") && out.contains("kept the old set enforcing: 5 the self-test"),
         "{out}"
     );
     // its word written as it exits, read once more after the exit
     let _ = fs::remove_file(dir.join("handover.state"));
-    fs::write(dir.join("handover.state"), "attached 5\n").unwrap();
+    fs::write(dir.join("handover.state"), "signed attached 5\n").unwrap();
     let (_, out, _) = handover_run(
         &dir,
         "systemctl() { case $1 in is-active) [ \"${2:-}\" = --quiet ] && return 1; \
-         echo 'kept 5 no proof: timeout' > \"$HANDOVER_STATE\"; echo failed;; esac; }\nsleep() { :; }",
+         echo 'signed kept 5 no proof: timeout' > \"$HANDOVER_STATE\"; echo failed;; esac; }\nsleep() { :; }",
         "HANDOVER_WAIT=2\nhandover_start_agent; echo \"rc=$? why=$HANDOVER_FAILURE\"",
     );
     assert!(
@@ -9183,24 +9197,85 @@ fn the_upgrade_goes_on_only_once_the_new_agent_released_the_old_set() {
         out.contains("rc=1") && out.contains("stopped before its handover"),
         "{out}"
     );
-    let (_, out, _) = run(Some("attached 5\n"), "active", 1);
+    let (_, out, _) = run(Some("signed attached 5\n"), "active", 1);
     assert!(
         out.contains("rc=1") && out.contains("no handover within 1s"),
         "{out}"
     );
     // a crash after its attach: started once more (it re-adopts), never twice
     let _ = fs::remove_file(dir.join("calls"));
-    let (_, out, _) = run(Some("releasing 5\n"), "failed", 2);
+    let (_, out, _) = run(Some("signed releasing 5\n"), "failed", 2);
     assert!(
         out.contains("rc=1") && out.contains("started again, it adopts the old set again"),
         "{out}"
     );
     let calls = fs::read_to_string(dir.join("calls")).unwrap_or_default();
     assert_eq!(calls.matches("start").count(), 2, "{calls}");
-    let (_, out, _) = run(Some("attached 5\n"), "activating", 1);
+    let (_, out, _) = run(Some("signed attached 5\n"), "activating", 1);
     assert!(
         out.contains("rc=1") && out.contains("no handover within"),
         "{out}"
+    );
+}
+
+/// Named test (lot 2.4b, the fix round of #662, F4): the handover's state
+/// file is writable by any root outside the window; the installer reads it
+/// only through `nn-admin handover-state` (the agent's signature, this
+/// window, this boot). A forged raw word — `alone` (which removed the old
+/// set before the new one attached), `released` (a commit the new agent
+/// could still refuse), `kept` (a forced rollback), `attached` — is
+/// `unknown`: said, never acted on, the old set kept until the time runs
+/// out. No signed word but the old set released (only the new agent's
+/// release removes it) and the new agent running: the upgrade goes on.
+#[test]
+fn a_forged_handover_state_never_removes_the_old_set() {
+    let dir = handover_case("handover-forged", 0);
+    let old = dir.join("bpf/northnarrow-handover");
+    let active = "systemctl() { case $1 in is-active) [ \"${2:-}\" = --quiet ] && return 0; echo active;; esac; }\nsleep() { :; }";
+    for forged in [
+        "alone 0 forged\n",
+        "released 5\n",
+        "kept 5 forged\n",
+        "attached 5\n",
+    ] {
+        fs::create_dir_all(old.join("sub")).unwrap();
+        fs::write(old.join("sub/link_task_kill"), "old set").unwrap();
+        fs::write(dir.join("handover.state"), forged).unwrap();
+        let (_, out, err) = handover_run(
+            &dir,
+            active,
+            "HANDOVER_WAIT=1\nhandover_start_agent; echo \"rc=$? why=$HANDOVER_FAILURE\"",
+        );
+        assert!(
+            out.contains("rc=1") && out.contains("no handover within 1s"),
+            "{forged:?}: {out}{err}"
+        );
+        assert!(
+            old.join("sub/link_task_kill").exists(),
+            "{forged:?}: the old set removed: {out}{err}"
+        );
+        assert!(
+            err.contains("not the new agent's signed word"),
+            "{forged:?}: {err}"
+        );
+        // the rollback's read of it: a refusal never assumed, its exit
+        // waited for, the old set kept
+        let stuck = "HANDOVER_EXIT_WAIT=1\nsystemctl() { [ \"$1\" = is-active ] && { [ \"$2\" = --quiet ] || echo active; return 0; }; }";
+        let (_, out, err) = handover_run(&dir, stuck, "handover_take_down; echo rc=$?");
+        assert!(out.contains("rc=1"), "{forged:?}: {out}{err}");
+        assert!(old.join("sub/link_task_kill").exists(), "{forged:?}");
+    }
+    // the old set released by the new agent, its word hidden: goes on
+    fs::remove_dir_all(&old).unwrap();
+    let _ = fs::remove_file(dir.join("handover.state"));
+    let (_, out, err) = handover_run(
+        &dir,
+        active,
+        "HANDOVER_WAIT=1\nhandover_start_agent; echo \"rc=$? why=$HANDOVER_FAILURE\"",
+    );
+    assert!(
+        out.contains("rc=0") && err.contains("the old set is released and the new agent runs"),
+        "{out}{err}"
     );
 }
 
@@ -9222,7 +9297,7 @@ fn a_leftover_handover_directory_never_blocks_the_upgrade_and_goes_with_the_purg
     plant();
     fs::write(
         dir.join("handover.state"),
-        "alone 0 its manifest: a bad signature\n",
+        "signed alone 0 its manifest: a bad signature\n",
     )
     .unwrap();
     let active = "systemctl() { case $1 in is-active) [ \"${2:-}\" = --quiet ] && return 0; echo active;; esac; }\nsleep() { :; }";

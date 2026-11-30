@@ -208,13 +208,6 @@ const KNOWN: &[(&str, &str, &str)] = &[
          for a previous start's pair (its program's tag, type, link type): unread, nothing \
          vouches — the pair stays foreign (signed), never registered as the agent's own",
     ),
-    (
-        "crates/nn-linux/src/anti_tamper/handover.rs",
-        "read_to_string(path)",
-        "lot 2.4b: the handover's state (`/run/northnarrow/handover.state`): unreadable is \
-         judged absent — never a wider adoption (since the fix round of #662 no start's pin \
-         root is decided on it: only the signed manifest's next root is reused)",
-    ),
     // lot 2.3a: the block devices behind the agent's files, read at the
     // start: a failed read leaves a device out of the set (the start's warn
     // and the lab's case say which), never a refusal of the agent's own

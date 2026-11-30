@@ -419,7 +419,13 @@ fn the_handover_manifest_changes_only_inside_the_state_dir_s_dance() {
         "a second write of the manifest"
     );
     assert!(body(ho, "pub fn write_manifest(").contains("atomic_file::replace("));
-    assert!(body(ho, "pub fn write_state(").contains("atomic_file::replace("));
+    // the fix round of #662 (F4): the state signed before it is written
+    assert!(body(ho, "pub fn write_state(").contains("write_state_signed("));
+    let signed = body(ho, "pub fn write_state_signed(");
+    assert!(
+        signed.find("signed_with(").unwrap() < signed.find("atomic_file::replace(").unwrap(),
+        "the state written unsigned"
+    );
     assert!(body(ho, "pub fn write_for_stop(").contains("write_manifest(path, &text, dir)?;"));
     // the callers: the stop's handler with the start's dance (the admin
     // handles'), the start's finished-manifest removal and the release

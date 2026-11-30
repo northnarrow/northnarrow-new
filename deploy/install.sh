@@ -3005,7 +3005,8 @@ NN_SELF=install.sh
 # (`$BPFFS_ROOT-handover`) instead of removed: the old set's links stay
 # pinned and its deny hooks enforcing while the new agent loads into a
 # fresh root. The new agent releases the old set only once its own deny
-# hooks proved themselves ($HANDOVER_STATE: `released`), or keeps it
+# hooks proved themselves (its signed word, read through `nn-admin
+# handover-state`: `released`), or keeps it
 # (`kept`: it exits, the rollback below restores the old binaries' own
 # inodes — kept as `.nn-prev` hard links — and the restored agent adopts
 # its own set again). The running agent refusing the successor (an agent
@@ -3118,13 +3119,33 @@ handover_empty_root() {
     [[ -d "$BPFFS_ROOT" ]] && find "$BPFFS_ROOT" -mindepth 1 -delete 2>/dev/null
     return 0
 }
+# Lot 2.4b (the fix round of #662, F4): the new agent's word, read only
+# through nn-admin — signed with the agent's key, this window's generation
+# and this boot's (a root outside the window can write the file: its raw
+# first line once removed the old set before the new one attached). One
+# line: the word, or `unknown <why>` — on which nothing is removed.
+handover_read_state() {
+    local out
+    out=$("$BIN_DIR/nn-admin" handover-state --state "$HANDOVER_STATE" 2>/dev/null </dev/null) || true
+    out=${out%%$'\n'*}
+    case $out in
+        attached\ *|releasing\ *|released\ *|kept\ *|alone\ *) printf '%s\n' "$out" ;;
+        unknown\ *) printf '%s\n' "$out" ;;
+        *) echo "unknown no verified state" ;;
+    esac
+}
 # Start the new agent beside the old set and wait for its word.
 handover_start_agent() {
-    local i st restarted=0
+    local i st restarted=0 last=""
     echo "$NN_SELF: starting the new agent beside the old set (up to ${HANDOVER_WAIT}s for its handover)"
     systemctl start northnarrow-agent.service || true
     for ((i = 0; i < HANDOVER_WAIT * 2; i++)); do
-        st=$(head -n 1 -- "$HANDOVER_STATE" 2>/dev/null) || st=""
+        st=$(handover_read_state)
+        # an unverified state, said once each time it changes; never acted on
+        if [[ $st == unknown\ * ]]; then
+            [[ $st != "$last" && -e $HANDOVER_STATE ]] && echo "$NN_SELF: the handover's state is not the new agent's signed word (${st#unknown }): ignored, the old set stays" >&2
+            last=$st
+        fi
         case $st in
             released\ *)
                 echo "$NN_SELF: the new agent released the old set (${st}): no instant without our LSM programs"
@@ -3144,7 +3165,7 @@ handover_start_agent() {
             active|activating|reloading) ;;
             *)
             # one more read: its last word may follow its exit
-            st=$(head -n 1 -- "$HANDOVER_STATE" 2>/dev/null) || st=""
+            st=$(handover_read_state)
             [[ $st == kept\ * ]] && { HANDOVER_FAILURE="the new agent kept the old set enforcing: ${st#kept }"; return 1; }
             # it stopped after its attach, before the release (a crash):
             # started once more, it re-adopts the old set per its manifest
@@ -3163,6 +3184,14 @@ handover_start_agent() {
         esac
         sleep 0.5
     done
+    # no signed word, but the old set gone (only the new agent's release
+    # removes it: its hooks keep it from anyone outside this window) and the
+    # new agent running: its word was hidden, its release was made
+    if [[ $st == unknown\ * ]] && [[ ! -e "$(handover_dir)" && ! -L "$(handover_dir)" ]] &&
+        systemctl is-active --quiet northnarrow-agent.service; then
+        echo "$NN_SELF: no signed word from the new agent (${st#unknown }), but the old set is released and the new agent runs: the upgrade goes on" >&2
+        return 0
+    fi
     HANDOVER_FAILURE="no handover within ${HANDOVER_WAIT}s (${st:-no state}): the old set stays enforcing"
     return 1
 }
@@ -3210,10 +3239,10 @@ handover_wait_exit() {
 handover_take_down() {
     local st
     [[ -d "$(handover_dir)" ]] || return 1
-    st=$(head -n 1 -- "$HANDOVER_STATE" 2>/dev/null) || st=""
-    # a refusal said: its exit follows (never the window of an agent that
-    # is going)
-    [[ $st == kept\ * ]] && handover_wait_exit
+    st=$(handover_read_state)
+    # a refusal said (or a word not verified: it may be one): its exit
+    # follows (never the window of an agent that is going)
+    [[ $st == kept\ * || $st == unknown\ * ]] && handover_wait_exit
     if systemctl is-active --quiet northnarrow-agent.service; then
         return 1
     fi

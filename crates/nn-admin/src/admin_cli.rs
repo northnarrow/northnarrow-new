@@ -3160,6 +3160,48 @@ pub fn run_window_successor(
     )
 }
 
+/// Lot 2.4b (the fix round of #662, F4): `nn-admin handover-state` — the
+/// new agent's word during an upgrade's handover, as the installer may act
+/// on it: the state at `path` (a regular file, opened without following a
+/// link or blocking on a FIFO, at most `MAX_BYTES`) verified with the
+/// agent's key `key`, for the window `generation` and this boot. `Err(why)`
+/// is the installer's `unknown`: it never removes the old set on it.
+pub fn handover_state(
+    path: &Path,
+    key: &VerifyingKey,
+    generation: u64,
+) -> std::result::Result<nn_proto::handover_state::State, String> {
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map_err(|e| format!("the boot id: {e}"))?;
+    handover_state_in(path, key, generation, boot.trim())
+}
+
+/// [`handover_state`] in the boot `boot`.
+pub fn handover_state_in(
+    path: &Path,
+    key: &VerifyingKey,
+    generation: u64,
+    boot: &str,
+) -> std::result::Result<nn_proto::handover_state::State, String> {
+    use nn_proto::handover_state::{MAX_BYTES, judge};
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let m = f
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if !m.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let mut raw = Vec::new();
+    f.take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    judge(&raw, key, generation, boot)
+}
+
 /// Lot 2.3b: `nn-admin window-lease` — a single-use lease for PID 1's
 /// removal (or, `create`, the creation: never refused) of one of our units'
 /// enablement links, asked by a member of the window `generation`.
@@ -5339,5 +5381,67 @@ mod tests {
         let rows: Vec<&[u8]> = c.iter().map(|l| l.as_bytes()).collect();
         assert!(tail_linked(&rows, 2, Some(&pk)) && tail_linked(&rows, 0, None));
         assert!(!tail_linked(&rows, 3, None), "no row there");
+    }
+
+    /// Named test (lot 2.4b, the fix round of #662, F4): `nn-admin
+    /// handover-state` gives the installer the agent's signed word of its
+    /// window and boot only — a raw word (what install.sh read before),
+    /// another key's, another window's, another boot's, a link or a FIFO
+    /// (never blocking) is `unknown`.
+    #[test]
+    fn the_installer_takes_the_handover_s_word_only_signed_for_its_window() {
+        use nn_proto::handover_state::State;
+        let dir = TempDir::new().unwrap();
+        let key = SigningKey::from_bytes(&[0x31; 32]);
+        let pk = key.verifying_key();
+        let path = dir.path().join("handover.state");
+        let boot = "boot-a";
+        let signed = |st: &State, k: &SigningKey| st.signed_with(boot, |m| k.sign(m)).unwrap();
+        std::fs::write(&path, signed(&State::Released(4), &key)).unwrap();
+        assert_eq!(
+            handover_state_in(&path, &pk, 4, boot),
+            Ok(State::Released(4))
+        );
+        assert!(
+            handover_state_in(&path, &pk, 5, boot).is_err(),
+            "another window's"
+        );
+        assert!(
+            handover_state_in(&path, &pk, 4, "boot-b").is_err(),
+            "another boot's"
+        );
+        let other = SigningKey::from_bytes(&[0x32; 32]);
+        std::fs::write(&path, signed(&State::Alone(4, "x".into()), &other)).unwrap();
+        assert!(
+            handover_state_in(&path, &pk, 4, boot).is_err(),
+            "another key's"
+        );
+        for raw in [
+            "alone 4 forged\n",
+            "released 4\n",
+            "kept 4 forged\n",
+            "attached 4\n",
+        ] {
+            std::fs::write(&path, raw).unwrap();
+            assert!(handover_state_in(&path, &pk, 4, boot).is_err(), "{raw:?}");
+        }
+        // a link to a signed state, and a FIFO: refused, never blocking
+        let real = dir.path().join("real");
+        std::fs::write(&real, signed(&State::Released(4), &key)).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        assert!(handover_state_in(&path, &pk, 4, boot).is_err(), "a link");
+        std::fs::remove_file(&path).unwrap();
+        let st = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert!(
+            handover_state_in(&path, &pk, 4, boot)
+                .unwrap_err()
+                .contains("not a regular file")
+        );
+        assert!(handover_state_in(&dir.path().join("none"), &pk, 4, boot).is_err());
     }
 }
