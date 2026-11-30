@@ -2105,6 +2105,22 @@ fn the_successor_s_content_ioctls_and_an_unproven_root_are_refused() {
     )
     .unwrap();
     assert!(body(&a, "adopt_handover").contains("ho::with_handover_set(&dir, |proof| {"));
+    // the watchdog's side: its witness tried again while a set of the
+    // handover is there (that set refuses its chain until the agent makes
+    // it family), and only then
+    let w = code("watchdog/src/main.rs");
+    assert!(body(&w, "open_witness").contains("match open_noting_patient(cli, own_pid, note) {"));
+    in_order(
+        body(&w, "open_noting_patient"),
+        &[
+            "let mut last = open();",
+            "antitamper_bpf::handover_dir(&cli.bpffs_root).is_some_and(|d| d.is_dir())",
+            "if last.is_ok() || !handover {\n        return last;",
+            "while last.is_err() && std::time::Instant::now() < until {",
+            "last = open();",
+        ],
+    )
+    .unwrap();
 }
 
 /// Named test (lot 2.4b, the fix round of #662, F3): the new agent never
