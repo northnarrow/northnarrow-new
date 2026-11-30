@@ -187,6 +187,21 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     hook), bounded
     (`a_flood_past_the_signed_records_cannot_hide_the_one_that_matters`,
     `a_flood_in_one_ring_cannot_hide_another_ring_s_records`);
+  - **a refused or interrupted handover ended ROLLBACK INCOMPLETE (exit
+    4) on 6.8 and 5.14** (the fix round's lab: a refused stop, and a pin
+    root planted while the old one moved aside). The successor's refusals
+    were keyed by the inode's number alone: the rollback removed the
+    staged binaries, ext4 handed their numbers to its next copies, and the
+    old set refused the installer the write-open of `nn-admin` and
+    `northnarrow-scan` (members included, as F2 wants for the successor
+    itself). Every F2 refusal now asks for the entry of the inode's own
+    generation (`a_successor_s_protection_ends_with_its_inode`, ratchet
+    `the_successor_s_protection_ends_with_its_own_inode`). A directory made
+    at the canonical root's name between the installer's two renames is
+    set aside (`northnarrow-planted-<n>`, kept, never reused) and the rename
+    tried again, 3 times; a stop that still fails gives the name back to
+    the next root, so that the restored agent adopts its own set
+    (`a_root_planted_during_the_move_is_set_aside_never_reused`);
   - the handover's proof maker (`Verified::from_selftest`) is now checked
     by name, lexed, in every product file (an alias, a function pointer or
     another function of the deny self-test escaped the textual rule); the

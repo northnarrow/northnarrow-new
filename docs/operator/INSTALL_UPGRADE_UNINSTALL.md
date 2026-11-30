@@ -569,6 +569,11 @@ neither.
    runs the window: root's and not writable by others, not signed); and
    only then registers it for its role — one per role, bound to the
    window, dropped when the window closes. A mismatch drops the entry.
+   The refusals hold for that inode only (its number and its
+   `i_generation`): once the staged binary is removed (a rollback removes
+   it), the file system may hand its number to a new file, and that file
+   is not refused (the fix round's lab: the rollback's copy of `nn-admin`
+   was, and the rollback ended incomplete).
    Only the window root's script may ask; each refusal is signed
    (rate-limited).
 2. The controlled stop: the old agent pins its event rings, makes its
@@ -583,7 +588,15 @@ neither.
    logs are (any other writer is still refused by the deny hooks).
 3. The pin root is moved aside to `/sys/fs/bpf/northnarrow-handover` (its
    lock unmounted first): the old set keeps enforcing. The next root takes
-   the name at once (a name taken in between fails the upgrade: rollback).
+   the name at once. The name is free for an instant between the two
+   renames: a directory another root made there is set aside
+   (`/sys/fs/bpf/northnarrow-planted-<n>`, kept whole, never reused nor
+   removed; the new agent signs its entries as foreign pins) and the rename
+   tried again, 3 times at most. When it still cannot take the name the
+   upgrade fails at its stop and rolls back: the next root is given the
+   name back the same way, and the restored agent adopts its own set again
+   by its manifest (its links never left: no gap), then signs
+   `upgrade_rolled_back`.
 4. The new agent starts on that next root and only on it: it verifies the
    manifest with the agent key (another boot's is none) and requires the
    pin root to be the directory the manifest names, by device and inode.

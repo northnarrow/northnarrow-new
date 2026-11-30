@@ -2677,14 +2677,27 @@ and what defends it:
   it shared refuses the registration, then the file is hashed through the
   same descriptor against the tree's `MANIFEST.sha256` (root's, not
   writable by others, **not signed**: the anchor is the window's own tree),
-  and only then the role is given. A mismatch drops the entry.
+  and only then the role is given. A mismatch drops the entry. Every one
+  of these refusals asks for the entry of the inode's own generation
+  (`successor_holds`, `SuccessorEntry::holds`; an unread generation is the
+  entry's): the numbers are reused, and the fix round's lab saw the
+  rollback's own copies of `nn-admin` and `northnarrow-scan` take the
+  numbers of the successors it had just removed — and be refused to the
+  installer.
 - **The next root.** The old agent makes its successor's pin root before
   its stop (`northnarrow-next`, created exclusively, kept by its own set),
   and its signed manifest names it by device and inode (F3). The installer
   renames it to the canonical name right after moving the old root aside;
   the new agent pins only into the directory the manifest names. A
-  directory planted at the canonical name is set aside
-  (`northnarrow-taken-<n>`, each entry signed as foreign) and never reused.
+  directory planted at the canonical name is set aside — by the installer
+  between its renames (`northnarrow-planted-<n>`, 3 tries, then the
+  rollback, which gives the name back to the next root so that the
+  restored agent adopts its own set), or by the new agent
+  (`northnarrow-taken-<n>`) — each entry signed as foreign, never reused.
+  The name itself is free for an instant between the two renames (no
+  exchange rename on every supported kernel): a root outside the window
+  that keeps winning that race makes the upgrade roll back (the old set
+  enforcing throughout), never makes a planted root ours.
 - **The manifest.** Signed with the agent key, it names the window's
   generation, the boot id (another boot's is none), the next root and every
   pin of the set by kind and id; the new agent adopts only the pins it

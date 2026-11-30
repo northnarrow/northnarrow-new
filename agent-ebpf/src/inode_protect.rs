@@ -805,7 +805,10 @@ unsafe fn deny_if_protected(operation: u8, target: *const c_void, hook: u32) -> 
 /// Lot 2.4b (fix round, F2): whether `operation` on `key` is refused because
 /// the inode is an upgrade's staged successor (in
 /// `bpf_defense::SUCCESSOR_EXE_INODES`, the role binaries the running set
-/// takes for its successors) while its entry exists. Its content and its
+/// takes for its successors) while its entry exists — for that inode
+/// only, by its `i_generation` too (`bpf_defense::successor_holds`: a
+/// number freed by the successor's removal and handed to a new file is
+/// another file). Its content and its
 /// attributes — a write-open, each write (`file_permission`: a descriptor
 /// opened before the registration too), a truncation, a mode, an owner —
 /// are refused to every caller: root, the window's members and the agent's
