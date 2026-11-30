@@ -136,11 +136,16 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   start's pins go, and pins it after).
 - Lot 2.4b: an upgrade's handover proof lost under load rolled the upgrade
   back (lab, AlmaLinux 9: fail-closed, the old set kept enforcing). The
-  new agent now makes the handover self-test again, every 5 s and at most
-  4 more times within 30 s, while its refusal is unread — every attempt
-  must be refused, and the refusal still read from its own ring — and a
-  late or missing proof says what the tamper queue and the denials' ring
-  dropped meanwhile (`the_handover_probes_again_while_its_refusal_is_unread`).
+  refusal record waited at most 50 ms for room in a full tamper queue and
+  was dropped there: a flood of the BPF guard's events (any root calling
+  `bpf()` in a loop) keeps that queue full. The new agent now reads the
+  refusal where its own denials' ring is pumped, before the event bus
+  (`the_proof_tap_sees_only_the_armed_attempt_s_refusal`; the predecessor's
+  rings never reach that pump), makes the handover self-test again every
+  5 s, at most 4 more times within 30 s, while it is unread (every attempt
+  must be refused: `the_handover_probes_again_while_its_refusal_is_unread`),
+  and a late or missing proof says what the tamper queue and the denials'
+  ring dropped meanwhile.
 - Lot 2.4b: a refused upgrade handover (`kept`) rolled back incompletely:
   the installer found the refusing new agent still running (it exits on
   its own a moment after its refusal), took the path of an agent that

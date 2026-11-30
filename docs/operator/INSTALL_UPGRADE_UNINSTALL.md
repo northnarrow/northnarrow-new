@@ -579,12 +579,13 @@ neither.
    signal refused **and read from the new set's own ring**: with both sets
    attached the newest program runs first and a refusal stops the rest,
    so a refusal only the old set recorded means the new set did not
-   refuse. The new agent waits up to 30 s for that refusal; while it is
-   unread it makes the self-test again every 5 s (at most 4 more times,
-   every attempt must be refused): one record lost to a moment's flood of
-   tamper events no longer fails the upgrade. A late or missing proof says
-   in the journal (and in the refusal's record) what the tamper queue and
-   the denials' kernel ring dropped meanwhile.
+   refuse. The refusal is read where the new agent's own denials' ring is
+   pumped, before its event bus (a flood of tamper events cannot drop it
+   there); the new agent waits up to 30 s for it, and while it is unread
+   makes the self-test again every 5 s (at most 4 more times, every
+   attempt must be refused). A late or missing proof says in the journal
+   (and in the refusal's record) what the tamper queue and the denials'
+   kernel ring dropped meanwhile.
 5. With the proof it releases the old set (links first), drains and signs
    the old set's ring records up to the release, and signs one
    `upgrade_handover` record: the span (old stop → new attach → release),

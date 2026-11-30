@@ -15621,12 +15621,13 @@ no level changed.
   only the pins the manifest names, attaches its own set on a fresh root,
   proves it with a refusal only its own set can make (read from its own
   ring), then releases the old set, drains and signs the old set's ring
-  records and signs one `upgrade_handover` record. While the refusal is
-  unread the self-test is made again (every 5 s, at most 4 more, within
-  30 s; every attempt must be refused): on alma9 under load one proof was
-  lost once (lab round r7, the upgrade rolled back, fail-closed), and a
-  late or missing proof now says what the tamper queue and the denials'
-  ring dropped meanwhile. No proof keeps the old
+  records and signs one `upgrade_handover` record. The refusal is read
+  at the new agent's own denials' ring pump, before the event bus, and
+  the self-test is made again while it is unread (every 5 s, at most 4
+  more, within 30 s; every attempt must be refused): on alma9 under load
+  the tamper queue dropped the refusal (lab rounds r7 and r10, upgrades
+  rolled back, fail-closed); a late or missing proof says what the tamper
+  queue and the denials' ring dropped meanwhile. No proof keeps the old
   set enforcing and rolls back; a crash between the attach and the
   release re-adopts; a leftover never blocks a start. Also: every LSM
   program of the set is pinned by its name (on `main`, 16 production
