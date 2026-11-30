@@ -597,3 +597,41 @@ fn the_reattach_order_rule_catches_planted_violations() {
     let quiet = "fn r(ebpf: &mut Ebpf) -> Result<()> {\n    let id = prog.attach()?;\n    purge_stale_pin(&link_path);\n    purge_stale_pin(&prog_path);\n    held::pin_prog(prog.fd()?, &prog_path)?;\n    Ok(())\n}\nfn other() { purge_stale_pin(&p); }";
     assert_eq!(reattach_orders(quiet), vec![("r".to_string(), true)]);
 }
+
+/// Named ratchet (lot 2.4b, lab round r10): the handover proof's tap
+/// (`handover::PROOF_TAP`) is fed only by this start's own denials' ring
+/// pump — the `FsProtectDenialRaw` pump of the multiplexer, which reads
+/// `FS_PROTECT_EVENTS`, fresh at every start — and armed only by the
+/// handover self-test: never by the predecessor's drain, nor anything
+/// else, so a refusal it sees is this start's set's.
+#[test]
+fn the_proof_tap_is_fed_only_by_this_start_s_own_ring_pump() {
+    let code = product_code(&repo_root());
+    let sites = |what: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        for (rel, c) in &code {
+            for _ in c.matches(what) {
+                out.push(rel.clone());
+            }
+        }
+        out
+    };
+    assert_eq!(
+        sites("PROOF_TAP.observe("),
+        ["crates/nn-linux/src/sensors/multiplexer.rs"]
+    );
+    assert_eq!(sites("PROOF_TAP.arm("), ["agent/src/boot/deny_selftest.rs"]);
+    let m = &code["crates/nn-linux/src/sensors/multiplexer.rs"];
+    let at = m.find("PROOF_TAP.observe(").unwrap();
+    let pump = m[..at].rfind("spawn_ring_pump::<").expect("in a ring pump");
+    assert!(
+        m[pump..].starts_with("spawn_ring_pump::<FsProtectDenialRaw>("),
+        "the tap is fed by another pump: {}",
+        &m[pump..at]
+    );
+    // the run's handover self-test arms it, after its signaller is reaped
+    let d = &code["agent/src/boot/deny_selftest.rs"];
+    let run = d.find("pub fn run_handover(").unwrap();
+    let arm = d.find("PROOF_TAP.arm(").unwrap();
+    assert!(run < arm && d[run..arm].contains("reap(&mut child"));
+}

@@ -797,8 +797,13 @@ impl<G: ExecGuards> SensorMultiplexer<G> {
                     &tx,
                     &rt,
                     // the review of #552 (F5a): a known probe is marked after
-                    // the bus's lineage barrier ([`mark_known_probe_on_host`])
-                    no_carry,
+                    // the bus's lineage barrier ([`mark_known_probe_on_host`]);
+                    // lot 2.4b: an upgrade's handover proof read here, before
+                    // the bus, from this start's own ring
+                    |_: &FsProtectDenialRaw, e: Event| {
+                        crate::anti_tamper::handover::PROOF_TAP.observe(&e);
+                        (e, [None, None])
+                    },
                 )?),
             ),
             // Lot 2.3a: the trusted-installer window's own ring, a second

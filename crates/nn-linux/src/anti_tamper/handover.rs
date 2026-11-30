@@ -1040,9 +1040,233 @@ impl Drain {
     }
 }
 
+// ── The proof read at this start's own ring (lot 2.4b, lab round r10) ──
+
+/// The most recent signal refusals [`ProofTap`] keeps while it is open.
+pub const TAP_RECENT: usize = 256;
+
+/// A signal refusal as the denials' ring pump decoded it: the refused
+/// process, the signal, the target's tgid, the kernel time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Refusal {
+    child: u32,
+    signal: u64,
+    target: u64,
+    at_ns: u64,
+}
+
+#[derive(Debug, Default)]
+struct TapInner {
+    recent: std::collections::VecDeque<Refusal>,
+    /// The handover self-tests' attempts: the refusal each must leave,
+    /// and the window of kernel time it falls in.
+    armed: Vec<(Refusal, u64)>,
+}
+
+/// Lot 2.4b (lab round r10, AlmaLinux 9 under a flood of the BPF guard's
+/// events): the handover self-test's refusal read where this start's own
+/// denials' ring is pumped, before the event bus. The tamper queue gives a
+/// denial record 50 ms of room and drops it after (its flood's senders
+/// wait for room ahead of it): under a sustained `bpf()` flood every
+/// probe's refusal was dropped there and the upgrade rolled back. The
+/// pump reads only this start's ring (`FS_PROTECT_EVENTS`, fresh at every
+/// start, written by this start's programs alone); the predecessor's rings
+/// are drained apart ([`Drain`]) and never reach it. Open only while a
+/// handover is pending: closed, a record costs one atomic load.
+#[derive(Debug)]
+pub struct ProofTap {
+    open: std::sync::atomic::AtomicBool,
+    seen: std::sync::atomic::AtomicBool,
+    inner: std::sync::Mutex<TapInner>,
+}
+
+impl ProofTap {
+    pub const fn new() -> ProofTap {
+        ProofTap {
+            open: std::sync::atomic::AtomicBool::new(false),
+            seen: std::sync::atomic::AtomicBool::new(false),
+            inner: std::sync::Mutex::new(TapInner {
+                recent: std::collections::VecDeque::new(),
+                armed: Vec::new(),
+            }),
+        }
+    }
+
+    fn inner(&self) -> std::sync::MutexGuard<'_, TapInner> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Start keeping this start's signal refusals (a handover pending,
+    /// before its self-test).
+    pub fn open(&self) {
+        self.open.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Stop keeping them, and forget them (the handover decided).
+    pub fn close(&self) {
+        self.open.store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut i = self.inner();
+        i.recent.clear();
+        i.armed.clear();
+    }
+
+    /// The pump's look at one decoded record of this start's denials'
+    /// ring: a signal refusal kept (the last [`TAP_RECENT`]), the proof
+    /// seen when it is an armed attempt's.
+    pub fn observe(&self, event: &nn_model::Event) {
+        if !self.open.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let nn_model::Event::FsProtectDenial {
+            pid,
+            operation: nn_model::FsProtectOperation::Signal,
+            target_dev,
+            target_ino,
+            timestamp_ns,
+            ..
+        } = event
+        else {
+            return;
+        };
+        let r = Refusal {
+            child: *pid,
+            signal: *target_dev,
+            target: *target_ino,
+            at_ns: *timestamp_ns,
+        };
+        let mut i = self.inner();
+        if i.armed.iter().any(|(a, until)| meets(a, *until, &r)) {
+            self.seen.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if i.recent.len() >= TAP_RECENT {
+            i.recent.pop_front();
+        }
+        i.recent.push_back(r);
+    }
+
+    /// A handover self-test's attempt: `child` sent `signal` to `target`
+    /// between `from_ns` and `until_ns` (`CLOCK_MONOTONIC`, the kernel's
+    /// record time) — its refusal, already pumped or still to come, is the
+    /// proof.
+    pub fn arm(&self, child: u32, signal: u64, target: u64, from_ns: u64, until_ns: u64) {
+        let a = Refusal {
+            child,
+            signal,
+            target,
+            at_ns: from_ns,
+        };
+        let mut i = self.inner();
+        if i.recent.iter().any(|r| meets(&a, until_ns, r)) {
+            self.seen.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        i.armed.push((a, until_ns));
+    }
+
+    /// Whether an armed attempt's refusal was pumped from this start's
+    /// own ring.
+    pub fn seen(&self) -> bool {
+        self.seen.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Default for ProofTap {
+    fn default() -> Self {
+        ProofTap::new()
+    }
+}
+
+/// `r` is the refusal the attempt `a` (from `a.at_ns` to `until_ns`) leaves.
+fn meets(a: &Refusal, until_ns: u64, r: &Refusal) -> bool {
+    r.child == a.child
+        && r.signal == a.signal
+        && r.target == a.target
+        && (a.at_ns..=until_ns).contains(&r.at_ns)
+}
+
+/// The process's tap: the `fs_protect` pump observes, the handover
+/// self-test arms, the release thread reads.
+pub static PROOF_TAP: ProofTap = ProofTap::new();
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn refusal(pid: u32, sig: u64, target: u64, ts: u64) -> nn_model::Event {
+        nn_model::Event::FsProtectDenial {
+            pid,
+            uid: 0,
+            comm: "northnarrow-age".to_string(),
+            target_dev: sig,
+            target_ino: target,
+            operation: nn_model::FsProtectOperation::Signal,
+            timestamp_ns: ts,
+        }
+    }
+
+    /// Named test (lot 2.4b, lab round r10): the proof read at this
+    /// start's own denials' ring pump — the armed attempt's refusal, pumped
+    /// before or after the arm; never while closed, never another child's,
+    /// signal's, target's, operation's or time's; the history bounded.
+    #[test]
+    fn the_proof_tap_sees_only_the_armed_attempt_s_refusal() {
+        // closed: nothing kept
+        let t = ProofTap::new();
+        t.observe(&refusal(10, 10, 20, 1_500));
+        t.arm(10, 10, 20, 1_000, 2_000);
+        assert!(!t.seen(), "a closed tap keeps nothing");
+        // pumped before the arm (the child is reaped after its refusal)
+        let t = ProofTap::new();
+        t.open();
+        t.observe(&refusal(10, 10, 20, 1_500));
+        assert!(!t.seen());
+        t.arm(10, 10, 20, 1_000, 2_000);
+        assert!(t.seen(), "the refusal pumped before the arm");
+        // pumped after the arm
+        let t = ProofTap::new();
+        t.open();
+        t.arm(11, 10, 21, 1_000, 2_000);
+        t.observe(&refusal(11, 10, 21, 2_000));
+        assert!(t.seen(), "the refusal pumped after the arm");
+        // anything else is none
+        let t = ProofTap::new();
+        t.open();
+        t.arm(12, 10, 22, 1_000, 2_000);
+        for e in [
+            refusal(99, 10, 22, 1_500),
+            refusal(12, 9, 22, 1_500),
+            refusal(12, 10, 99, 1_500),
+            refusal(12, 10, 22, 999),
+            refusal(12, 10, 22, 2_001),
+        ] {
+            t.observe(&e);
+        }
+        let mut move_denial = refusal(12, 10, 22, 1_500);
+        if let nn_model::Event::FsProtectDenial { operation, .. } = &mut move_denial {
+            *operation = nn_model::FsProtectOperation::CgroupMove;
+        }
+        t.observe(&move_denial);
+        assert!(
+            !t.seen(),
+            "another child, signal, target, time or operation"
+        );
+        // the history is bounded: an old refusal goes
+        let t = ProofTap::new();
+        t.open();
+        t.observe(&refusal(13, 10, 23, 1_500));
+        for n in 0..TAP_RECENT {
+            t.observe(&refusal(1_000 + n as u32, 10, 1, 1_500));
+        }
+        t.arm(13, 10, 23, 1_000, 2_000);
+        assert!(!t.seen(), "kept at most TAP_RECENT");
+        // closed again: forgotten
+        let t = ProofTap::new();
+        t.open();
+        t.observe(&refusal(14, 10, 24, 1_500));
+        t.close();
+        t.open();
+        t.arm(14, 10, 24, 1_000, 2_000);
+        assert!(!t.seen(), "closing forgets");
+    }
 
     #[derive(Debug)]
     struct Key(ed25519_dalek::SigningKey);

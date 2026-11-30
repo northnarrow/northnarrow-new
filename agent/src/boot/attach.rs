@@ -645,6 +645,9 @@ pub(crate) fn self_test(
     // own self-test — a target protected in this start's set only, which
     // the predecessor's set lets be signalled: its refusal is this start's
     let handover_test = handover_pending.then(|| {
+        // lab round r10: the proof read at this start's own denials' ring
+        // pump too, before the event bus (open until the release decides)
+        nn_linux::anti_tamper::handover::PROOF_TAP.open();
         let bpffs = std::path::Path::new(northnarrow_agent::anti_tamper::DEFAULT_BPFFS_ROOT);
         let target = northnarrow_agent::boot::deny_selftest::handover_target();
         let (outcome, armed) = match (&own_image, target) {
@@ -896,6 +899,8 @@ fn run_handover_release(
             "debug trigger {HANDOVER_REFUSE_TRIGGER}: the proof refused"
         ));
     }
+    // the proof decided: the pump's tap closed
+    nn_linux::anti_tamper::handover::PROOF_TAP.close();
     // the predecessor's window renewed no more: its set goes, or stays for
     // the installer's rollback (the kernel's grace from the last renewal)
     let renewals = renewal.finish();
@@ -1229,6 +1234,14 @@ mod tests {
             "the joined outcome judged"
         );
         assert!(release.contains("losses.since(ProofLosses::now(bus))"));
+        // lab round r10: the pump's tap opened before the handover
+        // self-test, closed once the proof is decided
+        let st_fn = body("pub(crate) fn self_test(");
+        assert!(
+            at(st_fn, "handover::PROOF_TAP.open();") < at(st_fn, "deny_selftest::run_handover(")
+        );
+        let closed = at(release, "handover::PROOF_TAP.close();");
+        assert!(proof < closed && closed < at(release, "let renewals = renewal.finish();"));
         let rp = body("fn reprobe_handover(");
         assert!(at(rp, "st::run_handover(") < at(rp, "expected.also(&armed);"));
         assert!(

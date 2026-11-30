@@ -159,9 +159,16 @@ struct Expected {
 /// drained during an upgrade's handover never is): the handover's proof
 /// ([`handover_proof`]). The ordinary self-test's refusal never sets it:
 /// its target, the agent, is protected in the predecessor's set too.
+///
+/// Lot 2.4b (lab round r10): the third field says a handover self-test of
+/// this start armed the process's proof tap
+/// (`nn_linux::anti_tamper::handover::PROOF_TAP`, read at this start's own
+/// denials' ring pump, before the event bus): its refusal counts there
+/// too — under a flood the tamper queue can drop it before the event loop.
 #[derive(Clone, Debug, Default)]
 pub struct ExpectedDenial(
     Arc<Mutex<Vec<Expected>>>,
+    Arc<std::sync::atomic::AtomicBool>,
     Arc<std::sync::atomic::AtomicBool>,
 );
 
@@ -188,6 +195,7 @@ impl ExpectedDenial {
                 until_ns,
                 proof: false,
             }])),
+            Arc::default(),
             Arc::default(),
         )
     }
@@ -225,6 +233,9 @@ impl ExpectedDenial {
     pub fn also(&self, other: &ExpectedDenial) {
         let more = other.0.lock().clone();
         self.0.lock().extend(more);
+        if other.2.load(std::sync::atomic::Ordering::SeqCst) {
+            self.2.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     /// `true` when `event` is the self-test's own denial (consumed: once).
@@ -245,6 +256,8 @@ impl ExpectedDenial {
     /// this start's set only) was read from this start's own ring.
     pub fn handover_refusal_seen(&self) -> bool {
         self.1.load(std::sync::atomic::Ordering::SeqCst)
+            || (self.2.load(std::sync::atomic::Ordering::SeqCst)
+                && nn_linux::anti_tamper::handover::PROOF_TAP.seen())
     }
 }
 
@@ -587,7 +600,18 @@ pub fn run_handover(
                 }
                 Ok(mut child) => {
                     let outcome = reap(&mut child, "handover self-test's signaller");
-                    expected.arm_handover(child.id(), target_pid, from_ns, monotonic_ns());
+                    let until_ns = monotonic_ns();
+                    expected.arm_handover(child.id(), target_pid, from_ns, until_ns);
+                    // lot 2.4b (lab round r10): and at this start's own
+                    // denials' ring pump, before the event bus
+                    nn_linux::anti_tamper::handover::PROOF_TAP.arm(
+                        child.id(),
+                        SELFTEST_SIGNAL as u64,
+                        u64::from(target_pid),
+                        from_ns,
+                        until_ns,
+                    );
+                    expected.2.store(true, std::sync::atomic::Ordering::SeqCst);
                     outcome
                 }
             }

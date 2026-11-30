@@ -533,6 +533,14 @@ const STATICS: &[Kept] = &[
     ),
     kept(
         "crates/nn-linux/src/anti_tamper/handover.rs",
+        "PROOF_TAP",
+        Kernel,
+        "lot 2.4b (lab round r10): the handover self-test's refusal read at the one eBPF \
+         object's denials' ring pump, before the event bus (one handover per boot; open only \
+         while it is pending)",
+    ),
+    kept(
+        "crates/nn-linux/src/anti_tamper/handover.rs",
         "ADOPTED",
         Kernel,
         "lot 2.4b: the predecessor's pins this boot adopted (one handover per boot), which the \
@@ -1182,6 +1190,11 @@ const START_CALLS: &[(&str, &str)] = &[
         "filesystem::withdraw_enablement_links",
         "lot 2.3a: a refused start withdraws the enablement links it registered in the pinned \
          PROTECTED_INODES (its one start's), before its own pid leaves PROTECTED_PIDS",
+    ),
+    (
+        "ring_drops::snapshot",
+        "lot 2.4b: the denials' kernel ring's drop total READ (never written) by the handover's \
+         release thread, for what a late or missing proof says; the totals are one per process",
     ),
     (
         "handover::install_signer",
