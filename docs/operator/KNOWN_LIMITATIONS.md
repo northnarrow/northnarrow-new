@@ -66,10 +66,10 @@ how.
   | upgrade | Ubuntu 22.04, 5.15 | Ubuntu 24.04, 6.8 | AlmaLinux 9, 5.14 |
   |---|---|---|---|
   | before this release: `install.sh --upgrade` (lot 2.4a's measure: none of our programs loaded) | not measured | 2.3 s | 29.9–30.6 s |
-  | this release → this release, `install.sh --upgrade` of a release tree (the handover) | no sample missing a link (`bpftool`, 115–137 samples per run, 3 runs; `/proc/kallsyms`, no program missing in 157–224); both sets attached ~4.7 s | the same (`bpftool`, 100–120 samples, 3 runs); both sets ~6.2 s | ALMA_HANDOVER |
+  | this release → this release, `install.sh --upgrade` of a release tree (the handover) | no sample missing a link (`bpftool`, 115–137 samples per run, 3 runs; `/proc/kallsyms`, no program missing in 157–224); both sets attached ~4.7 s | the same (`bpftool`, 100–120 samples, 3 runs); both sets ~6.2 s | no sample missing a link (`bpftool`, 13 runs of 68–232 samples, 10 of them under a `bpf()` flood); both sets ~5.0–5.5 s |
   | v0.1.1-alpha → this release (`.deb` / `.rpm`, the old package stops its agent) | below the old set's 32 hooks for 6.2 s, never fewer than 3 | below them for at least 14.2 s, never fewer than 3 | below them for at least 40.2 s (the first readable sample 7.6 s in: the old enforcing guard refuses `bpftool` before), never fewer than 3 |
   | a controlled restart (`nn-admin window-stop --restart`), before this release | 16 links detached for 6.7 s | 10.2 s | not measured |
-  | the same, this release | no sample missing a link (545 samples, 3 restarts) | no sample missing a link (383 samples, 3 restarts) | ALMA_R0 |
+  | the same, this release | no sample missing a link (545 samples, 3 restarts) | no sample missing a link (383 samples, 3 restarts) | no sample missing a link (313 samples, 4 restarts) |
 
   Samples `bpftool` could not list whole (a program unloaded while it
   listed them) are not judged and are counted apart: 4 of 549 on 5.15, 29

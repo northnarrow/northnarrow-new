@@ -15644,10 +15644,10 @@ no level changed.
 
   | case | ubuntu2204, 5.15 | ubuntu2404, 6.8 | alma9, 5.14 |
   |---|---|---|---|
-  | R0: a controlled restart (`window-stop --restart`), `bpftool` view | no sample missing a link: 545 samples over 3 restarts (4 not listable, unjudged) | none missing: 383 samples over 3 restarts (29 unjudged) | ALMA_R0_LAB |
-  | H1: branch → branch `install.sh --upgrade` (the handover) | released; no sample missing a link in 3 runs (115–137 samples each); stop → attach 6.8–6.9 s, both sets ~4.7 s | released; none missing in 3 runs (100–120 samples); 10.7–10.8 s, both ~6.2 s | ALMA_H1_LAB |
+  | R0: a controlled restart (`window-stop --restart`), `bpftool` view | no sample missing a link: 545 samples over 3 restarts (4 not listable, unjudged) | none missing: 383 samples over 3 restarts (29 unjudged) | none missing: 313 samples over 4 restarts (10 unjudged) |
+  | H1: branch → branch `install.sh --upgrade` (the handover) | released; no sample missing a link in 3 runs (115–137 samples each); stop → attach 6.8–6.9 s, both sets ~4.7 s | released; none missing in 3 runs (100–120 samples); 10.7–10.8 s, both ~6.2 s | released; none missing (68 samples); under a `bpftool` flood loop, five consecutive upgrades each: 4 of 5 released with the re-probes alone (the fifth rolled back clean, fail-closed — the tamper queue dropped every probe's refusal), 5 of 5 with the refusal read at the ring pump, no probe again needed; none missing in any (69–198 samples); stop → attach ~10 s, both sets ~5.2 s |
   | H2: the new agent refuses its proof (injected) | rc 3, rolled back clean: units active, `failed` empty, `upgrade_handover` `refused` signed, the restored agent re-adopted its set and released it | the same | the same; no sample missing a link (129) |
-  | H3: the new agent crashes between attach and release (injected) | re-adopted at its restart, released; none missing (137) | the same; none missing (120) | ALMA_H3_LAB |
+  | H3: the new agent crashes between attach and release (injected) | re-adopted at its restart, released; none missing (137) | the same; none missing (120) | before the pump tap: the proof lost under load, so the old set was kept and the upgrade rolled back clean (none missing of 232) before the crash point; the restored agent re-adopted and released |
   | H4: a corrupt leftover `-handover` at a restart | the start runs alone on its own set, `upgrade_handover_leftover` signed | the same | the same |
   | cold boot after the upgrade | agent and watchdog active, pins and our LSM programs there, right after and 30 s later; `systemctl --failed` empty | the same | the same |
   | v0.1.1-alpha → branch (`.deb`/`.rpm`; no handover possible) | below the old set's 32 hooks 6.2 s, never fewer than 3 | at least 14.2 s, never fewer than 3 | at least 40.2 s, never fewer than 3 |
@@ -15662,7 +15662,7 @@ no level changed.
 
   - Host: the full gates; mutants of the new code: 16 of 16 (Rust) and 4
     of 4 (`install.sh`) caught by a named test, plus the earlier rounds'
-    38 and 23; MUT4_LINE
+    38 and 23; and this round's, on the restart-order ratchet and the proof's re-probes (15 of 15) and on the proof tap (12 of 12)
 - Lot M13 (lane M, the flaky tests root-caused; no level change, host
   only, no lab round). The actions chain's rotation test: the full verifier
   read a torn set (the archives listed before a rotation, the active file
