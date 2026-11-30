@@ -119,12 +119,41 @@ fn the_agent_and_the_watchdog_never_arm_a_file_s_owner() {
     // self-test's target process, to be refused by this very hook; the pipe
     // is closed at once. Its uses are inside `fn sigio_step` only, which
     // only the child's attempts call (below).
+    // Lot 2.4b (fix round 2 of #662, N1): the second — the staged
+    // successor's writer probe (`successor::no_other_writer`): a read lease
+    // taken and given back at once on the agent's own read-only descriptor,
+    // only to read the kernel's count of the file's writers. Nothing of it
+    // waits on a signal: a break's (set to `SIGURG`, ignored by default) is
+    // refused to the agent by this very hook anyway.
     let child_rel = "crates/nn-linux/src/telemetry_probe/deny.rs";
+    let probe_rel = "crates/nn-linux/src/anti_tamper/successor.rs";
     let mut child_uses = 0;
+    let mut probe_uses = 0;
     let mut found = Vec::new();
     for f in &files {
         let rel = f.strip_prefix(&root).unwrap().display().to_string();
         let c = strip_comments(&fs::read_to_string(f).unwrap());
+        if rel == probe_rel {
+            let start = c
+                .find("pub fn no_other_writer(")
+                .expect("fn no_other_writer");
+            let open = start + c[start..].find('{').unwrap();
+            let end = open + support::matching_brace(&c[open..]);
+            let (a, b) = (
+                c[..start].matches('\n').count() + 1,
+                c[..end].matches('\n').count() + 1,
+            );
+            for name in OWNER_SIGNAL_NAMES {
+                for line in uses_of(&c, name) {
+                    if (a..=b).contains(&line) && (name == "F_SETLEASE" || name == "F_SETSIG") {
+                        probe_uses += 1;
+                    } else {
+                        found.push(format!("{rel}:{line}: {name}"));
+                    }
+                }
+            }
+            continue;
+        }
         let excepted = if rel == child_rel {
             let start = c.find("fn sigio_step(").expect("fn sigio_step");
             let open = start + c[start..].find('{').unwrap();
@@ -150,6 +179,7 @@ fn the_agent_and_the_watchdog_never_arm_a_file_s_owner() {
         child_uses >= 2,
         "the deny self-test's owner step: {child_uses} uses"
     );
+    assert!(probe_uses >= 2, "the writer probe: {probe_uses} uses");
     // the step is the child's: called by its attempts only, which only the
     // child's run calls, which only the probe child's entry point calls
     let d = code(child_rel);
@@ -1900,7 +1930,7 @@ fn a_staged_successor_is_kept_from_every_write_after_its_check() {
         refuses,
         &[
             "if !crate::bpf_defense::successor_holds(key, inode as *const u8) {",
-            "FS_OP_WRITE | FS_OP_SETATTR => true,",
+            "FS_OP_WRITE | FS_OP_SETATTR | FS_OP_IOCTL => true,",
             "FS_OP_RENAME | FS_OP_UNLINK | FS_OP_LINK => !override_active(),",
         ],
     )
@@ -1938,6 +1968,7 @@ fn a_staged_successor_is_kept_from_every_write_after_its_check() {
         &[
             "map.put(&o.successor.key, entry(o, 0))",
             "let by = shared(&o.successor.key);",
+            "if let Err(why) = writers(&o.file) {",
             "digest_of(&mut o.file)",
             "held_to_manifest(what, &o.successor.path, &got, &o.want)",
             "map.put(&o.successor.key, entry(o, u32::from(o.successor.role)))",
@@ -1947,7 +1978,7 @@ fn a_staged_successor_is_kept_from_every_write_after_its_check() {
     assert!(body(&su, "open_staged").contains("libc::O_NONBLOCK"));
     assert!(
         body(&su, "stage_opened")
-            .contains("register_in(&mut *map, generation, &mut opened, &shared_mappings)?")
+            .contains("&shared_mappings,\n            &no_other_writer,\n        )?")
     );
     let w = code("agent/src/admin/handlers/window.rs");
     assert!(w.contains("successor::stage_opened(ov.bpffs_root(), req.generation, out)"));
@@ -2022,6 +2053,49 @@ fn the_successor_s_protection_ends_with_its_own_inode() {
     );
 }
 
+/// Named test (lot 2.4b, fix round 2 of #662, N1 and N3): while a staged
+/// successor is registered, the content-changing ioctls are refused in the
+/// kernel — the ones naming the changed file inside their argument while
+/// any successor exists (the argument is user memory: never judged by its
+/// content), the others on the successor's own descriptor (`FS_OP_IOCTL`
+/// among its refusals to every caller) — before the chattr family's
+/// filter; and a start with no pin root it can prove its own is refused
+/// before it pins anything.
+#[test]
+fn the_successor_s_content_ioctls_and_an_unproven_root_are_refused() {
+    let ip = code("agent-ebpf/src/inode_protect.rs");
+    in_order(
+        body(&ip, "try_file_ioctl"),
+        &[
+            "let class = northnarrow_common::wire::content_ioctl(cmd);",
+            "if class == northnarrow_common::wire::CONTENT_IOCTL_ANY_FILE {\n                crate::bpf_defense::successor_live()",
+            "successor_refuses(FS_OP_IOCTL, &key, inode)",
+            "emit_attempt(FS_OP_IOCTL, key);\n                return -EPERM;",
+            "if cmd != FS_IOC_SETFLAGS && cmd != FS_IOC32_SETFLAGS && cmd != FS_IOC_FSSETXATTR {",
+        ],
+    )
+    .unwrap();
+    assert!(
+        body(&ip, "successor_refuses")
+            .contains("FS_OP_WRITE | FS_OP_SETATTR | FS_OP_IOCTL => true,")
+    );
+    let bd = code("agent-ebpf/src/bpf_defense.rs");
+    assert!(body(&bd, "successor_live").contains("&SUCCESSOR_EXE_INODES as *const"));
+    assert!(body(&bd, "successor_live").contains("visited > 0"));
+    let a = code("agent/src/boot/attach.rs");
+    in_order(
+        body(&a, "load"),
+        &[
+            "let (mut handover, leftover) = adopt_handover(refusals);",
+            "leftover.as_ref().filter(|l| l.root_refused.is_some())",
+            "Refusal::new(\"handover_root\", l.detail(&dir)),",
+            "northnarrow_agent::anti_tamper::prepare_pin_root()",
+        ],
+    )
+    .unwrap();
+    assert!(body(&a, "adopt_handover").contains("ho::with_handover_set(&dir, |proof| {"));
+}
+
 /// Named test (lot 2.4b, the fix round of #662, F3): the new agent never
 /// reuses a pin root it did not get from its predecessor. The old agent
 /// makes the next root itself before its stop — exclusively, registered in
@@ -2047,24 +2121,50 @@ fn the_successor_pins_only_into_the_root_its_predecessor_made() {
     in_order(
         make,
         &[
-            "std::fs::remove_dir(&next)",
-            ".create(&next)",
             "super::filesystem::register_runtime_inodes(",
             "super::filesystem::PROTECTED_DIR_FLAGS",
+            "make_next_root_with(root, &protect, &release)",
         ],
     )
     .unwrap();
-    assert!(!make.contains("recursive(true)"), "created exclusively");
+    in_order(
+        body(&h, "make_next_root_with"),
+        &[
+            "std::fs::remove_dir(&next)",
+            "let key = make_proven_dir(&next, protect, release)",
+        ],
+    )
+    .unwrap();
+    // fix round 2 of #662 (N2, N3): made, protected, then proven empty on
+    // its own descriptor
+    let proven = body(&h, "make_proven_dir");
+    in_order(
+        proven,
+        &[
+            ".create(path)",
+            "libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW",
+            "protect(key)",
+            "antitamper_bpf::kernel_roots::names_in(&dir, 8)",
+            "if !names.is_empty() {",
+            "release(key);",
+        ],
+    )
+    .unwrap();
+    assert!(!proven.contains("recursive(true)"), "created exclusively");
     in_order(
         body(&h, "take_with"),
         &[
             "if let Err(why) = this_boot(&manifest) {",
             "if let Err(why) = the_next_root(root, &manifest) {",
-            "let aside = take_back_root(root);",
             "match adopt(dir, &manifest.pins) {",
         ],
     )
     .unwrap();
+    assert!(body(&h, "take_with").contains("prove_root(root, proof)"));
+    assert!(body(&h, "prove_root").contains("take_back_root(root, proof)"));
+    assert!(
+        body(&h, "take_back_root").contains("make_proven_dir(root, proof.protect, proof.release)")
+    );
     assert!(
         !h.contains("fn fresh_root("),
         "no one-time look at the root"

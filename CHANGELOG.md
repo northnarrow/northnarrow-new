@@ -206,6 +206,44 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     by name, lexed, in every product file (an alias, a function pointer or
     another function of the deny self-test escaped the textual rule); the
     successor's and `MANIFEST.sha256`'s opens no longer block on a FIFO.
+- Lot 2.4b (fix round 2 of #662, from its re-check):
+  - **an extent swap rewrote the staged successor after its hash.** A
+    descriptor opened read-write before the registration took
+    `XFS_IOC_SWAPEXT` (XFS, AlmaLinux 9's root) or `EXT4_IOC_MOVE_EXT`:
+    neither calls `file_permission`, and the inode's generation stays. The
+    registration is now refused while any writable descriptor of the inode
+    exists (the kernel's own count, read as a read lease: another
+    process's descriptor, one in flight over a socket, io_uring's, a
+    writable shared mapping's), signed, and the upgrade takes the purge
+    path (`a_successor_with_a_writable_descriptor_is_refused`,
+    `no_other_writer_is_the_kernel_s_count_of_writable_files`). While a
+    successor is registered the content-changing ioctls are refused to
+    every caller, signed: on the successor (a clone into it, a range or
+    space operation, a new `i_generation` — `FS_IOC_SETVERSION` needs only
+    a read-only descriptor — and the chattr family), and the ones that
+    name the changed file inside their argument (an extent swap or
+    exchange, a move of extents, a dedupe, f2fs' move of a range) whatever
+    descriptor they run on (`the_content_changing_ioctls_by_their_uapi_numbers`);
+  - **the next root was trusted from its `mkdir` on.** A map another root
+    pinned in `northnarrow-next` in the microseconds before the old agent
+    protected it would have been reused by the new agent. The directory is
+    now made, opened, protected, then found empty on that descriptor (and
+    still at its name), or the stop is refused, signed, and the old agent
+    runs on; a populated one an earlier stop left is set aside, never
+    reused (`the_next_root_is_proven_empty_on_its_descriptor_once_protected`);
+  - **a start that did not take the handover could load on a root it
+    could not prove its own** (the rollback's give-back lost to a racer:
+    the re-made root unprotected, or the planted one reused when the
+    set-aside failed). Such a start now keeps the root only when it is a
+    protected directory of the handover's set; else it sets it aside and
+    makes the name again, protected in that set and found empty; when no
+    root can be proven the start is refused, signed (High), the handover's
+    set enforcing meanwhile
+    (`a_leftover_start_loads_only_on_a_root_it_proves_its_own`);
+  - **with that leftover in place, every restart set the agent's own live
+    root aside** and attached one more set. The root an earlier start made
+    and protected in the handover's set is now kept, its own pins with it
+    (`a_restart_keeps_the_root_an_earlier_leftover_start_proved`).
 - Lot 2.4b: the set pinned by name is pinned after the BPF guard's
   census, and its objects joined the guard's own ids (`OWN_BPF_IDS`) only
   at the start's late pass: for the seconds in between, a foreign root

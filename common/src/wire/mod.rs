@@ -1610,6 +1610,55 @@ pub const FS_IOC32_SETFLAGS: u32 = ioc(IOC_WRITE, b'f', 2, 4);
 /// no ioctl uses, and did not filter it anyway.
 pub const FS_IOC_FSSETXATTR: u32 = ioc(IOC_WRITE, b'X', 32, 28);
 
+/// Lot 2.4b (fix round 2 of #662, N1): [`content_ioctl`] — not an ioctl
+/// that changes a file's content or its inode generation.
+pub const CONTENT_IOCTL_NONE: u8 = 0;
+/// [`content_ioctl`]: it changes the file of the descriptor the ioctl runs
+/// on (a clone, a range or space operation, a boot-loader swap, a new inode
+/// generation) — judged on that file's inode.
+pub const CONTENT_IOCTL_ON_FILE: u8 = 1;
+/// [`content_ioctl`]: the file it changes is named by a descriptor INSIDE
+/// its argument (an extent swap or exchange, a move of extents, a dedupe's
+/// destinations), which the hook cannot read soundly (the argument is user
+/// memory, read again by the kernel after the hook) — judged by whether any
+/// staged successor exists at all.
+pub const CONTENT_IOCTL_ANY_FILE: u8 = 2;
+
+/// Lot 2.4b (fix round 2 of #662, N1: an extent swap rewrote the staged
+/// successor after its hash, with no `file_permission` and its
+/// `i_generation` kept): the ioctls that change a regular file's content —
+/// or the inode generation the successor is bound by — without a write the
+/// `file_permission` hook judges, by `_IOC_TYPE` and `_IOC_NR` (the size and
+/// the direction left out: the 32-bit layouts of the same command, which
+/// `file_ioctl_compat` sees as the caller passed them, are covered too):
+/// - `FICLONE` / `FICLONERANGE` (`0x94`, 9 / 13; btrfs' `CLONE`), btrfs'
+///   `ENCODED_WRITE` (`0x94`, 64): on the file (the destination is the
+///   ioctl's descriptor);
+/// - `FIDEDUPERANGE` (`0x94`, 54): its destinations are in the argument;
+/// - ext4's `MOVE_EXT` (`'f'`, 15: the donor in the argument), `SWAP_BOOT`
+///   (`'f'`, 17), `SETVERSION_OLD` (`'f'`, 4) and `FS_IOC_SETVERSION`
+///   (`'v'`, 2: a new `i_generation`, through a read-only descriptor);
+/// - XFS' `SWAPEXT` (`'X'`, 109), `EXCHANGE_RANGE` (129) and
+///   `COMMIT_RANGE` (131): the other file in the argument; its
+///   `ALLOCSP`/`FREESP` (10, 11, 36, 37), `RESVSP`/`UNRESVSP` (40–43) and
+///   `ZERO_RANGE` (57): on the file;
+/// - f2fs' `MOVE_RANGE` (`0xf5`, 9): the destination in the argument.
+pub const fn content_ioctl(cmd: u32) -> u8 {
+    let ty = ((cmd >> 8) & 0xff) as u8;
+    let nr = (cmd & 0xff) as u8;
+    match (ty, nr) {
+        (0x94, 9) | (0x94, 13) | (0x94, 64) => CONTENT_IOCTL_ON_FILE,
+        (0x94, 54) => CONTENT_IOCTL_ANY_FILE,
+        (b'f', 15) => CONTENT_IOCTL_ANY_FILE,
+        (b'f', 17) | (b'f', 4) | (b'v', 2) => CONTENT_IOCTL_ON_FILE,
+        (b'X', 109) | (b'X', 129) | (b'X', 131) => CONTENT_IOCTL_ANY_FILE,
+        (b'X', 10) | (b'X', 11) | (b'X', 36) | (b'X', 37) => CONTENT_IOCTL_ON_FILE,
+        (b'X', 40..=43) | (b'X', 57) => CONTENT_IOCTL_ON_FILE,
+        (0xf5, 9) => CONTENT_IOCTL_ANY_FILE,
+        _ => CONTENT_IOCTL_NONE,
+    }
+}
+
 pub const FS_OP_UNLINK: u8 = 1;
 pub const FS_OP_RMDIR: u8 = 2;
 pub const FS_OP_RENAME: u8 = 3;
@@ -4141,6 +4190,54 @@ mod tests {
         assert_eq!(FS_IOC_SETFLAGS, 0x4008_6602);
         assert_eq!(FS_IOC32_SETFLAGS, 0x4004_6602);
         assert_eq!(FS_IOC_FSSETXATTR, 0x401c_5820);
+    }
+
+    /// Named test (lot 2.4b, fix round 2 of #662, N1): the content-changing
+    /// ioctls by their uapi numbers (x86-64, from the uapi structs' sizes;
+    /// the 32-bit layouts by the same type and number), and the classes: the extent swaps and moves whose
+    /// other file is in the argument are judged whatever descriptor they run
+    /// on; the chattr family and an ordinary ioctl are not content ones.
+    #[test]
+    fn the_content_changing_ioctls_by_their_uapi_numbers() {
+        let on = [
+            0x4004_9409u32, // FICLONE = _IOW(0x94, 9, int)
+            0x4020_940d,    // FICLONERANGE = _IOW(0x94, 13, struct file_clone_range)
+            0x0000_6611,    // EXT4_IOC_SWAP_BOOT = _IO('f', 17)
+            0x4008_7602,    // FS_IOC_SETVERSION = _IOW('v', 2, long)
+            0x4004_7602,    // FS_IOC32_SETVERSION
+            0x4008_6604,    // EXT4_IOC_SETVERSION_OLD
+            0x4030_582b,    // XFS_IOC_UNRESVSP64 = _IOW('X', 43, struct xfs_flock64)
+            0x402c_582b,    // ... its i386 layout
+            0x4030_5839,    // XFS_IOC_ZERO_RANGE
+            0x4030_580b,    // XFS_IOC_FREESP
+        ];
+        for c in on {
+            assert_eq!(content_ioctl(c), CONTENT_IOCTL_ON_FILE, "{c:#x}");
+        }
+        let any = [
+            0xc018_9436u32, // FIDEDUPERANGE = _IOWR(0x94, 54, struct file_dedupe_range)
+            0xc028_660f,    // EXT4_IOC_MOVE_EXT = _IOWR('f', 15, struct move_extent)
+            0xc0c0_586d,    // XFS_IOC_SWAPEXT = _IOWR('X', 109, struct xfs_swapext)
+            0xc0a4_586d,    // XFS_IOC_SWAPEXT_32 (i386: struct compat_xfs_swapext)
+            0x4028_5881,    // XFS_IOC_EXCHANGE_RANGE = _IOW('X', 129, struct xfs_exchange_range)
+            0x4058_5883,    // XFS_IOC_COMMIT_RANGE = _IOW('X', 131, struct xfs_commit_range)
+            0xc020_f509,    // F2FS_IOC_MOVE_RANGE = _IOWR(0xf5, 9, struct f2fs_move_range)
+        ];
+        for c in any {
+            assert_eq!(content_ioctl(c), CONTENT_IOCTL_ANY_FILE, "{c:#x}");
+        }
+        for c in [
+            FS_IOC_SETFLAGS,
+            FS_IOC32_SETFLAGS,
+            FS_IOC_FSSETXATTR,
+            0x8008_6601, // FS_IOC_GETFLAGS
+            0x8008_7601, // FS_IOC_GETVERSION
+            0x5401,      // TCGETS
+            0xc020_660b, // FS_IOC_FIEMAP
+            0xc004_5877, // FIFREEZE
+        ] {
+            assert_eq!(content_ioctl(c), CONTENT_IOCTL_NONE, "{c:#x}");
+        }
     }
 
     /// Lab PR 215: each command the observer reports has its uapi name,

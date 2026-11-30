@@ -433,6 +433,19 @@ third party's.
 - **A refused handover rolls back completely**: the installer waits for
   the refusing new agent's exit, resets its failed unit and starts the old
   agent, which adopts its own set again (`systemctl --failed` empty).
+- **A staged binary held open for writing takes the purge path.** The
+  running agent refuses to register a successor while any writable
+  descriptor or writable shared mapping of it exists (signed: an extent
+  swap through such a descriptor could rewrite it after its check); close
+  editors or tools holding the new binaries before the upgrade. While a
+  successor is registered (the seconds of a handover), the extent-swap and
+  move ioctls are refused on every file system (`xfs_fsr`, `e4defrag`,
+  `duperemove` fail with `EPERM` meanwhile), and so are the ioctls that
+  change the successor itself.
+- **A start that cannot prove its pin root its own is refused** while a
+  leftover handover directory is there (signed, High): another root kept
+  filling every root it made. The leftover's set enforces meanwhile; the
+  next `install.sh` or `uninstall.sh` removes it.
 - **Still with a gap**: an upgrade from v0.1.1-alpha or older, any
   package-manager upgrade, a build from source (KNOWN_LIMITATIONS,
   "Upgrades that still leave a gap in the LSM hooks").

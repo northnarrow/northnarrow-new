@@ -810,8 +810,11 @@ unsafe fn deny_if_protected(operation: u8, target: *const c_void, hook: u32) -> 
 /// number freed by the successor's removal and handed to a new file is
 /// another file). Its content and its
 /// attributes — a write-open, each write (`file_permission`: a descriptor
-/// opened before the registration too), a truncation, a mode, an owner —
-/// are refused to every caller: root, the window's members and the agent's
+/// opened before the registration too), a truncation, a mode, an owner, an
+/// ioctl (the chattr family; a clone into it, a range or space operation, a
+/// new inode generation: `wire::content_ioctl`; an extent swap or move
+/// naming it in its argument is refused to all while any successor is
+/// registered, `try_file_ioctl`) — are refused to every caller: root, the window's members and the agent's
 /// family included. Its rename, its removal and a new link to it are
 /// refused to every caller outside the trusted-installer window: the
 /// installer renames it into place. A shared mapping of it is refused in
@@ -829,7 +832,10 @@ unsafe fn successor_refuses(operation: u8, key: &InodeKey, inode: *const c_void)
         }
     }
     match operation {
-        FS_OP_WRITE | FS_OP_SETATTR => true,
+        // fix round 2 of #662 (N1): an ioctl too — the chattr family, and
+        // the ones that change its content or its generation
+        // (`try_file_ioctl`, `wire::content_ioctl`)
+        FS_OP_WRITE | FS_OP_SETATTR | FS_OP_IOCTL => true,
         FS_OP_RENAME | FS_OP_UNLINK | FS_OP_LINK => !override_active(),
         _ => false,
     }
@@ -1329,6 +1335,39 @@ unsafe fn try_file_ioctl(ctx: &LsmContext, hook: u32) -> i32 {
             };
             let access = u64::from(northnarrow_common::window_tree::BDEV_ACCESS_PASSTHROUGH);
             if crate::window_tree::opaque(nn_bdev_raw(inode, access, u64::from(cmd))) != 0 {
+                return -EPERM;
+            }
+            return 0;
+        }
+
+        // Lot 2.4b (fix round 2 of #662, N1: an XFS extent swap — or ext4's
+        // move of extents, a clone into it, a new inode generation — changed
+        // the staged successor after its hash, with no `file_permission` and
+        // its generation kept): while a successor is registered, refused to
+        // every caller, signed — the ones whose changed file is named inside
+        // the argument (user memory the kernel reads again after this hook:
+        // never judged by its content) whatever descriptor they run on, the
+        // others on the successor's own descriptor
+        let class = northnarrow_common::wire::content_ioctl(cmd);
+        if class != northnarrow_common::wire::CONTENT_IOCTL_NONE {
+            let file = crate::window_tree::raw_arg(ctx, 0) as *const u8;
+            if file.is_null() {
+                return 0;
+            }
+            let Ok(inode) = bpf_probe_read_kernel::<*const c_void>(file.add(off!(FILE_F_INODE_OFFSET)) as *const *const c_void) else {
+                crate::fail_open::bump(hook);
+                return 0;
+            };
+            let Some(key) = inode_key(inode, hook) else {
+                return 0;
+            };
+            let refused = if class == northnarrow_common::wire::CONTENT_IOCTL_ANY_FILE {
+                crate::bpf_defense::successor_live()
+            } else {
+                successor_refuses(FS_OP_IOCTL, &key, inode)
+            };
+            if refused {
+                emit_attempt(FS_OP_IOCTL, key);
                 return -EPERM;
             }
             return 0;

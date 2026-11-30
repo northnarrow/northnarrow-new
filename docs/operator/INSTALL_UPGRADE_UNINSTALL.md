@@ -562,9 +562,15 @@ neither.
    every caller, root, the window's members and the agent included, a
    write-open of it, each write to it (a descriptor opened before
    included), its truncation, a new mode or owner, and a shared mapping
-   of it, and to every caller outside the window its rename, removal and
-   a new link to it; refuses the registration when a process already maps
-   it shared; hashes it through the same descriptor against the line of
+   of it, an ioctl that changes its content or its generation (while any
+   successor is registered, an extent swap or move naming a file in its
+   argument is refused whatever descriptor it runs on), and to every
+   caller outside the window its rename, removal and a new link to it;
+   refuses the registration when a process already maps it shared, or
+   when any writable descriptor of it exists (one opened before the
+   registration: an extent swap through it would rewrite the file after
+   its hash — the upgrade then takes the purge path, said and signed);
+   hashes it through the same descriptor against the line of
    the tree's `MANIFEST.sha256` (the manifest of the tree whose script
    runs the window: root's and not writable by others, not signed); and
    only then registers it for its role — one per role, bound to the
@@ -579,7 +585,9 @@ neither.
 2. The controlled stop: the old agent pins its event rings, makes its
    successor's pin root itself (`/sys/fs/bpf/northnarrow-next`, created
    exclusively and kept by its own set: outside the window only the
-   agent's family may make entries there, nobody may rename or remove it)
+   agent's family may make entries there, nobody may rename or remove it;
+   found empty once protected, else the stop is refused and the agent runs
+   on — a populated one is set aside at the next stop, never reused)
    and writes a signed handover manifest
    (`/var/lib/northnarrow/handover.manifest`: its pins by kind and id, the
    boot, the next root's device and inode), then stops. Its links stay. The state directory
@@ -603,8 +611,13 @@ neither.
    Another directory at that name (made while the root was moved aside,
    empty or holding maps) is never reused: it is set aside
    (`northnarrow-taken-<n>`, its entries kept and each signed as a foreign
-   pin), the name is made again, and the start goes on alone (the
-   `upgrade_handover_leftover` finding says so). It adopts only the pins
+   pin), the name is made again — protected in the old set and found
+   empty before anything is pinned there — and the start goes on alone
+   (the `upgrade_handover_leftover` finding says so). A start that cannot
+   make such a root (another root keeps filling it) is refused, signed,
+   the old set enforcing meanwhile; it never loads on a root it cannot
+   prove its own. With that leftover in place, a later restart keeps the
+   root the earlier start made (a protected directory of the old set). It adopts only the pins
    the manifest names (anything else there is foreign, and reported), renews the old window's heartbeat while it
    loads (never its 600 s deadline), attaches its own set and runs its
    deny self-test. The proof is every program attached and the self-test's

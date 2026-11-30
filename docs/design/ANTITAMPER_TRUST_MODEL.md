@@ -2666,7 +2666,7 @@ and what defends it:
 - **The successors.** The role is given by the executable's inode; the new
   binaries have new inodes, and `OWN_EXE_INODES` is frozen at the
   registration. The running agent registers the two staged binaries in an
-  unfrozen map (`SUCCESSOR_EXE_INODES`, at most 4 entries, written only by
+  unfrozen map (`SUCCESSOR_EXE_INODES`, at most 2 entries, written only by
   the agent) — asked only by the window root's script. The order closes
   the window between the check and the use (F2): the inode is protected
   first (an entry with no role: from then on the running set refuses to
@@ -2674,10 +2674,19 @@ and what defends it:
   write-open, each write through a descriptor opened before, a truncation,
   a new mode or owner and a shared writable mapping; and outside the
   window a rename, a removal or a new link), a process that already maps
-  it shared refuses the registration, then the file is hashed through the
+  it shared refuses the registration, and so does any writable descriptor
+  of it (fix round 2, N1: the kernel's count of its files open for
+  writing, read as a read lease — an XFS extent swap or an ext4 move of
+  extents through a descriptor opened before rewrites the file with no
+  `file_permission` and its generation kept), then the file is hashed through the
   same descriptor against the tree's `MANIFEST.sha256` (root's, not
   writable by others, **not signed**: the anchor is the window's own tree),
-  and only then the role is given. A mismatch drops the entry. Every one
+  and only then the role is given. A mismatch drops the entry. While an
+  entry exists the content-changing ioctls are refused to every caller: on
+  the successor (a clone into it, a range or space operation, a new
+  `i_generation`, the chattr family) and, the ones naming the changed file
+  inside their argument (user memory the kernel reads again after the
+  hook), whatever descriptor they run on (`wire::content_ioctl`). Every one
   of these refusals asks for the entry of the inode's own generation
   (`successor_holds`, `SuccessorEntry::holds`; an unread generation is the
   entry's): the numbers are reused, and the fix round's lab saw the
@@ -2686,7 +2695,12 @@ and what defends it:
   installer.
 - **The next root.** The old agent makes its successor's pin root before
   its stop (`northnarrow-next`, created exclusively, kept by its own set),
-  and its signed manifest names it by device and inode (F3). The installer
+  and its signed manifest names it by device and inode (F3). Fix round 2
+  (N2): made, opened, protected, then found empty on that descriptor —
+  an entry being made when the protection came holds the directory's lock
+  until the listing sees it — or the stop is refused (signed); the new
+  agent trusts what it holds because nothing outside the family could add
+  to it from its protection on. The installer
   renames it to the canonical name right after moving the old root aside;
   the new agent pins only into the directory the manifest names. A
   directory planted at the canonical name is set aside — by the installer
@@ -2697,7 +2711,13 @@ and what defends it:
   The name itself is free for an instant between the two renames (no
   exchange rename on every supported kernel): a root outside the window
   that keeps winning that race makes the upgrade roll back (the old set
-  enforcing throughout), never makes a planted root ours.
+  enforcing throughout), never makes a planted root ours: a start that
+  does not take the handover (the rollback's give-back lost too) keeps the
+  root only when it is a protected directory of the handover's set (the
+  next root, or one an earlier start made — kept at a restart: no set
+  piles up), else sets it aside and makes the name again, protected in
+  that set and found empty, or is refused (signed) with that set
+  enforcing (fix round 2, N3 and N4).
 - **The manifest.** Signed with the agent key, it names the window's
   generation, the boot id (another boot's is none), the next root and every
   pin of the set by kind and id; the new agent adopts only the pins it

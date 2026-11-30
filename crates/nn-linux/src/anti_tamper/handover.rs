@@ -254,21 +254,54 @@ static NEXT_ROOT: std::sync::Mutex<Option<(PathBuf, (u64, u64))>> = std::sync::M
 /// agent took them): the old agent, before its controlled stop, makes its
 /// successor's pin root itself — `<root>-next`, created exclusively (an
 /// empty one an earlier refused stop left is removed first; one holding
-/// anything refuses the stop) — and registers its inode in its own set (no
-/// new entry, no rename or removal: outside the window only the agent's
-/// family, the successor included, may pin there). The installer renames
-/// it to the root's name after the move; the signed manifest names its
-/// `(dev, ino)`, and the new agent pins only into that directory.
+/// anything is set aside, never reused: [`set_aside`]) — and registers its
+/// inode in its own set (no new entry, no rename or removal: outside the
+/// window only the agent's family, the successor included, may pin there).
+/// Fix round 2 of #662 (N2): made, protected, then proven empty on its own
+/// descriptor ([`make_proven_dir`]): a map pinned there in the microseconds
+/// between the `mkdir` and the protection refuses the stop (signed by the
+/// handler; this agent keeps running). The installer renames it to the
+/// root's name after the move; the signed manifest names its `(dev, ino)`,
+/// and the new agent pins only into that directory.
 pub fn make_next_root(root: &Path) -> Result<(u64, u64), String> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let protect = |key: (u64, u64)| {
+        super::filesystem::register_runtime_inodes(
+            root,
+            &[(key, super::filesystem::PROTECTED_DIR_FLAGS)],
+        )
+        .map_err(|e| format!("{e:#}"))
+    };
+    let release = |key: (u64, u64)| {
+        let _ = super::filesystem::release_runtime_inodes(root, &[key]);
+    };
+    make_next_root_with(root, &protect, &release)
+}
+
+/// [`make_next_root`] with its protection (`protect`, `release`: the
+/// registration of a key in the running set, and its withdrawal).
+pub fn make_next_root_with(
+    root: &Path,
+    protect: &dyn Fn((u64, u64)) -> Result<(), String>,
+    release: &dyn Fn((u64, u64)),
+) -> Result<(u64, u64), String> {
     let next = antitamper_bpf::next_root_dir(root).ok_or("the pin root has no name")?;
     let earlier = NEXT_ROOT.lock().unwrap_or_else(|p| p.into_inner()).take();
-    if let Some((r, key)) = earlier {
-        let _ = super::filesystem::release_runtime_inodes(&r, &[key]);
+    if let Some((_, key)) = earlier {
+        release(key);
     }
     match std::fs::remove_dir(&next) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        // fix round 2 of #662 (N2): one holding anything (a refused stop's,
+        // populated before its protection) is never reused: set aside
+        Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+            set_aside(&next, root).map_err(|why| {
+                format!(
+                    "{} holds entries this stop did not make: {why}",
+                    next.display()
+                )
+            })?;
+        }
         Err(e) => {
             return Err(format!(
                 "{} is there and cannot be removed ({e}): not made by this stop",
@@ -276,20 +309,130 @@ pub fn make_next_root(root: &Path) -> Result<(u64, u64), String> {
             ));
         }
     }
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&next)
-        .map_err(|e| format!("making {}: {e}", next.display()))?;
-    let m = antitamper_bpf::kernel_roots::symlink_metadata(&next)
-        .map_err(|e| format!("{}: {e}", next.display()))?;
-    let key = (super::filesystem::stat_dev_to_kernel_dev(m.dev()), m.ino());
-    super::filesystem::register_runtime_inodes(
-        root,
-        &[(key, super::filesystem::PROTECTED_DIR_FLAGS)],
-    )
-    .map_err(|e| format!("protecting {}: {e:#}", next.display()))?;
+    let key = make_proven_dir(&next, protect, release).map_err(|e| match e {
+        MadeDir::Exists => format!(
+            "{} was made by another between its removal and this stop's mkdir: not used",
+            next.display()
+        ),
+        MadeDir::Refused(why) => why,
+    })?;
     *NEXT_ROOT.lock().unwrap_or_else(|p| p.into_inner()) = Some((root.to_path_buf(), key));
     Ok(key)
+}
+
+/// Why [`make_proven_dir`] made no directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MadeDir {
+    /// Something is at the path already (a directory another made there:
+    /// never reused).
+    Exists,
+    /// Made but not proven this start's own (released), or not made.
+    Refused(String),
+}
+
+/// Lot 2.4b (fix round 2 of #662, N2 and N3: a directory the agent made
+/// was trusted from its `mkdir` on, and a map another root pinned there in
+/// the microseconds before its protection was reused): the directory at
+/// `path` made exclusively (0700) and proven this start's own before
+/// anything is pinned there —
+/// 1. made (something there already: [`MadeDir::Exists`]);
+/// 2. opened (`O_DIRECTORY | O_NOFOLLOW`), its key read from that
+///    descriptor: a directory of its parent's file system (a mount put on
+///    it is not);
+/// 3. protected (`protect`: its key registered in a running set — from then
+///    on only the agent's family makes an entry there);
+/// 4. then found empty ON THAT DESCRIPTOR (an entry being made when the
+///    protection came holds the directory's lock until it can be listed:
+///    the listing sees it) and `path` still naming it.
+///
+/// Step 4 failing releases the protection (`release`) and refuses it.
+pub fn make_proven_dir(
+    path: &Path,
+    protect: &dyn Fn((u64, u64)) -> Result<(), String>,
+    release: &dyn Fn((u64, u64)),
+) -> Result<(u64, u64), MadeDir> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let refused = MadeDir::Refused;
+    let parent = path
+        .parent()
+        .ok_or_else(|| refused(format!("{} has no parent", path.display())))?;
+    let pdev = antitamper_bpf::kernel_roots::symlink_metadata(parent)
+        .map_err(|e| refused(format!("{}: {e}", parent.display())))?
+        .dev();
+    match std::fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(MadeDir::Exists),
+        Err(e) => return Err(refused(format!("making {}: {e}", path.display()))),
+    }
+    let dir = antitamper_bpf::kernel_roots::open(
+        path,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+    )
+    .map_err(|e| refused(format!("opening {}: {e}", path.display())))?;
+    let m = dir
+        .metadata()
+        .map_err(|e| refused(format!("{}: {e}", path.display())))?;
+    if !m.is_dir() || m.dev() != pdev {
+        return Err(refused(format!(
+            "{} is not a directory of its parent's file system: not used",
+            path.display()
+        )));
+    }
+    let key = (super::filesystem::stat_dev_to_kernel_dev(m.dev()), m.ino());
+    protect(key).map_err(|e| refused(format!("protecting {}: {e}", path.display())))?;
+    let proven = (|| {
+        let names = antitamper_bpf::kernel_roots::names_in(&dir, 8)
+            .map_err(|e| format!("listing {}: {e}", path.display()))?;
+        if !names.is_empty() {
+            return Err(format!(
+                "{} holds {} made before its protection ({}): never used",
+                path.display(),
+                if names.len() == 1 {
+                    "an entry"
+                } else {
+                    "entries"
+                },
+                names
+                    .iter()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        let now = antitamper_bpf::kernel_roots::symlink_metadata(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if (
+            super::filesystem::stat_dev_to_kernel_dev(now.dev()),
+            now.ino(),
+        ) != key
+        {
+            return Err(format!(
+                "{} no longer names the directory this start made",
+                path.display()
+            ));
+        }
+        Ok(())
+    })();
+    if let Err(why) = proven {
+        release(key);
+        return Err(refused(why));
+    }
+    Ok(key)
+}
+
+/// Lot 2.4b (fix round 2 of #662): the directory at `path` renamed aside
+/// beside `root` (`<root>-taken-<boot ns>`: its entries stay, still pinned,
+/// each a signed `foreign_pin` of the census; never reused nor removed by
+/// the agent). Where it went.
+pub fn set_aside(path: &Path, root: &Path) -> Result<PathBuf, String> {
+    let mut n = root.file_name().unwrap_or_default().to_os_string();
+    n.push(format!(
+        "-taken-{}",
+        super::trusted_installer::boottime_ns()
+    ));
+    let aside = root.with_file_name(n);
+    std::fs::rename(path, &aside).map_err(|e| format!("{} NOT set aside ({e})", path.display()))?;
+    Ok(aside)
 }
 
 /// Lot 2.4b (lab round 4, H1: every first upgrade of an agent's process
@@ -570,42 +713,103 @@ pub fn the_next_root(root: &Path, m: &Manifest) -> Result<(), String> {
 /// Lot 2.4b (fix round of #662, F3): the pin root's name taken by a
 /// directory this start may not reuse — renamed aside (`<root>-taken-<boot
 /// ns>`: its entries stay, still pinned, each a signed `foreign_pin` of the
-/// census), then the name made again, exclusively (a directory made there
-/// in between is set aside too, three times at most). What was done, for
-/// the signed finding.
-pub fn take_back_root(root: &Path) -> String {
-    use std::os::unix::fs::DirBuilderExt;
+/// census), then the name made again: fix round 2 of #662 (N3), made,
+/// protected in the handover's set (`proof.protect`) and proven empty on its
+/// descriptor ([`make_proven_dir`]) — a directory made or populated there in
+/// between is set aside too, three times at most. `Ok` what was done (the
+/// root proven this start's), `Err` what was done when no root could be
+/// proven: then the start uses none (it is refused, the handover's set
+/// enforcing meanwhile), never one it cannot prove its own.
+pub fn take_back_root(root: &Path, proof: &RootProof<'_>) -> Result<String, String> {
     let mut said = Vec::new();
     for _ in 0..3 {
         if antitamper_bpf::kernel_roots::symlink_metadata(root).is_ok() {
-            let mut n = root.file_name().unwrap_or_default().to_os_string();
-            n.push(format!(
-                "-taken-{}",
-                super::trusted_installer::boottime_ns()
-            ));
-            let aside = root.with_file_name(n);
-            match std::fs::rename(root, &aside) {
-                Ok(()) => said.push(format!("set aside to {}", aside.display())),
-                Err(e) => {
-                    said.push(format!("NOT set aside ({e})"));
-                    return said.join(", ");
+            match set_aside(root, root) {
+                Ok(aside) => said.push(format!("set aside to {}", aside.display())),
+                Err(why) => {
+                    said.push(why);
+                    return Err(said.join(", "));
                 }
             }
         }
-        match std::fs::DirBuilder::new().mode(0o700).create(root) {
-            Ok(()) => {
-                said.push(format!("{} made again, empty", root.display()));
-                return said.join(", ");
+        match make_proven_dir(root, proof.protect, proof.release) {
+            Ok(_) => {
+                said.push(format!(
+                    "{} made again, protected in the handover's set and empty",
+                    root.display()
+                ));
+                return Ok(said.join(", "));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                said.push(format!("{} NOT made again ({e})", root.display()));
-                return said.join(", ");
-            }
+            Err(MadeDir::Exists) => continue,
+            Err(MadeDir::Refused(why)) => said.push(why),
         }
     }
-    said.push(format!("{} kept being made by another", root.display()));
-    said.join(", ")
+    said.push(format!(
+        "{} kept being made or filled by another: no pin root this start can prove its own",
+        root.display()
+    ));
+    Err(said.join(", "))
+}
+
+/// Lot 2.4b (fix round 2 of #662, N3 and N4): how a start with a handover
+/// directory it did not take proves the pin root its own — with the
+/// handover's set, the one enforcing while it loads.
+pub struct RootProof<'a> {
+    /// Whether a key is a protected directory of that set (its
+    /// `PROTECTED_INODES`, which only the agent's family writes): the
+    /// predecessor's next root, or the root an earlier start made and
+    /// protected there (N4: kept, not set aside again at each restart).
+    pub ours: &'a dyn Fn((u64, u64)) -> bool,
+    /// A fresh root's key registered in that set.
+    pub protect: &'a dyn Fn((u64, u64)) -> Result<(), String>,
+    /// That registration withdrawn (a fresh root not proven).
+    pub release: &'a dyn Fn((u64, u64)),
+}
+
+/// Lot 2.4b (fix round 2 of #662, N3 and N4): `f` given the proof of the
+/// handover's set pinned in `dir` (its `PROTECTED_INODES`): a directory of
+/// it is a key there with `FS_PROTECT_NOCREATE`; a fresh root is
+/// registered there with the agent's directory flags.
+pub fn with_handover_set<R>(dir: &Path, f: impl FnOnce(&RootProof<'_>) -> R) -> R {
+    let ours = |(dev, ino): (u64, u64)| {
+        super::filesystem::ProtectedInodesHandle::open(dir)
+            .ok()
+            .and_then(|h| h.flags(common::wire::InodeKey { dev, ino }))
+            .is_some_and(|f| f & common::wire::FS_PROTECT_NOCREATE != 0)
+    };
+    let protect = |key: (u64, u64)| {
+        super::filesystem::register_runtime_inodes(
+            dir,
+            &[(key, super::filesystem::PROTECTED_DIR_FLAGS)],
+        )
+        .map_err(|e| format!("{e:#}"))
+    };
+    let release = |key: (u64, u64)| {
+        let _ = super::filesystem::release_runtime_inodes(dir, &[key]);
+    };
+    f(&RootProof {
+        ours: &ours,
+        protect: &protect,
+        release: &release,
+    })
+}
+
+/// Lot 2.4b (fix round 2 of #662, N3 and N4): the pin root of a start that
+/// does not take the handover — kept when it is a protected directory of
+/// the handover's set (`proof.ours`), else set aside and made again proven
+/// ([`take_back_root`]). `(set aside, refused)`, for the [`Leftover`].
+fn prove_root(root: &Path, proof: &RootProof<'_>) -> (Option<String>, Option<String>) {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(m) = antitamper_bpf::kernel_roots::symlink_metadata(root) {
+        let key = (super::filesystem::stat_dev_to_kernel_dev(m.dev()), m.ino());
+        if m.is_dir() && (proof.ours)(key) {
+            return (None, None);
+        }
+    }
+    match take_back_root(root, proof) {
+        Ok(done) => (Some(done), None),
+        Err(done) => (Some(done.clone()), Some(done)),
+    }
 }
 
 /// Lot 2.4b (a start that cannot prove itself while a handover is
@@ -657,6 +861,10 @@ pub struct Leftover {
     /// Fix round of #662 (F3): the pin root's name was taken by a directory
     /// the predecessor did not make — what [`take_back_root`] did.
     pub root_set_aside: Option<String>,
+    /// Fix round 2 of #662 (N3): no pin root this start can prove its own
+    /// (why): the start is refused, signed — the handover's set enforcing
+    /// meanwhile — rather than load on a root it cannot prove.
+    pub root_refused: Option<String>,
 }
 
 impl Leftover {
@@ -674,6 +882,7 @@ impl Leftover {
             entries,
             total: found.len(),
             root_set_aside: None,
+            root_refused: None,
         }
     }
 
@@ -693,11 +902,17 @@ impl Leftover {
             } else {
                 ""
             },
-        ) + &self
-            .root_set_aside
-            .as_ref()
-            .map(|a| format!("; the pin root's name was taken by a directory the predecessor did not make: {a}"))
-            .unwrap_or_default()
+        ) + &match (&self.root_refused, &self.root_set_aside) {
+            (Some(r), _) => format!(
+                "; REFUSED: no pin root this start can prove its own ({r}) — the start is refused, \
+                 the handover's set enforcing meanwhile"
+            ),
+            (None, Some(a)) => format!(
+                "; the pin root's name was taken by a directory this start could not prove its \
+                 own: {a}"
+            ),
+            (None, None) => String::new(),
+        }
     }
 }
 
@@ -731,20 +946,15 @@ pub fn take<P>(
     root: &Path,
     manifest_path: &Path,
     key: Result<Option<VerifyingKey>, String>,
+    proof: &RootProof<'_>,
     adopt: impl FnOnce(&Path, &[PinEntry]) -> Result<P, String>,
 ) -> Taken<P> {
-    let vk = match key {
-        Ok(Some(v)) => v,
-        Ok(None) => {
-            return Taken::Leftover(Leftover::at(
-                dir,
-                0,
-                "no agent key to verify its manifest".into(),
-            ));
-        }
-        Err(e) => return Taken::Leftover(Leftover::at(dir, 0, format!("the agent key: {e}"))),
+    let read = || match key {
+        Ok(Some(vk)) => read_verified(manifest_path, &vk),
+        Ok(None) => Err("no agent key to verify it".to_string()),
+        Err(e) => Err(format!("the agent key: {e}")),
     };
-    take_with(dir, root, || read_verified(manifest_path, &vk), adopt)
+    take_with(dir, root, read, proof, adopt)
 }
 
 /// [`take`] with the manifest read by `read`.
@@ -752,26 +962,32 @@ pub fn take_with<P>(
     dir: &Path,
     root: &Path,
     read: impl FnOnce() -> Result<Manifest, String>,
+    proof: &RootProof<'_>,
     adopt: impl FnOnce(&Path, &[PinEntry]) -> Result<P, String>,
 ) -> Taken<P> {
-    let leftover = |g: u64, why: String| Taken::Leftover(Leftover::at(dir, g, why));
+    // fix round of #662 (F3): the root's name taken by a directory the
+    // predecessor did not make — set aside (its entries foreign, signed),
+    // the name made again: never reused. Fix round 2 (N3): whatever kept
+    // the handover from being taken, the root is one this start proves its
+    // own — the handover set's protected directory, or made again,
+    // protected and empty — or none (refused)
+    let unproven = |g: u64, why: String| {
+        let mut l = Leftover::at(dir, g, why);
+        (l.root_set_aside, l.root_refused) = prove_root(root, proof);
+        Taken::Leftover(l)
+    };
     let manifest = match read() {
         Ok(m) => m,
-        Err(why) => return leftover(0, format!("its manifest: {why}")),
+        Err(why) => return unproven(0, format!("its manifest: {why}")),
     };
     let g = manifest.generation;
     if let Err(why) = this_boot(&manifest) {
-        return leftover(g, why);
+        return unproven(g, why);
     }
     if let Err(why) = the_next_root(root, &manifest) {
-        // fix round of #662 (F3): the root's name taken by a directory the
-        // predecessor did not make — set aside (its entries foreign,
-        // signed), the name made again exclusively: never reused
-        let aside = take_back_root(root);
-        let mut l = Leftover::at(dir, g, why);
-        l.root_set_aside = Some(aside);
-        return Taken::Leftover(l);
+        return unproven(g, why);
     }
+    let leftover = |g: u64, why: String| Taken::Leftover(Leftover::at(dir, g, why));
     match adopt(dir, &manifest.pins) {
         Ok(predecessor) => Taken::Adopted {
             manifest,
@@ -2088,9 +2304,18 @@ mod tests {
     #[test]
     fn the_next_root_is_created_exclusively() {
         let src = include_str!("handover.rs");
-        let at = src.find("pub fn make_next_root(").unwrap();
-        let body = &src[at..at + src[at..].find("\n}\n").unwrap()];
-        assert!(body.contains(".create(&next)"), "{body}");
+        let fn_body = |name: &str| {
+            let at = src.find(name).unwrap();
+            &src[at..at + src[at..].find("\n}\n").unwrap()]
+        };
+        // fix round 2 of #662 (N2): the next root is made by the one maker
+        // of a proven directory
+        assert!(
+            fn_body("pub fn make_next_root_with(")
+                .contains("make_proven_dir(&next, protect, release)")
+        );
+        let body = fn_body("pub fn make_proven_dir(");
+        assert!(body.contains(".create(path)"), "{body}");
         assert!(
             !body.contains("recursive("),
             "an existing directory taken: {body}"
@@ -2137,6 +2362,23 @@ mod tests {
     }
 
     /// The `(dev, ino)` of the directory at `p`, as the manifest names it.
+    /// A proof with nothing of the handover's set: no directory of it, a
+    /// protection that always takes.
+    fn free() -> RootProof<'static> {
+        fn none(_: (u64, u64)) -> bool {
+            false
+        }
+        fn took(_: (u64, u64)) -> Result<(), String> {
+            Ok(())
+        }
+        fn gone(_: (u64, u64)) {}
+        RootProof {
+            ours: &none,
+            protect: &took,
+            release: &gone,
+        }
+    }
+
     fn dir_key(p: &Path) -> (u64, u64) {
         use std::os::unix::fs::MetadataExt;
         let m = std::fs::symlink_metadata(p).unwrap();
@@ -2174,9 +2416,9 @@ mod tests {
         std::fs::rename(&planted, &root).unwrap();
         let e = the_next_root(&root, &m).unwrap_err();
         assert!(e.contains("never reused"), "{e}");
-        let said = take_back_root(&root);
+        let said = take_back_root(&root, &free()).unwrap();
         assert!(
-            said.contains("set aside to") && said.contains("made again, empty"),
+            said.contains("set aside to") && said.contains("made again, protected"),
             "{said}"
         );
         assert_eq!(
@@ -2216,6 +2458,178 @@ mod tests {
         assert_eq!((n, left.len()), (2, 0));
         assert!(root.join("sub").is_dir());
         assert_eq!(drop_own_pins(&d.path().join("absent")), (0, vec![]));
+    }
+
+    /// Named test (lot 2.4b, fix round 2 of #662, N2): the next root is
+    /// proven this stop's own ON ITS DESCRIPTOR once protected — a map
+    /// another root pinned there in the microseconds between the `mkdir`
+    /// and the protection (here: made by the protection itself) refuses
+    /// the stop and the protection is released; so does a directory put at
+    /// the name in that instant. The populated one is never reused: the
+    /// next stop sets it aside (kept whole) and makes the name again. The
+    /// head took whatever the directory held from its `mkdir` on.
+    #[test]
+    fn the_next_root_is_proven_empty_on_its_descriptor_once_protected() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("northnarrow");
+        std::fs::create_dir_all(&root).unwrap();
+        let next = d.path().join("northnarrow-next");
+        let released = parking_lot::Mutex::new(Vec::new());
+        let release = |k: (u64, u64)| released.lock().push(k);
+        let plant = |_: (u64, u64)| {
+            std::fs::write(next.join("PROTECTED_PIDS"), b"").unwrap();
+            Ok(())
+        };
+        let e = make_next_root_with(&root, &plant, &release).unwrap_err();
+        assert!(
+            e.contains("made before its protection") && e.contains("PROTECTED_PIDS"),
+            "{e}"
+        );
+        assert_eq!(
+            *released.lock(),
+            [dir_key(&next)],
+            "its protection released"
+        );
+        // the name taken in the instant: no longer the directory it made
+        let elsewhere = d.path().join("moved");
+        let swap = |_: (u64, u64)| {
+            std::fs::rename(&next, &elsewhere).unwrap();
+            std::fs::create_dir(&next).unwrap();
+            Ok(())
+        };
+        let _ = std::fs::remove_file(next.join("PROTECTED_PIDS"));
+        let e = make_next_root_with(&root, &swap, &release).unwrap_err();
+        assert!(e.contains("no longer names"), "{e}");
+        // populated: set aside whole, the name made again, proven
+        std::fs::write(next.join("PROTECTED_PIDS"), b"").unwrap();
+        let took = |_: (u64, u64)| Ok(());
+        let key = make_next_root_with(&root, &took, &release).unwrap();
+        assert_eq!(key, dir_key(&next));
+        assert_eq!(std::fs::read_dir(&next).unwrap().count(), 0);
+        let aside: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("northnarrow-taken-")
+            })
+            .collect();
+        assert_eq!(aside.len(), 1);
+        assert!(
+            aside[0].path().join("PROTECTED_PIDS").exists(),
+            "kept whole"
+        );
+        // a protection that does not take: refused, nothing proven
+        std::fs::remove_dir(&next).unwrap();
+        let no = |_: (u64, u64)| Err("PROTECTED_INODES full".to_string());
+        let e = make_next_root_with(&root, &no, &release).unwrap_err();
+        assert!(e.contains("protecting") && e.contains("full"), "{e}");
+    }
+
+    /// Named test (lot 2.4b, fix round 2 of #662, N3): a start that does not
+    /// take the handover never loads on a root it cannot prove its own. A
+    /// planted root is set aside and the name made again, protected in the
+    /// handover's set and found empty — the one root it goes on with; when
+    /// another root fills every directory made there before its protection
+    /// (a persistent racer: three tries), the start is refused (the
+    /// handover's set enforcing meanwhile), never given the filled one. The
+    /// head re-made the name unprotected and loaded there.
+    #[test]
+    fn a_leftover_start_loads_only_on_a_root_it_proves_its_own() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("northnarrow-handover");
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = d.path().join("northnarrow");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("PROTECTED_PIDS"), b"").unwrap();
+        let never = |_: &Path, _: &[PinEntry]| -> Result<usize, String> { panic!("adopted") };
+        let leftover = |t: Taken<usize>| match t {
+            Taken::Leftover(l) => l,
+            Taken::Adopted { .. } => panic!("adopted"),
+        };
+        // a racer filling every directory made at the name
+        let fills = parking_lot::Mutex::new(0);
+        let racer = |_: (u64, u64)| {
+            *fills.lock() += 1;
+            std::fs::write(root.join("PROTECTED_PIDS"), b"").unwrap();
+            Ok(())
+        };
+        let released = parking_lot::Mutex::new(0);
+        let release = |_: (u64, u64)| *released.lock() += 1;
+        let none = |_: (u64, u64)| false;
+        let proof = RootProof {
+            ours: &none,
+            protect: &racer,
+            release: &release,
+        };
+        let l = leftover(take_with(&dir, &root, || Ok(manifest()), &proof, never));
+        let refused = l.root_refused.clone().expect("refused");
+        assert!(refused.contains("kept being made or filled"), "{refused}");
+        assert_eq!((*fills.lock(), *released.lock()), (3, 3));
+        assert!(l.detail(&dir).contains("REFUSED"), "{}", l.detail(&dir));
+        // no racer: the planted one set aside, the name made again and proven
+        std::fs::remove_file(root.join("PROTECTED_PIDS")).unwrap();
+        std::fs::write(root.join("PROTECTED_PIDS"), b"").unwrap();
+        let took = |_: (u64, u64)| Ok(());
+        let proof = RootProof {
+            ours: &none,
+            protect: &took,
+            release: &release,
+        };
+        let l = leftover(take_with(&dir, &root, || Ok(manifest()), &proof, never));
+        assert_eq!(l.root_refused, None);
+        assert!(l.root_set_aside.unwrap().contains("made again, protected"));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        // whatever kept the handover from being taken: a manifest that does
+        // not verify proves no root either
+        std::fs::write(root.join("PROTECTED_PIDS"), b"").unwrap();
+        let l = leftover(take_with(
+            &dir,
+            &root,
+            || Err("garbage".into()),
+            &proof,
+            never,
+        ));
+        assert!(l.root_set_aside.is_some(), "{l:?}");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    /// Named test (lot 2.4b, fix round 2 of #662, N4): with a leftover in
+    /// place, a restart keeps the root an earlier start made and protected
+    /// in the handover's set (a protected directory of that set: only the
+    /// agent's family writes it) — its own pins with it, as at any restart
+    /// — rather than set its own live root aside and attach one more set at
+    /// every start. The head set it aside each time (the sets piled up).
+    #[test]
+    fn a_restart_keeps_the_root_an_earlier_leftover_start_proved() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("northnarrow-handover");
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = d.path().join("northnarrow");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("link_task_kill"), b"").unwrap();
+        let mine = dir_key(&root);
+        let ours = |k: (u64, u64)| k == mine;
+        let untouched = |_: (u64, u64)| -> Result<(), String> { panic!("made again") };
+        let gone = |_: (u64, u64)| {};
+        let proof = RootProof {
+            ours: &ours,
+            protect: &untouched,
+            release: &gone,
+        };
+        let never = |_: &Path, _: &[PinEntry]| -> Result<usize, String> { panic!("adopted") };
+        let Taken::Leftover(l) = take_with(&dir, &root, || Ok(manifest()), &proof, never) else {
+            panic!("adopted");
+        };
+        assert_eq!((l.root_set_aside, l.root_refused), (None, None));
+        assert_eq!(dir_key(&root), mine, "kept");
+        assert!(root.join("link_task_kill").exists(), "its own pins with it");
+        assert_eq!(
+            std::fs::read_dir(d.path()).unwrap().count(),
+            2,
+            "nothing set aside"
+        );
     }
 
     /// Named test (lot 2.4b, requirement 1): a predecessor record is
@@ -2311,6 +2725,7 @@ mod tests {
             &dir,
             &root,
             || Manifest::verify(&corrupt, &vk),
+            &free(),
             never,
         ));
         assert!(l.why.starts_with("its manifest: "), "{}", l.why);
@@ -2325,6 +2740,7 @@ mod tests {
             &dir,
             &root,
             || Manifest::verify("garbage\n", &vk),
+            &free(),
             never,
         ));
         assert!(l.why.starts_with("its manifest: "), "{}", l.why);
@@ -2333,13 +2749,21 @@ mod tests {
             &dir,
             &root,
             || Manifest::verify(&theirs, &vk),
+            &free(),
             never,
         ));
         let gone = d.path().join("no-manifest");
-        leftover(take(&dir, &root, &gone, Ok(Some(vk)), never));
+        leftover(take(&dir, &root, &gone, Ok(Some(vk)), &free(), never));
         // no key, or a key that cannot be read
-        leftover(take(&dir, &root, &gone, Ok(None), never));
-        leftover(take(&dir, &root, &gone, Err("closed".into()), never));
+        leftover(take(&dir, &root, &gone, Ok(None), &free(), never));
+        leftover(take(
+            &dir,
+            &root,
+            &gone,
+            Err("closed".into()),
+            &free(),
+            never,
+        ));
 
         // a verified manifest, but a root that is not fresh: a leftover of
         // its window, the adoption never tried (fix round of #662: a root
@@ -2351,6 +2775,7 @@ mod tests {
             &dir,
             &root,
             || Manifest::verify(&text, &vk),
+            &free(),
             never,
         ));
         assert_eq!(l.generation, 42);
@@ -2363,11 +2788,18 @@ mod tests {
             &dir,
             &root,
             || Manifest::verify(&ours, &vk),
+            &free(),
             |_: &Path, _: &[PinEntry]| Err::<usize, String>("held refused".into()),
         ));
         assert!(l.why.contains("held refused"), "{}", l.why);
         // the one way in: verified, fresh, adopted
-        match take_with(&dir, &root, || Manifest::verify(&ours, &vk), adopt_ok) {
+        match take_with(
+            &dir,
+            &root,
+            || Manifest::verify(&ours, &vk),
+            &free(),
+            adopt_ok,
+        ) {
             Taken::Adopted {
                 manifest,
                 predecessor,

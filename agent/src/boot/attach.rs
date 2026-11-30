@@ -103,15 +103,21 @@ fn adopt_handover(
     if !antitamper_bpf::kernel_roots::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
         return (None, None);
     }
-    let taken = ho::take(
-        &dir,
-        root,
-        manifest_path,
-        refusals.key.verifying_half(),
-        |dir, pins| {
-            antitamper_bpf::held::adopt_predecessor(dir, pins).map_err(|e| format!("{e:#}"))
-        },
-    );
+    // fix round 2 of #662 (N3): a root this start cannot prove its own —
+    // the handover set's protected directory, or made again, protected in
+    // that set and empty — is never loaded on
+    let taken = ho::with_handover_set(&dir, |proof| {
+        ho::take(
+            &dir,
+            root,
+            manifest_path,
+            refusals.key.verifying_half(),
+            proof,
+            |dir, pins| {
+                antitamper_bpf::held::adopt_predecessor(dir, pins).map_err(|e| format!("{e:#}"))
+            },
+        )
+    });
     let (manifest, predecessor) = match taken {
         ho::Taken::Adopted {
             manifest,
@@ -274,6 +280,18 @@ pub(crate) async fn load(
     // Lot 2.4b (B4): an upgrade's handover — adopted before this start pins
     // anything into the fresh root
     let (mut handover, leftover) = adopt_handover(refusals);
+    // Lot 2.4b (fix round 2 of #662, N3): no pin root this start can prove
+    // its own — the start is refused, signed, before it pins anything (the
+    // handover's set enforcing meanwhile), never loaded on a root another
+    // root could have filled
+    if let Some(l) = leftover.as_ref().filter(|l| l.root_refused.is_some()) {
+        let root = std::path::Path::new(northnarrow_agent::anti_tamper::DEFAULT_BPFFS_ROOT);
+        let dir = antitamper_bpf::handover_dir(root).unwrap_or_default();
+        refusals.refuse(
+            audit.log_mut(),
+            Refusal::new("handover_root", l.detail(&dir)),
+        );
+    }
     // Lot 2.4b: every LSM program of the set pinned — the observers and
     // guards that lived with the process are pinned by name in the pin root
     // from here on (`antitamper_bpf::attach_set_lsm`): a restart, an

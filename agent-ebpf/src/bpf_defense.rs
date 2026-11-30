@@ -365,6 +365,34 @@ pub(crate) unsafe fn successor_holds(k: &InodeKey, inode: *const u8) -> bool {
     }
 }
 
+/// [`successor_live`]'s step, called by the kernel for an entry of
+/// [`SUCCESSOR_EXE_INODES`] (`bpf_for_each_map_elem`): 1, stop at the
+/// first — one is enough.
+#[inline(never)]
+extern "C" fn any_successor(_map: *mut c_void, _key: *const InodeKey, _value: *const SuccessorEntry, _ctx: *mut c_void) -> u64 {
+    1
+}
+
+/// Lot 2.4b (fix round 2 of #662, N1): whether any upgrade's staged
+/// successor is registered now (an entry in [`SUCCESSOR_EXE_INODES`],
+/// walked with `bpf_for_each_map_elem`, 5.13+: the count of entries it
+/// visited) — the ioctls whose changed file is named inside their argument
+/// (`wire::CONTENT_IOCTL_ANY_FILE`) are refused while it is so.
+#[inline(always)]
+pub(crate) fn successor_live() -> bool {
+    // SAFETY: the kernel walks this program's own map; the callback reads
+    // nothing.
+    let visited = unsafe {
+        aya_ebpf::helpers::generated::bpf_for_each_map_elem(
+            &SUCCESSOR_EXE_INODES as *const HashMap<InodeKey, SuccessorEntry> as *mut c_void,
+            any_successor as *const () as *mut c_void,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    visited > 0
+}
+
 /// Roles in [`OWN_EXE_INODES`] and slots of [`ROLE_TGIDS`] (slot = role - 1).
 pub const ROLE_WATCHDOG: u8 = 1;
 pub const ROLE_AGENT: u8 = 2;

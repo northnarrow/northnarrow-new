@@ -9074,6 +9074,11 @@ fn a_refused_handover_s_rollback_waits_for_the_new_agent_s_exit() {
     // fix round of #662 (F3): emptied, the directory kept
     assert!(!calls.contains("rm_pin_root"), "{calls}");
     assert!(dir.join("bpf/northnarrow").is_dir(), "the root kept");
+    assert_eq!(
+        fs::read_dir(dir.join("bpf/northnarrow")).unwrap().count(),
+        0,
+        "emptied (its link_x gone)"
+    );
     assert!(
         fs::read_to_string(dir.join("n"))
             .unwrap()

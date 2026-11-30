@@ -17,8 +17,12 @@
 //! members, the agent's family; each write is judged, a descriptor opened
 //! before included), a truncation or another mode or owner, a shared
 //! mapping, and to every caller outside the window its rename, removal and
-//! links; refuses it when a process maps it shared already (such a mapping
-//! writes past every hook); hashes it through the same descriptor and holds
+//! links, an ioctl that changes its content or its generation (and, while
+//! any successor is registered, every extent swap or move naming a file in
+//! its argument); refuses it when a process maps it shared already (such a
+//! mapping writes past every hook) or when any writable descriptor of it
+//! exists (fix round 2 of #662, N1: [`no_other_writer`] — an extent swap
+//! through one rewrites it with no hook judging the write); hashes it through the same descriptor and holds
 //! the digest to the line of the tree's `MANIFEST.sha256` for the role
 //! binary ([`manifest_digest`]: the manifest of the tree whose script the
 //! window runs — root's, not writable by others; not signed); and only then
@@ -286,9 +290,15 @@ impl EntryMap for HashMap<MapData, AyaInodeKey, PodSuccessor> {
 ///    attributes, and outside the window its rename, removal and links;
 /// 2. a shared mapping of it made before (`shared`: what such a mapping
 ///    writes no hook judges) refuses the registration;
-/// 3. then hashed through the same descriptor, the digest held to the
+/// 3. fix round 2 of #662 (N1): so does any writable descriptor of it
+///    (`writers`, [`no_other_writer`]: the kernel's count of its writable
+///    open files — one opened before the protection, passed over a socket
+///    or held by io_uring included): an extent swap or a move of extents
+///    through such a descriptor rewrites it with no `file_permission`, and
+///    from step 1 no new one can be opened;
+/// 4. then hashed through the same descriptor, the digest held to the
 ///    tree's manifest;
-/// 4. then committed: the entry given its role.
+/// 5. then committed: the entry given its role.
 ///
 /// Any failure drops every entry written: nothing is left half registered.
 pub fn register_in(
@@ -296,6 +306,7 @@ pub fn register_in(
     generation: u64,
     opened: &mut [Opened],
     shared: &dyn Fn(&InodeKey) -> Vec<String>,
+    writers: &dyn Fn(&std::fs::File) -> Result<(), String>,
 ) -> Result<Vec<Successor>, String> {
     if generation == 0 {
         return Err("no window named: no successor is staged".to_string());
@@ -348,7 +359,21 @@ pub fn register_in(
             );
         }
     }
-    // 3. hashed through the same descriptor
+    // 3. fix round 2 of #662 (N1): no writable descriptor of it anywhere
+    for o in opened.iter() {
+        if let Err(why) = writers(&o.file) {
+            return undo(
+                map,
+                format!(
+                    "{} {}: {why} — an extent swap through it rewrites the file with no hook \
+                     judging the write: not registered",
+                    role_name(o.successor.role),
+                    o.successor.path.display(),
+                ),
+            );
+        }
+    }
+    // 4. hashed through the same descriptor
     for o in opened.iter_mut() {
         let what = role_name(o.successor.role);
         let got = match digest_of(&mut o.file) {
@@ -363,7 +388,7 @@ pub fn register_in(
         }
         o.successor.sha256 = got;
     }
-    // 4. committed
+    // 5. committed
     for o in opened.iter() {
         if let Err(e) = map.put(&o.successor.key, entry(o, u32::from(o.successor.role))) {
             return undo(
@@ -399,6 +424,46 @@ pub fn shared_mappings(key: &InodeKey) -> Vec<String> {
         }
     }
     out
+}
+
+/// Lot 2.4b (fix round 2 of #662, N1): `Ok` when no writable open file of
+/// the inode `file` refers to exists anywhere — the kernel's own count
+/// (`i_writecount`), read as a read lease taken and given back at once on
+/// `file` (`F_SETLEASE` `F_RDLCK`: `EAGAIN` while any is open for writing —
+/// a descriptor of any process, one in flight over a socket, io_uring's,
+/// a writable shared mapping's). Nothing waits on the lease's signal: a
+/// truncation racing its microseconds breaks it, and that signal — set to
+/// `SIGURG` first, ignored by default, where the default `SIGIO` would end
+/// a process — is refused to the agent by its own `file_send_sigiotask`
+/// hook anyway (the one other owner arming of the agent's code, allowed by
+/// `the_agent_and_the_watchdog_never_arm_a_file_s_owner`).
+/// Any other failure of the lease (leases off, a file system without them)
+/// is `Err` too: not proven, not registered.
+pub fn no_other_writer(file: &std::fs::File) -> Result<(), String> {
+    use std::os::fd::AsRawFd;
+    /// `F_SETSIG` (`<asm-generic/fcntl.h>`: 10 on x86-64 and arm64), which
+    /// the libc crate does not name for this target.
+    const F_SETSIG: libc::c_int = 10;
+    let fd = file.as_raw_fd();
+    // SAFETY: fcntl on a descriptor this call borrows; no memory passed.
+    if unsafe { libc::fcntl(fd, F_SETSIG, libc::SIGURG) } != 0 {
+        return Err(format!(
+            "its lease signal not set ({}): no writer can be proven absent",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: as above.
+    if unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) } != 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(if e.raw_os_error() == Some(libc::EAGAIN) {
+            "it is open for writing (a writable descriptor or mapping exists)".to_string()
+        } else {
+            format!("no read lease ({e}): no writer can be proven absent")
+        });
+    }
+    // SAFETY: as above.
+    unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_UNLCK) };
+    Ok(())
 }
 
 /// Whether a `/proc/<pid>/maps` text has a shared mapping of `key` (its
@@ -619,7 +684,13 @@ pub fn stage_opened(
     clear();
     let successors = {
         let mut map = lock.lock();
-        register_in(&mut *map, generation, &mut opened, &shared_mappings)?
+        register_in(
+            &mut *map,
+            generation,
+            &mut opened,
+            &shared_mappings,
+            &no_other_writer,
+        )?
     };
     *STAGED.lock() = (generation, successors.clone());
     if let Some(root) = pin_root {
@@ -918,7 +989,7 @@ mod tests {
             seen.lock().push(k.ino);
             Vec::new()
         };
-        let got = register_in(&mut map, 5, &mut ok, &shared).unwrap();
+        let got = register_in(&mut map, 5, &mut ok, &shared, &no_writer).unwrap();
         assert_eq!(
             map.log,
             [
@@ -943,10 +1014,95 @@ mod tests {
             std::fs::write(&target, b"planted").unwrap();
             Vec::new()
         };
-        let e = register_in(&mut map, 5, &mut late, &rewrite).unwrap_err();
+        let e = register_in(&mut map, 5, &mut late, &rewrite, &no_writer).unwrap_err();
         assert!(e.contains("is not the tree's"), "{e}");
         assert!(map.now.is_empty(), "every entry dropped: {:?}", map.log);
         assert_eq!(map.log, ["put 21 role 0", "drop 21"]);
+    }
+
+    /// No writable descriptor anywhere (`register_in`'s step 3 as a seam).
+    fn no_writer(_: &std::fs::File) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Named test (lot 2.4b, fix round 2 of #662, N1): a successor with a
+    /// writable descriptor somewhere — one opened before the registration,
+    /// through which an extent swap would rewrite it after its hash with no
+    /// hook judging the write — is refused once protected: its entry
+    /// dropped, nothing hashed, no role given. The head registered it.
+    #[test]
+    fn a_successor_with_a_writable_descriptor_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut map = FakeMap::default();
+        let mut o = vec![
+            opened(dir.path(), ROLE_AGENT, 41, b"agent", b"agent"),
+            opened(dir.path(), ROLE_WATCHDOG, 42, b"watchdog", b"watchdog"),
+        ];
+        let none = |_: &InodeKey| Vec::new();
+        let asked = parking_lot::Mutex::new(0);
+        let writer = |_: &std::fs::File| {
+            *asked.lock() += 1;
+            if *asked.lock() == 2 {
+                Err("it is open for writing (a writable descriptor or mapping exists)".to_string())
+            } else {
+                Ok(())
+            }
+        };
+        let e = register_in(&mut map, 5, &mut o, &none, &writer).unwrap_err();
+        assert!(
+            e.contains("watchdog") && e.contains("open for writing"),
+            "{e}"
+        );
+        assert!(e.contains("not registered"), "{e}");
+        assert!(map.now.is_empty(), "every entry dropped: {:?}", map.log);
+        assert_eq!(
+            map.log,
+            ["put 41 role 0", "put 42 role 0", "drop 41", "drop 42"],
+            "asked once protected, nothing committed"
+        );
+        assert_eq!(o[0].successor.sha256, [0; 32], "not hashed");
+    }
+
+    /// Named test (lot 2.4b, fix round 2 of #662, N1): [`no_other_writer`]
+    /// reads the kernel's own count of the inode's writable open files —
+    /// another descriptor open for writing, then a writable shared mapping
+    /// left after its descriptor was closed, each makes it `Err`; with none
+    /// it is `Ok`, and the lease it takes is given back (a second read
+    /// lease is taken again).
+    #[test]
+    fn no_other_writer_is_the_kernel_s_count_of_writable_files() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("staged");
+        std::fs::write(&path, vec![7u8; 4096]).unwrap();
+        let ro = std::fs::File::open(&path).unwrap();
+        no_other_writer(&ro).unwrap();
+        no_other_writer(&ro).unwrap();
+        let rw = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let e = no_other_writer(&ro).unwrap_err();
+        assert!(e.contains("open for writing"), "{e}");
+        // SAFETY: a shared writable mapping of a file this test owns, unmapped below.
+        let at = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                rw.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(at, libc::MAP_FAILED);
+        drop(rw);
+        let e = no_other_writer(&ro).unwrap_err();
+        assert!(e.contains("open for writing"), "the mapping's file: {e}");
+        // SAFETY: the mapping made above.
+        unsafe { libc::munmap(at, 4096) };
+        no_other_writer(&ro).unwrap();
     }
 
     /// Named test (lot 2.4b fix round of #662, F2): a successor a process
@@ -958,7 +1114,7 @@ mod tests {
         let mut map = FakeMap::default();
         let mut o = vec![opened(dir.path(), ROLE_AGENT, 31, b"agent", b"agent")];
         let shared = |_: &InodeKey| vec!["pid 4242".to_string()];
-        let e = register_in(&mut map, 5, &mut o, &shared).unwrap_err();
+        let e = register_in(&mut map, 5, &mut o, &shared, &no_writer).unwrap_err();
         assert!(e.contains("mapped shared (pid 4242)"), "{e}");
         assert!(map.now.is_empty());
         assert_eq!(o[0].successor.sha256, [0; 32], "not hashed");
@@ -1002,9 +1158,9 @@ mod tests {
         };
         let mut map = FakeMap::default();
         let none = |_: &InodeKey| Vec::new();
-        let e = register_in(&mut map, 4, &mut [o(&s), o(&twin)], &none).unwrap_err();
+        let e = register_in(&mut map, 4, &mut [o(&s), o(&twin)], &none, &no_writer).unwrap_err();
         assert!(e.contains("two successors for one role"), "{e}");
-        let e = register_in(&mut map, 0, &mut [o(&s)], &none).unwrap_err();
+        let e = register_in(&mut map, 0, &mut [o(&s)], &none, &no_writer).unwrap_err();
         assert!(e.contains("no window named"), "{e}");
         assert!(map.log.is_empty(), "refused before anything is written");
     }
