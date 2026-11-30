@@ -15626,18 +15626,23 @@ no level changed.
   deadline's note names each stage and when it began. The posture image
   test's `None`: not reproduced (240 of 240 under 24 parallel copies); its
   failure now says the child's status, state and link.
-- Lot M15 (lane M, self-protection evidence: a flood never drowns the
-  refusal it hides; no level change). Lot 2.4b's lab saw the event bus's
+- Lot M15 (lane M, self-protection evidence: in the event bus, a flood
+  never drowns the refusal it hides; no level change). What it guarantees:
+  a refusal that reaches user space is never lost silently — judged, or
+  named in a signed row; what it does not: a refusal flood on every CPU can
+  still spend the kernel's per-CPU budget of attempt records or fill its
+  ring before user space (counted drops, stages 1–2; the eBPF follow-up). Lot 2.4b's lab saw the event bus's
   tamper queue drop every refused operation under a sustained `bpf()`
   flood (the `bpf()` records took every flood slot; each refusal waited
   50 ms and was dropped): the deny held, the chain only counted the drops.
   P0's flood slots are now two lanes, each leaving the other a quarter of
-  them (720 of 960 at most per lane); on a saturated lane an actor (uid and
-  `comm`) holding an eighth of the refusals' lane is not made to wait; every
+  them (720 of 960 at most per lane); on a saturated lane a uid holding an
+  eighth of the refusals' lane is not made to wait, and the lane's waits
+  come from a budget of 100 ms a second, whatever the identity; every
   refusal not queued is named in a signed `event_bus_refusals` row per
   (actor, object, hook), then per (object, hook) and per hook, at a bounded
-  size (`docs/architecture/EVENT_BUS.md` §2c-2). Host tests: 6 in nn-core,
-  6 in nn-linux; `a_bpf_flood_leaves_the_refusals_their_lane` and the
+  size (`docs/architecture/EVENT_BUS.md` §2c-2). Host tests: 10 in nn-core,
+  12 in nn-linux, 1 in the agent; `a_bpf_flood_leaves_the_refusals_their_lane` and the
   flooder's wait (50 refusals: 1.07 s on `main`, none made to wait here)
   fail on `main`. Two older bus tests changed their input, not their
   assertions: the waiting refusal is another actor's, and a `bpf()` record
@@ -15648,11 +15653,28 @@ no level changed.
   object (`a_held_refusal_is_named_by_its_hook_and_object`). Mutants: 40 of
   40 caught (5 survivors of the first rounds got tests).
 
+  The review's fix round: the share was per (uid, `comm`), which root picks
+  — a second `comm`, or nine, made the flood "under share" again, each
+  refusal holding the pump its 50 ms as before (the review's probe). The
+  share is now the uid's, and the waits on the saturated lane come from a
+  budget of two waits a second (`WaitBudget`): past it, every refusal that
+  finds no room at once is named at once, whatever its uid or `comm`
+  (`a_flood_that_renames_itself_is_not_made_to_wait`,
+  `a_flood_over_many_uids_waits_at_most_its_budget`,
+  `what_a_refusal_did_not_wait_goes_back_to_the_budget`: they fail on the
+  PR's first head). The bus's own held samples (coalesced repeats, capped
+  refusals, evicted windows) are keyed by hook and object like the agent's
+  (`refusal_held_sample`), and the `event_bus_refusals` row is signed with
+  P0's drop row, within a second of a drop
+  (`the_refusals_dropped_are_named_with_p0_s_drop_row`).
+
   Lab, ubuntu2404 (6.8), the same probe on this branch and on `main`: 4
   root `bpftool` loops and 2 root loops of refused `chmod`s of `admin.pub`
   (CPUs 0–1), the decision thread stalled 25 s (the lab trigger, as at a
-  start), and from another program on CPU 3, three `chattr -i` of the state
-  directory and three `chmod` of `admin.pub` during the stall:
+  start), and from another program on CPU 3 — a CPU without the flood, so
+  the kernel's per-CPU budget of attempt records was not the flood's —
+  three `chattr -i` of the state directory and three `chmod` of
+  `admin.pub` during the stall:
 
   | | `main` | this branch |
   |---|---|---|

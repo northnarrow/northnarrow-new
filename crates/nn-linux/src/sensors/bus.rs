@@ -21,9 +21,10 @@
 //! it but [`core_bus::P0_RESERVE`] slots, the rare tamper events' (R-D),
 //! each kind in a lane of its own that leaves the other a quarter of them
 //! (lot M15, [`FloodLane`]: a `bpf()` flood no longer drowns the refusals);
-//! on a saturated lane a refusal whose actor holds its share is not made to
-//! wait, and every refusal not queued is named per (actor, object, hook) in
-//! a signed row ([`REFUSALS_AUDIT_OP`]); and a denial repeated by one
+//! on a saturated lane a refusal whose uid holds its share, or past the
+//! lane's wait budget of the second, is not made to wait, and every refusal
+//! not queued is named per (actor, object, hook) in a signed row
+//! ([`REFUSALS_AUDIT_OP`]); and a denial repeated by one
 //! process on one inode within a second is counted into the one queued and
 //! signed (R-A). The receiver — the event
 //! loop, the one consumer — takes by weighted shares 8 : 2 : 1 : 1
@@ -1584,7 +1585,8 @@ impl BusStats {
     }
 
     /// Lot M15: the refusals the bus did not queue since boot, and those
-    /// of them not made to wait (their actor held its share of the lane).
+    /// of them not made to wait (their uid held its share of the lane, or
+    /// the lane's wait budget was spent).
     pub fn refusals_not_queued(&self) -> (u64, u64) {
         self.0.refusals.lock().totals()
     }
@@ -2143,8 +2145,9 @@ fn sign_coalesced(stats: &BusStats, losses: &BusLosses) {
 /// actor ([`RefusalSummary`]: a bounded row). Those dropped are P0's drops
 /// too, in its `event_bus_drop` rows and its `TelemetryLoss`; those capped
 /// are in the capped rows (with at most 8 processes per key): this row
-/// says who tried what on what. Nothing while no audit log is bound (they wait for
-/// the next sample).
+/// says who tried what on what. Signed with P0's drop row (at most once
+/// per [`P0_ROW_EVERY`]), at each sample and at the flush (review F7).
+/// Nothing while no audit log is bound (they wait for the next sample).
 fn sign_refusals(stats: &BusStats, losses: &BusLosses) {
     let Some(log) = losses.audit.get() else {
         return;
@@ -4156,7 +4159,8 @@ mod tests {
             tx.send_batch((0..5).map(|p| at(70 + p, 7, 5, 1_000)).collect())
                 .await
                 .unwrap();
-            let held: Arc<Mutex<Vec<(u32, u64, String, String)>>> = Arc::default();
+            type Held = Vec<(u32, u64, String, String)>;
+            let held: Arc<Mutex<Held>> = Arc::default();
             let losses = BusLosses::default();
             losses.bind_audit_log(Some(log));
             let h = Arc::clone(&held);
@@ -4537,17 +4541,17 @@ mod tests {
         .await
     }
 
-    /// Lot M15: on a saturated lane (a refusal waited its 20 ms in vain),
-    /// the actor that holds its share is not made to wait — its refusals
+    /// Lot M15: on a saturated lane (a refusal waited its 50 ms in vain),
+    /// the uid that holds its share is not made to wait — its refusals
     /// are counted and named at once, one by one or in a batch, so the
-    /// ring's pump is not held 20 ms a refusal of the flooder — while
-    /// another actor's refusal waits for room and takes the next slot a
+    /// ring's pump is not held 50 ms a refusal of the flooder — while
+    /// another uid's refusal waits for room and takes the next slot a
     /// take frees. The share is given back at the take: drained, the
     /// flooder is under its share again and waits like any other.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_flooder_holding_its_share_is_not_made_to_wait() {
         within(async {
-            let (tx, mut rx) = channel_with(lanes(20));
+            let (tx, mut rx) = channel_with(lanes(50));
             // a pump's batch fills the lane (its fast path counts the share)
             tx.send_batch((0..36).map(|i| denial_by(100 + i, "flood")).collect())
                 .await
@@ -4556,7 +4560,7 @@ mod tests {
             let started = Instant::now();
             tx.send(denial_by(200, "flood")).await.unwrap();
             assert!(
-                started.elapsed() >= Duration::from_millis(15),
+                started.elapsed() >= Duration::from_millis(40),
                 "not yet saturated: it waits"
             );
             assert_eq!(rx.stats().refusals_not_queued(), (1, 0));
@@ -4568,7 +4572,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(
-                started.elapsed() < Duration::from_millis(15),
+                started.elapsed() < Duration::from_millis(40),
                 "60 refusals not made to wait ({:?})",
                 started.elapsed()
             );
@@ -4600,7 +4604,7 @@ mod tests {
             let started = Instant::now();
             tx.send(denial_by(600, "flood")).await.unwrap();
             assert!(
-                started.elapsed() >= Duration::from_millis(15),
+                started.elapsed() >= Duration::from_millis(40),
                 "the flooder holds nothing queued now: it waits ({:?})",
                 started.elapsed()
             );
@@ -4608,7 +4612,7 @@ mod tests {
             // the uid that filled the lane one send at a time holds it
             let started = Instant::now();
             tx.send(denial_as(700, 2_000, "other")).await.unwrap();
-            assert!(started.elapsed() < Duration::from_millis(15));
+            assert!(started.elapsed() < Duration::from_millis(40));
             assert_eq!(rx.stats().refusals_not_queued(), (63, 61));
         })
         .await
@@ -4732,6 +4736,54 @@ mod tests {
             assert_eq!(
                 (victim["pid"].clone(), victim["not_made_to_wait"].clone()),
                 (400.into(), 1.into())
+            );
+        })
+        .await
+    }
+
+    /// Lot M15, review F1 (mutant R4): a refusal waits only what is left
+    /// of the budget — with a whole wait of 200 ms spent in vain and about
+    /// 50 by a refusal that found room, of 400, the next waits the 150 or
+    /// so left, not its whole 200, and is dropped for want of room (not past
+    /// the budget). Long waits: the margins hold on a loaded host.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refusal_waits_only_what_is_left_of_the_budget() {
+        within(async {
+            let (tx, mut rx) = channel_with(lanes(200));
+            tx.send_batch(
+                (0..36u32)
+                    .map(|i| denial_as(100 + i, 1 + i / 3, "flood"))
+                    .collect(),
+            )
+            .await
+            .unwrap();
+            tx.send(denial_as(200, 13, "flood")).await.unwrap(); // saturates
+            let started = Instant::now();
+            tx.send(denial_as(201, 14, "flood")).await.unwrap(); // 200 of 400
+            assert!(started.elapsed() >= Duration::from_millis(190));
+            let waiter = {
+                let tx = tx.clone();
+                tokio::spawn(async move { tx.send(denial_as(7, 50, "w")).await })
+            };
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(pid_of(&rx.try_recv().unwrap().envelope.event), 100);
+            waiter.await.unwrap().unwrap();
+            assert_eq!(
+                rx.stats().refusals_not_queued(),
+                (2, 0),
+                "the waiter found room"
+            );
+            let started = Instant::now();
+            tx.send(denial_as(9, 52, "y")).await.unwrap();
+            assert!(
+                started.elapsed() < Duration::from_millis(190),
+                "only what is left of the budget, not a whole wait ({:?})",
+                started.elapsed()
+            );
+            assert_eq!(
+                rx.stats().refusals_not_queued(),
+                (3, 0),
+                "it waited, in vain: not past the budget"
             );
         })
         .await
