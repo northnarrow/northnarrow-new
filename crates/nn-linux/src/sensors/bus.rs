@@ -1586,10 +1586,16 @@ impl BusLosses {
     /// never judged, never silent — and every drop is signed
     /// ([`Self::flush`]). `false` when a row was due and could not be
     /// written (no audit log).
-    pub fn stop(&self, stats: &BusStats, queued: [u64; QUEUES]) -> bool {
+    ///
+    /// Lot M13 (the review of #659, F2): `pumps_running`, the pumps the
+    /// stop's bounded wait left running: a batch one reads after the row is
+    /// refused and in no row — so the row is due, names them and says its
+    /// count is not complete (`complete: false`), in the signed chain and
+    /// not only in a WARN.
+    pub fn stop(&self, stats: &BusStats, queued: [u64; QUEUES], pumps_running: &[&str]) -> bool {
         self.flush(stats);
         let refused = stats.refused_at_close();
-        if queued.iter().all(|&n| n == 0) && refused == 0 {
+        if queued.iter().all(|&n| n == 0) && refused == 0 && pumps_running.is_empty() {
             return true;
         }
         warn!(
@@ -1598,10 +1604,11 @@ impl BusLosses {
             p2 = queued[2],
             p3 = queued[3],
             refused_at_close = refused,
-            "event bus: the agent stops with events queued, or read and refused at the close — \
-             they are not judged"
+            pumps_running = ?pumps_running,
+            "event bus: the agent stops with events queued, or read and refused at the close, \
+             or pumps still running — they are not judged"
         );
-        sign_stop(&self.audit, queued, refused)
+        sign_stop(&self.audit, queued, refused, pumps_running)
     }
 }
 
@@ -2045,7 +2052,12 @@ fn sign_drop(audit: &LateAudit, q: &QueueSnapshot, dropped: u64, total: u64) -> 
 }
 
 /// The signed row of the events left queued at the stop.
-fn sign_stop(audit: &LateAudit, queued: [u64; QUEUES], refused: u64) -> bool {
+fn sign_stop(
+    audit: &LateAudit,
+    queued: [u64; QUEUES],
+    refused: u64,
+    pumps_running: &[&str],
+) -> bool {
     let Some(log) = audit.get() else {
         return false;
     };
@@ -2060,6 +2072,8 @@ fn sign_stop(audit: &LateAudit, queued: [u64; QUEUES], refused: u64) -> bool {
             "refused_at_close": refused,
             "total": queued.iter().sum::<u64>() + refused,
             "judged": false,
+            "pumps_running": pumps_running,
+            "complete": pumps_running.is_empty(),
         }),
         key_fp: "agent-self".to_string(),
         cosigner_fps: Vec::new(),
@@ -3199,9 +3213,11 @@ mod tests {
             assert!(tx.send_batch(vec![spawn(5), open(6)]).await.is_err());
             assert_eq!(rx.stats().refused_at_close(), 3);
             assert!(rx.try_recv().is_some(), "close takes nothing itself");
-            assert!(losses.stop(&rx.stats(), queued));
+            assert!(losses.stop(&rx.stats(), queued, &[]));
             let stop = rows(dir.path(), &path, STOP_AUDIT_OP);
             assert_eq!(stop.len(), 1);
+            assert_eq!(stop[0]["complete"], true);
+            assert_eq!(stop[0]["pumps_running"], serde_json::json!([]));
             assert_eq!(stop[0]["queued_at_stop"]["P1"], 1);
             assert_eq!(stop[0]["queued_at_stop"]["P2"], 2);
             assert_eq!(stop[0]["refused_at_close"], 3);
@@ -3215,8 +3231,17 @@ mod tests {
             assert_eq!(drops[0]["queue"], "P2");
             // nothing queued, nothing refused: no stop row
             let (_tx2, mut rx2) = channel_with(small(1));
-            assert!(losses.stop(&rx2.stats(), rx2.close()));
+            assert!(losses.stop(&rx2.stats(), rx2.close(), &[]));
             assert_eq!(rows(dir.path(), &path, STOP_AUDIT_OP).len(), 1);
+            // lot M13 (the review of #659, F2): nothing queued, but a pump
+            // still running at the stop's bound: the row says so, signed
+            let (_tx3, mut rx3) = channel_with(small(1));
+            assert!(losses.stop(&rx3.stats(), rx3.close(), &["file_open"]));
+            let stop = rows(dir.path(), &path, STOP_AUDIT_OP);
+            assert_eq!(stop.len(), 2);
+            assert_eq!(stop[1]["pumps_running"], serde_json::json!(["file_open"]));
+            assert_eq!(stop[1]["complete"], false);
+            assert_eq!(stop[1]["total"], 0);
         })
         .await
     }

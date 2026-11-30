@@ -1314,13 +1314,13 @@ fn the_event_loop_wires_the_bus_as_modelled() {
     let joined = at("decider.join()", stopped);
     let back = at("sensor.restore_receiver(rx);", joined);
     let flushed = at("d.flush(", back);
-    let stop = at("sensor.stop_bus();", flushed);
+    let stop = at("sensor.stop_bus(stop.drain_bound(", flushed);
     let reported = at("Stopped {", stop);
     assert!(
         stop < reported && reported < thread,
         "the bus is stopped after the thread is joined, before the stop is reported"
     );
-    assert_eq!(code.matches("sensor.stop_bus();").count(), 1);
+    assert_eq!(code.matches("sensor.stop_bus(").count(), 1);
     assert_eq!(
         code.matches("process_event(").count(),
         1,

@@ -582,6 +582,47 @@ mod tests {
         }
     }
 
+    /// Lot M13 (the CI test job held for hours on #653 and #647): a
+    /// namespace test's child forked while another test's thread holds the
+    /// anchored directories' lock — the parallel harness, every anchored
+    /// write takes it — inherited it held: its `anchor` waited forever, and
+    /// the parent with it. The fork is made with the lock its own; the
+    /// child anchors and opens, and the test ends.
+    #[test]
+    fn a_namespace_child_never_inherits_the_anchor_lock_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("log.jsonl");
+        std::fs::write(&p, "a\n").unwrap();
+        // another test's anchored write, holding the lock across the fork
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let map = dirs();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            drop(map);
+        });
+        held_rx.recv().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let q = p.clone();
+        std::thread::spawn(move || {
+            let rc = testing::in_userns(|| {
+                anchor(&q);
+                match open(&q, libc::O_RDONLY, 0) {
+                    Ok(_) => 0,
+                    Err(_) => 11,
+                }
+            });
+            let _ = tx.send(rc);
+        });
+        let rc = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the namespace child ends (it inherited the anchor lock held)");
+        holder.join().unwrap();
+        if let Some(rc) = crate::fuse_testing::ran(rc) {
+            assert_eq!(rc, 0, "the child failed");
+        }
+    }
+
     /// A writer for the ERROR lines of one test.
     #[derive(Clone, Default)]
     struct Captured(std::sync::Arc<Mutex<Vec<u8>>>);
@@ -667,11 +708,26 @@ pub(crate) mod testing {
     /// `body`'s exit code, run in a forked child in a user and mount
     /// namespace of its own (`/` made private); `None` when the host
     /// refuses the namespaces (the child exits 99 itself for that).
+    ///
+    /// Lot M13 (the CI test job held 5 h on #653, 70 min on #647, this
+    /// module's namespace test the one running, its child still there at
+    /// the cancel): the child of a parallel harness inherits every lock as
+    /// it was at the fork, and the anchored directories' lock (`dirs()`,
+    /// which every anchored write of the other tests takes) held by another
+    /// thread is never released in it — its `anchor` and `open` waited
+    /// forever, and so did the unbounded `waitpid`. The fork is made with
+    /// that lock held by the forking thread itself, released on both sides;
+    /// and the child is bounded (`alarm`): a lock still missed ends it, its
+    /// test failing on its status, never holding the run.
     pub(crate) fn in_userns(body: impl FnOnce() -> i32) -> Option<i32> {
+        let held = super::dirs();
         // SAFETY: fork; the child unshares, runs `body` and `_exit`s.
         let pid = unsafe { libc::fork() };
+        drop(held);
         assert!(pid >= 0, "fork");
         if pid == 0 {
+            // SAFETY: alarm has no preconditions.
+            unsafe { libc::alarm(CHILD_WITHIN_SECS) };
             // SAFETY: the child's own namespaces; no data.
             let refused = unsafe {
                 libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) != 0
@@ -696,6 +752,10 @@ pub(crate) mod testing {
             rc => Some(rc),
         }
     }
+
+    /// Lot M13: how long a namespace test's child may run (`alarm`): far
+    /// longer than any does, so a child held on a lock fails its test.
+    pub(crate) const CHILD_WITHIN_SECS: u32 = 60;
 
     /// A tmpfs mounted over `target` (in the caller's mount namespace).
     pub(crate) fn tmpfs_over(target: &Path) -> bool {

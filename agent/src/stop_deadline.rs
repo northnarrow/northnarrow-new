@@ -78,6 +78,19 @@ pub(crate) const BUDGET: Budget = Budget {
 /// past this is the stage that blocks, and the chain is not writable.
 pub(crate) const NOTE_LOCK_WAIT: Duration = Duration::from_millis(250);
 
+/// Lot M13: the stages a deadline's note names at most (the stop has
+/// about fifteen).
+const MAX_STAGES_SAID: usize = 32;
+
+/// Lot M13: the stages entered, as the note says them.
+fn stages_said(stages: &[(&'static str, Duration)]) -> String {
+    let said: Vec<String> = stages
+        .iter()
+        .map(|(s, at)| format!("{s} {} ms", at.as_millis()))
+        .collect();
+    said.join(", ")
+}
+
 /// The exit status of a stop cut at its deadline (sysexits' `EX_TEMPFAIL`).
 pub(crate) const EXIT_STATUS: i32 = 75;
 
@@ -93,6 +106,11 @@ pub(crate) struct Expired {
     pub(crate) after: Duration,
     pub(crate) stop_signed: bool,
     pub(crate) budget: Budget,
+    /// Lot M13: each stage the stop entered and when, from its begin
+    /// ("decision 0 ms, dispatcher 498 ms, …"): the overrun named where the
+    /// time went (a 6.8 guest's ended in `bus` at 1500 ms, the stages
+    /// before it unsaid).
+    pub(crate) stages: String,
 }
 
 /// The note, run once on a thread of its own when the deadline expires.
@@ -118,6 +136,9 @@ struct State {
     begun: Option<(Instant, &'static str)>,
     note: Option<Note>,
     stage: &'static str,
+    /// Lot M13: the stages entered since the begin, with their offsets
+    /// (bounded: [`MAX_STAGES_SAID`]).
+    stages: Vec<(&'static str, Duration)>,
     stop_signed: bool,
     /// The stop's signed rows are written: its exit status.
     evidence_done: Option<i32>,
@@ -189,7 +210,13 @@ impl StopDeadline {
 
     /// The stage the stop is in now (the note names it).
     pub(crate) fn stage(&self, stage: &'static str) {
-        self.shared.state.lock().stage = stage;
+        let mut st = self.shared.state.lock();
+        st.stage = stage;
+        if let Some((at, _)) = st.begun {
+            if st.stages.len() < MAX_STAGES_SAID {
+                st.stages.push((stage, at.elapsed()));
+            }
+        }
     }
 
     /// The stop's `agent_stop` is signed: the note does not sign another.
@@ -307,6 +334,7 @@ fn watch(shared: &Arc<Shared>, exit: &Exit) {
         after: at.elapsed(),
         stop_signed: st.stop_signed,
         budget: b,
+        stages: stages_said(&st.stages),
     };
     let note = st.note.take();
     drop(st);
@@ -429,6 +457,7 @@ pub(crate) fn audit_note(
             reason = e.reason,
             stage = e.stage,
             after_ms = e.after.as_millis() as u64,
+            stages = %e.stages,
             isolation = ?isolation,
             "the stop did not end within its deadline — the agent exits now (status {EXIT_STATUS})"
         );

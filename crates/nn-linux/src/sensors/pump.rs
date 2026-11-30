@@ -346,8 +346,83 @@ fn send(
 /// The time a stopped pump may still run: tests wait this long.
 pub const STOP_WITHIN: Duration = Duration::from_millis(POLL_MS as u64 * 2);
 
+/// Lot M13: the stop's wait for the pump threads of `pumps` to end (each
+/// told to stop), at most `wait`; the labels of those still running then.
+/// The stop gives it what its drain bound leaves (a 6.8 guest's signed
+/// shutdown: the earlier stages had taken the drain's second, this wait
+/// its full [`STOP_WITHIN`] after it, and the stop ended past its deadline,
+/// exit 75 without its own signed rows).
+pub fn wait_for_threads(pumps: &[(&'static str, Pump)], wait: Duration) -> Vec<&'static str> {
+    let until = std::time::Instant::now() + wait;
+    loop {
+        let running: Vec<&'static str> = pumps
+            .iter()
+            .filter(|(_, p)| matches!(p, Pump::Thread(t) if !t.is_finished()))
+            .map(|(label, _)| *label)
+            .collect();
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if running.is_empty() || left.is_zero() {
+            return running;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(10)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// Lot M13: the stop's wait for its pumps ends at its bound, naming
+    /// the one still running — not at a fixed [`STOP_WITHIN`] past it.
+    #[test]
+    fn the_wait_for_the_pumps_ends_at_its_bound_and_names_the_rest() {
+        use super::*;
+        let quick = PumpThread::spawn("quick", |stop| {
+            while !stop.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        })
+        .unwrap();
+        // a pump in the middle of a long pass: it reads its flag late
+        let late = PumpThread::spawn("late", |_| {
+            std::thread::sleep(Duration::from_secs(2));
+            Ok(())
+        })
+        .unwrap();
+        let pumps = vec![("quick", Pump::Thread(quick)), ("late", Pump::Thread(late))];
+        for (_, p) in &pumps {
+            p.stop();
+        }
+        let started = std::time::Instant::now();
+        let running = wait_for_threads(&pumps, Duration::from_millis(60));
+        let took = started.elapsed();
+        assert_eq!(running, ["late"]);
+        assert!(
+            took >= Duration::from_millis(60) && took < Duration::from_millis(250),
+            "{took:?}"
+        );
+        // nothing left of the bound: no wait at all
+        let started = std::time::Instant::now();
+        assert_eq!(wait_for_threads(&pumps, Duration::ZERO), ["late"]);
+        assert!(started.elapsed() < Duration::from_millis(50));
+    }
+
+    /// Lot M13: the bus's stop waits for its pumps with the bound its
+    /// caller gives (the stop's drain bound), never a fixed one of its own.
+    #[test]
+    fn the_bus_stop_waits_with_its_caller_s_bound() {
+        let code = include_str!("multiplexer.rs");
+        let start = code
+            .find("pub fn stop_bus(&mut self, wait:")
+            .expect("stop_bus");
+        let body = &code[start..start + code[start..].find("\n    }\n").unwrap()];
+        assert_eq!(
+            body.matches("wait_for_threads(&self.pumps, wait)").count(),
+            1,
+            "{body}"
+        );
+        assert!(!body.contains("STOP_WITHIN;") && !body.contains("STOP_WITHIN)"));
+    }
+
     use super::*;
 
     use crate::sensors::bus::channel;
