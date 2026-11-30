@@ -386,3 +386,30 @@ third party's.
   have the digest of the tree's verified `MANIFEST.sha256`, and an agent
   that prints no version stops the run (it used to go on as "unknown").
 
+
+## 13. The upgrade's handover: no gap in the LSM hooks (lot 2.4b)
+
+- **`install.sh --upgrade` of a release tarball** no longer removes the
+  running agent's hooks before the new agent loads. Before the stop the
+  script names the new agent and watchdog to the running agent
+  (`nn-admin window-successor`, new admin request): it registers them by
+  the tree's `MANIFEST.sha256`, their inode and its `i_generation`. The
+  old pin root moves to `/sys/fs/bpf/northnarrow-handover` and stays
+  attached until the new agent has attached its whole set and refused its
+  own self-test; then the new agent releases the old set, drains and signs
+  its records, and signs one `upgrade_handover` record (the span, what was
+  released). A failed proof keeps the old set and rolls the upgrade back
+  (signed, `result: refused`). Both sets are attached for a few seconds:
+  expect two copies of each of our programs in `bpftool prog` meanwhile.
+- **New files while an upgrade runs**: `<bin>/.northnarrow-agent.nn-prev`
+  and `.northnarrow-watchdog.nn-prev` (the old binaries' inodes, for a
+  rollback; removed at the commit), `/var/lib/northnarrow/handover.manifest`
+  (removed after the release) and `/run/northnarrow/handover.state` (one
+  line: `attached`, `releasing`, `released`, `kept`, `alone`).
+- **A leftover `/sys/fs/bpf/northnarrow-handover`** (an interrupted
+  upgrade) never blocks a start: the agent runs on its own set and signs a
+  High `upgrade_handover_leftover`; the next `install.sh` or `uninstall.sh`
+  removes it inside its window.
+- **Still with a gap**: an upgrade from v0.1.1-alpha or older, any
+  package-manager upgrade, a build from source (KNOWN_LIMITATIONS,
+  "Upgrades that still leave a gap in the LSM hooks").

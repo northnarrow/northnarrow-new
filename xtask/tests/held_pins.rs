@@ -251,3 +251,25 @@ fn the_handover_rings_are_pinned_from_the_load_s_descriptors() {
         .unwrap();
     assert!(d.contains("super::handover::remember_ring(\n                        name,\n                        std::os::fd::AsFd::as_fd(map_data(map).fd()),"));
 }
+
+/// Named test (lot 2.4b, lab round 3: the old agent's stop with successors
+/// was refused, "writing /var/lib/northnarrow/handover.manifest: Operation
+/// not permitted" — the manifest was written after the stand-down, when
+/// the agent's roles are vacated and its own hooks refuse it a new entry):
+/// the signed manifest is written before the controlled stop, and goes
+/// again when the stop is refused.
+#[test]
+fn the_handover_manifest_is_written_before_the_stand_down() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let w = std::fs::read_to_string(root.join("agent/src/admin/handlers/window.rs")).unwrap();
+    let at = |s: &str| w.find(s).unwrap_or_else(|| panic!("no `{s}` in window.rs"));
+    let manifest = at("nn_linux::anti_tamper::handover::write_for_stop(");
+    let stand_down = at("ov.controlled_stop(member, req.generation, restart)");
+    assert!(manifest < stand_down, "the manifest after the stand-down");
+    let refusal = &w[stand_down..];
+    let refusal = &refusal[..refusal.find("return refused(ov, what, why);").unwrap()];
+    assert!(
+        refusal.contains("std::fs::remove_file(nn_linux::anti_tamper::handover::MANIFEST_PATH)"),
+        "a refused stop leaves its manifest"
+    );
+}

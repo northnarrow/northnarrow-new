@@ -45,6 +45,26 @@ how.
   *Evidence:* `a_host_the_release_cannot_run_on_is_refused_with_what_to_do`;
   `install_sh_refuses_a_host_without_nft_unless_told`; lot 341; internal
   check Phase 2 §4.6.
+- **Upgrades that still leave a gap in the LSM hooks.** An `install.sh
+  --upgrade` of a release tree hands the old agent's BPF-LSM set over to
+  the new agent (INSTALL_UPGRADE_UNINSTALL.md §2.1, "The handover"): no
+  instant without our hooks. Three upgrades cannot hand over and keep the
+  gap they had — the old set removed before the new agent attaches:
+  - **from a release before the handover** (v0.1.1-alpha and older): the
+    old agent does not know the request (its package's `prerm` or the
+    script's purge path stops it first);
+  - **a package upgrade** (`apt`, `dnf`, `rpm -U`): the package's hooks
+    stop the agent before the unpack (the handover in the package flow is
+    the next lot);
+  - **a tree without `MANIFEST.sha256`** (a build from source) or one the
+    running agent refuses (signed): the purge path, said on one line.
+  Measured in the lab (lot 2.4b, a sampler of `bpftool link show` every
+  ~130 ms; a "hook below" is a hook with no program of ours attached):
+  GAP_TABLE_PLACEHOLDER
+  *For you:* upgrade from this release on with `install.sh --upgrade` of
+  the release tarball, inside a maintenance window for the package path.
+  *Evidence:* lot 2.4b lab rounds; `the_upgrade_runs_the_handover_s_steps_in_order`,
+  `an_upgrade_names_its_successors_before_the_stop_or_takes_the_purge_path`.
 - **A host with a library preload list.** When `/etc/ld.so.preload` names
   a library that exists (a command logger, another vendor's agent), every
   program on the host loads it, and the agent and the watchdog refuse to

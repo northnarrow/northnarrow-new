@@ -76,14 +76,12 @@ pub(in crate::admin) fn dispatch_window_control(
             }
         }
     };
-    let reason = match ov.controlled_stop(member, req.generation, restart) {
-        Ok(r) => r,
-        Err(why) => return refused(ov, what, why),
-    };
     // Lot 2.4b (the handover's requirement 4): a stop with the upgrade's
     // successors registered writes the signed manifest of this set first —
     // no handover without it: the stop is refused, the installer fails
-    // before it switched anything.
+    // before it switched anything. Written BEFORE the stand-down (lab round
+    // 3 of lot 2.4b: after it the roles are vacated, and the agent's own
+    // hooks refused it the new entry in /var/lib/northnarrow).
     let handover = if restart || nn_linux::anti_tamper::successor::staged().is_empty() {
         None
     } else {
@@ -99,10 +97,17 @@ pub(in crate::admin) fn dispatch_window_control(
             });
         match written {
             Ok(m) => Some(m),
-            Err(why) => {
-                ov.withdraw_controlled_stop();
-                return refused(ov, what, format!("the handover manifest: {why}"));
+            Err(why) => return refused(ov, what, format!("the handover manifest: {why}")),
+        }
+    };
+    let reason = match ov.controlled_stop(member, req.generation, restart) {
+        Ok(r) => r,
+        Err(why) => {
+            // no stop, no handover: the manifest written for it goes
+            if handover.is_some() {
+                let _ = std::fs::remove_file(nn_linux::anti_tamper::handover::MANIFEST_PATH);
             }
+            return refused(ov, what, why);
         }
     };
     if let Some((payload, sigs)) = proof {
@@ -114,6 +119,9 @@ pub(in crate::admin) fn dispatch_window_control(
             });
         if let Err(why) = written {
             ov.withdraw_controlled_stop();
+            if handover.is_some() {
+                let _ = std::fs::remove_file(nn_linux::anti_tamper::handover::MANIFEST_PATH);
+            }
             return refused(ov, what, why);
         }
     }
