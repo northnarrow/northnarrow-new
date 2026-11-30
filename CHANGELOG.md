@@ -18,6 +18,16 @@ tagged `[0.1.1-alpha]`, which `verify-release-tag.sh version` and
 tag makes this block that version's dated section. What changes for an
 operator is in `UPGRADE_NOTES_0.2.md`.
 
+#### Added
+- Lot FB1: `nn-admin feedback-report` writes an anonymous report the user
+  reads and shares by hand (nothing is sent; no socket is opened): the
+  version and modes, the kind of host, per rule and class of program how
+  often it would have denied, denied or alerted, and NorthNarrow's own
+  health. Privacy by an allowlist of fields, tested with planted and
+  random personal data (`docs/FEEDBACK.md`). `nn-admin status` invites the
+  user at most once a week, on a terminal only; `--stop-asking` switches
+  it off. A "Feedback report" issue template.
+
 #### Changed
 - Lot 2.4a: `install.sh`, `uninstall.sh` and the package hooks use the
   trusted-installer window per process tree, never the host-wide one,

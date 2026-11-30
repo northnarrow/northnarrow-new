@@ -763,6 +763,44 @@ enum Cmd {
         sub: PolicyCmd,
     },
 
+    /// Write an anonymous feedback report to a file: numbers about how
+    /// NorthNarrow behaves on this kind of system (its version and modes,
+    /// the kind of host, how often each rule fired and for which class of
+    /// program, its own health), with no personal data: no user names, host
+    /// names, IP addresses, file paths of yours or command lines. Nothing is
+    /// sent: read the file, then share it by hand if you wish. Run it as root
+    /// (sudo) to read the agent's records. `--stop-asking` hides the weekly
+    /// invitation under `nn-admin status`; `--ask-again` shows it again.
+    FeedbackReport {
+        /// The last N days, 1 to 30.
+        #[arg(long, default_value_t = crate::feedback_report::DEFAULT_DAYS,
+              value_parser = clap::value_parser!(u32).range(1..=i64::from(crate::feedback_report::MAX_DAYS)))]
+        days: u32,
+        /// The file to write; never overwritten (default:
+        /// northnarrow-feedback-<date>.txt, or .json, in the current
+        /// directory).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Write JSON, with the same fields, instead of text.
+        #[arg(long)]
+        json: bool,
+        /// Also print the report on the screen.
+        #[arg(long)]
+        show: bool,
+        /// Stop the invitation under `nn-admin status`.
+        #[arg(long = "stop-asking", conflicts_with_all = ["ask_again", "out", "json", "show"])]
+        stop_asking: bool,
+        /// Show the invitation under `nn-admin status` again.
+        #[arg(long = "ask-again", conflicts_with_all = ["out", "json", "show"])]
+        ask_again: bool,
+        /// The agent's state directory (its detections and heartbeat).
+        #[arg(long = "state-dir", default_value = "/var/lib/northnarrow")]
+        state_dir: PathBuf,
+        /// The agent's audit log.
+        #[arg(long = "audit-log", default_value = DEFAULT_AUDIT_LOG_PATH)]
+        audit_log: PathBuf,
+    },
+
     /// Debug-only: force the agent's posture state machine into a
     /// chosen state. Only compiled when the `debug-trigger` Cargo
     /// feature is on.
@@ -1899,6 +1937,16 @@ pub fn run<H: AdminHost>(host: &H) -> ExitCode {
                         }
                     );
                 }
+                // the feedback invitation: a terminal only, at most weekly
+                let files = crate::feedback_report::invite::Files::from_env();
+                let today = crate::feedback_report::collect::today();
+                // a terminal's decorated output only (not with NO_COLOR)
+                let tty = colour_on(std::io::stdout().is_terminal());
+                if let Ok(Some(line)) =
+                    crate::feedback_report::invite::take(&files, json, tty, today)
+                {
+                    println!("\n{line}");
+                }
                 ExitCode::SUCCESS
             }
             Err(code) => {
@@ -1922,6 +1970,22 @@ pub fn run<H: AdminHost>(host: &H) -> ExitCode {
                 code
             }
         },
+        Cmd::FeedbackReport {
+            days,
+            out,
+            json,
+            show,
+            stop_asking,
+            ask_again,
+            state_dir,
+            audit_log,
+        } => {
+            if stop_asking || ask_again {
+                feedback_invite_switch(ask_again)
+            } else {
+                feedback_report_cmd(host, days, out, json, show, &state_dir, audit_log)
+            }
+        }
         Cmd::Capabilities {
             key,
             json,
@@ -4853,6 +4917,118 @@ fn print_verify_keys(out: &VerifyKeysOutcome) -> ExitCode {
     } else {
         ExitCode::from(1)
     }
+}
+
+/// `feedback-report --stop-asking` / `--ask-again`.
+fn feedback_invite_switch(on: bool) -> ExitCode {
+    let files = crate::feedback_report::invite::Files::from_env();
+    match crate::feedback_report::invite::set_asking(&files, on) {
+        Ok(path) if on => {
+            println!("The feedback invitation is on again ({}).", path.display());
+            ExitCode::SUCCESS
+        }
+        Ok(path) => {
+            println!(
+                "The feedback invitation is off ({}). Thank you all the same!",
+                path.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("feedback-report: cannot save the setting: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// `feedback-report`: read the host's files (no socket), verify the chains
+/// on disk, write the report to a new file, show the notice. The
+/// `no_socket_in_the_feedback_code` test reads this function too.
+fn feedback_report_cmd<H: AdminHost>(
+    host: &H,
+    days: u32,
+    out: Option<PathBuf>,
+    json: bool,
+    show: bool,
+    state_dir: &std::path::Path,
+    audit_log: PathBuf,
+) -> ExitCode {
+    use crate::feedback_report::{self as fr, collect};
+    use crate::host::Chains as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let chains = host.chains(audit_log.clone(), state_dir);
+    let path_of = |name: &str| {
+        chains
+            .targets()
+            .into_iter()
+            .find(|t| t.chain == name)
+            .map(|t| t.path)
+            .unwrap_or_else(|| state_dir.join(name))
+    };
+    let paths = collect::Paths {
+        detections: path_of("detections"),
+        heartbeat: path_of("heartbeat"),
+        audit_log: audit_log.clone(),
+        rule_policy: PathBuf::from(nn_core::decision::rule_policy::DEFAULT_LOCAL),
+    };
+    let today = collect::today();
+    let files = host.host_files();
+    let mut inputs = collect::collect(
+        files.as_ref(),
+        &paths,
+        today,
+        10,
+        std::time::Duration::from_millis(300),
+    );
+    if let Ok(pk) = load_audit_pubkey(host, None, std::path::Path::new(DEFAULT_SIGNING_KEY_PATH)) {
+        let heads = audit_log
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join(nn_evidence::chain_anchor::HEADS_FILE_NAME);
+        let lines = crate::admin_cli::run_chain_verify(&chains, &heads, &[], &pk);
+        inputs.chain_lines = Some(lines.into_iter().map(|l| (l.chain, l.ok)).collect());
+    }
+    let report = fr::build(&inputs, days);
+    let text = if json {
+        fr::render_json(&report)
+    } else {
+        fr::render_text(&report)
+    };
+    let out = out.unwrap_or_else(|| {
+        PathBuf::from(format!(
+            "northnarrow-feedback-{}.{}",
+            report.generated_on.as_str(),
+            if json { "json" } else { "txt" }
+        ))
+    });
+    // a new file only: never through a link, never over a file
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&out)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()));
+    if let Err(e) = written {
+        eprintln!(
+            "feedback-report: cannot write {}: {e} (choose another --out, or remove it)",
+            out.display()
+        );
+        return ExitCode::from(1);
+    }
+    let tty = colour_on(std::io::stdout().is_terminal());
+    for line in fr::notice_box().lines() {
+        println!("{}", colorize(line, "1;33", tty));
+    }
+    println!("\nThe report is in {}.", out.display());
+    if !rustix::process::geteuid().is_root() {
+        println!(
+            "(Without sudo the agent's records could not be read: the report has fewer numbers.)"
+        );
+    }
+    if show {
+        println!("\n{text}");
+    }
+    ExitCode::SUCCESS
 }
 
 /// Lot 354: colour only on a terminal, and never with `NO_COLOR` set to a

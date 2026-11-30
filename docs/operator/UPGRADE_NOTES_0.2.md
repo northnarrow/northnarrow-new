@@ -320,6 +320,12 @@ experimental, off by default).
   fingerprint was then dropped. It is now kept for the connect (at most
   1,024 at once): more closed rows in `netflow.jsonl` and more open-flow
   snapshots carry `ja3`, `ja4` and `sni` (`NETWORK_TELEMETRY.md` §3).
+- **`nn-admin feedback-report` (lot FB1).** New: an anonymous report the
+  user reads and shares by hand ([the feedback page](https://github.com/northnarrow/northnarrow-new/blob/main/docs/FEEDBACK.md)). `nn-admin status`
+  adds one invitation line at most once a week when its output is a
+  terminal; scripts, pipes, `--json` and `NO_COLOR` never see it.
+  `nn-admin feedback-report --stop-asking` switches it off for a user,
+  `feedback_invite = off` in `/etc/northnarrow/nn-admin.conf` for a host.
 - Nothing to configure.
 
 ## 11. What the stage's lab round measured

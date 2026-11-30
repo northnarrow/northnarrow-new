@@ -15626,3 +15626,23 @@ no level changed.
   deadline's note names each stage and when it began. The posture image
   test's `None`: not reproduced (240 of 240 under 24 parallel copies); its
   failure now says the child's status, state and link.
+- Lot FB1 (lane U, brought forward from S6; no level change). `nn-admin
+  feedback-report`: an anonymous report the user reads and shares by hand
+  (nothing is sent; the feedback code opens no socket and runs no program).
+  Privacy by an allowlist of fields, as types: every string is a word of a
+  closed list or built from numbers; the field list is held equal to the
+  report's JSON and to `docs/FEEDBACK.md`; a host fixture full of personal
+  data and 128 random cases (proptest) give reports with none of it. The
+  kernel's views are read through the agent's anchored roots
+  (`AdminHost::host_files`); NorthNarrow's own processes are found by their
+  systemd unit's cgroup, since the agent's self-protection keeps
+  `/proc/<pid>/exe` from root. `nn-admin status` invites once a week, on a
+  terminal only. Lab, ubuntu2404 (6.8), after the `dev` corpus: the report
+  read line by line held no host name, user name, machine or boot id, IP or
+  MAC address, nor any path of the host; `--out` refused an existing file
+  and a link; the invitation showed once on a terminal, not in a pipe, not
+  with `--json`, not after `--stop-asking`, again after `--ask-again`.
+  Round 1 found the CPU and memory samples empty (the exe link refused):
+  fixed by the unit's cgroup; round 2 sampled the agent ten times (RSS
+  103 MiB, CPU p50 0.0 %) and left the guest clean (agent uninstalled,
+  no overlay, no pin).

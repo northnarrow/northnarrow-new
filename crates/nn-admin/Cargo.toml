@@ -66,6 +66,9 @@ debug-trigger = ["nn-proto/debug-trigger"]
 
 [dev-dependencies]
 tempfile = "3"
+# `feedback-report`'s privacy property test: random personal data planted
+# in a host's records never reaches the report.
+proptest = { version = "1", default-features = false, features = ["std"] }
 # `export verify`'s tests sign their rows (the chains' base64).
 base64 = "0.23"
 

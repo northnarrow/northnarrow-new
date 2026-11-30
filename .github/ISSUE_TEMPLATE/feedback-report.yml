@@ -1,0 +1,33 @@
+name: Feedback report
+description: Share the anonymous report `nn-admin feedback-report` wrote, after you have read it.
+title: "[feedback report] <distribution> <version>"
+labels: ["feedback-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping! `sudo nn-admin feedback-report` writes a file with numbers about how NorthNarrow behaves on your kind of system: no user names, host names, IP addresses, file paths of yours or command lines (the full list of fields is in `docs/FEEDBACK.md`).
+
+        **Please read every line of the report before you paste it.** Paste only what you have read. If you paste something personal by mistake, say so here and we will delete it.
+  - type: textarea
+    id: report
+    attributes:
+      label: The report
+      description: The whole file, as written. Paste it only after you have read it.
+      render: text
+    validations:
+      required: true
+  - type: checkboxes
+    id: read
+    attributes:
+      label: Before you send it
+      options:
+        - label: I have read the whole report, and it holds nothing I do not want to share.
+          required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything you want to add (optional)
+      description: What the host does (a desktop, a build server, a container host…), a rule you think fired by mistake, or "it just works". Leave out anything personal.
+    validations:
+      required: false

@@ -166,6 +166,33 @@ impl nn_admin::host::Supervisor for AgentSupervisor {
     }
 }
 
+/// `feedback-report`'s reads: the kernel's views beneath their anchored
+/// roots, other paths by path (`antitamper_bpf::kernel_roots`).
+pub struct AgentHostFiles;
+
+impl nn_admin::host::HostFiles for AgentHostFiles {
+    fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
+        antitamper_bpf::kernel_roots::read_to_string(path)
+    }
+
+    fn read_link(&self, path: &Path) -> std::io::Result<PathBuf> {
+        antitamper_bpf::kernel_roots::read_link(path)
+    }
+
+    fn read_dir(&self, path: &Path) -> std::io::Result<Vec<String>> {
+        antitamper_bpf::kernel_roots::read_dir(path).map(|names| {
+            names
+                .into_iter()
+                .filter_map(|n| n.into_string().ok())
+                .collect()
+        })
+    }
+
+    fn exists(&self, path: &Path) -> std::io::Result<bool> {
+        antitamper_bpf::kernel_roots::exists(path)
+    }
+}
+
 impl AdminHost for AgentAdminHost {
     type HostChecks = HostHardening;
     type Chains = ChainPaths;
@@ -249,5 +276,9 @@ impl AdminHost for AgentAdminHost {
 
     fn supervisor(&self) -> Box<dyn nn_admin::host::Supervisor> {
         Box::new(AgentSupervisor::new())
+    }
+
+    fn host_files(&self) -> Box<dyn nn_admin::host::HostFiles> {
+        Box::new(AgentHostFiles)
     }
 }

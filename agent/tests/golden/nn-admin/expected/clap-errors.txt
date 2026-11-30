@@ -4212,6 +4212,154 @@ exit: 2
 |
 | For more information, try '--help'.
 
+### clap.feedback-report.unknown-flag
+$ nn-admin feedback-report --no-such-flag
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: unexpected argument '--no-such-flag' found
+|
+| Usage: nn-admin feedback-report [OPTIONS]
+|
+| For more information, try '--help'.
+
+### clap.feedback-report.days.missing-value
+$ nn-admin feedback-report --days
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: a value is required for '--days <DAYS>' but none was supplied
+|
+| For more information, try '--help'.
+
+### clap.feedback-report.out.missing-value
+$ nn-admin feedback-report --out
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: a value is required for '--out <OUT>' but none was supplied
+|
+| For more information, try '--help'.
+
+### clap.feedback-report.json.given-twice
+$ nn-admin feedback-report --json --json
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: the argument '--json' cannot be used multiple times
+|
+| Usage: nn-admin feedback-report [OPTIONS]
+|
+| For more information, try '--help'.
+
+### clap.feedback-report.json.with-a-value
+$ nn-admin feedback-report --json=yes
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: unexpected value 'yes' for '--json' found; no more were expected
+|
+| Usage: nn-admin feedback-report --json
+|
+| For more information, try '--help'.
+
+### clap.feedback-report.show.given-twice
+$ nn-admin feedback-report --show --show
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: the argument '--show' cannot be used multiple times
+|
+| Usage: nn-admin feedback-report [OPTIONS]
+|
+| For more information, try '--help'.
+
+### clap.feedback-report.show.with-a-value
+$ nn-admin feedback-report --show=yes
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: unexpected value 'yes' for '--show' found; no more were expected
+|
+| Usage: nn-admin feedback-report --show
+|
+| For more information, try '--help'.
+
+### clap.feedback-report.stop-asking.given-twice
+$ nn-admin feedback-report --stop-asking --stop-asking
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: the argument '--stop-asking' cannot be used multiple times
+|
+| Usage: nn-admin feedback-report [OPTIONS]
+|
+| For more information, try '--help'.
+
+### clap.feedback-report.stop-asking.with-a-value
+$ nn-admin feedback-report --stop-asking=yes
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: unexpected value 'yes' for '--stop-asking' found; no more were expected
+|
+| Usage: nn-admin feedback-report --stop-asking
+|
+| For more information, try '--help'.
+
+### clap.feedback-report.ask-again.given-twice
+$ nn-admin feedback-report --ask-again --ask-again
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: the argument '--ask-again' cannot be used multiple times
+|
+| Usage: nn-admin feedback-report [OPTIONS]
+|
+| For more information, try '--help'.
+
+### clap.feedback-report.ask-again.with-a-value
+$ nn-admin feedback-report --ask-again=yes
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: unexpected value 'yes' for '--ask-again' found; no more were expected
+|
+| Usage: nn-admin feedback-report --ask-again
+|
+| For more information, try '--help'.
+
+### clap.feedback-report.state-dir.missing-value
+$ nn-admin feedback-report --state-dir
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: a value is required for '--state-dir <STATE_DIR>' but none was supplied
+|
+| For more information, try '--help'.
+
+### clap.feedback-report.audit-log.missing-value
+$ nn-admin feedback-report --audit-log
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: a value is required for '--audit-log <AUDIT_LOG>' but none was supplied
+|
+| For more information, try '--help'.
+
 ### clap.value.detections.limit-not-a-number
 $ nn-admin detections --limit many --key key-a --agent-id-file agent_id --socket admin.sock
 exit: 2
