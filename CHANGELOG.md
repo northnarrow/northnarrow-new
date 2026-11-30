@@ -122,14 +122,25 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   before the previous start's pins go, a previous start's pins of a
   program this start does not run are retired once it attached its set,
   and their pin names are registered with the BPF guard. Lab (`bpftool
-  link show` every ~250 ms through a controlled restart, Ubuntu 22.04 and
-  24.04): every deny hook at every sample; one sample of each restart
-  (of 176 and 125) still showed the exploit guard's three links and the
-  `inode_setattr` observer missing while the new start attached its set,
-  their programs loaded (being looked at in the next lot). Only
+  link show` every ~180 ms through three controlled restarts each, Ubuntu
+  22.04 and 24.04): no sample with a link of the production set missing
+  (545 and 383 samples). An earlier count of one such sample per restart
+  was the lab sampler's own (it read `bpftool`'s listing one link per
+  line; `bpftool` prints a tracing link without its line end when it
+  cannot read the link's program at that instant). Only
   a `debug-trigger` build's observing BPF guard (six programs, the lab's
-  and the tests' builds) still lives with the process. Ratchet:
-  `every_lsm_link_of_the_agent_is_pinned`.
+  and the tests' builds) still lives with the process. Ratchets:
+  `every_lsm_link_of_the_agent_is_pinned`, and
+  `a_restart_attaches_before_it_retires_the_previous_pins` (every
+  function that attaches a program again attaches it before the previous
+  start's pins go, and pins it after).
+- Lot 2.4b: an upgrade's handover proof lost under load rolled the upgrade
+  back (lab, AlmaLinux 9: fail-closed, the old set kept enforcing). The
+  new agent now makes the handover self-test again, every 5 s and at most
+  4 more times within 30 s, while its refusal is unread — every attempt
+  must be refused, and the refusal still read from its own ring — and a
+  late or missing proof says what the tamper queue and the denials' ring
+  dropped meanwhile (`the_handover_probes_again_while_its_refusal_is_unread`).
 - Lot 2.4b: a refused upgrade handover (`kept`) rolled back incompletely:
   the installer found the refusing new agent still running (it exits on
   its own a moment after its refusal), took the path of an agent that

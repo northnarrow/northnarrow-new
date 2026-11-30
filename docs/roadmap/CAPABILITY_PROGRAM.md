@@ -15621,7 +15621,12 @@ no level changed.
   only the pins the manifest names, attaches its own set on a fresh root,
   proves it with a refusal only its own set can make (read from its own
   ring), then releases the old set, drains and signs the old set's ring
-  records and signs one `upgrade_handover` record. No proof keeps the old
+  records and signs one `upgrade_handover` record. While the refusal is
+  unread the self-test is made again (every 5 s, at most 4 more, within
+  30 s; every attempt must be refused): on alma9 under load one proof was
+  lost once (lab round r7, the upgrade rolled back, fail-closed), and a
+  late or missing proof now says what the tamper queue and the denials'
+  ring dropped meanwhile. No proof keeps the old
   set enforcing and rolls back; a crash between the attach and the
   release re-adopts; a leftover never blocks a start. Also: every LSM
   program of the set is pinned by its name (on `main`, 16 production
@@ -15636,11 +15641,27 @@ no level changed.
     `bpftool link show` too; "missing" is a program or link of our set
     absent from a sample):
 
-LAB_TABLE_2_4B
+  | case | ubuntu2204, 5.15 | ubuntu2404, 6.8 | alma9, 5.14 |
+  |---|---|---|---|
+  | R0: a controlled restart (`window-stop --restart`), `bpftool` view | no sample missing a link: 545 samples over 3 restarts (4 not listable, unjudged) | none missing: 383 samples over 3 restarts (29 unjudged) | ALMA_R0_LAB |
+  | H1: branch → branch `install.sh --upgrade` (the handover) | released; no sample missing a link in 3 runs (115–137 samples each); stop → attach 6.8–6.9 s, both sets ~4.7 s | released; none missing in 3 runs (100–120 samples); 10.7–10.8 s, both ~6.2 s | ALMA_H1_LAB |
+  | H2: the new agent refuses its proof (injected) | rc 3, rolled back clean: units active, `failed` empty, `upgrade_handover` `refused` signed, the restored agent re-adopted its set and released it | the same | the same; no sample missing a link (129) |
+  | H3: the new agent crashes between attach and release (injected) | re-adopted at its restart, released; none missing (137) | the same; none missing (120) | ALMA_H3_LAB |
+  | H4: a corrupt leftover `-handover` at a restart | the start runs alone on its own set, `upgrade_handover_leftover` signed | the same | the same |
+  | cold boot after the upgrade | agent and watchdog active, pins and our LSM programs there, right after and 30 s later; `systemctl --failed` empty | the same | the same |
+  | v0.1.1-alpha → branch (`.deb`/`.rpm`; no handover possible) | below the old set's 32 hooks 6.2 s, never fewer than 3 | at least 14.2 s, never fewer than 3 | at least 40.2 s, never fewer than 3 |
+
+  The sampler's first count of "one restart sample with four links
+  missing" (5.15 2 of 2 rounds, 6.8 1 of 2) was its own: `bpftool link
+  show` printed seven tracing links on one line (it skips a link's line
+  end when it cannot read the link's program at that instant) and the
+  sampler read one link per line; the raw listing had every link, under
+  the same link ids as the listing taken right after it. The R0 rows
+  above are with the parser fixed.
 
   - Host: the full gates; mutants of the new code: 16 of 16 (Rust) and 4
     of 4 (`install.sh`) caught by a named test, plus the earlier rounds'
-    38 and 23.
+    38 and 23; MUT4_LINE
 - Lot M13 (lane M, the flaky tests root-caused; no level change, host
   only, no lab round). The actions chain's rotation test: the full verifier
   read a torn set (the archives listed before a rotation, the active file
