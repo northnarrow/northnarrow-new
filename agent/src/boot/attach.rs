@@ -235,6 +235,24 @@ pub(crate) fn retire_unattached_set() {
             "a previous start's pins of programs this start does not run retired"
         );
     }
+    // Lot 2.4b (part 9): the end of the start's pinning — from here the pin
+    // root holds this start's set only (a reader of the pins waits for it)
+    let links = antitamper_bpf::held::held_now()
+        .into_iter()
+        .filter(|(p, kind, _)| {
+            *kind == antitamper_bpf::held::Kind::Link
+                && p.parent() == Some(root)
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(antitamper_bpf::previous_set_pin)
+                    .is_some()
+        })
+        .count();
+    info!(
+        links,
+        retired = retired.len(),
+        "the start's set pinned by name attached: a previous start's pins of it replaced or retired"
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -13,7 +13,7 @@
 
 mod support;
 
-use support::{matching_brace, product_code, repo_root, strip_comments};
+use support::{matching_brace, product_code, production, repo_root, strip_comments};
 
 /// The one file that pins links and programs.
 const HELD: &str = "antitamper-bpf/src/held.rs";
@@ -146,9 +146,7 @@ fn the_purge_releases_before_the_unlink() {
     let held = strip_comments(&std::fs::read_to_string(repo_root().join(HELD)).unwrap());
     let pin_link = &held[held.find("pub fn pin_link(").unwrap()..];
     let (p, k) = (
-        pin_link
-            .find("link\n        .pin(path)")
-            .expect("aya's pin"),
+        pin_link.find("link.pin(path)").expect("aya's pin"),
         pin_link
             .find("keep(path, Kind::Link, id, Holder::Own(fd));")
             .expect("ours held"),
@@ -157,6 +155,115 @@ fn the_purge_releases_before_the_unlink() {
     assert!(pin_link.contains("keep(path, Kind::Link, id, Holder::Aya(pinned));"));
     let pin_fd = &held[held.find("pub fn pin_fd(").unwrap()..];
     assert!(pin_fd.find("obj_pin(fd, path)").unwrap() < pin_fd.find("Holder::Own(own)").unwrap());
+}
+
+/// The pins `held.rs` makes outside a `pin_registered(` call — every
+/// `obj_pin(` and `.pin(` call but `obj_pin`'s own definition and the
+/// maps' `pin_map_fd` (the load's maps are registered by the census).
+fn unregistered_pins(code: &str) -> Vec<String> {
+    let spans: Vec<(usize, usize)> = code
+        .match_indices("pin_registered(")
+        .map(|(at, _)| {
+            let open = at + "pin_registered".len();
+            (open, open + paren_len(&code[open..]))
+        })
+        .collect();
+    let mut out = Vec::new();
+    for needle in ["obj_pin(", ".pin("] {
+        for (at, _) in code.match_indices(needle) {
+            let f = enclosing_fn(code, at);
+            if code[..at].ends_with("fn ") || f == "pin_map_fd" {
+                continue;
+            }
+            if spans.iter().any(|(a, b)| *a < at && at < *b) {
+                continue;
+            }
+            let end = code[at..].find(';').map_or(code.len(), |e| at + e);
+            out.push(format!("{f}: {}", &code[at..end]));
+        }
+    }
+    out
+}
+
+/// Named test (lot 2.4b, part 9 — lab-vm's privileged
+/// `every_object_pinned_under_the_pin_directories_is_registered_as_the_agent_s`):
+/// every link and program pin `held.rs` makes registers its objects as the
+/// agent's own first (`pin_registered`), and `pin_registered` registers
+/// before it pins; the BPF guard's census sets the registrar, after it
+/// registered the previous start's pins of the set pinned by name.
+#[test]
+fn every_pin_registers_its_objects_before_it_names_them() {
+    let held = production(&strip_comments(
+        &std::fs::read_to_string(repo_root().join(HELD)).unwrap(),
+    ));
+    let product = held.as_str();
+    let bad = unregistered_pins(product);
+    assert!(
+        bad.is_empty(),
+        "a pin made before its objects are registered as the agent's (pin through \
+         pin_registered):\n{}",
+        bad.join("\n")
+    );
+    for f in ["pub fn pin_link(", "pub fn pin_fd(", "pub fn repin("] {
+        let at = product.find(f).unwrap_or_else(|| panic!("{f} gone"));
+        let open = at + product[at..].find('{').unwrap();
+        let body = &product[open..open + matching_brace(&product[open..])];
+        assert!(
+            body.contains("pin_registered(&REGISTRAR,")
+                || body.contains("pin_registered(\n        &REGISTRAR,"),
+            "{f}"
+        );
+    }
+    let at = product
+        .find("fn pin_registered<T>(")
+        .expect("pin_registered");
+    let open = at + product[at..].find('{').unwrap();
+    let body = &product[open..open + matching_brace(&product[open..])];
+    let (register, pin) = (
+        body.find("register(*kind, *id)").expect("the registration"),
+        body.rfind("pin()").expect("the pin"),
+    );
+    assert!(register < pin, "pin_registered pins before it registers");
+    let census = strip_comments(
+        &std::fs::read_to_string(
+            repo_root().join("crates/nn-linux/src/anti_tamper/bpf_defense.rs"),
+        )
+        .unwrap(),
+    );
+    let at = census
+        .find("pub(crate) fn register_own_objects(")
+        .expect("the census");
+    let open = at + census[at..].find('{').unwrap();
+    let body = &census[open..open + matching_brace(&census[open..])];
+    let previous = body
+        .find("previous_own_ids(&pins.previous_objs)")
+        .expect("the previous start's pins registered");
+    let from_now = body
+        .find("register_pins_from_now(guard, ebpf)")
+        .expect("the registrar set");
+    let line = body
+        .find("own objects registered")
+        .expect("the census line");
+    assert!(previous < from_now && from_now < line, "the census's order");
+}
+
+/// The rule, failing on planted violations.
+#[test]
+fn the_registration_rule_catches_planted_violations() {
+    for planted in [
+        "pub fn pin_x(fd: BorrowedFd<'_>, path: &Path) -> Result<()> {\n    obj_pin(fd, path)?;\n    Ok(())\n}",
+        "pub fn pin_y(link: FdLink, path: &Path) -> Result<()> {\n    let p = link.pin(path)?;\n    Ok(())\n}",
+        "fn pin_z() {\n    pin_registered(&REGISTRAR, &[], path, || Ok(()))?;\n    obj_pin(fd, path)?;\n}",
+    ] {
+        assert_eq!(unregistered_pins(planted).len(), 1, "not caught: {planted}");
+    }
+    for fine in [
+        "fn obj_pin(fd: BorrowedFd<'_>, path: &Path) -> io::Result<()> {\n    sys_obj(1, path, 0)\n}",
+        "pub fn pin_map_fd(fd: BorrowedFd<'_>, path: &Path) -> Result<()> {\n    obj_pin(fd, path)\n}",
+        "fn pin_w() {\n    pin_registered(&REGISTRAR, &[(Kind::Link, id)], path, || {\n        link.pin(path).context(\"x\")\n    })?;\n}",
+    ] {
+        assert!(unregistered_pins(fine).is_empty(), "flagged: {fine}");
+    }
 }
 
 /// Lot 2.4b (the hardened handover's requirement 5): the proof that frees

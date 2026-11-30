@@ -1172,6 +1172,17 @@ pub(crate) fn register_own_objects(
         own.insert(&own_key(KIND_LINK, *id), &KIND_LINK, 0)
             .with_context(|| format!("registering own link id {id}"))?;
     }
+    // Lot 2.4b (part 9): a previous start's pins of the set pinned by name
+    // run its programs until this start replaces or retires them — the
+    // agent's own meanwhile (this start's guard replaced that start's, whose
+    // ids it alone knew)
+    for (kind, id) in previous_own_ids(&pins.previous_objs) {
+        own.insert(&own_key(kind, id), &kind, 0)
+            .with_context(|| format!("registering a previous start's object {kind}/{id}"))?;
+        if kind == KIND_PROG {
+            guard.0.own_progs.lock().insert(id);
+        }
+    }
     for (dir, ids) in pins.links_by_dir() {
         info!(
             dir = %dir.display(),
@@ -1299,6 +1310,16 @@ pub(crate) fn register_own_objects(
             }
         }
     }
+    // Lot 2.4b (part 9): from here on every object the agent pins is
+    // registered before its pin names it (the set pinned by name is pinned
+    // after this census: the exploit guard, the FIM observers …)
+    if let Err(e) = register_pins_from_now(guard, ebpf) {
+        error!(
+            error = format!("{e:#}"),
+            "BPF self-defence: the objects pinned after the census NOT registered at their pin \
+             — only by the start's late pass"
+        );
+    }
     info!(
         maps = map_ids.len(),
         programs = prog_ids.len(),
@@ -1321,6 +1342,56 @@ pub(crate) fn register_own_objects(
         pin_names: pin_names.len(),
         enforce,
     })
+}
+
+/// Lot 2.4b (part 9): the `OWN_BPF_IDS` entries (kind, id) of a previous
+/// start's pins of the set pinned by name — its programs and links.
+fn previous_own_ids(objs: &[BpfObj]) -> Vec<(u8, u32)> {
+    let mut out: Vec<(u8, u32)> = objs
+        .iter()
+        .filter_map(|o| match *o {
+            BpfObj::Prog(id) => Some((KIND_PROG, id)),
+            BpfObj::Link(id, _) => Some((KIND_LINK, id)),
+            BpfObj::Map(_) => None,
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Lot 2.4b (part 9): the registrar of `antitamper_bpf::held` — every
+/// object pinned from now on into `OWN_BPF_IDS` (through a descriptor of
+/// its own on the map) before its pin is made, a program into the
+/// cross-view's "own" too. Set once by the census.
+fn register_pins_from_now(guard: &BpfGuard, ebpf: &Ebpf) -> Result<()> {
+    let map = ebpf
+        .map(OWN_IDS_MAP)
+        .with_context(|| format!("{OWN_IDS_MAP} missing from the eBPF object"))?;
+    let fd = map_data(map)
+        .fd()
+        .as_fd()
+        .try_clone_to_owned()
+        .context("a descriptor of OWN_BPF_IDS")?;
+    let data = MapData::from_fd(fd).context("OWN_BPF_IDS from its descriptor")?;
+    let own: HashMap<MapData, u64, u8> =
+        HashMap::try_from(Map::HashMap(data)).context("OWN_BPF_IDS is not a HashMap<u64, u8>")?;
+    let own = parking_lot::Mutex::new(own);
+    let guard = guard.clone();
+    antitamper_bpf::held::register_own_with(Box::new(move |kind, id| {
+        let kind = match kind {
+            antitamper_bpf::held::Kind::Prog => KIND_PROG,
+            antitamper_bpf::held::Kind::Link => KIND_LINK,
+        };
+        own.lock()
+            .insert(&own_key(kind, id), &kind, 0)
+            .with_context(|| format!("registering own object {kind}/{id}"))?;
+        if kind == KIND_PROG {
+            guard.0.own_progs.lock().insert(id);
+        }
+        Ok(())
+    }));
+    Ok(())
 }
 
 /// `OWN_EXE_INODES`' entries: each executable of `own` under its role (the
@@ -1965,6 +2036,12 @@ struct PinSplit {
     /// name ([`previous_set_pair`]): replaced when this start attaches it,
     /// retired at the end of the start when it does not.
     previous: usize,
+    /// Lot 2.4b (part 9): those pins' objects — that start's program and
+    /// link, still running until this start replaces or retires them:
+    /// registered as the agent's own (a foreign handle on one by id
+    /// refused), never expected by the link self-check (they go during the
+    /// start).
+    previous_objs: Vec<BpfObj>,
 }
 
 /// Lot 2.4b: whether `p` is one of a previous start's pin pair of a program
@@ -2057,6 +2134,9 @@ fn split_pins(walk: &PinWalk, maps: &HashSet<u32>, progs: &HashSet<u32>) -> PinS
             }
             if previous_set_pair(walk, p) {
                 out.previous += 1;
+                if let Ok(o) = &p.obj {
+                    out.previous_objs.push(*o);
+                }
                 continue;
             }
             out.foreign.push(format!("{}: {why}", p.path.display()));
@@ -3652,6 +3732,9 @@ mod tests {
     /// by this one — not foreign; a lone pin of that name, a pair that does
     /// not match, or a name outside the set stays a `foreign_pin`; and the
     /// link pin names of the whole set are registered from the census on.
+    /// Part 9: the pair's objects are registered as the agent's own
+    /// (lab-vm's privileged `every_object_pinned_…` read them in no
+    /// registration while the start replaced them).
     #[test]
     fn a_previous_start_s_pinned_set_program_is_not_foreign() {
         let bpffs = tempfile::tempdir().unwrap();
@@ -3684,6 +3767,13 @@ mod tests {
         let walk = walk_pins(&own_pin_dirs(&root), &open);
         let pins = split_pins(&walk, &HashSet::new(), &HashSet::new());
         assert_eq!(pins.previous, 2, "{:?}", pins.foreign);
+        // part 9: that start's program and link, the agent's own until this
+        // start replaces or retires them
+        assert_eq!(
+            previous_own_ids(&pins.previous_objs),
+            vec![(KIND_PROG, 10), (KIND_LINK, 1)]
+        );
+        assert!(previous_own_ids(&[BpfObj::Map(3)]).is_empty());
         assert_eq!(pins.foreign.len(), 5, "{:?}", pins.foreign);
         for f in [
             "link_epg_lite_exec",

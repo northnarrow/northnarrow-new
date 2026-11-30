@@ -104,10 +104,18 @@ fn held() -> MutexGuard<'static, Vec<Held>> {
 /// is the one held (`None`): attached while the agent runs, not re-pinnable.
 pub fn pin_link(link: FdLink, path: &Path) -> Result<Option<PinnedLink>> {
     // an id unread is 0: aya's descriptor is the one held then
-    let id = link.info().map(|i| i.id()).unwrap_or(0);
-    let pinned = link
-        .pin(path)
-        .with_context(|| format!("pinning link {id} to {}", path.display()))?;
+    let info = link.info().ok();
+    let id = info.as_ref().map(|i| i.id()).unwrap_or(0);
+    let program = info.as_ref().map(|i| i.program_id()).unwrap_or(0);
+    let pinned = pin_registered(
+        &REGISTRAR,
+        &[(Kind::Prog, program), (Kind::Link, id)],
+        path,
+        || {
+            link.pin(path)
+                .with_context(|| format!("pinning link {id} to {}", path.display()))
+        },
+    )?;
     match obj_get(path).and_then(|fd| {
         if id == 0 {
             bail!("the link's id unread");
@@ -134,14 +142,27 @@ pub fn pin_link(link: FdLink, path: &Path) -> Result<Option<PinnedLink>> {
 /// Pin the link or program behind `fd` at `path` (`BPF_OBJ_PIN`) and hold
 /// a copy of the descriptor.
 pub fn pin_fd(kind: Kind, fd: BorrowedFd<'_>, path: &Path) -> Result<()> {
-    obj_pin(fd, path)
-        .with_context(|| format!("pinning a {} to {}", kind.name(), path.display()))?;
+    // its ids read before the pin: registered as the agent's before it
+    // names them (an id unread is 0: said, not registered)
+    let ids = ids_of(fd, kind);
+    let (id, program) = match &ids {
+        Ok((id, program)) => (*id, *program),
+        Err(_) => (0, None),
+    };
+    let mut objects = vec![(kind, id)];
+    if let Some(p) = program {
+        objects.insert(0, (Kind::Prog, p));
+    }
+    pin_registered(&REGISTRAR, &objects, path, || {
+        obj_pin(fd, path)
+            .with_context(|| format!("pinning a {} to {}", kind.name(), path.display()))
+    })?;
     // the pin made, holding is the second reference: a failure is said, the
     // object kept by its pin alone (as before)
     match fd
         .try_clone_to_owned()
         .map_err(anyhow::Error::from)
-        .and_then(|own| Ok((id_of(own.as_fd(), kind)?, own)))
+        .and_then(|own| Ok((ids.map(|(id, _)| id)?, own)))
     {
         Ok((id, own)) => keep(path, kind, id, Holder::Own(own)),
         Err(e) => warn!(
@@ -157,7 +178,8 @@ pub fn pin_fd(kind: Kind, fd: BorrowedFd<'_>, path: &Path) -> Result<()> {
 /// Lot 2.4b: pin the map behind `fd` — a descriptor this process already
 /// holds (the old agent's event rings at its stop, for the handover) — at
 /// `path` (`BPF_OBJ_PIN`). No handle is taken by id: the descriptor is the
-/// load's own.
+/// load's own. Not through [`pin_registered`]: the load's maps are in
+/// `OWN_BPF_IDS` from the census on (their ids recorded at the load).
 pub fn pin_map_fd(fd: BorrowedFd<'_>, path: &Path) -> Result<()> {
     obj_pin(fd, path).with_context(|| format!("pinning a map to {}", path.display()))
 }
@@ -165,6 +187,89 @@ pub fn pin_map_fd(fd: BorrowedFd<'_>, path: &Path) -> Result<()> {
 /// [`pin_fd`] for a program.
 pub fn pin_prog(prog: &ProgramFd, path: &Path) -> Result<()> {
     pin_fd(Kind::Prog, prog.as_fd(), path)
+}
+
+/// Lot 2.4b (part 9): what registers an object as the agent's own — the
+/// BPF guard's `OWN_BPF_IDS`, by kind and id — set by the guard's census
+/// ([`register_own_with`]). From then on every pin made here registers its
+/// objects (a link's program with it) BEFORE the pin names them: no pin of
+/// the agent's names an object the guard does not know. The set pinned by
+/// name (the exploit guard, the FIM observers, the connect deny …) is
+/// pinned after the census, and its objects were registered only by the
+/// late pass at the end of the start: until then a foreign root took a
+/// handle on them by id, and the content judge (before 6.9) refused an
+/// `OBJ_GET` of the exploit guard's program pins as a foreign program's.
+/// Before the census none is set: the census registers what it finds
+/// pinned and held.
+pub type Registrar = Box<dyn Fn(Kind, u32) -> Result<()> + Send + Sync>;
+
+/// The registrar in force (none before the census).
+static REGISTRAR: Mutex<Option<Registrar>> = Mutex::new(None);
+
+/// Set the registrar every later pin registers its objects with (the BPF
+/// guard's census, once per start).
+pub fn register_own_with(registrar: Registrar) {
+    *REGISTRAR.lock().unwrap_or_else(|e| e.into_inner()) = Some(registrar);
+}
+
+/// Register `objects` with `registrar`'s registrar, then make the pin
+/// (`pin`): the order is the point — a pin's objects are the agent's
+/// before the pin names them. An id unread (0) or a registration that
+/// fails is said (ERROR) and the pin made all the same: the object is the
+/// agent's and the hook it carries keeps its persistence; the start's late
+/// pass registers its objects again.
+fn pin_registered<T>(
+    registrar: &Mutex<Option<Registrar>>,
+    objects: &[(Kind, u32)],
+    path: &Path,
+    pin: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    {
+        let r = registrar.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(register) = r.as_ref() {
+            for (kind, id) in objects {
+                let outcome = if *id == 0 {
+                    Err(anyhow!("its id unread"))
+                } else {
+                    register(*kind, *id)
+                };
+                if let Err(e) = outcome {
+                    tracing::error!(
+                        path = %path.display(),
+                        kind = kind.name(),
+                        id,
+                        error = format!("{e:#}"),
+                        "anti-tamper: an object about to be pinned NOT registered as the \
+                         agent's own — the BPF guard does not refuse a foreign handle on it by \
+                         id until the start's late pass registers it"
+                    );
+                }
+            }
+        }
+    }
+    pin()
+}
+
+/// The id of the `kind` object `fd` holds and, for a link, its program's —
+/// one read of its fdinfo.
+fn ids_of(fd: BorrowedFd<'_>, kind: Kind) -> Result<(u32, Option<u32>)> {
+    let text = crate::kernel_roots::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))
+        .context("reading its fdinfo")?;
+    let id =
+        parse_id(&text, kind).ok_or_else(|| anyhow!("its fdinfo names no {}", kind.field()))?;
+    let program = match kind {
+        Kind::Link => link_program(&text),
+        Kind::Prog => None,
+    };
+    Ok((id, program))
+}
+
+/// The program a link's fdinfo names (`prog_id:`).
+fn link_program(text: &str) -> Option<u32> {
+    text.lines()
+        .find_map(|l| l.strip_prefix("prog_id:"))
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|id| *id != 0)
 }
 
 /// Record a pinned object held: its pin's inode and its directory's.
@@ -325,7 +430,9 @@ pub fn repin(v: &Vanished) -> Result<()> {
     if dir != e.dir {
         bail!("not pinned again: its directory is another one now");
     }
-    obj_pin(fd.as_fd(), &e.path).context("not pinned again: BPF_OBJ_PIN")?;
+    pin_registered(&REGISTRAR, &[(e.kind, e.id)], &e.path, || {
+        obj_pin(fd.as_fd(), &e.path).context("not pinned again: BPF_OBJ_PIN")
+    })?;
     e.pin = key(&e.path).context("pinned again, the new pin unreadable")?;
     Ok(())
 }
@@ -804,6 +911,69 @@ mod tests {
             (Path::new(L), Kind::Link, 7, (40, 11), (40, 2)),
             (Path::new(P), Kind::Prog, 31, (40, 12), (40, 2)),
         ]
+    }
+
+    /// Named test (lot 2.4b, part 9 — lab-vm's privileged
+    /// `every_object_pinned_under_the_pin_directories_is_registered_as_the_agent_s`):
+    /// once the census set a registrar, a pin's objects (a link's program
+    /// with it) are registered as the agent's own BEFORE the pin names
+    /// them; an id unread or a refused registration is no reason to leave
+    /// the hook unpinned; before the census nothing is registered (the
+    /// census reads what is pinned).
+    #[test]
+    fn a_pin_s_objects_are_the_agent_s_before_the_pin_names_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let pin = dir.path().join("link_epg_lite_exec");
+        let seen: std::sync::Arc<Mutex<Vec<(Kind, u32, bool)>>> = Default::default();
+        let slot: Mutex<Option<Registrar>> = Mutex::new(None);
+        let make = |p: &Path| {
+            let p = p.to_path_buf();
+            move || std::fs::write(&p, "").map_err(anyhow::Error::from)
+        };
+        // before the census: pinned, nothing registered
+        pin_registered(&slot, &[(Kind::Link, 7)], &pin, make(&pin)).unwrap();
+        assert!(pin.exists());
+        std::fs::remove_file(&pin).unwrap();
+        let (s, p) = (seen.clone(), pin.clone());
+        *slot.lock().unwrap() = Some(Box::new(move |kind, id| {
+            s.lock().unwrap().push((kind, id, p.exists()));
+            if id == 99 {
+                bail!("the map is full")
+            } else {
+                Ok(())
+            }
+        }));
+        pin_registered(
+            &slot,
+            &[(Kind::Prog, 31), (Kind::Link, 7)],
+            &pin,
+            make(&pin),
+        )
+        .unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(Kind::Prog, 31, false), (Kind::Link, 7, false)],
+            "registered after the pin was made"
+        );
+        assert!(pin.exists());
+        // an id unread is not registered (0 is no object); a refused
+        // registration: pinned all the same
+        std::fs::remove_file(&pin).unwrap();
+        seen.lock().unwrap().clear();
+        pin_registered(
+            &slot,
+            &[(Kind::Prog, 0), (Kind::Link, 99)],
+            &pin,
+            make(&pin),
+        )
+        .unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![(Kind::Link, 99, false)]);
+        assert!(pin.exists());
+        // a link's fdinfo names its program
+        let text = "pos:\t0\nlink_type:\ttracing\nlink_id:\t7\nprog_tag:\tab\nprog_id:\t31\n";
+        assert_eq!(parse_id(text, Kind::Link), Some(7));
+        assert_eq!(link_program(text), Some(31));
+        assert_eq!(link_program("link_id:\t7\nprog_id:\t0\n"), None);
     }
 
     /// Named test (fix round 3 of #567): a pin as pinned is no finding.
