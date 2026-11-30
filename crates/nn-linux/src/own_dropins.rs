@@ -721,8 +721,8 @@ pub fn preinstall_harmful(
         &mut m,
     )
     .into_iter()
-    // one the walk could not reach has no age to tell: the pass since
-    // the install (`quarantine`) records it
+    // one recorded unverifiable is the pass since the install's to record
+    // (`quarantine`: whatever its age), never twice
     .filter(|h| {
         !h.is_unverifiable()
             && lstat(&h.from, &mut m).is_ok_and(|meta| !changed_since(&meta, installed))
@@ -1209,6 +1209,14 @@ mod tests {
                  judged — what systemd reads there cannot be judged",
                 ag.display()
             )
+        );
+        // the round's record of it is the pass since the install's, never
+        // a second one as a drop-in from before the install
+        let units = prefix.path().join("etc/systemd/system");
+        let later = SystemTime::now() + std::time::Duration::from_secs(60);
+        assert!(
+            preinstall_harmful(&[&units], &host(), later, |_, _| false).is_empty(),
+            "the unverifiable directory reported twice"
         );
     }
 

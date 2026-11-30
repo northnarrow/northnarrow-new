@@ -938,10 +938,8 @@ pub fn entry_walked_with(
     name: &std::ffi::OsStr,
     m: &mut Mounts,
 ) -> std::io::Result<Entry> {
+    // (a directory that is not one: the first step below it is `ENOTDIR`)
     let d = walk_asked_with(root, dir, m)?;
-    if w_kind(&d.cached) != libc::S_IFDIR {
-        return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
-    }
     let (mut at, names) = kernel_roots::walk_root(&d.path)?;
     step_asked(&at, m)?;
     for n in names
@@ -955,10 +953,6 @@ pub fn entry_walked_with(
     let file = at.file().try_clone()?;
     let meta = file.metadata()?;
     Ok(Entry { file, meta })
-}
-
-fn w_kind(c: &Cached) -> u32 {
-    c.mode & libc::S_IFMT
 }
 
 /// One step of [`entry_walked_with`] judged: the file it reached is on a
@@ -3100,6 +3094,13 @@ mod review_666 {
             resolved_walked(r, "/a/l", &mut Mounts::read().unwrap()).unwrap(),
             "/a/f"
         );
+        assert_eq!(
+            resolved_walked(r, "/a/..", &mut Mounts::read().unwrap()).unwrap(),
+            "/"
+        );
+        // a file where a directory should be
+        let e = entry_walked(r, "/a/f", std::ffi::OsStr::new("x")).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ENOTDIR), "{e}");
         match config_walked_with(Path::new("/proc/self/status"), &mut refusing("/proc")) {
             crate::config_read::Config::Unjudgeable(why) => {
                 assert!(why.starts_with(NOT_ASKED), "{why}");
