@@ -405,14 +405,119 @@ fn obj_get(path: &Path) -> Result<OwnedFd> {
 // [`Verified`]: every one of its own programs attached and its deny
 // self-test passed. There is no instant with neither set attached.
 
-/// Lot 2.4b: the predecessor's pins found in the handover directory, its
-/// links held.
+/// Lot 2.4b: what a pin holds, as the signed handover manifest names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ObjKind {
+    Link,
+    Prog,
+    Map,
+}
+
+impl ObjKind {
+    /// Its word in the manifest.
+    pub fn word(self) -> &'static str {
+        match self {
+            ObjKind::Link => "link",
+            ObjKind::Prog => "prog",
+            ObjKind::Map => "map",
+        }
+    }
+    /// The kind a manifest's word names.
+    pub fn from_word(w: &str) -> Option<ObjKind> {
+        match w {
+            "link" => Some(ObjKind::Link),
+            "prog" => Some(ObjKind::Prog),
+            "map" => Some(ObjKind::Map),
+            _ => None,
+        }
+    }
+}
+
+/// Lot 2.4b: the kind and id of the object an fdinfo text describes — a
+/// link's names its link id (and its program's), a map's its map id, a
+/// program's its program id.
+pub fn parse_object(text: &str) -> Option<(ObjKind, u32)> {
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name))
+            .and_then(|v| v.trim().parse::<u32>().ok())
+    };
+    if let Some(id) = field("link_id:") {
+        return Some((ObjKind::Link, id));
+    }
+    if let Some(id) = field("map_id:") {
+        return Some((ObjKind::Map, id));
+    }
+    field("prog_id:").map(|id| (ObjKind::Prog, id))
+}
+
+/// Lot 2.4b: one pin of a set — its path below the pin root, what it holds
+/// and that object's id (the signed handover manifest's line).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PinEntry {
+    pub rel: PathBuf,
+    pub kind: ObjKind,
+    pub id: u32,
+}
+
+/// Every pin file below `root` (sub-directories walked), by its path below
+/// `root`.
+fn pin_files(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    let mut dirs = vec![PathBuf::new()];
+    while let Some(rel) = dirs.pop() {
+        let here = root.join(&rel);
+        for e in std::fs::read_dir(&here).with_context(|| format!("reading {}", here.display()))? {
+            let e = e.with_context(|| format!("reading {}", here.display()))?;
+            let r = rel.join(e.file_name());
+            if crate::kernel_roots::symlink_metadata(e.path()).is_ok_and(|m| m.is_dir()) {
+                dirs.push(r);
+            } else {
+                out.push(r);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// What the pin at `path` holds, opened with `BPF_OBJ_GET` (the descriptor
+/// kept).
+fn object_at(path: &Path) -> Result<(ObjKind, u32, OwnedFd)> {
+    let fd = obj_get(path)?;
+    let text = crate::kernel_roots::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))
+        .context("reading its fdinfo")?;
+    let (kind, id) = parse_object(&text).ok_or_else(|| anyhow!("its fdinfo names no BPF object"))?;
+    Ok((kind, id, fd))
+}
+
+/// Lot 2.4b: the set pinned below `root` — every pin, what it holds and
+/// its id: what the old agent signs in the handover manifest before it
+/// stops. `Err` naming the first pin that cannot be told (a manifest that
+/// left one out would make it a stranger to the successor).
+pub fn inventory(root: &Path) -> Result<Vec<PinEntry>> {
+    let mut out = Vec::new();
+    for rel in pin_files(root)? {
+        let (kind, id, _) = object_at(&root.join(&rel)).with_context(|| format!("{}", rel.display()))?;
+        out.push(PinEntry { rel, kind, id });
+    }
+    Ok(out)
+}
+
+/// Lot 2.4b: the predecessor's pins found in the handover directory that
+/// its signed manifest names (each link held), and what it does not.
 pub struct Predecessor {
     dir: PathBuf,
-    /// The entries, in the order they are released ([`release_order`]).
+    /// The adopted entries, in the order they are released ([`release_order`]).
     entries: Vec<PathBuf>,
-    /// A descriptor of each link pin that could be opened.
+    /// A descriptor of each adopted link.
     links: Vec<OwnedFd>,
+    /// Pins of the directory the manifest does not name, or that hold
+    /// another object than it says (`<path>: <why>`): foreign, never
+    /// released here, censused and signed as such.
+    foreign: Vec<String>,
+    /// The manifest's pins not found (`<path>`).
+    missing: Vec<String>,
 }
 
 impl Predecessor {
@@ -420,27 +525,43 @@ impl Predecessor {
     pub fn dir(&self) -> &Path {
         &self.dir
     }
-    /// How many pins it holds, and how many of its links are held.
+    /// How many pins were adopted, and how many of its links are held.
     pub fn counts(&self) -> (usize, usize) {
         (self.entries.len(), self.links.len())
+    }
+    /// The directory's pins that are not the manifest's.
+    pub fn foreign(&self) -> &[String] {
+        &self.foreign
+    }
+    /// The manifest's pins the directory lacks.
+    pub fn missing(&self) -> &[String] {
+        &self.missing
     }
 }
 
 /// Lot 2.4b: the proof that this start attached every one of its programs
-/// and passed its deny self-test — the only way to [`release_predecessor`].
+/// and that ITS OWN deny hooks refused the deny self-test — the only way to
+/// [`release_predecessor`]. Made only by the self-test
+/// (`agent/src/boot/deny_selftest.rs`: the ratchet `xtask/tests/held_pins.rs`
+/// names its only caller); no other constructor, no `Default`, no `Clone`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Verified {
     programs: usize,
 }
 
 impl Verified {
-    /// `attached` programs attached, `missing` the ones that are not, the
-    /// deny self-test passed or not: a proof only with nothing missing, at
-    /// least one program attached and the self-test passed — else why not.
-    pub fn of(
+    /// `attached` programs attached, `missing` the ones that are not;
+    /// `denied` the self-test's attempt refused, `denied_by_own_set` its
+    /// refusal record read from this start's own ring — with both sets
+    /// attached, a refusal by the predecessor's hooks alone proves nothing
+    /// of this start's. A proof only with nothing missing, at least one
+    /// program attached and the attempt refused by this set — else why not
+    /// (a timeout or an inconclusive self-test is no proof: fail-closed).
+    pub fn from_selftest(
         attached: usize,
         missing: &[String],
-        selftest_passed: bool,
+        denied: bool,
+        denied_by_own_set: bool,
     ) -> std::result::Result<Verified, String> {
         if !missing.is_empty() {
             return Err(format!(
@@ -452,8 +573,15 @@ impl Verified {
         if attached == 0 {
             return Err("no program of this start attached".to_string());
         }
-        if !selftest_passed {
-            return Err("the deny self-test did not pass".to_string());
+        if !denied {
+            return Err("the deny self-test's attempt was not refused".to_string());
+        }
+        if !denied_by_own_set {
+            return Err(
+                "the deny self-test's refusal was not read from this start's own ring \
+                 (the predecessor's hooks may have refused it alone)"
+                    .to_string(),
+            );
         }
         Ok(Verified { programs: attached })
     }
@@ -466,10 +594,13 @@ impl Verified {
 /// Lot 2.4b: what [`release_predecessor`] removed.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Released {
+    /// The programs of this start the proof counted.
+    pub verified_programs: usize,
     pub links: usize,
     pub programs: usize,
     pub others: usize,
-    /// The entries that could not be removed (path: error).
+    /// The entries that could not be removed (path: error), and the
+    /// foreign pins left in the directory.
     pub left: Vec<String>,
 }
 
@@ -494,61 +625,93 @@ pub fn release_order(mut names: Vec<PathBuf>) -> Vec<PathBuf> {
     names
 }
 
-/// Lot 2.4b: the predecessor's pins in `dir` (the handover directory),
-/// each of its links held by a descriptor of this process. A link that
-/// cannot be opened is kept by its pin alone (said); `Err` when `dir`
+/// Lot 2.4b: the directory's pins (`found`: path below it, what it holds
+/// or why that is unknown) against the signed manifest's (`listed`): the
+/// adopted ones (named with the same object), the foreign ones (not named,
+/// another object, or unknown), the manifest's ones not found.
+pub fn match_manifest(
+    found: Vec<(PathBuf, std::result::Result<(ObjKind, u32), String>)>,
+    listed: &[PinEntry],
+) -> (Vec<PathBuf>, Vec<String>, Vec<String>) {
+    let mut adopted = Vec::new();
+    let mut foreign = Vec::new();
+    for (rel, what) in found {
+        let named = listed.iter().find(|e| e.rel == rel);
+        match (what, named) {
+            (Ok((kind, id)), Some(e)) if e.kind == kind && e.id == id => adopted.push(rel),
+            (Ok((kind, id)), Some(e)) => foreign.push(format!(
+                "{}: holds {} {id}, the manifest names {} {}",
+                rel.display(),
+                kind.word(),
+                e.kind.word(),
+                e.id
+            )),
+            (Ok((kind, id)), None) => foreign.push(format!(
+                "{}: {} {id}, not in the signed manifest",
+                rel.display(),
+                kind.word()
+            )),
+            (Err(why), _) => foreign.push(format!("{}: {why}", rel.display())),
+        }
+    }
+    let missing = listed
+        .iter()
+        .filter(|e| !adopted.contains(&e.rel))
+        .filter(|e| !foreign.iter().any(|f| f.starts_with(&format!("{}:", e.rel.display()))))
+        .map(|e| e.rel.display().to_string())
+        .collect();
+    (adopted, foreign, missing)
+}
+
+/// Lot 2.4b: adopt the predecessor's pins in `dir` (the handover
+/// directory) that its signed manifest names (`listed`, verified by the
+/// caller), each of its links held by a descriptor of this process. Every
+/// other pin there is foreign: left alone, and named. `Err` when `dir`
 /// cannot be read.
-pub fn adopt_predecessor(dir: &Path) -> Result<Predecessor> {
-    let mut entries = Vec::new();
-    for e in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
-        entries.push(
-            e.with_context(|| format!("reading {}", dir.display()))?
-                .path(),
-        );
-    }
-    let entries = release_order(entries);
-    let mut links = Vec::new();
-    for p in &entries {
-        let is_link = p
-            .file_name()
-            .is_some_and(|n| n.as_bytes().starts_with(b"link_"));
-        if !is_link {
-            continue;
-        }
-        match obj_get(p) {
-            Ok(fd) => links.push(fd),
-            Err(e) => warn!(
-                path = %p.display(),
-                error = format!("{e:#}"),
-                "upgrade handover: a link of the predecessor not held (kept by its pin alone)"
-            ),
+pub fn adopt_predecessor(dir: &Path, listed: &[PinEntry]) -> Result<Predecessor> {
+    let mut found = Vec::new();
+    let mut fds = Vec::new();
+    for rel in pin_files(dir)? {
+        match object_at(&dir.join(&rel)) {
+            Ok((kind, id, fd)) => {
+                found.push((rel.clone(), Ok((kind, id))));
+                fds.push((rel, kind, fd));
+            }
+            Err(e) => found.push((rel, Err(format!("{e:#}")))),
         }
     }
+    let (adopted, foreign, missing) = match_manifest(found, listed);
+    let links = fds
+        .into_iter()
+        .filter(|(rel, kind, _)| *kind == ObjKind::Link && adopted.contains(rel))
+        .map(|(_, _, fd)| fd)
+        .collect();
     Ok(Predecessor {
         dir: dir.to_path_buf(),
-        entries,
+        entries: release_order(adopted.iter().map(|r| dir.join(r)).collect()),
         links,
+        foreign,
+        missing,
     })
 }
 
 /// Lot 2.4b: release the predecessor — only with `verified` (every one of
-/// this start's programs attached, its deny self-test passed). Each pin is
-/// unlinked in [`release_order`], then the descriptors held are dropped and
-/// the directory removed. What was removed, and what was left.
+/// this start's programs attached, its own deny hooks refused the
+/// self-test). Each adopted pin is unlinked in [`release_order`], then the
+/// descriptors held are dropped and the emptied directories removed; the
+/// foreign pins stay (named in `left`). What was removed, and what was
+/// left.
 pub fn release_predecessor(p: Predecessor, verified: Verified) -> Released {
-    let _ = verified;
-    let mut out = Released::default();
+    let mut out = Released {
+        verified_programs: verified.programs(),
+        ..Released::default()
+    };
     for e in &p.entries {
         let n = e
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let removed = if crate::kernel_roots::symlink_metadata(e).is_ok_and(|m| m.is_dir()) {
-            std::fs::remove_dir_all(e)
-        } else {
-            std::fs::remove_file(e)
-        };
-        match removed {
+        match std::fs::remove_file(e) {
             Ok(()) if n.starts_with("link_") => out.links += 1,
             Ok(()) if n.starts_with("prog_") => out.programs += 1,
             Ok(()) => out.others += 1,
@@ -557,11 +720,23 @@ pub fn release_predecessor(p: Predecessor, verified: Verified) -> Released {
         }
     }
     drop(p.links);
-    if let Err(err) = std::fs::remove_dir(&p.dir) {
-        if err.kind() != io::ErrorKind::NotFound {
-            out.left.push(format!("{}: {err}", p.dir.display()));
+    // the emptied sub-directories, deepest first, then the directory
+    let mut dirs: Vec<PathBuf> = p
+        .entries
+        .iter()
+        .filter_map(|e| e.parent().map(Path::to_path_buf))
+        .filter(|d| d != &p.dir && d.starts_with(&p.dir))
+        .collect();
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    dirs.dedup();
+    for d in dirs.iter().chain(std::iter::once(&p.dir)) {
+        if let Err(err) = std::fs::remove_dir(d) {
+            if err.kind() != io::ErrorKind::NotFound && p.foreign.is_empty() {
+                out.left.push(format!("{}: {err}", d.display()));
+            }
         }
     }
+    out.left.extend(p.foreign.iter().map(|f| format!("foreign, left: {f}")));
     out
 }
 
@@ -793,27 +968,105 @@ mod tests {
     }
 
     /// Named test (lot 2.4b): the proof of a verified start — nothing
-    /// missing, at least one program attached, the deny self-test passed;
-    /// each lack refuses it with its reason.
+    /// missing, at least one program attached, the self-test's attempt
+    /// refused AND its refusal read from this start's own ring (with both
+    /// sets attached the predecessor's hooks may refuse it alone); each
+    /// lack refuses it with its reason.
     #[test]
     fn only_a_whole_verified_start_may_release_the_predecessor() {
-        assert_eq!(Verified::of(30, &[], true).unwrap().programs(), 30);
-        let e = Verified::of(30, &["task_kill not attached".to_string()], true).unwrap_err();
+        assert_eq!(
+            Verified::from_selftest(30, &[], true, true)
+                .unwrap()
+                .programs(),
+            30
+        );
+        let e = Verified::from_selftest(30, &["task_kill not attached".to_string()], true, true)
+            .unwrap_err();
         assert!(e.contains("1 of this start's programs not attached"), "{e}");
         assert!(
-            Verified::of(0, &[], true)
+            Verified::from_selftest(0, &[], true, true)
                 .unwrap_err()
                 .contains("no program")
         );
         assert!(
-            Verified::of(30, &[], false)
+            Verified::from_selftest(30, &[], false, true)
                 .unwrap_err()
-                .contains("self-test")
+                .contains("not refused")
+        );
+        assert!(
+            Verified::from_selftest(30, &[], true, false)
+                .unwrap_err()
+                .contains("own ring")
         );
     }
 
-    /// Named test (lot 2.4b): the release removes every pin of the
-    /// handover directory and the directory itself, counted by kind; the
+    /// Named test (lot 2.4b, the hardened handover's requirement 4): only
+    /// the pins the signed manifest names, holding the object it names,
+    /// are adopted; a pin it does not name, or one holding another object
+    /// (a pin replaced), or one that cannot be told, is foreign; the
+    /// manifest's pins not found are named.
+    #[test]
+    fn only_the_signed_manifest_s_pins_are_adopted() {
+        let e = |rel: &str, kind, id| PinEntry {
+            rel: PathBuf::from(rel),
+            kind,
+            id,
+        };
+        let listed = [
+            e("link_task_kill", ObjKind::Link, 7),
+            e("prog_task_kill", ObjKind::Prog, 41),
+            e("PROTECTED_PIDS", ObjKind::Map, 12),
+            e("sub/link_x", ObjKind::Link, 9),
+            e("ring_FS_PROTECT_EVENTS", ObjKind::Map, 13),
+        ];
+        let found = vec![
+            (PathBuf::from("link_task_kill"), Ok((ObjKind::Link, 7))),
+            (PathBuf::from("prog_task_kill"), Ok((ObjKind::Prog, 41))),
+            // replaced: the name kept, another map behind it
+            (PathBuf::from("PROTECTED_PIDS"), Ok((ObjKind::Map, 99))),
+            // planted
+            (PathBuf::from("link_planted"), Ok((ObjKind::Link, 77))),
+            (PathBuf::from("sub/link_x"), Err("BPF_OBJ_GET: EPERM".to_string())),
+        ];
+        let (adopted, foreign, missing) = match_manifest(found, &listed);
+        assert_eq!(
+            adopted,
+            [PathBuf::from("link_task_kill"), PathBuf::from("prog_task_kill")]
+        );
+        assert_eq!(foreign.len(), 3, "{foreign:?}");
+        assert!(foreign[0].contains("holds map 99, the manifest names map 12"), "{foreign:?}");
+        assert!(foreign[1].contains("link_planted: link 77, not in the signed manifest"));
+        assert!(foreign[2].contains("sub/link_x: BPF_OBJ_GET"));
+        assert_eq!(missing, ["ring_FS_PROTECT_EVENTS"]);
+        // every word round-trips, an unknown one is none
+        for k in [ObjKind::Link, ObjKind::Prog, ObjKind::Map] {
+            assert_eq!(ObjKind::from_word(k.word()), Some(k));
+        }
+        assert_eq!(ObjKind::from_word("file"), None);
+    }
+
+    /// Named test (lot 2.4b): the object an fdinfo names — a link (which
+    /// names its program too), a map, a program.
+    #[test]
+    fn the_pins_object_is_told_by_its_fdinfo() {
+        assert_eq!(
+            parse_object("link_type:\ttracing\nlink_id:\t5\nprog_tag:\tab\nprog_id:\t40\n"),
+            Some((ObjKind::Link, 5))
+        );
+        assert_eq!(
+            parse_object("map_type:\t27\nkey_size:\t0\nmap_id:\t13\nfrozen:\t0\n"),
+            Some((ObjKind::Map, 13))
+        );
+        assert_eq!(
+            parse_object("prog_type:\t29\nprog_tag:\tab\nprog_id:\t40\n"),
+            Some((ObjKind::Prog, 40))
+        );
+        assert_eq!(parse_object("pos:\t0\nflags:\t02\n"), None);
+    }
+
+    /// Named test (lot 2.4b): the release removes the adopted pins (links,
+    /// programs, the rest, counted by kind) and the emptied directories;
+    /// a foreign pin stays, and so does its directory, both named. The
     /// handover directory is the pin root's sibling.
     #[test]
     fn the_release_removes_the_handover_directory() {
@@ -822,16 +1075,35 @@ mod tests {
         let dir = crate::handover_dir(&root).unwrap();
         assert_eq!(dir, base.join("northnarrow-handover"));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
-        for n in ["link_a", "link_b", "prog_a", "MAP"] {
+        for n in ["link_a", "link_b", "prog_a", "MAP", "sub/link_c"] {
             std::fs::write(dir.join(n), b"").unwrap();
         }
-        let p = adopt_predecessor(&dir).unwrap();
-        // plain files: no link is held
-        assert_eq!(p.counts(), (5, 0));
-        let r = release_predecessor(p, Verified::of(1, &[], true).unwrap());
-        assert_eq!((r.links, r.programs, r.others), (2, 1, 2));
+        let adopted = ["link_a", "link_b", "prog_a", "MAP", "sub/link_c"];
+        let mk = |foreign: Vec<String>| Predecessor {
+            dir: dir.clone(),
+            entries: release_order(adopted.iter().map(|r| dir.join(r)).collect()),
+            links: Vec::new(),
+            foreign,
+            missing: Vec::new(),
+        };
+        // plain files on no bpffs: none is told, all foreign
+        let p = adopt_predecessor(&dir, &[]).unwrap();
+        assert_eq!(p.counts(), (0, 0));
+        assert_eq!(p.foreign().len(), 5, "{:?}", p.foreign());
+        let proof = || Verified::from_selftest(1, &[], true, true).unwrap();
+        let r = release_predecessor(mk(Vec::new()), proof());
+        assert_eq!((r.verified_programs, r.links, r.programs, r.others), (1, 3, 1, 1));
         assert!(r.left.is_empty(), "{:?}", r.left);
         assert!(!dir.exists());
+        // a foreign pin stays, named
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for n in ["link_a", "link_b", "prog_a", "MAP", "sub/link_c", "link_planted"] {
+            std::fs::write(dir.join(n), b"").unwrap();
+        }
+        let r = release_predecessor(mk(vec!["link_planted: link 77".to_string()]), proof());
+        assert_eq!(r.links, 3);
+        assert_eq!(r.left, ["foreign, left: link_planted: link 77"]);
+        assert!(dir.join("link_planted").exists() && !dir.join("sub").exists());
         assert!(crate::handover_dir(Path::new("/")).is_none());
         let _ = std::fs::remove_dir_all(&base);
     }

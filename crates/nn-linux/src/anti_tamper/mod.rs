@@ -50,6 +50,8 @@ pub use nn_core::anti_tamper::combat_allow;
 /// Lab PR 215: the deny hooks' fail-open counters (`DENY_FAIL_OPEN`).
 pub mod fail_open;
 pub mod filesystem;
+/// Lot 2.4b: the signed handover manifest (an upgrade with no gap).
+pub mod handover;
 pub mod mount_guard;
 pub mod network_isolate;
 /// The fix round of #654 (decision 3): no window opens in the middle of

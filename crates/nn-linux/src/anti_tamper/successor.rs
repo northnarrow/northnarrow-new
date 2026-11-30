@@ -134,6 +134,34 @@ pub fn manifest_digest(text: &str, name: &str) -> Result<[u8; 32], String> {
     found.ok_or_else(|| format!("MANIFEST.sha256 names no {name}"))
 }
 
+/// Lot 2.4b: the offset of `inode.i_generation` that the hooks read on
+/// this kernel — resolved from its BTF at this start, like every runtime
+/// offset ([`super::btf_revalidate`]), and armed in `BTF_OFFSETS` (the
+/// hooks have no compiled fallback for it: `rt_armed`). Without it the
+/// hooks could not tell the registered inode from a reused number, and
+/// would take no successor: the handover is refused, said and signed, and
+/// the installer takes the purge path.
+pub fn generation_offset(
+    r: Option<&super::btf_revalidate::ResolvedOffsets>,
+) -> Result<u32, String> {
+    use common::btf_offsets::{BTF_OFFSETS_ABSENT, slot::INODE_I_GENERATION_OFFSET};
+    let r = r.ok_or_else(|| {
+        "this kernel's BTF was not resolved at this start: inode.i_generation cannot be read \
+         by the hooks (no handover: the purge path)"
+            .to_string()
+    })?;
+    match r
+        .values
+        .iter()
+        .find(|(s, _)| *s == INODE_I_GENERATION_OFFSET)
+    {
+        Some((_, v)) if *v != BTF_OFFSETS_ABSENT => Ok(*v),
+        _ => Err("this kernel's BTF has no inode.i_generation: the hooks cannot tell a \
+                  registered inode from a reused number (no handover: the purge path)"
+            .to_string()),
+    }
+}
+
 /// `FS_IOC_GETVERSION` (`_IOR('v', 1, long)`): the inode's generation.
 const FS_IOC_GETVERSION: libc::c_ulong = 0x8008_7601;
 
@@ -478,6 +506,40 @@ mod tests {
             ino,
             regular,
         }
+    }
+
+    /// Named test (lot 2.4b): a successor is registered only where the
+    /// hooks read `inode.i_generation` at the offset this kernel's BTF
+    /// gave (armed at this start): no resolution, or a kernel whose BTF
+    /// lacks the field, refuses the handover — never a compiled guess.
+    #[test]
+    fn no_successor_where_the_kernel_s_inode_generation_is_unresolved() {
+        use super::super::btf_revalidate::ResolvedOffsets;
+        use common::btf_offsets::{BTF_OFFSETS_ABSENT, slot::INODE_I_GENERATION_OFFSET};
+        let with = |values: Vec<(u32, u32)>| ResolvedOffsets {
+            values,
+            drifted: Vec::new(),
+            absent: Vec::new(),
+            modules_not_loaded: Vec::new(),
+            hook_args_checked: 0,
+            optional_deny_hooks: Vec::new(),
+            func_params: Vec::new(),
+            cgroup_join_unavailable: None,
+            read_id_drift: Vec::new(),
+            prog_load_hook: false,
+            forbidden_kfunc_ids: Box::new([None; common::bpf_prog_class::FORBIDDEN_KFUNCS.len()]),
+            lockdown_bpf_write_user: None,
+            kernel_read_lockdown: Box::new([None; common::wire::KERNEL_READ_LOCKDOWN.len()]),
+        };
+        let e = generation_offset(None).unwrap_err();
+        assert!(e.contains("not resolved") && e.contains("purge path"), "{e}");
+        let absent = with(vec![(INODE_I_GENERATION_OFFSET, BTF_OFFSETS_ABSENT)]);
+        let e = generation_offset(Some(&absent)).unwrap_err();
+        assert!(e.contains("no inode.i_generation"), "{e}");
+        let other_slot = with(vec![(INODE_I_GENERATION_OFFSET + 1, 592)]);
+        assert!(generation_offset(Some(&other_slot)).is_err());
+        let ok = with(vec![(1, 8), (INODE_I_GENERATION_OFFSET, 592)]);
+        assert_eq!(generation_offset(Some(&ok)), Ok(592));
     }
 
     /// Named test (lot 2.4b): a staged successor is accepted only beside

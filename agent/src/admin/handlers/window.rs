@@ -191,7 +191,11 @@ pub(in crate::admin) fn dispatch_window_successor(
         Ok(m) => m,
         Err(why) => return successor_refused(ov, why),
     };
+    let mut gen_offset = 0;
     let staged = (|| -> std::result::Result<Vec<successor::Successor>, String> {
+        gen_offset = successor::generation_offset(
+            nn_linux::anti_tamper::btf_revalidate::resolved(),
+        )?;
         let (root_tgid, root_start, kind) = ov
             .tree_root()
             .ok_or_else(|| "no window per process tree is open".to_string())?;
@@ -252,6 +256,7 @@ pub(in crate::admin) fn dispatch_window_successor(
             "generation": req.generation,
             "member_pid": member.0,
             "member_start_ticks": member.1,
+            "i_generation_offset": gen_offset,
             "agent": row(&staged[0]),
             "watchdog": row(&staged[1]),
         }),
