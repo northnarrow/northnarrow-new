@@ -277,6 +277,31 @@ const PROG_CONTENT_HELD_MAX: u32 = 1024;
 #[map]
 pub static OWN_EXE_INODES: HashMap<InodeKey, u8> = HashMap::with_max_entries(8, 0);
 
+/// Lot 2.4b: the role binaries an upgrade staged for its successor, by
+/// `(dev, ino)`, valued by role like [`OWN_EXE_INODES`] (which is frozen at
+/// the registration). Written by the agent only (one of its own maps: a
+/// foreign write handle is refused), at a member's request inside the
+/// signed trusted-installer window, just before the controlled stop: the
+/// new binaries are other inodes, and these hooks — kept pinned through
+/// the upgrade — must take the new agent and watchdog for the role's
+/// successors (a fresh instance: its early registration, its loads), never
+/// for strangers. Not pinned: a restart of this build loads it empty.
+#[map]
+pub static SUCCESSOR_EXE_INODES: HashMap<InodeKey, u8> = HashMap::with_max_entries(4, 0);
+
+/// Lot 2.4b: the role of the executable `k` — [`OWN_EXE_INODES`]', else
+/// [`SUCCESSOR_EXE_INODES`]' (an upgrade's staged binaries); 0 for none.
+#[inline(always)]
+pub(crate) fn exe_role(k: &InodeKey) -> u8 {
+    // SAFETY: lookups of this program's maps, the values copied out at once.
+    unsafe {
+        match OWN_EXE_INODES.get(k) {
+            Some(r) => *r,
+            None => SUCCESSOR_EXE_INODES.get(k).copied().unwrap_or(0),
+        }
+    }
+}
+
 /// Roles in [`OWN_EXE_INODES`] and slots of [`ROLE_TGIDS`] (slot = role - 1).
 pub const ROLE_WATCHDOG: u8 = 1;
 pub const ROLE_AGENT: u8 = 2;
@@ -1125,7 +1150,7 @@ pub(crate) unsafe fn task_runs_own_binary(task: *const u8) -> bool {
     // SAFETY: the body's 2021 unsafe context, made explicit (main.rs, "Unsafe code").
     unsafe {
         match task_exe_key(task) {
-            Some(k) => OWN_EXE_INODES.get(&k).is_some(),
+            Some(k) => exe_role(&k) != 0,
             None => false,
         }
     }
@@ -1170,7 +1195,7 @@ pub(crate) unsafe fn task_exe_key(task: *const u8) -> Option<InodeKey> {
 #[inline(always)]
 pub(crate) fn caller_role() -> u8 {
     match unsafe { caller_exe_key() } {
-        Some(k) => unsafe { OWN_EXE_INODES.get(&k).copied().unwrap_or(0) },
+        Some(k) => exe_role(&k),
         None => 0,
     }
 }

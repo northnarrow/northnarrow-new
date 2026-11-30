@@ -66,7 +66,7 @@ fn new_instance(task: *const u8, raw: u64, tgid: u32) -> bool {
     // through `bpf_probe_read_kernel`.
     unsafe {
         let role = match crate::bpf_defense::task_exe_key(task) {
-            Some(k) => crate::bpf_defense::OWN_EXE_INODES.get(&k).copied().unwrap_or(0),
+            Some(k) => crate::bpf_defense::exe_role(&k),
             None => 0,
         };
         if role == 0 {

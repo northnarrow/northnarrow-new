@@ -1037,7 +1037,9 @@ fn task_kill_protects_a_new_instance_guards_the_members_and_records_fatal_signal
     in_order(
         body(&t, "new_instance"),
         &[
-            "Some(k) => crate::bpf_defense::OWN_EXE_INODES.get(&k).copied().unwrap_or(0),",
+            // lot 2.4b: the role through `exe_role` (our binaries, then an
+            // upgrade's staged successors: tested below)
+            "Some(k) => crate::bpf_defense::exe_role(&k),",
             "if role == 0 {\n            return false;\n        }",
             "let holder = crate::bpf_defense::ROLE_TGIDS.get(u32::from(role - 1)).copied();",
             "task.add(off!(TASK_STRUCT_START_TIME_OFFSET))",
@@ -1877,4 +1879,39 @@ fn a_held_process_is_resumed_by_the_agent_only_and_the_socket_is_protected() {
         code("crates/nn-linux/src/anti_tamper/mount_guard.rs")
             .contains("\"/run/northnarrow\".to_string(),")
     );
+}
+
+/// Named test (lot 2.4b): the role of an executable is our binaries'
+/// (`OWN_EXE_INODES`, frozen at the registration), then an upgrade's
+/// staged successors' (`SUCCESSOR_EXE_INODES`) — in every place the hooks
+/// ask it: the fresh-instance and own-binary tests, `task_kill`'s new
+/// instance. The successors' map is never pinned (a restart loads it
+/// empty) and never frozen (the agent writes it at a member's request).
+#[test]
+fn the_role_of_an_executable_is_ours_then_an_upgrades_successor() {
+    let d = code("agent-ebpf/src/bpf_defense.rs");
+    in_order(
+        body(&d, "exe_role"),
+        &[
+            "match OWN_EXE_INODES.get(k) {",
+            "Some(r) => *r,",
+            "None => SUCCESSOR_EXE_INODES.get(k).copied().unwrap_or(0),",
+        ],
+    )
+    .unwrap();
+    assert!(d.contains(
+        "pub static SUCCESSOR_EXE_INODES: HashMap<InodeKey, u8> = HashMap::with_max_entries(4, 0);"
+    ));
+    assert!(body(&d, "caller_role").contains("Some(k) => exe_role(&k),"));
+    assert!(body(&d, "task_runs_own_binary").contains("Some(k) => exe_role(&k) != 0,"));
+    // no other lookup of the frozen map decides a role
+    assert_eq!(d.matches("OWN_EXE_INODES.get(").count(), 1);
+    let t = code("agent-ebpf/src/task_kill.rs");
+    assert!(!t.contains("OWN_EXE_INODES.get("));
+    let u = code("crates/nn-linux/src/anti_tamper/bpf_defense.rs");
+    let frozen = &u[u
+        .find("const FROZEN_AT_REGISTRATION")
+        .expect("the frozen list")..];
+    let frozen = &frozen[..frozen.find(';').unwrap()];
+    assert!(!frozen.contains("SUCCESSOR_EXE_INODES"), "{frozen}");
 }

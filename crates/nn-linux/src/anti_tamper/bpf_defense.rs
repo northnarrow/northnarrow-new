@@ -2296,7 +2296,28 @@ pub fn role_images(
             out.push((key, "the live watchdog's main image"));
         }
     }
+    // lot 2.4b: an upgrade's staged successors, kept marked until the stop
+    // (or cleared with the window)
+    for (key, what) in crate::anti_tamper::successor::images() {
+        if !out.iter().any(|(k, _)| *k == key) {
+            out.push((key, what));
+        }
+    }
     out
+}
+
+/// Lot 2.4b: an upgrade's staged successors marked in the pinned
+/// `EXEC_MARKS` of `pin_root` (`MARK_ROLE` added, nothing removed). The
+/// images marked.
+pub fn mark_successors(
+    pin_root: &Path,
+    want: &[(common::wire::InodeKey, &'static str)],
+) -> std::result::Result<usize, String> {
+    let md = MapData::from_pin(pin_root.join(common::exec_marks::EXEC_MARKS_MAP_NAME))
+        .map_err(|e| e.to_string())?;
+    let mut map: HashMap<MapData, crate::anti_tamper::filesystem::AyaInodeKey, u32> =
+        HashMap::try_from(Map::HashMap(md)).map_err(|e| e.to_string())?;
+    add_role_marks(&mut map, want)
 }
 
 /// Lot 2.2: the role marks written over `map`'s entries: `want` marked

@@ -478,7 +478,10 @@ pub struct Released {
 /// then its programs, then the rest (maps), by name within each.
 pub fn release_order(mut names: Vec<PathBuf>) -> Vec<PathBuf> {
     let rank = |p: &PathBuf| {
-        let n = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let n = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         if n.starts_with("link_") {
             0
         } else if n.starts_with("prog_") {
@@ -498,7 +501,10 @@ pub fn release_order(mut names: Vec<PathBuf>) -> Vec<PathBuf> {
 pub fn adopt_predecessor(dir: &Path) -> Result<Predecessor> {
     let mut entries = Vec::new();
     for e in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
-        entries.push(e.with_context(|| format!("reading {}", dir.display()))?.path());
+        entries.push(
+            e.with_context(|| format!("reading {}", dir.display()))?
+                .path(),
+        );
     }
     let entries = release_order(entries);
     let mut links = Vec::new();
@@ -533,7 +539,10 @@ pub fn release_predecessor(p: Predecessor, verified: Verified) -> Released {
     let _ = verified;
     let mut out = Released::default();
     for e in &p.entries {
-        let n = e.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let n = e
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let removed = if crate::kernel_roots::symlink_metadata(e).is_ok_and(|m| m.is_dir()) {
             std::fs::remove_dir_all(e)
         } else {
@@ -754,10 +763,17 @@ mod tests {
     #[test]
     fn the_predecessor_is_released_links_first() {
         let got = release_order(
-            ["PROTECTED_PIDS", "prog_task_kill", "link_task_kill", "link_bpf", "prog_bpf", "EXEC_MARKS"]
-                .iter()
-                .map(|n| PathBuf::from(format!("/h/{n}")))
-                .collect(),
+            [
+                "PROTECTED_PIDS",
+                "prog_task_kill",
+                "link_task_kill",
+                "link_bpf",
+                "prog_bpf",
+                "EXEC_MARKS",
+            ]
+            .iter()
+            .map(|n| PathBuf::from(format!("/h/{n}")))
+            .collect(),
         );
         let names: Vec<_> = got
             .iter()
@@ -765,7 +781,14 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["link_bpf", "link_task_kill", "prog_bpf", "prog_task_kill", "EXEC_MARKS", "PROTECTED_PIDS"]
+            [
+                "link_bpf",
+                "link_task_kill",
+                "prog_bpf",
+                "prog_task_kill",
+                "EXEC_MARKS",
+                "PROTECTED_PIDS"
+            ]
         );
     }
 
@@ -777,8 +800,16 @@ mod tests {
         assert_eq!(Verified::of(30, &[], true).unwrap().programs(), 30);
         let e = Verified::of(30, &["task_kill not attached".to_string()], true).unwrap_err();
         assert!(e.contains("1 of this start's programs not attached"), "{e}");
-        assert!(Verified::of(0, &[], true).unwrap_err().contains("no program"));
-        assert!(Verified::of(30, &[], false).unwrap_err().contains("self-test"));
+        assert!(
+            Verified::of(0, &[], true)
+                .unwrap_err()
+                .contains("no program")
+        );
+        assert!(
+            Verified::of(30, &[], false)
+                .unwrap_err()
+                .contains("self-test")
+        );
     }
 
     /// Named test (lot 2.4b): the release removes every pin of the
