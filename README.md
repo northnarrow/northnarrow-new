@@ -599,6 +599,8 @@ independent validation.
 
 - **Vulnerability disclosure:** [`SECURITY.md`](SECURITY.md). Please do not file
   security-sensitive reports as public issues.
+- **Threat model:** [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) says what NorthNarrow defends
+  and against whom, what holds even against root, what the host must provide and what is out of scope.
 - **No telemetry to the vendor, no phone-home, no update channel the agent reaches out to.**
   Updates are an operator action with a signed artefact. The one way evidence leaves the host is
   the signed export, which is off by default: only an overlay the operator signs turns it on, and
