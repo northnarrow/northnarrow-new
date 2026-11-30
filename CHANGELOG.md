@@ -134,6 +134,27 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   `a_restart_attaches_before_it_retires_the_previous_pins` (every
   function that attaches a program again attaches it before the previous
   start's pins go, and pins it after).
+- Lot 2.4b: the set pinned by name is pinned after the BPF guard's
+  census, and its objects joined the guard's own ids (`OWN_BPF_IDS`) only
+  at the start's late pass: for the seconds in between, a foreign root
+  could take a handle on them by id, and on kernels before 6.9 the content
+  judge refused an `OBJ_GET` of the exploit guard's program pins as a
+  foreign program's (lab-vm, the privileged
+  `every_object_pinned_under_the_pin_directories_is_registered_as_the_agent_s`:
+  `EPERM` on Ubuntu 24.04 and Debian 12; on 7.0, 28 pins in no
+  registration). A previous start's pins of the set, still running until
+  this start replaces or retires them, were in no registration either.
+  Now the census sets a registrar in `held`, and every pin the agent makes
+  registers its objects (a link's program with it) before the pin names
+  them (`a_pin_s_objects_are_the_agent_s_before_the_pin_names_them`;
+  ratchet `every_pin_registers_its_objects_before_it_names_them`); the
+  census registers the previous start's pins of the set as the agent's
+  (`a_previous_start_s_pinned_set_program_is_not_foreign`); the start says
+  when it pinned its whole set, and the e2e reads the pins both in the
+  middle of the start and after that line. The brief absence of one pin
+  (`link_fim_unlink_observe`, Debian 12) was the walk meeting this start's
+  replacement of that pin (the new link attached first, then the old pin
+  out, then the new one in): the link itself is attached throughout.
 - Lot 2.4b: an upgrade's handover proof lost under load rolled the upgrade
   back (lab, AlmaLinux 9: fail-closed, the old set kept enforcing). The
   refusal record waited at most 50 ms for room in a full tamper queue and

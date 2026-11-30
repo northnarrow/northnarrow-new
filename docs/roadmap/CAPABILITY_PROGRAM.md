@@ -15663,6 +15663,13 @@ no level changed.
   - Host: the full gates; mutants of the new code: 16 of 16 (Rust) and 4
     of 4 (`install.sh`) caught by a named test, plus the earlier rounds'
     38 and 23; and this round's, on the restart-order ratchet and the proof's re-probes (15 of 15) and on the proof tap (12 of 12)
+  - The registration of the set pinned by name (part 9, after the first
+    lab-vm run of the branch: the privileged
+    `every_object_pinned_under_the_pin_directories_is_registered_as_the_agent_s`
+    red on 6.8, 6.1 and 7.0): every pin of the agent registers its objects
+    with the BPF guard before it names them (a registrar the census sets
+    in `held`), the census registers a previous start's pins of the set,
+    and the start says when its set is pinned. Lab: LAB_P9_LINE
 - Lot M13 (lane M, the flaky tests root-caused; no level change, host
   only, no lab round). The actions chain's rotation test: the full verifier
   read a torn set (the archives listed before a rotation, the active file
