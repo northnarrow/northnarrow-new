@@ -293,6 +293,16 @@ pub(super) fn dispatch(
                 (client.pid, client.peer_pidfd.as_deref()),
             ))
         }
+        // Lot 2.4b: the window's installer names an upgrade's successors
+        // (the handover) — authenticated as the member requests, and only
+        // from the window's own script
+        AdminMessage::WindowSuccessorRequest(req) => {
+            AdminMessage::WindowReply(window::dispatch_window_successor(
+                req,
+                installer_override,
+                (client.pid, client.peer_pidfd.as_deref()),
+            ))
+        }
         AdminMessage::ConfigOverlaySetRequest(req) => {
             AdminMessage::ConfigOverlaySetResponse(dispatch_config_overlay_set(
                 req,

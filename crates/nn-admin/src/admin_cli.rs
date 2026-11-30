@@ -3140,6 +3140,26 @@ pub fn run_window_control(socket: &Path, generation: u64, restart: bool) -> Resu
     )
 }
 
+/// Lot 2.4b: `nn-admin window-successor` — the installer names an
+/// upgrade's staged successors (the handover), inside the window
+/// `generation`.
+pub fn run_window_successor(
+    socket: &Path,
+    generation: u64,
+    agent: &str,
+    watchdog: &str,
+) -> Result<WindowReply> {
+    use nn_proto::admin_protocol::WindowSuccessorRequest;
+    member_request(
+        socket,
+        AdminMessage::WindowSuccessorRequest(WindowSuccessorRequest {
+            generation,
+            agent: agent.to_string(),
+            watchdog: watchdog.to_string(),
+        }),
+    )
+}
+
 /// Lot 2.3b: `nn-admin window-lease` — a single-use lease for PID 1's
 /// removal (or, `create`, the creation: never refused) of one of our units'
 /// enablement links, asked by a member of the window `generation`.

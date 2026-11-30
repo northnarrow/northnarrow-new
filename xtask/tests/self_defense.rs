@@ -1039,7 +1039,7 @@ fn task_kill_protects_a_new_instance_guards_the_members_and_records_fatal_signal
         &[
             // lot 2.4b: the role through `exe_role` (our binaries, then an
             // upgrade's staged successors: tested below)
-            "Some(k) => crate::bpf_defense::exe_role(&k),",
+            "Some(k) => crate::bpf_defense::exe_role(&k, task),",
             "if role == 0 {\n            return false;\n        }",
             "let holder = crate::bpf_defense::ROLE_TGIDS.get(u32::from(role - 1)).copied();",
             "task.add(off!(TASK_STRUCT_START_TIME_OFFSET))",
@@ -1887,23 +1887,48 @@ fn a_held_process_is_resumed_by_the_agent_only_and_the_socket_is_protected() {
 /// ask it: the fresh-instance and own-binary tests, `task_kill`'s new
 /// instance. The successors' map is never pinned (a restart loads it
 /// empty) and never frozen (the agent writes it at a member's request).
+/// The hardened design (items 3 and 4): a successor is the role's only for
+/// the inode generation it was registered with, read from an armed offset
+/// map (no compiled guess), and only while the window slot holds the
+/// window it was named in; one per role.
 #[test]
 fn the_role_of_an_executable_is_ours_then_an_upgrades_successor() {
     let d = code("agent-ebpf/src/bpf_defense.rs");
     in_order(
         body(&d, "exe_role"),
         &[
-            "match OWN_EXE_INODES.get(k) {",
-            "Some(r) => *r,",
-            "None => SUCCESSOR_EXE_INODES.get(k).copied().unwrap_or(0),",
+            "if let Some(r) = OWN_EXE_INODES.get(k) {\n            return *r;\n        }",
+            "let Some(e) = SUCCESSOR_EXE_INODES.get(k).copied() else {\n            return 0;\n        };",
+            "e.role_for(task_exe_generation(task), crate::window_tree::slot_generation())",
         ],
     )
     .unwrap();
+    in_order(
+        body(&d, "task_exe_generation"),
+        &[
+            "crate::btf_offsets::rt_armed(crate::btf_offsets::slot::INODE_I_GENERATION_OFFSET)?",
+            "off!(MM_STRUCT_EXE_FILE_OFFSET)",
+            "off!(FILE_F_INODE_OFFSET)",
+            "bpf_probe_read_kernel::<u32>(inode.add(off) as *const u32).ok()",
+        ],
+    )
+    .unwrap();
+    let o = code("agent-ebpf/src/btf_offsets.rs");
+    in_order(
+        body(&o, "rt_armed"),
+        &["Some(v) if *v == BTF_OFFSETS_ABSENT => None,", "None => None,", "_ => None,"],
+    )
+    .unwrap();
+    let w = code("agent-ebpf/src/window_tree.rs");
+    assert!(body(&w, "slot_generation").contains("Some(g) => g.generation,"));
     assert!(d.contains(
-        "pub static SUCCESSOR_EXE_INODES: HashMap<InodeKey, u8> = HashMap::with_max_entries(4, 0);"
+        "pub static SUCCESSOR_EXE_INODES: HashMap<InodeKey, SuccessorEntry> = HashMap::with_max_entries(2, 0);"
     ));
-    assert!(body(&d, "caller_role").contains("Some(k) => exe_role(&k),"));
-    assert!(body(&d, "task_runs_own_binary").contains("Some(k) => exe_role(&k) != 0,"));
+    assert!(
+        body(&d, "caller_role")
+            .contains("Some(k) => exe_role(&k, unsafe { bpf_get_current_task() } as *const u8),")
+    );
+    assert!(body(&d, "task_runs_own_binary").contains("Some(k) => exe_role(&k, task) != 0,"));
     // no other lookup of the frozen map decides a role
     assert_eq!(d.matches("OWN_EXE_INODES.get(").count(), 1);
     let t = code("agent-ebpf/src/task_kill.rs");

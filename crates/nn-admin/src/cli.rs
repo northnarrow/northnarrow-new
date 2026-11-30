@@ -691,6 +691,29 @@ enum Cmd {
         socket: PathBuf,
     },
 
+    // Lot 2.4b: the handover — an upgrade's staged successors.
+    /// Inside a trusted-installer window for a process tree, from the
+    /// installer's script only, before `window-stop`: name the new agent and
+    /// watchdog binaries an upgrade staged beside the installed ones. The
+    /// agent hashes each against the tree's MANIFEST.sha256 and registers
+    /// it, so its deny hooks stay attached through the upgrade and take the
+    /// new binaries for their successors. An agent that refuses (or does
+    /// not know it: an older release) leaves the upgrade to drop the hooks
+    /// first. Each registration and each refusal is signed.
+    WindowSuccessor {
+        /// The staged agent binary (absolute, beside the installed one).
+        #[arg(long, value_name = "PATH")]
+        agent: PathBuf,
+        /// The staged watchdog binary (absolute, beside the installed one).
+        #[arg(long, value_name = "PATH")]
+        watchdog: PathBuf,
+        /// The window's number (default: NN_WINDOW_GENERATION).
+        #[arg(long)]
+        generation: Option<u64>,
+        #[arg(long, default_value = DEFAULT_SOCKET)]
+        socket: PathBuf,
+    },
+
     // Lot 2.3b: the single-use leases for PID 1's link removals.
     /// Inside a trusted-installer window for a process tree: let systemd
     /// remove one of the units' enablement links (`--link`, its path in a
@@ -2528,6 +2551,23 @@ pub fn run<H: AdminHost>(host: &H) -> ExitCode {
             Ok(g) => window_member_reply(
                 "window-stop",
                 crate::admin_cli::run_window_control(&socket, g, restart),
+            ),
+            Err(code) => code,
+        },
+        Cmd::WindowSuccessor {
+            agent,
+            watchdog,
+            generation,
+            socket,
+        } => match window_generation(generation) {
+            Ok(g) => window_member_reply(
+                "window-successor",
+                crate::admin_cli::run_window_successor(
+                    &socket,
+                    g,
+                    &agent.to_string_lossy(),
+                    &watchdog.to_string_lossy(),
+                ),
             ),
             Err(code) => code,
         },
@@ -8538,6 +8578,22 @@ mod window_verb_tests {
         assert!(parse(&["window-stop", "--restart", "--generation", "3"]).is_ok());
         assert!(parse(&["window-lease", "--link", "/x", "--generation", "3"]).is_ok());
         assert!(parse(&["window-lease"]).is_err(), "no link");
+        assert!(
+            parse(&[
+                "window-successor",
+                "--agent",
+                "/a",
+                "--watchdog",
+                "/w",
+                "--generation",
+                "3"
+            ])
+            .is_ok()
+        );
+        assert!(
+            parse(&["window-successor", "--agent", "/a"]).is_err(),
+            "both successors"
+        );
         assert!(
             parse(&["trusted-installer-grant", "--key", "/k", "--tree"]).is_err(),
             "the hidden --tree is gone"

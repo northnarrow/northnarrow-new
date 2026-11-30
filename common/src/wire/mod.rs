@@ -1095,6 +1095,43 @@ pub struct FsGrantV2 {
     pub first_grant_boot_ns: u64,
 }
 
+/// Lot 2.4b: an upgrade's staged successor in `SUCCESSOR_EXE_INODES`
+/// (keyed by the file's [`InodeKey`]): its role (as `OWN_EXE_INODES`
+/// values it), the inode's `i_generation` (read by the agent through the
+/// descriptor it hashed: an inode number freed and handed out again is
+/// another file, with another generation) and the window's generation it
+/// was named in — the hooks take the file for the role's successor only
+/// while `FS_GRANT_V2[0]` still holds that generation (a window closed by
+/// its agent zeroes the slot: the entry is void at once).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "std", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct SuccessorEntry {
+    pub role: u32,
+    pub i_generation: u32,
+    pub window_generation: u64,
+}
+
+impl SuccessorEntry {
+    /// The role this entry gives the executable whose inode has
+    /// `i_generation` (`None`: the field cannot be read on this kernel),
+    /// while the window slot holds `slot_generation`: 0 for none.
+    #[inline(always)]
+    pub fn role_for(&self, i_generation: Option<u32>, slot_generation: u64) -> u8 {
+        match i_generation {
+            Some(g)
+                if g == self.i_generation
+                    && self.window_generation != 0
+                    && self.window_generation == slot_generation
+                    && self.role <= u8::MAX as u32 =>
+            {
+                self.role as u8
+            }
+            _ => 0,
+        }
+    }
+}
+
 /// Lot 2.2: the agent-absent grace (N = 60 s, the design's section 5).
 pub const WINDOW_AGENT_GRACE_NS: u64 = 60_000_000_000;
 
@@ -3421,6 +3458,33 @@ mod tests {
         assert!(!g.active(5_000 + WINDOW_AGENT_GRACE_NS, n), "headless");
         assert!(!g.active(4_999, n), "a heartbeat from the future");
         assert_eq!(WINDOW_AGENT_GRACE_NS, 60_000_000_000);
+    }
+
+    /// Named test (lot 2.4b): a staged successor is the role's only for its
+    /// own inode generation (an inode number handed out again is another
+    /// file), only while the window slot holds the generation it was named
+    /// in (a closed window, 0, or a later one voids it), and never with the
+    /// generation unreadable.
+    #[test]
+    fn a_successor_is_void_for_a_reused_inode_or_a_closed_window() {
+        let e = SuccessorEntry {
+            role: 2,
+            i_generation: 0xdead_beef,
+            window_generation: 7,
+        };
+        assert_eq!(e.role_for(Some(0xdead_beef), 7), 2);
+        assert_eq!(e.role_for(Some(0xdead_bef0), 7), 0, "a reused inode number");
+        assert_eq!(e.role_for(None, 7), 0, "the generation cannot be read");
+        assert_eq!(e.role_for(Some(0xdead_beef), 0), 0, "the window closed");
+        assert_eq!(e.role_for(Some(0xdead_beef), 8), 0, "another window");
+        let unnamed = SuccessorEntry {
+            window_generation: 0,
+            ..e
+        };
+        assert_eq!(unnamed.role_for(Some(0xdead_beef), 0), 0, "no window named");
+        let wide = SuccessorEntry { role: 256, ..e };
+        assert_eq!(wide.role_for(Some(0xdead_beef), 7), 0, "no such role");
+        assert_eq!(core::mem::size_of::<SuccessorEntry>(), 16);
     }
 
     /// Lot 2.2: a renewal moves the deadline later only, never past

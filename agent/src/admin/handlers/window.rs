@@ -14,6 +14,7 @@ use tracing::{info, warn};
 
 use nn_proto::admin_protocol::{
     AdminResult, LeaseAction, WindowAction, WindowControlRequest, WindowLeaseRequest, WindowReply,
+    WindowSuccessorRequest,
 };
 
 use crate::admin::ShutdownSignal;
@@ -146,4 +147,180 @@ pub(in crate::admin) fn dispatch_window_lease(
         ),
         Err(why) => refused(ov, "lease", why),
     }
+}
+
+/// Lot 2.4b: a successors' request refused — signed with its reason within
+/// the budget ([`successor::REFUSALS`]: a flood is counted, its count
+/// signed with the next refusal that is), answered `ActionFailed`.
+fn successor_refused(ov: &TrustedInstallerOverride, why: String) -> WindowReply {
+    use nn_linux::anti_tamper::successor;
+    warn!(
+        target: "admin.trusted_installer_grant",
+        reason = %why,
+        "an upgrade's successors REFUSED"
+    );
+    if let Some(unsigned) = successor::REFUSALS.lock().admit(std::time::Instant::now()) {
+        let signed = if unsigned == 0 {
+            why.clone()
+        } else {
+            format!("{why} (and {unsigned} refusals before this one, not signed: a flood)")
+        };
+        ov.note_member_refusal("successor", &signed);
+    }
+    WindowReply::new(AdminResult::ActionFailed, 0, &why)
+}
+
+/// Lot 2.4b (the handover): the window's installer names the upgrade's
+/// staged successors (`req.agent`, `req.watchdog`). Our installer only:
+/// a member of the window `req.generation` ([`TrustedInstallerOverride::window_member`])
+/// whose parent is the script the window's root runs
+/// ([`successor::installer_line`]). Each file is opened once, judged,
+/// hashed through that descriptor against the `MANIFEST.sha256` of that
+/// script's tree, and its inode registered with its generation
+/// ([`successor::stage`]); the record naming both is signed.
+pub(in crate::admin) fn dispatch_window_successor(
+    req: WindowSuccessorRequest,
+    installer_override: Option<&TrustedInstallerOverride>,
+    (requester, peer): (u32, Option<&std::os::fd::OwnedFd>),
+) -> WindowReply {
+    use nn_linux::anti_tamper::successor;
+    let Some(ov) = installer_override else {
+        return WindowReply::new(AdminResult::UnknownOperation, 0, "");
+    };
+    let member = match ov.window_member(requester, peer, req.generation) {
+        Ok(m) => m,
+        Err(why) => return successor_refused(ov, why),
+    };
+    let staged = (|| -> std::result::Result<Vec<successor::Successor>, String> {
+        let (root_tgid, root_start, kind) = ov
+            .tree_root()
+            .ok_or_else(|| "no window per process tree is open".to_string())?;
+        let proc = nn_linux::anti_tamper::trusted_installer::ProcFs(Path::new("/proc"));
+        use nn_linux::anti_tamper::trusted_installer::LineReader;
+        let hop = |p: u32| proc.hop(p).map(|h| (h.ppid, h.start_ticks));
+        let shell = |p: u32| {
+            proc.exe(p)
+                .map(|(_, exe)| nn_core::anti_tamper::trusted_installer::is_system_shell(&exe))
+        };
+        let script_pid =
+            successor::installer_line(requester, (root_tgid, root_start), &kind, &hop, &shell)?;
+        let manifest = installer_manifest(&proc, script_pid)?;
+        let own = antitamper_bpf::kernel_roots::read_link("/proc/self/exe")
+            .map_err(|e| format!("/proc/self/exe: {e}"))?;
+        let dir = own
+            .parent()
+            .ok_or_else(|| format!("{} has no directory", own.display()))?;
+        let mut out = Vec::new();
+        for (role, path, installed) in [
+            (successor::ROLE_AGENT, &req.agent, own.clone()),
+            (
+                successor::ROLE_WATCHDOG,
+                &req.watchdog,
+                dir.join("northnarrow-watchdog"),
+            ),
+        ] {
+            let name = installed
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| format!("{} has no name", installed.display()))?;
+            let want = successor::manifest_digest(&manifest, name)?;
+            out.push(successor::verify_staged(
+                role,
+                Path::new(path),
+                &installed,
+                &want,
+            )?);
+        }
+        successor::stage(ov.bpffs_root(), req.generation, out.clone())?;
+        Ok(out)
+    })();
+    let staged = match staged {
+        Ok(s) => s,
+        Err(why) => return successor_refused(ov, why),
+    };
+    let row = |s: &successor::Successor| {
+        serde_json::json!({
+            "path": s.path.display().to_string(),
+            "dev": s.key.dev,
+            "ino": s.key.ino,
+            "i_generation": s.i_generation,
+            "sha256": hex::encode(s.sha256),
+        })
+    };
+    ov.record_successors(
+        serde_json::json!({
+            "generation": req.generation,
+            "member_pid": member.0,
+            "member_start_ticks": member.1,
+            "agent": row(&staged[0]),
+            "watchdog": row(&staged[1]),
+        }),
+        format!(
+            "an upgrade's successors registered for window {}: {} and {}",
+            req.generation, req.agent, req.watchdog
+        ),
+    );
+    info!(
+        target: "admin.trusted_installer_grant",
+        generation = req.generation,
+        member = member.0,
+        "an upgrade's successors registered (the handover)"
+    );
+    WindowReply::new(
+        AdminResult::Success,
+        req.generation,
+        "the successors are registered: the hooks stay through the stop",
+    )
+}
+
+/// Lot 2.4b: the `MANIFEST.sha256` of the tree whose script the shell
+/// `pid` runs (`<tree>/deploy/install.sh` → `<tree>/MANIFEST.sha256`),
+/// read without following a symbolic link, root's and not writable by
+/// others. A tree without one (a source tree) gives no handover.
+fn installer_manifest(
+    proc: &nn_linux::anti_tamper::trusted_installer::ProcFs<'_>,
+    pid: u32,
+) -> std::result::Result<String, String> {
+    use nn_linux::anti_tamper::trusted_installer::LineReader;
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let argv = proc.cmdline(pid)?;
+    let (_, exe) = proc.exe(pid)?;
+    let (script, _) =
+        nn_core::anti_tamper::trusted_installer::script_operation(Path::new(&exe), &argv)?;
+    let script = if script.starts_with('/') {
+        std::path::PathBuf::from(&script)
+    } else {
+        antitamper_bpf::kernel_roots::read_link(format!("/proc/{pid}/cwd"))
+            .map_err(|e| format!("/proc/{pid}/cwd: {e}"))?
+            .join(&script)
+    };
+    let tree = script
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| format!("the script {} is in no tree", script.display()))?;
+    let path = tree.join("MANIFEST.sha256");
+    let mut f = antitamper_bpf::kernel_roots::open(
+        &path,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    )
+    .map_err(|e| {
+        format!(
+            "{}: {e} (a tree without a manifest — a source tree — has no handover)",
+            path.display()
+        )
+    })?;
+    let m = f.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+    if !m.file_type().is_file() || m.uid() != 0 || m.mode() & 0o022 != 0 {
+        return Err(format!(
+            "{} is not root's regular file, or others may write it",
+            path.display()
+        ));
+    }
+    let mut text = String::new();
+    (&mut f)
+        .take(4 << 20)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(text)
 }

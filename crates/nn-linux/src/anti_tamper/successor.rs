@@ -7,11 +7,23 @@
 //! executable's inode (`OWN_EXE_INODES`, frozen at the registration): a new
 //! agent they did not know would be a stranger to them — its early
 //! registration, its loads and its pin lock refused. So, inside the signed
-//! trusted-installer window, a member (the upgrade's script) names the two
-//! staged binaries before it asks the controlled stop, and the agent writes
-//! them into `SUCCESSOR_EXE_INODES` (by role) and marks them in the pinned
-//! `EXEC_MARKS` (`MARK_ROLE`): the hooks it leaves behind take them for the
-//! roles' successors. A window closed without the stop clears them.
+//! trusted-installer window, our installer (the window's root's own line:
+//! [`installer_line`]) names the two staged binaries before it asks the
+//! controlled stop. The agent opens each, reads its facts, its inode
+//! generation and its SHA-256 through that one descriptor, holds the digest
+//! to the tree's `MANIFEST.sha256` line for the role binary
+//! ([`manifest_digest`]: the manifest the installer verified, the tree of
+//! the script the window runs), and writes the descriptor's inode into
+//! `SUCCESSOR_EXE_INODES` (by role, with its generation and the window's)
+//! and marks it in the pinned `EXEC_MARKS` (`MARK_ROLE`: the inode hooks
+//! keep it from writes, renames, truncation and links by anyone outside the
+//! window): the hooks it leaves behind take them for the roles' successors.
+//! One per role. The entry is void in the kernel once the window slot no
+//! longer holds its window, and cleared here when the window closes
+//! ([`retain_window`]); it dies with the predecessor set (the new agent's
+//! release, or the rollback's restart of the old agent, which loads a fresh
+//! set). Every refusal is signed, at most [`REFUSALS_PER_MINUTE`] a minute
+//! (the rest counted, the count signed with the next one).
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -21,7 +33,7 @@ use aya::maps::{HashMap, MapData};
 use parking_lot::Mutex;
 
 use super::filesystem::{AyaInodeKey, stat_dev_to_kernel_dev};
-use common::wire::InodeKey;
+use common::wire::{InodeKey, SuccessorEntry};
 
 /// The eBPF object's map of the staged successors.
 pub const SUCCESSOR_MAP_NAME: &str = "SUCCESSOR_EXE_INODES";
@@ -30,10 +42,18 @@ pub const SUCCESSOR_MAP_NAME: &str = "SUCCESSOR_EXE_INODES";
 pub const ROLE_WATCHDOG: u8 = 1;
 pub const ROLE_AGENT: u8 = 2;
 
-static MAP: OnceLock<Mutex<HashMap<MapData, AyaInodeKey, u8>>> = OnceLock::new();
+/// The map's value, as aya reads it.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct PodSuccessor(pub SuccessorEntry);
+// SAFETY: `SuccessorEntry` is `repr(C)`, `bytemuck::Pod` (no padding, every
+// bit pattern valid).
+unsafe impl aya::Pod for PodSuccessor {}
 
-/// What was written: each successor's inode, role and path.
-static STAGED: Mutex<Vec<Successor>> = Mutex::new(Vec::new());
+static MAP: OnceLock<Mutex<HashMap<MapData, AyaInodeKey, PodSuccessor>>> = OnceLock::new();
+
+/// What was written: the window's generation and each successor.
+static STAGED: Mutex<(u64, Vec<Successor>)> = Mutex::new((0, Vec::new()));
 
 /// One staged successor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +61,197 @@ pub struct Successor {
     pub key: InodeKey,
     pub role: u8,
     pub path: PathBuf,
+    /// The inode's `i_generation` (`FS_IOC_GETVERSION` on the descriptor).
+    pub i_generation: u32,
+    /// The SHA-256 read through the descriptor.
+    pub sha256: [u8; 32],
+}
+
+/// The most refusals signed in a minute ([`RefusalBudget`]).
+pub const REFUSALS_PER_MINUTE: u32 = 8;
+
+/// Lot 2.4b: the successors' refusals, signed at most
+/// [`REFUSALS_PER_MINUTE`] a minute — a flood of requests never floods the
+/// signed log, and is never silent: the refusals not signed are counted,
+/// and the count is signed with the next refusal that is.
+#[derive(Debug, Default)]
+pub struct RefusalBudget {
+    minute_start: Option<std::time::Instant>,
+    signed: u32,
+    unsigned: u32,
+}
+
+impl RefusalBudget {
+    /// `Some(n)`: sign this refusal, with the `n` refusals not signed
+    /// before it; `None`: count it, unsigned.
+    pub fn admit(&mut self, now: std::time::Instant) -> Option<u32> {
+        let fresh = match self.minute_start {
+            Some(t) => now.duration_since(t) >= std::time::Duration::from_secs(60),
+            None => true,
+        };
+        if fresh {
+            self.minute_start = Some(now);
+            self.signed = 0;
+        }
+        if self.signed < REFUSALS_PER_MINUTE {
+            self.signed += 1;
+            Some(std::mem::take(&mut self.unsigned))
+        } else {
+            self.unsigned += 1;
+            None
+        }
+    }
+}
+
+/// The agent's budget for the successors' refusals.
+pub static REFUSALS: Mutex<RefusalBudget> = Mutex::new(RefusalBudget {
+    minute_start: None,
+    signed: 0,
+    unsigned: 0,
+});
+
+/// Lot 2.4b: the digest `MANIFEST.sha256` (`text`, `sha256sum`'s lines)
+/// gives the file named `name` — the one line whose relative path ends in
+/// that name. No line, two lines, or a malformed digest: refused (a tree
+/// whose manifest cannot name the binary cannot vouch for it).
+pub fn manifest_digest(text: &str, name: &str) -> Result<[u8; 32], String> {
+    let mut found: Option<[u8; 32]> = None;
+    for line in text.lines() {
+        let Some((hexd, path)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let path = path.trim_start().trim_start_matches('*');
+        if !path.starts_with("./") || Path::new(path).file_name() != Some(name.as_ref()) {
+            continue;
+        }
+        let mut d = [0u8; 32];
+        hex::decode_to_slice(hexd, &mut d)
+            .map_err(|_| format!("MANIFEST.sha256: the line for {path} has no SHA-256"))?;
+        if found.replace(d).is_some() {
+            return Err(format!("MANIFEST.sha256 names {name} twice"));
+        }
+    }
+    found.ok_or_else(|| format!("MANIFEST.sha256 names no {name}"))
+}
+
+/// `FS_IOC_GETVERSION` (`_IOR('v', 1, long)`): the inode's generation.
+const FS_IOC_GETVERSION: libc::c_ulong = 0x8008_7601;
+
+/// The inode generation of the open `file` (`Err`: its file system does not
+/// give one — no handover then: a reused inode number could not be told).
+fn inode_generation(file: &std::fs::File) -> std::io::Result<u32> {
+    use std::os::fd::AsRawFd;
+    let mut g: libc::c_int = 0;
+    // SAFETY: `FS_IOC_GETVERSION` writes one `int` into `g`, which lives
+    // for the call; the descriptor is open.
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_GETVERSION as _, &mut g) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(g as u32)
+}
+
+/// Lot 2.4b: the successor `path` for `role`, opened once (no symbolic
+/// link followed): its facts read from the descriptor, judged
+/// ([`judge_facts`]) against `installed`'s, then its generation and its
+/// SHA-256 read through the same descriptor, the digest held to `want`
+/// (the manifest's). A file written in place after the check is the
+/// registered inode's: the role mark set at once keeps everyone outside
+/// the window from writing it.
+pub fn verify_staged(role: u8, path: &Path, installed: &Path, want: &[u8; 32]) -> Result<Successor, String> {
+    use sha2::Digest;
+    use std::io::Read;
+    let what = role_name(role);
+    let mut file = antitamper_bpf::kernel_roots::open(path, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .map_err(|e| format!("{what} {}: {e}", path.display()))?;
+    let m = file
+        .metadata()
+        .map_err(|e| format!("{what} {}: {e}", path.display()))?;
+    let f = FileFacts {
+        uid: m.uid(),
+        mode: m.mode(),
+        dev: m.dev(),
+        ino: m.ino(),
+        regular: m.file_type().is_file(),
+    };
+    let i = FileFacts::of(installed).map_err(|e| format!("{}: {e}", installed.display()))?;
+    let mut s = judge_facts(role, path, installed, f, i)?;
+    s.i_generation = inode_generation(&file).map_err(|e| {
+        format!(
+            "{what} {}: its file system gives no inode generation ({e}): a reused inode number \
+             could not be told from it",
+            path.display()
+        )
+    })?;
+    let mut h = sha2::Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("{what} {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    s.sha256 = h.finalize().into();
+    if &s.sha256 != want {
+        return Err(format!(
+            "{what} {} is not the tree's: its SHA-256 {} is not MANIFEST.sha256's {}",
+            path.display(),
+            hex::encode(s.sha256),
+            hex::encode(want)
+        ));
+    }
+    Ok(s)
+}
+
+fn role_name(role: u8) -> &'static str {
+    if role == ROLE_AGENT {
+        "the agent's successor"
+    } else {
+        "the watchdog's successor"
+    }
+}
+
+/// Lot 2.4b: whether `requester` is our installer's own request: the
+/// process that asks is run by the script the window's root runs — for an
+/// `install-script` root, the root itself (our packaged `install.sh`); for
+/// a `window-run` root, the signed command the root started (the script's
+/// shell, its direct child). A package manager's window names no
+/// successors here (its handover is the package flow's). `hop` gives a
+/// process's parent and start, `shell` whether it runs a system shell.
+/// `Ok` the script's shell (its pid); `Err` why.
+pub fn installer_line(
+    requester: u32,
+    (root_tgid, root_start): (u32, u64),
+    root_kind: &str,
+    hop: &dyn Fn(u32) -> Result<(u32, u64), String>,
+    shell: &dyn Fn(u32) -> Result<bool, String>,
+) -> Result<u32, String> {
+    let (script, _) = hop(requester)?;
+    let (above, script_start) = hop(script)?;
+    let root_ok = match root_kind {
+        "install-script" => script == root_tgid && script_start == root_start,
+        "window-run" => above == root_tgid && hop(root_tgid)?.1 == root_start,
+        other => {
+            return Err(format!(
+                "a {other} window names no upgrade's successors (only our installer's run does)"
+            ));
+        }
+    };
+    if !root_ok {
+        return Err(format!(
+            "the requester {requester} is not asked by the window's script (its parent {script} \
+             is not the {root_kind} root {root_tgid}'s script)"
+        ));
+    }
+    if !shell(script)? {
+        return Err(format!(
+            "the requester's parent {script} runs no system shell: not the installer's script"
+        ));
+    }
+    Ok(script)
 }
 
 /// What a file looks like to the checks: owner, mode, device, inode,
@@ -78,11 +289,15 @@ pub fn judge(
     installed: &Path,
     stat: impl Fn(&Path) -> std::io::Result<FileFacts>,
 ) -> Result<Successor, String> {
-    let what = if role == ROLE_AGENT {
-        "the agent's successor"
-    } else {
-        "the watchdog's successor"
-    };
+    let what = role_name(role);
+    shape(what, path, installed)?;
+    let f = stat(path).map_err(|e| format!("{what} {}: {e}", path.display()))?;
+    let i = stat(installed).map_err(|e| format!("{}: {e}", installed.display()))?;
+    judge_facts(role, path, installed, f, i)
+}
+
+/// The path checks of [`judge`]: absolute, beside `installed`, not it.
+fn shape(what: &str, path: &Path, installed: &Path) -> Result<(), String> {
     if !path.is_absolute() {
         return Err(format!("{what} {} is not an absolute path", path.display()));
     }
@@ -99,8 +314,20 @@ pub fn judge(
             path.display()
         ));
     }
-    let f = stat(path).map_err(|e| format!("{what} {}: {e}", path.display()))?;
-    let i = stat(installed).map_err(|e| format!("{}: {e}", installed.display()))?;
+    Ok(())
+}
+
+/// [`judge`] on facts already read (`f` the successor's, from its
+/// descriptor; `i` the installed binary's).
+pub fn judge_facts(
+    role: u8,
+    path: &Path,
+    installed: &Path,
+    f: FileFacts,
+    i: FileFacts,
+) -> Result<Successor, String> {
+    let what = role_name(role);
+    shape(what, path, installed)?;
     if !f.regular {
         return Err(format!("{what} {} is not a regular file", path.display()));
     }
@@ -126,20 +353,31 @@ pub fn judge(
         },
         role,
         path: path.to_path_buf(),
+        i_generation: 0,
+        sha256: [0; 32],
     })
 }
 
 /// The map taken out of the loaded object (after its id was recorded for
 /// the BPF guard: `BpfGuard::remember_loaded_maps`).
-pub fn install_kernel_map(map: HashMap<MapData, AyaInodeKey, u8>) {
+pub fn install_kernel_map(map: HashMap<MapData, AyaInodeKey, PodSuccessor>) {
     let _ = MAP.set(Mutex::new(map));
 }
 
-/// Write `successors` (replacing any earlier ones): into the kernel's map
-/// by role, and marked in the pinned `EXEC_MARKS` of `pin_root`. The
-/// successors written, or why not (nothing is left half written: an
-/// entry written before a failure is removed again).
-pub fn stage(pin_root: Option<&Path>, successors: Vec<Successor>) -> Result<usize, String> {
+/// Write `successors` for the window `generation` (replacing any earlier
+/// ones; one per role): into the kernel's map by role, with each inode's
+/// generation and the window's, and marked in the pinned `EXEC_MARKS` of
+/// `pin_root`. The successors written, or why not (nothing is left half
+/// written: an entry written before a failure is removed again).
+pub fn stage(pin_root: Option<&Path>, generation: u64, successors: Vec<Successor>) -> Result<usize, String> {
+    if generation == 0 {
+        return Err("no window named: no successor is staged".to_string());
+    }
+    for (i, s) in successors.iter().enumerate() {
+        if successors[..i].iter().any(|o| o.role == s.role) {
+            return Err(format!("two successors for one role ({})", role_name(s.role)));
+        }
+    }
     let lock = MAP
         .get()
         .ok_or_else(|| format!("{SUCCESSOR_MAP_NAME} is not held by this start"))?;
@@ -147,7 +385,12 @@ pub fn stage(pin_root: Option<&Path>, successors: Vec<Successor>) -> Result<usiz
     {
         let mut map = lock.lock();
         for s in &successors {
-            if let Err(e) = map.insert(&AyaInodeKey(s.key), &s.role, 0) {
+            let v = PodSuccessor(SuccessorEntry {
+                role: u32::from(s.role),
+                i_generation: s.i_generation,
+                window_generation: generation,
+            });
+            if let Err(e) = map.insert(&AyaInodeKey(s.key), &v, 0) {
                 for w in &successors {
                     let _ = map.remove(&AyaInodeKey(w.key));
                 }
@@ -155,20 +398,21 @@ pub fn stage(pin_root: Option<&Path>, successors: Vec<Successor>) -> Result<usiz
             }
         }
     }
-    *STAGED.lock() = successors;
+    *STAGED.lock() = (generation, successors);
     if let Some(root) = pin_root {
         if let Err(e) = super::bpf_defense::mark_successors(root, &images()) {
             clear();
             return Err(format!("marking the successors: {e}"));
         }
     }
-    Ok(STAGED.lock().len())
+    Ok(STAGED.lock().1.len())
 }
 
 /// The successors staged now, as role images (what the role marks keep).
 pub fn images() -> Vec<(InodeKey, &'static str)> {
     STAGED
         .lock()
+        .1
         .iter()
         .map(|s| (s.key, "an upgrade's staged successor"))
         .collect()
@@ -176,13 +420,29 @@ pub fn images() -> Vec<(InodeKey, &'static str)> {
 
 /// The successors staged now.
 pub fn staged() -> Vec<Successor> {
-    STAGED.lock().clone()
+    STAGED.lock().1.clone()
+}
+
+/// Lot 2.4b: the successors kept only while the window they were named in
+/// is the one open (`open`: its generation, `None` for none) — the
+/// one-second ticker's. Cleared otherwise; true when it cleared some.
+pub fn retain_window(open: Option<u64>) -> bool {
+    let (g, n) = {
+        let st = STAGED.lock();
+        (st.0, st.1.len())
+    };
+    if n == 0 || open == Some(g) {
+        return false;
+    }
+    clear();
+    true
 }
 
 /// Forget the successors: removed from the kernel's map (their marks go
 /// at the next refresh of the role marks, which no longer keeps them).
 pub fn clear() {
-    let gone: Vec<Successor> = std::mem::take(&mut *STAGED.lock());
+    let gone: Vec<Successor> = std::mem::take(&mut STAGED.lock().1);
+    STAGED.lock().0 = 0;
     if let Some(lock) = MAP.get() {
         let mut map = lock.lock();
         for s in gone {
@@ -287,9 +547,112 @@ mod tests {
             key: InodeKey { dev: 1, ino: 2 },
             role: ROLE_AGENT,
             path: PathBuf::from("/usr/local/bin/northnarrow-agent.nn-new"),
+            i_generation: 9,
+            sha256: [1; 32],
         };
-        assert!(stage(None, vec![s]).unwrap_err().contains("not held"));
+        assert!(stage(None, 1, vec![s.clone()]).unwrap_err().contains("not held"));
         assert!(images().is_empty());
         assert!(staged().is_empty());
+        assert!(!retain_window(None), "nothing staged, nothing cleared");
+    }
+
+    /// Named test (lot 2.4b, the hardened design's item 3): one successor
+    /// per role, and only for a named window — refused before anything is
+    /// written.
+    #[test]
+    fn one_successor_per_role_and_only_for_a_named_window() {
+        let s = Successor {
+            key: InodeKey { dev: 1, ino: 2 },
+            role: ROLE_AGENT,
+            path: PathBuf::from("/usr/local/bin/.northnarrow-agent.nn-new"),
+            i_generation: 9,
+            sha256: [1; 32],
+        };
+        let mut twin = s.clone();
+        twin.key.ino = 3;
+        let e = stage(None, 4, vec![s.clone(), twin]).unwrap_err();
+        assert!(e.contains("two successors for one role"), "{e}");
+        let e = stage(None, 0, vec![s]).unwrap_err();
+        assert!(e.contains("no window named"), "{e}");
+    }
+
+    /// Named test (lot 2.4b, item 2): the digest is the manifest's one line
+    /// for the binary's name — a missing, doubled or malformed line is
+    /// refused, another file's line never taken.
+    #[test]
+    fn the_successor_s_digest_is_the_manifest_s_one_line_for_it() {
+        let a = "ab".repeat(32);
+        let b = "cd".repeat(32);
+        let text = format!(
+            "{a}  ./target/release/northnarrow-agent\n{b}  ./target/release/northnarrow-watchdog\n\
+             {b}  ./target/release/northnarrow-agent-helper\n"
+        );
+        assert_eq!(manifest_digest(&text, "northnarrow-agent").unwrap(), [0xab; 32]);
+        assert_eq!(manifest_digest(&text, "northnarrow-watchdog").unwrap(), [0xcd; 32]);
+        let star = format!("{a} *./bin/northnarrow-agent\n");
+        assert_eq!(manifest_digest(&star, "northnarrow-agent").unwrap(), [0xab; 32]);
+        for (t, why) in [
+            (format!("{a}  ./x/northnarrow-agent\n{b}  ./y/northnarrow-agent\n"), "twice"),
+            (format!("{b}  ./target/release/northnarrow-watchdog\n"), "names no"),
+            (format!("{a}  /abs/northnarrow-agent\n"), "names no"),
+            ("zz  ./target/release/northnarrow-agent\n".to_string(), "no SHA-256"),
+        ] {
+            let e = manifest_digest(&t, "northnarrow-agent").unwrap_err();
+            assert!(e.contains(why), "{t}: {e}");
+        }
+    }
+
+    /// Named test (lot 2.4b, item 2): only our installer's own line names
+    /// the successors — the script's shell asks, its parent the root
+    /// (`install-script`) or the root above it (`window-run`); any other
+    /// descendant, a reused root pid, a process that runs no shell or a
+    /// package manager's window is refused.
+    #[test]
+    fn only_the_window_s_installer_script_names_the_successors() {
+        // 900 = nn-admin (requester) -> 800 (the script's shell) -> 700 (root)
+        let procs: std::collections::HashMap<u32, (u32, u64)> =
+            [(900, (800, 90)), (800, (700, 80)), (700, (1, 70)), (950, (900, 95))]
+                .into_iter()
+                .collect();
+        let hop = |p: u32| procs.get(&p).copied().ok_or_else(|| format!("{p} gone"));
+        let shell = |p: u32| Ok(p == 800);
+        assert_eq!(
+            installer_line(900, (700, 70), "window-run", &hop, &shell).unwrap(),
+            800
+        );
+        assert_eq!(
+            installer_line(900, (800, 80), "install-script", &hop, &shell).unwrap(),
+            800
+        );
+        for (req, root, kind, why) in [
+            (950, (700, 70), "window-run", "not asked by the window's script"),
+            (900, (700, 71), "window-run", "not asked by the window's script"),
+            (900, (700, 70), "install-script", "not asked by the window's script"),
+            (900, (800, 81), "install-script", "not asked by the window's script"),
+            (900, (700, 70), "package-manager", "names no upgrade's successors"),
+        ] {
+            let e = installer_line(req, root, kind, &hop, &shell).unwrap_err();
+            assert!(e.contains(why), "{req} {kind}: {e}");
+        }
+        let no_shell = |_: u32| Ok(false);
+        let e = installer_line(900, (700, 70), "window-run", &hop, &no_shell).unwrap_err();
+        assert!(e.contains("runs no system shell"), "{e}");
+    }
+
+    /// Named test (lot 2.4b, item 2): a flood of refusals signs at most
+    /// [`REFUSALS_PER_MINUTE`] a minute and is never silent — the next
+    /// signed one carries the count of those that were not.
+    #[test]
+    fn a_flood_of_refusals_is_signed_in_part_and_counted() {
+        let t0 = std::time::Instant::now();
+        let mut b = RefusalBudget::default();
+        for _ in 0..REFUSALS_PER_MINUTE {
+            assert_eq!(b.admit(t0), Some(0));
+        }
+        for _ in 0..100 {
+            assert_eq!(b.admit(t0 + std::time::Duration::from_secs(30)), None);
+        }
+        assert_eq!(b.admit(t0 + std::time::Duration::from_secs(61)), Some(100));
+        assert_eq!(b.admit(t0 + std::time::Duration::from_secs(62)), Some(0));
     }
 }
