@@ -8856,3 +8856,279 @@ fn the_run_again_hands_on_the_started_agent_by_its_main_pid() {
         assert!(r.stdout.contains(want), "{started}: {r:#?}");
     }
 }
+
+// ── Lot 2.4b: the upgrade's handover (upgrade_handover) ─────────────────
+
+/// `bash -c` of the upgrade_handover block in `dir` (BIN_DIR, BPFFS_ROOT
+/// and the state under it), with `prelude` (stub functions) before and
+/// `cmd` after: (status, stdout, stderr).
+fn handover_run(dir: &Path, prelude: &str, cmd: &str) -> (i32, String, String) {
+    let script = format!(
+        "set -uo pipefail\nNN_SELF=install.sh\nBIN_DIR=$1/bin\nBPFFS_ROOT=$1/bpf/northnarrow\n\
+         install() {{ cp -- \"${{@: -2:1}}\" \"${{@: -1}}\"; }}\n\
+         T=$1\nAGENT_BIN=$1/tree/northnarrow-agent\nWATCHDOG_BIN=$1/tree/northnarrow-watchdog\n\
+         nn_admin_knows() {{ [ ! -e \"$T/old-admin\" ]; }}\nrm_pin_root() {{ echo rm_pin_root >> \"$T/calls\"; rm -rf \"$BPFFS_ROOT\"; }}\n\
+         {prelude}\n{}\nHANDOVER_STATE=$T/handover.state\n{cmd}\n",
+        block("deploy/install.sh", "upgrade_handover")
+    );
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .arg("bash")
+        .arg(dir)
+        .output()
+        .expect("bash runs");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// A case for the handover: the installed role binaries, the tree's, a
+/// stub nn-admin answering `rc` (and its words).
+fn handover_case(name: &str, admin_rc: i32) -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    let dir = case_dir(name);
+    fs::create_dir_all(dir.join("bin")).unwrap();
+    fs::create_dir_all(dir.join("tree")).unwrap();
+    fs::create_dir_all(dir.join("bpf/northnarrow/sub")).unwrap();
+    fs::write(dir.join("bpf/northnarrow/link_task_kill"), "old set").unwrap();
+    for r in ["northnarrow-agent", "northnarrow-watchdog"] {
+        fs::write(dir.join("bin").join(r), format!("old {r}")).unwrap();
+        fs::write(dir.join("tree").join(r), format!("new {r}")).unwrap();
+    }
+    write_exec(
+        &dir.join("bin/nn-admin"),
+        &format!(
+            "echo \"nn-admin $*\" >> \"{}/calls\"\n[ {admin_rc} = 0 ] || echo 'refused: no MANIFEST.sha256 in the tree' >&2\nexit {admin_rc}",
+            dir.display()
+        ),
+    );
+    assert!(fs::metadata(dir.join("bin/northnarrow-agent")).unwrap().ino() > 0);
+    dir
+}
+
+/// Named test (lot 2.4b, B5): the successors are named to the running
+/// agent BEFORE its stop — the role binaries staged beside the installed
+/// ones, the installed ones kept by their own inodes (`.nn-prev`, the ones
+/// the old set knows, for a rollback). A refusal (an agent that does not
+/// know the request, no MANIFEST.sha256, an unresolved inode generation:
+/// signed by the agent) is said and leaves the purge path, nothing kept;
+/// a handover directory already there (planted, or an earlier upgrade's)
+/// is never reused.
+#[test]
+fn an_upgrade_names_its_successors_before_the_stop_or_takes_the_purge_path() {
+    use std::os::unix::fs::MetadataExt;
+    let prepare = "handover_prepare; echo \"rc=$? HANDOVER=$HANDOVER\"";
+    let ok = handover_case("handover-named", 0);
+    fs::write(ok.join("handover.state"), "released 1\n").unwrap();
+    let (st, out, err) = handover_run(&ok, "", prepare);
+    assert_eq!(st, 0, "{out}{err}");
+    assert!(out.contains("rc=0 HANDOVER=1"), "{out}{err}");
+    let calls = fs::read_to_string(ok.join("calls")).unwrap();
+    assert!(
+        calls.contains(&format!(
+            "window-successor --agent {0}/bin/northnarrow-agent.nn-new --watchdog {0}/bin/northnarrow-watchdog.nn-new",
+            ok.display()
+        )),
+        "{calls}"
+    );
+    for r in ["northnarrow-agent", "northnarrow-watchdog"] {
+        let inst = fs::metadata(ok.join("bin").join(r)).unwrap();
+        let prev = fs::metadata(ok.join("bin").join(format!(".{r}.nn-prev"))).unwrap();
+        assert_eq!((inst.dev(), inst.ino()), (prev.dev(), prev.ino()), "{r} kept by its inode");
+        assert_eq!(
+            fs::read_to_string(ok.join("bin").join(format!("{r}.nn-new"))).unwrap(),
+            format!("new {r}")
+        );
+    }
+    assert!(!ok.join("handover.state").exists(), "a stale state is not read");
+
+    let refused = handover_case("handover-refused", 1);
+    let (st, out, err) = handover_run(&refused, "", prepare);
+    assert_eq!(st, 0, "{out}{err}");
+    assert!(out.contains("rc=0 HANDOVER=0"), "{out}{err}");
+    assert!(err.contains("no MANIFEST.sha256") && err.contains("the purge path"), "{err}");
+    for r in ["northnarrow-agent", "northnarrow-watchdog"] {
+        assert!(!refused.join("bin").join(format!(".{r}.nn-prev")).exists());
+        assert!(!refused.join("bin").join(format!("{r}.nn-new")).exists());
+    }
+
+    // an nn-admin of a release before the handover: not asked
+    let older = handover_case("handover-older", 0);
+    fs::write(older.join("old-admin"), "").unwrap();
+    let (_, out, err) = handover_run(&older, "", prepare);
+    assert!(out.contains("HANDOVER=0") && err.contains("does not know window-successor"), "{out}{err}");
+    assert!(!older.join("calls").exists());
+
+    let planted = handover_case("handover-planted", 0);
+    fs::create_dir_all(planted.join("bpf/northnarrow-handover")).unwrap();
+    let (_, out, err) = handover_run(&planted, "", prepare);
+    assert!(out.contains("HANDOVER=0"), "{out}{err}");
+    assert!(err.contains("already exists"), "{err}");
+    assert!(!planted.join("calls").exists(), "the agent is not asked");
+}
+
+/// Named test (lot 2.4b, B5): after the controlled stop the pin root is
+/// moved aside, never removed — its lock unmounted first, every pin there
+/// still (its links attached); a lock that stays is a failure, the root
+/// untouched.
+#[test]
+fn the_pin_root_is_moved_aside_never_removed() {
+    let dir = handover_case("handover-moved", 0);
+    let mounted = "LOCKS=1\nmountpoint() { [ -e \"$1/../locked\" ] && return 0; (( LOCKS-- > 0 )); }\n\
+                   umount() { echo \"umount $*\" >> \"$BPFFS_ROOT/../../calls\"; }";
+    let (st, out, err) = handover_run(&dir, mounted, "handover_move_root");
+    assert_eq!(st, 0, "{out}{err}");
+    let root = dir.join("bpf/northnarrow");
+    let moved = dir.join("bpf/northnarrow-handover");
+    assert!(!root.exists());
+    assert_eq!(
+        fs::read_to_string(moved.join("link_task_kill")).unwrap(),
+        "old set"
+    );
+    assert!(moved.join("sub").is_dir());
+    assert!(fs::read_to_string(dir.join("calls")).unwrap().contains("umount -- "));
+
+    let stuck = handover_case("handover-stuck-lock", 0);
+    fs::write(stuck.join("bpf/locked"), "").unwrap();
+    let locked = "mountpoint() { return 0; }\numount() { return 1; }";
+    let (st, _, err) = handover_run(&stuck, locked, "handover_move_root");
+    assert_ne!(st, 0);
+    assert!(err.contains("could not be unmounted"), "{err}");
+    assert!(stuck.join("bpf/northnarrow/link_task_kill").exists());
+}
+
+/// Named test (lot 2.4b, B5): the new agent starts alone beside the old
+/// set and the upgrade goes on only on its word `released`; `kept` (its
+/// reason), a stop before its word, or no word in time fail the start —
+/// the rollback — with the reason said.
+#[test]
+fn the_upgrade_goes_on_only_once_the_new_agent_released_the_old_set() {
+    let dir = handover_case("handover-wait", 0);
+    let sys = |active: &str| {
+        format!(
+            "systemctl() {{ case $1 in start) echo start >> \"$BPFFS_ROOT/../../calls\";; \
+             is-active) [ \"${{2:-}}\" = --quiet ] && {{ [ {active} = active ]; return; }}; echo {active};; esac; }}\n\
+             sleep() {{ :; }}"
+        )
+    };
+    let run = |state: Option<&str>, active: &str, wait: u32| {
+        match state {
+            Some(s) => fs::write(dir.join("handover.state"), s).unwrap(),
+            None => {
+                let _ = fs::remove_file(dir.join("handover.state"));
+            }
+        }
+        handover_run(
+            &dir,
+            &sys(active),
+            &format!("HANDOVER_WAIT={wait}\nhandover_start_agent; echo \"rc=$? why=$HANDOVER_FAILURE\""),
+        )
+    };
+    let (_, out, _) = run(Some("released 5\n"), "active", 2);
+    assert!(out.contains("rc=0") && out.contains("released the old set"), "{out}");
+    let (_, out, _) = run(Some("kept 5 the self-test: inconclusive\n"), "failed", 2);
+    assert!(out.contains("rc=1") && out.contains("inconclusive"), "{out}");
+    let (_, out, _) = run(None, "failed", 2);
+    assert!(out.contains("rc=1") && out.contains("stopped before its handover"), "{out}");
+    let (_, out, _) = run(Some("attached 5\n"), "active", 1);
+    assert!(out.contains("rc=1") && out.contains("no handover within 1s"), "{out}");
+    let (_, out, _) = run(Some("attached 5\n"), "activating", 1);
+    assert!(out.contains("rc=1") && out.contains("no handover within"), "{out}");
+}
+
+/// Named test (lot 2.4b, B5): a handover the new agent did not complete
+/// rolls back with the old set: the role binaries come back by their own
+/// inodes (the ones the old set knows — a copy would be a stranger to
+/// it), the new agent's empty root goes, and the new agent is not started
+/// again; one still running is left to its own window (non-zero). The
+/// commit drops the kept inodes.
+#[test]
+fn a_failed_handover_restores_the_role_binaries_by_their_own_inodes() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = handover_case("handover-rollback", 0);
+    let bin = dir.join("bin");
+    let prepare = "handover_prepare";
+    let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+    let old = ino(&bin.join("northnarrow-agent"));
+    let (st, out, err) = handover_run(
+        &dir,
+        "",
+        &format!(
+            "{prepare}\nmv -fT \"$BIN_DIR/northnarrow-agent.nn-new\" \"$BIN_DIR/northnarrow-agent\"\n\
+             handover_restore_role \"$BIN_DIR/northnarrow-agent\"; echo a=$?\n\
+             handover_restore_role \"$BIN_DIR/northnarrow-watchdog\"; echo w=$?\n\
+             handover_restore_role \"$BIN_DIR/nn-admin\"; echo n=$?"
+        ),
+    );
+    assert_eq!(st, 0, "{out}{err}");
+    assert!(out.contains("a=0") && out.contains("w=0") && out.contains("n=1"), "{out}");
+    assert_eq!(ino(&bin.join("northnarrow-agent")), old, "the old inode is back");
+    assert_eq!(
+        fs::read_to_string(bin.join("northnarrow-agent")).unwrap(),
+        "old northnarrow-agent"
+    );
+    assert!(!bin.join(".northnarrow-agent.nn-prev").exists());
+    assert!(!bin.join(".northnarrow-watchdog.nn-prev").exists(), "not switched: dropped");
+
+    // the take-down: the new agent stopped, the old set aside
+    fs::create_dir_all(dir.join("bpf/northnarrow-handover")).unwrap();
+    let stopped = "systemctl() { [ \"$1\" = is-active ] && return 3; echo \"systemctl $*\" >> \"$BPFFS_ROOT/../../calls\"; }";
+    let (_, out, err) = handover_run(&dir, stopped, "handover_take_down; echo rc=$?");
+    assert!(out.contains("rc=0") && out.contains("adopts it again"), "{out}{err}");
+    let calls = fs::read_to_string(dir.join("calls")).unwrap();
+    assert!(calls.contains("rm_pin_root"), "{calls}");
+    assert!(!calls.contains("systemctl start"), "{calls}");
+    let running = "systemctl() { [ \"$1\" = is-active ] && return 0; }";
+    let (_, out, _) = handover_run(&dir, running, "handover_take_down; echo rc=$?");
+    assert!(out.contains("rc=1"), "{out}");
+
+    // the commit
+    let done = handover_case("handover-commit", 0);
+    let (_, out, err) = handover_run(&done, "", &format!("{prepare}\nhandover_commit"));
+    for r in ["northnarrow-agent", "northnarrow-watchdog"] {
+        assert!(!done.join("bin").join(format!(".{r}.nn-prev")).exists(), "{out}{err}");
+    }
+}
+
+/// Named test (lot 2.4b, B5): the handover's steps in the upgrade, in
+/// their order — the successors named before the stop phase, the root
+/// moved aside (never purged) after the controlled stop, the role
+/// binaries not staged again at the switch, the new agent started alone
+/// and waited for before the units, the rollback's take-down, the restore
+/// by inode, and the commit. Removing any step fails here.
+#[test]
+fn the_upgrade_runs_the_handover_s_steps_in_order() {
+    let s = read("deploy/install.sh");
+    let at = |what: &str| s.find(what).unwrap_or_else(|| panic!("no `{what}`"));
+    let prepare = at("        handover_prepare || exit 1\n");
+    let stop_phase = at("    TXN_PHASE=stop\n");
+    let stop = at("stop_nn_units || { TXN_REASON=\"the agent refused its controlled stop\"; exit 1; }");
+    let moved = at("handover_move_root || { TXN_REASON=");
+    let purge = at("        purge_pin_root || { TXN_REASON=\"the pin root could not be removed\"; exit 1; }");
+    assert!(prepare < stop_phase && stop_phase < stop && stop < moved && moved < purge);
+    assert!(s[stop..purge].contains("if (( HANDOVER )); then"));
+    let switch = at("TXN_PHASE=switch");
+    let staged = &s[switch..at("echo \"install.sh: switching binaries and units (rename)\"")];
+    assert!(staged.contains(
+        "if (( ! HANDOVER )); then\n    install -m 755 -o root -g root \"$AGENT_BIN\"    \"$BIN_DIR/northnarrow-agent.nn-new\""
+    ));
+    let start = at("    TXN_PHASE=start\n");
+    let waited = at("if (( HANDOVER )) && ! handover_start_agent; then");
+    let units = at("    start_units \"${UNITS_TO_RESTART[@]}\"\n    if [[ $MODE == configure ]]");
+    assert!(start < waited && waited < units);
+    let rollback = &s[at("txn_rollback() {")..];
+    assert!(
+        rollback.find("handover_take_down").unwrap() < rollback.find("txn_take_down_new").unwrap()
+    );
+    let restore = &s[at("txn_restore() {")..];
+    let restore = &restore[..restore.find("\n}\n").unwrap()];
+    assert!(
+        restore.find("handover_restore_role \"$p\"").unwrap()
+            < restore.find("cp -a \"$TXN_DIR/backup$p\"").unwrap()
+    );
+    let commit = &s[at("txn_commit() {")..];
+    assert!(commit[..commit.find("\n}\n").unwrap()].contains("handover_commit"));
+}

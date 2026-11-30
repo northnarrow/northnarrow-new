@@ -1331,6 +1331,9 @@ txn_restore() {
     while IFS= read -r p; do
         [[ -n "$p" ]] || continue
         rm -f "$p.nn-new"
+        # lot 2.4b: a role binary back by its own inode (`.nn-prev`), the
+        # one the old set knows
+        if (( ${HANDOVER:-0} )) && handover_restore_role "$p"; then continue; fi
         [[ -e "$TXN_DIR/backup$p" || -L "$TXN_DIR/backup$p" ]] || continue
         rm -f "$p.nn-rollback"
         if ! { mkdir -p "$(dirname "$p")" && cp -a "$TXN_DIR/backup$p" "$p.nn-rollback" && mv -fT "$p.nn-rollback" "$p"; }; then
@@ -1398,6 +1401,8 @@ txn_begin() {
 }
 txn_commit() {
     (( TXN )) || return 0
+    # lot 2.4b: the old role binaries' inodes, kept for a rollback, go
+    if (( ${HANDOVER:-0} )); then handover_commit; fi
     TXN_PHASE=committed
     trap - EXIT INT TERM HUP
     rm -rf "$TXN_DIR"
@@ -1575,7 +1580,13 @@ txn_rollback() {   # <exit status of the failure>
     logger -p auth.err -t northnarrow-install -- "upgrade $old_ver -> $new_ver failed ($stage: $reason): rolling back" 2>/dev/null || true
     case $stage in
         start|health_check)
-            txn_take_down_new || txn_stuck "$stage" "$reason" "the new agent's hooks still protect the files and its window could not be opened"
+            # lot 2.4b: a handover the new agent did not complete leaves it
+            # stopped and the old set enforcing (handover_take_down)
+            if (( ${HANDOVER:-0} )) && handover_take_down; then
+                :
+            else
+                txn_take_down_new || txn_stuck "$stage" "$reason" "the new agent's hooks still protect the files and its window could not be opened"
+            fi
             ;;
     esac
     txn_restore || txn_stuck "$stage" "$reason" "some files could not be restored (named above)"
@@ -2983,6 +2994,162 @@ purge_pin_root() {
 }
 
 NN_SELF=install.sh
+# >>> upgrade_handover (run by xtask/tests/install_scripts.rs)
+# Lot 2.4b: an upgrade with no instant without our LSM programs. Inside the
+# window of this script's tree, the two role binaries are staged BEFORE the
+# stop and named to the running agent (`nn-admin window-successor`): it
+# hashes each staged file through one descriptor, compares it with the
+# tree's signed MANIFEST.sha256, and marks its inode as the successor of
+# its role in the running set. The controlled stop then writes the set's
+# signed handover manifest, and its pin root is moved aside
+# (`$BPFFS_ROOT-handover`) instead of removed: the old set's links stay
+# pinned and its deny hooks enforcing while the new agent loads into a
+# fresh root. The new agent releases the old set only once its own deny
+# hooks proved themselves ($HANDOVER_STATE: `released`), or keeps it
+# (`kept`: it exits, the rollback below restores the old binaries' own
+# inodes — kept as `.nn-prev` hard links — and the restored agent adopts
+# its own set again). The running agent refusing the successor (an agent
+# that does not know the request, no MANIFEST.sha256 in the tree, a kernel
+# whose inode generation BTF did not resolve: each refusal signed by it)
+# leaves the purge path, said here: the gap of a stop-then-start upgrade.
+HANDOVER=0
+HANDOVER_STATE=/run/northnarrow/handover.state
+HANDOVER_WAIT=180
+HANDOVER_FAILURE=""
+HANDOVER_ROLES=(northnarrow-agent northnarrow-watchdog)
+handover_prev_of() {   # <installed path>
+    echo "$(dirname -- "$1")/.$(basename -- "$1").nn-prev"
+}
+handover_dir() {
+    echo "${BPFFS_ROOT%/}-handover"
+}
+# Stage the role binaries, keep the installed ones' inodes, name the
+# successors through the installed nn-admin (the tree's binaries never run
+# here). 0 with HANDOVER=1, or 0 with HANDOVER=0 and the reason said.
+handover_prepare() {
+    local r out rc=0
+    HANDOVER=0
+    if ! nn_admin_knows window-successor; then
+        echo "$NN_SELF: the installed nn-admin does not know window-successor (a release before the handover): the purge path (a gap until the new agent attaches)" >&2
+        return 0
+    fi
+    if [[ -e "$(handover_dir)" || -L "$(handover_dir)" ]]; then
+        echo "$NN_SELF: $(handover_dir) already exists (an earlier upgrade's, or not ours): no handover — the purge path (a gap until the new agent attaches)" >&2
+        return 0
+    fi
+    for r in "${HANDOVER_ROLES[@]}"; do
+        rm -f "$(handover_prev_of "$BIN_DIR/$r")"
+        if ! ln -f -- "$BIN_DIR/$r" "$(handover_prev_of "$BIN_DIR/$r")" 2>/dev/null; then
+            echo "$NN_SELF: the installed $r could not be kept by its inode: no handover — the purge path" >&2
+            handover_forget
+            return 0
+        fi
+    done
+    install -m 755 -o root -g root "$AGENT_BIN" "$BIN_DIR/northnarrow-agent.nn-new" || rc=1
+    install -m 755 -o root -g root "$WATCHDOG_BIN" "$BIN_DIR/northnarrow-watchdog.nn-new" || rc=1
+    if (( rc )); then
+        handover_forget
+        return 1
+    fi
+    out=$("$BIN_DIR/nn-admin" window-successor --agent "$BIN_DIR/northnarrow-agent.nn-new" \
+        --watchdog "$BIN_DIR/northnarrow-watchdog.nn-new" 2>&1) || rc=$?
+    if (( rc != 0 )); then
+        echo "$NN_SELF: the running agent did not take the successors (signed by it): ${out//$'\n'/ } — no handover, the purge path (a gap until the new agent attaches)" >&2
+        handover_forget
+        return 0
+    fi
+    rm -f -- "$HANDOVER_STATE"
+    HANDOVER=1
+    echo "$NN_SELF: the successors are named to the running agent: its set stays enforcing until the new agent proves its own"
+}
+# The `.nn-prev` links and the staged role binaries, gone (no handover).
+handover_forget() {
+    local r
+    for r in "${HANDOVER_ROLES[@]}"; do
+        rm -f -- "$(handover_prev_of "$BIN_DIR/$r")" "$BIN_DIR/$r.nn-new"
+    done
+    HANDOVER=0
+}
+# After the controlled stop: the pin root's lock unmounted, the root moved
+# aside — its links stay pinned, its hooks enforcing.
+handover_move_root() {
+    local i
+    [[ -d "$BPFFS_ROOT" ]] || { echo "$NN_SELF: no $BPFFS_ROOT to hand over" >&2; return 1; }
+    for ((i = 0; i < 4; i++)); do
+        mountpoint -q -- "$BPFFS_ROOT" 2>/dev/null || break
+        umount -- "$BPFFS_ROOT" 2>/dev/null || umount -l -- "$BPFFS_ROOT" 2>/dev/null || break
+    done
+    if mountpoint -q -- "$BPFFS_ROOT" 2>/dev/null; then
+        echo "$NN_SELF: the lock of $BPFFS_ROOT could not be unmounted" >&2
+        return 1
+    fi
+    mv -T -- "$BPFFS_ROOT" "$(handover_dir)" || return 1
+    echo "$NN_SELF: $BPFFS_ROOT moved to $(handover_dir): the old set stays attached until the new agent releases it"
+}
+# Start the new agent beside the old set and wait for its word.
+handover_start_agent() {
+    local i st
+    echo "$NN_SELF: starting the new agent beside the old set (up to ${HANDOVER_WAIT}s for its handover)"
+    systemctl start northnarrow-agent.service || true
+    for ((i = 0; i < HANDOVER_WAIT * 2; i++)); do
+        st=$(head -n 1 -- "$HANDOVER_STATE" 2>/dev/null) || st=""
+        case $st in
+            released\ *)
+                echo "$NN_SELF: the new agent released the old set (${st}): no instant without our LSM programs"
+                return 0 ;;
+            kept\ *)
+                HANDOVER_FAILURE="the new agent kept the old set enforcing: ${st#kept }"
+                return 1 ;;
+        esac
+        case $(systemctl is-active northnarrow-agent.service 2>/dev/null) in
+            active|activating|reloading) ;;
+            *)
+            # one more read: its last word may follow its exit
+            st=$(head -n 1 -- "$HANDOVER_STATE" 2>/dev/null) || st=""
+            [[ $st == kept\ * ]] && { HANDOVER_FAILURE="the new agent kept the old set enforcing: ${st#kept }"; return 1; }
+            [[ $st == released\ * ]] && return 0
+            HANDOVER_FAILURE="the new agent stopped before its handover (${st:-no state}): the old set stays enforcing"
+            return 1 ;;
+        esac
+        sleep 0.5
+    done
+    HANDOVER_FAILURE="no handover within ${HANDOVER_WAIT}s (${st:-no state}): the old set stays enforcing"
+    return 1
+}
+# The rollback of a handover the new agent did not complete: it exited
+# without its proof (its own pins dropped), the old set still in
+# $(handover_dir). Its empty root goes (best effort: the restored agent
+# accepts one with directories only), the old role binaries come back by
+# their own inodes, and the restored agent adopts its own set again.
+# Non-zero when the new agent still runs: its own window takes it down
+# (txn_take_down_new).
+handover_take_down() {
+    if systemctl is-active --quiet northnarrow-agent.service || [[ ! -d "$(handover_dir)" ]]; then
+        return 1
+    fi
+    systemctl reset-failed northnarrow-agent.service 2>/dev/null || true
+    rm_pin_root
+    echo "$NN_SELF: the new agent kept the old set in $(handover_dir): the restored agent adopts it again"
+    return 0
+}
+# A role binary restored by its own inode (the old set knows that one).
+# 0 when `.nn-prev` was there and is back, 1 when there is none.
+handover_restore_role() {   # <installed path>
+    local prev
+    prev=$(handover_prev_of "$1")
+    [[ -e "$prev" ]] || return 1
+    # not switched yet: the installed path is that inode already
+    if [[ "$prev" -ef "$1" ]]; then
+        rm -f -- "$prev"
+        return 0
+    fi
+    mv -fT -- "$prev" "$1"
+}
+handover_commit() {
+    local r
+    for r in "${HANDOVER_ROLES[@]}"; do rm -f -- "$(handover_prev_of "$BIN_DIR/$r")"; done
+}
+# <<< upgrade_handover
 # >>> stale_pin_root (the same text in install.sh and uninstall.sh; xtask/tests/install_scripts.rs keeps them equal)
 # External audit DEP-020 (NN-AUD-440): both units inactive and the pin root
 # of an agent that is gone still there. Its deny hooks outlive it on purpose,
@@ -3155,6 +3322,13 @@ if (( ${#UNITS_TO_RESTART[@]} || STARTED_FOR_WINDOW )); then
     # External audit DEP-006: the ids of the running agent's programs,
     # read while it still runs.
     own_ids=$(read_own_prog_ids)
+    # Lot 2.4b (upgrade_handover): the successors named to the running
+    # agent before its stop — through the controlled stop of this tree's
+    # window only
+    if [[ $MODE == full ]] && (( ! STARTED_FOR_WINDOW )) &&
+        [[ $WINDOW_PATH == tree || $WINDOW_PATH == inherited ]]; then
+        handover_prepare || exit 1
+    fi
     # Lab PR 220: from here on a failure rolls back (txn_on_exit).
     TXN_PHASE=stop
     # Watchdog first: stopping the agent alone makes it respawn it.
@@ -3173,8 +3347,13 @@ if (( ${#UNITS_TO_RESTART[@]} || STARTED_FOR_WINDOW )); then
             exit 1
         fi
     done
-    purge_pin_root || { TXN_REASON="the pin root could not be removed"; exit 1; }
-    wait_own_programs_unloaded "$own_ids" || { TXN_REASON="the previous BPF programs did not unload"; exit 1; }
+    if (( HANDOVER )); then
+        # lot 2.4b: moved aside, never removed — its hooks stay enforcing
+        handover_move_root || { TXN_REASON="the pin root could not be moved aside for the handover"; exit 1; }
+    else
+        purge_pin_root || { TXN_REASON="the pin root could not be removed"; exit 1; }
+        wait_own_programs_unloaded "$own_ids" || { TXN_REASON="the previous BPF programs did not unload"; exit 1; }
+    fi
 fi
 fi
 # Lot 278: the new version, for the messages, when no window read it above:
@@ -3229,8 +3408,12 @@ TXN_PHASE=switch
 # the new one, never a half-written copy, and binaries and units change
 # together.
 echo "install.sh: staging binaries in $BIN_DIR/ and systemd unit files in $UNIT_DIR/"
-install -m 755 -o root -g root "$AGENT_BIN"    "$BIN_DIR/northnarrow-agent.nn-new"
-install -m 755 -o root -g root "$WATCHDOG_BIN" "$BIN_DIR/northnarrow-watchdog.nn-new"
+# lot 2.4b: a handover's role binaries were staged before the stop — the
+# inodes the running set took as their successors stay those
+if (( ! HANDOVER )); then
+    install -m 755 -o root -g root "$AGENT_BIN"    "$BIN_DIR/northnarrow-agent.nn-new"
+    install -m 755 -o root -g root "$WATCHDOG_BIN" "$BIN_DIR/northnarrow-watchdog.nn-new"
+fi
 install -m 755 -o root -g root "$NN_ADMIN_BIN" "$BIN_DIR/nn-admin.nn-new"
 install -m 755 -o root -g root "$SCAN_BIN"     "$BIN_DIR/northnarrow-scan.nn-new"
 # Review 26: the shipped units name /usr/local/bin. With another BIN_DIR
@@ -3856,6 +4039,12 @@ fi
 
 if (( UPGRADE )) && (( ${#UNITS_TO_RESTART[@]} )); then
     TXN_PHASE=start
+    # lot 2.4b: the new agent first, alone, until it released the old set
+    if (( HANDOVER )) && ! handover_start_agent; then
+        TXN_REASON=$HANDOVER_FAILURE
+        echo "install.sh: $HANDOVER_FAILURE" >&2
+        exit 1
+    fi
     start_units "${UNITS_TO_RESTART[@]}"
     if [[ $MODE == configure ]]; then
         # Lab PR 220: the package hooks report an upgrade that does not pass
