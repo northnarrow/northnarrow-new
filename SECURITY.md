@@ -113,6 +113,8 @@ which builds and runs nothing of the tree, uploads the results.
 
 ## Scope notes
 
+- [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) lists what NorthNarrow guarantees and on what
+  host: a way around one of its invariants is a vulnerability; the gaps it lists are known.
 - Findings already tracked in `docs/audit/` are known — among them the
   external audit of commit `16f7563` and the follow-ups its remediation
   found in the lab (`docs/audit/EXTERNAL_AUDIT_16f7563.md`, which also
