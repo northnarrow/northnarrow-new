@@ -841,6 +841,31 @@ not cause as an incident.
   on a host that runs containers or hands out NICs, treat COMBAT's
   isolation as covering the host's own traffic, and cut the other paths
   yourself. *Evidence:* `jump_bases_follow_the_ruleset`.
+- **What the integrity round signs of the host, since lot 2.6.** Detected
+  and signed, not refused: a directory of the agent's resolving to another
+  inode than at its start (`protected_path_moved`, High; judged outside
+  trusted-installer windows only, a new baseline after each), its file
+  systems near full or full (`storage_low`, `storage_full`; an 8 MiB
+  reserve is released to sign the second, and a writer that fills the
+  freed room first can still take it), `fs.file-max` or `fs.nr_open` below
+  the agent's need (until the sysctl judges refuse them), a boot on an
+  older kernel (its record is the agent's own state file: a boot without
+  the agent in between is compared with the last one it saw), a step of
+  the wall clock past 2 s, a hybrid or legacy cgroup tree. The CPU watch
+  judges the watchdog's CPUs, signs CPUs taken offline and back (no
+  confinement: they narrow every set alike), and widens the agent's own
+  narrowed threads back after two rounds; a limit made before the agent's
+  first round is still its baseline. A read-only state directory is a line
+  of `nn-admin status` at once; its row is signed by the first round that
+  can write again, so a host read-only until the reboot keeps it in the
+  journal only. *Evidence:*
+  `a_directory_of_the_agent_s_that_resolves_elsewhere_is_signed_high`,
+  `a_drift_whose_row_could_not_be_written_is_signed_by_the_next_round_that_can`,
+  `cpus_taken_offline_and_back_are_recorded_once_per_change`; lot 2.6.
+- **A trusted-installer window has no command to close it early** (R084).
+  A window ends at its deadline; a new grant of 1 s re-arms that deadline,
+  so the window closes about 2 s later. *Evidence:* internal check Phase 3b
+  (R084, three Ubuntu guests).
 
 ## Detection coverage
 

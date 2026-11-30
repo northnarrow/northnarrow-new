@@ -1110,6 +1110,14 @@ const STATICS: &[Kept] = &[
         HostFact,
         "whether the process's stdout is a terminal",
     ),
+    kept(
+        "crates/nn-linux/src/self_integrity.rs",
+        "STATE_PROTECTION",
+        Process,
+        "lot 2.6 (the lab): the state directory's one `chattr +i` dance (the rotating logs' \
+         shared manager, its mutex), for the integrity round's own files there (its kernel \
+         record, its storage reserve); set once by the start after the round is spawned",
+    ),
 ];
 
 /// The free functions the start calls that name a static of their module,
@@ -1249,6 +1257,11 @@ const START_CALLS: &[(&str, &str)] = &[
     (
         "log_escape::stdout_ansi",
         "the logger's setup: whether the process's stdout is a terminal",
+    ),
+    (
+        "self_integrity::set_state_protection",
+        "lot 2.6 (the lab): the state directory's protection, made by the evidence stores after \
+         the integrity round started (its files there made in the same dance as the logs')",
     ),
 ];
 

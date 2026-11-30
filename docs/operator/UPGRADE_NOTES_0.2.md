@@ -386,3 +386,62 @@ third party's.
   have the digest of the tree's verified `MANIFEST.sha256`, and an agent
   that prints no version stops the run (it used to go on as "unknown").
 
+
+## 15. The integrity round's host signals and the agent's CPUs (lot 2.6)
+
+- **New signed findings of the integrity round** (`integrity_drift`, every
+  30 s ±20 %):
+  - `protected_path_moved` (High): a directory of the agent's — its own
+    (`/etc/northnarrow`, `/var/lib/northnarrow`, `/run/northnarrow`), its
+    binaries' and its units' — no longer resolves to the inode it had at
+    the agent's start. An ancestor renamed or exchanged moves the agent's
+    tree from under the paths its next start reads. A round inside a
+    trusted-installer window judges none; the first round after one takes
+    a new baseline.
+  - `storage_low` (less than 64 MiB or 1,024 inodes left) and
+    `storage_full` (less than 1 MiB or 16 inodes, High) for each file
+    system of the state, run and config directories; one that counts no
+    inodes (btrfs, a tmpfs without `nr_inodes`) is judged by its bytes. The agent keeps an 8 MiB reserve
+    file, `/var/lib/northnarrow/storage.reserve` (made only with room for
+    it), and removes it when that file system is full, so the row has room;
+    it is made again once there is room.
+  - `file_max_low` (High): `fs.file-max` below the file handles in use plus
+    a quarter (and never below 8,192): new files and sockets of a process
+    without `CAP_SYS_ADMIN`, the agent's, fail. `nr_open_low` (High):
+    `fs.nr_open` below the agent's own hard file limit, so its unit's next
+    start fails to set `LimitNOFILE=`.
+  - `kernel_older_than_last_boot` (High), once: this boot runs an older
+    kernel release than the last boot the agent ran in (recorded in
+    `/var/lib/northnarrow/last-boot-kernel`). The same release in another
+    flavour is not older.
+  - `clock_jump`, once per step: the wall clock stepped by more than 2 s
+    against the boot clock between two rounds (a suspend moves both and is
+    no step).
+  - `cgroup_not_unified`: `/sys/fs/cgroup` is a hybrid or legacy tree.
+- **A row the round could not write is signed later**: a drift found while
+  the audit log could not be written (a read-only or full file system) is
+  signed by the next round that can, with `found_at` and `signed_late`,
+  even when it ended meanwhile (then its end is signed right after). A
+  read-only state, run or config directory is also a line of `nn-admin
+  status` (`state_fs_read_only`) at once, while it holds.
+- **`kernel.ftrace_enabled`**: the round notes a 0 as its degradation
+  (`ftrace_enabled`) before it puts 1 back, whatever the manifest's 5 s
+  refresh saw.
+- **The CPUs**: the watchdog's CPUs are judged like the agent's (the
+  `watchdog_cpus` degradation while it may run on fewer than the agent
+  should); CPUs online at the agent's start taken offline, and their
+  return, are signed records (`cpus_offline`); a narrowed CPU affinity of
+  the agent's own threads that holds two rounds is widened back, signed
+  (`own_cpus_widened`; the CPU self-test's thread is never widened).
+- **COMBAT at the start**: a COMBAT entered before the ladder is armed now
+  engages the ladder once it is (it was skipped), and a release before
+  that drops it; the copy-on-first-write guard starts before the ladder.
+- **Memory**: the agent bounds glibc's malloc arenas to 4 in its code (the
+  unit cannot: `MALLOC_*` variables are refused at the start) and gives its
+  free heap back every 5 minutes.
+
+*For you:* the reserve uses 8 MiB of `/var/lib`'s file system; an
+uninstall without `--purge` leaves it with the state (remove it by hand).
+An NTP step of more than 2 s at boot is one `clock_jump` record. A host
+that lowers `fs.file-max` or `fs.nr_open` on purpose keeps the High while
+the value holds.

@@ -85,6 +85,32 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   network namespace only, and a process held by the exec quarantine can be
   resumed by its own session before the verdict.
 
+- Lot 2.6: the integrity round signs what the host does to the agent
+  without touching it. A directory of the agent's (its own, its binaries',
+  its units') that no longer resolves to the inode it had at the start
+  (an ancestor renamed or exchanged) is `protected_path_moved` (High); a
+  state, run or config file system near full is `storage_low`, one full
+  (of bytes or of inodes) `storage_full` (High), signed after the agent releases an 8 MiB reserve
+  it keeps in `/var/lib/northnarrow/storage.reserve`; `fs.file-max` below
+  the handles in use is `file_max_low` and `fs.nr_open` below the agent's
+  own file limit `nr_open_low` (both High); a boot on an older kernel than
+  the last one (its numbers before the first letter: an Enterprise Linux
+  z-stream counts) is `kernel_older_than_last_boot` (High), a step of the wall
+  clock past 2 s against the boot clock `clock_jump`, a hybrid or legacy
+  cgroup tree `cgroup_not_unified`. A drift whose row could not be written
+  (a read-only or full file system) is signed by the next round that can,
+  with when it was found (`found_at`, `signed_late`), even when it ended
+  meanwhile; a read-only state directory is also a line of `nn-admin
+  status` at once. The round notes `kernel.ftrace_enabled` = 0 as its
+  degradation before it puts the value back. The CPU watch also judges the
+  watchdog's CPUs (the `watchdog_cpus` degradation), signs CPUs taken
+  offline and back (`cpus_offline`), and widens the agent's own threads
+  back when a narrowed affinity holds two rounds (`own_cpus_widened`). A
+  COMBAT entered before the ladder is armed engages it once armed (it was
+  skipped), and the copy-on-first-write guard is started before the
+  ladder, so a NEUTRALIZE always reaches it. The agent bounds glibc's
+  malloc arenas to 4 and gives its free heap back every 5 minutes.
+
 #### Fixed
 - Lot M13: four tests that failed now and then, each traced to its cause.
   `nn-admin chain verify` (and every full check of a rotating log) could

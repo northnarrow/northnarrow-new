@@ -199,6 +199,10 @@ pub const EVENT_KINDS: &[&str] = &[
     // reached its deadline with its command still running (the command
     // went on without the lift); an event
     "window_expired_command_running",
+    // lot 2.6 (A10): this boot runs an older kernel than the last boot the
+    // agent saw (a downgrade); an event of the boot, which no later round
+    // undoes
+    "kernel_older_than_last_boot",
 ];
 
 /// The degradations held while found ([`Hold::WhileFound`]): a state of the
@@ -270,6 +274,13 @@ pub const DEGRADATION_KINDS: &[&str] = &[
     // the review of #586 (P2-2): a bookkeeping row of the witness whose key
     // no live watchdog vouched for (its claim alone; not a death)
     "witness_note_uncertified",
+    // lot 2.6: a directory of the agent's that no longer resolves to its
+    // start inode (C1), an evidence file system full (J3), the host's
+    // file-handle limits below the agent's need (I2)
+    "protected_path_moved",
+    "storage_full",
+    "file_max_low",
+    "nr_open_low",
 ];
 
 /// The advisories ([`Hold::Advisory`]): shown by `nn-admin status` on their
@@ -321,6 +332,16 @@ pub const ADVISORY_KINDS: &[(&str, &str)] = &[
          this start (a volatile or rotated journal): no sensor is degraded, and no clean \
          succession is told",
     ),
+    (
+        "storage_low",
+        "lot 2.6 (J3): an evidence file system near full — it degrades nothing yet (a full one \
+         is `storage_full`, a degradation)",
+    ),
+    (
+        "cgroup_not_unified",
+        "lot 2.6 (A10): a hybrid or legacy cgroup tree — a host's cgroup layout, shown while \
+         found",
+    ),
 ];
 
 /// The kinds of `integrity_drift` rows that are not held, and why: each is
@@ -367,6 +388,11 @@ pub const NOT_HELD_KINDS: &[(&str, &str)] = &[
     (
         "legacy_isolation_removed",
         "a repair at the start, signed `repaired`",
+    ),
+    (
+        "clock_jump",
+        "lot 2.6 (A10): a step of the wall clock against the boot clock, signed once for the \
+         record: nothing the agent guards is degraded",
     ),
 ];
 

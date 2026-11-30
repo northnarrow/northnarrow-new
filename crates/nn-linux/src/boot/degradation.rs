@@ -241,6 +241,30 @@ pub fn sign_ended(source: &str, detail: &str) {
     }
 }
 
+/// Lot 2.6 (A6): a signed record of a change of the host the agent runs on
+/// that is no degradation of its own (CPUs taken offline and back, its
+/// threads widened back to their CPUs): not kept for the status, signed at
+/// the next flush — or now, with the audit log at hand and free. At most
+/// [`MAX_KEPT`] wait; past them they are counted, and the count signed.
+pub fn record(source: &str, detail: &str) {
+    {
+        let mut r = REGISTRY.lock();
+        let d = Degradation {
+            source: source.to_string(),
+            detail: detail.to_string(),
+            at_boot: !r.boot_over,
+            signed: false,
+            own_budget: true,
+        };
+        if r.unkept.len() < MAX_KEPT {
+            r.unkept.push(d);
+        } else {
+            r.unkept_dropped += 1;
+        }
+    }
+    flush_reports();
+}
+
 /// `(source, detail)` is kept already, or waits for the flush.
 fn noted(r: &Registry, source: &str, detail: &str) -> bool {
     r.entries
@@ -790,6 +814,33 @@ mod tests {
             .filter(|v| v["extra"]["kind"] == "subsystem_degraded")
             .map(|v| v["extra"].clone())
             .collect()
+    }
+
+    /// Lot 2.6 (A6): a record of the host's change is signed — at once with
+    /// the audit log open, at its open before — and never a line of the
+    /// status nor a count of the trust level.
+    #[test]
+    fn a_record_is_signed_and_never_a_degradation_of_the_status() {
+        let _g = TEST_LOCK.lock();
+        reset_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        record(
+            "cpus_offline",
+            "CPUs 2-3 of the 0-3 online at the agent's start are offline",
+        );
+        assert!(snapshot().is_empty());
+        assert_eq!(count(), 0);
+        assert_eq!(attach_audit_log(Some(open_log(dir.path()))), 1);
+        record(
+            "cpus_offline",
+            "every CPU online at the agent's start (0-3) is online again",
+        );
+        let rows = degraded_rows(dir.path());
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows.iter().all(|r| r["source"] == "cpus_offline"));
+        assert!(snapshot().is_empty() && entries().is_empty());
+        assert_eq!(flush(), 0, "signed once");
+        reset_for_tests();
     }
 
     /// External review P0 C-13: a fallback found before the audit log
