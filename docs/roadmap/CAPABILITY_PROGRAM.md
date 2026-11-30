@@ -15643,8 +15643,13 @@ no level changed.
   watchdog's CPUs, signs CPUs taken offline and back, and widens the
   agent's narrowed threads back. A COMBAT entered before the ladder is
   armed engages it once armed. The agent bounds glibc's arenas to 4 and
-  trims its free heap every 5 minutes. 54 of 54 mutants of the new code
-  caught.
+  the integrity round trims its free heap every 5 minutes. The PR's CI
+  found the first build's trim thread, started in `main`, kept every
+  sandboxed worker (the same binary, `--worker`) from entering its
+  sandbox, a worker being its process's only thread: the privileged
+  worker suites and the network suites' DNS and TLS cases failed on the
+  six guests; the trim moved into the round, and a test keeps a thread out
+  of `main`. 58 of 58 mutants of the new code caught.
   - Lab, as measured (2026-11-30, our own guests, one at a time; the
     branch built on the guest and installed as an operator; Ubuntu
     22.04's first round (the clock, the file limits, the storage, the
@@ -15666,7 +15671,9 @@ no level changed.
       | cold boot | both units active, 148 pins, the same 30 s later | both units, 152 pins | both units, 152 pins |
       | the agent's memory under the corpus | not measured | RSS p50 87.2 MiB, VmHWM 102.3 MiB; at the 300 s trim 90.3 → 87.5 MiB (anon 44.2 → 41.4) | RSS p50 65.6 MiB, VmHWM 99.9 MiB; at the trims 67.3 → 59.0 and 68.4 → 59.9 MiB (anon 21.3 → 13.1, 22.4 → 14.0) |
 
-      Not run: the s2idle freeze (an s2idle guest never wakes under the
+      The rounds ran the first build: the memory row is the agent's alone,
+      its sandboxed workers most likely refused (above), so the cgroup's
+      memory then held no worker. Not run: the s2idle freeze (an s2idle guest never wakes under the
       lab's hypervisor: it hung the AlmaLinux guest, and AlmaLinux's
       read-only case was lost with it); the moved directory (refused
       outside a window, unjudged inside one: unit tests only); a hybrid
