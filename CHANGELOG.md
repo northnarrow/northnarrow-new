@@ -37,6 +37,18 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   refused rotation or rename, bounds its cut copies and names the boot of
   a release; a row appended while the previous one's slow sync still runs
   waits for it instead of being lost (the root cause of a flaky test).
+  The review's fix round (#669): a start in a hold the respawn gate made,
+  outside a signed window, is signed `role_taken_by_another_start` (High;
+  the hold still arms, so that the operator's start ends it); the hold's
+  arm is renewed by a shared helper, tested on a paused clock, and a
+  failed renewal is signed (`arm_agent_role_renewal`); the respawn renews
+  the arm while it waits for its agent; a failure `run` returns and a
+  panic withdraw the arm; the agent's pidfile is removed only while it
+  names the agent that exited; `sd_notify` waits at most 250 ms for room
+  in PID 1's queue; a chain whose rotation is refused stops at 1 MiB with
+  a last row (`witness_chain_full`); appends to a path that does not
+  answer share one wait. A controlled restart in a script's window is
+  still `role_vacated` (High) until lot 2.4c (KNOWN_LIMITATIONS).
 - Lot 2.4a: `install.sh`, `uninstall.sh` and the package hooks use the
   trusted-installer window per process tree, never the host-wide one,
   when the installed `nn-admin` knows it: the package hooks ask

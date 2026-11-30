@@ -399,6 +399,18 @@ third party's.
   `systemctl start northnarrow-agent` still ends a hold. A watchdog that
   cannot write the arm signs `pin_handle_failed` (`arm_agent_role`) and
   the role is taken as before. With no watchdog running, nothing changes.
+  A hold arms the role whatever held it, the respawn gate's refusal
+  included: a start you make in a hold the gate made, outside a signed
+  window, takes the role, and is now signed `role_taken_by_another_start`
+  (High, naming the refusal) where it was the successor's note. Open a
+  window first, as the hold's journal line says. A hold's or a
+  stand-down's renewal of the arm that fails is signed
+  (`arm_agent_role_renewal`).
+- **A controlled restart inside a script's window is still `role_vacated`.**
+  The restart `close_package_window` and the package hooks ask
+  (`window-stop --restart`, lot 2.4a) is signed `role_vacated` (High) by the
+  watchdog until a later lot writes a `restart` verb beside the window's
+  grant: expect one such row per package upgrade.
 - **A window's stand-down now names its verb and its window.** The
   watchdog reads, beside the window's signed grant, whether both roles
   stand down (`stop`, as before) or the agent alone (`upgrade`: the
@@ -434,4 +446,10 @@ third party's.
   cannot be renamed is copied aside, the cut copies are bounded (16), and
   a release row names the boot it was signed in. A witness row appended
   while the previous one's sync is still running (a slow disk) waits for
-  it instead of being lost.
+  it instead of being lost; appends to a path that does not answer share
+  that wait (2 s), not one each. A chain whose rotation is refused stops at
+  1 MiB with a last row (`witness_chain_full`, High), the later rows the
+  journal's. A status line PID 1 does not take within 250 ms is dropped
+  (it held the watchdog for good). The watchdog removes the agent's
+  pidfile only while it names the agent that exited, and renews the arm
+  while it waits for the agent it started.

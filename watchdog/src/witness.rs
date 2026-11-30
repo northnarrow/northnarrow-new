@@ -21,8 +21,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 use nn_proto::witness::{
-    CHAIN_FILE, CHAIN_MAX_BYTES, Judged, KEY_MEMFD_NAME, KIND_CHAIN_CUT, KIND_CHAIN_TORN,
-    KIND_OPENED, ROW_VERSION, Row, WitnessKey, judge_chain, key_record, line_hash,
+    CHAIN_FILE, CHAIN_MAX_BYTES, Judged, KEY_MEMFD_NAME, KIND_CHAIN_CUT, KIND_CHAIN_FULL,
+    KIND_CHAIN_TORN, KIND_OPENED, ROW_VERSION, Row, WitnessKey, judge_chain, key_record, line_hash,
 };
 use tracing::{error, info, warn};
 
@@ -30,9 +30,12 @@ use tracing::{error, info, warn};
 /// this size; the new one's first row names the old one's head.
 pub const ROTATE_BYTES: u64 = CHAIN_MAX_BYTES / 2;
 
-/// Lot 2.5: a chain whose rotation is refused grows on
-/// until this close to what is read ([`CHAIN_MAX_BYTES`]).
-const ROTATE_SLACK: u64 = 4096;
+/// The review of #669 (P3-2): the room a chain whose rotation is refused
+/// keeps, below what is read ([`CHAIN_MAX_BYTES`]), for its last row
+/// ([`KIND_CHAIN_FULL`]): a row that would take it ends the chain's growth
+/// instead. Every row is bounded by its bytes against what is read, not by
+/// a slack smaller than a row (1500 characters of up to 6 bytes each).
+const FULL_ROW_ROOM: u64 = 1024;
 
 /// Lot 2.5: the rows kept while a cut chain cannot be set
 /// aside, at most (the later ones are the journal's only).
@@ -108,6 +111,9 @@ pub struct Witness {
     rotation_refused: bool,
     /// Lot 2.5: what the next row says once (a refused rotation).
     said: Option<String>,
+    /// The review of #669 (P3-2): this chain's last row
+    /// ([`KIND_CHAIN_FULL`]) written; no other until a new chain.
+    full: bool,
     /// Lot 2.5: a cut chain that could not be set aside:
     /// no row is appended to it; the rows wait (bounded) until it can be.
     unsettled: bool,
@@ -267,6 +273,7 @@ impl Witness {
             bpffs_root: None,
             rotation_refused: false,
             said: None,
+            full: false,
             unsettled: false,
             rename: |from, to| std::fs::rename(from, to),
             #[cfg(test)]
@@ -351,6 +358,7 @@ impl Witness {
             self.prev = line_hash(text.trim_end_matches('\n'));
             self.seq += 1;
             self.len = b.len() as u64;
+            self.full = false;
             self.tried = None;
             return Tail::Whole;
         }
@@ -462,6 +470,7 @@ impl Witness {
         self.seq = 0;
         self.prev = String::new();
         self.len = 0;
+        self.full = false;
         self.tried = None;
         let detail = format!(
             "the chain watchdog {} writes no longer ended at its last row, {expected}: {found}; \
@@ -558,12 +567,9 @@ impl Witness {
         if let Err(e) = std::fs::rename(&self.path, &aside) {
             // lot 2.5: a rotation refused (its name made a
             // directory, say) no longer fails every later row of this life:
-            // the chain grows on, still within what is read, and the row
-            // says why once; past that the rows fail, as before
-            if self.len + ROTATE_SLACK >= CHAIN_MAX_BYTES {
-                return Err(anyhow!(e))
-                    .with_context(|| format!("moving {} aside", self.path.display()));
-            }
+            // the chain grows on, still within what is read ([`Self::append`]
+            // bounds each row, the review of #669, P3-2), and the row says
+            // why once
             if !self.rotation_refused {
                 self.said = Some(format!(
                     "(this chain's rotation to {} was refused: {e}; it grows past its rotation \
@@ -586,6 +592,7 @@ impl Witness {
         self.seq = 0;
         self.prev = String::new();
         self.len = 0;
+        self.full = false;
         self.tried = None;
         self.append(KIND_OPENED, &detail)?;
         let _ = self.protect();
@@ -640,6 +647,36 @@ impl Witness {
         });
         let line = serde_json::to_string(&row).context("serialising the witness row")?;
         let text = format!("{line}\n");
+        // the review of #669 (P3-2): never past what is read — a row that
+        // would take the room kept for the chain's last row ends its growth
+        // with that row (signed once); later ones are refused, the journal's
+        // only, until a new chain
+        let room = CHAIN_MAX_BYTES.saturating_sub(self.len);
+        let keep = if kind == KIND_CHAIN_FULL {
+            0
+        } else {
+            FULL_ROW_ROOM
+        };
+        if self.full || text.len() as u64 + keep > room {
+            if !self.full && kind != KIND_CHAIN_FULL {
+                let last = format!(
+                    "watchdog {} witness chain {} is full ({} bytes, its rotation refused): the \
+                     rows after this one are its journal's only until it rotates; the first \
+                     refused: {kind}",
+                    self.tgid,
+                    self.path.display(),
+                    self.len
+                );
+                self.append(KIND_CHAIN_FULL, &last)?;
+                self.full = true;
+            }
+            return Err(anyhow!(
+                "the witness chain {} is full ({} of {CHAIN_MAX_BYTES} bytes): the {kind} row is \
+                 not written",
+                self.path.display(),
+                self.len
+            ));
+        }
         if let Err(e) = crate::append_line(&self.path, &text) {
             // the re-check of #582 (N6): what a partial write left is this
             // watchdog's own — cut back now, or at the next check
@@ -956,6 +993,34 @@ pub fn successor_kind(given: bool, confirmed: bool) -> &'static str {
         (true, true) => nn_proto::witness::KIND_SUCCEEDED,
         (true, false) => nn_proto::witness::KIND_SUCCESSOR_UNCONFIRMED,
         (false, _) => nn_proto::witness::KIND_SUCCESSOR_FOREIGN,
+    }
+}
+
+/// The review of #669 (P2-2): the row of the agent that ends a hold. A hold
+/// keeps the role armed whatever held it (an operator's
+/// `systemctl start` ends a hold, and a deny there would block the host's
+/// own maintenance), so the respawn gate does not bind while it holds:
+/// while the gate still refuses the host (`refused`: the hold's own
+/// refusal, or its last retry's) a start outside a signed window takes the
+/// role unjudged — signed as the role taken by a start the watchdog did not
+/// make (High), naming the refusal. Otherwise the successor's own row
+/// ([`successor_kind`]; `judged`: given, confirmed).
+pub fn hold_successor_row(
+    refused: Option<&str>,
+    in_window: bool,
+    judged: (bool, bool),
+    detail: &str,
+) -> (&'static str, String) {
+    match refused {
+        Some(why) if !in_window => (
+            nn_proto::witness::KIND_UNMADE_START,
+            format!(
+                "the agent's role taken while the watchdog held, its respawn gate refusing the \
+                 host ({why}), outside a signed trusted-installer window: a start the watchdog \
+                 did not judge; {detail}"
+            ),
+        ),
+        _ => (successor_kind(judged.0, judged.1), detail.to_string()),
     }
 }
 
@@ -2115,5 +2180,96 @@ mod tests {
                 .unwrap_err()
                 .contains("line 4")
         );
+    }
+
+    /// The review of #669 (P2-2): the agent that ends a hold while the
+    /// respawn gate still refuses the host took the role unjudged outside a
+    /// window: signed High (`role_taken_by_another_start`), naming the
+    /// refusal; inside a window, or once the gate passes, the successor's
+    /// own row.
+    #[test]
+    fn a_start_in_a_hold_the_gate_refused_is_high_outside_a_window() {
+        use nn_proto::witness::{KIND_SUCCEEDED, KIND_SUCCESSOR_FOREIGN, KIND_UNMADE_START};
+        let why = "/etc/ld.so.preload is new since the watchdog's start";
+        let (k, d) =
+            hold_successor_row(Some(why), false, (true, true), "pid 9: its unit's restart");
+        assert_eq!(k, KIND_UNMADE_START);
+        assert!(
+            d.contains(why) && d.contains("pid 9: its unit's restart"),
+            "{d}"
+        );
+        assert!(d.contains("outside a signed"), "{d}");
+        // a foreign one too: High, the refusal named
+        assert_eq!(
+            hold_successor_row(Some(why), false, (false, false), "x").0,
+            KIND_UNMADE_START
+        );
+        // inside a window: the window's start, the successor's own row
+        let (k, d) = hold_successor_row(Some(why), true, (true, true), "pid 9");
+        assert_eq!((k, d.as_str()), (KIND_SUCCEEDED, "pid 9"));
+        // no refusal (a ceiling's hold, or the gate passed at a retry)
+        assert_eq!(
+            hold_successor_row(None, false, (true, true), "pid 9"),
+            (KIND_SUCCEEDED, "pid 9".to_string())
+        );
+        assert_eq!(
+            hold_successor_row(None, false, (false, true), "pid 9").0,
+            KIND_SUCCESSOR_FOREIGN
+        );
+    }
+
+    /// The review of #669 (P3-2): with its rotation refused the chain never
+    /// grows past what is read, whatever a row's bytes (1500 characters of
+    /// three bytes each): the row that would take the room kept ends it with
+    /// a last row, signed once (`witness_chain_full`); later rows are
+    /// refused, the chain whole.
+    #[test]
+    fn a_refused_rotation_never_takes_the_chain_past_what_is_read() {
+        use nn_proto::witness::{KIND_SUCCEEDED, KIND_VACATED};
+        let dir = tempfile::tempdir().unwrap();
+        let me = std::process::id();
+        let mut w = Witness::open(dir.path(), me).unwrap();
+        w.record(KIND_VACATED, "before").unwrap();
+        let planted = dir.path().join(format!("{CHAIN_FILE}.1"));
+        std::fs::create_dir(&planted).unwrap();
+        std::fs::write(planted.join("x"), "x").unwrap();
+        let wide: String = "\u{20ac}".repeat(1500);
+        // the reviewer's probe: just past the old slack
+        w.len = CHAIN_MAX_BYTES - 4097;
+        let before = w.len;
+        let e = w.record(KIND_SUCCEEDED, &wide).unwrap_err();
+        assert!(format!("{e:#}").contains("is full"), "{e:#}");
+        assert!(w.len <= CHAIN_MAX_BYTES, "{} past {CHAIN_MAX_BYTES}", w.len);
+        assert!(w.len > before, "the last row written");
+        let rows = judge_chain(&chain_text(dir.path()));
+        let last = match rows.last() {
+            Some(Judged::Valid { row, .. }) => row.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(last.kind, KIND_CHAIN_FULL);
+        assert!(last.detail.contains(KIND_SUCCEEDED), "{}", last.detail);
+        // later rows: refused, nothing appended, the last row once
+        let n = rows.len();
+        assert!(w.record(KIND_SUCCEEDED, "short").is_err());
+        assert!(w.len <= CHAIN_MAX_BYTES);
+        assert_eq!(judge_chain(&chain_text(dir.path())).len(), n);
+        // the room kept holds the last row
+        let text = chain_text(dir.path());
+        let line = text.lines().last().unwrap();
+        assert!((line.len() as u64) < FULL_ROW_ROOM, "{}", line.len());
+        // a row that fits but would take the room kept: the last row
+        // instead, never a chain left with no room to say it is full
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Witness::open(dir.path(), me).unwrap();
+        w.record(KIND_VACATED, "before").unwrap();
+        let planted = dir.path().join(format!("{CHAIN_FILE}.1"));
+        std::fs::create_dir(&planted).unwrap();
+        std::fs::write(planted.join("x"), "x").unwrap();
+        w.len = CHAIN_MAX_BYTES - FULL_ROW_ROOM;
+        assert!(w.record(KIND_SUCCEEDED, "short").is_err());
+        match judge_chain(&chain_text(dir.path())).last() {
+            Some(Judged::Valid { row, .. }) => assert_eq!(row.kind, KIND_CHAIN_FULL),
+            other => panic!("{other:?}"),
+        }
     }
 }

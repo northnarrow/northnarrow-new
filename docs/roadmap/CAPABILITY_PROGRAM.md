@@ -15667,3 +15667,15 @@ no level changed.
     restart ceiling's hold (the controlled restarts were slower than its
     window), and the `upgrade` stand-down (its writer comes with a later
     lot): unit tests only.
+  - The review's fix round (#669): a start in a hold the respawn gate
+    made, outside a signed window, is signed `role_taken_by_another_start`
+    (High) — the hold still arms the role, so that the operator's start
+    ends it (not refused: measured first); the hold's arm renewed by a
+    shared helper tested on a paused clock, a failed renewal signed, the
+    respawn's arm renewed while it waits, the arm withdrawn on failures and
+    panics; the agent's pidfile removed only while it names the agent that
+    exited; `sd_notify` bounded (250 ms); a chain whose rotation is refused
+    stops at what is read with a last row (`witness_chain_full`); appends
+    to a path that does not answer share one wait. A controlled restart in
+    a script's window is still `role_vacated` (High) until lot 2.4c
+    (KNOWN_LIMITATIONS). No level change.

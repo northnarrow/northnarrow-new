@@ -91,35 +91,128 @@ pub fn declared() -> bool {
     DECLARED.load(Ordering::Acquire)
 }
 
+/// The bpffs root this watchdog declared the arm under (for a withdrawal
+/// at a panic).
+static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 /// Declare that this watchdog arms the agent's vacated role (no arm yet).
+/// The review of #669 (P3-5): a panic withdraws it too
+/// ([`withdraw_at_panic`]; `panic = "abort"` runs no destructor), as the
+/// failures `run` returns do (the binary's `main`).
 pub fn declare(bpffs_root: &Path) -> Result<()> {
     set(bpffs_root, ARM_SLOT_DEADLINE, 0)?;
     set(bpffs_root, ARM_SLOT_SUPPORTED, 1)?;
+    let _ = ROOT.set(bpffs_root.to_path_buf());
     DECLARED.store(true, Ordering::Release);
+    withdraw_at_panic();
     Ok(())
 }
+
+/// The review of #669 (P3-5): a panic of this watchdog (`panic = "abort"`:
+/// no teardown runs) withdraws the arm first, so that no arm of a dead
+/// watchdog outlives it into its successor's start (installed once, before
+/// the hook in force).
+pub fn withdraw_at_panic() {
+    static HOOKED: std::sync::Once = std::sync::Once::new();
+    HOOKED.call_once(|| {
+        let earlier = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if let Some(root) = ROOT.get() {
+                let _ = withdraw(root);
+            }
+            earlier(info);
+        }));
+    });
+}
+
+/// The slot the hook reads: the pinned `WATCHDOG_ARM` ([`Pinned`]), or a
+/// test's stand-in.
+pub trait Slot {
+    /// Arm for [`ARM_MAX_NS`] from now; the deadline written.
+    fn arm(&self) -> Result<u64>;
+    /// No arm.
+    fn disarm(&self) -> Result<()>;
+}
+
+/// The pinned `WATCHDOG_ARM` under a bpffs root.
+pub struct Pinned(PathBuf);
+
+impl Slot for Pinned {
+    fn arm(&self) -> Result<u64> {
+        arm(&self.0)
+    }
+    fn disarm(&self) -> Result<()> {
+        disarm(&self.0)
+    }
+}
+
+/// What a failed renewal is signed as (once a life: `pin_handle_failed`),
+/// apart from the first arm's `arm_agent_role`.
+pub const RENEW_FAILED: &str = "arm_agent_role_renewal";
 
 /// The role armed for a start the watchdog makes or waits for, disarmed
 /// when dropped — the start found, failed, or abandoned for a stop signal.
 #[must_use = "the arm lasts while the guard lives"]
-pub struct Armed {
-    root: PathBuf,
+pub struct Armed<S: Slot = Pinned> {
+    slot: S,
+    holds: PathBuf,
+    agent_pid: u32,
 }
 
-impl Armed {
-    /// Arm again (a hold's or a stand-down's renewal).
+impl<S: Slot> Armed<S> {
+    /// The arm `slot` already holds, for the start after the agent
+    /// `agent_pid` (its renewals' failures signed beside the hold records
+    /// at `holds`).
+    pub fn new(slot: S, holds: &Path, agent_pid: u32) -> Self {
+        Self {
+            slot,
+            holds: holds.to_path_buf(),
+            agent_pid,
+        }
+    }
+
+    /// Arm again (a hold's, a stand-down's or a respawn's renewal). The
+    /// review of #669 (P3-7): a failure is signed (`pin_handle_failed`
+    /// naming [`RENEW_FAILED`], once a life), never the journal's alone — a
+    /// hold that lost its arm refuses the start that would end it.
     pub fn renew(&self) -> Result<u64> {
-        arm(&self.root)
+        self.slot.arm().inspect_err(|e| {
+            crate::pin_handle_failed(&self.holds, self.agent_pid, RENEW_FAILED, e);
+        })
+    }
+
+    /// The slot it arms.
+    pub fn slot(&self) -> &S {
+        &self.slot
     }
 }
 
-impl Drop for Armed {
+impl<S: Slot> Drop for Armed<S> {
     fn drop(&mut self) {
-        match disarm(&self.root) {
+        match self.slot.disarm() {
             Ok(()) => tracing::info!(target: "watchdog.arm", "the agent's role disarmed"),
             Err(e) => {
                 tracing::warn!(target: "watchdog.arm", error = %e, "the agent's role not disarmed (the arm lapses on its own within 30 s)");
             }
+        }
+    }
+}
+
+/// Lot 2.5 (A2, R9-1): renew `armed` every [`ARM_REFRESH`], never returning
+/// (nothing to renew: pending) — raced against what the arm is for (a
+/// hold's end, the wait for a respawned agent).
+pub async fn keep_armed<S: Slot>(armed: Option<&Armed<S>>) -> std::convert::Infallible {
+    let Some(armed) = armed else {
+        std::future::pending::<()>().await;
+        unreachable!("a pending future never completes");
+    };
+    let mut tick = tokio::time::interval(ARM_REFRESH);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await;
+    loop {
+        tick.tick().await;
+        if let Err(e) = armed.renew() {
+            tracing::warn!(target: "watchdog.arm", error = %e, "the agent's role not armed again");
         }
     }
 }
@@ -136,9 +229,11 @@ pub fn arm_for_start(bpffs_root: &Path, hold_path: &Path, agent_pid: u32) -> Opt
     match arm(bpffs_root) {
         Ok(deadline) => {
             tracing::info!(target: "watchdog.arm", deadline, agent_pid, "the agent's vacated role armed for the start the watchdog makes or waits for");
-            Some(Armed {
-                root: bpffs_root.to_path_buf(),
-            })
+            Some(Armed::new(
+                Pinned(bpffs_root.to_path_buf()),
+                hold_path,
+                agent_pid,
+            ))
         }
         Err(e) => {
             tracing::warn!(target: "watchdog.arm", error = %e, "the agent's role could not be armed");
@@ -401,5 +496,126 @@ mod tests {
             ),
             Watch::Ended(_)
         ));
+    }
+
+    /// A test's slot: the deadline it holds, on the paused clock of the
+    /// test (`CLOCK_BOOTTIME` as the hook reads it), and how often armed.
+    #[derive(Clone)]
+    struct Fake {
+        t0: tokio::time::Instant,
+        deadline: std::rc::Rc<std::cell::Cell<u64>>,
+        arms: std::rc::Rc<std::cell::Cell<u32>>,
+        fail: bool,
+    }
+
+    impl Fake {
+        fn new(fail: bool) -> Self {
+            Self {
+                t0: tokio::time::Instant::now(),
+                deadline: Default::default(),
+                arms: Default::default(),
+                fail,
+            }
+        }
+        /// The hook's clock: never 0 (a boot's first instant).
+        fn now_ns(&self) -> u64 {
+            1_000_000_000 + self.t0.elapsed().as_nanos() as u64
+        }
+        /// The hook's test now, with a live watchdog that declared the arm.
+        fn open(&self) -> bool {
+            common::exec_marks::agent_slot_open(true, true, self.deadline.get(), self.now_ns())
+        }
+    }
+
+    impl Slot for Fake {
+        fn arm(&self) -> Result<u64> {
+            if self.fail {
+                anyhow::bail!("the pin cannot be written (a test)");
+            }
+            self.arms.set(self.arms.get() + 1);
+            self.deadline.set(arm_deadline(self.now_ns()));
+            Ok(self.deadline.get())
+        }
+        fn disarm(&self) -> Result<()> {
+            self.deadline.set(0);
+            Ok(())
+        }
+    }
+
+    /// The review of #669 (P2-3): a hold arms the role at its start and
+    /// keeps it armed ([`keep_armed`]) however long it lasts — the start
+    /// that ends it (the operator's, its own retry) is never refused for a
+    /// lapsed arm — and its end disarms it: a start after it is refused
+    /// again.
+    #[tokio::test(start_paused = true)]
+    async fn a_hold_keeps_the_role_armed_until_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot = Fake::new(false);
+        // the hold's arm (`arm_for_start`), then its renewals
+        slot.arm().unwrap();
+        let armed = Armed::new(slot.clone(), &dir.path().join("holds"), 7);
+        assert!(slot.open(), "armed at the hold's start");
+        let held = async {
+            for _ in 0..190 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                assert!(
+                    slot.open(),
+                    "the role lapsed {:?} into the hold",
+                    slot.t0.elapsed()
+                );
+            }
+        };
+        tokio::select! {
+            () = held => {}
+            never = keep_armed(Some(&armed)) => match never {},
+        }
+        assert!(
+            // the hold's arm, then a renewal every 10 s
+            slot.arms.get() >= 10,
+            "renewed every {ARM_REFRESH:?}: {} arms in 95 s",
+            slot.arms.get()
+        );
+        drop(armed);
+        assert_eq!(slot.deadline.get(), 0, "the hold's end disarms");
+        assert!(!slot.open(), "a start after the hold is refused again");
+        // nothing to renew: pending, never an arm
+        let none: Option<&Armed<Fake>> = None;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(60), keep_armed(none))
+                .await
+                .is_err()
+        );
+    }
+
+    /// The review of #669 (P3-7): a renewal that fails is signed (the hold
+    /// record the agent signs, naming [`RENEW_FAILED`]), not only logged.
+    #[test]
+    fn a_failed_renewal_is_signed() {
+        let dir = tempfile::tempdir().unwrap();
+        let holds = dir.path().join("holds");
+        let armed = Armed::new(Fake::new(true), &holds, 7);
+        assert!(armed.renew().is_err());
+        let recorded = std::fs::read_to_string(&holds).expect("a hold record");
+        assert!(recorded.contains(RENEW_FAILED), "{recorded}");
+        assert!(
+            recorded.contains(nn_proto::watchdog_hold::REASON_PIN_HANDLE_FAILED),
+            "{recorded}"
+        );
+    }
+
+    /// The review of #669 (P3-5): a panic (`panic = "abort"`: no teardown)
+    /// withdraws the declaration first.
+    #[test]
+    fn a_panic_withdraws_the_arm() {
+        let dir = tempfile::tempdir().unwrap();
+        let _ = ROOT.set(dir.path().to_path_buf());
+        DECLARED.store(true, Ordering::Release);
+        withdraw_at_panic();
+        assert!(
+            std::thread::spawn(|| panic!("a test's panic"))
+                .join()
+                .is_err()
+        );
+        assert!(!declared(), "withdrawn at the panic");
     }
 }
