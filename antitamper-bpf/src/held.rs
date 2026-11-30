@@ -216,6 +216,18 @@ pub fn held_now() -> Vec<(PathBuf, Kind, u32)> {
         .collect()
 }
 
+/// A test's object held at `path` (a descriptor of `/dev/null`): the
+/// crate's tests of what the start does with the pins it holds.
+#[cfg(test)]
+pub(crate) fn keep_for_test(path: &Path, kind: Kind) {
+    keep(
+        path,
+        kind,
+        0,
+        Holder::Own(std::fs::File::open("/dev/null").unwrap().into()),
+    );
+}
+
 /// Why an object held no longer has its pin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Lost {

@@ -874,10 +874,16 @@ pub fn attach_set_lsm(
 /// none).
 pub fn retire_set_lsm(program_name: &str) {
     if let Some(root) = set_root() {
-        let (prog_path, link_path) = lsm_pin_paths(root, program_name);
-        purge_stale_pin(&link_path);
-        purge_stale_pin(&prog_path);
+        retire_set_lsm_in(root, program_name);
     }
+}
+
+/// [`retire_set_lsm`] in `root`: the program's link pin, then its program
+/// pin.
+fn retire_set_lsm_in(root: &Path, program_name: &str) {
+    let (prog_path, link_path) = lsm_pin_paths(root, program_name);
+    purge_stale_pin(&link_path);
+    purge_stale_pin(&prog_path);
 }
 
 /// Lot 2.4b: whether `name`, an entry of the pin root, is a pin of one of
@@ -1506,9 +1512,14 @@ mod tests {
             "prog_socket_connect_deny",
             "link_task_kill",
             "link_other",
+            "link_nn_task_free",
+            "prog_nn_task_free",
         ] {
             std::fs::write(root.path().join(n), "").unwrap();
         }
+        // this start's own pins of the set (held): never retired
+        held::keep_for_test(&root.path().join("link_nn_task_free"), held::Kind::Link);
+        held::keep_for_test(&root.path().join("prog_nn_task_free"), held::Kind::Prog);
         assert_eq!(
             previous_set_pin("link_socket_connect_deny"),
             Some("socket_connect_deny")
@@ -1522,6 +1533,27 @@ mod tests {
         assert!(!root.path().join("prog_socket_connect_deny").exists());
         assert!(root.path().join("link_task_kill").exists());
         assert!(root.path().join("link_other").exists());
+        assert!(
+            root.path().join("link_nn_task_free").exists(),
+            "a held pin retired"
+        );
+        assert!(
+            root.path().join("prog_nn_task_free").exists(),
+            "a held pin retired"
+        );
+        // a program unloaded again (the exploit guard's all or none): both
+        // of its pins go, the link's included
+        std::fs::write(root.path().join("link_epg_lite_exec"), "").unwrap();
+        std::fs::write(root.path().join("prog_epg_lite_exec"), "").unwrap();
+        retire_set_lsm_in(root.path(), "epg_lite_exec");
+        assert!(
+            !root.path().join("link_epg_lite_exec").exists(),
+            "its link kept"
+        );
+        assert!(
+            !root.path().join("prog_epg_lite_exec").exists(),
+            "its program kept"
+        );
     }
 
     /// The re-check of #582 (N4, N5): the process in the other role is a
