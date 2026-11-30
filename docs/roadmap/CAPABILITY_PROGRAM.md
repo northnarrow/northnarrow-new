@@ -15715,7 +15715,7 @@ no level changed.
     INCOMPLETE, no agent after the next restart); with fix round 3 on both
     kernels the restored agent adopted the old set on a root it proved its
     own and released it (exit 3, a clean rollback; the watchdog active, no
-    exit 11, no link of the production set missing in 67 and 106 samples;
+    exit 11, no link of the production set missing in 67 and 102 samples;
     `upgrade_handover_root_taken` signed), and its restart kept that root.
     HOL (6.8): an orphaned set of ours (moved to the handover's name in a
     window, no manifest) beside a start alone: the watchdog started after
