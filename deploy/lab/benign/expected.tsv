@@ -7,7 +7,9 @@
 # drops: 0 (no event dropped by any ring or queue) or any (counted, allowed:
 #   the scenario is a flood).
 # allow: a regex over "<rule> <detail>" of the records that are the fault's
-#   own signature, not a false positive ("-": none).
+#   own signature, not a false positive ("-": none). The floods' own: a new
+#   listener (NET-006), its byte anomaly (NET-009) and the record flood
+#   (NET-021) of nn-bench's connect/UDP storms.
 # Every scenario must end healthy: both units active, the agent's pins in
 # place, nothing missing from its capability manifest, not detect-only, every signed chain verifying, no failed unit —
 # also at each health check in its middle.
@@ -18,10 +20,10 @@ w-db-backup	workload	0	0	-	sqlite 300k rows + root tar/rsync backups and a resto
 w-logrotate-cron	workload	0	0	-	logrotate x5, logrotate.service, a cron burst, 20 timers
 w-mac	workload	0	0	-	SELinux restorecon + semodule -B (alma9), AppArmor reloads (Ubuntu)
 w-forkexec	workload	0	any	-	~36 000 execs in bounded loops (user and root)
-f-ringbuf	fault	0	any	-	8 nn-bench floods at once, 90 s at most
+f-ringbuf	fault	0	any	^NN-L-NET-0(06|09|21)_	8 nn-bench floods at once, 90 s at most
 f-clock-jump	fault	0	any	-	wall clock +2 h, back, -10 min, back (NTP off for the run)
 f-agent-kill	fault	0	any	-	SIGKILL, then a cgroup OOM kill, through a signed window
 f-disk-full	fault	0	any	-	the state dir on a full loop ext4, then freed and moved back
 f-upgrade-n2	fault	0	any	-	N-2 release installed, -> N, rolled back to N-2, -> N
 f-reboot-upgrade	fault	0	any	-	a reboot between the upgrade's stop and start (N-2 -> N)
-bench	bench	0	any	-	nn-bench getppid/open/exec/connect, agent off (pins purged) / on, 3 rounds
+bench	bench	0	any	^NN-L-NET-0(06|09|21)_	nn-bench getppid/open/exec/connect, agent off (pins purged) / on, 3 rounds

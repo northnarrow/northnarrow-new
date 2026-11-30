@@ -10,14 +10,18 @@
 #                                       '*x86_64-linux.tar.gz' -p 'SHA256SUMS*'`)
 #   host-run.sh OUT reboot REL          f-reboot-upgrade: start, the guest
 #                                       rebooting, after
+#   host-run.sh OUT reboot-after        its second phase alone, the guest
+#                                       booted again by hand
+# NN_BENIGN_BOOT: the command that boots the guest again when it does not
+# come back from a reboot by itself (default: nn-lab.sh up).
 #   host-run.sh OUT fetch               results → OUT/results-<distro>.jsonl,
 #                                       summary → OUT/summary-<distro>.txt
 # NN_BENIGN_RUN names the run: give every call of one round the same.
 set -u
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 NNLAB=$here/../nn-lab.sh
-OUTD=${1:?usage: host-run.sh OUT guest|upgrade|reboot|fetch …}
-what=${2:?usage: host-run.sh OUT guest|upgrade|reboot|fetch …}
+OUTD=${1:?usage: host-run.sh OUT guest|upgrade|reboot|reboot-after|fetch …}
+what=${2:?usage: host-run.sh OUT guest|upgrade|reboot|reboot-after|fetch …}
 shift 2
 D=${NN_LAB_DISTRO:-ubuntu2404}
 RUN=${NN_BENIGN_RUN:?set NN_BENIGN_RUN (one name for the whole round)}
@@ -32,6 +36,16 @@ wait_ssh() { # <secs>
         timeout 30 "$NNLAB" ssh true </dev/null >/dev/null 2>&1 && return 0
     done
     return 1
+}
+# After a guest reboot: ssh back within 120 s, or the guest booted again
+# with NN_BENIGN_BOOT (default `nn-lab.sh up`) — under WHPX QEMU runs with
+# -no-reboot, so a guest's reboot ends it — and ssh back within 900 s.
+reboot_wait() {
+    sleep 20
+    wait_ssh 120 && return 0
+    echo "   (no ssh 120 s after the reboot: booting the guest again: ${NN_BENIGN_BOOT:-nn-lab.sh up})"
+    if [[ -n ${NN_BENIGN_BOOT:-} ]]; then bash -c "$NN_BENIGN_BOOT" </dev/null; else timeout 900 "$NNLAB" up </dev/null; fi
+    wait_ssh 900
 }
 copy_rel() { # <REL>
     local f
@@ -51,8 +65,7 @@ case $what in
         if g 30 'mountpoint -q /var/lib/northnarrow'; then
             echo "   (the state is still on the loop fs: rebooting the guest)"
             g 30 'sudo systemctl reboot' >/dev/null 2>&1
-            sleep 20
-            wait_ssh 900 || { echo "=== CASE recover-reboot: rc=1 the guest did not come back in 900 s"; exit 1; }
+            reboot_wait || { echo "=== CASE recover-reboot: rc=1 the guest did not come back"; exit 1; }
             sleep 30
             g 120 'echo "=== CASE recover-reboot: rc=0 agent=$(systemctl is-active northnarrow-agent) watchdog=$(systemctl is-active northnarrow-watchdog) state_mount=$(findmnt -n -o SOURCE /var/lib/northnarrow || echo none) failed=$(systemctl --failed --no-legend --plain | awk "{print \$1}" | paste -sd, -)"'
             left=$(g 30 'cat /var/tmp/nn-benign/skipped 2>/dev/null')
@@ -68,7 +81,11 @@ case $what in
         copy_rel "${1:?REL}" || exit 1
         g 3600 "$G bash deploy/lab/benign/f-reboot-upgrade.sh start /var/tmp/nn-benign-rel-in"
         echo "   (the guest reboots; waiting for ssh)"
-        wait_ssh 900 || { echo "=== CASE f-reboot-upgrade: rc=1 the guest did not come back in 900 s"; exit 1; }
+        reboot_wait || { echo "=== CASE f-reboot-upgrade: rc=1 the guest did not come back (host-run.sh OUT reboot-after once it is up)"; exit 1; }
+        g 3600 "$G bash deploy/lab/benign/f-reboot-upgrade.sh after /var/tmp/nn-benign-rel-in"
+        echo "=== CASE f-reboot-upgrade: rc=$?"
+        ;;
+    reboot-after) # the second phase alone, the guest up again after the reboot
         g 3600 "$G bash deploy/lab/benign/f-reboot-upgrade.sh after /var/tmp/nn-benign-rel-in"
         echo "=== CASE f-reboot-upgrade: rc=$?"
         ;;
@@ -76,5 +93,5 @@ case $what in
         g 120 'cat /var/tmp/nn-benign/results.jsonl' > "$OUTD/results-$D.jsonl" || exit 1
         python3 -I "$here/benign.py" summary --results "$OUTD/results-$D.jsonl" --expected "$here/expected.tsv" --run "$RUN" | tee "$OUTD/summary-$D.txt"
         ;;
-    *) echo "usage: host-run.sh OUT guest|upgrade|reboot|fetch …" >&2; exit 2 ;;
+    *) echo "usage: host-run.sh OUT guest|upgrade|reboot|reboot-after|fetch …" >&2; exit 2 ;;
 esac

@@ -40,7 +40,7 @@ that owns the rule, or a known limitation.
 | `f-ringbuf.sh` | fault | the kernel rings flooded: 8 `nn-bench` runs at once (opens, execs, connects, UDP), 90 s at most |
 | `f-clock-jump.sh` | fault | NTP off; the wall clock 2 h forward, back, 10 min backward, back, with benign work at each; the clock is put back from the monotonic clock whatever happens |
 | `f-agent-kill.sh` | fault | the agent SIGKILLed, then OOM-killed (its cgroup's `memory.max` lowered under its use), each through a signed trusted-installer window |
-| `f-disk-full.sh` | fault | `/var/lib/northnarrow` moved onto a small loop-mounted ext4 filled to the last block (never the guest's root), 3 minutes of work, freed, moved back |
+| `f-disk-full.sh` | fault | `/var/lib/northnarrow` moved onto a small loop-mounted ext4 filled to the last block (never the guest's root), 3 minutes of work, freed, moved back. The agent refuses to start on a state directory that is a mount of its own (`agent_mounts`, [BOOT_INTEGRITY.md](../../../docs/operator/BOOT_INTEGRITY.md) 1.1): then the fill is not run, the unmount is tried at once with no agent running, and if it is refused `run.sh` runs nothing more and `host-run.sh` reboots the guest, checks the agent came back (`recover-reboot`) and runs what was left |
 | `f-upgrade-n2.sh` | fault | a published release N-2 installed fresh, upgraded to N (the synced tree), rolled back to N-2 with the release's own `install.sh --upgrade`, upgraded to N again |
 | `f-reboot-upgrade.sh` | fault | the guest rebooted between the upgrade's stop of the old agent and its start of the new one; then what the boot left, and the operator's way out |
 | `bench.sh` | bench | `nn-bench` getppid, open, exec and connect, agent off (units stopped in a window, pin root purged) and on, 3 rounds, median ns per call |
@@ -68,10 +68,13 @@ deploy/lab/benign/host-run.sh OUT guest                 # the workloads, the fau
 gh release download v0.1.0-alpha -D REL -p '*x86_64-linux.tar.gz' -p 'SHA256SUMS*'
 deploy/lab/benign/host-run.sh OUT upgrade REL           # N-2 -> N, rollback, -> N
 deploy/lab/benign/host-run.sh OUT reboot REL            # a reboot in the middle of an upgrade
+deploy/lab/benign/host-run.sh OUT reboot-after          # its second phase, if the guest had to be booted by hand
 deploy/lab/benign/host-run.sh OUT fetch                 # OUT/results-<distro>.jsonl + the summary
 ```
 
-One scenario alone: `host-run.sh OUT guest w-mac f-clock-jump`. On the
+One scenario alone: `host-run.sh OUT guest w-mac f-clock-jump`. A guest that does
+not come back from a reboot by itself (WHPX runs QEMU with `-no-reboot`) is
+booted again with `NN_BENIGN_BOOT` (default `nn-lab.sh up`). On the
 guest itself: `bash deploy/lab/benign/run.sh all | workloads | faults |
 <scenario>…`, and `run.sh summary [RUN]` prints a run's summary again.
 `NN_BENIGN_KEEP=<dir>` keeps each scenario's raw records (the chain slices,
@@ -98,8 +101,9 @@ and the guest powered off at the end (`uninstall.sh` with a terminal).
 
 `expected.tsv` is the contract: no false positive on any scenario, no event
 dropped by a workload (floods and faults may drop, counted), healthy after
-everything. A row's `allow` names a record that is a fault's own signature
-— none so far.
+everything. A row's `allow` names a record that is a fault's own signature:
+so far only the floods' (`f-ringbuf`, `bench`): `nn-bench`'s new listener,
+its byte anomaly and the record flood (`NN-L-NET-006`, `-009`, `-021`).
 
 The records come from the signed chains read after a mark (the benign
 corpus's report, [`../corpus/corpus-report.py`](../corpus/corpus-report.py),
