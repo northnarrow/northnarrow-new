@@ -4053,7 +4053,13 @@ mod tests {
         };
         let good_prog = "prog_type:\t29\nprog_tag:\t00000000000000aa\n";
         let good_link = "link_type:\ttracing\nprog_tag:\t00000000000000aa\nattach_type:\t27\n";
-        let cases: [(&str, &str, &str, bool); 7] = [
+        let cases: [(&str, &str, &str, bool); 8] = [
+            (
+                "the prog pin holds another tag",
+                "prog_type:\t29\nprog_tag:\t00000000000000bb\n",
+                good_link,
+                false,
+            ),
             ("this start's", good_prog, good_link, true),
             // the link's facts read after the walk (a pin replaced in
             // between): its program another tag than the prog pin's
