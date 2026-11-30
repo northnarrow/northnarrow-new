@@ -1105,6 +1105,16 @@ pub(crate) fn register_own_objects(
     }
     map_ids.sort_unstable();
     map_ids.dedup();
+    // Lot 2.4b (fix round, F1): this start's program of each previous
+    // start's pins of the set pinned by name loaded now (not attached), so
+    // its tag can vouch for that start's pair below — and registered with
+    // the rest
+    if let Some(root) = pin_root {
+        preload_vouching_programs(ebpf, root);
+    }
+    // fix round (F1): this start's tags of the set, read before the guard's
+    // maps are borrowed below
+    let our_tags = our_set_tags(ebpf);
     let mut prog_ids: Vec<u32> = Vec::new();
     for (name, prog) in ebpf.programs() {
         match prog.info() {
@@ -1166,7 +1176,12 @@ pub(crate) fn register_own_objects(
     let own_maps: HashSet<u32> = map_ids.iter().copied().collect();
     let own_progs: HashSet<u32> = prog_ids.iter().copied().collect();
     let walk = pin_root.map(pinned_objects).unwrap_or_default();
-    let pins = split_pins(&walk, &own_maps, &own_progs);
+    let vouch = SetVouch {
+        root: pin_root,
+        ours: our_tags,
+        facts: &pin_facts,
+    };
+    let pins = split_pins(&walk, &own_maps, &own_progs, &vouch);
     let link_ids = own_links_of(held_objects(), &pins, &own_progs);
     for id in &link_ids {
         own.insert(&own_key(KIND_LINK, *id), &KIND_LINK, 0)
@@ -1205,11 +1220,13 @@ pub(crate) fn register_own_objects(
     // (`foreign_pin`), never registered or removed.
     let PinSplit {
         names: pin_names,
-        foreign,
+        mut foreign,
         predecessor,
         previous,
+        misnamed,
         ..
     } = pins;
+    set_aside(&mut foreign, &misnamed);
     let mut pin_names = pin_names;
     // lot 2.4b: the link pins of the set pinned by name, from the census on
     // — some attach after it (the FIM observers, the exploit guard, the
@@ -1342,6 +1359,111 @@ pub(crate) fn register_own_objects(
         pin_names: pin_names.len(),
         enforce,
     })
+}
+
+/// Lot 2.4b (fix round, F1): load this start's program of each name of the
+/// set pinned by name that has a pin in `root` and is not loaded yet
+/// (`antitamper_bpf::load_set_program`: on its listed hook, not attached),
+/// so its tag can vouch for a previous start's pair. Not loaded, that pair
+/// stays foreign (said).
+fn preload_vouching_programs(ebpf: &mut Ebpf, root: &Path) {
+    let mut btf: Option<Btf> = None;
+    for program in antitamper_bpf::SET_PINNED_BY_NAME {
+        let (prog_path, link_path) = antitamper_bpf::lsm_pin_paths(root, program);
+        let pinned = [&prog_path, &link_path]
+            .iter()
+            .any(|p| antitamper_bpf::kernel_roots::symlink_metadata(p).is_ok());
+        if !pinned || ebpf.program(program).is_some_and(|p| p.fd().is_ok()) {
+            continue;
+        }
+        if btf.is_none() {
+            match antitamper_bpf::kernel_roots::vmlinux_btf() {
+                Ok(b) => btf = Some(b),
+                Err(e) => {
+                    warn!(
+                        error = %e,
+                        "BPF self-defence: no BTF to load the set's programs that vouch for a \
+                         previous start's pins — those pins stay foreign"
+                    );
+                    return;
+                }
+            }
+        }
+        let Some(btf) = btf.as_ref() else {
+            return;
+        };
+        if let Err(e) = antitamper_bpf::load_set_program(ebpf, program, btf) {
+            warn!(
+                program,
+                error = format!("{e:#}"),
+                "BPF self-defence: this start's program not loaded to vouch for a previous \
+                 start's pins of it — they stay foreign"
+            );
+        }
+    }
+}
+
+/// Lot 2.4b (fix round, F1): the kernel tag of each program of the set
+/// pinned by name this start loaded (an LSM program), by name.
+fn our_set_tags(ebpf: &Ebpf) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for program in antitamper_bpf::SET_PINNED_BY_NAME {
+        let Some(fd) = ebpf.program(program).and_then(|p| p.fd().ok()) else {
+            continue;
+        };
+        let Some(f) = fd_facts(fd.as_fd().as_raw_fd()) else {
+            continue;
+        };
+        if let (Some(common::bpf_prog_class::PROG_TYPE_LSM), Some(tag)) = (f.prog_type, f.prog_tag)
+        {
+            out.insert(program.to_string(), tag);
+        }
+    }
+    out
+}
+
+/// Lot 2.4b (fix round, F1): each pin of [`PinSplit::misnamed`] renamed
+/// aside in its directory (`foreign-<name>`, `.<n>` when taken) — still
+/// pinned, its program still attached, never unpinned by this start — so
+/// the set's name is free for this start's own pin. Its foreign description
+/// rewritten, the new path first (the signed `foreign_pin` and the WARN
+/// name it).
+fn set_aside(foreign: &mut [String], misnamed: &[(usize, PathBuf)]) {
+    for (i, path) in misnamed {
+        let Some(entry) = foreign.get_mut(*i) else {
+            continue;
+        };
+        let why = entry
+            .strip_prefix(&format!("{}: ", path.display()))
+            .unwrap_or(entry.as_str())
+            .to_string();
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+        else {
+            continue;
+        };
+        let target = (0..64u32)
+            .map(|n| match n {
+                0 => dir.join(format!("foreign-{name}")),
+                n => dir.join(format!("foreign-{name}.{n}")),
+            })
+            .find(|t| antitamper_bpf::kernel_roots::symlink_metadata(t).is_err());
+        let moved = target
+            .ok_or_else(|| "no free name".to_string())
+            .and_then(|t| std::fs::rename(path, &t).map(|()| t).map_err(|e| e.to_string()));
+        *entry = match moved {
+            Ok(t) => format!(
+                "{}: {why} — it held the set's pin name {} and was moved aside (still pinned, \
+                 not removed)",
+                t.display(),
+                path.display()
+            ),
+            Err(e) => format!(
+                "{}: {why} — it holds the set's pin name and was not moved aside ({e}): this \
+                 start's attach of that program replaces it",
+                path.display()
+            ),
+        };
+    }
 }
 
 /// Lot 2.4b (part 9): the `OWN_BPF_IDS` entries (kind, id) of a previous
@@ -2042,37 +2164,138 @@ struct PinSplit {
     /// refused), never expected by the link self-check (they go during the
     /// start).
     previous_objs: Vec<BpfObj>,
+    /// Fix round (F1): a pin of one of the set's names in the start's own
+    /// root that no previous start's pair vouches for ([`SetVouch`]) — its
+    /// index in `foreign` and its path: moved aside under another name by
+    /// the census ([`set_aside`]), never unpinned by this start's attach or
+    /// retirement.
+    misnamed: Vec<(usize, PathBuf)>,
+}
+
+/// Lot 2.4b (fix round, F1): what the census reads of a pinned program or
+/// link (`/proc/self/fdinfo` of its `OBJ_GET`) to vouch for a previous
+/// start's pin pair.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct PinFacts {
+    pub prog_type: Option<u32>,
+    pub prog_tag: Option<String>,
+    pub link_type: Option<String>,
+    pub attach_type: Option<u32>,
+}
+
+/// `BPF_LSM_MAC` (include/uapi/linux/bpf.h): an LSM program's attach type
+/// on a hook (a tracing link).
+const BPF_LSM_MAC: u32 = 27;
+
+/// The fields [`PinFacts`] keeps of a BPF object's fdinfo.
+fn parse_pin_facts(text: &str) -> PinFacts {
+    let mut f = PinFacts::default();
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let v = v.trim();
+        match k.trim() {
+            "prog_type" => f.prog_type = v.parse().ok(),
+            "prog_tag" => f.prog_tag = Some(v.to_string()),
+            "link_type" => f.link_type = Some(v.to_string()),
+            "attach_type" => f.attach_type = v.parse().ok(),
+            _ => {}
+        }
+    }
+    f
+}
+
+/// The [`PinFacts`] of the object pinned at `path`.
+fn pin_facts(path: &Path) -> Option<PinFacts> {
+    let fd = obj_get_fd(path)?;
+    fd_facts(fd.as_raw_fd())
+}
+
+/// The [`PinFacts`] of the BPF object `fd` holds.
+fn fd_facts(fd: i32) -> Option<PinFacts> {
+    antitamper_bpf::kernel_roots::read_to_string(format!("/proc/self/fdinfo/{fd}"))
+        .ok()
+        .map(|t| parse_pin_facts(&t))
+}
+
+/// Lot 2.4b (fix round, F1): what vouches for a previous start's pin pair of
+/// the set pinned by name. A consistent pair alone proved nothing: a root
+/// outside any window planted `link_<p>` + `prog_<p>` (any program type, in
+/// any `<root>*` directory) and the census registered them as the agent's
+/// own, at every start.
+pub(crate) struct SetVouch<'a> {
+    /// The start's own pin root: a pair anywhere else — a directory beside
+    /// it, a leftover `-handover` (an upgrade's predecessor goes through its
+    /// signed manifest only) — is never a previous start's.
+    pub root: Option<&'a Path>,
+    /// This start's own program of each name of the set it loaded, by its
+    /// kernel tag (`prog_tag`): a restart runs the same build on the same
+    /// kernel, its program the same tag.
+    pub ours: std::collections::BTreeMap<String, String>,
+    /// The facts of the object pinned at a path ([`pin_facts`]).
+    pub facts: &'a dyn Fn(&Path) -> Option<PinFacts>,
+}
+
+impl SetVouch<'_> {
+    /// Nothing vouched for: no pin is a previous start's.
+    pub fn none() -> SetVouch<'static> {
+        SetVouch {
+            root: None,
+            ours: Default::default(),
+            facts: &|_| None,
+        }
+    }
 }
 
 /// Lot 2.4b: whether `p` is one of a previous start's pin pair of a program
 /// of the set pinned by name (`antitamper_bpf::SET_PINNED_BY_NAME`): its
 /// name is `link_<program>` or `prog_<program>`, and its object and its
 /// sibling's are that pair — the link runs the program the `prog_` pin
-/// holds. Anything else of that name (a planted pin, one alone, a link of
-/// another program) stays foreign.
-fn previous_set_pair(walk: &PinWalk, p: &Pinned) -> bool {
+/// holds. Fix round (F1): only in the start's own pin root, only an LSM
+/// program whose tag is this start's program of that name, behind a tracing
+/// link of the LSM attach type running it ([`SetVouch`]). Anything else of
+/// that name (a planted pin, one alone, a link of another program, another
+/// program's code, another directory) stays foreign.
+fn previous_set_pair(walk: &PinWalk, p: &Pinned, set: &SetVouch) -> bool {
     let (Some(dir), Some(name)) = (p.path.parent(), p.path.file_name().and_then(|n| n.to_str()))
     else {
         return false;
     };
+    if set.root != Some(dir) {
+        return false;
+    }
     let Some(program) = antitamper_bpf::previous_set_pin(name) else {
         return false;
     };
-    let obj_at = |n: String| {
-        let path = dir.join(n);
+    let Some(tag) = set.ours.get(program) else {
+        return false;
+    };
+    let obj_at = |n: &Path| {
         walk.entries
             .iter()
-            .find(|e| e.path == path)
+            .find(|e| e.path == n)
             .and_then(|e| e.obj.as_ref().ok())
     };
-    let (link, prog) = (
-        obj_at(format!("link_{program}")),
-        obj_at(format!("prog_{program}")),
+    let (link_path, prog_path) = (
+        dir.join(format!("link_{program}")),
+        dir.join(format!("prog_{program}")),
     );
-    matches!(
-        (link, prog),
+    let consistent = matches!(
+        (obj_at(&link_path), obj_at(&prog_path)),
         (Some(BpfObj::Link(_, runs)), Some(BpfObj::Prog(id))) if *runs != 0 && runs == id
-    )
+    );
+    if !consistent {
+        return false;
+    }
+    let (Some(link), Some(prog)) = ((set.facts)(&link_path), (set.facts)(&prog_path)) else {
+        return false;
+    };
+    prog.prog_type == Some(common::bpf_prog_class::PROG_TYPE_LSM)
+        && prog.prog_tag.as_ref() == Some(tag)
+        && link.link_type.as_deref() == Some("tracing")
+        && link.attach_type == Some(BPF_LSM_MAC)
+        && link.prog_tag.as_ref() == Some(tag)
 }
 
 impl PinSplit {
@@ -2121,7 +2344,12 @@ fn pinned_owner(
 /// can read is registered, a long one by what the window holds of it), and
 /// every entry that is not the agent's. A walk cut short says so among the
 /// foreign.
-fn split_pins(walk: &PinWalk, maps: &HashSet<u32>, progs: &HashSet<u32>) -> PinSplit {
+fn split_pins(
+    walk: &PinWalk,
+    maps: &HashSet<u32>,
+    progs: &HashSet<u32>,
+    set: &SetVouch,
+) -> PinSplit {
     let mut out = PinSplit::default();
     for p in &walk.entries {
         if let Err(why) = pinned_owner(&p.obj, maps, progs) {
@@ -2132,14 +2360,28 @@ fn split_pins(walk: &PinWalk, maps: &HashSet<u32>, progs: &HashSet<u32>) -> PinS
                 out.predecessor += 1;
                 continue;
             }
-            if previous_set_pair(walk, p) {
+            if previous_set_pair(walk, p, set) {
                 out.previous += 1;
                 if let Ok(o) = &p.obj {
                     out.previous_objs.push(*o);
                 }
                 continue;
             }
+            // fix round (F1): one of the set's pin names in the start's own
+            // root, not vouched for — moved aside by the census (still
+            // pinned, signed), so this start's attach or retirement never
+            // unpins it in silence
+            let in_root = set.root.is_some() && p.path.parent() == set.root;
+            let set_name = p
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(antitamper_bpf::previous_set_pin)
+                .is_some();
             out.foreign.push(format!("{}: {why}", p.path.display()));
+            if in_root && set_name {
+                out.misnamed.push((out.foreign.len() - 1, p.path.clone()));
+            }
             continue;
         }
         let Ok(BpfObj::Link(id, _)) = p.obj else {
@@ -3483,7 +3725,7 @@ mod tests {
         for i in 0..70 {
             std::fs::write(root.join(format!("link_planted_{i}")), "").unwrap();
         }
-        let pins = split_pins(&pinned_objects(&root), &maps, &own);
+        let pins = split_pins(&pinned_objects(&root), &maps, &own, &SetVouch::none());
         assert!(pins.links.is_empty(), "no planted entry is registered");
         assert!(pins.names.is_empty(), "no planted name is registered");
         assert_eq!(pins.foreign.len(), 72, "{:?}", pins.foreign);
@@ -3495,7 +3737,7 @@ mod tests {
         assert!(pins.foreign.iter().any(|f| f.contains("prog_task_kill")));
         assert!(!pins.foreign.iter().any(|f| f.contains("link_dir")));
         assert!(
-            split_pins(&PinWalk::default(), &maps, &own)
+            split_pins(&PinWalk::default(), &maps, &own, &SetVouch::none())
                 .foreign
                 .is_empty()
         );
@@ -3643,7 +3885,7 @@ mod tests {
         );
         let progs: HashSet<u32> = [100, 300, 400].into_iter().chain(200..207).collect();
         let maps: HashSet<u32> = [5, 6].into_iter().collect();
-        let pins = split_pins(&walk, &maps, &progs);
+        let pins = split_pins(&walk, &maps, &progs, &SetVouch::none());
         let mut links: Vec<u32> = pins.links.iter().map(|(id, _)| *id).collect();
         links.sort_unstable();
         let mut want: Vec<u32> = vec![10, 30, 40, 50];
@@ -3722,8 +3964,138 @@ mod tests {
         let walk = walk_pins(&own_pin_dirs(&root), &open);
         assert!(walk.truncated);
         assert_eq!(walk.entries.len(), PIN_WALK_MAX);
-        let pins = split_pins(&walk, &HashSet::new(), &HashSet::new());
+        let pins = split_pins(&walk, &HashSet::new(), &HashSet::new(), &SetVouch::none());
         assert!(pins.foreign.last().unwrap().contains("the rest not judged"));
+    }
+
+    /// This start's tag of each program of the set (the fix round's tests).
+    fn ours_by_tag() -> std::collections::BTreeMap<String, String> {
+        antitamper_bpf::SET_PINNED_BY_NAME
+            .iter()
+            .map(|p| (p.to_string(), "00000000000000aa".to_string()))
+            .collect()
+    }
+
+    /// A previous start's pins as the kernel prints them: an LSM program of
+    /// this start's tag, a tracing link of the LSM attach type running it.
+    fn lsm_facts(p: &Path) -> Option<PinFacts> {
+        let name = p.file_name()?.to_str()?;
+        let text = if name.starts_with("link_") {
+            "link_type:\ttracing\nlink_id:\t1\nprog_tag:\t00000000000000aa\nprog_id:\t10\nattach_type:\t27\n"
+        } else {
+            "prog_type:\t29\nprog_jited:\t1\nprog_tag:\t00000000000000aa\nprog_id:\t10\n"
+        };
+        Some(parse_pin_facts(text))
+    }
+
+    /// Named test (lot 2.4b fix round, F1; the review's probe of #662): a
+    /// pin pair of a name of the set planted beside the pin root
+    /// (`northnarrow-zz`) or in a leftover `-handover` — consistent, even of
+    /// this start's code — is foreign: never a previous start's, never
+    /// registered as the agent's own. Failed before the fix (the probe:
+    /// `previous == 2`, its ids registered).
+    #[test]
+    fn a_set_pin_pair_beside_the_pin_root_is_foreign() {
+        let bpffs = tempfile::tempdir().unwrap();
+        let root = bpffs.path().join("northnarrow");
+        std::fs::create_dir_all(&root).unwrap();
+        for d in ["northnarrow-zz", "northnarrow-handover"] {
+            let planted = bpffs.path().join(d);
+            std::fs::create_dir_all(&planted).unwrap();
+            for n in ["link_socket_connect_deny", "prog_socket_connect_deny"] {
+                std::fs::write(planted.join(n), "").unwrap();
+            }
+        }
+        let open = |p: &Path| {
+            Ok(match p.file_name().unwrap().to_str().unwrap() {
+                "link_socket_connect_deny" => BpfObj::Link(901, 900),
+                _ => BpfObj::Prog(900),
+            })
+        };
+        let walk = walk_pins(&own_pin_dirs(&root), &open);
+        let vouch = SetVouch {
+            root: Some(&root),
+            ours: ours_by_tag(),
+            facts: &lsm_facts,
+        };
+        let pins = split_pins(&walk, &HashSet::new(), &HashSet::new(), &vouch);
+        assert_eq!(pins.previous, 0, "{:?}", pins.foreign);
+        assert!(previous_own_ids(&pins.previous_objs).is_empty());
+        assert_eq!(pins.foreign.len(), 4, "{:?}", pins.foreign);
+        assert!(pins.misnamed.is_empty(), "not in the root: left where it is");
+    }
+
+    /// Named test (lot 2.4b fix round, F1): in the pin root itself, a pair
+    /// of one of the set's names is a previous start's only when its
+    /// program is this start's code (tag) of the LSM type behind an LSM
+    /// tracing link; any other (another tag, another program type, another
+    /// link type or attach type, no tag of this start's) is foreign, moved
+    /// aside under another name — still pinned, signed — never registered.
+    #[test]
+    fn a_set_pin_pair_in_the_root_must_be_this_start_s_code() {
+        let facts_with = |prog: &'static str, link: &'static str| {
+            move |p: &Path| -> Option<PinFacts> {
+                let n = p.file_name()?.to_str()?;
+                Some(parse_pin_facts(if n.starts_with("link_") { link } else { prog }))
+            }
+        };
+        let good_prog = "prog_type:\t29\nprog_tag:\t00000000000000aa\n";
+        let good_link = "link_type:\ttracing\nprog_tag:\t00000000000000aa\nattach_type:\t27\n";
+        let cases: [(&str, &str, &str, bool); 6] = [
+            ("this start's", good_prog, good_link, true),
+            ("another tag", "prog_type:\t29\nprog_tag:\t00000000000000bb\n", "link_type:\ttracing\nprog_tag:\t00000000000000bb\nattach_type:\t27\n", false),
+            ("cgroup_skb", "prog_type:\t8\nprog_tag:\t00000000000000aa\n", good_link, false),
+            ("not tracing", good_prog, "link_type:\tcgroup\nprog_tag:\t00000000000000aa\nattach_type:\t27\n", false),
+            ("lsm cgroup", good_prog, "link_type:\ttracing\nprog_tag:\t00000000000000aa\nattach_type:\t43\n", false),
+            ("no attach type", good_prog, "link_type:\ttracing\nprog_tag:\t00000000000000aa\n", false),
+        ];
+        for (label, prog, link, ours) in cases {
+            let bpffs = tempfile::tempdir().unwrap();
+            let root = bpffs.path().join("northnarrow");
+            std::fs::create_dir_all(&root).unwrap();
+            for n in ["link_socket_connect_deny", "prog_socket_connect_deny"] {
+                std::fs::write(root.join(n), "").unwrap();
+            }
+            let open = |p: &Path| {
+                Ok(match p.file_name().unwrap().to_str().unwrap() {
+                    "link_socket_connect_deny" => BpfObj::Link(901, 900),
+                    _ => BpfObj::Prog(900),
+                })
+            };
+            let walk = walk_pins(&own_pin_dirs(&root), &open);
+            let facts = facts_with(prog, link);
+            let vouch = SetVouch {
+                root: Some(&root),
+                ours: ours_by_tag(),
+                facts: &facts,
+            };
+            let pins = split_pins(&walk, &HashSet::new(), &HashSet::new(), &vouch);
+            let want = if ours { 2 } else { 0 };
+            assert_eq!(pins.previous, want, "{label}: {:?}", pins.foreign);
+            assert_eq!(pins.misnamed.len(), 2 - want, "{label}");
+            if ours {
+                // no tag of this start's for it: not vouched for either
+                let none = SetVouch {
+                    root: Some(&root),
+                    ours: Default::default(),
+                    facts: &facts,
+                };
+                let pins = split_pins(&walk, &HashSet::new(), &HashSet::new(), &none);
+                assert_eq!(pins.previous, 0, "{label}: no tag of this start's");
+                continue;
+            }
+            let mut foreign = pins.foreign.clone();
+            set_aside(&mut foreign, &pins.misnamed);
+            for f in &foreign {
+                assert!(
+                    f.starts_with(&root.join("foreign-").display().to_string())
+                        && f.contains("moved aside (still pinned, not removed)"),
+                    "{label}: {f}"
+                );
+            }
+            assert!(!root.join("link_socket_connect_deny").exists(), "{label}");
+            assert!(root.join("foreign-link_socket_connect_deny").exists(), "{label}");
+        }
     }
 
     /// Named test (lot 2.4b, the unpinned links): a previous start's pin
@@ -3765,7 +4137,14 @@ mod tests {
             })
         };
         let walk = walk_pins(&own_pin_dirs(&root), &open);
-        let pins = split_pins(&walk, &HashSet::new(), &HashSet::new());
+        // fix round (F1): in the start's own root, this start's program of
+        // that name by tag, an LSM program behind an LSM tracing link
+        let vouch = SetVouch {
+            root: Some(&root),
+            ours: ours_by_tag(),
+            facts: &lsm_facts,
+        };
+        let pins = split_pins(&walk, &HashSet::new(), &HashSet::new(), &vouch);
         assert_eq!(pins.previous, 2, "{:?}", pins.foreign);
         // part 9: that start's program and link, the agent's own until this
         // start replaces or retires them
@@ -3817,10 +4196,10 @@ mod tests {
         std::fs::write(&planted, "").unwrap();
         let open = |_: &Path| Ok(BpfObj::Link(70, 700));
         let walk = walk_pins(&own_pin_dirs(&root), &open);
-        let pins = split_pins(&walk, &HashSet::new(), &HashSet::new());
+        let pins = split_pins(&walk, &HashSet::new(), &HashSet::new(), &SetVouch::none());
         assert_eq!(pins.foreign.len(), 2, "{:?}", pins.foreign);
         super::super::handover::note_adopted(std::slice::from_ref(&adopted));
-        let pins = split_pins(&walk, &HashSet::new(), &HashSet::new());
+        let pins = split_pins(&walk, &HashSet::new(), &HashSet::new(), &SetVouch::none());
         super::super::handover::forget_adopted();
         assert_eq!(pins.predecessor, 1);
         assert_eq!(pins.foreign.len(), 1, "{:?}", pins.foreign);

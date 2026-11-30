@@ -830,6 +830,64 @@ pub const SET_PINNED_BY_NAME: [&str; 21] = [
     "socket_connect_deny",
 ];
 
+/// Lot 2.4b (fix round, F1): the hook each program of
+/// [`SET_PINNED_BY_NAME`] attaches on, in the same order. [`attach_set_lsm`]
+/// refuses any other, and the census loads a program of the set it has not
+/// loaded yet on this hook ([`load_set_program`]) to compare a previous
+/// start's pinned program with this start's by tag.
+pub const SET_HOOKS: [(&str, &str); 21] = [
+    ("exec_check_lsm", "bprm_check_security"),
+    ("execq_exec_failed", "file_free_security"),
+    ("exec_env_lsm", "bprm_check_security"),
+    ("execmap_check", "mmap_file"),
+    ("kernel_read_guard", "locked_down"),
+    ("epg_lite_capable", "capable"),
+    ("epg_lite_exec", "bprm_check_security"),
+    ("epg_lite_file_open", "file_open"),
+    ("fim_setattr_observe", "inode_setattr"),
+    ("fim_create_observe", "inode_create"),
+    ("fim_unlink_observe", "inode_unlink"),
+    ("fim_rename_observe", "inode_rename"),
+    ("fim_link_observe", "inode_link"),
+    ("fim_file_open_observe", "file_open"),
+    ("fim_file_open_sensor", "file_open"),
+    ("fim_write_intent_observe", "file_permission"),
+    ("fim_close_emit_observe", "file_free_security"),
+    ("open_sensor_rmdir", "inode_rmdir"),
+    ("fim_file_cap_observe", "inode_post_setxattr"),
+    ("nn_task_free", "task_free"),
+    ("socket_connect_deny", "socket_connect"),
+];
+
+/// Lot 2.4b (fix round, F1): the hook of `program` in [`SET_HOOKS`].
+pub fn set_hook(program: &str) -> Option<&'static str> {
+    SET_HOOKS
+        .iter()
+        .find(|(p, _)| *p == program)
+        .map(|(_, h)| *h)
+}
+
+/// Lot 2.4b (fix round, F1): load — not attach — this start's `program` of
+/// the set pinned by name on its hook ([`SET_HOOKS`]), so its kernel tag can
+/// be read before the program is attached: the census takes a previous
+/// start's pinned program for that start's only when its tag is this
+/// start's program's. A program loaded already is left as it is;
+/// [`attach_set_lsm`] attaches this load later (no second load).
+pub fn load_set_program(ebpf: &mut Ebpf, program: &str, btf: &Btf) -> Result<()> {
+    let hook = set_hook(program)
+        .ok_or_else(|| anyhow!("{program} is not one of the set's programs pinned by name"))?;
+    let prog: &mut Lsm = ebpf
+        .program_mut(program)
+        .ok_or_else(|| anyhow!("program {program} missing from eBPF object"))?
+        .try_into()
+        .with_context(|| format!("program {program} is not an LSM program"))?;
+    if prog.fd().is_err() {
+        prog.load(hook, btf)
+            .with_context(|| format!("verifier rejected LSM program `{program}`"))?;
+    }
+    Ok(())
+}
+
 /// Lot 2.4b: the pin root the agent's start pins its set in, set once by
 /// the start ([`pin_set_in`]) — not set, [`attach_set_lsm`] attaches for
 /// the process's life (a test, a tool, a host without bpffs).
@@ -862,6 +920,11 @@ pub fn attach_set_lsm(
 ) -> Result<()> {
     if !SET_PINNED_BY_NAME.contains(&program_name) {
         anyhow::bail!("{program_name} is not one of the set's programs pinned by name");
+    }
+    // fix round (F1): on its listed hook only — the census may have loaded
+    // it there already
+    if set_hook(program_name) != Some(hook_name) {
+        anyhow::bail!("{program_name} attaches on {:?}, not {hook_name}", set_hook(program_name));
     }
     let Some(root) = set_root() else {
         return attach_transient(ebpf, program_name, hook_name, btf);
@@ -1720,6 +1783,21 @@ mod tests {
         // PID 0 is the kernel's swapper, not exposed via /proc.
         let res = read_proc_comm(0);
         assert!(res.is_none(), "expected None for PID 0, got {res:?}");
+    }
+
+    /// Named test (lot 2.4b fix round, F1): every program of the set pinned
+    /// by name has its hook, in the same order, and the attach refuses any
+    /// other hook (the census may have loaded the program on its listed one).
+    #[test]
+    fn every_program_of_the_set_has_its_one_hook() {
+        let names: Vec<&str> = SET_HOOKS.iter().map(|(p, _)| *p).collect();
+        assert_eq!(names, SET_PINNED_BY_NAME.to_vec());
+        assert_eq!(set_hook("socket_connect_deny"), Some("socket_connect"));
+        assert_eq!(set_hook("planted"), None);
+        let src = include_str!("lib.rs");
+        let body = &src[src.find("pub fn attach_set_lsm(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("if set_hook(program_name) != Some(hook_name) {"));
     }
 
     #[test]
