@@ -1040,13 +1040,14 @@ fn judge_file_with(
         Config::Absent => return Vec::new(),
         Config::Text(t) => t,
         Config::Unjudgeable(why) => {
+            let kind = unjudgeable_kind(&why);
             return vec![Harm {
                 path: path.to_path_buf(),
                 directive: String::new(),
                 value: String::new(),
-                kind: unjudgeable_kind(&why),
                 why,
                 reach,
+                kind,
             }];
         }
     };
@@ -1324,13 +1325,14 @@ pub fn manager_harms(root: &Path, host: &HostLimits) -> Vec<Harm> {
             Config::Absent => continue,
             Config::Text(t) => t,
             Config::Unjudgeable(why) => {
+                let kind = unjudgeable_kind(&why);
                 out.push(Harm {
                     path: shown,
                     directive: String::new(),
                     value: String::new(),
-                    kind: unjudgeable_kind(&why),
                     why: format!("PID 1's configuration: {why}"),
                     reach: Reach::Services,
+                    kind,
                 });
                 continue;
             }
