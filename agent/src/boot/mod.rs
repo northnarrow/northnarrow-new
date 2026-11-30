@@ -720,6 +720,12 @@ async fn run(
         &workers,
         export.clone(),
     )?;
+    // Lot 2.4b: the agent's key, for the handover manifest an upgrade's
+    // controlled stop signs (`anti_tamper::handover`; a trait object that
+    // only signs, R14c).
+    if let Ok(s) = signing_key.dyn_signer() {
+        northnarrow_agent::anti_tamper::handover::install_signer(s);
+    }
     // R12c-2 (lab PR 270): the signed heartbeat, once the agent is armed —
     // its `start` beat first, then one every interval; the stop writes its
     // `stop` beat.

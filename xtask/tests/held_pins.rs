@@ -158,3 +158,69 @@ fn the_purge_releases_before_the_unlink() {
     let pin_fd = &held[held.find("pub fn pin_fd(").unwrap()..];
     assert!(pin_fd.find("obj_pin(fd, path)").unwrap() < pin_fd.find("Holder::Own(own)").unwrap());
 }
+
+/// Lot 2.4b (the hardened handover's requirement 5): the proof that frees
+/// the predecessor's set is made by the deny self-test only — no other
+/// product file calls `Verified::from_selftest`, `Verified` has no other
+/// constructor (no `Default`, no `Clone`, no public field), and
+/// `release_predecessor` uses the proof it takes (no `let _ = verified`).
+#[test]
+fn only_the_deny_self_test_makes_the_handover_s_proof() {
+    const MAKER: &str = "agent/src/boot/deny_selftest.rs";
+    let root = repo_root();
+    let callers = |files: &[(String, String)]| -> Vec<String> {
+        files
+            .iter()
+            .filter(|(rel, _)| rel != HELD && rel != MAKER)
+            .filter(|(_, code)| {
+                let c: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+                c.contains("Verified::from_selftest(") || c.contains("Verified{programs")
+            })
+            .map(|(rel, _)| rel.clone())
+            .collect()
+    };
+    let files: Vec<(String, String)> = product_code(&root)
+        .into_iter()
+        .map(|(rel, code)| (rel, strip_comments(&code)))
+        .collect();
+    let bad = callers(&files);
+    assert!(
+        bad.is_empty(),
+        "the handover's proof made outside the deny self-test: {bad:?}"
+    );
+    // the rule fails on a planted maker
+    let planted = vec![(
+        "agent/src/boot/attach.rs".to_string(),
+        "let v = held::Verified::from_selftest(\n 1, &[], true, true);".to_string(),
+    )];
+    assert_eq!(callers(&planted), ["agent/src/boot/attach.rs"]);
+
+    let held = strip_comments(&std::fs::read_to_string(root.join(HELD)).unwrap());
+    let at = held.find("pub struct Verified {").expect("Verified");
+    let decl = &held[held[..at].rfind("#[derive(").expect("its derive")..at];
+    assert!(
+        !decl.contains("Default") && !decl.contains("Clone"),
+        "Verified may be made or copied otherwise: {decl}"
+    );
+    let body = &held[at..at + matching_brace(&held[at..])];
+    let fields = &body[body.find('{').unwrap()..];
+    assert!(
+        !fields.contains("pub "),
+        "a public field of Verified: {body}"
+    );
+    let ctor_at = held.find("impl Verified {").expect("impl Verified");
+    let ctors = &held[ctor_at..ctor_at + matching_brace(&held[ctor_at..])];
+    assert_eq!(
+        ctors
+            .matches("-> std::result::Result<Verified, String>")
+            .count(),
+        1,
+        "one constructor only"
+    );
+    let rel_at = held
+        .find("pub fn release_predecessor(")
+        .expect("release_predecessor");
+    let release = &held[rel_at..rel_at + matching_brace(&held[rel_at..])];
+    assert!(!release.contains("let _ = verified"), "the proof unused");
+    assert!(release.contains("verified.programs()"), "the proof unused");
+}

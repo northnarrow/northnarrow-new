@@ -487,7 +487,8 @@ fn object_at(path: &Path) -> Result<(ObjKind, u32, OwnedFd)> {
     let fd = obj_get(path)?;
     let text = crate::kernel_roots::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))
         .context("reading its fdinfo")?;
-    let (kind, id) = parse_object(&text).ok_or_else(|| anyhow!("its fdinfo names no BPF object"))?;
+    let (kind, id) =
+        parse_object(&text).ok_or_else(|| anyhow!("its fdinfo names no BPF object"))?;
     Ok((kind, id, fd))
 }
 
@@ -498,7 +499,8 @@ fn object_at(path: &Path) -> Result<(ObjKind, u32, OwnedFd)> {
 pub fn inventory(root: &Path) -> Result<Vec<PinEntry>> {
     let mut out = Vec::new();
     for rel in pin_files(root)? {
-        let (kind, id, _) = object_at(&root.join(&rel)).with_context(|| format!("{}", rel.display()))?;
+        let (kind, id, _) =
+            object_at(&root.join(&rel)).with_context(|| format!("{}", rel.display()))?;
         out.push(PinEntry { rel, kind, id });
     }
     Ok(out)
@@ -657,7 +659,11 @@ pub fn match_manifest(
     let missing = listed
         .iter()
         .filter(|e| !adopted.contains(&e.rel))
-        .filter(|e| !foreign.iter().any(|f| f.starts_with(&format!("{}:", e.rel.display()))))
+        .filter(|e| {
+            !foreign
+                .iter()
+                .any(|f| f.starts_with(&format!("{}:", e.rel.display())))
+        })
         .map(|e| e.rel.display().to_string())
         .collect();
     (adopted, foreign, missing)
@@ -736,7 +742,8 @@ pub fn release_predecessor(p: Predecessor, verified: Verified) -> Released {
             }
         }
     }
-    out.left.extend(p.foreign.iter().map(|f| format!("foreign, left: {f}")));
+    out.left
+        .extend(p.foreign.iter().map(|f| format!("foreign, left: {f}")));
     out
 }
 
@@ -1026,15 +1033,24 @@ mod tests {
             (PathBuf::from("PROTECTED_PIDS"), Ok((ObjKind::Map, 99))),
             // planted
             (PathBuf::from("link_planted"), Ok((ObjKind::Link, 77))),
-            (PathBuf::from("sub/link_x"), Err("BPF_OBJ_GET: EPERM".to_string())),
+            (
+                PathBuf::from("sub/link_x"),
+                Err("BPF_OBJ_GET: EPERM".to_string()),
+            ),
         ];
         let (adopted, foreign, missing) = match_manifest(found, &listed);
         assert_eq!(
             adopted,
-            [PathBuf::from("link_task_kill"), PathBuf::from("prog_task_kill")]
+            [
+                PathBuf::from("link_task_kill"),
+                PathBuf::from("prog_task_kill")
+            ]
         );
         assert_eq!(foreign.len(), 3, "{foreign:?}");
-        assert!(foreign[0].contains("holds map 99, the manifest names map 12"), "{foreign:?}");
+        assert!(
+            foreign[0].contains("holds map 99, the manifest names map 12"),
+            "{foreign:?}"
+        );
         assert!(foreign[1].contains("link_planted: link 77, not in the signed manifest"));
         assert!(foreign[2].contains("sub/link_x: BPF_OBJ_GET"));
         assert_eq!(missing, ["ring_FS_PROTECT_EVENTS"]);
@@ -1092,12 +1108,22 @@ mod tests {
         assert_eq!(p.foreign().len(), 5, "{:?}", p.foreign());
         let proof = || Verified::from_selftest(1, &[], true, true).unwrap();
         let r = release_predecessor(mk(Vec::new()), proof());
-        assert_eq!((r.verified_programs, r.links, r.programs, r.others), (1, 3, 1, 1));
+        assert_eq!(
+            (r.verified_programs, r.links, r.programs, r.others),
+            (1, 3, 1, 1)
+        );
         assert!(r.left.is_empty(), "{:?}", r.left);
         assert!(!dir.exists());
         // a foreign pin stays, named
         std::fs::create_dir_all(dir.join("sub")).unwrap();
-        for n in ["link_a", "link_b", "prog_a", "MAP", "sub/link_c", "link_planted"] {
+        for n in [
+            "link_a",
+            "link_b",
+            "prog_a",
+            "MAP",
+            "sub/link_c",
+            "link_planted",
+        ] {
             std::fs::write(dir.join(n), b"").unwrap();
         }
         let r = release_predecessor(mk(vec!["link_planted: link 77".to_string()]), proof());

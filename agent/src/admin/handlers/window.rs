@@ -80,6 +80,31 @@ pub(in crate::admin) fn dispatch_window_control(
         Ok(r) => r,
         Err(why) => return refused(ov, what, why),
     };
+    // Lot 2.4b (the handover's requirement 4): a stop with the upgrade's
+    // successors registered writes the signed manifest of this set first —
+    // no handover without it: the stop is refused, the installer fails
+    // before it switched anything.
+    let handover = if restart || nn_linux::anti_tamper::successor::staged().is_empty() {
+        None
+    } else {
+        let written = ov
+            .bpffs_root()
+            .ok_or_else(|| "no pin root: nothing to hand over".to_string())
+            .and_then(|root| {
+                nn_linux::anti_tamper::handover::write_for_stop(
+                    root,
+                    req.generation,
+                    Path::new(nn_linux::anti_tamper::handover::MANIFEST_PATH),
+                )
+            });
+        match written {
+            Ok(m) => Some(m),
+            Err(why) => {
+                ov.withdraw_controlled_stop();
+                return refused(ov, what, format!("the handover manifest: {why}"));
+            }
+        }
+    };
     if let Some((payload, sigs)) = proof {
         let written = ShutdownMarker::new(&payload, &sigs, std::process::id())
             .map_err(|e| format!("encoding the stand-down: {e:?}"))
@@ -102,6 +127,20 @@ pub(in crate::admin) fn dispatch_window_control(
     match shutdown_signal {
         Some(s) => s.fire(),
         None => warn!("controlled stop recorded but no shutdown signal wired (legacy serve path)"),
+    }
+    if let Some(m) = &handover {
+        ov.record_successors(
+            serde_json::json!({
+                "generation": req.generation,
+                "handover_manifest": nn_linux::anti_tamper::handover::MANIFEST_PATH,
+                "pins": m.pins.len(),
+                "stopped_boot_ns": m.stopped_boot_ns,
+            }),
+            format!(
+                "the handover manifest signed: {} pins of this set, the stop follows",
+                m.pins.len()
+            ),
+        );
     }
     let detail = if restart {
         "the agent restarts (the watchdog starts it again)"
@@ -193,9 +232,8 @@ pub(in crate::admin) fn dispatch_window_successor(
     };
     let mut gen_offset = 0;
     let staged = (|| -> std::result::Result<Vec<successor::Successor>, String> {
-        gen_offset = successor::generation_offset(
-            nn_linux::anti_tamper::btf_revalidate::resolved(),
-        )?;
+        gen_offset =
+            successor::generation_offset(nn_linux::anti_tamper::btf_revalidate::resolved())?;
         let (root_tgid, root_start, kind) = ov
             .tree_root()
             .ok_or_else(|| "no window per process tree is open".to_string())?;

@@ -80,7 +80,12 @@ impl Manifest {
                     p.rel
                 ));
             }
-            out.push_str(&format!("pin {} {} {}\n", p.kind.word(), p.id, p.rel.display()));
+            out.push_str(&format!(
+                "pin {} {} {}\n",
+                p.kind.word(),
+                p.id,
+                p.rel.display()
+            ));
         }
         Ok(out)
     }
@@ -106,7 +111,8 @@ impl Manifest {
             .strip_prefix("sig ")
             .ok_or("the manifest's last line is no signature")?;
         let raw = hex::decode(hex_sig).map_err(|e| format!("the manifest's signature: {e}"))?;
-        let sig = Signature::from_slice(&raw).map_err(|e| format!("the manifest's signature: {e}"))?;
+        let sig =
+            Signature::from_slice(&raw).map_err(|e| format!("the manifest's signature: {e}"))?;
         key.verify(body.as_bytes(), &sig)
             .map_err(|_| "the manifest's signature is not the agent key's".to_string())?;
         Self::parse(body)
@@ -132,12 +138,16 @@ impl Manifest {
         let mut pins = Vec::new();
         for l in lines {
             let mut w = l.splitn(4, ' ');
-            let (Some("pin"), Some(kind), Some(id), Some(rel)) = (w.next(), w.next(), w.next(), w.next())
+            let (Some("pin"), Some(kind), Some(id), Some(rel)) =
+                (w.next(), w.next(), w.next(), w.next())
             else {
                 return Err(format!("the manifest line {l:?}"));
             };
-            let kind = ObjKind::from_word(kind).ok_or_else(|| format!("the manifest line {l:?}"))?;
-            let id = id.parse::<u32>().map_err(|_| format!("the manifest line {l:?}"))?;
+            let kind =
+                ObjKind::from_word(kind).ok_or_else(|| format!("the manifest line {l:?}"))?;
+            let id = id
+                .parse::<u32>()
+                .map_err(|_| format!("the manifest line {l:?}"))?;
             let rel = PathBuf::from(rel);
             if !nameable(&rel) {
                 return Err(format!("the manifest line {l:?}"));
@@ -164,7 +174,8 @@ pub fn write_for_stop(root: &Path, generation: u64, path: &Path) -> Result<Manif
     let signer = SIGNER
         .get()
         .ok_or("the agent's key is not held by this start: no manifest can be signed")?;
-    let pins = antitamper_bpf::held::inventory(root).map_err(|e| format!("the pins of {}: {e:#}", root.display()))?;
+    let pins = antitamper_bpf::held::inventory(root)
+        .map_err(|e| format!("the pins of {}: {e:#}", root.display()))?;
     let m = Manifest {
         generation,
         stopped_boot_ns: super::trusted_installer::boottime_ns(),
@@ -183,14 +194,16 @@ pub fn write_for_stop(root: &Path, generation: u64, path: &Path) -> Result<Manif
 pub fn read_verified(path: &Path, key: &VerifyingKey) -> Result<Manifest, String> {
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
-    let mut f = antitamper_bpf::kernel_roots::open(path, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+    let mut f = antitamper_bpf::kernel_roots::open(
+        path,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    )
+    .map_err(|e| format!("{}: {e}", path.display()))?;
+    let m = f
+        .metadata()
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    let m = f.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
     if !m.file_type().is_file() || m.uid() != 0 || m.mode() & 0o077 != 0 {
-        return Err(format!(
-            "{} is not root's own regular file",
-            path.display()
-        ));
+        return Err(format!("{} is not root's own regular file", path.display()));
     }
     let mut text = String::new();
     (&mut f)
@@ -250,11 +263,18 @@ mod tests {
         let mut sorted = m.clone();
         sorted.pins.sort();
         assert_eq!(got, sorted);
-        assert!(text.starts_with("northnarrow-handover 1\ngeneration 42\n"), "{text}");
+        assert!(
+            text.starts_with("northnarrow-handover 1\ngeneration 42\n"),
+            "{text}"
+        );
 
         let e = Manifest::verify(&text, &other.verifying_key()).unwrap_err();
         assert!(e.contains("not the agent key's"), "{e}");
-        let planted = text.replacen("pin link 7 link_task_kill\n", "pin link 7 link_task_kill\npin link 77 link_planted\n", 1);
+        let planted = text.replacen(
+            "pin link 7 link_task_kill\n",
+            "pin link 7 link_task_kill\npin link 77 link_planted\n",
+            1,
+        );
         assert!(Manifest::verify(&planted, &key.verifying_key()).is_err());
         let moved = text.replacen("pin map 12 ", "pin map 13 ", 1);
         assert!(Manifest::verify(&moved, &key.verifying_key()).is_err());
@@ -267,7 +287,12 @@ mod tests {
             kind: ObjKind::Link,
             id: 3,
         });
-        assert!(climbs.signed_with(&key).unwrap_err().contains("cannot be named"));
+        assert!(
+            climbs
+                .signed_with(&key)
+                .unwrap_err()
+                .contains("cannot be named")
+        );
         let mut spaced = m.clone();
         spaced.pins[0].rel = PathBuf::from("link a");
         assert!(spaced.signed_with(&key).is_err());
@@ -275,7 +300,11 @@ mod tests {
         let mut empty = m.clone();
         empty.pins.clear();
         let t = empty.signed_with(&key).unwrap();
-        assert!(Manifest::verify(&t, &key.verifying_key()).unwrap_err().contains("no pin"));
+        assert!(
+            Manifest::verify(&t, &key.verifying_key())
+                .unwrap_err()
+                .contains("no pin")
+        );
         let mut nowin = m;
         nowin.generation = 0;
         let t = nowin.signed_with(&key).unwrap();

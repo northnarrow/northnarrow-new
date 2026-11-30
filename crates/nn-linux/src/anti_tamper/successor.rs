@@ -156,9 +156,11 @@ pub fn generation_offset(
         .find(|(s, _)| *s == INODE_I_GENERATION_OFFSET)
     {
         Some((_, v)) if *v != BTF_OFFSETS_ABSENT => Ok(*v),
-        _ => Err("this kernel's BTF has no inode.i_generation: the hooks cannot tell a \
+        _ => Err(
+            "this kernel's BTF has no inode.i_generation: the hooks cannot tell a \
                   registered inode from a reused number (no handover: the purge path)"
-            .to_string()),
+                .to_string(),
+        ),
     }
 }
 
@@ -532,7 +534,10 @@ mod tests {
             kernel_read_lockdown: Box::new([None; common::wire::KERNEL_READ_LOCKDOWN.len()]),
         };
         let e = generation_offset(None).unwrap_err();
-        assert!(e.contains("not resolved") && e.contains("purge path"), "{e}");
+        assert!(
+            e.contains("not resolved") && e.contains("purge path"),
+            "{e}"
+        );
         let absent = with(vec![(INODE_I_GENERATION_OFFSET, BTF_OFFSETS_ABSENT)]);
         let e = generation_offset(Some(&absent)).unwrap_err();
         assert!(e.contains("no inode.i_generation"), "{e}");
