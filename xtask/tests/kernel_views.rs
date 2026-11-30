@@ -1591,12 +1591,15 @@ const NOT_VIEWS: &[&str] = &[
 const KNOWN: &[(&str, usize, &str)] = &[
     (
         "crates/nn-admin/src/admin_cli.rs",
-        2,
+        3,
         "lot 2.3a, lot 2.3b: a window per process tree's root (`window-run`'s own process, \
          `installer-window`'s parent or package manager): the operator's nn-admin reads \
          /proc/<pid>/stat, cmdline and exe once each (`proc_file`, the one read_link) — a CLI \
          process of its own that anchors no root, never the agent, which reads the root again \
-         through pidfds; a read that fails fails the request, nothing is granted",
+         through pidfds; a read that fails fails the request, nothing is granted. Lot 2.4b \
+         (the fix round of #662, F4): `handover-state` reads this boot's id once, to check the \
+         agent's signed word is this boot's — a view laid over it can only make the word \
+         another boot's, which is `unknown`, on which the installer removes nothing",
     ),
     (
         "crates/nn-linux/src/sandbox/mod.rs",

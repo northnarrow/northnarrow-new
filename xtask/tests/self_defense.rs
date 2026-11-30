@@ -2081,10 +2081,24 @@ fn the_successor_pins_only_into_the_root_its_predecessor_made() {
         mv,
         &[
             "mv -T -- \"$BPFFS_ROOT\" \"$(handover_dir)\" || return 1",
-            "mv -T -- \"$(handover_next_dir)\" \"$BPFFS_ROOT\" || {",
+            "handover_next_takes_name || return 1",
         ],
     )
     .unwrap();
+    // the fix round's lab (HPR): the next root's rename, tried again with a
+    // planted name set aside, never removed
+    let nt = &i[i.find("handover_next_takes_name() {").unwrap()..];
+    let nt = &nt[..nt.find("\n}\n").unwrap()];
+    in_order(
+        nt,
+        &[
+            "if mv -T -- \"$(handover_next_dir)\" \"$BPFFS_ROOT\" 2>/dev/null; then",
+            "aside=\"${BPFFS_ROOT%/}-planted-",
+            "mv -T -- \"$BPFFS_ROOT\" \"$aside\"",
+        ],
+    )
+    .unwrap();
+    assert!(!nt.contains("rm "), "a planted root is never removed");
 }
 
 /// Named test (lot 2.4b): the role of an executable is our binaries'
@@ -2112,9 +2126,19 @@ fn the_role_of_an_executable_is_ours_then_an_upgrades_successor() {
     in_order(
         body(&d, "task_exe_generation"),
         &[
-            "crate::btf_offsets::rt_armed(crate::btf_offsets::slot::INODE_I_GENERATION_OFFSET)?",
             "off!(MM_STRUCT_EXE_FILE_OFFSET)",
             "off!(FILE_F_INODE_OFFSET)",
+            "inode_generation(inode)",
+        ],
+    )
+    .unwrap();
+    // the fix round's lab (HPR): the generation's read shared with the F2
+    // refusals' test (`successor_holds`)
+    in_order(
+        body(&d, "inode_generation"),
+        &[
+            "crate::btf_offsets::rt_armed(crate::btf_offsets::slot::INODE_I_GENERATION_OFFSET)?",
+            "if inode.is_null() {",
             "bpf_probe_read_kernel::<u32>(inode.add(off) as *const u32).ok()",
         ],
     )

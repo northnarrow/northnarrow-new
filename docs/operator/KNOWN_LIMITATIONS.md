@@ -60,8 +60,8 @@ how.
     root's (unpacked by another user, then run with `sudo`) or one the
     running agent refuses (signed): the purge path, said on one line.
 
-  What the handover still trusts (the fix round of #662;
-  ANTITAMPER_TRUST_MODEL.md, "the upgrade's handover"): the tree's
+  What the handover still trusts (the fix round of #662; the design's
+  trust model, "the upgrade's handover", in the repository): the tree's
   `MANIFEST.sha256` is root's and not writable by others but not signed
   with a release key; the proof probes the signal hook only (the other
   hooks are counted attached, not probed); a root outside the window that
