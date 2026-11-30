@@ -693,8 +693,17 @@ not cause as an incident.
   told from its unit's clean restart; what it signs then, its import of
   the watchdog's rows included, is not evidence, and neither is the
   absence of the watchdog's rows about it. The watchdog's judgement of the
-  host before a start covers the starts it makes: a start it did not make
-  is recorded after it, not prevented. While the watchdog is gone too, or
+  host before a start covers the starts it makes. Since lot 2.5 a start it
+  did not make takes no vacated agent role while the watchdog supervises:
+  the kernel gives the role only while the live watchdog arms it, which
+  it does for its own starts, while it holds (so that your
+  `systemctl start northnarrow-agent` ends a hold), and while an
+  upgrade's stand-down waits for the agent the window starts. A start
+  made in those spans takes the role and is recorded after it, as
+  before. A watchdog that cannot write the arm says so (a signed
+  `pin_handle_failed` naming `arm_agent_role`) and the role is then taken
+  as before the arm. With the watchdog gone too, the successor's own test
+  decides, as before. While the watchdog is gone too, or
   runs without its witness (`witness_unavailable`, High), the agent's
   vacancy is recorded only by the next start (`previous_run`, the
   succession record, the gap it finds), and a change to the chains made

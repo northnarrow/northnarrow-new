@@ -386,3 +386,52 @@ third party's.
   have the digest of the tree's verified `MANIFEST.sha256`, and an agent
   that prints no version stops the run (it used to go on as "unknown").
 
+## 13. The watchdog's round: the arm, the stand-down, systemd (lot 2.5)
+
+- **The agent's vacated role is taken only when the watchdog arms it.**
+  While the watchdog supervises, an agent started by anything but the
+  watchdog's own restart (for example `systemctl start
+  northnarrow-agent` in the seconds between the agent's death and the
+  watchdog's judgement of the host) gets no handle on its pins and
+  exits; the watchdog's start follows. It was taken and recorded after
+  it (`role_taken_by_another_start`, High). While the watchdog holds
+  (`watchdog HOLDING` in its journal), the role stays armed: your
+  `systemctl start northnarrow-agent` still ends a hold. A watchdog that
+  cannot write the arm signs `pin_handle_failed` (`arm_agent_role`) and
+  the role is taken as before. With no watchdog running, nothing changes.
+- **A window's stand-down now names its verb and its window.** The
+  watchdog reads, beside the window's signed grant, whether both roles
+  stand down (`stop`, as before) or the agent alone (`upgrade`: the
+  watchdog keeps watching, arms the role for the agent the window starts,
+  and starts the agent itself once the span the grant signed ends or the
+  kernel closes the window). A stand-down that names a window the kernel
+  does not hold is refused: the agent is started again, and the refusal
+  is signed at the next start. The stand-down and its end are rows of the
+  watchdog's witness chain (`role_released`, then the successor's row, or
+  `role_stand_down_ended`, High). The agent and `nn-admin` that write the
+  `upgrade` verb come with a later lot: until then every controlled stop
+  stands both roles down, as before.
+- **systemd's private socket is asked with a bound.** A listener there
+  that never answers, or a path that does not resolve, no longer holds
+  the agent's integrity round, a reload or the watchdog's judgement for
+  good: the connect fails within its time limit, and the answer is "not
+  known".
+- **The host's shutdown, as the kernel hook judges it.** PID 1 is taken as
+  `systemd-shutdown` only by its name and, where its executable can be
+  read, by its executable too. On a host whose kernel refuses no stop
+  signal (no `bpf` in the LSM chain, the degraded opt-in), the watchdog
+  takes PID 1's own stop job while systemd reports `stopping` as the
+  host's shutdown: a reboot no longer leaves a false unrequested stop
+  (High) of the watchdog.
+- **A watchdog that fails leaves its pidfile.** Only a stop it was told to
+  make removes it; after a failure the agent reads the watchdog gone
+  (`watchdog_gone`), never stopped by its own stop.
+- **Smaller changes.** A stop cut at its deadline after the agent was
+  frozen or starved signs its note before it exits (the note was lost).
+  The rows of a watchdog that the agent cannot certify are imported after
+  the same wait even when the agent starts again within it. The witness
+  chain keeps writing when its rotation is refused, a cut chain that
+  cannot be renamed is copied aside, the cut copies are bounded (16), and
+  a release row names the boot it was signed in. A witness row appended
+  while the previous one's sync is still running (a slow disk) waits for
+  it instead of being lost.

@@ -24,6 +24,9 @@
 //! 5. Wait for SIGTERM/SIGINT and exit — restart loop + layer-2
 //!    PROTECTED_PIDS evict + STATUS ping land in W3/W4/W5.
 
+/// Lot 2.5 (A2, R9-1): the arm of the agent's vacated role, and the window
+/// per process tree an upgrade's stand-down follows.
+pub mod arm;
 /// The review of #582 (F2 d): the host judged before each start of the
 /// agent the watchdog makes.
 pub mod respawn_gate;
@@ -1764,11 +1767,13 @@ pub fn register_self_pid(
 /// Lot 359 (the re-check 3 of #567, P3 e): the handles the watchdog takes
 /// on the agent's pinned maps whose failure is a signed degradation (a
 /// hold record [`nn_proto::watchdog_hold::REASON_PIN_HANDLE_FAILED`]).
-pub const PIN_HANDLES: [&str; 4] = [
+pub const PIN_HANDLES: [&str; 5] = [
     "register_self_pid",
     "claim_role",
     "reinsert_new_agent_pid",
     "evict_dead_agent",
+    // lot 2.5 (A2, R9-1): the arm of the agent's vacated role
+    "arm_agent_role",
 ];
 
 /// Lot 359 (P3 e): the [`nn_proto::watchdog_hold::REASON_PIN_HANDLE_FAILED`]
@@ -2027,13 +2032,141 @@ pub fn reinsert_new_agent_pid(bpffs_root: &Path, new_pid: u32) -> Result<()> {
 pub enum ShutdownVerdict {
     /// No marker: the agent died — respawn it.
     Absent,
-    /// A marker that verifies against the admin quorum: stand down.
-    Authorised,
+    /// A marker that verifies against the admin quorum: stand down — both
+    /// roles, or (lot 2.5, an upgrade's stand-down) the agent alone, the
+    /// watchdog watching ([`Honoured`]).
+    Authorised(Honoured),
     /// A marker that does not (forged, replayed, stale, or the keys or the
     /// install id could not be read): respawn, and report it. The marker
     /// is removed and recorded at [`nn_proto::shutdown_marker::REJECTED_PATH`]
     /// for the agent's signed audit chain.
     Refused(String),
+}
+
+/// Lot 2.5: what an honoured marker asks of the watchdog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Honoured {
+    /// A window's stand-down, as the marker named it (none: both roles
+    /// stand down, as before).
+    pub stand_down: Option<nn_proto::shutdown_marker::StandDown>,
+    /// The end of what the signature allows (unix seconds).
+    pub signed_until: u64,
+}
+
+impl Honoured {
+    /// An upgrade's stand-down: the watchdog keeps watching.
+    pub fn keeps_watching(&self) -> bool {
+        matches!(
+            self.stand_down,
+            Some(nn_proto::shutdown_marker::StandDown {
+                verb: nn_proto::shutdown_marker::StandDownVerb::Upgrade,
+                ..
+            })
+        )
+    }
+
+    /// The stand-down's words for the records.
+    pub fn describe(&self) -> String {
+        match self.stand_down {
+            None => "a signed stop of both roles".to_string(),
+            Some(sd) => format!(
+                "the window's stand-down `{}` for its generation {}, signed until {}",
+                sd.verb.as_str(),
+                sd.generation,
+                self.signed_until
+            ),
+        }
+    }
+}
+
+/// Lot 2.5: the watchdog's pidfile at its teardown — removed
+/// only after a stop it was told to make (`failed` false); after a failure
+/// it is left stale, as a crash leaves it (readers re-confirm the pid
+/// through `/proc`), so that an absent pidfile always means the watchdog's
+/// own stop. A removal that fails is said.
+pub fn teardown_pidfile(pidfile: &Path, failed: bool) {
+    if failed {
+        info!(
+            target: "watchdog",
+            path = %pidfile.display(),
+            "a failure: the pidfile is left for the agent to read the watchdog gone"
+        );
+        return;
+    }
+    match std::fs::remove_file(pidfile) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => warn!(
+            error = %e,
+            path = %pidfile.display(),
+            "pidfile cleanup failed on shutdown (left stale)"
+        ),
+    }
+}
+
+/// Lot 2.5: an upgrade's stand-down that ends (its signed span, the
+/// window's close) while the start the window made is under way — the
+/// agent's role already taken by a live process (`role_tgid`, the kernel's
+/// `ROLE_TGIDS` slot; `None` not read), or the agent's unit activating or
+/// active (`unit_state`, [`systemctl_unit_state`]'s line) — waits for that
+/// agent instead of starting another.
+pub fn start_under_way(role_tgid: Option<u32>, unit_state: Option<&str>) -> bool {
+    let taken = role_tgid.is_some_and(|t| t != 0 && t != antitamper_bpf::ROLE_VACATED);
+    let starting = unit_state.is_some_and(|s| {
+        s.split_whitespace().any(|kv| {
+            matches!(
+                kv,
+                "ActiveState=activating" | "ActiveState=active" | "ActiveState=reloading"
+            )
+        })
+    });
+    taken || starting
+}
+
+/// Lot 2.5: the watchdog follows the window's generation — a stand-down
+/// that names a window the kernel does not hold (`window`: the kernel's
+/// window per process tree at the exit, `None` when it could not be read)
+/// is refused, so the agent is started again; the refusal is recorded for
+/// the agent's signed chain ([`nn_proto::shutdown_marker::REJECTED_PATH`]
+/// beside `marker`). A marker without a stand-down is judged as before.
+pub fn follow_window(
+    verdict: ShutdownVerdict,
+    window: Option<arm::TreeWindow>,
+    marker: &Path,
+    agent_pid: u32,
+) -> ShutdownVerdict {
+    let ShutdownVerdict::Authorised(h) = verdict else {
+        return verdict;
+    };
+    let Some(sd) = h.stand_down else {
+        return verdict;
+    };
+    let why = match window {
+        Some(w) if w.generation == sd.generation => return verdict,
+        Some(w) => format!(
+            "the stand-down names the window's generation {}, the kernel's window is {} ({})",
+            sd.generation,
+            w.generation,
+            if w.open { "open" } else { "closed" }
+        ),
+        None => format!(
+            "the stand-down names the window's generation {}, and the kernel's window could not \
+             be read",
+            sd.generation
+        ),
+    };
+    let record = nn_proto::shutdown_marker::RejectedRecord {
+        at: unix_now(),
+        agent_pid,
+        reason: why.clone(),
+        sha256: String::new(),
+    };
+    let path = marker.with_file_name(file_name_of(nn_proto::shutdown_marker::REJECTED_PATH));
+    let line = serde_json::to_string(&record).unwrap_or_default() + "\n";
+    if let Err(e) = append_line(&path, &line) {
+        warn!(target: "watchdog.shutdown_marker", error = %e, path = %path.display(), "could not record the refused stand-down");
+    }
+    ShutdownVerdict::Refused(why)
 }
 
 /// Lot 357 (re-check 3 of #563, R3-2): the most of a marker, an honoured
@@ -2183,9 +2316,13 @@ pub fn check_shutdown_marker(c: &ShutdownCheck<'_>) -> ShutdownVerdict {
                 target: "watchdog.shutdown_marker",
                 signed_at = auth.ts,
                 signers = auth.signers.len(),
-                "admin-authorised shutdown verified against admin.pub — watchdog standing down"
+                stand_down = ?auth.stand_down,
+                "admin-authorised stop verified against admin.pub"
             );
-            ShutdownVerdict::Authorised
+            ShutdownVerdict::Authorised(Honoured {
+                stand_down: auth.stand_down,
+                signed_until: auth.signed_until(),
+            })
         }
         Err(r) => refuse(c, &raw, r.to_string()),
     }
@@ -2436,25 +2573,43 @@ async fn connect_bounded(socket_path: &Path) -> std::io::Result<UnixStream> {
 /// at most [`BY_PATH_DEADLINE`] (past it, `TimedOut`: the record is not
 /// written, the caller says so).
 fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
+    let until = Instant::now() + BY_PATH_DEADLINE;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let (p, l) = (path.to_path_buf(), line.to_string());
-    off_thread(
-        path,
-        move || append_line_now(&p, &l),
-        move |r| {
-            let _ = tx.send(r);
-        },
-    )?;
-    rx.recv_timeout(BY_PATH_DEADLINE).unwrap_or_else(|_| {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!(
-                "{}: no answer within {} s (a mount over its directory that does not answer?)",
-                path.display(),
-                BY_PATH_DEADLINE.as_secs()
-            ),
-        ))
-    })
+    // Lot 2.5 (the flake of `a_tail_cut_while_the_watchdog_lives…`, root
+    // cause): an earlier append to `path` still running when its caller
+    // stopped waiting — a sync slower than the deadline on a loaded host,
+    // its row already whole (the witness then takes it as written) — held
+    // the path, and the next append was refused at once ("an earlier step
+    // has not answered"): a row lost to a slow disk. The earlier one is
+    // waited for, within the deadline, before this one is refused.
+    loop {
+        let (p, l, tx) = (path.to_path_buf(), line.to_string(), tx.clone());
+        match off_thread(
+            path,
+            move || append_line_now(&p, &l),
+            move |r| {
+                let _ = tx.send(r);
+            },
+        ) {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let left = until.saturating_duration_since(Instant::now());
+    rx.recv_timeout(left.max(Duration::from_millis(100)))
+        .unwrap_or_else(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "{}: no answer within {} s (a mount over its directory that does not answer?)",
+                    path.display(),
+                    BY_PATH_DEADLINE.as_secs()
+                ),
+            ))
+        })
 }
 
 /// [`append_line`]'s work, on its helper thread.
@@ -4406,7 +4561,13 @@ mod tests {
                 .to_line(),
         )
         .unwrap();
-        assert_eq!(check_shutdown_marker(&check), ShutdownVerdict::Authorised);
+        assert_eq!(
+            check_shutdown_marker(&check),
+            ShutdownVerdict::Authorised(Honoured {
+                stand_down: None,
+                signed_until: now + 30
+            })
+        );
     }
 
     /// External audit WDG-001 / TST-003: only a marker the admin quorum
@@ -4470,7 +4631,13 @@ mod tests {
             .unwrap()
             .to_line();
         std::fs::write(&marker, &genuine).unwrap();
-        assert_eq!(check_shutdown_marker(&check), ShutdownVerdict::Authorised);
+        assert_eq!(
+            check_shutdown_marker(&check),
+            ShutdownVerdict::Authorised(Honoured {
+                stand_down: None,
+                signed_until: now + 30
+            })
+        );
         assert!(!marker.exists());
         std::fs::write(&marker, &genuine).unwrap();
         assert!(matches!(
@@ -6459,5 +6626,186 @@ mod tests {
                 help.lines().nth(line).unwrap_or("<end of output>"),
             );
         }
+    }
+
+    /// Lot 2.5: only a stop the watchdog was told to make
+    /// removes its pidfile; after a failure it stays, as after a crash, so
+    /// the agent reads the watchdog gone (never "stopped by its own stop").
+    #[test]
+    fn only_a_requested_stop_removes_the_watchdog_s_pidfile() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let pidfile = dir.path().join("watchdog.pid");
+        write_pidfile_atomic(&pidfile, 4321).unwrap();
+        teardown_pidfile(&pidfile, true);
+        assert_eq!(
+            read_pid_from_file(&pidfile).unwrap(),
+            4321,
+            "left after a failure"
+        );
+        teardown_pidfile(&pidfile, false);
+        assert!(!pidfile.exists(), "removed by a requested stop");
+        // nothing to remove: said nowhere, no panic
+        teardown_pidfile(&pidfile, false);
+    }
+
+    /// Lot 2.5: a stand-down ending while the window's start is under way
+    /// waits for that agent — the role already taken by a live process, or
+    /// the agent's unit activating or active; a vacated or never-held role
+    /// and an inactive or failed unit (or nothing read) are no start.
+    #[test]
+    fn a_start_under_way_is_a_taken_role_or_a_starting_unit() {
+        let inactive = "ActiveState=inactive SubState=dead Result=success";
+        assert!(start_under_way(Some(4242), None));
+        assert!(start_under_way(Some(4242), Some(inactive)));
+        assert!(!start_under_way(
+            Some(antitamper_bpf::ROLE_VACATED),
+            Some(inactive)
+        ));
+        assert!(!start_under_way(Some(0), None));
+        assert!(!start_under_way(None, None));
+        for active in ["activating", "active", "reloading"] {
+            let line = format!("ActiveState={active} SubState=start Result=success");
+            assert!(start_under_way(None, Some(&line)), "{active}");
+        }
+        for not in ["failed", "deactivating", "inactive"] {
+            let line = format!("ActiveState={not} SubState=dead Result=exit-code");
+            assert!(
+                !start_under_way(Some(antitamper_bpf::ROLE_VACATED), Some(&line)),
+                "{not}"
+            );
+        }
+        // a value that only contains the word is no state
+        assert!(!start_under_way(None, Some("SubState=ActiveState=active")));
+    }
+
+    /// Lot 2.5: the watchdog follows the window's generation — a stand-down
+    /// naming the kernel's window is honoured as it is; one naming another
+    /// window, or with the kernel's window not read, is refused (the agent
+    /// started again) and recorded for the agent's signed chain; a marker
+    /// without a stand-down is left as it was.
+    #[test]
+    fn a_stand_down_follows_the_kernel_s_window_generation() {
+        use nn_proto::shutdown_marker::{StandDown, StandDownVerb};
+        let dir = tempfile::TempDir::new().unwrap();
+        let marker = dir.path().join("agent.shutdown_authorised");
+        let rejected =
+            marker.with_file_name(file_name_of(nn_proto::shutdown_marker::REJECTED_PATH));
+        let up = |generation| {
+            ShutdownVerdict::Authorised(Honoured {
+                stand_down: Some(StandDown {
+                    verb: StandDownVerb::Upgrade,
+                    generation,
+                }),
+                signed_until: 99,
+            })
+        };
+        let window = |generation, open| Some(arm::TreeWindow { generation, open });
+        assert_eq!(follow_window(up(7), window(7, true), &marker, 1), up(7));
+        // the kernel's own close is the stand-down's to follow, not a refusal
+        assert_eq!(follow_window(up(7), window(7, false), &marker, 1), up(7));
+        assert!(!rejected.exists());
+        match follow_window(up(7), window(8, true), &marker, 31) {
+            ShutdownVerdict::Refused(why) => {
+                assert!(
+                    why.contains("generation 7") && why.contains("is 8 (open)"),
+                    "{why}"
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+        let rec: nn_proto::shutdown_marker::RejectedRecord =
+            serde_json::from_str(std::fs::read_to_string(&rejected).unwrap().trim()).unwrap();
+        assert_eq!(rec.agent_pid, 31);
+        assert!(matches!(
+            follow_window(up(7), None, &marker, 1),
+            ShutdownVerdict::Refused(why) if why.contains("could not be read")
+        ));
+        let stop = ShutdownVerdict::Authorised(Honoured {
+            stand_down: Some(StandDown {
+                verb: StandDownVerb::Stop,
+                generation: 3,
+            }),
+            signed_until: 5,
+        });
+        assert!(matches!(
+            follow_window(stop.clone(), window(4, true), &marker, 1),
+            ShutdownVerdict::Refused(_)
+        ));
+        assert_eq!(
+            follow_window(stop.clone(), window(3, true), &marker, 1),
+            stop
+        );
+        // no stand-down, and the other verdicts: as they were
+        let plain = ShutdownVerdict::Authorised(Honoured {
+            stand_down: None,
+            signed_until: 5,
+        });
+        assert_eq!(follow_window(plain.clone(), None, &marker, 1), plain);
+        assert_eq!(
+            follow_window(ShutdownVerdict::Absent, None, &marker, 1),
+            ShutdownVerdict::Absent
+        );
+        let refused = ShutdownVerdict::Refused("x".into());
+        assert_eq!(follow_window(refused.clone(), None, &marker, 1), refused);
+        // the words and the verb
+        let ShutdownVerdict::Authorised(h) = up(7) else {
+            unreachable!()
+        };
+        assert!(h.keeps_watching());
+        assert!(
+            h.describe()
+                .contains("`upgrade` for its generation 7, signed until 99")
+        );
+        let ShutdownVerdict::Authorised(h) = stop else {
+            unreachable!()
+        };
+        assert!(!h.keeps_watching());
+        let ShutdownVerdict::Authorised(h) = plain else {
+            unreachable!()
+        };
+        assert!(!h.keeps_watching());
+        assert_eq!(h.describe(), "a signed stop of both roles");
+        assert!(PIN_HANDLES.contains(&"arm_agent_role"));
+    }
+
+    /// Lot 2.5 (the flake of `a_tail_cut_while_the_watchdog_lives…`,
+    /// root-caused): an append to a path whose earlier append still runs (a
+    /// sync slower than the caller's wait, on a loaded host) waits for it,
+    /// within the deadline, then writes its own row — main refused it at
+    /// once ("an earlier step has not answered") and the witness lost the
+    /// row; one still running past the deadline is still refused.
+    #[test]
+    fn an_append_waits_for_an_earlier_one_still_running_on_its_path() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("witness.chain");
+        // an earlier append's helper, still running for 300 ms
+        HELD.lock().unwrap().push(path.clone());
+        let key = path.clone();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            HELD.lock().unwrap().retain(|p| *p != key);
+        });
+        let t = Instant::now();
+        append_line(&path, "row\n").expect("written once the earlier one answered");
+        assert!(
+            t.elapsed() >= Duration::from_millis(250),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "row\n");
+        release.join().unwrap();
+        // one that never answers within the deadline: refused, said
+        let stuck = dir.path().join("stuck");
+        HELD.lock().unwrap().push(stuck.clone());
+        let t = Instant::now();
+        let e = append_line(&stuck, "x\n").unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "{e}");
+        assert!(
+            e.to_string().contains("an earlier step has not answered"),
+            "{e}"
+        );
+        assert!(t.elapsed() >= BY_PATH_DEADLINE, "{:?}", t.elapsed());
+        assert!(!stuck.exists());
+        HELD.lock().unwrap().retain(|p| *p != stuck);
     }
 }

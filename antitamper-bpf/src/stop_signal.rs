@@ -212,10 +212,73 @@ pub const fn judge(host_shutdown: bool, window: bool) -> Stop {
 /// `TASK_COMM_LEN` less the NUL).
 pub const SHUTDOWN_COMM: &str = "systemd-shutdow";
 
-/// PID 1 is `systemd-shutdown`, the last stage of the host's shutdown (its
-/// comm, which no other process can write).
+/// Where `systemd-shutdown` lives (merged `/usr` makes the two one file):
+/// the paths the agent's start records its identity from for the kernel
+/// hook.
+pub const SHUTDOWN_EXES: [&str; 2] = [
+    "/usr/lib/systemd/systemd-shutdown",
+    "/lib/systemd/systemd-shutdown",
+];
+
+/// PID 1 is `systemd-shutdown`, the last stage of the host's shutdown.
+/// Lot 2.5 (A9): judged as the kernel hook judges it, by its comm and its
+/// executable ([`host_shutdown_of`]).
 pub fn host_shutdown() -> bool {
-    crate::read_proc_comm(1).is_some_and(|c| c == SHUTDOWN_COMM)
+    host_shutdown_of(
+        crate::read_proc_comm(1).as_deref(),
+        crate::kernel_roots::read_link("/proc/1/exe"),
+    )
+}
+
+/// The rule of [`host_shutdown`] on what was read: PID 1's `comm` is
+/// `systemd-shutdown`'s, and its executable (`exe`, `/proc/1/exe`'s link)
+/// is one of [`SHUTDOWN_EXES`]. The comm only PID 1 itself writes; the
+/// executable is the hook's own test, so a PID 1 that named itself so is
+/// not the shutdown. An executable the caller may not read (its link
+/// refused) leaves the comm to decide, as before the executable was read:
+/// never a false "unrequested stop" at a real shutdown for want of a
+/// permission.
+pub fn host_shutdown_of(comm: Option<&str>, exe: std::io::Result<std::path::PathBuf>) -> bool {
+    if comm != Some(SHUTDOWN_COMM) {
+        return false;
+    }
+    match exe {
+        Ok(p) => SHUTDOWN_EXES.iter().any(|e| p == Path::new(e)),
+        Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+    }
+}
+
+/// Lot 2.5: the host's shutdown as a stop signal's `sender`
+/// shows it — PID 1 is `systemd-shutdown` ([`host_shutdown`]), or the
+/// signal was PID 1's own `kill` (`SI_USER` from pid 1: a stop job) while
+/// systemd reports the system `stopping` (`state`: its `SystemState`,
+/// asked over its private socket, bounded; `None` not known). On a host
+/// whose kernel refuses no stop signal (no `bpf` in its LSM chain, the
+/// degraded opt-in) the shutdown's stop jobs reach both roles from PID 1
+/// before `systemd-shutdown`: they were two false unrequested stops (High)
+/// at every reboot. Elsewhere such a signal is refused outside a window,
+/// so it changes nothing there.
+pub fn host_shutdown_for(sender: Option<Sender>, state: impl FnOnce() -> Option<String>) -> bool {
+    host_shutdown() || pid1_stop_job_in_shutdown(sender, state)
+}
+
+/// The second half of [`host_shutdown_for`]'s rule, on what was read.
+pub fn pid1_stop_job_in_shutdown(
+    sender: Option<Sender>,
+    state: impl FnOnce() -> Option<String>,
+) -> bool {
+    sender.is_some_and(|s| s.code == SI_USER && s.pid == 1)
+        && state().is_some_and(|st| st == "stopping")
+}
+
+/// systemd's `SystemState` over its private socket, bounded (2 s), for
+/// [`host_shutdown_for`].
+pub fn system_state_now() -> Option<String> {
+    crate::systemd_bus::system_state(
+        Path::new(crate::systemd_bus::PRIVATE_SOCKET),
+        std::time::Duration::from_secs(2),
+    )
+    .ok()
 }
 
 /// Whether the kernel's signed trusted-installer window grant
@@ -246,6 +309,77 @@ mod tests {
         assert!(Stop::HostShutdown.requested() && Stop::Window.requested());
         assert!(!Stop::Unrequested.requested());
         assert_eq!(SHUTDOWN_COMM.len(), 15);
+    }
+
+    /// Lot 2.5 (A9): the host's shutdown is PID 1's comm AND its
+    /// executable, as the kernel hook judges it — a PID 1 that only named
+    /// itself `systemd-shutdown` is not; an executable that may not be read
+    /// leaves the comm to decide (no false stop at a real shutdown).
+    #[test]
+    fn the_host_s_shutdown_is_pid_1_s_comm_and_executable() {
+        use std::io::{Error, ErrorKind};
+        use std::path::PathBuf;
+        let exe = |p: &str| Ok(PathBuf::from(p));
+        for e in SHUTDOWN_EXES {
+            assert!(host_shutdown_of(Some(SHUTDOWN_COMM), exe(e)), "{e}");
+        }
+        assert!(!host_shutdown_of(
+            Some(SHUTDOWN_COMM),
+            exe("/usr/lib/systemd/systemd")
+        ));
+        assert!(!host_shutdown_of(
+            Some(SHUTDOWN_COMM),
+            exe("/tmp/systemd-shutdown")
+        ));
+        assert!(!host_shutdown_of(
+            Some(SHUTDOWN_COMM),
+            exe("/usr/lib/systemd/systemd-shutdown (deleted)")
+        ));
+        assert!(!host_shutdown_of(Some("systemd"), exe(SHUTDOWN_EXES[0])));
+        assert!(!host_shutdown_of(None, exe(SHUTDOWN_EXES[0])));
+        assert!(host_shutdown_of(
+            Some(SHUTDOWN_COMM),
+            Err(Error::from(ErrorKind::PermissionDenied))
+        ));
+        assert!(!host_shutdown_of(
+            Some(SHUTDOWN_COMM),
+            Err(Error::from(ErrorKind::NotFound))
+        ));
+        assert!(!host_shutdown_of(
+            None,
+            Err(Error::from(ErrorKind::PermissionDenied))
+        ));
+    }
+
+    /// Lot 2.5: PID 1's own stop job (`SI_USER` from pid 1)
+    /// while systemd says `stopping` is the host's shutdown; the same
+    /// signal from another sender or code, or with systemd in another (or
+    /// no known) state, is not — and systemd is not asked for those.
+    #[test]
+    fn pid_1_s_stop_job_while_systemd_stops_is_the_shutdown() {
+        let s = |code, pid| {
+            Some(Sender {
+                signo: libc::SIGTERM,
+                code,
+                pid,
+                at_ns: 1,
+            })
+        };
+        let stopping = || Some("stopping".to_string());
+        assert!(pid1_stop_job_in_shutdown(s(SI_USER, 1), stopping));
+        for state in ["running", "degraded", "starting", "maintenance", ""] {
+            assert!(
+                !pid1_stop_job_in_shutdown(s(SI_USER, 1), || Some(state.to_string())),
+                "{state}"
+            );
+        }
+        assert!(!pid1_stop_job_in_shutdown(s(SI_USER, 1), || None));
+        let never = || -> Option<String> { panic!("systemd asked for another sender") };
+        assert!(!pid1_stop_job_in_shutdown(s(SI_USER, 2), never));
+        assert!(!pid1_stop_job_in_shutdown(s(SI_QUEUE, 1), never));
+        assert!(!pid1_stop_job_in_shutdown(s(SI_TKILL, 1), never));
+        assert!(!pid1_stop_job_in_shutdown(s(SI_KERNEL, 0), never));
+        assert!(!pid1_stop_job_in_shutdown(None, never));
     }
 
     /// The sender as the kernel's `siginfo` gives it: a process's pid,

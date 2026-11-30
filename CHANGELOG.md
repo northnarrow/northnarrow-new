@@ -19,6 +19,24 @@ tag makes this block that version's dated section. What changes for an
 operator is in `UPGRADE_NOTES_0.2.md`.
 
 #### Changed
+- Lot 2.5: the watchdog arms the agent's vacated role. While it
+  supervises, the kernel gives that role only to a start the watchdog
+  arms: its own restarts, an operator's start during a hold, and the
+  agent a window's upgrade starts; a watchdog that cannot write the arm
+  signs it. The shutdown marker carries a window's stand-down (`stop`,
+  `upgrade`) and the window's generation: the watchdog follows the
+  generation the kernel holds, and for `upgrade` keeps watching until the
+  agent the window starts takes the role, or the span the grant signed
+  ends or the kernel closes the window, then starts the agent itself
+  (`role_stand_down_ended`). The connect to systemd's private socket is
+  bounded. PID 1 is `systemd-shutdown` by its name and its executable;
+  on a degraded host PID 1's stop job while systemd stops is the
+  shutdown for the watchdog. A watchdog's failure leaves its pidfile. The
+  stop deadline's note after a freeze is signed; the wait for a
+  certification spans the agent's lives; the witness chain survives a
+  refused rotation or rename, bounds its cut copies and names the boot of
+  a release; a row appended while the previous one's slow sync still runs
+  waits for it instead of being lost (the root cause of a flaky test).
 - Lot 2.4a: `install.sh`, `uninstall.sh` and the package hooks use the
   trusted-installer window per process tree, never the host-wide one,
   when the installed `nn-admin` knows it: the package hooks ask

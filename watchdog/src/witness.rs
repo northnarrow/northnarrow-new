@@ -30,6 +30,57 @@ use tracing::{error, info, warn};
 /// this size; the new one's first row names the old one's head.
 pub const ROTATE_BYTES: u64 = CHAIN_MAX_BYTES / 2;
 
+/// Lot 2.5: a chain whose rotation is refused grows on
+/// until this close to what is read ([`CHAIN_MAX_BYTES`]).
+const ROTATE_SLACK: u64 = 4096;
+
+/// Lot 2.5: the rows kept while a cut chain cannot be set
+/// aside, at most (the later ones are the journal's only).
+const MAX_PENDING: usize = 256;
+
+/// Lot 2.5: the cut chains kept aside at most (each cut
+/// is also a signed row of the new chain); the oldest beyond are removed,
+/// said in the cut's row.
+pub const MAX_CUT_FILES: usize = 16;
+
+/// The cut chains beside `chain` (`witness.chain.cut.*`), oldest first.
+fn cut_files_beside(chain: &Path) -> Vec<PathBuf> {
+    let Some(dir) = chain.parent() else {
+        return Vec::new();
+    };
+    let prefix = format!("{CHAIN_FILE}.cut.");
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+                .filter_map(|e| {
+                    let m = std::fs::symlink_metadata(e.path()).ok()?;
+                    m.is_file()
+                        .then(|| (m.modified().unwrap_or(std::time::UNIX_EPOCH), e.path()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    found.sort();
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Remove the oldest cut chains beside `chain` past `keep`; their names.
+fn prune_cut_files(chain: &Path, keep: usize) -> Vec<String> {
+    let files = cut_files_beside(chain);
+    let excess = files.len().saturating_sub(keep);
+    files
+        .into_iter()
+        .take(excess)
+        .filter(|p| std::fs::remove_file(p).is_ok())
+        .map(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
 /// The watchdog's witness: its key, its chain and where it is in it.
 pub struct Witness {
     key: WitnessKey,
@@ -52,6 +103,20 @@ pub struct Witness {
     /// The review of #582 (F2 c): the pin root each chain this life opens
     /// is registered under (the watchdog role's alone), once known.
     bpffs_root: Option<PathBuf>,
+    /// Lot 2.5: this chain's rotation was refused (said
+    /// once, in the next row: [`Witness::said`]).
+    rotation_refused: bool,
+    /// Lot 2.5: what the next row says once (a refused rotation).
+    said: Option<String>,
+    /// Lot 2.5: a cut chain that could not be set aside:
+    /// no row is appended to it; the rows wait (bounded) until it can be.
+    unsettled: bool,
+    /// How a cut chain is renamed aside (`std::fs::rename`; the tests refuse
+    /// it).
+    rename: fn(&Path, &Path) -> std::io::Result<()>,
+    /// The tests: the copy aside fails too.
+    #[cfg(test)]
+    copy_fails: bool,
     /// The sealed memory file with the key's public half, held for the
     /// watchdog's life (the agent reads it from this descriptor table).
     _published: Option<OwnedFd>,
@@ -200,6 +265,12 @@ impl Witness {
             unprotected: None,
             tgid,
             bpffs_root: None,
+            rotation_refused: false,
+            said: None,
+            unsettled: false,
+            rename: |from, to| std::fs::rename(from, to),
+            #[cfg(test)]
+            copy_fails: false,
             _published: published,
         };
         let mut detail = if notes.is_empty() {
@@ -358,12 +429,29 @@ impl Witness {
         // the re-check of #582 (N6): a name of its own for each cut, so a
         // later cut never replaces an earlier one's evidence
         let aside = aside_name(&self.path, &format!("cut.{}", crate::unix_now()));
-        let moved = match std::fs::rename(&self.path, &aside) {
-            Ok(()) => format!("set aside as {}", aside.display()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                "nothing to set aside".to_string()
+        // lot 2.5: a refused rename no longer leaves the
+        // new chain's row 0 appended to the old file (a broken chain, cut
+        // again every check): copied aside and emptied in place instead;
+        // and the cut files are bounded
+        let moved = match self.set_aside(&aside, &self.rename) {
+            Ok(m) => m,
+            Err(why) => {
+                // neither: the chain is left as found, no row appended to
+                // it; this cut is said once the chain can be set aside
+                error!(target: "watchdog.witness", why = %why, "the cut chain could not be set aside");
+                self.unsettled = true;
+                return false;
             }
-            Err(e) => format!("not set aside ({e})"),
+        };
+        self.unsettled = false;
+        let pruned = prune_cut_files(&self.path, MAX_CUT_FILES);
+        let moved = if pruned.is_empty() {
+            moved
+        } else {
+            format!(
+                "{moved}; the oldest cut files removed (at most {MAX_CUT_FILES} kept): {}",
+                pruned.join(", ")
+            )
         };
         error!(
             target: "watchdog.witness",
@@ -389,6 +477,59 @@ impl Witness {
         true
     }
 
+    /// Lot 2.5: the chain file moved aside as `aside` —
+    /// renamed (`rename`), or, when the rename is refused, copied there
+    /// (never through a link) and emptied in place (the inode the deny
+    /// hooks protect stays). `Err` when neither can be done: the chain is
+    /// left as it is.
+    fn set_aside(
+        &self,
+        aside: &Path,
+        rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+    ) -> std::result::Result<String, String> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let refused = match rename(&self.path, aside) {
+            Ok(()) => return Ok(format!("set aside as {}", aside.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok("nothing to set aside".to_string());
+            }
+            Err(e) => e,
+        };
+        #[cfg(test)]
+        if self.copy_fails {
+            return Err(format!(
+                "its rename was refused ({refused}) and its copy failed (test)"
+            ));
+        }
+        let copied =
+            antitamper_bpf::kernel_roots::read(&self.path, CHAIN_MAX_BYTES).and_then(|body| {
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(aside)?;
+                f.write_all(&body)?;
+                f.sync_all()?;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&self.path)
+                    .map(|_| ())
+            });
+        match copied {
+            Ok(()) => Ok(format!(
+                "copied aside as {} and emptied in place (its rename was refused: {refused})",
+                aside.display()
+            )),
+            Err(e) => Err(format!(
+                "its rename was refused ({refused}) and its copy failed ({e})"
+            )),
+        }
+    }
+
     /// The rows due and not written yet, in order; stops at the first that
     /// fails (kept for the next).
     fn flush_pending(&mut self) -> Result<()> {
@@ -411,8 +552,29 @@ impl Witness {
         }
         let aside = aside_name(&self.path, "1");
         let _ = std::fs::remove_file(&aside);
-        std::fs::rename(&self.path, &aside)
-            .with_context(|| format!("moving {} aside", self.path.display()))?;
+        // lot 2.5: an empty directory planted at the name
+        // is no rotation's
+        let _ = std::fs::remove_dir(&aside);
+        if let Err(e) = std::fs::rename(&self.path, &aside) {
+            // lot 2.5: a rotation refused (its name made a
+            // directory, say) no longer fails every later row of this life:
+            // the chain grows on, still within what is read, and the row
+            // says why once; past that the rows fail, as before
+            if self.len + ROTATE_SLACK >= CHAIN_MAX_BYTES {
+                return Err(anyhow!(e))
+                    .with_context(|| format!("moving {} aside", self.path.display()));
+            }
+            if !self.rotation_refused {
+                self.said = Some(format!(
+                    "(this chain's rotation to {} was refused: {e}; it grows past its rotation \
+                     size until it can rotate)",
+                    aside.display()
+                ));
+            }
+            self.rotation_refused = true;
+            return Ok(());
+        }
+        self.rotation_refused = false;
         let detail = format!(
             "watchdog {} rotated its witness within its life: the previous chain, full, ends at \
              row {} ({}), kept as {}",
@@ -435,8 +597,24 @@ impl Witness {
     /// the rows due before it written first.
     pub fn record(&mut self, kind: &str, detail: &str) -> Result<()> {
         self.check_head();
+        if self.unsettled {
+            // lot 2.5: kept for when the cut chain can be
+            // set aside, never appended to it
+            if self.pending.len() < MAX_PENDING {
+                self.pending.push((kind.to_string(), detail.to_string()));
+            }
+            return Err(anyhow!(
+                "the cut chain {} cannot be set aside: the row is kept for when it can",
+                self.path.display()
+            ));
+        }
         self.rotate_if_full()?;
         self.flush_pending()?;
+        let detail = match self.said.take() {
+            Some(s) => format!("{detail}; {s}"),
+            None => detail.to_string(),
+        };
+        let detail = detail.as_str();
         match self.unprotected.take() {
             Some(why) => self.append(
                 kind,
@@ -673,10 +851,34 @@ pub fn vacancy_kind(
     clean: bool,
 ) -> &'static str {
     match verdict {
-        crate::ShutdownVerdict::Authorised => nn_proto::witness::KIND_RELEASED,
+        crate::ShutdownVerdict::Authorised(_) => nn_proto::witness::KIND_RELEASED,
         _ if in_window && clean => nn_proto::witness::KIND_RELEASED_IN_WINDOW,
         _ => nn_proto::witness::KIND_VACATED,
     }
+}
+
+/// Lot 2.5: what a row of `kind` ends with — for a
+/// release ([`nn_proto::witness::KIND_RELEASED`]) the boot it is signed in
+/// (`; this boot <boot_id>`), for the agent's "this boot's release"; for
+/// any other kind, or the boot id not read, nothing.
+pub fn release_boot(kind: &str) -> String {
+    if kind != nn_proto::witness::KIND_RELEASED {
+        return String::new();
+    }
+    match this_boot_id() {
+        Ok(id) => format!("; {}", nn_proto::witness::boot_note(&id)),
+        // no boot named: the agent judges the release by its time, as before
+        Err(_) => String::new(),
+    }
+}
+
+/// The kernel's id of this boot.
+fn this_boot_id() -> std::io::Result<String> {
+    Ok(
+        antitamper_bpf::kernel_roots::read_to_string("/proc/sys/kernel/random/boot_id")?
+            .trim()
+            .to_string(),
+    )
 }
 
 /// The re-check of #582 (N8): the exit `cause` ([`cause_from_show`],
@@ -768,12 +970,28 @@ pub fn vacancy_detail(
 ) -> String {
     let clean = clean_stop(cause);
     let marker = match verdict {
-        crate::ShutdownVerdict::Absent => "no shutdown marker",
-        crate::ShutdownVerdict::Authorised => {
-            "a shutdown the admin quorum signed: no successor follows"
-        }
+        crate::ShutdownVerdict::Absent => "no shutdown marker".to_string(),
+        crate::ShutdownVerdict::Authorised(h) => match h.stand_down {
+            None => "a shutdown the admin quorum signed: no successor follows".to_string(),
+            // lot 2.5: the window's stand-down, by its verb
+            Some(sd) if h.keeps_watching() => format!(
+                "the window's signed stand-down of the agent alone (`{}`, the window's generation \
+                 {}): the watchdog keeps watching, the role armed for the start the window makes, \
+                 and starts the agent again itself if none has come back by {} (unix) at the \
+                 latest",
+                sd.verb.as_str(),
+                sd.generation,
+                h.signed_until
+            ),
+            Some(sd) => format!(
+                "the window's signed stand-down of both roles (`{}`, the window's generation {}): \
+                 no successor follows",
+                sd.verb.as_str(),
+                sd.generation
+            ),
+        },
         crate::ShutdownVerdict::Refused(_) => {
-            "a shutdown marker refused (not signed by the admin quorum for this agent)"
+            "a shutdown marker refused (not signed by the admin quorum for this agent)".to_string()
         }
     };
     let window = match (in_window, clean) {
@@ -848,6 +1066,14 @@ pub fn successor_detail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A signed stop of both roles, as before lot 2.5's stand-downs.
+    fn authorised() -> crate::ShutdownVerdict {
+        crate::ShutdownVerdict::Authorised(crate::Honoured {
+            stand_down: None,
+            signed_until: 0,
+        })
+    }
     use antitamper_bpf::start_check::{Findings, Foreign, Identity};
 
     fn show(state: &str, main: u32, result: &str, code: u8, status: i32) -> String {
@@ -970,12 +1196,7 @@ mod tests {
             d,
             "the agent (pid 41) exited, its role vacated: signal 9 (systemd Result=signal); no shutdown marker"
         );
-        let d = vacancy_detail(
-            41,
-            "exit status 0",
-            &crate::ShutdownVerdict::Authorised,
-            false,
-        );
+        let d = vacancy_detail(41, "exit status 0", &authorised(), false);
         assert!(
             d.ends_with("a shutdown the admin quorum signed: no successor follows"),
             "{d}"
@@ -991,10 +1212,7 @@ mod tests {
         use nn_proto::witness::{
             KIND_RELEASED, KIND_SUCCEEDED, KIND_SUCCESSOR_FOREIGN, KIND_VACATED,
         };
-        assert_eq!(
-            vacancy_kind(&crate::ShutdownVerdict::Authorised, false, true),
-            KIND_RELEASED
-        );
+        assert_eq!(vacancy_kind(&authorised(), false, true), KIND_RELEASED);
         assert_eq!(
             vacancy_kind(&crate::ShutdownVerdict::Absent, false, true),
             KIND_VACATED
@@ -1028,6 +1246,56 @@ mod tests {
     /// the agent stopped, the watchdog starting it again — is the
     /// operator's: its vacancy is `role_released_in_window` (a note), never
     /// the High `role_vacated`; a signed shutdown stays `role_released`.
+    /// Lot 2.5: the stand-down is signed in the vacancy row — its verb,
+    /// the window's generation, and for an upgrade the end of the span the
+    /// grant signed and that the watchdog keeps watching; a released role
+    /// (a note) in both cases.
+    #[test]
+    fn the_vacancy_row_signs_the_window_s_stand_down() {
+        use nn_proto::shutdown_marker::{StandDown, StandDownVerb};
+        let verdict = |verb| {
+            crate::ShutdownVerdict::Authorised(crate::Honoured {
+                stand_down: Some(StandDown {
+                    verb,
+                    generation: 12,
+                }),
+                signed_until: 1_800_000_300,
+            })
+        };
+        let up = vacancy_detail(
+            4242,
+            "exit status 0",
+            &verdict(StandDownVerb::Upgrade),
+            true,
+        );
+        assert!(
+            up.contains("stand-down of the agent alone (`upgrade`, the window's generation 12)"),
+            "{up}"
+        );
+        assert!(
+            up.contains("keeps watching") && up.contains("1800000300"),
+            "{up}"
+        );
+        let stop = vacancy_detail(4242, "exit status 0", &verdict(StandDownVerb::Stop), true);
+        assert!(stop.contains("stand-down of both roles (`stop`, the window's generation 12): no successor follows"), "{stop}");
+        assert!(!stop.contains("keeps watching"), "{stop}");
+        for v in [StandDownVerb::Upgrade, StandDownVerb::Stop] {
+            assert_eq!(
+                vacancy_kind(&verdict(v), true, true),
+                nn_proto::witness::KIND_RELEASED
+            );
+            assert_eq!(
+                vacancy_kind(&verdict(v), false, false),
+                nn_proto::witness::KIND_RELEASED
+            );
+        }
+        let plain = vacancy_detail(1, "exit status 0", &authorised(), false);
+        assert!(
+            plain.contains("a shutdown the admin quorum signed: no successor follows"),
+            "{plain}"
+        );
+    }
+
     #[test]
     fn a_vacancy_inside_a_signed_window_is_released_not_vacated() {
         use nn_proto::witness::{KIND_RELEASED, KIND_RELEASED_IN_WINDOW, KIND_VACATED};
@@ -1039,10 +1307,7 @@ mod tests {
             vacancy_kind(&crate::ShutdownVerdict::Refused("x".into()), true, true),
             KIND_RELEASED_IN_WINDOW
         );
-        assert_eq!(
-            vacancy_kind(&crate::ShutdownVerdict::Authorised, true, true),
-            KIND_RELEASED
-        );
+        assert_eq!(vacancy_kind(&authorised(), true, true), KIND_RELEASED);
         assert_ne!(
             vacancy_kind(&crate::ShutdownVerdict::Absent, true, true),
             KIND_VACATED
@@ -1139,7 +1404,7 @@ mod tests {
                 format!("the agent (pid 41) exited, its role vacated: {c}; no shutdown marker")
             );
             assert_eq!(
-                vacancy_kind(&crate::ShutdownVerdict::Authorised, true, clean_stop(c)),
+                vacancy_kind(&authorised(), true, clean_stop(c)),
                 KIND_RELEASED
             );
             // found at the watchdog's start: the kernel's window mark decides
@@ -1538,6 +1803,160 @@ mod tests {
             w.record(KIND_SUCCEEDED, "s").unwrap();
         }
         assert_eq!(cut_files(dir.path()).len(), 2);
+    }
+
+    /// Lot 2.5: a rotation refused — its name made a
+    /// directory that holds something — no longer fails every later row of
+    /// the life: the row is written, the chain stays whole, and the row
+    /// says why once; an empty directory planted there is removed and the
+    /// rotation made.
+    #[test]
+    fn a_refused_rotation_does_not_silence_the_chain() {
+        use nn_proto::witness::{KIND_SUCCEEDED, KIND_VACATED};
+        let dir = tempfile::tempdir().unwrap();
+        let me = std::process::id();
+        let mut w = Witness::open(dir.path(), me).unwrap();
+        w.record(KIND_VACATED, "before").unwrap();
+        let planted = dir.path().join(format!("{CHAIN_FILE}.1"));
+        std::fs::create_dir(&planted).unwrap();
+        std::fs::write(planted.join("x"), "x").unwrap();
+        w.len = ROTATE_BYTES;
+        w.record(KIND_SUCCEEDED, "after")
+            .expect("the row is written");
+        w.record(KIND_SUCCEEDED, "again").expect("and the next");
+        let j = judge_chain(&chain_text(dir.path()));
+        assert_eq!(j.len(), 4, "the chain grows on, whole: {j:?}");
+        let rows: Vec<_> = j
+            .iter()
+            .map(|r| match r {
+                Judged::Valid { row, .. } => row.detail.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert!(
+            rows[2].contains("rotation to") && rows[2].contains("was refused"),
+            "{}",
+            rows[2]
+        );
+        assert!(!rows[3].contains("was refused"), "said once: {}", rows[3]);
+        // past what is read, the rows fail as before
+        w.len = CHAIN_MAX_BYTES;
+        assert!(w.record(KIND_SUCCEEDED, "full").is_err());
+        // an empty directory at the name: removed, and the rotation made
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Witness::open(dir.path(), me).unwrap();
+        w.record(KIND_VACATED, "before").unwrap();
+        std::fs::create_dir(dir.path().join(format!("{CHAIN_FILE}.1"))).unwrap();
+        w.len = ROTATE_BYTES;
+        w.record(KIND_SUCCEEDED, "after").unwrap();
+        assert!(dir.path().join(format!("{CHAIN_FILE}.1")).is_file());
+        assert_eq!(judge_chain(&chain_text(dir.path())).len(), 2);
+    }
+
+    /// Lot 2.5: a cut chain whose rename is refused is
+    /// copied aside and emptied in place — the new chain is whole (its row
+    /// 0 was appended to the old file, and cut again at every check); when
+    /// neither can be done no row is appended to it, the rows wait and are
+    /// written, after the cut's row, once it can be set aside.
+    #[test]
+    fn a_refused_set_aside_never_breaks_the_new_chain() {
+        use nn_proto::witness::{KIND_SUCCEEDED, KIND_VACATED};
+        let dir = tempfile::tempdir().unwrap();
+        let me = std::process::id();
+        let mut w = Witness::open(dir.path(), me).unwrap();
+        w.record(KIND_VACATED, "v").unwrap();
+        let p = dir.path().join(CHAIN_FILE);
+        let damaged = chain_text(dir.path()) + "{\"not\":\"a row\"}\n";
+        std::fs::write(&p, &damaged).unwrap();
+        let aside = dir.path().join("aside");
+        let refused = |_: &Path, _: &Path| Err(std::io::Error::from_raw_os_error(libc::EXDEV));
+        let m = w.set_aside(&aside, &refused).expect("copied");
+        assert!(m.contains("copied aside") && m.contains("refused"), "{m}");
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), damaged);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "", "emptied in place");
+        // through the check: a whole new chain, no second cut
+        std::fs::write(&p, &damaged).unwrap();
+        assert!(w.check_head());
+        w.record(KIND_SUCCEEDED, "s").unwrap();
+        assert!(!w.check_head(), "the new chain is whole");
+        let j = judge_chain(&chain_text(dir.path()));
+        assert!(j.iter().all(|r| matches!(r, Judged::Valid { .. })), "{j:?}");
+        // a copy that cannot be made either (its name taken): left as found
+        std::fs::write(&aside, "taken").unwrap();
+        assert!(w.set_aside(&aside, &refused).is_err());
+        // neither: unsettled — the rows kept, nothing appended to the cut
+        // chain, at every row until it can be set aside
+        w.rename = |_, _| Err(std::io::Error::from_raw_os_error(libc::EXDEV));
+        w.copy_fails = true;
+        std::fs::write(&p, &damaged).unwrap();
+        assert!(w.record(KIND_SUCCEEDED, "kept").is_err());
+        assert!(w.record(KIND_SUCCEEDED, "kept too").is_err());
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            damaged,
+            "nothing appended"
+        );
+        assert!(w.unsettled);
+        // then it can: copied aside, the cut's row first, then the kept rows
+        w.copy_fails = false;
+        w.record(KIND_SUCCEEDED, "next").unwrap();
+        assert!(!w.unsettled);
+        let j = judge_chain(&chain_text(dir.path()));
+        let rows: Vec<(String, String)> = j
+            .iter()
+            .map(|r| match r {
+                Judged::Valid { row, .. } => (row.kind.clone(), row.detail.clone()),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert_eq!(rows[0].0, KIND_CHAIN_CUT);
+        assert_eq!(
+            rows[1..].iter().map(|r| r.1.as_str()).collect::<Vec<_>>(),
+            ["kept", "kept too", "next"]
+        );
+    }
+
+    /// Lot 2.5: a release row names the boot it is
+    /// signed in, as the agent reads it; no other row does.
+    #[test]
+    fn a_release_row_names_its_boot() {
+        let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+        let r = release_boot(nn_proto::witness::KIND_RELEASED);
+        assert_eq!(nn_proto::witness::boot_named(&r), Some(id.trim()), "{r}");
+        assert!(r.starts_with("; this boot "));
+        for k in [
+            nn_proto::witness::KIND_VACATED,
+            nn_proto::witness::KIND_RELEASED_IN_WINDOW,
+        ] {
+            assert_eq!(release_boot(k), "");
+        }
+    }
+
+    /// Lot 2.5: the cut chains kept aside are bounded —
+    /// the oldest past [`MAX_CUT_FILES`] removed and named in the cut's row.
+    #[test]
+    fn the_cut_files_are_bounded() {
+        use nn_proto::witness::KIND_SUCCEEDED;
+        let dir = tempfile::tempdir().unwrap();
+        let me = std::process::id();
+        let mut w = Witness::open(dir.path(), me).unwrap();
+        for _ in 0..(MAX_CUT_FILES + 4) {
+            std::fs::write(dir.path().join(CHAIN_FILE), "").unwrap();
+            assert!(w.check_head());
+            w.record(KIND_SUCCEEDED, "s").unwrap();
+        }
+        assert_eq!(cut_files(dir.path()).len(), MAX_CUT_FILES);
+        let j = judge_chain(&chain_text(dir.path()));
+        let Judged::Valid { row, .. } = &j[0] else {
+            panic!("{j:?}")
+        };
+        assert_eq!(row.kind, KIND_CHAIN_CUT);
+        assert!(
+            row.detail.contains("the oldest cut files removed"),
+            "{}",
+            row.detail
+        );
     }
 
     /// Lot 374: the key's public half is published in a sealed memory file

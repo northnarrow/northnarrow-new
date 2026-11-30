@@ -15626,3 +15626,44 @@ no level changed.
   deadline's note names each stage and when it began. The posture image
   test's `None`: not reproduced (240 of 240 under 24 parallel copies); its
   failure now says the child's status, state and link.
+- **Lot 2.5 — the watchdog's round: the arm of the agent's role, the
+  window's stand-down, systemd (stage S2, lane U; no level change).** The
+  watchdog arms the agent's vacated role (R9-1's binding gate, the eBPF
+  side lot 2.2's): declared once it supervises its first agent, armed for
+  each start it makes, while it holds and while an upgrade's stand-down
+  waits, withdrawn at its exit; a start nobody armed takes no vacated
+  agent role while it supervises. The shutdown marker carries a window's
+  stand-down (`stop`, `upgrade`) and generation; the watchdog follows the
+  generation the kernel holds, and for `upgrade` keeps watching within the
+  span the grant signed and the window's life, then starts the agent
+  itself (`role_stand_down_ended`); the agent's writer of the verb comes
+  with a later lot. The connect to systemd's private socket is bounded
+  (the kernel views' helper); PID 1 is `systemd-shutdown` by its comm and
+  executable, and on a degraded host PID 1's stop job while systemd stops
+  is the shutdown for the watchdog. A watchdog's failure leaves its
+  pidfile; a late stop deadline signs its note; the certification wait
+  spans the agent's lives; the witness chain survives a refused rotation
+  or rename, bounds its cut copies and names the boot of a release.
+  - Lab, as measured (2026-11-30, our own guests, the branch built on the
+    guest with the lab's features; each round cleaned before and after,
+    left powered off): AlmaLinux 9.9 (5.14, systemd 252) and Ubuntu 24.04
+    (6.8, systemd 255). The watchdog declared the arm at each start; a
+    window member's controlled restart was respawned with the role armed
+    then disarmed, nothing refused, `systemctl --failed` empty (both; on
+    Ubuntu in a second round: the first could not end the agent, the lab's
+    trigger file was read empty, and the probe now uses the controlled
+    restart). The watchdog signed that restart's vacancy `role_vacated`
+    (High): the kernel's exit mark knows only the host-wide window, and a
+    controlled restart writes no proof the watchdog could honour (as found
+    before this lot; the restart's verb is the agent's, with the
+    stand-down's);
+    `daemon-reload` then `daemon-reexec` left both roles running with the
+    same pids, no unrequested stop and no bus timeout (both); the window's
+    controlled stop stood both roles down, the marker honoured, and a plain
+    start brought both back with the arm declared again (both); a clean
+    `systemctl poweroff` and a cold boot: both roles active, nothing
+    failed, no unrequested stop of the shutdown in the previous boot's
+    journal nor in the signed records (both). Not reached in the lab: the
+    restart ceiling's hold (the controlled restarts were slower than its
+    window), and the `upgrade` stand-down (its writer comes with a later
+    lot): unit tests only.
