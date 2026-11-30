@@ -3435,6 +3435,9 @@ pub fn spawn<G: nn_core::config::overlay_auth::Vouch + 'static>(
         jitter_pct = 20,
         "self-integrity check armed (unit drop-ins, set-property limits, oom_score_adj, mounts, admin keys on the host)"
     );
+    // Lot 2.6 (A13): the agent's free heap back to the kernel every
+    // [`TRIM_EVERY`], from this round (no thread of its own: see HeapTrim)
+    let mut trim = HeapTrim::new(std::time::Instant::now());
     tokio::spawn(async move {
         // the watchdog registers a few seconds after the agent
         tokio::time::sleep(Duration::from_secs(15)).await;
@@ -3466,8 +3469,58 @@ pub fn spawn<G: nn_core::config::overlay_auth::Vouch + 'static>(
                 );
             }
             crate::runtime::off_the_runtime(|| checker.round(false));
+            if trim.due(std::time::Instant::now()) {
+                crate::runtime::off_the_runtime(trim_heap);
+            }
         }
     });
+}
+
+/// Lot 2.6 (A13): how often the integrity round gives the agent's free
+/// heap back to the kernel.
+pub const TRIM_EVERY: Duration = Duration::from_secs(300);
+
+/// Lot 2.6 (A13): when the integrity round trims the agent's heap — the
+/// first round [`TRIM_EVERY`] after the last trim (or the round's start).
+/// The round's, not a thread's of its own: the agent's binary is also its
+/// sandboxed worker (`--worker`), which refuses its sandbox while its
+/// process runs a second thread, and the start's first steps run on one
+/// thread — a trim thread started in `main` broke both.
+#[derive(Debug)]
+pub struct HeapTrim {
+    last: std::time::Instant,
+}
+
+impl HeapTrim {
+    pub fn new(now: std::time::Instant) -> Self {
+        HeapTrim { last: now }
+    }
+
+    /// Whether a trim is due at `now`; if so, the next one is
+    /// [`TRIM_EVERY`] after it.
+    pub fn due(&mut self, now: std::time::Instant) -> bool {
+        if now.saturating_duration_since(self.last) < TRIM_EVERY {
+            return false;
+        }
+        self.last = now;
+        true
+    }
+}
+
+/// `malloc_trim(0)`: the free pages of every malloc arena back to the
+/// kernel (only free memory). Whether glibc released any; `false` off
+/// glibc.
+pub fn trim_heap() -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: malloc_trim takes glibc's own arena locks and touches only
+        // free chunks; no Rust allocation or invariant is involved.
+        unsafe { libc::malloc_trim(0) == 1 }
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        false
+    }
 }
 
 // ── Lot 2.6: the host's signals ─────────────────────────────────────────
@@ -7367,6 +7420,46 @@ mod tests {
         let n = body.find("note_ftrace_first(Path::new(\"/\"));").unwrap();
         let c = body.find("crate::sysctl_guard::check(").unwrap();
         assert!(n < c, "noted before the restore");
+    }
+
+    /// Lot 2.6 (A13): the round trims the agent's heap once every
+    /// [`TRIM_EVERY`], counted from the last trim (or its start).
+    #[test]
+    fn the_round_trims_the_heap_once_every_five_minutes() {
+        let t0 = std::time::Instant::now();
+        let mut t = HeapTrim::new(t0);
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        assert!(!t.due(at(0)));
+        assert!(!t.due(at(299)));
+        assert!(t.due(at(300)));
+        assert!(!t.due(at(301)), "counted from the last trim");
+        assert!(!t.due(at(599)));
+        assert!(t.due(at(620)));
+        assert!(!t.due(at(900)));
+        assert!(t.due(at(920)));
+        assert!(TRIM_EVERY >= Duration::from_secs(60) && TRIM_EVERY <= Duration::from_secs(900));
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            let _ = trim_heap();
+        }
+    }
+
+    /// Lot 2.6 (the CI's privileged worker suites): the trim runs in the
+    /// round's loop, after each round, off the runtime — no thread of its
+    /// own (a thread in `main` made every sandboxed worker refuse its
+    /// sandbox).
+    #[test]
+    fn the_heap_trim_is_the_round_s_and_starts_no_thread() {
+        let code = include_str!("self_integrity.rs");
+        let at = code.find("pub fn spawn<G").unwrap();
+        let body = &code[at..at + code[at..].find("\n}\n").unwrap()];
+        assert!(body.contains("let mut trim = HeapTrim::new(std::time::Instant::now());"));
+        assert!(body.contains(
+            "checker.round(false));\n            if trim.due(std::time::Instant::now()) {\n                crate::runtime::off_the_runtime(trim_heap);"
+        ));
+        let at = code.find("pub fn trim_heap()").unwrap();
+        let f = &code[at..at + code[at..].find("\n}\n").unwrap()];
+        assert!(!f.contains("spawn") && !f.contains("thread"), "{f}");
     }
 
     /// External audit NN-AUD-114: a directory of rewritten overlays cannot
