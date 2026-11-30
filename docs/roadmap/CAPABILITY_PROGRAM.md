@@ -15691,3 +15691,21 @@ no level changed.
   (rounds 1–2); with the `chmod` flood (round 3, before the held-sample
   change) held by uid 0's record budget, 2 of 6 named by `comm` and first
   pid, 4 only counted.
+
+  Lab after the review's fixes, ubuntu2404 (6.8), round 5: the same load
+  and stall, but the root loops of refused `chmod`s cycle over 12 program
+  names (no (uid, `comm`) holds the lane's share), on this branch and on
+  the PR's first head (share per (uid, `comm`)); the attempts again from
+  another program on CPU 3, a CPU without the flood:
+
+  | | first head | this branch |
+  |---|---|---|
+  | P0 refusals dropped (signed `event_bus_drop`) | 457 | 2,358 |
+  | of them not made to wait | 0 | 2,337 (the flood's uid over its share; budget not reached) |
+  | the 6 attempts in the signed chain with pid, hook and object | 3 (the 3 `chattr -i` nowhere) | 6 (`event_bus_refusals`, per actor) |
+  | `event_bus_refusals` rows | 3 | 25 (with P0's drop rows, about one a second) |
+  | audit chain | verified | verified |
+
+  The flood under many uids, where only the wait budget bounds the pump,
+  is the host tests' (`a_flood_over_many_uids_waits_at_most_its_budget`),
+  not measured in the lab.

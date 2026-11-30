@@ -163,7 +163,7 @@ struct Coalescer {
     evicted: u64,
     /// The same, per uid with its first such window's sample (C5: counted
     /// into the uid's record budget at the next row; lot M15, review F4:
-    /// its hook and object, [`core_bus::refusal_held_sample`]).
+    /// its hook and object, [`nn_evidence::detection_payload::refusal_held_sample`]).
     evicted_held: std::collections::BTreeMap<u32, (u64, (String, String))>,
     /// Every repeat since boot.
     total: u64,
@@ -337,7 +337,7 @@ fn held_text(comm: &str, pid: u32) -> String {
 /// (`detection_payload::held_sample`): its hook and object, never its
 /// `comm` — a flood that renames itself on one object is one sample.
 fn held_refusal(k: &DenialKey, w: &Window) -> (String, String) {
-    core_bus::refusal_held_sample(k.pid, &w.comm, w.operation, k.dev, k.ino)
+    nn_evidence::detection_payload::refusal_held_sample(k.pid, &w.comm, w.operation, k.dev, k.ino)
 }
 
 struct State {

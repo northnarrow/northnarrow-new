@@ -1530,25 +1530,6 @@ impl Refusal {
     }
 }
 
-/// Lot M15 (review F4): what a held NN-L-AT-001 record of a refusal names
-/// in the detection budget's report, `(key, text)` — keyed by its hook and
-/// its object (`"<operation> <dev>:<ino>"`), never by the `comm` that
-/// tried: a flood that renames itself on one object is one sample, another
-/// refusal of another hook or object a sample of its own; the text names
-/// who (`comm`, pid) and what. One helper for the agent's held records and
-/// the bus's held repeats, capped refusals and evicted windows.
-pub fn refusal_held_sample(
-    pid: u32,
-    comm: &str,
-    operation: nn_model::FsProtectOperation,
-    dev: u64,
-    ino: u64,
-) -> (String, String) {
-    let what = format!("{operation} {dev}:{ino}");
-    let text = format!("{comm} (pid {pid}) {what}");
-    (what, text)
-}
-
 /// One entry of a summary: the refusals counted under one key, those of
 /// them not made to wait (over their uid's share, or past the wait
 /// budget) and those capped, and the first and the last (their time,
@@ -3225,27 +3206,5 @@ mod tests {
             "at most the budget"
         );
         assert_eq!(DENIAL_WAIT_BUDGET_WAITS * W, 100_000_000, "100 ms a second");
-    }
-
-    /// Lot M15 (review F4): a held refusal's sample is its hook and object,
-    /// its text who tried — the same for any `comm` on that object.
-    #[test]
-    fn a_held_refusal_sample_is_its_hook_and_object() {
-        use nn_model::FsProtectOperation::{Ioctl, Setattr};
-        let (key, text) = refusal_held_sample(41, "m15attacker", Ioctl, 8, 7);
-        assert_eq!(key, format!("{Ioctl} 8:7"));
-        assert_eq!(text, format!("m15attacker (pid 41) {Ioctl} 8:7"));
-        assert_eq!(
-            refusal_held_sample(1, "f1", Setattr, 8, 9).0,
-            refusal_held_sample(2, "f2", Setattr, 8, 9).0
-        );
-        assert_ne!(
-            refusal_held_sample(1, "f1", Setattr, 8, 9).0,
-            refusal_held_sample(1, "f1", Setattr, 8, 10).0
-        );
-        assert_ne!(
-            refusal_held_sample(1, "f1", Setattr, 8, 9).0,
-            refusal_held_sample(1, "f1", Ioctl, 8, 9).0
-        );
     }
 }

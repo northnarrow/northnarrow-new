@@ -322,6 +322,8 @@ how.
   user space: a refusal the bus receives is never lost silently. *For
   you:* a `TelemetryLoss` with the attempt budget's or the ring's drops
   during a tamper attempt means attempts may be missing from the chain.
+  *Evidence:* `attempt_denials_over_budget_are_a_security_loss`,
+  `the_stages_split_the_kernel_s_drops_and_name_the_rest`.
 - **A refusal held past the record budget can be counted, not named.**
   Past NN-L-AT-001's record budget of a uid, a held refusal is a sample of
   the signed `detections_held` row, by its hook and object, with at most 8
@@ -331,13 +333,16 @@ how.
   `comm` and pid: two processes with the same pid (reused by chance, or
   chosen by root with `clone3` and `set_tid`), uid, `comm`, hook and object
   within one row are one key — the count is right, the two identities are
-  not separable.
+  not separable. *Evidence:*
+  `a_refusal_not_queued_is_named_by_actor_object_and_hook` (the key).
 - **A few refusals are counted, not named, at the edges.** Those a pump
   had read when the bus closed at the stop are counted in the signed stop
   row, not named. An agent that crashes loses at most about a second of
   the names of the refusals dropped (the capped ones: up to the 10 s
   sample); the drops themselves are signed within a second. A row whose
   append fails is lost, its refusals still counted in the drop rows.
+  *Evidence:* `the_stop_counts_and_signs_what_is_still_queued`,
+  `the_refusals_dropped_are_named_with_p0_s_drop_row`.
 
 ## Self-protection against root
 
