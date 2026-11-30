@@ -934,7 +934,7 @@ fn shutdown_signed_round_trip() {
         "the start beat after the shutdown: {audit_body}"
     );
     // the exact tail: the stop's rows, in the order the stop writes them —
-    // 1. the event bus's close (`sensor.stop_bus()`): its drops not signed
+    // 1. the event bus's close (`sensor.stop_bus(…)`): its drops not signed
     //    yet (`event_bus_drop`, `event_bus_coalesced`, `event_bus_capped`),
     //    then `event_bus_stop` when it still held events (round i24's run 4:
     //    ten events queued at the close);

@@ -302,6 +302,18 @@ experimental, off by default).
 - **Landlock (lot 399).** On a kernel with Landlock ABI 10 or later the
   worker declares ABI 9, the rights it asks for; before, the core would
   have refused every worker's hello there. No lab kernel has ABI 10.
+- **`nn-admin chain verify` during a rotation (lot M13).** A check that
+  ran while the agent rotated a log verifies the set again, so it never
+  says `OK` over two states: before, it could say `OK` with the rotated
+  archive's rows not counted, or a false break. A rare false `BROKEN`
+  remains possible while the retention runs: run the check again. A set that keeps rotating
+  through four passes is `BROKEN` with "rotated during each of 4 passes":
+  run the check again. New, and `BROKEN`: an archive the signed manifest
+  records as rotated, that is not on disk and was not evicted (the newest
+  archives removed).
+- **The stop's deadline (lot M13).** The stop's wait for the sensor pumps
+  is bounded by the stop's drain budget; a stop cut at its deadline names
+  each stage and when it began in its ERROR line (`stages=`).
 - **A ClientHello read before its connect (lot M11).** The TLS pump can
   read a flow's ClientHello before the connect's pump has handed the
   connect to the flow tracker (it waits for the DNS pumps first); the

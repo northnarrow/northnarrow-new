@@ -283,6 +283,17 @@ how.
   verify` and the files still hold them
   ([EVIDENCE_CHAINS.md](EVIDENCE_CHAINS.md)). *Evidence:*
   `a_head_before_since_with_an_older_archive_still_stops`; lot 319.
+- **A read verb's answer during a rotation.** `fim report`, `net flows`,
+  `net listeners` and `canary list` read a log's active file and its
+  archives one after the other, with no snapshot of the set: an answer
+  read while the agent rotates that log can leave out, or repeat, the rows
+  of the archive rotated in between, and not say so. `nn-admin chain
+  verify` reads a set that rotated during its pass again, and the files
+  hold every row. *For you:* ask again; for the complete record, use
+  `nn-admin chain verify` and the files
+  ([EVIDENCE_CHAINS.md](EVIDENCE_CHAINS.md)). *Evidence:*
+  `a_rotation_during_the_verify_is_not_a_shorter_chain` (the same race, on
+  the verifier).
 
 ## Self-protection against root
 

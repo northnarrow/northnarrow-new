@@ -60,6 +60,11 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   version stops the run, the rollback never asks a window with an empty
   key, and the scripts' test settings are ignored on a real host. A
   refusal names what to do for its reason.
+- Lot M14: the signing library curve25519-dalek moves from 5.0.0 to 5.1.0 for
+  RUSTSEC-2026-0620 (a scalar-multiplication bug in its AVX-512 backend);
+  NorthNarrow never selects that backend (release builds target x86-64-v2 and
+  set no dalek backend cfg), so the signatures were not affected, and the
+  update keeps `cargo audit` clean.
 - Lot M10 (external-audit quick wins): `NN_ALLOW_UNVERIFIED_BINARY=1`, the
   development override of the boot manifest check, is honoured only by a
   build with the cargo feature `dev-unverified` (off by default, named
@@ -81,6 +86,24 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   resumed by its own session before the verdict.
 
 #### Fixed
+- Lot M13: four tests that failed now and then, each traced to its cause.
+  `nn-admin chain verify` (and every full check of a rotating log) could
+  report a set `OK` with rows missing, or a false break, when the agent
+  rotated the log during the check: it listed the archives, then read the
+  active file after the rotation, and verified a prefix of the chain. It
+  now takes the archives' names before and after each pass, verifies
+  again a set that changed (four passes at most,
+  then `BROKEN`: "rotated during each of 4 passes"), and reports as broken
+  an archive whose rotation the signed manifest records but which is gone
+  with no eviction recorded (before, it went unnoticed when the active file
+  after it was empty and no checkpoint named it). The agent's stop no
+  longer overruns its deadline at the event bus: the wait for the sensor
+  pumps to end is bounded by what the stop's drain budget leaves, the pumps
+  still running then are named (WARN), and a stop cut at its deadline names
+  each stage it entered and when. In the tests: a namespace test's child no
+  longer waits forever on a lock another test held at the fork (the CI test
+  job held for hours twice), every such child is bounded, and the CI test
+  job has a 45-minute bound.
 - Lot M11: the closed row of an outbound TLS flow carries its ClientHello
   fingerprint even when the TLS pump read the hello before the connect
   reached the flow tracker. The connect's pump feeds the tracker after it

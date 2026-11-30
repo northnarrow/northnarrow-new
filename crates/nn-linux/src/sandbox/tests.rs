@@ -15,6 +15,10 @@ fn in_child(setup: impl Fn() -> bool, body: fn() -> i32) -> i32 {
     let pid = unsafe { libc::fork() };
     assert!(pid >= 0, "fork");
     if pid == 0 {
+        // lot M13 (the review of #659): a child held (a lock another
+        // test's thread held at the fork) ends, failing its test
+        // SAFETY: alarm has no preconditions.
+        unsafe { libc::alarm(60) };
         // the child holds copies of every descriptor of the test process
         // (other tests' sockets among them): let them go at once, so that
         // no test sees its peer kept open by this child
@@ -455,6 +459,10 @@ fn the_level_declares_what_the_kernel_gave() {
     let pid = unsafe { libc::fork() };
     assert!(pid >= 0);
     if pid == 0 {
+        // lot M13 (the review of #659): a child held (a lock another
+        // test's thread held at the fork) ends, failing its test
+        // SAFETY: alarm has no preconditions.
+        unsafe { libc::alarm(60) };
         let mut level = SandboxLevel::default();
         let ok = landlock_restrict(&Profile::parse(3), &mut level).is_ok();
         let out = [
@@ -916,6 +924,10 @@ fn the_export_landlock_grants_its_directory_and_pins_its_port() {
     let pid = unsafe { libc::fork() };
     assert!(pid >= 0);
     if pid == 0 {
+        // lot M13 (the review of #659): a child held (a lock another
+        // test's thread held at the fork) ends, failing its test
+        // SAFETY: alarm has no preconditions.
+        unsafe { libc::alarm(60) };
         let mut level = SandboxLevel::default();
         let ok = landlock_restrict(&profile, &mut level).is_ok();
         // SAFETY: openat of a path inside the rule, and of one outside it.

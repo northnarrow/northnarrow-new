@@ -347,12 +347,50 @@ mod tests {
         fs::rename(&upgrade, &sleep).unwrap();
         let after = LinuxHost::file_id(&exe);
         let path_now = LinuxHost::file_id(&sleep);
+        // lot M13: a reading that differs says what the child and its link
+        // were then (twice in CI: `None` for the image), before the kill
+        let seen =
+            (running != started || after != started).then(|| exe_diagnosis(&mut child, &exe));
         child.kill().unwrap();
         child.wait().unwrap();
-        assert!(started.is_some());
-        assert_eq!(running, started);
-        assert_eq!(after, started);
-        assert_ne!(path_now, started);
+        let why = || {
+            format!(
+                "started {started:?} running {running:?} after {after:?} path now {path_now:?} \
+                 own {own:?}; {}",
+                seen.as_deref().unwrap_or("-")
+            )
+        };
+        assert!(started.is_some(), "{}", why());
+        assert_eq!(running, started, "{}", why());
+        assert_eq!(after, started, "{}", why());
+        assert_ne!(path_now, started, "{}", why());
+    }
+
+    /// Lot M13: what a child and its `/proc/<pid>/exe` are now, for a
+    /// failure's message — its wait status, its state in `stat`, the link
+    /// read and opened (each error with its errno).
+    fn exe_diagnosis(child: &mut std::process::Child, exe: &Path) -> String {
+        let status = match child.try_wait() {
+            Ok(Some(st)) => format!("ended: {st:?}"),
+            Ok(None) => "running".to_string(),
+            Err(e) => format!("wait: {e}"),
+        };
+        let dir = exe.parent().unwrap();
+        let state = fs::read_to_string(dir.join("stat"))
+            .ok()
+            .and_then(|s| {
+                s.rsplit_once(") ")
+                    .and_then(|(_, rest)| rest.split(' ').next().map(str::to_string))
+            })
+            .unwrap_or_else(|| "unreadable".to_string());
+        let link = fs::read_link(exe)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|e| format!("error {e}"));
+        let opened = match antitamper_bpf::kernel_roots::open(exe, libc::O_PATH) {
+            Ok(f) => format!("opened, {:?}", f.metadata().map(|m| m.file_type())),
+            Err(e) => format!("error {e}"),
+        };
+        format!("child {status}, state {state}, link {link}, open {opened}")
     }
 
     /// Lot 288: what `exe` (a child's `/proc/<pid>/exe`) opens once the

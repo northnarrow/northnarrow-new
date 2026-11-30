@@ -15611,3 +15611,18 @@ no level changed.
 
       Every new-to-new run used a window per tree (audit chain verified),
       never the host-wide one; `systemctl --failed` stayed empty.
+- Lot M13 (lane M, the flaky tests root-caused; no level change, host
+  only, no lab round). The actions chain's rotation test: the full verifier
+  read a torn set (the archives listed before a rotation, the active file
+  after it) and reported `OK` with the rotated archive's rows missing; it now
+  verifies again a set that changed during its pass, and an archive the
+  manifest records as rotated that is gone unevicted is a break. The CI
+  hangs (5 h on #653, 70 min on #647): a namespace test's forked child held
+  on the anchored directories' lock another test's thread held at the fork;
+  the fork takes that lock itself, every namespace child is bounded by an
+  alarm (an xtask rule), and the CI test job by 45 min. The 6.8 privileged
+  suite's signed shutdown cut at 1.5 s in `bus`: the pumps' wait (a fixed
+  0.5 s) was not bounded by the stop's drain budget; it is now, and the
+  deadline's note names each stage and when it began. The posture image
+  test's `None`: not reproduced (240 of 240 under 24 parallel copies); its
+  failure now says the child's status, state and link.

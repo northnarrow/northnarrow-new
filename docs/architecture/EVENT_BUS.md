@@ -814,7 +814,9 @@ never silent — with every drop not yet in a row signed whatever its
 window. A batch a pump had read and the closed bus refused is counted in
 the same row (`refused_at_close`, review of #474): the stop asks the pump
 threads to end and waits for them (at most two of their waits) before it
-signs.
+signs. Lot M13: the stop waits for its pumps within its drain bound;
+pumps still running then are named in the row (`pumps_running`, with
+`complete: false`): a batch one reads after it is not in the count.
 
 Coalesced denials (§2) are not lost: each sample signs the repeats counted
 since the last row (`event_bus_coalesced`: the key — pid, operation, inode
