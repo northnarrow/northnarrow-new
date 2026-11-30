@@ -8995,7 +8995,11 @@ fn a_root_planted_during_the_move_is_set_aside_never_reused() {
         mv() { if [ \"$4\" = \"$BPFFS_ROOT\" ] && [ ! -e \"$T/failed-once\" ]; then : > \"$T/failed-once\"; return 1; fi; command mv \"$@\"; }";
     let (_, out, err) = handover_run(&dir, flaky, "handover_next_takes_name; echo rc=$?");
     assert!(out.contains("rc=0"), "{out}{err}");
-    assert_eq!(ino(&dir.join("bpf/northnarrow")), next, "taken at the second try");
+    assert_eq!(
+        ino(&dir.join("bpf/northnarrow")),
+        next,
+        "taken at the second try"
+    );
     // the rollback of the stop: the next root (still beside a planted name)
     // takes the name back, the old set stays where the manifest says
     fs::remove_dir_all(dir.join("bpf/northnarrow")).unwrap();
