@@ -1050,6 +1050,162 @@ pub struct DrainCount {
     pub undecoded: u64,
 }
 
+/// Fix round of #662 (the drain's cap): the most distinct (actor, object,
+/// hook) keys the signed summary of the records past [`DRAIN_SIGNED_MAX`]
+/// keeps — a flood of one trivial refusal is one key, so the refusal that
+/// matters keeps its own.
+pub const DRAIN_SUMMARY_KEYS: usize = 64;
+
+/// The most distinct (ring, hook) pairs the summary counts once its keys
+/// are full: every hook that refused stays named.
+pub const DRAIN_SUMMARY_HOOKS: usize = 64;
+
+/// The op of the summary's signed record.
+pub const PREDECESSOR_SUMMARY_OP: &str = "upgrade_handover_predecessor_summary";
+
+/// Who did what to what, in one predecessor record: the summary's key.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RecordKey {
+    /// The ring.
+    pub ring: String,
+    /// The hook or operation (`undecoded` for another size).
+    pub hook: String,
+    /// The actor (pid and comm).
+    pub actor: String,
+    /// The object (inode, BPF argument, window detail).
+    pub object: String,
+}
+
+/// The [`RecordKey`] of one record of the ring `ring`.
+pub fn record_key(ring: &str, bytes: &[u8]) -> RecordKey {
+    use common::wire::{BpfSyscallRaw, FsProtectDenialRaw, WindowEventRaw};
+    let comm = |c: &[u8]| {
+        let end = c.iter().position(|b| *b == 0).unwrap_or(c.len());
+        String::from_utf8_lossy(&c[..end])
+            .chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .collect::<String>()
+    };
+    let key = |hook: String, actor: String, object: String| RecordKey {
+        ring: ring.to_string(),
+        hook,
+        actor,
+        object,
+    };
+    let decoded = match ring {
+        "FS_PROTECT_EVENTS" => bytemuck::try_from_bytes::<FsProtectDenialRaw>(bytes)
+            .ok()
+            .map(|r| {
+                key(
+                    format!("operation {}", r.operation),
+                    format!("{} {}", r.attacker_pid, comm(&r.attacker_comm)),
+                    format!("{}:{}", r.target_dev, r.target_ino),
+                )
+            }),
+        "BPF_SYSCALL_EVENTS" => bytemuck::try_from_bytes::<BpfSyscallRaw>(bytes)
+            .ok()
+            .map(|r| {
+                key(
+                    format!("cmd {}", r.cmd),
+                    format!("{} {}", r.pid, comm(&r.comm)),
+                    format!("arg {}", r.arg),
+                )
+            }),
+        "WINDOW_EVENTS" => bytemuck::try_from_bytes::<WindowEventRaw>(bytes)
+            .ok()
+            .map(|r| {
+                key(
+                    format!(
+                        "kind {} class {} operation {}",
+                        r.kind, r.class, r.operation
+                    ),
+                    format!("{}", r.tgid),
+                    format!("detail {}", r.detail),
+                )
+            }),
+        _ => None,
+    };
+    decoded.unwrap_or_else(|| {
+        key(
+            "undecoded".to_string(),
+            "?".to_string(),
+            format!("{} bytes", bytes.len()),
+        )
+    })
+}
+
+/// Fix round of #662: the records counted past [`DRAIN_SIGNED_MAX`],
+/// coalesced — per (actor, object, hook) up to [`DRAIN_SUMMARY_KEYS`],
+/// then per (ring, hook) up to [`DRAIN_SUMMARY_HOOKS`], then one count:
+/// a bounded cost, one signed record at the end ([`Self::fields`]).
+#[derive(Debug, Default, Clone)]
+pub struct DrainSummary {
+    keys: std::collections::BTreeMap<RecordKey, (u64, u64, u64)>,
+    hooks: std::collections::BTreeMap<(String, String), u64>,
+    other: u64,
+}
+
+impl DrainSummary {
+    /// Count one record (its rank in the drain).
+    pub fn note(&mut self, key: RecordKey, rank: u64) {
+        if let Some((n, _, last)) = self.keys.get_mut(&key) {
+            *n += 1;
+            *last = rank;
+            return;
+        }
+        if self.keys.len() < DRAIN_SUMMARY_KEYS {
+            self.keys.insert(key, (1, rank, rank));
+            return;
+        }
+        let hook = (key.ring, key.hook);
+        if let Some(n) = self.hooks.get_mut(&hook) {
+            *n += 1;
+        } else if self.hooks.len() < DRAIN_SUMMARY_HOOKS {
+            self.hooks.insert(hook, 1);
+        } else {
+            self.other += 1;
+        }
+    }
+
+    /// Nothing counted.
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty() && self.hooks.is_empty() && self.other == 0
+    }
+
+    /// The summary's signed fields — `None` when nothing was counted.
+    pub fn fields(&self, generation: u64) -> Option<serde_json::Value> {
+        if self.is_empty() {
+            return None;
+        }
+        let keys: Vec<serde_json::Value> = self
+            .keys
+            .iter()
+            .map(|(k, (n, first, last))| {
+                serde_json::json!({
+                    "ring": k.ring, "hook": k.hook, "actor": k.actor, "object": k.object,
+                    "count": n, "first_rank": first, "last_rank": last,
+                })
+            })
+            .collect();
+        let hooks: Vec<serde_json::Value> = self
+            .hooks
+            .iter()
+            .map(|((ring, hook), n)| serde_json::json!({"ring": ring, "hook": hook, "count": n}))
+            .collect();
+        let counted = self.keys.values().map(|v| v.0).sum::<u64>()
+            + self.hooks.values().sum::<u64>()
+            + self.other;
+        Some(serde_json::json!({
+            "source": "predecessor",
+            "generation": generation,
+            "counted": counted,
+            "keys": keys,
+            "past_the_keys_by_hook": hooks,
+            "past_the_hooks": self.other,
+        }))
+    }
+}
+
 /// One predecessor record of the ring `ring`, decoded as this build reads
 /// that ring's records (`None`: another size), for its signed record —
 /// marked as the predecessor's. The self-test's expected denial is NEVER
@@ -1098,6 +1254,8 @@ pub struct Drain {
     /// Rings named by the manifest that could not be opened (why).
     pub unopened: Vec<String>,
     pub count: DrainCount,
+    /// The records past [`DRAIN_SIGNED_MAX`], coalesced.
+    pub summary: DrainSummary,
 }
 
 impl Drain {
@@ -1129,6 +1287,7 @@ impl Drain {
             rings,
             unopened,
             count: DrainCount::default(),
+            summary: DrainSummary::default(),
         }
     }
 
@@ -1138,26 +1297,48 @@ impl Drain {
     }
 
     /// Read every record the rings hold now, each one signed (the first
-    /// [`DRAIN_SIGNED_MAX`]) or counted.
+    /// [`DRAIN_SIGNED_MAX`]) or counted into the summary.
     pub fn drain(&mut self, sign_one: &mut dyn FnMut(serde_json::Value)) {
         for (name, rb) in &mut self.rings {
             while let Some(item) = rb.next() {
-                self.count.total += 1;
                 let bytes: &[u8] = &item;
-                if describe_record(name, bytes).is_none() {
-                    self.count.undecoded += 1;
-                }
-                if self.count.signed < DRAIN_SIGNED_MAX {
-                    self.count.signed += 1;
-                    sign_one(record_fields(
-                        self.generation,
-                        name,
-                        self.count.total,
-                        bytes,
-                    ));
-                }
+                note_record(
+                    self.generation,
+                    &mut self.count,
+                    &mut self.summary,
+                    name,
+                    bytes,
+                    sign_one,
+                );
             }
         }
+    }
+
+    /// The summary's signed fields ([`DrainSummary::fields`]).
+    pub fn summary_fields(&self) -> Option<serde_json::Value> {
+        self.summary.fields(self.generation)
+    }
+}
+
+/// One drained record of `ring`: counted, signed while under
+/// [`DRAIN_SIGNED_MAX`], coalesced into `summary` past it.
+pub fn note_record(
+    generation: u64,
+    count: &mut DrainCount,
+    summary: &mut DrainSummary,
+    ring: &str,
+    bytes: &[u8],
+    sign_one: &mut dyn FnMut(serde_json::Value),
+) {
+    count.total += 1;
+    if describe_record(ring, bytes).is_none() {
+        count.undecoded += 1;
+    }
+    if count.signed < DRAIN_SIGNED_MAX {
+        count.signed += 1;
+        sign_one(record_fields(generation, ring, count.total, bytes));
+    } else {
+        summary.note(record_key(ring, bytes), count.total);
     }
 }
 
@@ -1636,6 +1817,107 @@ mod tests {
         assert_eq!(closed.dances(), 3);
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// Named test (the fix round of #662, the drain's cap): past
+    /// DRAIN_SIGNED_MAX the predecessor's records are coalesced per (actor,
+    /// object, hook) — a flood of one trivial refusal cannot hide the one
+    /// that matters: it keeps its own key, signed in one summary; past the
+    /// keys every hook stays named; the cost is bounded.
+    #[test]
+    fn a_flood_past_the_signed_records_cannot_hide_the_one_that_matters() {
+        use common::wire::FsProtectDenialRaw;
+        let rec = |pid: u32, ino: u64, op: u8| {
+            let mut r: FsProtectDenialRaw = bytemuck::Zeroable::zeroed();
+            r.attacker_pid = pid;
+            r.target_ino = ino;
+            r.target_dev = 8;
+            r.operation = op;
+            r.attacker_comm[..4].copy_from_slice(b"spam");
+            bytemuck::bytes_of(&r).to_vec()
+        };
+        let (mut count, mut summary) = (DrainCount::default(), DrainSummary::default());
+        let signed = std::cell::Cell::new(0u64);
+        let mut sign_one = |_: serde_json::Value| signed.set(signed.get() + 1);
+        for _ in 0..10_000 {
+            note_record(
+                7,
+                &mut count,
+                &mut summary,
+                "FS_PROTECT_EVENTS",
+                &rec(66, 1, 1),
+                &mut sign_one,
+            );
+        }
+        // the one that matters, past the signed ones
+        note_record(
+            7,
+            &mut count,
+            &mut summary,
+            "FS_PROTECT_EVENTS",
+            &rec(99, 4242, 3),
+            &mut sign_one,
+        );
+        assert_eq!(signed.get(), DRAIN_SIGNED_MAX);
+        assert_eq!((count.total, count.signed), (10_001, DRAIN_SIGNED_MAX));
+        let v = summary.fields(7).unwrap();
+        assert_eq!(v["counted"], 10_001 - DRAIN_SIGNED_MAX);
+        let keys = v["keys"].as_array().unwrap();
+        assert_eq!(keys.len(), 2, "{v}");
+        let it = keys
+            .iter()
+            .find(|k| k["object"] == "8:4242")
+            .expect("its own key");
+        assert_eq!(it["count"], 1);
+        assert_eq!(it["actor"], "99 spam");
+        assert_eq!(it["hook"], "operation 3");
+        assert_eq!(it["first_rank"], 10_001);
+        // past the keys: by hook, then one count — bounded
+        let mut summary = DrainSummary::default();
+        let mut count = DrainCount {
+            signed: DRAIN_SIGNED_MAX,
+            ..Default::default()
+        };
+        for i in 0..(DRAIN_SUMMARY_KEYS as u64 + 10) {
+            note_record(
+                7,
+                &mut count,
+                &mut summary,
+                "FS_PROTECT_EVENTS",
+                &rec(1, 100 + i, 1),
+                &mut sign_one,
+            );
+        }
+        note_record(
+            7,
+            &mut count,
+            &mut summary,
+            "FS_PROTECT_EVENTS",
+            &rec(1, 9, 5),
+            &mut sign_one,
+        );
+        for op in 0..=255u8 {
+            note_record(
+                7,
+                &mut count,
+                &mut summary,
+                "BPF_SYSCALL_EVENTS",
+                &[op; 3],
+                &mut sign_one,
+            );
+        }
+        let v = summary.fields(7).unwrap();
+        assert_eq!(v["keys"].as_array().unwrap().len(), DRAIN_SUMMARY_KEYS);
+        let hooks = v["past_the_keys_by_hook"].as_array().unwrap();
+        assert!(hooks.len() <= DRAIN_SUMMARY_HOOKS);
+        assert!(
+            hooks
+                .iter()
+                .any(|h| h["hook"] == "operation 5" && h["count"] == 1),
+            "{v}"
+        );
+        assert_eq!(v["counted"], DRAIN_SUMMARY_KEYS as u64 + 11 + 256);
+        assert!(DrainSummary::default().fields(7).is_none());
     }
 
     /// Named test (lot 2.4b, B4; the fix round of #662, F4): the state the

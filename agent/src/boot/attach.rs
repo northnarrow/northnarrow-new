@@ -944,6 +944,10 @@ fn run_handover_release(
             // what the predecessor's hooks recorded up to their release
             drain.drain(&mut sign_one);
             let count = drain.count;
+            // fix round of #662: the records past the signed ones, coalesced
+            if let Some(v) = drain.summary_fields() {
+                sign(ho::PREDECESSOR_SUMMARY_OP, "detected", v);
+            }
             drop(drain);
             ho::forget_adopted();
             if let Err(e) = ho::remove_manifest(std::path::Path::new(ho::MANIFEST_PATH), state_dir)
@@ -963,6 +967,9 @@ fn run_handover_release(
         Err(why) => {
             drain.drain(&mut sign_one);
             let count = drain.count;
+            if let Some(v) = drain.summary_fields() {
+                sign(ho::PREDECESSOR_SUMMARY_OP, "detected", v);
+            }
             if let Err(e) = ho::write_state(state_path, &ho::State::Kept(g, why.clone())) {
                 warn!(error = %e, "anti-tamper handover: the state not written");
             }
@@ -1253,6 +1260,20 @@ mod tests {
             "the joined outcome judged"
         );
         assert!(release.contains("losses.since(ProofLosses::now(bus))"));
+        // fix round of #662: the records past the signed ones, coalesced and
+        // signed in both outcomes, after the last drain
+        assert_eq!(release.matches("drain.summary_fields()").count(), 2);
+        for branch in [
+            &release[release.find("Ok(verified) => {").unwrap()
+                ..release.find("Err(why) => {").unwrap()],
+            &release[release.find("Err(why) => {").unwrap()..],
+        ] {
+            let last = branch.rfind("drain.drain(&mut sign_one);").unwrap();
+            let summary = branch
+                .find("sign(ho::PREDECESSOR_SUMMARY_OP, \"detected\", v);")
+                .unwrap();
+            assert!(last < summary, "{branch}");
+        }
         // lab round r10: the pump's tap opened before the handover
         // self-test, closed once the proof is decided
         let st_fn = body("pub(crate) fn self_test(");
