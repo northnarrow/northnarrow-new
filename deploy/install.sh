@@ -3088,7 +3088,7 @@ handover_move_root() {
 }
 # Start the new agent beside the old set and wait for its word.
 handover_start_agent() {
-    local i st
+    local i st restarted=0
     echo "$NN_SELF: starting the new agent beside the old set (up to ${HANDOVER_WAIT}s for its handover)"
     systemctl start northnarrow-agent.service || true
     for ((i = 0; i < HANDOVER_WAIT * 2; i++)); do
@@ -3111,6 +3111,16 @@ handover_start_agent() {
             # one more read: its last word may follow its exit
             st=$(head -n 1 -- "$HANDOVER_STATE" 2>/dev/null) || st=""
             [[ $st == kept\ * ]] && { HANDOVER_FAILURE="the new agent kept the old set enforcing: ${st#kept }"; return 1; }
+            # it stopped after its attach, before the release (a crash):
+            # started once more, it re-adopts the old set per its manifest
+            # (its own root is this handover's) — never a second time
+            if [[ $st == attached\ * || $st == releasing\ * ]] && (( ! restarted )); then
+                restarted=1
+                echo "$NN_SELF: the new agent stopped after its attach (${st}): started again, it adopts the old set again"
+                systemctl reset-failed northnarrow-agent.service 2>/dev/null || true
+                systemctl start northnarrow-agent.service || true
+                continue
+            fi
             [[ $st == released\ * ]] && return 0
             [[ $st == alone\ * ]] && { handover_drop_leftover; return 0; }
             HANDOVER_FAILURE="the new agent stopped before its handover (${st:-no state}): the old set stays enforcing"

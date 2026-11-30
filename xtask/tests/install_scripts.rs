@@ -9071,6 +9071,15 @@ fn the_upgrade_goes_on_only_once_the_new_agent_released_the_old_set() {
         out.contains("rc=1") && out.contains("no handover within 1s"),
         "{out}"
     );
+    // a crash after its attach: started once more (it re-adopts), never twice
+    let _ = fs::remove_file(dir.join("calls"));
+    let (_, out, _) = run(Some("releasing 5\n"), "failed", 2);
+    assert!(
+        out.contains("rc=1") && out.contains("started again, it adopts the old set again"),
+        "{out}"
+    );
+    let calls = fs::read_to_string(dir.join("calls")).unwrap_or_default();
+    assert_eq!(calls.matches("start").count(), 2, "{calls}");
     let (_, out, _) = run(Some("attached 5\n"), "activating", 1);
     assert!(
         out.contains("rc=1") && out.contains("no handover within"),

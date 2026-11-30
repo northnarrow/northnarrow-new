@@ -694,7 +694,7 @@ fn run_handover_release(
     );
     // the lab's failure injection (a debug-trigger build only)
     #[cfg(feature = "debug-trigger")]
-    if std::path::Path::new(HANDOVER_REFUSE_TRIGGER).exists() {
+    if std::fs::remove_file(HANDOVER_REFUSE_TRIGGER).is_ok() {
         proof = Err(format!(
             "debug trigger {HANDOVER_REFUSE_TRIGGER}: the proof refused"
         ));
@@ -760,7 +760,8 @@ fn run_handover_release(
 }
 
 /// Lot 2.4b: the lab's failure injection — with this file present, a
-/// debug-trigger build refuses its handover proof.
+/// debug-trigger build removes it and refuses its handover proof (one
+/// shot: the rollback's restored agent proves itself).
 #[cfg(feature = "debug-trigger")]
 pub(crate) const HANDOVER_REFUSE_TRIGGER: &str = "/run/nn-debug-handover-refuse";
 
