@@ -120,6 +120,11 @@ pub fn boot_named(detail: &str) -> Option<&str> {
 /// again itself (its successor row follows).
 pub const KIND_STAND_DOWN_ENDED: &str = "role_stand_down_ended";
 
+/// The review of #669 (P3-2): the chain reached what is read
+/// ([`CHAIN_MAX_BYTES`]) with its rotation refused — its last row: the rows
+/// after it, until it rotates, are the watchdog's journal's only.
+pub const KIND_CHAIN_FULL: &str = "witness_chain_full";
+
 /// The agent's watchdog round, in seconds: its refresh of the verified
 /// watchdog, then the import of the witness rows — the first at its start.
 pub const AGENT_ROUND_SECS: u64 = 30;

@@ -144,6 +144,10 @@ async fn main() -> ExitCode {
             // this watchdog registered at its start must not stay protected
             // for whoever reuses it (idempotent after the teardown).
             let _ = unregister_self_pid(&bpffs_root, std::process::id());
+            // The review of #669 (P3-5): and the arm it declared (idempotent
+            // after the teardown) — no arm of a gone watchdog lasts into its
+            // successor's start
+            let _ = northnarrow_watchdog::arm::withdraw(&bpffs_root);
             // Lab PR 216: a status of its own, and a record the agent signs
             // — systemd restarts the watchdog (`Restart=always`).
             error!(
@@ -861,8 +865,9 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
 
                 // Best-effort: remove the dead agent's pidfile
                 // BEFORE respawn so the wait for the new agent
-                // doesn't immediately read the dead PID.
-                let _ = std::fs::remove_file(&cli.agent_pidfile);
+                // doesn't immediately read the dead PID (the review of
+                // #669, P3-6: a new agent's is kept).
+                northnarrow_watchdog::remove_exited_agent_pidfile(&cli.agent_pidfile, agent_pid);
 
                 // External audit WDG-009: a stop request is honoured while
                 // the respawn runs (the start job, then up to 30 s for the
@@ -1313,17 +1318,20 @@ async fn respawn_cycle(
     // Lot 2.5 (A2, R9-1): the role armed for this start only — after the
     // gate's judgement, disarmed once the new agent is found, its start
     // failed, or a stop signal ended the wait (the guard's drop).
-    let _armed = northnarrow_watchdog::arm::arm_for_start(bpffs_root, hold_path, old_pid);
-    // External audit WDG-009: off the runtime's only thread.
-    respawn_agent_off_runtime(backend)
-        .await
-        .context("starting the agent")?;
+    let armed = northnarrow_watchdog::arm::arm_for_start(bpffs_root, hold_path, old_pid);
+    // The review of #669 (P3-5): renewed while the start and the wait for
+    // its agent run (a start job and a bootstrap past the arm's 30 s on a
+    // loaded host were refused the role: a false "tamper suspected" hold)
+    let started = async {
+        // External audit WDG-009: off the runtime's only thread.
+        respawn_agent_off_runtime(backend)
+            .await
+            .context("starting the agent")?;
 
-    // External audit WDG-003: the new agent is verified before it is
-    // protected or watched. External audit DEP-004: a queued start job
-    // proves nothing — the unit may fail its bpffs pre-flight, be skipped or
-    // be stopped before it runs; the missing pidfile is what says so.
-    let (new_pid, new_fd) =
+        // External audit WDG-003: the new agent is verified before it is
+        // protected or watched. External audit DEP-004: a queued start job
+        // proves nothing — the unit may fail its bpffs pre-flight, be skipped
+        // or be stopped before it runs; the missing pidfile is what says so.
         open_agent_pidfd_with_retry(pidfile, NEW_AGENT_PIDFILE_DEADLINE, agent_bin)
             .await
             .with_context(|| match backend {
@@ -1335,7 +1343,12 @@ async fn respawn_cycle(
                     "agent spawned, but no verified pidfile within {} s",
                     NEW_AGENT_PIDFILE_DEADLINE.as_secs()
                 ),
-            })?;
+            })
+    };
+    let (new_pid, new_fd) = tokio::select! {
+        r = started => r?,
+        never = northnarrow_watchdog::arm::keep_armed(armed.as_ref()) => match never {},
+    };
 
     // Lot 374: who took the role — where it was started and what it
     // shows. Only the restart of the agent's unit with nothing foreign in it
@@ -1432,8 +1445,10 @@ async fn stand_down(
         return StandDownEnd::Ended;
     };
     let holds = hold_record_path(&cli.shutdown_marker);
-    // the dead agent's pidfile would read as live once its pid is reused
-    let _ = std::fs::remove_file(&cli.agent_pidfile);
+    // the dead agent's pidfile would read as live once its pid is reused;
+    // the review of #669 (P3-6): one the window's agent wrote already is
+    // kept
+    northnarrow_watchdog::remove_exited_agent_pidfile(&cli.agent_pidfile, old_pid);
     let started = Instant::now();
     sd_notify_status(&format!(
         "the agent stood down for the window (generation {}): watching for the agent it starts",
@@ -1875,8 +1890,13 @@ async fn hold(
     witness: &mut Option<northnarrow_watchdog::witness::Witness>,
 ) -> std::result::Result<(u32, OwnedFd), &'static str> {
     let why = held.why;
-    // Once the dead agent's PID is reused its pidfile would read as live.
-    let _ = std::fs::remove_file(&cli.agent_pidfile);
+    // The review of #669 (P2-2): the respawn gate's refusal this hold
+    // stands on (its own, or its last retry's), while it stands
+    let mut refused =
+        (why == nn_proto::watchdog_hold::REASON_RESPAWN_HELD).then(|| held.detail.clone());
+    // Once the dead agent's PID is reused its pidfile would read as live
+    // (the review of #669, P3-6: a new agent's is kept).
+    northnarrow_watchdog::remove_exited_agent_pidfile(&cli.agent_pidfile, held.agent_pid);
     sd_notify_status(&hold_status_line(why, Duration::ZERO, retry.next_wait()));
     let unit_state = match backend {
         RespawnBackend::SystemdUnit { unit } => {
@@ -1937,8 +1957,8 @@ async fn hold(
     let armed = northnarrow_watchdog::arm::arm_for_start(&cli.bpffs_root, &path, held.agent_pid);
     let outcome = tokio::select! {
         out = hold_until_agent_returns(&cli.agent_pidfile, HOLD_POLL, shutdown, agent_bin) => out,
-        never = hold_supervision(why, backend, &path, held.agent_pid, started, &mut *retry, &cli.bpffs_root) => match never {},
-        never = keep_armed(armed.as_ref()) => match never {},
+        never = hold_supervision(why, backend, &path, held.agent_pid, started, (&mut *retry, &mut refused), &cli.bpffs_root) => match never {},
+        never = northnarrow_watchdog::arm::keep_armed(armed.as_ref()) => match never {},
     };
     drop(armed);
     match outcome {
@@ -1950,11 +1970,18 @@ async fn hold(
             // clean restart.
             let judged = judge_successor(held.agent_pid, pid);
             let (given, successor) = (judged.given, judged.detail.clone());
+            // The review of #669 (P2-2): the hold armed the role while the
+            // gate refused the host — a start outside a window then took it
+            // unjudged (High; not refused: an operator's start ends a hold)
+            let in_window = antitamper_bpf::window_open(&cli.bpffs_root).unwrap_or(false);
+            let (kind, detail) = northnarrow_watchdog::witness::hold_successor_row(
+                refused.as_deref(),
+                in_window,
+                (judged.given, judged.confirmed),
+                &successor,
+            );
             if let Some(w) = witness.as_mut() {
-                w.record_or_log(
-                    northnarrow_watchdog::witness::successor_kind(judged.given, judged.confirmed),
-                    &successor,
-                );
+                w.record_or_log(kind, &detail);
             }
             // The re-check of #582 (N2): an operator's start inside a signed
             // window ends the hold with the host as the operator left it as
@@ -2011,25 +2038,6 @@ async fn hold(
     }
 }
 
-/// Lot 2.5 (A2, R9-1): renew `armed` every
-/// [`northnarrow_watchdog::arm::ARM_REFRESH`], never returning (nothing to
-/// renew: pending).
-async fn keep_armed(armed: Option<&northnarrow_watchdog::arm::Armed>) -> std::convert::Infallible {
-    let Some(armed) = armed else {
-        std::future::pending::<()>().await;
-        unreachable!("a pending future never completes");
-    };
-    let mut tick = tokio::time::interval(northnarrow_watchdog::arm::ARM_REFRESH);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    tick.tick().await;
-    loop {
-        tick.tick().await;
-        if let Err(e) = armed.renew() {
-            warn!(target: "watchdog.arm", error = %e, "the agent's role not armed again");
-        }
-    }
-}
-
 /// Lab PR 216: what a hold does while it waits, never returning — the
 /// caller races it against the agent's return. Every
 /// [`HOLD_STATUS_EVERY`] it refreshes the `STATUS=` line; every
@@ -2042,7 +2050,7 @@ async fn hold_supervision(
     holds: &std::path::Path,
     agent_pid: u32,
     started: Instant,
-    retry: &mut HoldRetry,
+    (retry, refused): (&mut HoldRetry, &mut Option<String>),
     bpffs_root: &std::path::Path,
 ) -> std::convert::Infallible {
     let mut tick = ping_ticker(HOLD_STATUS_EVERY);
@@ -2094,6 +2102,9 @@ async fn hold_supervision(
                     found,
                 }
             });
+            // the review of #669 (P2-2): the gate's refusal the hold
+            // stands on, as this retry judged it
+            refused.clone_from(&host.hold);
             if let Some(why) = host.hold {
                 error!(target: "watchdog.tamper", attempt, why = %why, "hold retry skipped: the host changed during the vacancy");
                 let skipped = nn_proto::watchdog_hold::HoldRecord {

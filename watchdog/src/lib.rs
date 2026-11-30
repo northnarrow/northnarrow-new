@@ -2079,6 +2079,30 @@ impl Honoured {
     }
 }
 
+/// The review of #669 (P3-6): the agent's pidfile removed only while it
+/// names `exited` — the agent whose exit the watchdog handles (its pid,
+/// once reused, would read as live). One a new agent already wrote (the
+/// window's start, an operator's, the start the watchdog waits for) is
+/// kept: removed, the watchdog's own wait for it never ends, and the
+/// install's health check fails. `true` when removed.
+pub fn remove_exited_agent_pidfile(pidfile: &Path, exited: u32) -> bool {
+    match read_pid_from_file(pidfile) {
+        Ok(pid) if pid == exited => std::fs::remove_file(pidfile).is_ok(),
+        Ok(pid) => {
+            info!(
+                target: "watchdog",
+                pid,
+                exited,
+                path = %pidfile.display(),
+                "the agent's pidfile names a new agent: kept"
+            );
+            false
+        }
+        // absent, or no pid: nothing a wait would take for an agent
+        Err(_) => false,
+    }
+}
+
 /// Lot 2.5: the watchdog's pidfile at its teardown — removed
 /// only after a stop it was told to make (`failed` false); after a failure
 /// it is left stale, as a crash leaves it (readers re-confirm the pid
@@ -2496,6 +2520,32 @@ fn read_own(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
 /// helper thread that has not answered (one each at most).
 static HELD: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
+/// The review of #669 (P3-1): for each path held ([`HELD`]), until when the
+/// appends that find it held wait for its earlier step — one wait shared
+/// by them all (the first sets it), cleared when that step answers. On a
+/// path that does not answer only the first append waits
+/// ([`BY_PATH_DEADLINE`]); the later ones are refused at once, never each
+/// a 2 s stall of the watchdog's one thread.
+static STALLED: std::sync::Mutex<Vec<(PathBuf, Instant)>> = std::sync::Mutex::new(Vec::new());
+
+/// The end of the wait shared on `path` (set to `until` when none is).
+fn stalled_until(path: &Path, until: Instant) -> Instant {
+    let mut stalled = STALLED.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((_, end)) = stalled.iter().find(|(p, _)| p == path) {
+        return *end;
+    }
+    stalled.push((path.to_path_buf(), until));
+    until
+}
+
+/// `path`'s step answered: no wait shared on it any more.
+fn unstall(path: &Path) {
+    STALLED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .retain(|(p, _)| p != path);
+}
+
 /// How long the watchdog waits for a by-path step on `/run/northnarrow`
 /// (a record appended, the admin socket's connect).
 pub const BY_PATH_DEADLINE: Duration = Duration::from_secs(2);
@@ -2534,6 +2584,7 @@ fn off_thread<T: Send + 'static>(
             HELD.lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .retain(|p| *p != key);
+            unstall(&key);
             done(out);
         });
     if let Err(e) = spawned {
@@ -2581,7 +2632,10 @@ fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     // its row already whole (the witness then takes it as written) — held
     // the path, and the next append was refused at once ("an earlier step
     // has not answered"): a row lost to a slow disk. The earlier one is
-    // waited for, within the deadline, before this one is refused.
+    // waited for, within the deadline, before this one is refused — the
+    // review of #669 (P3-1): one wait shared by every append that finds it
+    // held ([`STALLED`]), so a path that does not answer costs one deadline,
+    // not one per row.
     loop {
         let (p, l, tx) = (path.to_path_buf(), line.to_string(), tx.clone());
         match off_thread(
@@ -2591,8 +2645,16 @@ fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
                 let _ = tx.send(r);
             },
         ) {
-            Ok(()) => break,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until => {
+            // the path is this append's now: a wait shared on an earlier
+            // step is over (one set as that step answered, too)
+            Ok(()) => {
+                unstall(path);
+                break;
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    && Instant::now() < stalled_until(path, until) =>
+            {
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(e) => return Err(e),
@@ -6807,5 +6869,66 @@ mod tests {
         assert!(t.elapsed() >= BY_PATH_DEADLINE, "{:?}", t.elapsed());
         assert!(!stuck.exists());
         HELD.lock().unwrap().retain(|p| *p != stuck);
+        unstall(&stuck);
+    }
+
+    /// The review of #669 (P3-1): appends to a path whose earlier step does
+    /// not answer share one wait — the first waits the deadline, the next
+    /// ones are refused at once — and once that step answers the path
+    /// takes rows again at once.
+    #[test]
+    fn appends_on_a_path_that_does_not_answer_share_one_wait() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("witness.chain");
+        // an earlier step on the path that answers only when told
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        off_thread(
+            &path,
+            move || {
+                let _ = wait.recv();
+                Ok(())
+            },
+            |_: std::io::Result<()>| {},
+        )
+        .unwrap();
+        let t = Instant::now();
+        for _ in 0..5 {
+            let e = append_line(&path, "row\n").unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "{e}");
+        }
+        let took = t.elapsed();
+        assert!(took >= BY_PATH_DEADLINE, "the first waited: {took:?}");
+        assert!(
+            took < BY_PATH_DEADLINE + Duration::from_millis(1500),
+            "five rows on a path that does not answer took {took:?}: one wait each"
+        );
+        // the step answers: the path is no longer stalled
+        go.send(()).unwrap();
+        let t = Instant::now();
+        while HELD.lock().unwrap().iter().any(|p| *p == path) {
+            assert!(t.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let t = Instant::now();
+        append_line(&path, "row\n").expect("written once the step answered");
+        assert!(t.elapsed() < BY_PATH_DEADLINE, "{:?}", t.elapsed());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "row\n");
+    }
+
+    /// The review of #669 (P3-6): only the exited agent's pidfile is
+    /// removed; a new agent's is kept.
+    #[test]
+    fn a_pidfile_is_removed_only_when_it_names_the_exited_agent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let p = dir.path().join("agent.pid");
+        std::fs::write(&p, "4242\n").unwrap();
+        assert!(!remove_exited_agent_pidfile(&p, 4241), "a new agent's");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "4242\n");
+        assert!(remove_exited_agent_pidfile(&p, 4242), "the exited one's");
+        assert!(!p.exists());
+        assert!(!remove_exited_agent_pidfile(&p, 4242), "absent");
+        std::fs::write(&p, "not a pid").unwrap();
+        assert!(!remove_exited_agent_pidfile(&p, 4242));
+        assert!(p.exists());
     }
 }
