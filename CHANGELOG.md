@@ -85,6 +85,32 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   network namespace only, and a process held by the exec quarantine can be
   resumed by its own session before the verdict.
 
+- Lot 2.7: the loader's and the manager's files judged for our units.
+  - A bare name in `/etc/ld.so.preload` is looked up as the loader looks it
+    up: in `ld.so.cache`, then in the default directories, and in every
+    directory `ld.so.conf`/`ld.so.conf.d` names (what the next `ldconfig`
+    makes loadable). `nn-admin host-check` and the watchdog's respawn gate
+    share the rule: a library made loadable through the cache now holds the
+    respawn and fails the host check.
+  - The preload judges ask nothing of a file system that may not answer
+    (FUSE, a network or automounted one): every path is walked one name at
+    a time; a name reaching one is not judged (`Unjudged`), never waited on.
+  - The agent compares, at its start and every minute, what its next start
+    would load with what it runs: a library replaced at its path, the cache
+    resolving a release library to another file (the `glibc-hwcaps`
+    entry of the highest x86-64 level the CPU has, as the loader takes it),
+    an `ld.so.conf.d` directory holding a 64-bit library of such a name.
+    Each is the
+    `loader_next_start` degradation while it holds, unless a package
+    database changed since the agent's start. A record only: no start is
+    stopped for it.
+  - PID 1's `system.conf` and `system.conf.d` are judged like a type-wide
+    drop-in: a `Default…=` setting that reaches our units (one they do not
+    set themselves: `DefaultLimitNOFILE=`, `DefaultEnvironment=` with an
+    `NN_`/`LD_` variable) or an inherited one (`CPUAffinity=`,
+    `CapabilityBoundingSet=`) is `unit_dropin_harmful`.
+  - `northnarrow.slice` sets `CPUWeight=200`: a CPU flood of the host's
+    other services no longer takes the units' share (two thirds at most).
 #### Fixed
 - Lot M13: four tests that failed now and then, each traced to its cause.
   `nn-admin chain verify` (and every full check of a rotating log) could

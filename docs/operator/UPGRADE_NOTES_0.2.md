@@ -386,3 +386,31 @@ third party's.
   have the digest of the tree's verified `MANIFEST.sha256`, and an agent
   that prints no version stops the run (it used to go on as "unknown").
 
+## 15. The loader's files, PID 1's defaults and the units' slice (lot 2.7)
+
+- **`nn-admin host-check`, preload row.** A bare name in
+  `/etc/ld.so.preload` is now resolved through `ld.so.cache` and the
+  directories `ld.so.conf.d` names. A list that was `ok` because its library
+  sat in `/usr/local/lib` or a vendor's directory is now `fail`, named. A
+  name on a FUSE, network or automounted file system is now "not judged"
+  instead of a stat that could hang.
+- **A new degradation, `loader_next_start`.** It names a library our
+  binaries load that was replaced at its path, or that the loader now
+  resolves to another file, or an `ld.so.conf.d` directory holding a
+  64-bit library of such a name, while no package database changed since
+  the agent's start. *For you:* if you did not change it, treat it as
+  tampering; if you did (a library installed by hand, a custom
+  `ld.so.conf.d` entry), restart the agent inside a trusted-installer
+  window: the new start runs what is there, and the degradation is gone.
+  It never stops a start.
+- **PID 1's configuration.** A `system.conf` or `system.conf.d` setting
+  that reaches our units harmfully (for example `DefaultLimitNOFILE=64`, a
+  `DefaultEnvironment=` with an `NN_` or `LD_` variable, a narrowed
+  `CPUAffinity=`) is now `unit_dropin_harmful`, and the agent withholds its
+  own reloads while it is there, as for a drop-in. Defaults that both units
+  set themselves (`DefaultTimeoutStopSec=`, `DefaultTasksMax=`,
+  `DefaultOOMPolicy=`…) are not judged.
+- **`northnarrow.slice` sets `CPUWeight=200`.** Under a full CPU flood of
+  `system.slice` and `user.slice` our units get up to two thirds of the CPU
+  if they ask for it; without contention nothing changes.
+

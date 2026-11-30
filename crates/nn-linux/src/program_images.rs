@@ -80,7 +80,7 @@ const MAX_DIR_ENTRIES: usize = 20_000;
 /// length is shared by few files).
 const MAX_COMPARED: usize = 4;
 
-/// Lot 313 (F1): a file this long or shorter is compared whole.
+/// Lot 313: a file this long or shorter is compared whole.
 const WHOLE_LEN: u64 = 4 << 20;
 /// … a longer one by samples: its first and last `EDGE` bytes, and
 /// `BLOCKS` blocks of `BLOCK` bytes evenly between.
@@ -118,7 +118,7 @@ type FileKey = (u64, u64, u64, i64, i64);
 /// The answers by file, and their order (the oldest first out).
 type Memo = (HashMap<FileKey, Option<ProgramKind>>, VecDeque<FileKey>);
 
-/// Lot 313 (F1): what bounds the content check — the answers it gave, by
+/// Lot 313: what bounds the content check — the answers it gave, by
 /// file, and the bytes its compares read in the current second; its counts
 /// for `status`.
 pub struct Bounds {
@@ -309,7 +309,7 @@ impl Bounds {
 static BOUNDS: LazyLock<Bounds> =
     LazyLock::new(|| Bounds::new(BUDGET_PER_SECOND, GLOBAL_BUDGET_PER_SECOND));
 
-/// Lot 313 (F1): the content check since the agent's start — running images
+/// Lot 313: the content check since the agent's start — running images
 /// compared, execs not compared because the second's budget was spent, and
 /// answers recalled without a read.
 pub fn counts() -> (u64, u64, u64) {
@@ -507,8 +507,52 @@ pub fn refresh_under(root: &Path) -> usize {
 }
 
 /// [`refresh_under`] the host's root: the agent's start and every minute.
+/// Lot 2.7: and [`judge_next_start`].
 pub fn refresh() -> usize {
+    judge_next_start();
     refresh_under(Path::new("/"))
+}
+
+/// Lot 2.7: the degradation's source while what the next start of the
+/// agent would load is not what this agent runs.
+pub const NEXT_START_DEGRADATION: &str = "loader_next_start";
+
+/// Lot 2.7: what the next start of the agent
+/// would load before its `main` — a library replaced at its path, the
+/// loader's cache resolving a release library to another file,
+/// `ld.so.conf.d` naming a directory that holds one
+/// ([`antitamper_bpf::preload::next_start_differs`]) — against what this
+/// agent maps, at its start and every minute: each difference a
+/// degradation while it holds (`nn-admin status --key`, the manifest, the
+/// heartbeat; signed), withdrawn once it no longer does. Nothing while a
+/// package database changed after this agent's start (an upgrade; the
+/// next start's own check judges it). A record only: no start is stopped
+/// for it. Returns how many differences hold.
+pub fn judge_next_start() -> usize {
+    match antitamper_bpf::preload::next_start_of_this_process() {
+        Ok(changes) => {
+            let lines = next_start_lines(&changes);
+            crate::boot::degradation::withdraw(NEXT_START_DEGRADATION, &lines);
+            for l in &lines {
+                crate::boot::degradation::report(NEXT_START_DEGRADATION, l);
+            }
+            lines.len()
+        }
+        Err(e) => {
+            // what was found before stays as it was: judged again next minute
+            tracing::debug!(error = %e, "the next start's loader inputs not read");
+            0
+        }
+    }
+}
+
+/// [`judge_next_start`]'s lines: each difference that degrades.
+fn next_start_lines(changes: &[antitamper_bpf::preload::LoaderChange]) -> Vec<String> {
+    changes
+        .iter()
+        .filter(|c| c.degrades())
+        .map(|c| c.detail())
+        .collect()
 }
 
 /// [`refresh`], at the agent's start.
@@ -525,7 +569,7 @@ pub fn read_and_keep(event: &Event, settle: &Settle) {
     read_runtime_clone(event, settle);
 }
 
-/// The review of #588 (F3): one exec's runtime compare settled once — by
+/// The review of #588: one exec's runtime compare settled once — by
 /// the pump's step that read it ([`read_and_keep`]) or by [`not_read`]
 /// when the pump stopped waiting for that step, whichever comes first; the
 /// other then counts nothing and keeps nothing. A step that finished past
@@ -1059,7 +1103,7 @@ fn sealed(file: &std::fs::File) -> bool {
 /// is that runtime's image whole, byte for byte. Past the budget's share
 /// (F2) such an exec is kept UNVERIFIED, with the installed runtime of its
 /// length. Anything else keeps nothing: R004 judges a memfd exec fileless
-/// without the clone. The review of #588 (F3): counted and kept only when
+/// without the clone. The review of #588: counted and kept only when
 /// `settle` was not taken by [`not_read`] already.
 pub fn read_runtime_clone(event: &Event, settle: &Settle) {
     read_runtime_clone_with(event, Path::new("/proc"), Path::new("/"), &RUNTIMES, settle);
@@ -1069,7 +1113,7 @@ pub fn read_runtime_clone(event: &Event, settle: &Settle) {
 /// `root` and `checks` (tests). Lot 381: every exec it reads is counted in
 /// exactly one of [`RuntimeCloneCounts`] ([`RuntimeChecks::count`]) — the
 /// outcome is what [`runtime_clone_read`] returns, never a bare `return`.
-/// The review of #588 (F3): once — the count and the clone are this read's
+/// The review of #588: once — the count and the clone are this read's
 /// only when it settles the exec ([`Settle`]); a read the pump stopped
 /// waiting for was counted "not read in time" by [`not_read`], and R004
 /// judged the exec without its clone: nothing more is counted or kept.
@@ -1080,7 +1124,7 @@ fn read_runtime_clone_with(
     checks: &RuntimeChecks,
     settle: &Settle,
 ) {
-    // the review of #556 (F1): sealed when the kernel executed it, by the
+    // the review of #556: sealed when the kernel executed it, by the
     // LSM program's read of its seals — sealed only when the pump reads it,
     // its bytes may have been rewritten after the exec (any holder of a
     // writable descriptor: the parent of an OCI hook run from
@@ -1189,7 +1233,7 @@ fn runtime_clone_read(
         // the process runs another file now (it executed again, or its pid
         // is another process's): nothing kept, R004's fileless Critical as
         // before — a runtime's copy never re-executes; the review of #588
-        // (F1): a thread of it still runs, its copy not read: not exited
+        //: a thread of it still runs, its copy not read: not exited
         Copy::Replaced | Copy::Running => return (CloneRead::Lost, None),
         Copy::Exited => return gone_unverified(event, parent, parent_kind, seen),
     };
@@ -1310,14 +1354,14 @@ enum Copy {
     /// The exec's process runs another file now, and no process looked at
     /// runs the copy.
     Replaced,
-    /// The review of #588 (F1): a thread of the exec's process still runs
+    /// The review of #588: a thread of the exec's process still runs
     /// (or more threads than are read), no thread's copy read, and no
     /// process looked at runs it: never told exited.
     Running,
 }
 
 /// Lot 381: the children of one thread read at most (a runtime's: its
-/// `runc init` and that one's two clones); the review of #588 (F1): and
+/// `runc init` and that one's two clones); the review of #588: and
 /// the threads of one process.
 const HOLDERS_MAX: usize = 64;
 
@@ -1357,7 +1401,7 @@ fn open_copy(proc_root: &Path, pid: u32, ppid: u32, exe: (u64, u64)) -> Copy {
             };
         }
         Err(true) => Copy::Replaced,
-        // the review of #588 (F1): its `exe` (its leader's) not read — the
+        // the review of #588: its `exe` (its leader's) not read — the
         // process exited, or only its leader did
         Err(false) => match group_copy(&at, &open) {
             Group::Copy(file, m) => {
@@ -1391,7 +1435,7 @@ fn open_copy(proc_root: &Path, pid: u32, ppid: u32, exe: (u64, u64)) -> Copy {
 /// not read.
 type Opened = Result<(std::fs::File, std::fs::Metadata), bool>;
 
-/// The review of #588 (F1): what the threads of a process whose leader's
+/// The review of #588: what the threads of a process whose leader's
 /// `exe` was not read run ([`group_copy`]).
 enum Group {
     /// A thread runs the copy: opened read-only.
@@ -1406,7 +1450,7 @@ enum Group {
     Gone,
 }
 
-/// The review of #588 (F1): the copy read through a thread of the process
+/// The review of #588: the copy read through a thread of the process
 /// at `at` (`/proc/<pid>`) still running it (`task/<tid>/exe`, `open`), at
 /// most [`HOLDERS_MAX`] threads. A leader that called `exit` (not
 /// `exit_group`) is a zombie whose `exe` is not read while its other
@@ -1470,7 +1514,7 @@ fn reaped(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
 }
 
-/// The review of #588 (F1): the thread at `thread` (`/proc/<pid>/task/<tid>`)
+/// The review of #588: the thread at `thread` (`/proc/<pid>/task/<tid>`)
 /// has not exited — its `stat` state no zombie's (`Z`) nor a dead task's
 /// (`X`, `x`). Its `stat` not found (the thread reaped): exited; any other
 /// failure to read or parse it: not told exited.
@@ -2220,7 +2264,7 @@ mod tests {
                 }
                 let e = as_uid(memfd_exec(pid, ppid, 381, ran), uid);
                 let before = checks.counts();
-                // the review of #588 (F3): the pump's step and, past its
+                // the review of #588: the pump's step and, past its
                 // deadline, `not_read` — one count between them
                 let settle = Settle::default();
                 if pid == LATE {
@@ -2257,9 +2301,9 @@ mod tests {
         )
         .unwrap();
         run(38_211, 38_200, &clone, None, 0);
-        // the review of #588: not read in time (F3); its leader exited, a
-        // thread running the copy (F1); a thread of it running, its copy
-        // not read (F1)
+        // the review of #588: not read in time; its leader exited, a
+        // thread running the copy; a thread of it running, its copy
+        // not read
         run(LATE, 38_200, &clone, Some(&fd(&clone)), 0);
         let thread = proc.0.join("38213/task/38214");
         std::fs::create_dir_all(&thread).unwrap();
@@ -3625,5 +3669,30 @@ mod tests {
             assert_eq!(program_identity::shell_or_interpreter(&e), Some(true));
         }
         let _ = y;
+    }
+
+    /// Lot 2.7 (named): the agent's own process judged as it runs —
+    /// the test binary's next start loads what it maps (no difference) —
+    /// and a difference is a degradation while it holds, withdrawn after.
+    #[test]
+    fn what_the_agent_s_next_start_would_load_is_a_degradation_while_it_differs() {
+        let _g = crate::boot::degradation::TEST_LOCK.lock();
+        crate::boot::degradation::reset_for_tests();
+        let changes = antitamper_bpf::preload::next_start_of_this_process().expect("read");
+        assert_eq!(
+            next_start_lines(&changes),
+            Vec::<String>::new(),
+            "this host as the test started"
+        );
+        assert_eq!(judge_next_start(), 0);
+        crate::boot::degradation::report(NEXT_START_DEGRADATION, "a stale difference");
+        assert_eq!(judge_next_start(), 0);
+        assert!(
+            !crate::boot::degradation::snapshot()
+                .iter()
+                .any(|d| d.starts_with(NEXT_START_DEGRADATION)),
+            "withdrawn once it no longer holds"
+        );
+        crate::boot::degradation::reset_for_tests();
     }
 }
