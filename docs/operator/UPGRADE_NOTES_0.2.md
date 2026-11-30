@@ -395,8 +395,10 @@ third party's.
   (`nn-admin window-successor`, new admin request): it registers them by
   the tree's `MANIFEST.sha256`, their inode and its `i_generation`. The
   old pin root moves to `/sys/fs/bpf/northnarrow-handover` and stays
-  attached until the new agent has attached its whole set and refused its
-  own self-test; then the new agent releases the old set, drains and signs
+  attached until the new agent has attached its whole set and passed a
+  self-test only its own set can refuse (a `sleep` it starts, protected in
+  its new set alone, signalled by an unprotected child: the old set lets
+  the signal through); then the new agent releases the old set, drains and signs
   its records, and signs one `upgrade_handover` record (the span, what was
   released). A failed proof keeps the old set and rolls the upgrade back
   (signed, `result: refused`). Both sets are attached for a few seconds:
@@ -410,6 +412,21 @@ third party's.
   upgrade) never blocks a start: the agent runs on its own set and signs a
   High `upgrade_handover_leftover`; the next `install.sh` or `uninstall.sh`
   removes it inside its window.
+- **Every LSM program of the agent stays attached through a restart, an
+  upgrade or a crash.** Until this lot about twenty of them (the FIM
+  observers, the exploit guard's, the exec sensor's, `task_free`'s, the
+  kernel-read option's `locked_down` guard, and the exec policy's, the exec
+  quarantine's and the connect deny's when they are on) lived with the
+  agent's process: in the lab a controlled restart left them detached for
+  6.7 s (5.15) to 10.2 s (6.8). They are pinned now, as
+  `/sys/fs/bpf/northnarrow/{prog,link}_<program>`: expect about thirty more
+  entries in the pin root. A previous start's pins of a program the new
+  start does not run (its option turned off) are removed once it started.
+  A `debug-trigger` (lab) build's observing BPF guard still lives with the
+  process.
+- **A refused handover rolls back completely**: the installer waits for
+  the refusing new agent's exit, resets its failed unit and starts the old
+  agent, which adopts its own set again (`systemctl --failed` empty).
 - **Still with a gap**: an upgrade from v0.1.1-alpha or older, any
   package-manager upgrade, a build from source (KNOWN_LIMITATIONS,
   "Upgrades that still leave a gap in the LSM hooks").

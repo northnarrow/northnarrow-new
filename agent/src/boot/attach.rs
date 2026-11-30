@@ -198,7 +198,6 @@ pub(crate) fn note_handover_leftover(
 /// fails refuses the start, signed (`refusals`, into `audit`, the log the
 /// integrity phase opened); what attached before it stays pinned — the deny
 /// hooks that did attach keep protecting the agent's files.
-#[allow(clippy::too_many_arguments)]
 /// Lot 2.4b: once the start attached its set (the FIM observers last), a
 /// previous start's pin of a program of the set pinned by name that this
 /// start does not run (its option off now, its attach refused) is retired:
@@ -216,6 +215,7 @@ pub(crate) fn retire_unattached_set() {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn load(
     cli: &Cli,
     boot: &mut BootSequence,
@@ -753,7 +753,7 @@ fn run_handover_release(
     );
     // the lab's failure injection (a debug-trigger build only)
     #[cfg(feature = "debug-trigger")]
-    if std::fs::remove_file(HANDOVER_REFUSE_TRIGGER).is_ok() {
+    if debug_trigger(HANDOVER_REFUSE_TRIGGER) {
         proof = Err(format!(
             "debug trigger {HANDOVER_REFUSE_TRIGGER}: the proof refused"
         ));
@@ -776,7 +776,7 @@ fn run_handover_release(
             // the lab's crash between the attach and the release (a
             // debug-trigger build only; one shot: the restart re-adopts)
             #[cfg(feature = "debug-trigger")]
-            if std::fs::remove_file(HANDOVER_CRASH_TRIGGER).is_ok() {
+            if debug_trigger(HANDOVER_CRASH_TRIGGER) {
                 error!("debug trigger {HANDOVER_CRASH_TRIGGER}: aborting before the release");
                 std::process::abort();
             }
@@ -823,6 +823,15 @@ fn run_handover_release(
 /// shot: the rollback's restored agent proves itself).
 #[cfg(feature = "debug-trigger")]
 pub(crate) const HANDOVER_REFUSE_TRIGGER: &str = "/run/nn-debug-handover-refuse";
+
+/// Lot 2.4b (lab round r4): a debug trigger file is there — read, never
+/// removed (the unit's sandbox leaves `/run` read-only to the agent: a
+/// removal failed and the trigger was never taken); the lab's probe
+/// removes it.
+#[cfg(feature = "debug-trigger")]
+fn debug_trigger(path: &str) -> bool {
+    std::path::Path::new(path).exists()
+}
 
 /// Lot 2.4b: the lab's crash between the attach and the release — with
 /// this file present, a debug-trigger build removes it and aborts once its

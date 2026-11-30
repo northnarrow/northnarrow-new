@@ -661,7 +661,7 @@ mod tests {
         let _serial = STAGED_TEST.lock();
         *STAGED.lock() = (5, vec![s.clone()]);
         assert!(!retain_window(Some(5)), "its own window open: kept");
-        assert_eq!(staged(), [s.clone()]);
+        assert_eq!(staged(), std::slice::from_ref(&s));
         assert!(retain_window(Some(6)), "another window: cleared");
         assert!(staged().is_empty());
         *STAGED.lock() = (5, vec![s]);

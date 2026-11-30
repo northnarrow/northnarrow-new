@@ -289,15 +289,13 @@ fn take_expected_denial(expected: &Mutex<Vec<Expected>>, event: &Event) -> Optio
         return None;
     };
     let mut slot = expected.lock();
-    let Some(i) = slot.iter().position(|e| {
+    let i = slot.iter().position(|e| {
         *operation == e.operation
             && *pid == e.child
             && *target_dev == e.detail
             && *target_ino == e.target as u64
             && (e.from_ns..=e.until_ns).contains(timestamp_ns)
-    }) else {
-        return None;
-    };
+    })?;
     let e = slot.remove(i);
     info!(
         child = pid,
