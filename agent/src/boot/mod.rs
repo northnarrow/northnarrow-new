@@ -799,6 +799,7 @@ async fn run(
     // Lot 2.4b: a handover directory this start did not take — signed, the
     // installer told (`alone`): this start enforces on its own set
     attach::note_handover_leftover(leftover, &audit_log);
+    attach::note_handover_root_taken(handover.as_ref(), &audit_log);
     // Lot 2.4b (B4): an upgrade's handover — the predecessor's set released
     // once the event loop has read the self-test's refusal from this
     // start's own ring (or kept, signed, and this start exits)

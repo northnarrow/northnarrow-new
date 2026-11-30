@@ -718,8 +718,9 @@ pub fn the_next_root(root: &Path, m: &Manifest) -> Result<(), String> {
 /// descriptor ([`make_proven_dir`]) — a directory made or populated there in
 /// between is set aside too, three times at most. `Ok` what was done (the
 /// root proven this start's), `Err` what was done when no root could be
-/// proven: then the start uses none (it is refused, the handover's set
-/// enforcing meanwhile), never one it cannot prove its own.
+/// proven: then the handover's set is never adopted nor released on it,
+/// and the start goes on as a plain start does, signed High (fix round 3
+/// of #662: a refused start left the host without a supervisor).
 pub fn take_back_root(root: &Path, proof: &RootProof<'_>) -> Result<String, String> {
     let mut said = Vec::new();
     for _ in 0..3 {
@@ -795,9 +796,11 @@ pub fn with_handover_set<R>(dir: &Path, f: impl FnOnce(&RootProof<'_>) -> R) -> 
 }
 
 /// Lot 2.4b (fix round 2 of #662, N3 and N4): the pin root of a start that
-/// does not take the handover — kept when it is a protected directory of
-/// the handover's set (`proof.ours`), else set aside and made again proven
-/// ([`take_back_root`]). `(set aside, refused)`, for the [`Leftover`].
+/// does not find the predecessor's next root — kept when it is a protected
+/// directory of the handover's set (`proof.ours`), else set aside and made
+/// again proven ([`take_back_root`]). `(what was done, unproven)`: with a
+/// verified manifest a proven root adopts the predecessor (fix round 3),
+/// else both go in the [`Leftover`].
 fn prove_root(root: &Path, proof: &RootProof<'_>) -> (Option<String>, Option<String>) {
     use std::os::unix::fs::MetadataExt;
     if let Ok(m) = antitamper_bpf::kernel_roots::symlink_metadata(root) {
@@ -835,6 +838,95 @@ pub fn drop_own_pins(root: &Path) -> (usize, Vec<String>) {
     (n, left)
 }
 
+// ── A set of the handover never locks out the agent's watchdog ─────────
+
+/// How often [`spawn_handover_family`] looks for the watchdog this start's
+/// own set admitted.
+pub const HANDOVER_FAMILY_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Lot 2.4b (fix round 3 of #662, HGB: the leftover set kept attached
+/// beside the restored agent's refused its watchdog — `stat
+/// /proc/<agent>/exe` EPERM, the witness chain EPERM, the watchdog's exit
+/// 11, ROLLBACK INCOMPLETE, then no supervisor). Why: the agent registers
+/// itself in the handover's set at its start (its pid protected there, its
+/// files that set's to guard), the watchdog only in the agent's own root —
+/// in the handover's set it is an outsider, kept from the agent it
+/// supervises. The watchdog to make family there this round: the holder of
+/// the watchdog's role in this start's OWN set (`slot`: only a process that
+/// set's guard admitted claims it), not made already (`done`), running the
+/// watchdog binary this agent verifies (`ours`). `None`: nothing to do.
+pub fn handover_family_watchdog(
+    slot: Option<u32>,
+    done: Option<u32>,
+    ours: impl Fn(u32) -> bool,
+) -> Option<u32> {
+    let p = slot.filter(|&p| p != 0 && p != antitamper_bpf::ROLE_VACATED)?;
+    (done != Some(p) && ours(p)).then_some(p)
+}
+
+/// The watchdog `pid` made family in the set pinned at `dir`: in its
+/// `PROTECTED_PIDS` (the family's exemption: the agent's `/proc`, its
+/// signals), in its watchdog role slot, the set's role-only inodes
+/// withdrawn (its roles are by its own binaries: the watchdog's chain stays
+/// the watchdog's by this start's set), the previous watchdog `gone` evicted.
+fn family_in(dir: &Path, pid: u32, gone: Option<u32>) -> Result<usize, String> {
+    super::register_protected_pid(Some(dir), pid).map_err(|e| format!("{e:#}"))?;
+    let _ = super::claim_watchdog_role(Some(dir), pid);
+    if let Some(old) = gone.filter(|&o| o != pid) {
+        let _ = super::evict_protected_pid(Some(dir), old);
+    }
+    antitamper_bpf::withdraw_role_inodes(dir).map_err(|e| format!("{e:#}"))
+}
+
+/// Lot 2.4b (fix round 3 of #662, HGB; the coordinator's rule "an orphaned
+/// set never locks out our own watchdog or agent"): while the handover's
+/// directory `dir` holds a set attached beside this start's own (pinned at
+/// `root`) — adopted until the proof, or a leftover until the installer's
+/// window removes it — the watchdog this start's set admitted (its role
+/// slot, its binary `watchdog`) is made family there too, at once and at
+/// each of its restarts ([`handover_family_watchdog`]). Nothing of that set
+/// is released or trusted here: it only stops refusing the agent's own.
+/// The thread ends with the directory.
+pub fn spawn_handover_family(root: PathBuf, dir: PathBuf, watchdog: Option<super::ExeIdentity>) {
+    let spawned = std::thread::Builder::new()
+        .name("nn-handover-fam".into())
+        .spawn(move || {
+            // the core's set (a map of the handover's set written: the
+            // core's work, no role's)
+            crate::caps::restore_core();
+            let mut done: Option<u32> = None;
+            let mut failed: Option<u32> = None;
+            while antitamper_bpf::kernel_roots::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+                let slot = antitamper_bpf::role_slot(&root, antitamper_bpf::ROLE_SLOT_WATCHDOG).ok();
+                let ours = |p: u32| {
+                    watchdog.is_some() && super::ExeIdentity::of_process(p) == watchdog
+                };
+                if let Some(p) = handover_family_watchdog(slot, done, ours) {
+                    match family_in(&dir, p, done) {
+                        Ok(withdrawn) => {
+                            tracing::info!(
+                                watchdog_pid = p,
+                                dir = %dir.display(),
+                                role_inodes_withdrawn = withdrawn,
+                                "anti-tamper handover: the watchdog this start verified made family in the handover's set (it no longer refuses it)"
+                            );
+                            done = Some(p);
+                        }
+                        Err(why) if failed != Some(p) => {
+                            tracing::warn!(watchdog_pid = p, dir = %dir.display(), error = %why, "anti-tamper handover: the watchdog NOT made family in the handover's set (retried)");
+                            failed = Some(p);
+                        }
+                        Err(_) => {}
+                    }
+                }
+                std::thread::sleep(HANDOVER_FAMILY_EVERY);
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "anti-tamper handover: the family thread did not start");
+    }
+}
+
 // ── A leftover never blocks protection (lot 2.4b, the coordinator's rule) ──
 
 /// The `integrity_drift` kind (High, signed) of a handover directory a
@@ -843,6 +935,12 @@ pub fn drop_own_pins(root: &Path) -> (usize, Vec<String>) {
 /// census signs each), never adopted, never released by the agent; the
 /// installer's purge path and `uninstall.sh` remove it inside their window.
 pub const HANDOVER_LEFTOVER_KIND: &str = "upgrade_handover_leftover";
+
+/// Fix round 3 of #662 (HGB): the `integrity_drift` kind (High, signed)
+/// of a handover adopted on a pin root that was not the predecessor's next
+/// root but one this start proved its own (the name taken by another
+/// directory, set aside: its entries foreign, signed by the census).
+pub const HANDOVER_ROOT_TAKEN_KIND: &str = "upgrade_handover_root_taken";
 
 /// The most entries a [`Leftover`] names (the rest counted).
 pub const LEFTOVER_NAMED_MAX: usize = 64;
@@ -861,10 +959,12 @@ pub struct Leftover {
     /// Fix round of #662 (F3): the pin root's name was taken by a directory
     /// the predecessor did not make — what [`take_back_root`] did.
     pub root_set_aside: Option<String>,
-    /// Fix round 2 of #662 (N3): no pin root this start can prove its own
-    /// (why): the start is refused, signed — the handover's set enforcing
-    /// meanwhile — rather than load on a root it cannot prove.
-    pub root_refused: Option<String>,
+    /// Fix round 2 of #662 (N3): no pin root this start could prove its
+    /// own (why). Fix round 3 (the coordinator's rule, HGB: a start refused
+    /// there left the host with no supervisor): the start is never refused
+    /// for it — it loads as a plain start does, signed High, and the
+    /// handover's set is not adopted (never released on a root unproven).
+    pub root_unproven: Option<String>,
 }
 
 impl Leftover {
@@ -882,7 +982,7 @@ impl Leftover {
             entries,
             total: found.len(),
             root_set_aside: None,
-            root_refused: None,
+            root_unproven: None,
         }
     }
 
@@ -902,10 +1002,11 @@ impl Leftover {
             } else {
                 ""
             },
-        ) + &match (&self.root_refused, &self.root_set_aside) {
+        ) + &match (&self.root_unproven, &self.root_set_aside) {
             (Some(r), _) => format!(
-                "; REFUSED: no pin root this start can prove its own ({r}) — the start is refused, \
-                 the handover's set enforcing meanwhile"
+                "; UNPROVEN: no pin root this start could prove its own ({r}) — it loads on the pin \
+                 root as a plain start does, the census vouching only for what it pins; never \
+                 refused for it"
             ),
             (None, Some(a)) => format!(
                 "; the pin root's name was taken by a directory this start could not prove its \
@@ -926,6 +1027,11 @@ pub enum Taken<P> {
         manifest: Manifest,
         /// What `adopt` made of it.
         predecessor: P,
+        /// Fix round 3 of #662 (HGB): the pin root was not the one the
+        /// predecessor made ([`the_next_root`]) but one this start proved its
+        /// own ([`prove_root`]) — why, and what was done (signed High,
+        /// [`HANDOVER_ROOT_TAKEN_KIND`]). `None`: the predecessor's.
+        root_taken: Option<String>,
     },
     /// Not taken: this start goes on alone on its own root.
     Leftover(Leftover),
@@ -970,10 +1076,10 @@ pub fn take_with<P>(
     // the name made again: never reused. Fix round 2 (N3): whatever kept
     // the handover from being taken, the root is one this start proves its
     // own — the handover set's protected directory, or made again,
-    // protected and empty — or none (refused)
+    // protected and empty — or it is said unproven (never refused)
     let unproven = |g: u64, why: String| {
         let mut l = Leftover::at(dir, g, why);
-        (l.root_set_aside, l.root_refused) = prove_root(root, proof);
+        (l.root_set_aside, l.root_unproven) = prove_root(root, proof);
         Taken::Leftover(l)
     };
     let manifest = match read() {
@@ -984,14 +1090,36 @@ pub fn take_with<P>(
     if let Err(why) = this_boot(&manifest) {
         return unproven(g, why);
     }
-    if let Err(why) = the_next_root(root, &manifest) {
-        return unproven(g, why);
-    }
+    // fix round 3 of #662 (HGB, the coordinator's decision: a leftover set
+    // of ours kept attached beside this start's refused its watchdog — the
+    // rollback INCOMPLETE, the host without a supervisor): the manifest
+    // verified and of this boot, the predecessor's next root lost (the
+    // give-back of a rollback lost to a root re-making the name) — a root
+    // this start proves its own is as fresh as the predecessor's: the
+    // predecessor adopted per the manifest and released on the proof, as
+    // in a normal handover. An unproven root never releases it.
+    let root_taken = match the_next_root(root, &manifest) {
+        Ok(()) => None,
+        Err(why) => match prove_root(root, proof) {
+            (done, None) => Some(format!(
+                "{why}; {}",
+                done.unwrap_or_else(|| "the root an earlier start of this handover made and \
+                     proved its own, kept"
+                    .to_string())
+            )),
+            (done, Some(unproven_why)) => {
+                let mut l = Leftover::at(dir, g, why);
+                (l.root_set_aside, l.root_unproven) = (done, Some(unproven_why));
+                return Taken::Leftover(l);
+            }
+        },
+    };
     let leftover = |g: u64, why: String| Taken::Leftover(Leftover::at(dir, g, why));
     match adopt(dir, &manifest.pins) {
         Ok(predecessor) => Taken::Adopted {
             manifest,
             predecessor,
+            root_taken,
         },
         Err(why) => leftover(g, format!("adopting {}: {why}", dir.display())),
     }
@@ -2527,14 +2655,16 @@ mod tests {
         assert!(e.contains("protecting") && e.contains("full"), "{e}");
     }
 
-    /// Named test (lot 2.4b, fix round 2 of #662, N3): a start that does not
-    /// take the handover never loads on a root it cannot prove its own. A
-    /// planted root is set aside and the name made again, protected in the
-    /// handover's set and found empty — the one root it goes on with; when
-    /// another root fills every directory made there before its protection
-    /// (a persistent racer: three tries), the start is refused (the
-    /// handover's set enforcing meanwhile), never given the filled one. The
-    /// head re-made the name unprotected and loaded there.
+    /// Named test (lot 2.4b, fix round 2 of #662, N3; fix round 3, the
+    /// coordinator's rule): a start never loads on a root another root
+    /// filled, and is never refused for it. A planted root is set aside and
+    /// the name made again, protected in the handover's set and found empty
+    /// — the one root it goes on with; when another root fills every
+    /// directory made there before its protection (a persistent racer:
+    /// three tries) the root is said UNPROVEN, the handover's set is NOT
+    /// adopted (an unproven root never releases it) and the start goes on.
+    /// The head re-made the name unprotected and loaded there (N3); fix
+    /// round 2 refused the start (the host then had no new set at all).
     #[test]
     fn a_leftover_start_loads_only_on_a_root_it_proves_its_own() {
         let d = tempfile::tempdir().unwrap();
@@ -2564,11 +2694,17 @@ mod tests {
             release: &release,
         };
         let l = leftover(take_with(&dir, &root, || Ok(manifest()), &proof, never));
-        let refused = l.root_refused.clone().expect("refused");
-        assert!(refused.contains("kept being made or filled"), "{refused}");
+        let unproven = l.root_unproven.clone().expect("unproven");
+        assert!(unproven.contains("kept being made or filled"), "{unproven}");
         assert_eq!((*fills.lock(), *released.lock()), (3, 3));
-        assert!(l.detail(&dir).contains("REFUSED"), "{}", l.detail(&dir));
-        // no racer: the planted one set aside, the name made again and proven
+        let said = l.detail(&dir);
+        assert!(
+            said.contains("UNPROVEN") && said.contains("never refused"),
+            "{said}"
+        );
+        // whatever kept the handover from being taken: a manifest that does
+        // not verify proves no root either — a planted root set aside, the
+        // name made again and proven, the handover's set never adopted
         std::fs::remove_file(root.join("PROTECTED_PIDS")).unwrap();
         std::fs::write(root.join("PROTECTED_PIDS"), b"").unwrap();
         let took = |_: (u64, u64)| Ok(());
@@ -2577,13 +2713,6 @@ mod tests {
             protect: &took,
             release: &release,
         };
-        let l = leftover(take_with(&dir, &root, || Ok(manifest()), &proof, never));
-        assert_eq!(l.root_refused, None);
-        assert!(l.root_set_aside.unwrap().contains("made again, protected"));
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
-        // whatever kept the handover from being taken: a manifest that does
-        // not verify proves no root either
-        std::fs::write(root.join("PROTECTED_PIDS"), b"").unwrap();
         let l = leftover(take_with(
             &dir,
             &root,
@@ -2591,16 +2720,138 @@ mod tests {
             &proof,
             never,
         ));
+        assert_eq!(l.root_unproven, None);
+        assert!(l.root_set_aside.unwrap().contains("made again, protected"));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        // another boot's manifest: the same
+        std::fs::write(root.join("PROTECTED_PIDS"), b"").unwrap();
+        let other_boot = || {
+            Ok(Manifest {
+                boot_id: "another-boot".into(),
+                ..manifest()
+            })
+        };
+        let l = leftover(take_with(&dir, &root, other_boot, &proof, never));
         assert!(l.root_set_aside.is_some(), "{l:?}");
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     }
 
-    /// Named test (lot 2.4b, fix round 2 of #662, N4): with a leftover in
-    /// place, a restart keeps the root an earlier start made and protected
-    /// in the handover's set (a protected directory of that set: only the
-    /// agent's family writes it) — its own pins with it, as at any restart
-    /// — rather than set its own live root aside and attach one more set at
-    /// every start. The head set it aside each time (the sets piled up).
+    /// Named test (lot 2.4b, fix round 3 of #662, HGB — the lab's give-back
+    /// lost: a root re-making the canonical name won every try of the
+    /// installer's move and of the rollback's give-back). The restored agent
+    /// found a verified manifest of this boot and a root that was not the
+    /// predecessor's next root: it proved a root its own (set aside, made
+    /// again, protected, empty) but kept the predecessor's set as a
+    /// leftover — attached for good beside its own, knowing nothing of the
+    /// restored watchdog, which it refused (`stat /proc/<agent>/exe`: EPERM,
+    /// its witness chain EPERM): ROLLBACK INCOMPLETE, and after the next
+    /// restart no agent at all. With a verified manifest and a PROVEN root
+    /// the predecessor is adopted per the manifest, exactly as in a normal
+    /// handover (released through `held` on this start's proof), the taken
+    /// root said (signed High); an unproven root never adopts it.
+    #[test]
+    fn a_verified_handover_on_a_proven_root_is_adopted_and_released_on_the_proof() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("northnarrow-handover");
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = d.path().join("northnarrow");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("PROTECTED_PIDS"), b"").unwrap();
+        let none = |_: (u64, u64)| false;
+        let took = |_: (u64, u64)| Ok(());
+        let gone = |_: (u64, u64)| {};
+        let proof = RootProof {
+            ours: &none,
+            protect: &took,
+            release: &gone,
+        };
+        let pins = parking_lot::Mutex::new(0);
+        let adopt = |at: &Path, listed: &[PinEntry]| -> Result<usize, String> {
+            assert_eq!(at, dir.as_path());
+            *pins.lock() = listed.len();
+            Ok(listed.len())
+        };
+        let Taken::Adopted {
+            manifest: m,
+            predecessor,
+            root_taken,
+        } = take_with(&dir, &root, || Ok(manifest()), &proof, adopt)
+        else {
+            panic!("a verified handover on a proven root must be adopted");
+        };
+        assert_eq!((m.generation, predecessor, *pins.lock()), (42, 4, 4));
+        let taken = root_taken.expect("the taken root said");
+        assert!(
+            taken.contains("is not the pin root the predecessor made")
+                && taken.contains("made again, protected"),
+            "{taken}"
+        );
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "proven");
+        // the predecessor's own next root: adopted, nothing said
+        let mut at_root = manifest();
+        at_root.next_root = dir_key(&root);
+        let none_said = |_: &Path, l: &[PinEntry]| -> Result<usize, String> { Ok(l.len()) };
+        let Taken::Adopted { root_taken, .. } =
+            take_with(&dir, &root, || Ok(at_root), &proof, none_said)
+        else {
+            panic!("the next root: adopted");
+        };
+        assert_eq!(root_taken, None);
+    }
+
+    /// Named test (lot 2.4b, fix round 3 of #662, HGB: a set of the
+    /// handover kept attached beside the restored agent's refused its
+    /// watchdog for good — the agent registered itself there, the watchdog
+    /// only in the agent's own root). The watchdog made family in the
+    /// handover's set is the holder of the watchdog's role in this start's
+    /// OWN set, running the watchdog binary the agent verifies: at once, and
+    /// again at each of its restarts (a new pid) — never a vacated or empty
+    /// slot, never a process running another binary, never twice the same.
+    /// The head made no watchdog family there.
+    #[test]
+    fn a_set_of_the_handover_admits_the_watchdog_this_start_s_set_admitted() {
+        let ours = |p: u32| p == 4242 || p == 4343;
+        assert_eq!(handover_family_watchdog(Some(4242), None, ours), Some(4242));
+        assert_eq!(handover_family_watchdog(Some(4242), Some(4242), ours), None);
+        // its restart: the new holder, once
+        assert_eq!(
+            handover_family_watchdog(Some(4343), Some(4242), ours),
+            Some(4343)
+        );
+        // nothing held, the holder gone, the map unread
+        for slot in [Some(0), Some(antitamper_bpf::ROLE_VACATED), None] {
+            assert_eq!(handover_family_watchdog(slot, None, ours), None);
+        }
+        // a holder running another binary: never made family
+        assert_eq!(handover_family_watchdog(Some(777), None, ours), None);
+        // what it does there: the pid, its role, the set's role-only inodes
+        let src = include_str!("handover.rs");
+        let body = &src[src.find("fn family_in(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        for call in [
+            "super::register_protected_pid(Some(dir), pid)",
+            "super::claim_watchdog_role(Some(dir), pid)",
+            "antitamper_bpf::withdraw_role_inodes(dir)",
+        ] {
+            assert!(body.contains(call), "{call}");
+        }
+        let spawn = &src[src.find("pub fn spawn_handover_family(").unwrap()..];
+        let spawn = &spawn[..spawn.find("\n}\n").unwrap()];
+        assert!(
+            spawn.contains("antitamper_bpf::role_slot(&root, antitamper_bpf::ROLE_SLOT_WATCHDOG)")
+        );
+        assert!(spawn.contains("super::ExeIdentity::of_process(p) == watchdog"));
+        assert!(spawn.contains("match family_in(&dir, p, done)"));
+    }
+
+    /// Named test (lot 2.4b, fix round 2 of #662, N4; fix round 3): with a
+    /// handover still pending, a restart keeps the root an earlier start
+    /// made and protected in the handover's set (a protected directory of
+    /// that set: only the agent's family writes it) — its own pins with it,
+    /// as at any restart — rather than set its own live root aside and
+    /// attach one more set at every start (the head did: the sets piled
+    /// up). With a verified manifest it adopts the predecessor again (a
+    /// crash before the proof, as with the next root).
     #[test]
     fn a_restart_keeps_the_root_an_earlier_leftover_start_proved() {
         let d = tempfile::tempdir().unwrap();
@@ -2618,11 +2869,13 @@ mod tests {
             protect: &untouched,
             release: &gone,
         };
-        let never = |_: &Path, _: &[PinEntry]| -> Result<usize, String> { panic!("adopted") };
-        let Taken::Leftover(l) = take_with(&dir, &root, || Ok(manifest()), &proof, never) else {
-            panic!("adopted");
+        let adopt = |_: &Path, l: &[PinEntry]| -> Result<usize, String> { Ok(l.len()) };
+        let Taken::Adopted { root_taken, .. } =
+            take_with(&dir, &root, || Ok(manifest()), &proof, adopt)
+        else {
+            panic!("a verified manifest on the root this handover proved: adopted");
         };
-        assert_eq!((l.root_set_aside, l.root_refused), (None, None));
+        assert!(root_taken.unwrap().contains("kept"));
         assert_eq!(dir_key(&root), mine, "kept");
         assert!(root.join("link_task_kill").exists(), "its own pins with it");
         assert_eq!(
@@ -2630,6 +2883,14 @@ mod tests {
             2,
             "nothing set aside"
         );
+        // no verified manifest: kept too, never adopted
+        let never = |_: &Path, _: &[PinEntry]| -> Result<usize, String> { panic!("adopted") };
+        let Taken::Leftover(l) = take_with(&dir, &root, || Err("no key".into()), &proof, never)
+        else {
+            panic!("adopted");
+        };
+        assert_eq!((l.root_set_aside, l.root_unproven), (None, None));
+        assert_eq!(dir_key(&root), mine, "kept");
     }
 
     /// Named test (lot 2.4b, requirement 1): a predecessor record is
@@ -2768,17 +3029,30 @@ mod tests {
         // a verified manifest, but a root that is not fresh: a leftover of
         // its window, the adoption never tried (fix round of #662: a root
         // the predecessor did not make, by the manifest's `next_root`; set
-        // aside, the name made again)
+        // aside, the name made again). Fix round 3 (HGB): a root this start
+        // then proves its own adopts the predecessor
+        // (`a_verified_handover_on_a_proven_root_is_adopted_and_released_on_the_proof`)
+        // — the input here is a root it cannot prove (its protection never
+        // takes), which still never reaches the adoption
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("prog_planted"), b"").unwrap();
+        let none = |_: (u64, u64)| false;
+        let refused = |_: (u64, u64)| Err::<(), String>("PROTECTED_INODES full".into());
+        let gone = |_: (u64, u64)| {};
+        let unprovable = RootProof {
+            ours: &none,
+            protect: &refused,
+            release: &gone,
+        };
         let l = leftover(take_with(
             &dir,
             &root,
             || Manifest::verify(&text, &vk),
-            &free(),
+            &unprovable,
             never,
         ));
         assert_eq!(l.generation, 42);
+        assert!(l.root_unproven.is_some(), "{l:?}");
         // the predecessor's own next root from here on
         let mut m = manifest();
         m.next_root = dir_key(&root);
@@ -2803,9 +3077,11 @@ mod tests {
             Taken::Adopted {
                 manifest,
                 predecessor,
+                root_taken,
             } => {
                 assert_eq!(manifest.generation, 42);
                 assert_eq!(predecessor, 4);
+                assert_eq!(root_taken, None, "the predecessor's next root");
             }
             Taken::Leftover(l) => panic!("{}", l.why),
         }

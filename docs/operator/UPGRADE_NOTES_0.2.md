@@ -442,10 +442,17 @@ third party's.
   move ioctls are refused on every file system (`xfs_fsr`, `e4defrag`,
   `duperemove` fail with `EPERM` meanwhile), and so are the ioctls that
   change the successor itself.
-- **A start that cannot prove its pin root its own is refused** while a
-  leftover handover directory is there (signed, High): another root kept
-  filling every root it made. The leftover's set enforces meanwhile; the
-  next `install.sh` or `uninstall.sh` removes it.
+- **A start that cannot prove its pin root its own is never refused for
+  it** (signed, High): another root kept filling every root it made. It
+  loads as a plain start does and never releases the handover's set; the
+  next `install.sh` or `uninstall.sh` removes it. With a verified manifest
+  and a root it proves its own (made, protected, empty) it adopts and
+  releases the old set as in a normal handover
+  (`upgrade_handover_root_taken`, High).
+- **A set of the handover attached beside the agent's own no longer
+  refuses the agent's watchdog**: the watchdog the agent's set admits is
+  made family there (its pid, its role slot; that set's role-only inodes
+  withdrawn), at each of its starts.
 - **Still with a gap**: an upgrade from v0.1.1-alpha or older, any
   package-manager upgrade, a build from source (KNOWN_LIMITATIONS,
   "Upgrades that still leave a gap in the LSM hooks").

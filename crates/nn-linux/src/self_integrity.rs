@@ -1123,6 +1123,9 @@ fn high_kind(kind: &str) -> bool {
             | crate::anti_tamper::trusted_installer::PID1_ENV_CHANGED
             // the fix round of #654: a window expired, its command running
             | crate::anti_tamper::trusted_installer::WINDOW_EXPIRED_RUNNING
+            // lot 2.4b (fix round 3 of #662, HGB): the pin root's name taken
+            // at an upgrade's handover
+            | crate::anti_tamper::handover::HANDOVER_ROOT_TAKEN_KIND
     )
 }
 

@@ -2059,8 +2059,9 @@ fn the_successor_s_protection_ends_with_its_own_inode() {
 /// any successor exists (the argument is user memory: never judged by its
 /// content), the others on the successor's own descriptor (`FS_OP_IOCTL`
 /// among its refusals to every caller) — before the chattr family's
-/// filter; and a start with no pin root it can prove its own is refused
-/// before it pins anything.
+/// filter; and (fix round 3) a start with no pin root it can prove its own
+/// is never refused for it, a set of the handover beside it made to admit
+/// its watchdog.
 #[test]
 fn the_successor_s_content_ioctls_and_an_unproven_root_are_refused() {
     let ip = code("agent-ebpf/src/inode_protect.rs");
@@ -2082,14 +2083,24 @@ fn the_successor_s_content_ioctls_and_an_unproven_root_are_refused() {
     let bd = code("agent-ebpf/src/bpf_defense.rs");
     assert!(body(&bd, "successor_live").contains("&SUCCESSOR_EXE_INODES as *const"));
     assert!(body(&bd, "successor_live").contains("visited > 0"));
+    // fix round 3 of #662 (HGB, the coordinator's rule: an agent left
+    // stopped is the worst outcome): an unproven root never refuses the
+    // start — it never adopts the handover's set either (the take's own
+    // test) — and a set of the handover attached beside this start's own is
+    // made to admit the watchdog this set admits, once this set is attached
     let a = code("agent/src/boot/attach.rs");
+    assert!(
+        !body(&a, "load").contains("\"handover_root\""),
+        "a refused start"
+    );
     in_order(
         body(&a, "load"),
         &[
             "let (mut handover, leftover) = adopt_handover(refusals);",
-            "leftover.as_ref().filter(|l| l.root_refused.is_some())",
-            "Refusal::new(\"handover_root\", l.detail(&dir)),",
             "northnarrow_agent::anti_tamper::prepare_pin_root()",
+            "boot.done(BootStep::AntiTamper)?;",
+            "if handover.is_some() || leftover.is_some() {",
+            "handover::spawn_handover_family(",
         ],
     )
     .unwrap();
@@ -2155,7 +2166,8 @@ fn the_successor_pins_only_into_the_root_its_predecessor_made() {
         body(&h, "take_with"),
         &[
             "if let Err(why) = this_boot(&manifest) {",
-            "if let Err(why) = the_next_root(root, &manifest) {",
+            "let root_taken = match the_next_root(root, &manifest) {",
+            "Err(why) => match prove_root(root, proof) {",
             "match adopt(dir, &manifest.pins) {",
         ],
     )

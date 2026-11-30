@@ -416,6 +416,37 @@ struct PodInodeKey(common::wire::InodeKey);
 // SAFETY: `InodeKey` is `#[repr(C)]`, two `u64`, no padding.
 unsafe impl aya::Pod for PodInodeKey {}
 
+/// Lot 2.4b (fix round 3 of #662, HGB): every entry of the pinned
+/// `ROLE_WRITE_INODES` at `bpffs_root` withdrawn — in a set this start did
+/// not load (the handover's directory), whose roles are by ITS binaries
+/// (its frozen `OWN_EXE_INODES`, its window's successors): a rollback's
+/// restored copies and an upgrade's new binaries are other inodes, so the
+/// watchdog's own chain stayed refused to the watchdog there (EPERM) for as
+/// long as that set stayed attached. The family's exemption of that set
+/// still applies to them; this start's own set keeps each role's rule (the
+/// watchdog registers its chain there at every open). How many.
+pub fn withdraw_role_inodes(bpffs_root: &Path) -> Result<usize> {
+    let pin = bpffs_root.join(ROLE_WRITE_INODES_MAP_NAME);
+    let data = MapData::from_pin(&pin).with_context(|| {
+        format!(
+            "opening pinned {ROLE_WRITE_INODES_MAP_NAME} at {}",
+            pin.display()
+        )
+    })?;
+    let mut roles: AyaHashMap<MapData, PodInodeKey, u8> =
+        AyaHashMap::try_from(AyaMap::HashMap(data)).with_context(|| {
+            format!("{ROLE_WRITE_INODES_MAP_NAME} is not a HashMap<InodeKey, u8>")
+        })?;
+    let keys: Vec<PodInodeKey> = roles.keys().filter_map(|k| k.ok()).collect();
+    let mut n = 0;
+    for k in keys {
+        if roles.remove(&k).is_ok() {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 /// The review of #582 (F2 c): the regular file at `path` (never a link's
 /// target) protected for role `role` alone — in the pinned
 /// `PROTECTED_INODES` like the agent's other chains (no write, truncation,

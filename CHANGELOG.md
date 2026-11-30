@@ -236,10 +236,24 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     the re-made root unprotected, or the planted one reused when the
     set-aside failed). Such a start now keeps the root only when it is a
     protected directory of the handover's set; else it sets it aside and
-    makes the name again, protected in that set and found empty; when no
-    root can be proven the start is refused, signed (High), the handover's
-    set enforcing meanwhile
-    (`a_leftover_start_loads_only_on_a_root_it_proves_its_own`);
+    makes the name again, protected in that set and found empty
+    (`a_leftover_start_loads_only_on_a_root_it_proves_its_own`). Fix round
+    3: with a verified manifest of this boot and a root so proven, the
+    predecessor's set is adopted and released on the proof as in a normal
+    handover (`upgrade_handover_root_taken`, High;
+    `a_verified_handover_on_a_proven_root_is_adopted_and_released_on_the_proof`)
+    — the lab's give-back case had kept it attached for good, refusing the
+    restored watchdog (ROLLBACK INCOMPLETE). A start that cannot prove a
+    root is never refused for it (it loads as a plain start does, signed
+    High) and never releases that set;
+  - **a set of the handover attached beside the agent's own refused the
+    agent's watchdog**: the agent registers itself there, the watchdog only
+    in the agent's root, and that set's role-only inodes (the witness chain)
+    are by its own binaries. The watchdog this start's set admits is now
+    made family there at each of its starts, that set's role-only inodes
+    withdrawn (each role's rule stays this start's set's); the watchdog
+    tries its witness again for 5 s while such a set is there
+    (`a_set_of_the_handover_admits_the_watchdog_this_start_s_set_admitted`);
   - **with that leftover in place, every restart set the agent's own live
     root aside** and attached one more set. The root an earlier start made
     and protected in the handover's set is now kept, its own pins with it

@@ -613,11 +613,17 @@ neither.
    (`northnarrow-taken-<n>`, its entries kept and each signed as a foreign
    pin), the name is made again — protected in the old set and found
    empty before anything is pinned there — and the start goes on alone
-   (the `upgrade_handover_leftover` finding says so). A start that cannot
-   make such a root (another root keeps filling it) is refused, signed,
-   the old set enforcing meanwhile; it never loads on a root it cannot
-   prove its own. With that leftover in place, a later restart keeps the
-   root the earlier start made (a protected directory of the old set). It adopts only the pins
+   (the `upgrade_handover_leftover` finding says so). When the manifest
+   verified, a root so proven is as fresh as the old agent's: the old set
+   is adopted and released on the proof as in a normal handover (an
+   upgrade's rollback whose give-back lost the name; signed High,
+   `upgrade_handover_root_taken`). A start that cannot make such a root
+   (another root keeps filling it) is never refused for it: it loads as a
+   plain start does, signed High, and never releases the old set. A later
+   restart keeps the root the earlier start made (a protected directory of
+   the old set). While a set of the handover stays attached beside the
+   agent's own, the watchdog the agent's set admits is made family there
+   too: such a set never locks out the agent's watchdog. It adopts only the pins
    the manifest names (anything else there is foreign, and reported), renews the old window's heartbeat while it
    loads (never its 600 s deadline), attaches its own set and runs its
    deny self-test. The proof is every program attached and the self-test's

@@ -71,6 +71,10 @@ pub(crate) struct PendingHandover {
     attached_boot_ns: u64,
     /// The predecessor's window kept alive until the proof.
     renewal: northnarrow_agent::anti_tamper::handover::WindowRenewal,
+    /// Fix round 3 of #662 (HGB): the pin root this start proved its own in
+    /// place of the predecessor's next root (signed High,
+    /// [`note_handover_root_taken`]).
+    root_taken: Option<String>,
 }
 
 /// Lot 2.4b (B4, requirements 4 and 5, and the coordinator's rule "a
@@ -118,11 +122,12 @@ fn adopt_handover(
             },
         )
     });
-    let (manifest, predecessor) = match taken {
+    let (manifest, predecessor, root_taken) = match taken {
         ho::Taken::Adopted {
             manifest,
             predecessor,
-        } => (manifest, predecessor),
+            root_taken,
+        } => (manifest, predecessor, root_taken),
         ho::Taken::Leftover(l) => {
             error!(
                 dir = %dir.display(),
@@ -152,6 +157,7 @@ fn adopt_handover(
             predecessor,
             attached_boot_ns: 0,
             renewal,
+            root_taken,
         }),
         None,
     )
@@ -210,6 +216,31 @@ pub(crate) fn note_handover_leftover(
     ) {
         warn!(error = %e, "anti-tamper handover: the state not written");
     }
+}
+
+/// Lot 2.4b (fix round 3 of #662, HGB): a handover adopted on a pin root
+/// that was not the predecessor's next root but one this start proved its
+/// own (the name taken by another directory, set aside: its entries are
+/// the census's foreign pins) — one High finding, signed.
+pub(crate) fn note_handover_root_taken(
+    handover: Option<&PendingHandover>,
+    audit_log: &super::evidence::AuditHandle,
+) {
+    use northnarrow_agent::anti_tamper::handover as ho;
+    let Some(taken) = handover.and_then(|h| h.root_taken.as_deref()) else {
+        return;
+    };
+    northnarrow_agent::self_integrity::report_event(
+        audit_log.as_ref(),
+        &northnarrow_agent::self_integrity::Finding {
+            kind: ho::HANDOVER_ROOT_TAKEN_KIND,
+            detail: format!(
+                "the upgrade's handover was adopted on a pin root this start proved its own (made \
+                 exclusively, protected in the handover's set, found empty), not the one the \
+                 predecessor made: {taken}"
+            ),
+        },
+    );
 }
 
 /// `BootPhase::Attach`: the eBPF object loads and the sensors attach
@@ -280,18 +311,6 @@ pub(crate) async fn load(
     // Lot 2.4b (B4): an upgrade's handover — adopted before this start pins
     // anything into the fresh root
     let (mut handover, leftover) = adopt_handover(refusals);
-    // Lot 2.4b (fix round 2 of #662, N3): no pin root this start can prove
-    // its own — the start is refused, signed, before it pins anything (the
-    // handover's set enforcing meanwhile), never loaded on a root another
-    // root could have filled
-    if let Some(l) = leftover.as_ref().filter(|l| l.root_refused.is_some()) {
-        let root = std::path::Path::new(northnarrow_agent::anti_tamper::DEFAULT_BPFFS_ROOT);
-        let dir = antitamper_bpf::handover_dir(root).unwrap_or_default();
-        refusals.refuse(
-            audit.log_mut(),
-            Refusal::new("handover_root", l.detail(&dir)),
-        );
-    }
     // Lot 2.4b: every LSM program of the set pinned — the observers and
     // guards that lived with the process are pinned by name in the pin root
     // from here on (`antitamper_bpf::attach_set_lsm`): a restart, an
@@ -517,6 +536,20 @@ pub(crate) async fn load(
         }
     };
     boot.done(BootStep::AntiTamper)?;
+    // Lot 2.4b (fix round 3 of #662, HGB): a set of the handover attached
+    // beside this one (adopted until the proof, or a leftover) never locks
+    // out the watchdog this set admits — made family there at each of its
+    // starts, for as long as that set stays
+    if handover.is_some() || leftover.is_some() {
+        let root = std::path::Path::new(northnarrow_agent::anti_tamper::DEFAULT_BPFFS_ROOT);
+        if let Some(dir) = antitamper_bpf::handover_dir(root) {
+            northnarrow_agent::anti_tamper::handover::spawn_handover_family(
+                root.to_path_buf(),
+                dir,
+                own.watchdog,
+            );
+        }
+    }
     // Lot 2.4b (B4): this start's set attached beside the predecessor's —
     // said, so a crash before the release re-adopts (the root is this
     // handover's own)
@@ -878,6 +911,7 @@ fn run_handover_release(
         predecessor,
         attached_boot_ns,
         renewal,
+        root_taken: _,
     } = pending;
     let g = manifest.generation;
     let state_path = std::path::Path::new(ho::STATE_PATH);
@@ -1225,7 +1259,7 @@ mod tests {
         assert!(at(load, "boot.done(BootStep::AntiTamper)?;") < attached);
         let adopt = body("fn adopt_handover(");
         let adopt = &adopt[..adopt.find("\n}\n").unwrap()];
-        let taken = at(adopt, "let taken = ho::take(");
+        let taken = at(adopt, "ho::take(");
         let held = at(adopt, "antitamper_bpf::held::adopt_predecessor(dir, pins)");
         let noted = at(adopt, "ho::note_adopted(predecessor.adopted());");
         let renewed = at(
@@ -1259,7 +1293,21 @@ mod tests {
         let fresh = at(take, "the_next_root(root, &manifest)");
         let adopted = at(take, "match adopt(dir, &manifest.pins) {");
         assert!(read < boot && boot < fresh && fresh < adopted);
-        assert_eq!(take.matches("return leftover(").count(), 2, "{take}");
+        // fix round 2 (N3): each of those two failing a leftover on a root
+        // this start proves (`unproven`); fix round 3 (HGB): the next root
+        // lost, a root proven adopts it, an unproven one is a leftover
+        assert_eq!(take.matches("return unproven(").count(), 2, "{take}");
+        let proved = at(take, "Err(why) => match prove_root(root, proof) {");
+        let kept = at(take, "return Taken::Leftover(l);");
+        assert!(fresh < proved && proved < kept && kept < adopted);
+        assert_eq!(take.matches("return Taken::Leftover(l);").count(), 1);
+        // the coordinator's rule (fix round 3): the start is never refused
+        // for its pin root, and a set of the handover attached beside this
+        // one is made to admit its watchdog once this set is attached
+        assert!(!load.contains("\"handover_root\""), "a refused start");
+        let family = at(load, "handover::spawn_handover_family(");
+        assert!(at(load, "boot.done(BootStep::AntiTamper)?;") < family);
+        assert!(family < attached);
         let note = at(
             boot_src(),
             "attach::note_handover_leftover(leftover, &audit_log);",

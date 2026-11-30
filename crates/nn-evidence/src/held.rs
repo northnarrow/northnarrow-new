@@ -199,6 +199,11 @@ pub const EVENT_KINDS: &[&str] = &[
     // reached its deadline with its command still running (the command
     // went on without the lift); an event
     "window_expired_command_running",
+    // lot 2.4b (fix round 3 of #662, HGB): an upgrade's handover adopted
+    // on a pin root the agent proved its own, the predecessor's next root
+    // lost to another directory at the name (set aside, its entries foreign
+    // pins); an event
+    "upgrade_handover_root_taken",
 ];
 
 /// The degradations held while found ([`Hold::WhileFound`]): a state of the

@@ -2716,8 +2716,16 @@ and what defends it:
   root only when it is a protected directory of the handover's set (the
   next root, or one an earlier start made — kept at a restart: no set
   piles up), else sets it aside and makes the name again, protected in
-  that set and found empty, or is refused (signed) with that set
-  enforcing (fix round 2, N3 and N4).
+  that set and found empty (fix round 2, N3 and N4). Fix round 3: with a
+  verified manifest of this boot a root so proven adopts the predecessor
+  (released on the proof, as with the next root; signed High); an
+  unproven root never refuses the start (it loads as a plain start does,
+  signed High) and never releases the predecessor. While a set of the
+  handover stays attached beside the agent's own, the watchdog the
+  agent's set admits (its role slot, its verified binary) is made family
+  in it and its role-only inodes are withdrawn: their rule is by that
+  set's own binaries, which a rollback's copies and an upgrade's new
+  binaries are not; the agent's own set keeps each role's rule.
 - **The manifest.** Signed with the agent key, it names the window's
   generation, the boot id (another boot's is none), the next root and every
   pin of the set by kind and id; the new agent adopts only the pins it
