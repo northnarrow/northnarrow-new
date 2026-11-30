@@ -632,12 +632,16 @@ pub fn release_order(mut names: Vec<PathBuf>) -> Vec<PathBuf> {
     names
 }
 
+/// One pin of a directory: its path below it, what it holds or why that
+/// is unknown.
+pub type FoundPin = (PathBuf, std::result::Result<(ObjKind, u32), String>);
+
 /// Lot 2.4b: the directory's pins (`found`: path below it, what it holds
 /// or why that is unknown) against the signed manifest's (`listed`): the
 /// adopted ones (named with the same object), the foreign ones (not named,
 /// another object, or unknown), the manifest's ones not found.
 pub fn match_manifest(
-    found: Vec<(PathBuf, std::result::Result<(ObjKind, u32), String>)>,
+    found: Vec<FoundPin>,
     listed: &[PinEntry],
 ) -> (Vec<PathBuf>, Vec<String>, Vec<String>) {
     let mut adopted = Vec::new();

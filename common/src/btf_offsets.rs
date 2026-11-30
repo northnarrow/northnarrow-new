@@ -2121,7 +2121,7 @@ pub const REVALIDATE: &[OffsetSpec] = &[
         name: "INODE_I_GENERATION_OFFSET",
         struct_name: "inode",
         field_path: &["i_generation"],
-        expected: INODE_I_GENERATION_OFFSET,
+        expected: INODE_I_GENERATION_EXPECTED,
         alt_paths: &[],
         optional: true,
     },
@@ -2588,9 +2588,13 @@ pub const INODE_I_CTIME_NSEC_OFFSET: usize = 144;
 /// staged successor is the role's only for its own generation, so an inode
 /// number freed and handed out again is another file. Optional, and read
 /// only from an armed map (`rt_armed`: no compiled fallback, a guessed
-/// offset would read another field). Moved by the packing of `struct
-/// inode` in 6.12; resolved at boot on every kernel.
-pub const INODE_I_GENERATION_OFFSET: usize = 124;
+/// offset would read another field) — hence no `INODE_I_GENERATION_OFFSET`
+/// constant: `off!` cannot name it (`xtask/tests/self_defense.rs`). This
+/// value only tells a drift in the boot's report: the 6.8 build kernel's.
+/// Measured: 5.15 (Ubuntu 22.04) 592, 6.18 124 (moved by the packing of
+/// `struct inode` in 6.12); resolved at boot on every kernel, the
+/// successor refused where it is not (`anti_tamper::successor`).
+pub const INODE_I_GENERATION_EXPECTED: usize = 124;
 /// `task_struct.signal` and `signal_struct.tty` (lab PR 226, EXPERIMENTAL
 /// exec policy): the caller's controlling terminal. Compiled values:
 /// `signal` three pointers after `files` on 6.8 (`files`, `io_uring`,

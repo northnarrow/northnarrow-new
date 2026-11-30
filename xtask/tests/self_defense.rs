@@ -1923,6 +1923,14 @@ fn the_role_of_an_executable_is_ours_then_an_upgrades_successor() {
         ],
     )
     .unwrap();
+    // no compiled value of the offset exists to fall back on: `off!` and
+    // `off_opt!` need a constant of the slot's name, and there is none
+    let c = code("common/src/btf_offsets.rs");
+    assert!(!c.contains("pub const INODE_I_GENERATION_OFFSET: usize"));
+    assert!(c.contains("expected: INODE_I_GENERATION_EXPECTED,"));
+    assert!(!d.contains("off!(INODE_I_GENERATION_OFFSET)"));
+    assert!(!d.contains("off_opt!(INODE_I_GENERATION_OFFSET)"));
+    assert_eq!(d.matches("slot::INODE_I_GENERATION_OFFSET").count(), 1);
     let w = code("agent-ebpf/src/window_tree.rs");
     assert!(body(&w, "slot_generation").contains("Some(g) => g.generation,"));
     assert!(d.contains(

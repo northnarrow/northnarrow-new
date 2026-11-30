@@ -8905,7 +8905,12 @@ fn handover_case(name: &str, admin_rc: i32) -> PathBuf {
             dir.display()
         ),
     );
-    assert!(fs::metadata(dir.join("bin/northnarrow-agent")).unwrap().ino() > 0);
+    assert!(
+        fs::metadata(dir.join("bin/northnarrow-agent"))
+            .unwrap()
+            .ino()
+            > 0
+    );
     dir
 }
 
@@ -8937,19 +8942,29 @@ fn an_upgrade_names_its_successors_before_the_stop_or_takes_the_purge_path() {
     for r in ["northnarrow-agent", "northnarrow-watchdog"] {
         let inst = fs::metadata(ok.join("bin").join(r)).unwrap();
         let prev = fs::metadata(ok.join("bin").join(format!(".{r}.nn-prev"))).unwrap();
-        assert_eq!((inst.dev(), inst.ino()), (prev.dev(), prev.ino()), "{r} kept by its inode");
+        assert_eq!(
+            (inst.dev(), inst.ino()),
+            (prev.dev(), prev.ino()),
+            "{r} kept by its inode"
+        );
         assert_eq!(
             fs::read_to_string(ok.join("bin").join(format!("{r}.nn-new"))).unwrap(),
             format!("new {r}")
         );
     }
-    assert!(!ok.join("handover.state").exists(), "a stale state is not read");
+    assert!(
+        !ok.join("handover.state").exists(),
+        "a stale state is not read"
+    );
 
     let refused = handover_case("handover-refused", 1);
     let (st, out, err) = handover_run(&refused, "", prepare);
     assert_eq!(st, 0, "{out}{err}");
     assert!(out.contains("rc=0 HANDOVER=0"), "{out}{err}");
-    assert!(err.contains("no MANIFEST.sha256") && err.contains("the purge path"), "{err}");
+    assert!(
+        err.contains("no MANIFEST.sha256") && err.contains("the purge path"),
+        "{err}"
+    );
     for r in ["northnarrow-agent", "northnarrow-watchdog"] {
         assert!(!refused.join("bin").join(format!(".{r}.nn-prev")).exists());
         assert!(!refused.join("bin").join(format!("{r}.nn-new")).exists());
@@ -8959,7 +8974,10 @@ fn an_upgrade_names_its_successors_before_the_stop_or_takes_the_purge_path() {
     let older = handover_case("handover-older", 0);
     fs::write(older.join("old-admin"), "").unwrap();
     let (_, out, err) = handover_run(&older, "", prepare);
-    assert!(out.contains("HANDOVER=0") && err.contains("does not know window-successor"), "{out}{err}");
+    assert!(
+        out.contains("HANDOVER=0") && err.contains("does not know window-successor"),
+        "{out}{err}"
+    );
     assert!(!older.join("calls").exists());
 
     let planted = handover_case("handover-planted", 0);
@@ -8989,7 +9007,11 @@ fn the_pin_root_is_moved_aside_never_removed() {
         "old set"
     );
     assert!(moved.join("sub").is_dir());
-    assert!(fs::read_to_string(dir.join("calls")).unwrap().contains("umount -- "));
+    assert!(
+        fs::read_to_string(dir.join("calls"))
+            .unwrap()
+            .contains("umount -- ")
+    );
 
     let stuck = handover_case("handover-stuck-lock", 0);
     fs::write(stuck.join("bpf/locked"), "").unwrap();
@@ -9024,19 +9046,36 @@ fn the_upgrade_goes_on_only_once_the_new_agent_released_the_old_set() {
         handover_run(
             &dir,
             &sys(active),
-            &format!("HANDOVER_WAIT={wait}\nhandover_start_agent; echo \"rc=$? why=$HANDOVER_FAILURE\""),
+            &format!(
+                "HANDOVER_WAIT={wait}\nhandover_start_agent; echo \"rc=$? why=$HANDOVER_FAILURE\""
+            ),
         )
     };
     let (_, out, _) = run(Some("released 5\n"), "active", 2);
-    assert!(out.contains("rc=0") && out.contains("released the old set"), "{out}");
+    assert!(
+        out.contains("rc=0") && out.contains("released the old set"),
+        "{out}"
+    );
     let (_, out, _) = run(Some("kept 5 the self-test: inconclusive\n"), "failed", 2);
-    assert!(out.contains("rc=1") && out.contains("inconclusive"), "{out}");
+    assert!(
+        out.contains("rc=1") && out.contains("inconclusive"),
+        "{out}"
+    );
     let (_, out, _) = run(None, "failed", 2);
-    assert!(out.contains("rc=1") && out.contains("stopped before its handover"), "{out}");
+    assert!(
+        out.contains("rc=1") && out.contains("stopped before its handover"),
+        "{out}"
+    );
     let (_, out, _) = run(Some("attached 5\n"), "active", 1);
-    assert!(out.contains("rc=1") && out.contains("no handover within 1s"), "{out}");
+    assert!(
+        out.contains("rc=1") && out.contains("no handover within 1s"),
+        "{out}"
+    );
     let (_, out, _) = run(Some("attached 5\n"), "activating", 1);
-    assert!(out.contains("rc=1") && out.contains("no handover within"), "{out}");
+    assert!(
+        out.contains("rc=1") && out.contains("no handover within"),
+        "{out}"
+    );
 }
 
 /// Named test (lot 2.4b, B5): a handover the new agent did not complete
@@ -9064,20 +9103,33 @@ fn a_failed_handover_restores_the_role_binaries_by_their_own_inodes() {
         ),
     );
     assert_eq!(st, 0, "{out}{err}");
-    assert!(out.contains("a=0") && out.contains("w=0") && out.contains("n=1"), "{out}");
-    assert_eq!(ino(&bin.join("northnarrow-agent")), old, "the old inode is back");
+    assert!(
+        out.contains("a=0") && out.contains("w=0") && out.contains("n=1"),
+        "{out}"
+    );
+    assert_eq!(
+        ino(&bin.join("northnarrow-agent")),
+        old,
+        "the old inode is back"
+    );
     assert_eq!(
         fs::read_to_string(bin.join("northnarrow-agent")).unwrap(),
         "old northnarrow-agent"
     );
     assert!(!bin.join(".northnarrow-agent.nn-prev").exists());
-    assert!(!bin.join(".northnarrow-watchdog.nn-prev").exists(), "not switched: dropped");
+    assert!(
+        !bin.join(".northnarrow-watchdog.nn-prev").exists(),
+        "not switched: dropped"
+    );
 
     // the take-down: the new agent stopped, the old set aside
     fs::create_dir_all(dir.join("bpf/northnarrow-handover")).unwrap();
     let stopped = "systemctl() { [ \"$1\" = is-active ] && return 3; echo \"systemctl $*\" >> \"$BPFFS_ROOT/../../calls\"; }";
     let (_, out, err) = handover_run(&dir, stopped, "handover_take_down; echo rc=$?");
-    assert!(out.contains("rc=0") && out.contains("adopts it again"), "{out}{err}");
+    assert!(
+        out.contains("rc=0") && out.contains("adopts it again"),
+        "{out}{err}"
+    );
     let calls = fs::read_to_string(dir.join("calls")).unwrap();
     assert!(calls.contains("rm_pin_root"), "{calls}");
     assert!(!calls.contains("systemctl start"), "{calls}");
@@ -9089,7 +9141,10 @@ fn a_failed_handover_restores_the_role_binaries_by_their_own_inodes() {
     let done = handover_case("handover-commit", 0);
     let (_, out, err) = handover_run(&done, "", &format!("{prepare}\nhandover_commit"));
     for r in ["northnarrow-agent", "northnarrow-watchdog"] {
-        assert!(!done.join("bin").join(format!(".{r}.nn-prev")).exists(), "{out}{err}");
+        assert!(
+            !done.join("bin").join(format!(".{r}.nn-prev")).exists(),
+            "{out}{err}"
+        );
     }
 }
 
@@ -9105,9 +9160,12 @@ fn the_upgrade_runs_the_handover_s_steps_in_order() {
     let at = |what: &str| s.find(what).unwrap_or_else(|| panic!("no `{what}`"));
     let prepare = at("        handover_prepare || exit 1\n");
     let stop_phase = at("    TXN_PHASE=stop\n");
-    let stop = at("stop_nn_units || { TXN_REASON=\"the agent refused its controlled stop\"; exit 1; }");
+    let stop =
+        at("stop_nn_units || { TXN_REASON=\"the agent refused its controlled stop\"; exit 1; }");
     let moved = at("handover_move_root || { TXN_REASON=");
-    let purge = at("        purge_pin_root || { TXN_REASON=\"the pin root could not be removed\"; exit 1; }");
+    let purge = at(
+        "        purge_pin_root || { TXN_REASON=\"the pin root could not be removed\"; exit 1; }",
+    );
     assert!(prepare < stop_phase && stop_phase < stop && stop < moved && moved < purge);
     assert!(s[stop..purge].contains("if (( HANDOVER )); then"));
     let switch = at("TXN_PHASE=switch");
