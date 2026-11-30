@@ -362,6 +362,7 @@ async fn run(
         exploit_guard,
         anti_tamper,
         workers,
+        handover,
     } = attach::load(
         &cli,
         &mut boot,
@@ -391,6 +392,8 @@ async fn run(
         detect_only,
         &anti_tamper,
     )?;
+    // Lot 2.4b: the self-test's outcome, for an upgrade's handover proof
+    let handover_self_test = handover.as_ref().map(|_| self_test.clone());
     let evidence::Attested {
         chain_anchor,
         audit_log,
@@ -768,6 +771,18 @@ async fn run(
     // Armed, the start beat written (or the heartbeat off, said): the admin
     // socket is bound now — every admin row follows the run's start rows.
     let _ = admin_armed.send(true);
+    // Lot 2.4b (B4): an upgrade's handover — the predecessor's set released
+    // once the event loop has read the self-test's refusal from this
+    // start's own ring (or kept, signed, and this start exits)
+    if let Some(outcome) = handover_self_test {
+        attach::spawn_handover_release(
+            handover,
+            &anti_tamper,
+            outcome,
+            expected_denial.clone(),
+            audit_log.clone(),
+        );
+    }
     let stopped = crate::run_loop::run(
         armed,
         &cli,

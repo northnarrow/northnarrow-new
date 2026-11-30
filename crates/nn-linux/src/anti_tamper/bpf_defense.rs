@@ -1038,7 +1038,11 @@ impl BpfGuard {
         let mut unreadable = Vec::new();
         for (name, map) in ebpf.maps() {
             match map_data(map).info() {
-                Ok(info) => ids.push(info.id()),
+                Ok(info) => {
+                    // lot 2.4b: the rings an upgrade hands over, by id
+                    super::handover::remember_ring(name, info.id());
+                    ids.push(info.id())
+                }
                 Err(e) => unreadable.push(format!("{name}: {e}")),
             }
         }
@@ -1185,8 +1189,16 @@ pub(crate) fn register_own_objects(
     let PinSplit {
         names: pin_names,
         foreign,
+        predecessor,
         ..
     } = pins;
+    if predecessor > 0 {
+        info!(
+            pins = predecessor,
+            "BPF self-defence: the predecessor's pins this start adopted for an upgrade's \
+             handover (its signed manifest's) — released once this start proves itself"
+        );
+    }
     for f in &foreign {
         warn!(
             pin = %f,
@@ -1922,6 +1934,8 @@ struct PinSplit {
     names: Vec<u64>,
     /// A description of every other entry (not registered, not removed).
     foreign: Vec<String>,
+    /// Lot 2.4b: the pending handover's adopted pins (the predecessor's).
+    predecessor: usize,
 }
 
 impl PinSplit {
@@ -1974,6 +1988,13 @@ fn split_pins(walk: &PinWalk, maps: &HashSet<u32>, progs: &HashSet<u32>) -> PinS
     let mut out = PinSplit::default();
     for p in &walk.entries {
         if let Err(why) = pinned_owner(&p.obj, maps, progs) {
+            // lot 2.4b: a pin of the predecessor's set this start adopted
+            // per its signed manifest is the predecessor's, not foreign
+            // (anything else under the handover directory still is)
+            if super::handover::is_adopted(&p.path) {
+                out.predecessor += 1;
+                continue;
+            }
             out.foreign.push(format!("{}: {why}", p.path.display()));
             continue;
         }
@@ -3557,6 +3578,40 @@ mod tests {
         assert_eq!(walk.entries.len(), PIN_WALK_MAX);
         let pins = split_pins(&walk, &HashSet::new(), &HashSet::new());
         assert!(pins.foreign.last().unwrap().contains("the rest not judged"));
+    }
+
+    /// Named test (lot 2.4b, requirement 4): with a handover pending, the
+    /// predecessor's pins this start adopted per its signed manifest are
+    /// the predecessor's — not foreign; anything else under the handover
+    /// directory (a planted pin) stays a `foreign_pin`.
+    #[test]
+    fn only_the_adopted_pins_of_the_handover_are_not_foreign() {
+        let bpffs = tempfile::tempdir().unwrap();
+        let root = bpffs.path().join("northnarrow");
+        let handover = antitamper_bpf::handover_dir(&root).unwrap();
+        std::fs::create_dir_all(&handover).unwrap();
+        let adopted = handover.join("link_task_kill");
+        let planted = handover.join("link_planted");
+        std::fs::write(&adopted, "").unwrap();
+        std::fs::write(&planted, "").unwrap();
+        let open = |_: &Path| Ok(BpfObj::Link(70, 700));
+        let walk = walk_pins(&own_pin_dirs(&root), &open);
+        let pins = split_pins(&walk, &HashSet::new(), &HashSet::new());
+        assert_eq!(pins.foreign.len(), 2, "{:?}", pins.foreign);
+        super::super::handover::note_adopted(std::slice::from_ref(&adopted));
+        let pins = split_pins(&walk, &HashSet::new(), &HashSet::new());
+        super::super::handover::forget_adopted();
+        assert_eq!(pins.predecessor, 1);
+        assert_eq!(pins.foreign.len(), 1, "{:?}", pins.foreign);
+        assert!(
+            pins.foreign[0].contains("link_planted"),
+            "{:?}",
+            pins.foreign
+        );
+        assert!(
+            pins.names.is_empty(),
+            "the predecessor's names are not this set's"
+        );
     }
 
     #[test]

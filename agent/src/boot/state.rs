@@ -62,6 +62,40 @@ pub(crate) fn bootstrap(
             true
         }
     };
+    // Lot 2.4b (B4): an upgrade's handover pending — the predecessor's set,
+    // moved aside by the installer, is the one attached: this start (its
+    // successor there) registers in that set's PROTECTED_PIDS too, its
+    // images marked, so its hooks protect this start until it releases them.
+    let early_registration_failed = early_registration_failed
+        || match antitamper_bpf::handover_dir(std::path::Path::new(
+            northnarrow_agent::anti_tamper::DEFAULT_BPFFS_ROOT,
+        ))
+        .filter(|d| d.is_dir())
+        {
+            None => false,
+            Some(dir) => {
+                match northnarrow_agent::anti_tamper::preregister_self(&dir, &cli.own_exes()) {
+                    Ok(registered) => {
+                        info!(
+                            registered,
+                            dir = %dir.display(),
+                            "anti-tamper: an upgrade's handover is pending — registered in the \
+                             predecessor's set"
+                        );
+                        false
+                    }
+                    Err(e) => {
+                        warn!(
+                            error = format!("{e:#}"),
+                            dir = %dir.display(),
+                            "anti-tamper: registration in the predecessor's set (an upgrade's \
+                             handover) failed"
+                        );
+                        true
+                    }
+                }
+            }
+        };
     // Lot 273: the unit cgroup systemd made for this start, in the pinned
     // PROTECTED_INODES too, so the previous agent's pinned hooks refuse its
     // cgroup.kill / cgroup.freeze from now on — not only once this boot's

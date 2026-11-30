@@ -539,6 +539,11 @@ impl Predecessor {
     pub fn missing(&self) -> &[String] {
         &self.missing
     }
+    /// The adopted pins (absolute paths), in their release order: the
+    /// census counts them as the predecessor's, not as foreign.
+    pub fn adopted(&self) -> &[PathBuf] {
+        &self.entries
+    }
 }
 
 /// Lot 2.4b: the proof that this start attached every one of its programs
