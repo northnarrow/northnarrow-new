@@ -704,6 +704,16 @@ impl Mounts {
         m
     }
 
+    /// The table of `mountinfo`'s text, never read again for a mount it
+    /// does not show (that one stays refused): a pass that judges by one
+    /// table it was given (a test's).
+    pub fn fixed(mountinfo: &str) -> Mounts {
+        Mounts {
+            reread: true,
+            ..Mounts::of(mountinfo)
+        }
+    }
+
     /// This process's table now (procfs: never blocks), read beneath the
     /// anchored `/proc` ([`kernel_roots::read`]) as bytes.
     pub fn read() -> std::io::Result<Mounts> {
@@ -835,7 +845,8 @@ pub fn list_walked(
     list_walked_with(root, dir, max, &mut Mounts::read()?)
 }
 
-fn list_walked_with(
+/// [`list_walked`] with the mount table of the caller's pass.
+pub fn list_walked_with(
     root: &Path,
     dir: &str,
     max: usize,
@@ -896,6 +907,114 @@ pub fn is_link_walked(root: &Path, path: &str) -> std::io::Result<bool> {
     }
 }
 
+/// Lot 2.7 (the re-check of #666): an entry of a directory as `lstat`
+/// sees it, reached by [`entry_walked`].
+#[derive(Debug)]
+pub struct Entry {
+    /// The entry itself, `O_PATH` (a symbolic link is the link).
+    pub file: std::fs::File,
+    /// Its metadata (`lstat`'s), read through [`Self::file`].
+    pub meta: std::fs::Metadata,
+}
+
+/// Lot 2.7 (the re-check of #666): the entry `name` of directory `dir`
+/// below `root` as `lstat` sees it, nothing asked of a file system
+/// [`not_asked`]: the directory reached by [`walk_asked`] (symbolic links
+/// followed, judged), then every name of the path that walk found opened
+/// one at a time `O_PATH | O_NOFOLLOW` ([`kernel_roots::walk_root`]) and
+/// judged before the next is looked up in it — `name` too: a symbolic link
+/// is the link itself, a FUSE mounted over the entry is never asked
+/// (`PermissionDenied`, no OS error). Its metadata is read through the
+/// descriptor reached. `name` is one component (else `EINVAL`), its bytes
+/// as they are (a name that is not UTF-8 too).
+pub fn entry_walked(root: &Path, dir: &str, name: &std::ffi::OsStr) -> std::io::Result<Entry> {
+    entry_walked_with(root, dir, name, &mut Mounts::read()?)
+}
+
+/// [`entry_walked`] with the mount table of the caller's pass.
+pub fn entry_walked_with(
+    root: &Path,
+    dir: &str,
+    name: &std::ffi::OsStr,
+    m: &mut Mounts,
+) -> std::io::Result<Entry> {
+    let d = walk_asked_with(root, dir, m)?;
+    if w_kind(&d.cached) != libc::S_IFDIR {
+        return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+    }
+    let (mut at, names) = kernel_roots::walk_root(&d.path)?;
+    step_asked(&at, m)?;
+    for n in names
+        .iter()
+        .map(std::ffi::OsString::as_os_str)
+        .chain([name])
+    {
+        at = at.step(n)?;
+        step_asked(&at, m)?;
+    }
+    let file = at.file().try_clone()?;
+    let meta = file.metadata()?;
+    Ok(Entry { file, meta })
+}
+
+fn w_kind(c: &Cached) -> u32 {
+    c.mode & libc::S_IFMT
+}
+
+/// One step of [`entry_walked_with`] judged: the file it reached is on a
+/// file system that may be asked ([`Mounts::asked`]), told by the kernel's
+/// cache ([`kernel_roots::cached`]: nothing asked of it).
+fn step_asked(at: &kernel_roots::WalkDir, m: &mut Mounts) -> std::io::Result<()> {
+    let c = kernel_roots::cached(at.file())?;
+    if m.asked(c.mnt_id) {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!(
+            "on a file system the agent does not ask (device {}:{}, mount {}): not verified",
+            c.dev >> 20,
+            c.dev & 0xfffff,
+            c.mnt_id
+        ),
+    ))
+}
+
+/// Lot 2.7 (the re-check of #666): the regular file an [`entry_walked`]
+/// reached, read through its descriptor — the inode its metadata was read
+/// from, no name looked up again — at most `max` bytes (more is an error);
+/// anything but a regular file is never opened for reading.
+pub fn read_entry(e: &Entry, max: u64) -> std::io::Result<Vec<u8>> {
+    if e.meta.mode() & libc::S_IFMT != libc::S_IFREG {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let f = kernel_roots::reopen_fd(
+        &e.file,
+        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY,
+    )?;
+    let mut b = Vec::new();
+    f.take(max + 1).read_to_end(&mut b)?;
+    if b.len() as u64 > max {
+        return Err(std::io::Error::other(format!("larger than {max} bytes")));
+    }
+    Ok(b)
+}
+
+/// Lot 2.7 (the re-check of #666): where `path` below `root` leads — its
+/// symbolic links followed as the kernel follows them, judged
+/// ([`walk_asked`]) — as on the host.
+pub fn resolved_walked(root: &Path, path: &str, m: &mut Mounts) -> std::io::Result<String> {
+    let w = walk_asked_with(root, path, m)?;
+    let at = host_path(root, &w.path)?;
+    Ok(if at.is_empty() { "/".into() } else { at })
+}
+
+/// The walk ended at no entry, or at a file where a directory should be
+/// ([`walk_asked`], [`list_walked`], [`entry_walked`]): nothing there.
+pub fn walked_absent(e: &std::io::Error) -> bool {
+    absent(e)
+}
+
 /// What [`config_walked`]'s [`crate::config_read::Config::Unjudgeable`]
 /// starts with for a file on a file system not asked.
 pub const NOT_ASKED: &str = "on a file system the judge does not ask (FUSE, network, automount)";
@@ -907,6 +1026,16 @@ pub const NOT_ASKED: &str = "on a file system the judge does not ask (FUSE, netw
 /// file system not asked (a FUSE daemon that never answers) is never asked,
 /// it is [`crate::config_read::Config::Unjudgeable`].
 pub fn config_walked(path: &Path) -> crate::config_read::Config {
+    match Mounts::read() {
+        Ok(mut m) => config_walked_with(path, &mut m),
+        Err(e) => crate::config_read::Config::Unjudgeable(format!(
+            "it could not be read (the mount table: {e}): what systemd reads there cannot be judged"
+        )),
+    }
+}
+
+/// [`config_walked`] with the mount table of the caller's pass.
+pub fn config_walked_with(path: &Path, m: &mut Mounts) -> crate::config_read::Config {
     use crate::config_read::{Config, MAX_CONFIG_BYTES};
     let Some(p) = path.to_str() else {
         return Config::Unjudgeable(
@@ -918,7 +1047,7 @@ pub fn config_walked(path: &Path) -> crate::config_read::Config {
             "it could not be read ({e}): what systemd reads there cannot be judged"
         ))
     };
-    let w = match walk_asked(Path::new("/"), p) {
+    let w = match walk_asked_with(Path::new("/"), p, m) {
         Ok(w) => w,
         Err(e)
             if absent(&e)

@@ -20,12 +20,95 @@
 //! install ([`install_time`]) — one the operator had before is listed by
 //! `install.sh --upgrade` (the agent's `--own-dropins check`), never moved
 //! by the round (RR2).
+//!
+//! Lot 2.7 (the re-check of #666): every read of our directories goes
+//! through the judged walk (`antitamper_bpf::preload`: [`list_walked_with`],
+//! [`entry_walked_with`], `config_walked`): a FUSE daemon that never
+//! answers, an NFS hard mount or an automount under a drop-in path never
+//! holds the judge — the integrity round, a window's close, the installer's
+//! check — one read of it left the round in an uninterruptible sleep for
+//! good. What the walk does not reach is [`UNVERIFIABLE`]: a record, never
+//! moved, never judged as empty.
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use antitamper_bpf::preload::{
+    DIR_NAMES_MAX, Mounts, entry_walked_with, list_walked_with, read_entry, walked_absent,
+};
+
 use crate::host_dropins::{HostLimits, Kind, Reach, breaks, directives, effective, harms};
 use crate::state_read::Config;
+
+/// What a record of an entry the judged walk could not reach starts with
+/// (lot 2.7, the re-check of #666): a directory or a drop-in of ours on a
+/// file system the judge does not ask (FUSE, network, automount), or one
+/// the walk could not take. Never moved — what the judge cannot reach it
+/// does not touch — and never judged as empty.
+pub const UNVERIFIABLE: &str = "unverifiable";
+
+/// The most of a drop-in of ours read (`antitamper_bpf`'s configuration
+/// bound): one larger cannot be judged whole — harmful, as one that cannot
+/// be read.
+const DROPIN_MAX: u64 = antitamper_bpf::config_read::MAX_CONFIG_BYTES;
+
+/// The mount table one pass judges by ([`Mounts::read`]). One that cannot
+/// be read shows no mount: every path is then [`UNVERIFIABLE`] — said,
+/// never read past the walk.
+fn pass_mounts() -> Mounts {
+    match Mounts::read() {
+        Ok(m) => m,
+        Err(_) => Mounts::fixed(""),
+    }
+}
+
+/// `path`'s directory (as text: our directories' names are) and its last
+/// name (its bytes as they are).
+fn dir_and_name(path: &Path) -> std::io::Result<(&str, &std::ffi::OsStr)> {
+    match (path.parent().and_then(Path::to_str), path.file_name()) {
+        (Some(dir), Some(name)) if !dir.is_empty() => Ok((dir, name)),
+        _ => Err(std::io::Error::other(
+            "a path the judged walk cannot take (not absolute, or its directory not UTF-8)",
+        )),
+    }
+}
+
+/// `path` as `lstat` sees it, through the judged walk
+/// ([`entry_walked_with`]: a symbolic link is the link, nothing asked of a
+/// file system not asked).
+fn lstat(path: &Path, m: &mut Mounts) -> std::io::Result<std::fs::Metadata> {
+    let (dir, name) = dir_and_name(path)?;
+    Ok(entry_walked_with(Path::new("/"), dir, name, m)?.meta)
+}
+
+/// A regular drop-in of ours read whole (at most [`DROPIN_MAX`]) through
+/// the judged walk — its last name not followed, read through the
+/// descriptor the walk reached ([`read_entry`]). It keeps the name of the
+/// plain read it replaces: its site is the one `state_reads` lists.
+fn read_all(from: &Path) -> std::io::Result<Vec<u8>> {
+    let (dir, name) = dir_and_name(from)?;
+    let e = entry_walked_with(Path::new("/"), dir, name, &mut pass_mounts())?;
+    read_entry(&e, DROPIN_MAX)
+}
+
+/// A drop-in or an `EnvironmentFile=` of ours read as
+/// [`crate::state_read::read_config`] reads it, through the judged walk
+/// (`antitamper_bpf::preload::config_walked`): one on a file system not
+/// asked is [`Config::Unjudgeable`], never waited on. It keeps the name of
+/// the plain read it replaces: its sites are the ones `state_reads` lists.
+fn read_config(path: &Path) -> Config {
+    antitamper_bpf::preload::config_walked(path)
+}
+
+/// Where the symbolic link `from` leads, as the kernel would follow it
+/// through the judged walk — or why it could not be walked.
+fn link_target(from: &Path) -> String {
+    match from.to_str() {
+        Some(p) => antitamper_bpf::preload::resolved_walked(Path::new("/"), p, &mut pass_mounts())
+            .unwrap_or_else(|e| format!("? ({e})")),
+        None => "? (a path that is not UTF-8)".to_string(),
+    }
+}
 
 /// Where a quarantined drop-in goes.
 pub const QUARANTINE_DIR: &str = "/var/lib/northnarrow/quarantine/dropins";
@@ -240,7 +323,7 @@ fn own_harms(reach: Reach, key: &str, value: &str, host: &HostLimits) -> Option<
             // lot 311 (F4): read as bytes — a byte that is not UTF-8 hid
             // the whole file; the review of #538 (G1): what the judge
             // cannot read is harmful, never an empty file
-            match crate::state_read::read_config(Path::new(p)) {
+            match read_config(Path::new(p)) {
                 Config::Absent => None,
                 Config::Unjudgeable(why) => Some(format!("EnvironmentFile={p}: {why}")),
                 Config::Text(text) => env_file_assignments(&text)
@@ -296,19 +379,27 @@ impl NnSetting {
 /// [`ENV_FILE_DIR`] — for a signed record each (a High alert for one that
 /// weakens the agent).
 pub fn nn_settings(roots: &[&Path]) -> Vec<NnSetting> {
+    nn_settings_in(roots, &mut pass_mounts())
+}
+
+/// [`nn_settings`] judged by the mount table `m`. Lot 2.7 (the re-check
+/// of #666): a directory the judged walk cannot list lists no setting — its
+/// judge ([`harmful`]) records it [`UNVERIFIABLE`].
+fn nn_settings_in(roots: &[&Path], m: &mut Mounts) -> Vec<NnSetting> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for root in roots {
         for (dir, _) in own_dirs(root) {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
+            let Some(listed) = dir.to_str() else {
                 continue;
             };
-            if let Ok(canon) = std::fs::canonicalize(&dir) {
-                if !seen.insert(canon) {
-                    continue;
-                }
+            let Ok((at, names)) = list_walked_with(Path::new("/"), listed, DIR_NAMES_MAX, m) else {
+                continue;
+            };
+            if !seen.insert(at) {
+                continue;
             }
-            let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            let mut files: Vec<PathBuf> = names.into_iter().map(|n| dir.join(n)).collect();
             files.sort();
             for from in files {
                 if from.extension().and_then(|x| x.to_str()) != Some("conf")
@@ -320,7 +411,7 @@ pub fn nn_settings(roots: &[&Path]) -> Vec<NnSetting> {
                 // is not UTF-8 was skipped whole. One that cannot be read
                 // has no setting to list: its judge ([`harmful`]: its
                 // shape, [`own_harms`]) holds it harmful
-                let Some(text) = crate::state_read::read_config(&from).text() else {
+                let Some(text) = read_config(&from).text() else {
                     continue;
                 };
                 for (k, v) in effective(directives(&text)) {
@@ -335,7 +426,7 @@ pub fn nn_settings(roots: &[&Path]) -> Vec<NnSetting> {
                             // its drop-in's judge holds it harmful
                             // ([`shape_harm`]: not a protected regular
                             // file; [`own_harms`])
-                            match crate::state_read::read_config(Path::new(p)).text() {
+                            match read_config(Path::new(p)).text() {
                                 Some(text) => env_file_assignments(&text),
                                 None => continue,
                             }
@@ -362,8 +453,7 @@ pub fn nn_settings(roots: &[&Path]) -> Vec<NnSetting> {
 /// `path` is a regular file with one name (`lstat`: a symlink is not).
 pub fn regular_with_one_name(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    antitamper_bpf::kernel_roots::symlink_metadata(path)
-        .is_ok_and(|m| m.file_type().is_file() && m.nlink() == 1)
+    lstat(path, &mut pass_mounts()).is_ok_and(|m| m.file_type().is_file() && m.nlink() == 1)
 }
 
 /// Why an entry of our directories is quarantined whatever its directives
@@ -381,9 +471,7 @@ fn shape_harm(
 ) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     if meta.file_type().is_symlink() {
-        let to = antitamper_bpf::kernel_roots::read_link(from)
-            .map(|t| t.display().to_string())
-            .unwrap_or_else(|_| "?".to_string());
+        let to = link_target(from);
         return Some(format!(
             "a symlink to {to}: its target lies outside our directories and changes without a window"
         ));
@@ -439,8 +527,28 @@ pub const AT_PREINSTALL: &str = "there before the agent was installed";
 pub struct Harmful {
     pub from: PathBuf,
     pub why: String,
-    /// What the quarantine keeps of it: its bytes, a symlink's target.
-    keep: Vec<u8>,
+    /// What the quarantine keeps of it: its bytes, a symlink's target;
+    /// `None` for one the judged walk could not reach ([`UNVERIFIABLE`]):
+    /// never moved.
+    keep: Option<Vec<u8>>,
+}
+
+impl Harmful {
+    /// Lot 2.7 (the re-check of #666): `from` (a directory or a drop-in of
+    /// ours) the judged walk could not reach — on a file system the judge
+    /// does not ask, or a walk refused — `e` saying why.
+    fn unverifiable(from: &Path, e: &dyn std::fmt::Display) -> Harmful {
+        Harmful {
+            from: from.to_path_buf(),
+            why: format!("{UNVERIFIABLE}: {e} — what systemd reads there cannot be judged"),
+            keep: None,
+        }
+    }
+
+    /// It could not be judged ([`UNVERIFIABLE`]): a record, never moved.
+    pub fn is_unverifiable(&self) -> bool {
+        self.keep.is_none()
+    }
 }
 
 /// The harmful drop-ins of our units' directories under `roots`: each
@@ -456,40 +564,65 @@ pub struct Harmful {
 /// `protect`, which registers their write protection (a [`Protector`]): a
 /// kept drop-in no longer changes without a window. Read-only callers
 /// pass a `protect` that only looks ([`regular_with_one_name`]).
+///
+/// Lot 2.7 (the re-check of #666): judged by the mount table `m` (one per
+/// pass): a directory of ours, or a drop-in in it, the judged walk cannot
+/// reach (a FUSE daemon that never answers, an NFS hard mount, an
+/// automount, a walk refused) is [`UNVERIFIABLE`] — said at once, never
+/// waited on, never moved; a directory with more names than the walk lists
+/// is too, the names listed judged.
 pub fn harmful(
     roots: &[&Path],
     host: &HostLimits,
     pass: Pass<'_>,
     known: impl Fn(&Path, &[u8]) -> bool,
     protect: &mut dyn FnMut(&Path) -> bool,
+    m: &mut Mounts,
 ) -> Vec<Harmful> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for root in roots {
         for (dir, reach) in own_dirs(root) {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
+            let Some(listed) = dir.to_str() else {
+                out.push(Harmful::unverifiable(
+                    &dir,
+                    &"a directory name that is not UTF-8",
+                ));
                 continue;
             };
-            if let Ok(canon) = std::fs::canonicalize(&dir) {
-                if !seen.insert(canon) {
+            let (at, names) = match list_walked_with(Path::new("/"), listed, DIR_NAMES_MAX, m) {
+                Ok(l) => l,
+                Err(e) if walked_absent(&e) => continue,
+                Err(e) => {
+                    out.push(Harmful::unverifiable(&dir, &e));
                     continue;
                 }
+            };
+            if !seen.insert(at) {
+                continue;
             }
-            let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            if names.len() >= DIR_NAMES_MAX {
+                out.push(Harmful::unverifiable(
+                    &dir,
+                    &format!("more than {DIR_NAMES_MAX} names: not every one judged"),
+                ));
+            }
+            let mut files: Vec<PathBuf> = names.into_iter().map(|n| dir.join(n)).collect();
             files.sort();
             for from in files {
                 if from.extension().and_then(|x| x.to_str()) != Some("conf") {
                     continue;
                 }
-                let Ok(meta) = antitamper_bpf::kernel_roots::symlink_metadata(&from) else {
-                    continue;
+                let meta = match lstat(&from, m) {
+                    Ok(meta) => meta,
+                    Err(e) if walked_absent(&e) => continue,
+                    Err(e) => {
+                        out.push(Harmful::unverifiable(&from, &e));
+                        continue;
+                    }
                 };
                 let regular = meta.file_type().is_file();
-                let bytes = if regular {
-                    antitamper_bpf::kernel_roots::read_all(&from).ok()
-                } else {
-                    None
-                };
+                let bytes = if regular { read_all(&from).ok() } else { None };
                 // the review of #538's re-check (G1): a regular drop-in the
                 // judge cannot read is harmful — what systemd reads there
                 // cannot be judged — never skipped
@@ -539,15 +672,13 @@ pub fn harmful(
                     if unread {
                         return b"(it could not be read)\n".to_vec();
                     }
-                    format!(
-                        "symlink -> {}\n",
-                        antitamper_bpf::kernel_roots::read_link(&from)
-                            .map(|t| t.display().to_string())
-                            .unwrap_or_default()
-                    )
-                    .into_bytes()
+                    format!("symlink -> {}\n", link_target(&from)).into_bytes()
                 });
-                out.push(Harmful { from, why, keep });
+                out.push(Harmful {
+                    from,
+                    why,
+                    keep: Some(keep),
+                });
             }
         }
     }
@@ -580,13 +711,23 @@ pub fn preinstall_harmful(
         since: SystemTime::UNIX_EPOCH,
         when: AT_PREINSTALL,
     };
-    harmful(roots, host, pass, known, &mut |p| regular_with_one_name(p))
-        .into_iter()
-        .filter(|h| {
-            antitamper_bpf::kernel_roots::symlink_metadata(&h.from)
-                .is_ok_and(|m| !changed_since(&m, installed))
-        })
-        .collect()
+    let mut m = pass_mounts();
+    harmful(
+        roots,
+        host,
+        pass,
+        known,
+        &mut |p| regular_with_one_name(p),
+        &mut m,
+    )
+    .into_iter()
+    // one the walk could not reach has no age to tell: the pass since
+    // the install (`quarantine`) records it
+    .filter(|h| {
+        !h.is_unverifiable()
+            && lstat(&h.from, &mut m).is_ok_and(|meta| !changed_since(&meta, installed))
+    })
+    .collect()
 }
 
 /// [`harmful`]'s entries moved into `quarantine` (`now`: the name's
@@ -600,13 +741,27 @@ pub fn quarantine(
     known: impl Fn(&Path, &[u8]) -> bool,
     protect: &mut dyn FnMut(&Path) -> bool,
 ) -> Vec<Moved> {
-    harmful(roots, host, pass, known, protect)
+    harmful(roots, host, pass, known, protect, &mut pass_mounts())
         .into_iter()
         .map(|h| move_one(h, quarantine, now))
         .collect()
 }
 
 fn move_one(h: Harmful, quarantine: &Path, now: u64) -> Moved {
+    // lot 2.7 (the re-check of #666): what the judged walk could not reach
+    // is never touched
+    let Some(keep) = h.keep else {
+        return Moved {
+            from: h.from,
+            to: None,
+            why: h.why,
+            error: Some(
+                "never moved: what the judge cannot reach through a file system it asks, it \
+                 does not touch"
+                    .to_string(),
+            ),
+        };
+    };
     let name: String = h
         .from
         .to_string_lossy()
@@ -621,7 +776,7 @@ fn move_one(h: Harmful, quarantine: &Path, now: u64) -> Moved {
         .collect();
     let to = quarantine.join(format!("{now}-{name}"));
     let moved = antitamper_bpf::kernel_roots::create_dir_all(quarantine)
-        .and_then(|()| antitamper_bpf::kernel_roots::write(&to, &h.keep))
+        .and_then(|()| antitamper_bpf::kernel_roots::write(&to, &keep))
         .and_then(|()| std::fs::remove_file(&h.from));
     match moved {
         Ok(()) => Moved {
@@ -673,9 +828,16 @@ pub fn installer_check(
     let known = crate::self_integrity::is_known_dropin;
     let mut held = |p: &Path| regular_with_one_name(p);
     if !quarantine {
-        let found = harmful(&search, host, pass, known, &mut held);
+        let found = harmful(&search, host, pass, known, &mut held, &mut pass_mounts());
         for h in &found {
-            let _ = writeln!(out, "would move {}: {}", h.from.display(), h.why);
+            // lot 2.7 (the re-check of #666): one the walk could not reach
+            // cannot be moved either — named, the check still not clean
+            let verb = if h.is_unverifiable() {
+                "cannot judge"
+            } else {
+                "would move"
+            };
+            let _ = writeln!(out, "{verb} {}: {}", h.from.display(), h.why);
         }
         // the coordinator's decision on #497's `NN_` drop-ins: the agent's
         // settings are kept configuration, listed, never a refusal
@@ -799,7 +961,7 @@ impl<'a, M: InodeMap> Protector<'a, M> {
     pub fn protect(&mut self, path: &Path) -> bool {
         use common::wire::{FS_PROTECT_MUTATE, FS_PROTECT_WRITE, InodeKey};
         use std::os::unix::fs::MetadataExt;
-        let Ok(meta) = antitamper_bpf::kernel_roots::symlink_metadata(path) else {
+        let Ok(meta) = lstat(path, &mut pass_mounts()) else {
             return false;
         };
         if !meta.file_type().is_file() || meta.nlink() != 1 {
@@ -874,6 +1036,205 @@ mod tests {
             cpus: vec![0, 1, 2, 3],
             ..Default::default()
         }
+    }
+
+    /// This process's mount table with the mount at `point` shown as a
+    /// FUSE one: never asked by the judged walk.
+    fn refusing(point: &str) -> Mounts {
+        let mi = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let text: String = mi
+            .lines()
+            .map(|l| {
+                if l.split(' ').nth(4) == Some(point) {
+                    let (a, b) = l.split_once(" - ").unwrap();
+                    let rest = b.split_once(' ').map_or("", |x| x.1);
+                    format!("{a} - fuse.nnstall {rest}\n")
+                } else {
+                    format!("{l}\n")
+                }
+            })
+            .collect();
+        Mounts::fixed(&text)
+    }
+
+    /// Lot 2.7 (the re-check of #666): a drop-in directory of ours that
+    /// leads onto a file system the judge does not ask (a FUSE daemon that
+    /// never answers, an NFS hard mount, an automount — here `/proc` shown
+    /// as one) is never listed: the pass answers at once, the directory
+    /// recorded unverifiable and never moved, no setting listed from it;
+    /// the other directories judged as before. Before, the pass listed it
+    /// with a plain `read_dir`: on a FUSE that never answers, the round,
+    /// a window's close or the installer's check waited for good.
+    #[test]
+    fn a_drop_in_directory_on_a_file_system_not_asked_is_recorded_unverifiable_at_once() {
+        let root = tempfile::tempdir().unwrap();
+        let q = tempfile::tempdir().unwrap();
+        let ag = root.path().join("northnarrow-agent.service.d");
+        std::os::unix::fs::symlink("/proc/self", &ag).unwrap();
+        let wd = root.path().join("northnarrow-watchdog.service.d");
+        std::fs::create_dir_all(&wd).unwrap();
+        std::fs::write(wd.join("50-MemoryMax.conf"), "[Service]\nMemoryMax=4K\n").unwrap();
+        let t = std::time::Instant::now();
+        let found = harmful(
+            &[root.path()],
+            &host(),
+            close(SystemTime::UNIX_EPOCH),
+            |_, _| false,
+            &mut |_| true,
+            &mut refusing("/proc"),
+        );
+        assert!(t.elapsed() < std::time::Duration::from_secs(2));
+        let why: Vec<String> = found
+            .iter()
+            .map(|h| format!("{}: {}", h.from.display(), h.why))
+            .collect();
+        assert_eq!(found.len(), 2, "{why:#?}");
+        assert_eq!(found[0].from, ag);
+        assert!(found[0].is_unverifiable(), "{why:#?}");
+        assert!(
+            found[0]
+                .why
+                .starts_with("unverifiable: on a file system the agent does not ask (device ")
+                && found[0]
+                    .why
+                    .contains("): not verified — what systemd reads there"),
+            "{why:#?}"
+        );
+        assert!(
+            !found[1].is_unverifiable() && found[1].why.contains("sets MemoryMax=4K"),
+            "{why:#?}"
+        );
+        let moved: Vec<Moved> = found
+            .into_iter()
+            .map(|h| move_one(h, q.path(), 7))
+            .collect();
+        assert!(moved[0].to.is_none(), "{moved:#?}");
+        assert!(
+            moved[0].detail().ends_with(
+                "; NOT moved (never moved: what the judge cannot reach through a file system \
+                 it asks, it does not touch)"
+            ),
+            "{moved:#?}"
+        );
+        assert!(moved[1].to.is_some(), "{moved:#?}");
+        assert_eq!(std::fs::read_dir(q.path()).unwrap().count(), 1);
+        // nothing listed from it
+        let t = std::time::Instant::now();
+        assert!(nn_settings_in(&[root.path()], &mut refusing("/proc")).is_empty());
+        assert!(t.elapsed() < std::time::Duration::from_secs(2));
+        // a mount table that cannot be read shows no mount: every
+        // directory there is unverifiable, never read past the walk
+        let none = harmful(
+            &[root.path()],
+            &host(),
+            close(SystemTime::UNIX_EPOCH),
+            |_, _| false,
+            &mut |_| true,
+            &mut Mounts::fixed(""),
+        );
+        assert_eq!(none.len(), 4, "{none:#?}");
+        assert!(none.iter().all(Harmful::is_unverifiable), "{none:#?}");
+    }
+
+    /// Lot 2.7 (the re-check of #666): an entry of our directories is
+    /// taken as `lstat` takes it through the judged walk — a symbolic link
+    /// is the link (its target named as the walk resolves it, never read),
+    /// a regular file is read through the descriptor the walk reached;
+    /// one larger than the bound cannot be judged whole: harmful.
+    #[test]
+    fn an_entry_of_ours_is_judged_by_the_judged_walk() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let ag = root.path().join("northnarrow-agent.service.d");
+        std::fs::create_dir_all(&ag).unwrap();
+        let target = outside.path().join("x.conf");
+        std::fs::write(&target, "[Service]\nMemoryMax=2G\n").unwrap();
+        std::os::unix::fs::symlink(&target, ag.join("50-link.conf")).unwrap();
+        let big = format!("[Service]\n#{}\n", "x".repeat(DROPIN_MAX as usize));
+        std::fs::write(ag.join("60-big.conf"), big).unwrap();
+        let meta = lstat(&ag.join("50-link.conf"), &mut pass_mounts()).unwrap();
+        assert!(meta.file_type().is_symlink());
+        assert_eq!(
+            link_target(&ag.join("50-link.conf")),
+            target.display().to_string()
+        );
+        assert!(read_all(&ag.join("50-link.conf")).is_err());
+        assert!(read_all(&ag.join("60-big.conf")).is_err());
+        let found = harmful(
+            &[root.path()],
+            &host(),
+            close(SystemTime::UNIX_EPOCH),
+            |_, _| false,
+            &mut |_| true,
+            &mut pass_mounts(),
+        );
+        let why: Vec<String> = found.iter().map(|h| h.why.clone()).collect();
+        assert_eq!(found.len(), 2, "{why:#?}");
+        assert!(
+            why[0].ends_with(&format!(
+                "a symlink to {}: its target lies outside our directories and changes without \
+                 a window",
+                target.display()
+            )),
+            "{why:#?}"
+        );
+        assert!(why[1].contains("it could not be read"), "{why:#?}");
+        assert!(found.iter().all(|h| !h.is_unverifiable()), "{why:#?}");
+    }
+
+    /// With a real FUSE daemon that answers INIT and nothing else: the
+    /// round's, a close's and the installer's passes over
+    /// `NN_STALL_FUSE_PREFIX` (whose
+    /// `etc/systemd/system/northnarrow-agent.service.d` is such a mount)
+    /// answer within 5 s, the directory recorded unverifiable. A no-op
+    /// without the variable.
+    #[test]
+    fn a_drop_in_directory_on_a_stalled_fuse_never_holds_the_judge() {
+        let Ok(prefix) = std::env::var("NN_STALL_FUSE_PREFIX") else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let prefix = PathBuf::from(prefix);
+            let units = prefix.join("etc/systemd/system");
+            let q = tempfile::tempdir().unwrap();
+            let moved = quarantine(
+                &[&units],
+                &host(),
+                close(SystemTime::UNIX_EPOCH),
+                q.path(),
+                7,
+                |_, _| false,
+                &mut |_| true,
+            );
+            let settings = nn_settings(&[&units]).len();
+            let pre = preinstall_harmful(&[&units], &host(), SystemTime::now(), |_, _| false).len();
+            let mut out = Vec::new();
+            let rc = installer_check(&prefix, &host(), q.path(), false, 7, &mut out);
+            let _ = tx.send((
+                moved,
+                settings,
+                pre,
+                rc,
+                String::from_utf8_lossy(&out).to_string(),
+            ));
+        });
+        let (moved, settings, pre, rc, out) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a pass over our drop-in directories waited on the stalled FUSE");
+        assert!(
+            moved
+                .iter()
+                .any(|m| m.to.is_none() && m.why.starts_with(UNVERIFIABLE)),
+            "{moved:#?}"
+        );
+        assert_eq!((settings, pre), (0, 0));
+        assert_eq!(rc, 3, "{out}");
+        assert!(
+            out.lines().any(|l| l.starts_with("cannot judge ")
+                && l.contains("northnarrow-agent.service.d: unverifiable: ")),
+            "{out}"
+        );
     }
 
     #[test]
@@ -1146,9 +1507,14 @@ mod tests {
             since: SystemTime::UNIX_EPOCH,
             when: AT_CHECK,
         };
-        let listed = harmful(&[root.path()], &host(), check, |_, _| false, &mut |p| {
-            regular_with_one_name(p)
-        });
+        let listed = harmful(
+            &[root.path()],
+            &host(),
+            check,
+            |_, _| false,
+            &mut |p| regular_with_one_name(p),
+            &mut pass_mounts(),
+        );
         let why: Vec<String> = listed
             .iter()
             .map(|h| format!("{}: {}", h.from.display(), h.why))

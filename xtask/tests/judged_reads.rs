@@ -10,6 +10,11 @@
 //! comma blocked everything. Every read there goes through the judged walk
 //! (`preload::walk_asked` and its helpers: nothing asked of a file system
 //! not asked), and this ratchet forbids the plain reads by path.
+//!
+//! The re-check of #666: the judge of our own units' drop-in directories
+//! (`nn-linux`'s `own_dropins`: the integrity round, a window's close, the
+//! installer's check) is one of them — its plain `read_dir` of a directory
+//! on a FUSE that never answers held the pass for good.
 
 mod support;
 
@@ -19,6 +24,29 @@ use support::repo_root;
 const JUDGES: &[&str] = &[
     "antitamper-bpf/src/preload.rs",
     "antitamper-bpf/src/host_dropins.rs",
+    "crates/nn-linux/src/own_dropins.rs",
+];
+
+/// The reads by path a judge keeps, each exactly once: the kernel's own
+/// files under the anchored `/proc` (never a file system that may not
+/// answer) — the agent's own image, a knob.
+const KEPT: &[(&str, &str)] = &[
+    (
+        "crates/nn-linux/src/own_dropins.rs",
+        "antitamper_bpf::kernel_roots::metadata(\"/proc/self/exe\")",
+    ),
+    (
+        "crates/nn-linux/src/own_dropins.rs",
+        "antitamper_bpf::kernel_roots::read_to_string(\"/proc/sys/kernel/pid_max\")",
+    ),
+];
+
+/// What a metadata's file type says (`std::fs::FileType`, no read): not a
+/// path's `is_file()` / `is_dir()`.
+const FILE_TYPE: &[&str] = &[
+    "file_type().is_file()",
+    "file_type().is_dir()",
+    "file_type().is_symlink()",
 ];
 
 /// The reads by path that may wait on any file system: never in a judge's
@@ -58,7 +86,14 @@ fn production(rel: &str) -> String {
 #[test]
 fn the_loader_and_manager_judges_read_only_through_the_judged_walk() {
     for rel in JUDGES {
-        let code = production(rel);
+        let mut code = production(rel);
+        for (_, kept) in KEPT.iter().filter(|(f, _)| f == rel) {
+            assert_eq!(code.matches(kept).count(), 1, "{rel}: {kept}");
+            code = code.replace(kept, "");
+        }
+        for t in FILE_TYPE {
+            code = code.replace(t, "");
+        }
         for f in FORBIDDEN {
             assert!(
                 !code.contains(f),
@@ -79,4 +114,36 @@ fn the_loader_and_manager_judges_read_only_through_the_judged_walk() {
     // own knobs (procfs, sysfs)
     assert_eq!(hd.matches("read_config(").count(), 1, "host_dropins.rs");
     assert!(hd.contains("let read = |p: &str| read_config(Path::new(p)).text()"));
+    // the re-check of #666: our units' drop-in directories listed, their
+    // entries taken as `lstat` takes them and read, through the judged walk
+    // only — one pass, one mount table; the configuration reader by path
+    // never
+    let od = production("crates/nn-linux/src/own_dropins.rs");
+    assert!(!od.contains("state_read::read_config"));
+    assert!(!od.contains("config_read::read_config"));
+    assert_eq!(
+        od.matches("list_walked_with(").count(),
+        2,
+        "harmful, nn_settings"
+    );
+    for (f, via) in [
+        ("fn lstat(", "entry_walked_with("),
+        ("fn read_all(", "entry_walked_with("),
+        ("fn read_all(", "read_entry(&e, DROPIN_MAX)"),
+        (
+            "fn read_config(",
+            "antitamper_bpf::preload::config_walked(path)",
+        ),
+        (
+            "fn link_target(",
+            "antitamper_bpf::preload::resolved_walked(",
+        ),
+    ] {
+        let at = od.find(f).unwrap_or_else(|| panic!("own_dropins.rs: {f}"));
+        let end = at + od[at..].find("\n}\n").expect("its end");
+        assert!(
+            od[at..end].contains(via),
+            "own_dropins.rs: {f} goes through {via}"
+        );
+    }
 }
