@@ -210,6 +210,16 @@ pub(crate) fn note_handover_leftover(
             detail: l.detail(&dir),
         },
     );
+    // fix round 4 of #662 (P2-A): no pin root proven — High, its own kind
+    if let Some(detail) = l.unproven_detail() {
+        northnarrow_agent::self_integrity::report_event(
+            audit_log.as_ref(),
+            &northnarrow_agent::self_integrity::Finding {
+                kind: ho::HANDOVER_ROOT_UNPROVEN_KIND,
+                detail,
+            },
+        );
+    }
     if let Err(e) = ho::write_state(
         std::path::Path::new(ho::STATE_PATH),
         &ho::State::Alone(l.generation, l.why.clone()),
@@ -1313,6 +1323,20 @@ mod tests {
             "attach::note_handover_leftover(leftover, &audit_log);",
         );
         assert!(at(boot_src(), "} = evidence::attest(") < note);
+        // fix round 4 of #662: a start with no pin root proven signs it High
+        // apart (P2-A), and the family thread's records are signed once the
+        // log is open (P3-C)
+        let said = body("fn note_handover_leftover(");
+        let said = &said[..said.find("\n}\n").unwrap()];
+        assert!(
+            at(said, "if let Some(detail) = l.unproven_detail() {")
+                < at(said, "kind: ho::HANDOVER_ROOT_UNPROVEN_KIND,")
+        );
+        let family_log = at(
+            boot_src(),
+            "anti_tamper::handover::open_family_log(audit_log.clone());",
+        );
+        assert!(note < family_log);
         let release = body("fn run_handover_release(");
         let release = &release[..release.find("\n}\n").unwrap()];
         let drained = at(release, "drain.drain(&mut sign_one);");

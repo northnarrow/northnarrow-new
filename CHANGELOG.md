@@ -237,7 +237,7 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     set-aside failed). Such a start now keeps the root only when it is a
     protected directory of the handover's set; else it sets it aside and
     makes the name again, protected in that set and found empty
-    (`a_leftover_start_loads_only_on_a_root_it_proves_its_own`). Fix round
+    (`a_leftover_start_never_reuses_a_root_it_cannot_prove_its_own`). Fix round
     3: with a verified manifest of this boot and a root so proven, the
     predecessor's set is adopted and released on the proof as in a normal
     handover (`upgrade_handover_root_taken`, High;
@@ -257,7 +257,25 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   - **with that leftover in place, every restart set the agent's own live
     root aside** and attached one more set. The root an earlier start made
     and protected in the handover's set is now kept, its own pins with it
-    (`a_restart_keeps_the_root_an_earlier_leftover_start_proved`).
+    (`a_restart_keeps_the_root_an_earlier_leftover_start_proved`);
+  - fix round 4: **a start that proved no pin root left the directory its
+    third try found filled at the name, and its load reused the maps
+    pinned there.** That directory is set aside too: the load meets an
+    absent name, never loads on a directory found there (only a refused
+    rename leaves it, said), signed High apart
+    (`upgrade_handover_root_unproven`;
+    `a_leftover_start_never_reuses_a_root_it_cannot_prove_its_own`). A map
+    pinned at the name in the seconds of that load is still a limit (lot
+    2.4c);
+  - fix round 4: **the watchdog made family in a set of the handover** is
+    admitted only when its role slot names it again after the binary
+    check, and evicted there once the slot no longer names it or it no
+    longer runs the binary — an exited watchdog stayed exempt there until
+    the next was admitted
+    (`the_watchdog_made_family_is_re_read_after_its_check_and_evicted_once_gone`);
+    each step (`admitted`, `refused`, `evicted`) is signed
+    (`upgrade_handover_family`; the journal only before:
+    `the_watchdog_s_admission_into_a_set_of_the_handover_is_signed`).
 - Lot 2.4b: the set pinned by name is pinned after the BPF guard's
   census, and its objects joined the guard's own ids (`OWN_BPF_IDS`) only
   at the start's late pass: for the seconds in between, a foreign root

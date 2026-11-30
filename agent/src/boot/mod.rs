@@ -800,6 +800,10 @@ async fn run(
     // installer told (`alone`): this start enforces on its own set
     attach::note_handover_leftover(leftover, &audit_log);
     attach::note_handover_root_taken(handover.as_ref(), &audit_log);
+    // fix round 4 of #662 (P3-C): the handover family thread's records
+    // (its watchdog admitted into a set of the handover, refused, evicted)
+    // signed from now on, the ones kept since the attach first
+    northnarrow_agent::anti_tamper::handover::open_family_log(audit_log.clone());
     // Lot 2.4b (B4): an upgrade's handover — the predecessor's set released
     // once the event loop has read the self-test's refusal from this
     // start's own ring (or kept, signed, and this start exits)

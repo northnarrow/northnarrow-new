@@ -15723,6 +15723,16 @@ no level changed.
     exit 11, its witness opened. Cold boots after: units active, 184 pins, 70 links,
     `systemctl --failed` empty. Mutants: 13 of 13 (fix round 2) and 9 of 9
     (fix round 3), each caught by a named test.
+  - Fix round 4 of #662 (the second re-check's P2-A and three P3s; host
+    only, no lab round, no level change): a start that proves no pin root
+    now sets aside the directory its third try found filled too, so its
+    load meets an absent name instead of reusing the maps pinned there
+    (signed High apart, `upgrade_handover_root_unproven`; a map pinned at
+    the name in the seconds of that load stays a limit, lot 2.4c); the
+    watchdog made family in a set of the handover is admitted only when
+    its role slot names it again after the binary check, evicted there
+    once it no longer holds the role, and each step is signed
+    (`upgrade_handover_family`). Mutants: in the PR.
 - Lot M13 (lane M, the flaky tests root-caused; no level change, host
   only, no lab round). The actions chain's rotation test: the full verifier
   read a torn set (the archives listed before a rotation, the active file

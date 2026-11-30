@@ -618,12 +618,18 @@ neither.
    is adopted and released on the proof as in a normal handover (an
    upgrade's rollback whose give-back lost the name; signed High,
    `upgrade_handover_root_taken`). A start that cannot make such a root
-   (another root keeps filling it) is never refused for it: it loads as a
-   plain start does, signed High, and never releases the old set. A later
+   (another root keeps filling it, 3 tries) is never refused for it: it
+   sets aside what the last try found at the name too (never loaded on),
+   loads at the name as a plain start does, signs High
+   `upgrade_handover_root_unproven`, and never releases the old set; a map
+   pinned at the name in the seconds of that load could still be reused
+   (a unique root swapped into the name is lot 2.4c's). A later
    restart keeps the root the earlier start made (a protected directory of
    the old set). While a set of the handover stays attached beside the
    agent's own, the watchdog the agent's set admits is made family there
-   too: such a set never locks out the agent's watchdog. It adopts only the pins
+   too, and evicted there once it no longer holds its role (signed,
+   `upgrade_handover_family`: `admitted`, `refused`, `evicted`): such a set
+   never locks out the agent's watchdog. It adopts only the pins
    the manifest names (anything else there is foreign, and reported), renews the old window's heartbeat while it
    loads (never its 600 s deadline), attaches its own set and runs its
    deny self-test. The proof is every program attached and the self-test's

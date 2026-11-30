@@ -720,7 +720,11 @@ pub fn the_next_root(root: &Path, m: &Manifest) -> Result<(), String> {
 /// root proven this start's), `Err` what was done when no root could be
 /// proven: then the handover's set is never adopted nor released on it,
 /// and the start goes on as a plain start does, signed High (fix round 3
-/// of #662: a refused start left the host without a supervisor).
+/// of #662: a refused start left the host without a supervisor). Fix round
+/// 4 (P2-A: the directory the third try found filled stayed at the name,
+/// and the load reused the maps pinned in it): what the last try left at
+/// the name is set aside too, so the load meets an absent name — only a
+/// rename refused leaves it there, said.
 pub fn take_back_root(root: &Path, proof: &RootProof<'_>) -> Result<String, String> {
     let mut said = Vec::new();
     for _ in 0..3 {
@@ -728,7 +732,7 @@ pub fn take_back_root(root: &Path, proof: &RootProof<'_>) -> Result<String, Stri
             match set_aside(root, root) {
                 Ok(aside) => said.push(format!("set aside to {}", aside.display())),
                 Err(why) => {
-                    said.push(why);
+                    said.push(format!("{why}: the load meets what is at the name"));
                     return Err(said.join(", "));
                 }
             }
@@ -749,6 +753,17 @@ pub fn take_back_root(root: &Path, proof: &RootProof<'_>) -> Result<String, Stri
         "{} kept being made or filled by another: no pin root this start can prove its own",
         root.display()
     ));
+    // fix round 4 of #662 (P2-A): never loaded on — its maps are not this
+    // start's to reuse
+    if antitamper_bpf::kernel_roots::symlink_metadata(root).is_ok() {
+        match set_aside(root, root) {
+            Ok(aside) => said.push(format!(
+                "the last one set aside to {} too: the load meets an absent name",
+                aside.display()
+            )),
+            Err(why) => said.push(format!("{why}: the load meets what is at the name")),
+        }
+    }
     Err(said.join(", "))
 }
 
@@ -851,31 +866,146 @@ pub const HANDOVER_FAMILY_EVERY: std::time::Duration = std::time::Duration::from
 /// itself in the handover's set at its start (its pid protected there, its
 /// files that set's to guard), the watchdog only in the agent's own root —
 /// in the handover's set it is an outsider, kept from the agent it
-/// supervises. The watchdog to make family there this round: the holder of
-/// the watchdog's role in this start's OWN set (`slot`: only a process that
-/// set's guard admitted claims it), not made already (`done`), running the
-/// watchdog binary this agent verifies (`ours`). `None`: nothing to do.
-pub fn handover_family_watchdog(
-    slot: Option<u32>,
+/// supervises. What the family thread does this round ([`FamilyStep`]):
+/// - with no watchdog made family there (`done` `None`): the holder of the
+///   watchdog's role in this start's OWN set (`slot`: only a process that
+///   set's guard admitted claims it), running the watchdog binary this
+///   agent verifies (`ours`) — and (fix round 4 of #662, P3-B) still the
+///   holder when the slot is read again after that check: the role's exit
+///   vacates the slot before its pid can be freed, so an unchanged slot
+///   says the binary check was on that holder, not on a recycled pid;
+/// - with one made family (`done`): evicted (fix round 4, P3-B: an exited
+///   watchdog stayed exempt there until the next was admitted, a recycled
+///   pid with it) once the slot no longer names it — vacated, empty or
+///   another pid — or it no longer runs the binary. An unread slot changes
+///   nothing.
+///
+/// `None`: nothing to do.
+pub fn handover_family_step(
+    slot: impl Fn() -> Option<u32>,
     done: Option<u32>,
     ours: impl Fn(u32) -> bool,
-) -> Option<u32> {
-    let p = slot.filter(|&p| p != 0 && p != antitamper_bpf::ROLE_VACATED)?;
-    (done != Some(p) && ours(p)).then_some(p)
+) -> Option<FamilyStep> {
+    let held = |s: Option<u32>| s.filter(|&p| p != 0 && p != antitamper_bpf::ROLE_VACATED);
+    if let Some(d) = done {
+        let now = slot()?;
+        return (held(Some(now)) != Some(d) || !ours(d)).then_some(FamilyStep::Evict(d));
+    }
+    let p = held(slot())?;
+    (ours(p) && held(slot()) == Some(p)).then_some(FamilyStep::Admit(p))
+}
+
+/// What [`handover_family_step`] decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FamilyStep {
+    /// The watchdog made family in the handover's set.
+    Admit(u32),
+    /// The one made family there evicted (it no longer holds the role).
+    Evict(u32),
 }
 
 /// The watchdog `pid` made family in the set pinned at `dir`: in its
 /// `PROTECTED_PIDS` (the family's exemption: the agent's `/proc`, its
 /// signals), in its watchdog role slot, the set's role-only inodes
 /// withdrawn (its roles are by its own binaries: the watchdog's chain stays
-/// the watchdog's by this start's set), the previous watchdog `gone` evicted.
-fn family_in(dir: &Path, pid: u32, gone: Option<u32>) -> Result<usize, String> {
+/// the watchdog's by this start's set). How many were withdrawn.
+fn family_in(dir: &Path, pid: u32) -> Result<usize, String> {
     super::register_protected_pid(Some(dir), pid).map_err(|e| format!("{e:#}"))?;
     let _ = super::claim_watchdog_role(Some(dir), pid);
-    if let Some(old) = gone.filter(|&o| o != pid) {
-        let _ = super::evict_protected_pid(Some(dir), old);
-    }
     antitamper_bpf::withdraw_role_inodes(dir).map_err(|e| format!("{e:#}"))
+}
+
+/// Fix round 4 of #662 (P3-C): the op of the family thread's signed
+/// records — `admitted` (the watchdog made family in a set of the
+/// handover), `refused` (that failed: once per pid), `evicted` (the one
+/// made family there no longer holds the role), `lost` (records not kept
+/// before the audit log was open).
+pub const HANDOVER_FAMILY_OP: &str = "upgrade_handover_family";
+
+/// The most records [`FamilySink`] keeps before the audit log is open (the
+/// rest counted).
+pub const FAMILY_PENDING_MAX: usize = 32;
+
+/// A record of the family thread signed (`result`, its fields).
+pub type FamilySign = Box<dyn Fn(&'static str, serde_json::Value) + Send>;
+
+enum FamilyLog {
+    Pending(Vec<(&'static str, serde_json::Value)>, usize),
+    Open(FamilySign),
+}
+
+/// Fix round 4 of #662 (P3-C: the admission was a journal line only — the
+/// HOL and HGB gaps were not attributable in the signed chain): where the
+/// family thread's records go. The thread starts with the attach, before
+/// the audit log is open: its records are kept ([`FAMILY_PENDING_MAX`],
+/// the rest counted) and signed in their order once it is
+/// ([`FamilySink::open`]), every later one at once.
+pub struct FamilySink(std::sync::Mutex<FamilyLog>);
+
+impl FamilySink {
+    /// Nothing signed yet.
+    pub const fn new() -> FamilySink {
+        FamilySink(std::sync::Mutex::new(FamilyLog::Pending(Vec::new(), 0)))
+    }
+
+    /// A record: signed when the sink is open, kept until then.
+    pub fn record(&self, result: &'static str, fields: serde_json::Value) {
+        let mut log = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &mut *log {
+            FamilyLog::Open(sign) => sign(result, fields),
+            FamilyLog::Pending(kept, _) if kept.len() < FAMILY_PENDING_MAX => {
+                kept.push((result, fields));
+            }
+            FamilyLog::Pending(_, lost) => *lost += 1,
+        }
+    }
+
+    /// The sink opened on `sign`: what was kept signed first, in order, and
+    /// how many were not kept (one `lost` record). Opened once: a second
+    /// call keeps the first `sign`.
+    pub fn open(&self, sign: FamilySign) {
+        let mut log = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let FamilyLog::Pending(kept, lost) = &mut *log else {
+            return;
+        };
+        for (result, fields) in kept.drain(..) {
+            sign(result, fields);
+        }
+        if *lost > 0 {
+            sign("lost", serde_json::json!({ "records_not_kept": *lost }));
+        }
+        *log = FamilyLog::Open(sign);
+    }
+}
+
+impl Default for FamilySink {
+    fn default() -> Self {
+        FamilySink::new()
+    }
+}
+
+/// The agent's family sink ([`spawn_handover_family`]'s records).
+pub static FAMILY: FamilySink = FamilySink::new();
+
+/// Fix round 4 of #662 (P3-C): the family thread's records signed into the
+/// agent's audit log from now on — the ones kept until it opened first
+/// (`None`: a start without one, `NN_AUDIT_ALLOW_UNWRITABLE` — the journal
+/// only).
+pub fn open_family_log(log: Option<Arc<parking_lot::Mutex<crate::audit::AuditLog>>>) {
+    FAMILY.open(Box::new(move |result, fields| match &log {
+        Some(l) => sign(l, HANDOVER_FAMILY_OP, result, fields),
+        None => tracing::warn!(
+            result,
+            record = %fields,
+            "anti-tamper handover: no audit log — a family record in the journal only"
+        ),
+    }));
 }
 
 /// Lot 2.4b (fix round 3 of #662, HGB; the coordinator's rule "an orphaned
@@ -884,9 +1014,11 @@ fn family_in(dir: &Path, pid: u32, gone: Option<u32>) -> Result<usize, String> {
 /// `root`) — adopted until the proof, or a leftover until the installer's
 /// window removes it — the watchdog this start's set admitted (its role
 /// slot, its binary `watchdog`) is made family there too, at once and at
-/// each of its restarts ([`handover_family_watchdog`]). Nothing of that set
-/// is released or trusted here: it only stops refusing the agent's own.
-/// The thread ends with the directory.
+/// each of its restarts, and evicted there once it no longer holds the
+/// role ([`handover_family_step`]); each step signed (fix round 4, P3-C:
+/// [`HANDOVER_FAMILY_OP`] through [`FAMILY`], with the milliseconds since
+/// the attach). Nothing of that set is released or trusted here: it only
+/// stops refusing the agent's own. The thread ends with the directory.
 pub fn spawn_handover_family(root: PathBuf, dir: PathBuf, watchdog: Option<super::ExeIdentity>) {
     let spawned = std::thread::Builder::new()
         .name("nn-handover-fam".into())
@@ -894,30 +1026,71 @@ pub fn spawn_handover_family(root: PathBuf, dir: PathBuf, watchdog: Option<super
             // the core's set (a map of the handover's set written: the
             // core's work, no role's)
             crate::caps::restore_core();
+            let attached = std::time::Instant::now();
             let mut done: Option<u32> = None;
             let mut failed: Option<u32> = None;
             while antitamper_bpf::kernel_roots::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-                let slot = antitamper_bpf::role_slot(&root, antitamper_bpf::ROLE_SLOT_WATCHDOG).ok();
+                let slot = || {
+                    antitamper_bpf::role_slot(&root, antitamper_bpf::ROLE_SLOT_WATCHDOG).ok()
+                };
                 let ours = |p: u32| {
                     watchdog.is_some() && super::ExeIdentity::of_process(p) == watchdog
                 };
-                if let Some(p) = handover_family_watchdog(slot, done, ours) {
-                    match family_in(&dir, p, done) {
+                let ms = u64::try_from(attached.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let set = dir.display().to_string();
+                match handover_family_step(slot, done, ours) {
+                    Some(FamilyStep::Evict(p)) => {
+                        let evicted = super::evict_protected_pid(Some(&dir), p)
+                            .map_err(|e| format!("{e:#}"));
+                        tracing::info!(watchdog_pid = p, dir = %set, ok = evicted.is_ok(), "anti-tamper handover: the watchdog made family in the handover's set no longer holds its role — evicted there");
+                        FAMILY.record(
+                            "evicted",
+                            serde_json::json!({
+                                "watchdog_pid": p,
+                                "set": set,
+                                "error": evicted.err(),
+                                "ms_since_attach": ms,
+                            }),
+                        );
+                        done = None;
+                        // its successor looked for at once
+                        continue;
+                    }
+                    Some(FamilyStep::Admit(p)) => match family_in(&dir, p) {
                         Ok(withdrawn) => {
                             tracing::info!(
                                 watchdog_pid = p,
-                                dir = %dir.display(),
+                                dir = %set,
                                 role_inodes_withdrawn = withdrawn,
                                 "anti-tamper handover: the watchdog this start verified made family in the handover's set (it no longer refuses it)"
+                            );
+                            FAMILY.record(
+                                "admitted",
+                                serde_json::json!({
+                                    "watchdog_pid": p,
+                                    "set": set,
+                                    "role_inodes_withdrawn": withdrawn,
+                                    "ms_since_attach": ms,
+                                }),
                             );
                             done = Some(p);
                         }
                         Err(why) if failed != Some(p) => {
-                            tracing::warn!(watchdog_pid = p, dir = %dir.display(), error = %why, "anti-tamper handover: the watchdog NOT made family in the handover's set (retried)");
+                            tracing::warn!(watchdog_pid = p, dir = %set, error = %why, "anti-tamper handover: the watchdog NOT made family in the handover's set (retried)");
+                            FAMILY.record(
+                                "refused",
+                                serde_json::json!({
+                                    "watchdog_pid": p,
+                                    "set": set,
+                                    "error": why,
+                                    "ms_since_attach": ms,
+                                }),
+                            );
                             failed = Some(p);
                         }
                         Err(_) => {}
-                    }
+                    },
+                    None => {}
                 }
                 std::thread::sleep(HANDOVER_FAMILY_EVERY);
             }
@@ -941,6 +1114,13 @@ pub const HANDOVER_LEFTOVER_KIND: &str = "upgrade_handover_leftover";
 /// root but one this start proved its own (the name taken by another
 /// directory, set aside: its entries foreign, signed by the census).
 pub const HANDOVER_ROOT_TAKEN_KIND: &str = "upgrade_handover_root_taken";
+
+/// Fix round 4 of #662 (P2-A): the `integrity_drift` kind (High, signed,
+/// an event) of a start that could prove no pin root its own after an
+/// upgrade's handover ([`Leftover::root_unproven`]): what was at the name
+/// set aside, the handover's set kept, the start loading at the name as a
+/// plain start does ([`Leftover::unproven_detail`]).
+pub const HANDOVER_ROOT_UNPROVEN_KIND: &str = "upgrade_handover_root_unproven";
 
 /// The most entries a [`Leftover`] names (the rest counted).
 pub const LEFTOVER_NAMED_MAX: usize = 64;
@@ -1004,9 +1184,10 @@ impl Leftover {
             },
         ) + &match (&self.root_unproven, &self.root_set_aside) {
             (Some(r), _) => format!(
-                "; UNPROVEN: no pin root this start could prove its own ({r}) — it loads on the pin \
-                 root as a plain start does, the census vouching only for what it pins; never \
-                 refused for it"
+                "; UNPROVEN: no pin root this start could prove its own ({r}) — what it found at the \
+                 name set aside unless a rename was refused (said), it loads at the name as a \
+                 plain start does, the census vouching only for what it pins; never refused for it (signed \
+                 apart, {HANDOVER_ROOT_UNPROVEN_KIND})"
             ),
             (None, Some(a)) => format!(
                 "; the pin root's name was taken by a directory this start could not prove its \
@@ -1014,6 +1195,23 @@ impl Leftover {
             ),
             (None, None) => String::new(),
         }
+    }
+
+    /// Fix round 4 of #662 (P2-A): the detail of the High
+    /// [`HANDOVER_ROOT_UNPROVEN_KIND`] finding — `None` when a root was
+    /// proven. What holds then: the directories found at the name set aside
+    /// (each entry a foreign pin of the census, never reused) unless a
+    /// rename was refused (said in `what`); the handover's set kept,
+    /// neither adopted nor released; this start pinning at the canonical
+    /// name, which its set does not protect until its load is done.
+    pub fn unproven_detail(&self) -> Option<String> {
+        let what = self.root_unproven.as_ref()?;
+        Some(format!(
+            "an upgrade's handover left no pin root this start could prove its own: {what} — the \
+             handover's set kept (never adopted nor released); this start pins at the canonical \
+             name as a plain start does: a map pinned there by name before its load could be \
+             reused (a unique root made and swapped into the name is lot 2.4c's)"
+        ))
     }
 }
 
@@ -2656,17 +2854,21 @@ mod tests {
     }
 
     /// Named test (lot 2.4b, fix round 2 of #662, N3; fix round 3, the
-    /// coordinator's rule): a start never loads on a root another root
-    /// filled, and is never refused for it. A planted root is set aside and
-    /// the name made again, protected in the handover's set and found empty
-    /// — the one root it goes on with; when another root fills every
-    /// directory made there before its protection (a persistent racer:
-    /// three tries) the root is said UNPROVEN, the handover's set is NOT
-    /// adopted (an unproven root never releases it) and the start goes on.
-    /// The head re-made the name unprotected and loaded there (N3); fix
-    /// round 2 refused the start (the host then had no new set at all).
+    /// coordinator's rule; fix round 4, P2-A): a start never reuses a
+    /// directory another root filled at the pin root's name, and is never
+    /// refused for it. A planted root is set aside and the name made again,
+    /// protected in the handover's set and found empty — the one root it
+    /// goes on with; when another root fills every directory made there
+    /// before its protection (a persistent racer: three tries) the root is
+    /// said UNPROVEN (signed High apart), the handover's set is NOT adopted
+    /// (an unproven root never releases it), the directory the last try
+    /// found filled is set aside too — the load meets an absent name — and
+    /// the start goes on. The head re-made the name unprotected and loaded
+    /// there (N3); fix round 2 refused the start (the host then had no new
+    /// set at all); fix round 3 left the third filled directory at the
+    /// name, and the load reused the maps pinned in it.
     #[test]
-    fn a_leftover_start_loads_only_on_a_root_it_proves_its_own() {
+    fn a_leftover_start_never_reuses_a_root_it_cannot_prove_its_own() {
         let d = tempfile::tempdir().unwrap();
         let dir = d.path().join("northnarrow-handover");
         std::fs::create_dir_all(&dir).unwrap();
@@ -2702,10 +2904,41 @@ mod tests {
             said.contains("UNPROVEN") && said.contains("never refused"),
             "{said}"
         );
+        // fix round 4 (P2-A): nothing the racer filled is left at the name
+        // for the load to reuse — the last filled directory set aside too,
+        // kept whole with the others (evidence)
+        assert!(
+            antitamper_bpf::kernel_roots::symlink_metadata(&root).is_err(),
+            "the load meets an absent name, never the racer's maps"
+        );
+        assert!(
+            unproven.contains("the last one set aside") && unproven.contains("absent name"),
+            "{unproven}"
+        );
+        let aside: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("northnarrow-taken-")
+            })
+            .collect();
+        assert_eq!(aside.len(), 4, "the planted root and the three filled");
+        assert!(
+            aside
+                .iter()
+                .all(|e| e.path().join("PROTECTED_PIDS").exists())
+        );
+        let finding = l.unproven_detail().expect("signed High apart");
+        assert!(
+            finding.contains(&unproven) && finding.contains("never adopted nor released"),
+            "{finding}"
+        );
         // whatever kept the handover from being taken: a manifest that does
         // not verify proves no root either — a planted root set aside, the
         // name made again and proven, the handover's set never adopted
-        std::fs::remove_file(root.join("PROTECTED_PIDS")).unwrap();
+        std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("PROTECTED_PIDS"), b"").unwrap();
         let took = |_: (u64, u64)| Ok(());
         let proof = RootProof {
@@ -2721,6 +2954,11 @@ mod tests {
             never,
         ));
         assert_eq!(l.root_unproven, None);
+        assert_eq!(
+            l.unproven_detail(),
+            None,
+            "a proven root: nothing signed apart"
+        );
         assert!(l.root_set_aside.unwrap().contains("made again, protected"));
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
         // another boot's manifest: the same
@@ -2810,22 +3048,31 @@ mod tests {
     /// The head made no watchdog family there.
     #[test]
     fn a_set_of_the_handover_admits_the_watchdog_this_start_s_set_admitted() {
+        use FamilyStep::{Admit, Evict};
         let ours = |p: u32| p == 4242 || p == 4343;
-        assert_eq!(handover_family_watchdog(Some(4242), None, ours), Some(4242));
-        assert_eq!(handover_family_watchdog(Some(4242), Some(4242), ours), None);
-        // its restart: the new holder, once
+        let at = |s: Option<u32>| move || s;
         assert_eq!(
-            handover_family_watchdog(Some(4343), Some(4242), ours),
-            Some(4343)
+            handover_family_step(at(Some(4242)), None, ours),
+            Some(Admit(4242))
+        );
+        assert_eq!(handover_family_step(at(Some(4242)), Some(4242), ours), None);
+        // its restart: the one made family evicted, the new holder admitted
+        assert_eq!(
+            handover_family_step(at(Some(4343)), Some(4242), ours),
+            Some(Evict(4242))
+        );
+        assert_eq!(
+            handover_family_step(at(Some(4343)), None, ours),
+            Some(Admit(4343))
         );
         // nothing held, the holder gone, the map unread
         for slot in [Some(0), Some(antitamper_bpf::ROLE_VACATED), None] {
-            assert_eq!(handover_family_watchdog(slot, None, ours), None);
+            assert_eq!(handover_family_step(at(slot), None, ours), None);
             // whatever the binary check would say of that word
-            assert_eq!(handover_family_watchdog(slot, None, |_| true), None);
+            assert_eq!(handover_family_step(at(slot), None, |_| true), None);
         }
         // a holder running another binary: never made family
-        assert_eq!(handover_family_watchdog(Some(777), None, ours), None);
+        assert_eq!(handover_family_step(at(Some(777)), None, ours), None);
         // what it does there: the pid, its role, the set's role-only inodes
         let src = include_str!("handover.rs");
         let body = &src[src.find("fn family_in(").unwrap()..];
@@ -2843,7 +3090,136 @@ mod tests {
             spawn.contains("antitamper_bpf::role_slot(&root, antitamper_bpf::ROLE_SLOT_WATCHDOG)")
         );
         assert!(spawn.contains("super::ExeIdentity::of_process(p) == watchdog"));
-        assert!(spawn.contains("match family_in(&dir, p, done)"));
+        assert!(spawn.contains("Some(FamilyStep::Admit(p)) => match family_in(&dir, p) {"));
+    }
+
+    /// Named test (lot 2.4b, fix round 4 of #662, P3-B: the slot was read
+    /// once, before the binary check, and the watchdog made family stayed
+    /// exempt in the handover's set after its exit until another was
+    /// admitted — a recycled pid with it). The slot is read again after the
+    /// binary check: a holder that left in between is not admitted (the
+    /// role's exit vacates the slot before the pid can be freed). The one
+    /// made family is evicted once the slot no longer names it — vacated,
+    /// empty, another pid — or it no longer runs the watchdog binary (it
+    /// exited: its `/proc/<pid>/exe` unread); an unread slot changes
+    /// nothing. The head admitted on one read and never evicted an exited
+    /// watchdog.
+    #[test]
+    fn the_watchdog_made_family_is_re_read_after_its_check_and_evicted_once_gone() {
+        use FamilyStep::Evict;
+        let ours = |p: u32| p == 4242;
+        // the holder left between the binary check and the second read
+        let reads = std::cell::Cell::new(0);
+        let left = || {
+            reads.set(reads.get() + 1);
+            Some(if reads.get() == 1 {
+                4242
+            } else {
+                antitamper_bpf::ROLE_VACATED
+            })
+        };
+        assert_eq!(handover_family_step(left, None, ours), None);
+        assert_eq!(reads.get(), 2, "the slot read again after the check");
+        let recycled = std::cell::Cell::new(0);
+        let other = || {
+            recycled.set(recycled.get() + 1);
+            Some(if recycled.get() == 1 { 4242 } else { 5151 })
+        };
+        assert_eq!(handover_family_step(other, None, |_| true), None);
+        // the one made family: evicted once it no longer holds the role
+        for now in [0, antitamper_bpf::ROLE_VACATED, 4343] {
+            assert_eq!(
+                handover_family_step(move || Some(now), Some(4242), |_| true),
+                Some(Evict(4242)),
+                "slot {now}"
+            );
+        }
+        // or no longer runs the binary (exited, or a recycled pid)
+        assert_eq!(
+            handover_family_step(|| Some(4242), Some(4242), |_| false),
+            Some(Evict(4242))
+        );
+        // still the holder, still the binary; an unread slot: nothing
+        assert_eq!(handover_family_step(|| Some(4242), Some(4242), ours), None);
+        assert_eq!(handover_family_step(|| None, Some(4242), |_| false), None);
+        // the thread evicts it from the set's exemption, signed, and looks
+        // for its successor at once
+        let src = include_str!("handover.rs");
+        let spawn = &src[src.find("pub fn spawn_handover_family(").unwrap()..];
+        let spawn = spawn[..spawn.find("\n}\n").unwrap()]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let evict = spawn.find("Some(FamilyStep::Evict(p)) => {").unwrap();
+        let tail = &spawn[evict..];
+        let gone = tail
+            .find("super::evict_protected_pid(Some(&dir), p)")
+            .unwrap();
+        let signed = tail.find("FAMILY.record( \"evicted\",").unwrap();
+        let reset = tail.find("done = None;").unwrap();
+        let next = tail.find("continue;").unwrap();
+        assert!(gone < signed && signed < reset && reset < next, "{tail}");
+    }
+
+    /// Named test (lot 2.4b, fix round 4 of #662, P3-C: the watchdog's
+    /// admission into a set of the handover was a journal line only). The
+    /// family thread's records — admitted, refused, evicted — are kept
+    /// while the audit log is not open yet (the thread starts with the
+    /// attach), then signed in their order once it is, every later one at
+    /// once; past the bound the rest are counted in one signed `lost`. The
+    /// thread signs each step through the agent's sink, whose records are
+    /// the `upgrade_handover_family` op.
+    #[test]
+    fn the_watchdog_s_admission_into_a_set_of_the_handover_is_signed() {
+        let sink = FamilySink::new();
+        sink.record("admitted", serde_json::json!({ "watchdog_pid": 1 }));
+        sink.record("evicted", serde_json::json!({ "watchdog_pid": 1 }));
+        let signed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let into = Arc::clone(&signed);
+        sink.open(Box::new(move |r, v| {
+            into.lock().push((r, v["watchdog_pid"].as_u64()))
+        }));
+        assert_eq!(
+            *signed.lock(),
+            [("admitted", Some(1)), ("evicted", Some(1))],
+            "kept, then signed in order"
+        );
+        sink.record("refused", serde_json::json!({ "watchdog_pid": 2 }));
+        assert_eq!(signed.lock().last(), Some(&("refused", Some(2))), "at once");
+        // a second open keeps the first sink
+        sink.open(Box::new(|_, _| panic!("re-opened")));
+        sink.record("admitted", serde_json::json!({ "watchdog_pid": 3 }));
+        assert_eq!(signed.lock().len(), 4);
+        // bounded before the log opens: the rest counted, signed once
+        let flood = FamilySink::new();
+        for p in 0..FAMILY_PENDING_MAX + 5 {
+            flood.record("refused", serde_json::json!({ "watchdog_pid": p }));
+        }
+        let all = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let into = Arc::clone(&all);
+        flood.open(Box::new(move |r, v| into.lock().push((r, v))));
+        let all = all.lock();
+        assert_eq!(all.len(), FAMILY_PENDING_MAX + 1);
+        assert_eq!(all.last().unwrap().0, "lost");
+        assert_eq!(all.last().unwrap().1["records_not_kept"], 5);
+        // every step of the thread goes through the agent's sink, signed
+        // as the family op once the log is open
+        let src = include_str!("handover.rs");
+        let spawn = &src[src.find("pub fn spawn_handover_family(").unwrap()..];
+        let spawn = spawn[..spawn.find("\n}\n").unwrap()]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for result in ["evicted", "admitted", "refused"] {
+            assert!(
+                spawn.contains(&format!("FAMILY.record( \"{result}\",")),
+                "{result}"
+            );
+        }
+        let open = &src[src.find("pub fn open_family_log(").unwrap()..];
+        let open = &open[..open.find("\n}\n").unwrap()];
+        assert!(open.contains("Some(l) => sign(l, HANDOVER_FAMILY_OP, result, fields),"));
+        assert_eq!(HANDOVER_FAMILY_OP, "upgrade_handover_family");
     }
 
     /// Named test (lot 2.4b, fix round 2 of #662, N4; fix round 3): with a
@@ -3055,7 +3431,11 @@ mod tests {
         ));
         assert_eq!(l.generation, 42);
         assert!(l.root_unproven.is_some(), "{l:?}");
-        // the predecessor's own next root from here on
+        // fix round 4 (P2-A): nothing left at the name for the load to reuse
+        assert!(std::fs::symlink_metadata(&root).is_err(), "{l:?}");
+        // the predecessor's own next root from here on (made again: the
+        // unproven start left the name absent)
+        std::fs::create_dir_all(&root).unwrap();
         let mut m = manifest();
         m.next_root = dir_key(&root);
         let ours = m.signed_with(&key).unwrap();

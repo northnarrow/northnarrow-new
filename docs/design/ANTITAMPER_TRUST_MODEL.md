@@ -2711,21 +2711,42 @@ and what defends it:
   The name itself is free for an instant between the two renames (no
   exchange rename on every supported kernel): a root outside the window
   that keeps winning that race makes the upgrade roll back (the old set
-  enforcing throughout), never makes a planted root ours: a start that
-  does not take the handover (the rollback's give-back lost too) keeps the
-  root only when it is a protected directory of the handover's set (the
-  next root, or one an earlier start made — kept at a restart: no set
-  piles up), else sets it aside and makes the name again, protected in
-  that set and found empty (fix round 2, N3 and N4). Fix round 3: with a
-  verified manifest of this boot a root so proven adopts the predecessor
-  (released on the proof, as with the next root; signed High); an
-  unproven root never refuses the start (it loads as a plain start does,
-  signed High) and never releases the predecessor. While a set of the
-  handover stays attached beside the agent's own, the watchdog the
-  agent's set admits (its role slot, its verified binary) is made family
-  in it and its role-only inodes are withdrawn: their rule is by that
-  set's own binaries, which a rollback's copies and an upgrade's new
-  binaries are not; the agent's own set keeps each role's rule.
+  enforcing throughout). A start that does not take the handover (the
+  rollback's give-back lost too) keeps the root only when it is a
+  protected directory of the handover's set (the next root, or one an
+  earlier start made — kept at a restart: no set piles up), else sets it
+  aside and makes the name again, protected in that set and found empty
+  (fix round 2, N3 and N4). Fix round 3: with a verified manifest of this
+  boot a root so proven adopts the predecessor (released on the proof, as
+  with the next root; signed High); an unproven root never refuses the
+  start and never releases the predecessor. What holds for an unproven
+  root (fix round 4, P2-A: the directory the third try found filled had
+  stayed at the name, and the load reused its maps): every directory
+  found at the name is set aside, the last one too, so the load meets an
+  absent name and pins there as a plain start does (signed High,
+  `upgrade_handover_root_unproven`). It is not proven its own: a map
+  another root pins at the name in the seconds of that load can still be
+  reused, and a directory whose rename is refused (a mount on it) is
+  loaded on, said in the finding. A unique root made exclusively and
+  swapped into the name is lot 2.4c's. The proof itself (`ours`,
+  `protect`) reads and writes the `-handover` set's `PROTECTED_INODES`
+  whatever its manifest: that is sound only when the set is ours (only
+  our family writes it); a root that made that directory itself holds
+  both maps, which needs no set of ours guarding the canonical root
+  (before the boot's first start, or after an uninstall, where root wins
+  anyway). While a set of the handover stays attached beside the agent's
+  own — any set at that name, an adopted one or a leftover, whose maps
+  the agent only writes into (nothing is taken from it: the pid comes
+  from the agent's own set) — the watchdog the agent's set admits (the
+  holder of its role slot, the slot read again after its binary check,
+  `(dev, ino)` of `/proc/<pid>/exe`) is made family in it and its
+  role-only inodes are withdrawn: their rule is by that set's own
+  binaries, which a rollback's copies and an upgrade's new binaries are
+  not; the agent's own set keeps each role's rule, so nothing widens while
+  it is attached. The watchdog made family is evicted there once the slot
+  no longer names it or it no longer runs the binary (within 250 ms).
+  Each step is signed (`upgrade_handover_family`: `admitted`, `refused`,
+  `evicted`; the ones before the audit log opens kept and signed then).
 - **The manifest.** Signed with the agent key, it names the window's
   generation, the boot id (another boot's is none), the next root and every
   pin of the set by kind and id; the new agent adopts only the pins it

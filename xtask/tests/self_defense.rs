@@ -2061,9 +2061,10 @@ fn the_successor_s_protection_ends_with_its_own_inode() {
 /// among its refusals to every caller) — before the chattr family's
 /// filter; and (fix round 3) a start with no pin root it can prove its own
 /// is never refused for it, a set of the handover beside it made to admit
-/// its watchdog.
+/// its watchdog. (Fix round 4 named it after what it asserts: the start is
+/// NOT refused.)
 #[test]
-fn the_successor_s_content_ioctls_and_an_unproven_root_are_refused() {
+fn the_successor_s_content_ioctls_are_refused_and_an_unproven_root_never_refuses_the_start() {
     let ip = code("agent-ebpf/src/inode_protect.rs");
     in_order(
         body(&ip, "try_file_ioctl"),

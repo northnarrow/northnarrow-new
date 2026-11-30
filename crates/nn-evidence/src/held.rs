@@ -204,6 +204,10 @@ pub const EVENT_KINDS: &[&str] = &[
     // lost to another directory at the name (set aside, its entries foreign
     // pins); an event
     "upgrade_handover_root_taken",
+    // fix round 4 of #662 (P2-A): a start that proved no pin root its own
+    // after an upgrade's handover (what was at the name set aside, the
+    // handover's set kept); an event
+    "upgrade_handover_root_unproven",
 ];
 
 /// The degradations held while found ([`Hold::WhileFound`]): a state of the
