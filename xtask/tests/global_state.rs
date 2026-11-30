@@ -683,6 +683,12 @@ const STATICS: &[Kept] = &[
         "fix round 3 of #567: a descriptor of every link and program the one eBPF object's attach pinned, held for the agent's life so that a pin removed or hidden, or the bpffs's last mount gone, detaches nothing while it runs (the integrity round reads their pins and pins them again)",
     ),
     kept(
+        "antitamper-bpf/src/held.rs",
+        "REGISTRAR",
+        Kernel,
+        "lot 2.4b (part 9): the one eBPF object's BPF guard registrar, set by its census, through which every later pin registers its objects in that object's OWN_BPF_IDS before the pin names them",
+    ),
+    kept(
         "crates/nn-linux/src/sysctl_cgroup.rs",
         "LINK",
         Kernel,
