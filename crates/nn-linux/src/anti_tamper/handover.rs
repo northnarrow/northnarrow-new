@@ -2821,6 +2821,8 @@ mod tests {
         // nothing held, the holder gone, the map unread
         for slot in [Some(0), Some(antitamper_bpf::ROLE_VACATED), None] {
             assert_eq!(handover_family_watchdog(slot, None, ours), None);
+            // whatever the binary check would say of that word
+            assert_eq!(handover_family_watchdog(slot, None, |_| true), None);
         }
         // a holder running another binary: never made family
         assert_eq!(handover_family_watchdog(Some(777), None, ours), None);
