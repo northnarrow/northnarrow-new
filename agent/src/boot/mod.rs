@@ -369,6 +369,7 @@ async fn run(
         workers,
         handover,
         leftover,
+        handover_family,
     } = attach::load(
         &cli,
         &mut boot,
@@ -803,7 +804,9 @@ async fn run(
     // fix round 4 of #662 (P3-C): the handover family thread's records
     // (its watchdog admitted into a set of the handover, refused, evicted)
     // signed from now on, the ones kept since the attach first
-    northnarrow_agent::anti_tamper::handover::open_family_log(audit_log.clone());
+    if let Some(sink) = handover_family.as_deref() {
+        northnarrow_agent::anti_tamper::handover::open_family_log(sink, audit_log.clone());
+    }
     // Lot 2.4b (B4): an upgrade's handover — the predecessor's set released
     // once the event loop has read the self-test's refusal from this
     // start's own ring (or kept, signed, and this start exits)

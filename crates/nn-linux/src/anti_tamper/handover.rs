@@ -936,10 +936,12 @@ enum FamilyLog {
 
 /// Fix round 4 of #662 (P3-C: the admission was a journal line only — the
 /// HOL and HGB gaps were not attributable in the signed chain): where the
-/// family thread's records go. The thread starts with the attach, before
-/// the audit log is open: its records are kept ([`FAMILY_PENDING_MAX`],
-/// the rest counted) and signed in their order once it is
-/// ([`FamilySink::open`]), every later one at once.
+/// family thread's records go — a handle the attach makes and hands on to
+/// the start's phase that opens the audit log ([`open_family_log`]). The
+/// thread starts with the attach, before the audit log is open: its
+/// records are kept ([`FAMILY_PENDING_MAX`], the rest counted) and signed
+/// in their order once it is ([`FamilySink::open`]), every later one at
+/// once.
 pub struct FamilySink(std::sync::Mutex<FamilyLog>);
 
 impl FamilySink {
@@ -990,15 +992,15 @@ impl Default for FamilySink {
     }
 }
 
-/// The agent's family sink ([`spawn_handover_family`]'s records).
-pub static FAMILY: FamilySink = FamilySink::new();
-
-/// Fix round 4 of #662 (P3-C): the family thread's records signed into the
-/// agent's audit log from now on — the ones kept until it opened first
-/// (`None`: a start without one, `NN_AUDIT_ALLOW_UNWRITABLE` — the journal
-/// only).
-pub fn open_family_log(log: Option<Arc<parking_lot::Mutex<crate::audit::AuditLog>>>) {
-    FAMILY.open(Box::new(move |result, fields| match &log {
+/// Fix round 4 of #662 (P3-C): the family thread's records (`sink`)
+/// signed into the agent's audit log from now on — the ones kept until it
+/// opened first (`None`: a start without one, `NN_AUDIT_ALLOW_UNWRITABLE`
+/// — the journal only).
+pub fn open_family_log(
+    sink: &FamilySink,
+    log: Option<Arc<parking_lot::Mutex<crate::audit::AuditLog>>>,
+) {
+    sink.open(Box::new(move |result, fields| match &log {
         Some(l) => sign(l, HANDOVER_FAMILY_OP, result, fields),
         None => tracing::warn!(
             result,
@@ -1016,10 +1018,15 @@ pub fn open_family_log(log: Option<Arc<parking_lot::Mutex<crate::audit::AuditLog
 /// slot, its binary `watchdog`) is made family there too, at once and at
 /// each of its restarts, and evicted there once it no longer holds the
 /// role ([`handover_family_step`]); each step signed (fix round 4, P3-C:
-/// [`HANDOVER_FAMILY_OP`] through [`FAMILY`], with the milliseconds since
-/// the attach). Nothing of that set is released or trusted here: it only
-/// stops refusing the agent's own. The thread ends with the directory.
-pub fn spawn_handover_family(root: PathBuf, dir: PathBuf, watchdog: Option<super::ExeIdentity>) {
+/// [`HANDOVER_FAMILY_OP`] through `sink`, with the milliseconds since the
+/// attach). Nothing of that set is released or trusted here: it only stops
+/// refusing the agent's own. The thread ends with the directory.
+pub fn spawn_handover_family(
+    root: PathBuf,
+    dir: PathBuf,
+    watchdog: Option<super::ExeIdentity>,
+    sink: Arc<FamilySink>,
+) {
     let spawned = std::thread::Builder::new()
         .name("nn-handover-fam".into())
         .spawn(move || {
@@ -1043,7 +1050,7 @@ pub fn spawn_handover_family(root: PathBuf, dir: PathBuf, watchdog: Option<super
                         let evicted = super::evict_protected_pid(Some(&dir), p)
                             .map_err(|e| format!("{e:#}"));
                         tracing::info!(watchdog_pid = p, dir = %set, ok = evicted.is_ok(), "anti-tamper handover: the watchdog made family in the handover's set no longer holds its role — evicted there");
-                        FAMILY.record(
+                        sink.record(
                             "evicted",
                             serde_json::json!({
                                 "watchdog_pid": p,
@@ -1064,7 +1071,7 @@ pub fn spawn_handover_family(root: PathBuf, dir: PathBuf, watchdog: Option<super
                                 role_inodes_withdrawn = withdrawn,
                                 "anti-tamper handover: the watchdog this start verified made family in the handover's set (it no longer refuses it)"
                             );
-                            FAMILY.record(
+                            sink.record(
                                 "admitted",
                                 serde_json::json!({
                                     "watchdog_pid": p,
@@ -1077,7 +1084,7 @@ pub fn spawn_handover_family(root: PathBuf, dir: PathBuf, watchdog: Option<super
                         }
                         Err(why) if failed != Some(p) => {
                             tracing::warn!(watchdog_pid = p, dir = %set, error = %why, "anti-tamper handover: the watchdog NOT made family in the handover's set (retried)");
-                            FAMILY.record(
+                            sink.record(
                                 "refused",
                                 serde_json::json!({
                                     "watchdog_pid": p,
@@ -3155,7 +3162,7 @@ mod tests {
         let gone = tail
             .find("super::evict_protected_pid(Some(&dir), p)")
             .unwrap();
-        let signed = tail.find("FAMILY.record( \"evicted\",").unwrap();
+        let signed = tail.find("sink.record( \"evicted\",").unwrap();
         let reset = tail.find("done = None;").unwrap();
         let next = tail.find("continue;").unwrap();
         assert!(gone < signed && signed < reset && reset < next, "{tail}");
@@ -3167,7 +3174,8 @@ mod tests {
     /// while the audit log is not open yet (the thread starts with the
     /// attach), then signed in their order once it is, every later one at
     /// once; past the bound the rest are counted in one signed `lost`. The
-    /// thread signs each step through the agent's sink, whose records are
+    /// thread signs each step through the sink it is handed (the attach's,
+    /// opened by the start once its log is: a handle, no static), whose records are
     /// the `upgrade_handover_family` op.
     #[test]
     fn the_watchdog_s_admission_into_a_set_of_the_handover_is_signed() {
@@ -3202,7 +3210,7 @@ mod tests {
         assert_eq!(all.len(), FAMILY_PENDING_MAX + 1);
         assert_eq!(all.last().unwrap().0, "lost");
         assert_eq!(all.last().unwrap().1["records_not_kept"], 5);
-        // every step of the thread goes through the agent's sink, signed
+        // every step of the thread goes through the sink it is handed, signed
         // as the family op once the log is open
         let src = include_str!("handover.rs");
         let spawn = &src[src.find("pub fn spawn_handover_family(").unwrap()..];
@@ -3212,13 +3220,14 @@ mod tests {
             .join(" ");
         for result in ["evicted", "admitted", "refused"] {
             assert!(
-                spawn.contains(&format!("FAMILY.record( \"{result}\",")),
+                spawn.contains(&format!("sink.record( \"{result}\",")),
                 "{result}"
             );
         }
         let open = &src[src.find("pub fn open_family_log(").unwrap()..];
         let open = &open[..open.find("\n}\n").unwrap()];
         assert!(open.contains("Some(l) => sign(l, HANDOVER_FAMILY_OP, result, fields),"));
+        assert!(open.contains("sink.open(Box::new(move |result, fields| match &log {"));
         assert_eq!(HANDOVER_FAMILY_OP, "upgrade_handover_family");
     }
 

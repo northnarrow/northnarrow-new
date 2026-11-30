@@ -61,6 +61,11 @@ pub(crate) struct Attached {
     /// leftover): signed once the audit log is open
     /// ([`note_handover_leftover`]).
     pub(crate) leftover: Option<northnarrow_agent::anti_tamper::handover::Leftover>,
+    /// Fix round 4 of #662 (P3-C): the handover family thread's records,
+    /// kept until the start opens its audit log, signed from then on
+    /// (`handover::open_family_log`). `None`: no family thread.
+    pub(crate) handover_family:
+        Option<std::sync::Arc<northnarrow_agent::anti_tamper::handover::FamilySink>>,
 }
 
 /// Lot 2.4b (B4): the predecessor's set this start adopted per its signed
@@ -550,14 +555,21 @@ pub(crate) async fn load(
     // beside this one (adopted until the proof, or a leftover) never locks
     // out the watchdog this set admits — made family there at each of its
     // starts, for as long as that set stays
+    let mut handover_family = None;
     if handover.is_some() || leftover.is_some() {
         let root = std::path::Path::new(northnarrow_agent::anti_tamper::DEFAULT_BPFFS_ROOT);
         if let Some(dir) = antitamper_bpf::handover_dir(root) {
+            // fix round 4 of #662 (P3-C): its records signed once the start
+            // opens its audit log (a handle handed on, no static)
+            let sink =
+                std::sync::Arc::new(northnarrow_agent::anti_tamper::handover::FamilySink::new());
             northnarrow_agent::anti_tamper::handover::spawn_handover_family(
                 root.to_path_buf(),
                 dir,
                 own.watchdog,
+                std::sync::Arc::clone(&sink),
             );
+            handover_family = Some(sink);
         }
     }
     // Lot 2.4b (B4): this start's set attached beside the predecessor's —
@@ -627,6 +639,7 @@ pub(crate) async fn load(
         workers,
         handover,
         leftover,
+        handover_family,
     })
 }
 
@@ -1334,9 +1347,17 @@ mod tests {
         );
         let family_log = at(
             boot_src(),
-            "anti_tamper::handover::open_family_log(audit_log.clone());",
+            "anti_tamper::handover::open_family_log(sink, audit_log.clone());",
         );
         assert!(note < family_log);
+        assert!(
+            at(
+                boot_src(),
+                "if let Some(sink) = handover_family.as_deref() {"
+            ) < family_log
+        );
+        let handed = at(load, "std::sync::Arc::clone(&sink),");
+        assert!(handed < at(load, "handover_family = Some(sink);"));
         let release = body("fn run_handover_release(");
         let release = &release[..release.find("\n}\n").unwrap()];
         let drained = at(release, "drain.drain(&mut sign_one);");
