@@ -1212,6 +1212,20 @@ write_rollback_marker() {   # <stage> <reason> <failed version> <restored versio
         "$(json_str "$1")" "$(json_str "$2")" "$(json_str "$3")" "$(json_str "$4")" "$(json_str "$5")" \
         "$(json_str "$(date -u +%Y-%m-%dT%H:%M:%SZ)")" > "$tmp") && mv -fT "$tmp" "$ROLLBACK_MARKER"
 }
+# Lot 2.4b (the fix round's lab): whether the restored agent signed the
+# marker of the transaction <txn> — its `upgrade_rolled_back` row naming
+# that transaction, in the audit log or a rotated one. Never by the line
+# count taken before the restored agent's start: the agent rotates the log
+# at its start, and a handover's drained records make that likely (the lab
+# said "none" on 6.8 and 5.14 with the row signed).
+rollback_signed() {   # <txn> <audit log>
+    local f
+    for f in "$2" "$2".*; do
+        [[ -f "$f" ]] || continue
+        grep -F -- upgrade_rolled_back "$f" 2>/dev/null | grep -qF -- "\"$1\"" && return 0
+    done
+    return 1
+}
 # <<< rollback_marker
 
 # ── upgrade transaction (rollback.sh carries a copy: txn_write_resume) ──
@@ -1573,7 +1587,7 @@ txn_stuck() {   # <stage> <reason> <why>
 }
 txn_rollback() {   # <exit status of the failure>
     local stage=$TXN_PHASE reason=${TXN_REASON:-"a step failed (exit status $1; its message is above)"}
-    local n_restored n_removed audit_before=0 agent_was_up=0 record
+    local n_restored n_removed agent_was_up=0 record
     echo "" >&2
     echo "install.sh: UPGRADE FAILED — $stage: $reason" >&2
     echo "install.sh: rolling back to $old_ver from $TXN_DIR" >&2
@@ -1608,7 +1622,6 @@ txn_rollback() {   # <exit status of the failure>
     record="none: nothing was running before the upgrade, nothing was started"
     if (( ${#UNITS_TO_RESTART[@]} )); then
         if systemctl is-active --quiet northnarrow-agent.service; then agent_was_up=1; fi
-        audit_before=$(wc -l < "$ETC_DIR/audit.log" 2>/dev/null) || audit_before=0
         if (( ! agent_was_up )); then
             write_rollback_marker "$stage" "$reason" "$new_ver" "$old_ver" "$(basename "$TXN_DIR")" ||
                 echo "install.sh: WARNING: $ROLLBACK_MARKER not written: the restored agent has nothing to sign" >&2
@@ -1625,7 +1638,7 @@ txn_rollback() {   # <exit status of the failure>
         fi
         if (( agent_was_up )); then
             record="none: the previous agent never stopped (the stop did not complete); it signs the marker only at a boot"
-        elif tail -n "+$((audit_before + 1))" "$ETC_DIR/audit.log" 2>/dev/null | grep -q '"op": *"upgrade_rolled_back"'; then
+        elif rollback_signed "$(basename "$TXN_DIR")" "$ETC_DIR/audit.log"; then
             record="upgrade_rolled_back, signed by the restored agent in $ETC_DIR/audit.log"
         else
             rm -f "$ROLLBACK_MARKER"
