@@ -1663,6 +1663,40 @@ mod tests {
         .with_burst(RUNTIME_BURST_PER_UID)
     }
 
+    /// Lot 2.7 (the root cause of a gates failure): the compares' budget
+    /// counts by the second of the wall clock, and a test that writes and
+    /// compares several 6 MiB files on a loaded machine (the gates beside
+    /// other builds and two guests) ran past its second — a refilled budget
+    /// compared all 10 execs where 3 fit. The second is held open from now
+    /// on, for every uid's together and for `uids`: what the test spends is
+    /// spent for its whole length, however slowly it runs.
+    fn hold_second(bounds: &Bounds, uids: &[u32]) {
+        let later = Instant::now() + Duration::from_secs(3600);
+        let mut s = bounds.spent.lock();
+        s.all = Some((later, 0));
+        for uid in uids {
+            s.uids.insert(*uid, UidSpent::new(later));
+        }
+    }
+
+    /// What `uid`'s burst owes held as it is now (none of it paid back
+    /// while the test runs: at 64 MiB a second, 30 ms of a loaded machine
+    /// paid back a compare).
+    fn hold_debt(bounds: &Bounds, uid: u32) {
+        let later = Instant::now() + Duration::from_secs(3600);
+        if let Some(e) = bounds.spent.lock().uids.get_mut(&uid) {
+            e.owed_at = later;
+        }
+    }
+
+    /// The uid of [`exec`]'s events.
+    fn exec_uid() -> u32 {
+        match exec(1, 1, outbound()) {
+            Event::ProcessSpawn { uid, .. } => uid,
+            _ => unreachable!("exec() is a spawn"),
+        }
+    }
+
     fn put(root: &Path, path: &str, content: &[u8]) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let f = root.join(path.trim_start_matches('/'));
@@ -2749,6 +2783,7 @@ mod tests {
                 .bounds
                 .take(1000, RUNTIME_BURST_PER_UID, Instant::now())
         );
+        hold_debt(&checks.bounds, 1000);
         let link = |pid: u32, to: &Path| {
             std::fs::create_dir_all(proc.join(pid.to_string())).unwrap();
             symlink(to, proc.join(pid.to_string()).join("exe")).unwrap();
@@ -3019,6 +3054,7 @@ mod tests {
         assert_eq!(checks.bounds.compared.load(Ordering::Relaxed), 1);
         // the user's flood spends the rest of its burst: kept unverified
         while checks.bounds.take(1000, 1 << 20, Instant::now()) {}
+        hold_debt(&checks.bounds, 1000);
         assert_eq!(
             exec(35_852, 852).0,
             Some(true),
@@ -3343,6 +3379,7 @@ mod tests {
         refresh_under(r);
         let proc_root = r.join("proc");
         let bounds = Bounds::new(3 * compare_cost(n as u64), u64::MAX);
+        hold_second(&bounds, &[exec_uid()]);
         for i in 0..10u32 {
             let mut near = content.clone();
             near[n - 1] = i as u8 ^ 0xff;
@@ -3433,6 +3470,7 @@ mod tests {
         refresh_under(r);
         let proc_root = r.join("proc");
         let bounds = Bounds::new(compare_cost(n as u64), u64::MAX);
+        hold_second(&bounds, &[1001, 1002]);
         let as_uid = |pid: u32, uid: u32, tail: u8| {
             let mut near = content.clone();
             near[n - 1] = tail;
@@ -3630,6 +3668,7 @@ mod tests {
         refresh_under(r);
         let proc_root = r.join("proc");
         let bounds = Bounds::new(u64::MAX, compare_cost(n as u64));
+        hold_second(&bounds, &[165_536, 165_537]);
         let as_uid = |pid: u32, uid: u32, tail: u8| {
             let mut near = content.clone();
             near[n - 1] = tail;
