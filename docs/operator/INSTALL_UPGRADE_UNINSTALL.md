@@ -606,12 +606,25 @@ neither.
    (and in the refusal's record) what the tamper queue and the denials'
    kernel ring dropped meanwhile.
 5. With the proof it releases the old set (links first), drains and signs
-   the old set's ring records up to the release, and signs one
-   `upgrade_handover` record: the span (old stop → new attach → release),
-   the time both sets were attached, what was released, how many of the
-   old set's records were drained. `/run/northnarrow/handover.state` says
-   `released <window>` and the script goes on (the watchdog, the health
-   check).
+   the old set's ring records up to the release — the first 256 one by
+   one, the rest coalesced in one signed `upgrade_handover_predecessor_summary`
+   record per (actor, object, hook), up to 64 keys, then per hook, then
+   one count: a flood of one trivial refusal cannot hide another one —
+   and signs one `upgrade_handover` record: the span (old stop → new
+   attach → release), the time both sets were attached, what was
+   released, how many of the old set's records were drained. Its word
+   `released <window>` goes into `/run/northnarrow/handover.state`, and
+   the script goes on (the watchdog, the health check).
+
+The new agent's word (`attached`, `releasing`, `released`, `kept <why>`,
+`alone <why>`) is signed with the agent key and names the window and the
+boot. The script reads it only through `nn-admin handover-state`, which
+prints it only when the signature verifies with `agent.sig.pub` and it is
+this window's and this boot's; anything else is `unknown <why>` (exit 3).
+On `unknown` the script removes nothing and commits nothing: it waits,
+says so, and at the end of the wait rolls back with the old set kept — or,
+when the old set is gone (only the new agent's release removes it) and the
+new agent runs, goes on.
 
 When it cannot hand over:
 
@@ -620,6 +633,7 @@ When it cannot hand over:
 | the installed `nn-admin` predates the handover (v0.1.1-alpha and older), a tree without `MANIFEST.sha256` (a source tree), the agent refuses the successors (signed), a `-handover` directory already there | the purge path, as before: the old set is removed before the new agent loads — a gap until it attaches, said on one line (KNOWN_LIMITATIONS) |
 | no proof (a self-test refused, inconclusive or timed out) | the new agent keeps the old set enforcing, signs why (`upgrade_handover`, result `refused`), drops its own pins and exits (78); the script rolls back — the role binaries come back by their own inodes, and the old agent adopts its own set again |
 | the new agent dies after its attach, before the release | the script starts it once more; it adopts the old set again per the manifest |
+| a state file that is not the new agent's signed word of this window and boot (written by another root, another upgrade's, another boot's) | `unknown`: never acted on — no leftover removed, no commit; the old set stays until the new agent's own word, or the rollback |
 | a leftover `-handover` (an earlier upgrade's, a manifest that does not verify) | it never blocks a start: the agent runs alone on its own set and signs a High `upgrade_handover_leftover`; its pins are foreign; `install.sh`'s purge path and `uninstall.sh` remove it inside their window |
 
 A package upgrade (`apt`, `dnf`) still stops the agent before the unpack:

@@ -2621,10 +2621,21 @@ stayed down after a crash.
   `link_<program>`; several share a hook with a deny hook, whose pin is
   named by the hook).
 - **Census.** Some attach after the BPF guard's census (the FIM observers,
-  the exploit guard, the connect deny): a previous start's pin pair of one
-  of them (its link running the program its `prog_` pin holds) is that
-  start's, not a `foreign_pin`; any other entry of that name stays foreign.
-  Their link pins' names are registered from the census on.
+  the exploit guard, the connect deny). A previous start's pin pair of one
+  of them is that start's, not a `foreign_pin`, only when the kernel
+  vouches for it (the fix round of #662, F1): it is in this start's own pin
+  root (never in another `/sys/fs/bpf/northnarrow*` directory, and the
+  `-handover` root only through the signed manifest), its `prog_` pin is an
+  LSM program whose tag is the tag of that program in this start's loaded
+  object, and its `link_` pin is a tracing link of attach type
+  `BPF_LSM_MAC` running that same program (`/proc/self/fdinfo` of each
+  pin). A set-named pin in the root that is not vouched for stays foreign
+  (signed) and is renamed aside (`foreign-<name>`, still pinned): never
+  registered as the agent's, never silently unpinned by the attach or the
+  retirement. Every pin the agent makes registers its program's and its
+  link's ids in `OWN_BPF_IDS` before the pin names them (part 9:
+  `held::pin_registered`, its registrar set by the census), and a vouched
+  previous pair is registered as the agent's until it is replaced.
 - **Retirement.** Once the start attached its set (the FIM observers
   last), a previous start's pins of a program this start does not run
   (its option off now, its attach refused) are unlinked: what the operator
@@ -2641,11 +2652,71 @@ stayed down after a crash.
   its type refusals would otherwise outlive a stopped lab or test agent. A
   production build's enforcing guard is pinned. The sensors' tracing
   programs (fentry, kprobes, tracepoints) still live with the process:
-  their events have no reader while the agent is down. The links of the
-  programs attached after the census are not in `OWN_BPF_IDS` (as before
-  this lot, when they were not pinned either): their pins' names are
-  registered, their ids are not — a foreign root outside a window can still
-  ask for one of them by id (lot 2.4c).
+  their events have no reader while the agent is down. (Before part 9 the
+  links of the programs attached after the census were not in
+  `OWN_BPF_IDS`; every pin now registers its ids before it names them.)
+
+### Lot 2.4b — the upgrade's handover: what an upgrade trusts
+
+An `install.sh --upgrade` of a release tree inside its own window keeps the
+running set enforcing until the new agent proves its own
+(`docs/operator/INSTALL_UPGRADE_UNINSTALL.md` §2.1). What each step trusts,
+and what defends it:
+
+- **The successors.** The role is given by the executable's inode; the new
+  binaries have new inodes, and `OWN_EXE_INODES` is frozen at the
+  registration. The running agent registers the two staged binaries in an
+  unfrozen map (`SUCCESSOR_EXE_INODES`, at most 4 entries, written only by
+  the agent) — asked only by the window root's script. The order closes
+  the window between the check and the use (F2): the inode is protected
+  first (an entry with no role: from then on the running set refuses to
+  everyone — root, the window's members and the agent included — a
+  write-open, each write through a descriptor opened before, a truncation,
+  a new mode or owner and a shared writable mapping; and outside the
+  window a rename, a removal or a new link), a process that already maps
+  it shared refuses the registration, then the file is hashed through the
+  same descriptor against the tree's `MANIFEST.sha256` (root's, not
+  writable by others, **not signed**: the anchor is the window's own tree),
+  and only then the role is given. A mismatch drops the entry.
+- **The next root.** The old agent makes its successor's pin root before
+  its stop (`northnarrow-next`, created exclusively, kept by its own set),
+  and its signed manifest names it by device and inode (F3). The installer
+  renames it to the canonical name right after moving the old root aside;
+  the new agent pins only into the directory the manifest names. A
+  directory planted at the canonical name is set aside
+  (`northnarrow-taken-<n>`, each entry signed as foreign) and never reused.
+- **The manifest.** Signed with the agent key, it names the window's
+  generation, the boot id (another boot's is none), the next root and every
+  pin of the set by kind and id; the new agent adopts only the pins it
+  names, and drains only the rings it names.
+- **The installer's word (F4).** The new agent's state
+  (`/run/northnarrow/handover.state`, a directory any root can write) is
+  signed with the agent key and names the window and the boot; the script
+  reads it only through `nn-admin handover-state`. Anything else is
+  `unknown`, and `unknown` removes nothing and commits nothing. A forged
+  `alone` once made the script remove the old set before the new one was
+  attached.
+- **The proof.** The old set goes only on a `held::Verified`, which only
+  `handover_proof` (the deny self-test) makes: every program of the new
+  set attached and its self-test's signal refused and read from the new
+  set's own ring. `Verified` has private fields and no `Default` or
+  `Clone`; its maker `from_selftest` is named nowhere in the product code
+  but there (`xtask/tests/held_pins.rs`, a lexed check: an alias or a
+  function pointer names it too).
+- **The old set's records.** Drained from its pinned rings and signed as
+  the predecessor's: the first 256 one by one, the rest coalesced in one
+  signed summary per (actor, object, hook), bounded (64 keys, then 64
+  hooks, then one count).
+- **Residual.** The tree's `MANIFEST.sha256` is not signed with a release
+  key: a root member of the window could present its own tree. The proof
+  tests the signal hook; another hook of the new set attached but inert is
+  not probed (the attach report counts it). A root outside the window can
+  delete or rewrite the state file: the script then waits and rolls back
+  with the old set kept (no gap) — or, the old set already released and
+  the new agent running, goes on.
+  The first start after a boot has no predecessor: a canonical root
+  planted before it is not told from an earlier start's. A package upgrade
+  (`apt`, `dnf`) still stops the agent before the unpack (the gap).
 
 ## Lot 304 — the known system programs: told by their loader, never by their name
 

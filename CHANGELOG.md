@@ -165,7 +165,28 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     to the root's name at once; the new agent pins only there. Another
     directory at that name is set aside (its entries foreign, signed) and
     the name made again (`the_new_root_is_the_one_the_predecessor_made`,
-    `the_old_agent_s_next_root_takes_the_name_at_once`).
+    `the_old_agent_s_next_root_takes_the_name_at_once`);
+  - **the installer trusted the raw first line of
+    `/run/northnarrow/handover.state`.** Any root outside the window could
+    write it: `alone` made `install.sh` remove the old set before the new
+    one attached, `released` made it commit an upgrade the new agent could
+    still refuse. The new agent now signs its word with the agent key, for
+    its window and its boot (`nn_proto::handover_state`), and the script
+    reads it only through the new `nn-admin handover-state`; anything else
+    is `unknown`, on which nothing is removed or committed
+    (`a_forged_handover_state_never_removes_the_old_set`,
+    `the_installer_takes_the_handover_s_word_only_signed_for_its_window`,
+    `the_installer_reads_only_the_agent_s_signed_state_of_its_window_and_boot`,
+    `the_handover_s_key_is_held_before_the_attach_writes_its_state`);
+  - **past 256 drained records of the old set only a count was signed:** a
+    flood of trivial refusals hid the one that mattered. The rest are now
+    coalesced in one signed `upgrade_handover_predecessor_summary` per
+    (actor, object, hook), bounded
+    (`a_flood_past_the_signed_records_cannot_hide_the_one_that_matters`);
+  - the handover's proof maker (`Verified::from_selftest`) is now checked
+    by name, lexed, in every product file (an alias, a function pointer or
+    another function of the deny self-test escaped the textual rule); the
+    successor's and `MANIFEST.sha256`'s opens no longer block on a FIFO.
 - Lot 2.4b: the set pinned by name is pinned after the BPF guard's
   census, and its objects joined the guard's own ids (`OWN_BPF_IDS`) only
   at the start's late pass: for the seconds in between, a foreign root

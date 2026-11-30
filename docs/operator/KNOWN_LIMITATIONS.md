@@ -56,8 +56,20 @@ how.
   - **a package upgrade** (`apt`, `dnf`, `rpm -U`): the package's hooks
     stop the agent before the unpack (the handover in the package flow is
     the next lot);
-  - **a tree without `MANIFEST.sha256`** (a build from source) or one the
+  - **a tree without `MANIFEST.sha256`** (a build from source), a tree not
+    root's (unpacked by another user, then run with `sudo`) or one the
     running agent refuses (signed): the purge path, said on one line.
+
+  What the handover still trusts (the fix round of #662;
+  ANTITAMPER_TRUST_MODEL.md, "the upgrade's handover"): the tree's
+  `MANIFEST.sha256` is root's and not writable by others but not signed
+  with a release key; the proof probes the signal hook only (the other
+  hooks are counted attached, not probed); a root outside the window that
+  deletes or rewrites `/run/northnarrow/handover.state` makes the upgrade
+  wait and roll back with the old set kept (never act on it); the first
+  start after a boot has no predecessor to tell a planted pin root from an
+  earlier start's, and a leftover without a manifest that verifies keeps
+  the canonical root (it cannot be told either).
   Measured in the lab (lot 2.4b, 30/11; a sampler every 100–400 ms of
   `bpftool link show`, and of `/proc/kallsyms` where an enforcing BPF
   guard refuses `bpftool`; "missing" is a program or link of our set

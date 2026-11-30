@@ -266,11 +266,66 @@ fn the_registration_rule_catches_planted_violations() {
     }
 }
 
+/// The places `from_selftest` is named in `code` (lexed: comments and
+/// string literals are no names; a macro's body is): how many in all, and
+/// how many inside the body of `fn <inside>`.
+fn names_of_the_proof_maker(code: &str, inside: &str) -> (usize, usize) {
+    use proc_macro2::{TokenStream, TokenTree};
+    fn walk(ts: TokenStream, inside: &str, in_body: bool, all: &mut usize, within: &mut usize) {
+        let mut after_fn = false;
+        let mut armed = false;
+        for tt in ts {
+            match tt {
+                TokenTree::Ident(i) => {
+                    let name = i.to_string();
+                    if name == "from_selftest" {
+                        *all += 1;
+                        if in_body {
+                            *within += 1;
+                        }
+                    }
+                    if after_fn && name == inside {
+                        armed = true;
+                    }
+                    after_fn = name == "fn";
+                }
+                TokenTree::Group(g) => {
+                    let body = armed && g.delimiter() == proc_macro2::Delimiter::Brace;
+                    walk(g.stream(), inside, in_body || body, all, within);
+                    if body {
+                        armed = false;
+                    }
+                    after_fn = false;
+                }
+                TokenTree::Punct(p) => {
+                    // a declaration with no body
+                    if p.as_char() == ';' {
+                        armed = false;
+                    }
+                    after_fn = false;
+                }
+                TokenTree::Literal(_) => after_fn = false,
+            }
+        }
+    }
+    let ts: TokenStream = code
+        .parse()
+        .unwrap_or_else(|e| panic!("a product file does not lex: {e:?}"));
+    let (mut all, mut within) = (0, 0);
+    walk(ts, inside, false, &mut all, &mut within);
+    (all, within)
+}
+
 /// Lot 2.4b (the hardened handover's requirement 5): the proof that frees
-/// the predecessor's set is made by the deny self-test only — no other
-/// product file calls `Verified::from_selftest`, `Verified` has no other
-/// constructor (no `Default`, no `Clone`, no public field), and
-/// `release_predecessor` uses the proof it takes (no `let _ = verified`).
+/// the predecessor's set is made by the deny self-test only — the fix
+/// round of #662 (P3): the maker `from_selftest` is NAMED nowhere in the
+/// product code but in its definition and once in `handover_proof`'s body
+/// (an alias of `Verified`, `<Verified>::from_selftest`, a function
+/// pointer, a macro's body or another function of deny_selftest.rs all
+/// name it: the textual `Verified::from_selftest(` rule missed them),
+/// `Verified` has no other constructor (no `Default`, no `Clone`, no
+/// public field: no other crate can build one), and `release_predecessor`
+/// uses the proof it takes (no `let _ = verified`).
 #[test]
 fn only_the_deny_self_test_makes_the_handover_s_proof() {
     const MAKER: &str = "agent/src/boot/deny_selftest.rs";
@@ -294,6 +349,52 @@ fn only_the_deny_self_test_makes_the_handover_s_proof() {
     assert!(
         bad.is_empty(),
         "the handover's proof made outside the deny self-test: {bad:?}"
+    );
+    // structural: the maker's name, lexed, in every product file
+    for (rel, code) in product_code(&root) {
+        if rel == HELD {
+            continue;
+        }
+        // the release build's code; a file the textual cuts leave unlexable
+        // (a literal cut in two) is read whole from disk — stricter, its
+        // tests too (the lexer drops comments and keeps literals whole)
+        let code = if code.parse::<proc_macro2::TokenStream>().is_ok() {
+            code
+        } else {
+            std::fs::read_to_string(root.join(&rel)).unwrap()
+        };
+        let (all, within) = names_of_the_proof_maker(&code, "handover_proof");
+        if rel == MAKER {
+            assert_eq!(
+                (all, within),
+                (1, 1),
+                "{MAKER}: the proof's maker named outside handover_proof (or not once)"
+            );
+        } else {
+            assert_eq!(all, 0, "{rel} names the handover proof's maker");
+        }
+    }
+    for planted in [
+        "use antitamper_bpf::held::Verified as V; fn f() { V::from_selftest(1, &[], true, true); }",
+        "fn f() { <antitamper_bpf::held::Verified>::from_selftest(1, &[], true, true); }",
+        "fn f() { let m = antitamper_bpf::held::Verified::from_selftest; }",
+        "fn f() { let v = vec![Verified::from_selftest(1, &[], true, true)]; }",
+    ] {
+        assert_eq!(
+            names_of_the_proof_maker(planted, "handover_proof").0,
+            1,
+            "{planted}"
+        );
+    }
+    let other_fn = "pub fn handover_proof() { Verified::from_selftest(1, &[], true, true) }\n\
+                    fn another() { Verified::from_selftest(1, &[], true, true) }";
+    assert_eq!(names_of_the_proof_maker(other_fn, "handover_proof"), (2, 1));
+    assert_eq!(
+        names_of_the_proof_maker(
+            "fn f() { let s = \"from_selftest\"; } // from_selftest",
+            "f"
+        ),
+        (0, 0)
     );
     // the rule fails on a planted maker
     let planted = vec![(

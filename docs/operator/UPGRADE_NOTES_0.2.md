@@ -406,8 +406,14 @@ third party's.
 - **New files while an upgrade runs**: `<bin>/.northnarrow-agent.nn-prev`
   and `.northnarrow-watchdog.nn-prev` (the old binaries' inodes, for a
   rollback; removed at the commit), `/var/lib/northnarrow/handover.manifest`
-  (removed after the release) and `/run/northnarrow/handover.state` (one
-  line: `attached`, `releasing`, `released`, `kept`, `alone`).
+  (removed after the release; format 2 since the fix round of #662: it
+  names the boot and the next pin root, `/sys/fs/bpf/northnarrow-next`,
+  which the old agent makes before its stop — a format-1 manifest of an
+  earlier build of this lot is not taken: the new agent runs alone, said)
+  and `/run/northnarrow/handover.state` (the new agent's word —
+  `attached`, `releasing`, `released`, `kept`, `alone` — signed with the
+  agent key for its window and boot; read with `nn-admin handover-state`,
+  never as raw text).
 - **A leftover `/sys/fs/bpf/northnarrow-handover`** (an interrupted
   upgrade) never blocks a start: the agent runs on its own set and signs a
   High `upgrade_handover_leftover`; the next `install.sh` or `uninstall.sh`
