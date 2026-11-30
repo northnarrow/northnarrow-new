@@ -3147,8 +3147,10 @@ handover_next_takes_name() {
 # agent stopped, its set enforcing in $(handover_dir). The next root takes
 # the name (handover_next_takes_name), and the restored agent adopts its
 # own set again by the signed manifest, as after a refused proof. 1 when
-# it could not: the restored agent then runs alone on a root of its own,
-# the old set a leftover (said, signed by it).
+# it could not: the restored agent then makes a root of its own (protected
+# in the old set, found empty) and, the manifest verified, adopts the old
+# set there and releases it on its proof (fix round 3 of #662); else it
+# runs alone, the old set a leftover (said, signed by it).
 handover_root_back() {
     [[ -d "$(handover_dir)" ]] || return 0
     [[ -d "$(handover_next_dir)" ]] || return 0
@@ -3156,7 +3158,7 @@ handover_root_back() {
         echo "$NN_SELF: $BPFFS_ROOT is the old agent's next root again: the restored agent adopts its own set"
         return 0
     fi
-    echo "$NN_SELF: WARNING: the restored agent will run alone on a root of its own; the old set stays a leftover in $(handover_dir) until the next reboot" >&2
+    echo "$NN_SELF: WARNING: $BPFFS_ROOT was not given back: the restored agent makes a root of its own and adopts the old set there by the signed manifest (else the old set stays a leftover in $(handover_dir) until the next reboot)" >&2
     return 1
 }
 # Lot 2.4b (fix round of #662, F3): the next pin root the old agent made.
