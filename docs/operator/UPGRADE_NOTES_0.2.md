@@ -387,22 +387,30 @@ third party's.
   that prints no version stops the run (it used to go on as "unknown").
 
 
-## 16. A flood never drowns the refusal it hides (lot M15)
+## 16. In the event bus, a flood never drowns the refusal it hides (lot M15)
 
 - **What changes.** The event bus's tamper queue splits its flood slots
   into two lanes, the refused operations' and the `bpf()` records': a
   `bpf()` flood (root's `bpftool` loops) no longer makes the refusals wait
   and be dropped. On a lane that already dropped a refusal for want of room
-  in the last second, an actor (uid and `comm`) holding an eighth of the
-  refusals' lane is not made to wait: its refusal is counted as a drop at
-  once, and another actor's refusal takes the next free slot.
-- **A new signed row, `event_bus_refusals`.** Each sample (10 s) and at the
-  stop, the refusals the queue did not take (dropped, or capped with their
-  uid's flood) are named per actor, object
+  in the last second, a uid holding an eighth of the refusals' lane is not
+  made to wait: its refusal is counted as a drop at once, and another
+  uid's refusal takes the next free slot. The waits on that lane are taken
+  from a budget of 100 ms a second: once it is spent, every refusal that
+  finds no room at once is counted as a drop at once, whatever its uid or
+  program name.
+- **A new signed row, `event_bus_refusals`.** Within a second of a drop,
+  each sample (10 s) and at the stop, the refusals the queue did not take
+  (dropped, or capped with their uid's flood) are named per actor, object
   and hook (pid, uid, `comm`, operation, device and inode, with the count
   and the first and last record time), then per object and hook and per
   hook with their first and last actor. A tool that alerts on
   `event_bus_drop` keeps working: the same drops are still counted there
-  and still raise `TelemetryLoss`. The design: [the event bus, §2c-2](https://github.com/northnarrow/northnarrow-new/blob/main/docs/architecture/EVENT_BUS.md).
+  and still raise `TelemetryLoss`. Refusals the kernel itself could not
+  record under a flood on every CPU are still only counted (stage 1 or 2
+  of the loss stages). The design: [the event bus, §2c-2](https://github.com/northnarrow/northnarrow-new/blob/main/docs/architecture/EVENT_BUS.md).
+- **A held refusal's sample.** In `detections_held`, a held NN-L-AT-001
+  record of a refusal is now sampled by its hook and object (its text
+  naming the `comm` and pid), not by its `comm`.
 - **Nothing to do** for an operator; the row is in the audit log
   (`nn-admin audit read`).

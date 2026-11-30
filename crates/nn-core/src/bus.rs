@@ -1286,31 +1286,134 @@ pub fn lane_slots(flood_slots: usize) -> usize {
 }
 
 /// Lot M15: the fair share of the refusals' lane. While the lane has no
-/// free slot and is saturated ([`DENIAL_SATURATED_NS`]), an actor
-/// ([`DenialGroup`]) that already holds this fraction of it queued is not
-/// made to wait: its refusal is counted as a P0 drop
-/// and named in the summary at once ([`RefusalSummary`]), so the pump of
-/// the refusals' ring is not held 50 ms per refusal of the flooder and
-/// every other actor's refusal finds the next free slot.
+/// free slot and is saturated ([`DENIAL_SATURATED_NS`]), a uid that
+/// already holds this fraction of it queued is not made to wait: its
+/// refusal is counted as a P0 drop and named in the summary at once
+/// ([`RefusalSummary`]), so the pump of the refusals' ring is not held
+/// 50 ms per refusal of the flooder and every other uid's refusal finds
+/// the next free slot. The share is the uid's, never its `comm` (review of
+/// lot M15, F1: a second `comm`, or nine, made a root flood "under share"
+/// again, each refusal waiting its whole wait as before): a new `comm`
+/// costs nothing, a new uid only to root — and root's uids are bounded by
+/// the lane's wait budget ([`DENIAL_WAIT_BUDGET_WAITS`]), which no
+/// identity can multiply.
 pub const DENIAL_SHARE_DIV: usize = 8;
 
 /// Lot M15: the fair share bites only on a saturated lane — one where a
 /// refusal waited its whole wait in vain within this time. A burst the
 /// consumer absorbs within the wait is queued and judged as before; a lane
-/// that dropped a refusal for want of room stops making the actor that
+/// that dropped a refusal for want of room stops making the uid that
 /// holds its share wait, for this long after each such drop.
 pub const DENIAL_SATURATED_NS: u64 = 1_000_000_000;
 
-/// Lot M15: the refusals of the denials' lane of `lane` slots one actor
-/// may hold queued before its share is spent ([`DENIAL_SHARE_DIV`]); at
-/// least one.
+/// Lot M15: the refusals of the denials' lane of `lane` slots one uid may
+/// hold queued before its share is spent ([`DENIAL_SHARE_DIV`]); at least
+/// one.
 pub fn denial_share(lane: usize) -> usize {
     (lane / DENIAL_SHARE_DIV).max(1)
 }
 
-/// Lot M15: the actor whose fair share a refusal counts against — its uid
-/// and its `comm`, not its pid: a fork loop names each refusal by a new
-/// process, never by a new uid or program unless it changes them. Kept as
+/// Lot M15 (review F1): the wait the refusals of a saturated lane may
+/// cost their pump in one [`DENIAL_WAIT_WINDOW_NS`], counted in whole
+/// waits of P0 ([`P0_WAIT_NS`]: 100 ms a second). Once spent, a refusal
+/// that finds no free slot at once is not made to wait, whatever its
+/// uid or `comm` ([`NotQueued::NoWait`]): counted as a P0 drop and named
+/// in the summary at once. The pump of the refusals' ring is held at most
+/// this long a second however the flood names itself; the fair share
+/// ([`denial_share`]) only orders who spends it.
+pub const DENIAL_WAIT_BUDGET_WAITS: u64 = 2;
+
+/// Lot M15: the window of the refusals' wait budget
+/// ([`DENIAL_WAIT_BUDGET_WAITS`]).
+pub const DENIAL_WAIT_WINDOW_NS: u64 = 1_000_000_000;
+
+/// Lot M15: a wait taken from the [`WaitBudget`] — how long the refusal
+/// may wait, and the window it was taken in (what it does not wait is
+/// given back to that window only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitGrant {
+    pub window_ns: u64,
+    pub ns: u64,
+}
+
+/// Lot M15 (review F1): the wait budget of a saturated refusals' lane — at
+/// most `budget_ns` of waiting a [`DENIAL_WAIT_WINDOW_NS`] window (one
+/// window, then the next: the most a pump is held in any second is twice
+/// that). A refusal takes its whole wait from it before it waits (the
+/// waits of concurrent senders never sum past the budget) and gives back
+/// what it did not wait. Pure: the caller passes its clock.
+#[derive(Debug, Clone)]
+pub struct WaitBudget {
+    budget_ns: u64,
+    window_ns: Option<u64>,
+    spent_ns: u64,
+}
+
+impl WaitBudget {
+    /// A budget of `budget_ns` a window.
+    pub fn new(budget_ns: u64) -> WaitBudget {
+        WaitBudget {
+            budget_ns,
+            window_ns: None,
+            spent_ns: 0,
+        }
+    }
+
+    /// The budget of the refusals' lane of a queue whose refusals wait
+    /// `wait_ns` ([`DENIAL_WAIT_BUDGET_WAITS`] such waits).
+    pub fn of_wait(wait_ns: u64) -> WaitBudget {
+        WaitBudget::new(wait_ns.saturating_mul(DENIAL_WAIT_BUDGET_WAITS))
+    }
+
+    /// A wait of at most `want_ns` at `now_ns`, taken from the window's
+    /// budget (a new window once the last one is over); `None` once the
+    /// window's budget is spent: the refusal is not made to wait.
+    pub fn take(&mut self, now_ns: u64, want_ns: u64) -> Option<WaitGrant> {
+        let start = match self.window_ns {
+            Some(w) if now_ns.saturating_sub(w) < DENIAL_WAIT_WINDOW_NS => w,
+            _ => {
+                self.window_ns = Some(now_ns);
+                self.spent_ns = 0;
+                now_ns
+            }
+        };
+        let left = self.budget_ns.saturating_sub(self.spent_ns);
+        if left == 0 || want_ns == 0 {
+            return None;
+        }
+        let ns = want_ns.min(left);
+        self.spent_ns += ns;
+        Some(WaitGrant {
+            window_ns: start,
+            ns,
+        })
+    }
+
+    /// What of `grant` was not waited (`waited_ns` of it was), given back
+    /// to its window — a later window's budget is its own.
+    pub fn give_back(&mut self, grant: WaitGrant, waited_ns: u64) {
+        if self.window_ns == Some(grant.window_ns) {
+            let unused = grant.ns.saturating_sub(waited_ns);
+            self.spent_ns = self.spent_ns.saturating_sub(unused);
+        }
+    }
+
+    /// The wait spent in the current window.
+    pub fn spent_ns(&self) -> u64 {
+        self.spent_ns
+    }
+
+    /// The budget of a window.
+    pub fn budget_ns(&self) -> u64 {
+        self.budget_ns
+    }
+}
+
+/// Lot M15: an actor group of the summary's first tier — its uid and its
+/// `comm`, not its pid: a fork loop names each refusal by a new process,
+/// never by a new uid or program unless it changes them. It only orders
+/// who keeps a key of the row ([`SUMMARY_GROUP_KEYS`]); the lane's share
+/// and its wait budget never count by `comm` ([`denial_share`]). Kept as
 /// the kernel's 16 bytes (no allocation per refusal).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DenialGroup {
@@ -1343,6 +1446,13 @@ impl DenialGroup {
     }
 }
 
+/// Lot M15 (review F1): the uid whose share of the refusals' lane a
+/// refusal counts against ([`denial_share`]) — never its `comm`; `None`
+/// for any other event.
+pub fn share_uid(event: &Event) -> Option<u32> {
+    DenialGroup::of(event).map(|g| g.uid)
+}
+
 /// Lot M15: the (actor, object, hook) keys one summary row names (its
 /// first tier, [`RefusalSummary`]).
 pub const SUMMARY_ACTOR_KEYS: usize = 128;
@@ -1357,14 +1467,25 @@ pub const SUMMARY_OBJECT_KEYS: usize = 128;
 /// Why the bus did not queue a refusal (lot M15).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotQueued {
-    /// Its actor held its fair share of a full lane ([`denial_share`]): it
+    /// Its uid held its fair share of a full lane ([`denial_share`]): it
     /// was not made to wait.
     OverShare,
+    /// The saturated lane's wait budget of the second was spent
+    /// ([`WaitBudget`]): it was not made to wait, whatever its uid.
+    NoWait,
     /// It waited its queue's wait and found no room.
     NoRoom,
     /// It was past its key's allowance of the second ([`FloodCap`]):
     /// counted and named in the capped row too, not a drop.
     Capped,
+}
+
+impl NotQueued {
+    /// It was not made to wait: over its uid's share, or past the wait
+    /// budget.
+    pub fn not_made_to_wait(self) -> bool {
+        matches!(self, NotQueued::OverShare | NotQueued::NoWait)
+    }
 }
 
 /// Lot M15: one refusal the bus did not queue — who (the process, its uid
@@ -1410,12 +1531,13 @@ impl Refusal {
 }
 
 /// One entry of a summary: the refusals counted under one key, those of
-/// them not made to wait and those capped, and the first and the last
-/// (their time, actor and object).
+/// them not made to wait (over their uid's share, or past the wait
+/// budget) and those capped, and the first and the last (their time,
+/// actor and object).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefusalEntry {
     pub count: u64,
-    pub over_share: u64,
+    pub no_wait: u64,
     pub capped: u64,
     pub first: Refusal,
     pub last: Refusal,
@@ -1425,7 +1547,7 @@ impl RefusalEntry {
     fn new(r: Refusal) -> RefusalEntry {
         RefusalEntry {
             count: 1,
-            over_share: u64::from(r.why == NotQueued::OverShare),
+            no_wait: u64::from(r.why.not_made_to_wait()),
             capped: u64::from(r.why == NotQueued::Capped),
             first: r.clone(),
             last: r,
@@ -1434,7 +1556,7 @@ impl RefusalEntry {
 
     fn add(&mut self, r: Refusal) {
         self.count += 1;
-        self.over_share += u64::from(r.why == NotQueued::OverShare);
+        self.no_wait += u64::from(r.why.not_made_to_wait());
         self.capped += u64::from(r.why == NotQueued::Capped);
         self.last = r;
     }
@@ -1461,7 +1583,10 @@ pub struct RefusalRows {
     /// Per hook, past the objects' keys.
     pub hooks: Vec<RefusalEntry>,
     pub counted: u64,
-    pub over_share: u64,
+    /// Not made to wait (over share, or past the wait budget).
+    pub no_wait: u64,
+    /// Of them, past the saturated lane's wait budget ([`NotQueued::NoWait`]).
+    pub budget_spent: u64,
     pub capped: u64,
 }
 
@@ -1487,10 +1612,11 @@ pub struct RefusalSummary {
     objects: std::collections::BTreeMap<(nn_model::FsProtectOperation, u64, u64), RefusalEntry>,
     hooks: std::collections::BTreeMap<nn_model::FsProtectOperation, RefusalEntry>,
     counted: u64,
-    over_share: u64,
+    no_wait: u64,
+    budget_spent: u64,
     capped: u64,
     total: u64,
-    over_share_total: u64,
+    no_wait_total: u64,
 }
 
 impl RefusalSummary {
@@ -1498,10 +1624,11 @@ impl RefusalSummary {
     pub fn note(&mut self, r: Refusal) {
         self.counted += 1;
         self.total += 1;
-        if r.why == NotQueued::OverShare {
-            self.over_share += 1;
-            self.over_share_total += 1;
+        if r.why.not_made_to_wait() {
+            self.no_wait += 1;
+            self.no_wait_total += 1;
         }
+        self.budget_spent += u64::from(r.why == NotQueued::NoWait);
         self.capped += u64::from(r.why == NotQueued::Capped);
         let group = DenialGroup::new(r.uid, &r.comm);
         let key = ActorKey {
@@ -1568,14 +1695,15 @@ impl RefusalSummary {
             objects: sorted(std::mem::take(&mut self.objects).into_values().collect()),
             hooks: sorted(std::mem::take(&mut self.hooks).into_values().collect()),
             counted: std::mem::take(&mut self.counted),
-            over_share: std::mem::take(&mut self.over_share),
+            no_wait: std::mem::take(&mut self.no_wait),
+            budget_spent: std::mem::take(&mut self.budget_spent),
             capped: std::mem::take(&mut self.capped),
         }
     }
 
     /// Every refusal counted since boot, and those not made to wait.
     pub fn totals(&self) -> (u64, u64) {
-        (self.total, self.over_share_total)
+        (self.total, self.no_wait_total)
     }
 }
 
@@ -2846,13 +2974,13 @@ mod tests {
         s.note(refusal(9, "rm", 2, 250, NotQueued::Capped));
         s.note(refusal(9, "rm", 2, 260, NotQueued::Capped));
         let rows = s.take();
-        assert_eq!((rows.counted, rows.over_share, rows.capped), (5, 1, 2));
+        assert_eq!((rows.counted, rows.no_wait, rows.capped), (5, 1, 2));
         let capped = rows.actors.iter().find(|e| e.first.pid == 9).unwrap();
-        assert_eq!((capped.count, capped.capped, capped.over_share), (2, 2, 0));
+        assert_eq!((capped.count, capped.capped, capped.no_wait), (2, 2, 0));
         assert!(rows.objects.is_empty() && rows.hooks.is_empty());
         assert_eq!(rows.actors.len(), 3);
         let a = rows.actors.iter().find(|e| e.first.pid == 7).unwrap();
-        assert_eq!((a.count, a.over_share, a.capped), (2, 1, 0));
+        assert_eq!((a.count, a.no_wait, a.capped), (2, 1, 0));
         assert_eq!((a.first.pid, a.first.ts_ns, a.last.ts_ns), (7, 100, 300));
         let b = rows.actors.iter().find(|e| e.first.pid == 8).unwrap();
         assert_eq!(b.count, 1);
@@ -2967,5 +3095,116 @@ mod tests {
             .sum();
         assert_eq!(sum, n);
         assert_eq!(rows.counted, n);
+    }
+
+    /// Lot M15 (review F1): a refusal past the saturated lane's wait budget
+    /// is not made to wait whatever its uid — counted with those over their
+    /// share as not made to wait, and on its own as the budget spent.
+    #[test]
+    fn a_refusal_past_the_wait_budget_is_counted_not_made_to_wait() {
+        assert!(NotQueued::NoWait.not_made_to_wait());
+        assert!(NotQueued::OverShare.not_made_to_wait());
+        assert!(!NotQueued::NoRoom.not_made_to_wait());
+        assert!(!NotQueued::Capped.not_made_to_wait());
+        let mut s = RefusalSummary::default();
+        s.note(refusal(7, "a", 2, 100, NotQueued::NoWait));
+        s.note(refusal(7, "a", 2, 110, NotQueued::OverShare));
+        s.note(refusal(8, "b", 3, 120, NotQueued::NoRoom));
+        let rows = s.take();
+        assert_eq!(
+            (rows.counted, rows.no_wait, rows.budget_spent, rows.capped),
+            (3, 2, 1, 0)
+        );
+        let a = rows.actors.iter().find(|e| e.first.pid == 7).unwrap();
+        assert_eq!((a.count, a.no_wait), (2, 2));
+        assert_eq!(s.totals(), (3, 2));
+        assert_eq!(s.take().budget_spent, 0, "counted again from zero");
+    }
+
+    /// Lot M15 (review F1): the share of the refusals' lane is the uid's —
+    /// a refusal by another `comm` of the same uid counts against the same
+    /// share; another uid has its own. Any other event has none.
+    #[test]
+    fn the_share_of_the_lane_is_the_uids_never_the_comms() {
+        let by = |uid: u32, comm: &str| Event::FsProtectDenial {
+            pid: 1,
+            uid,
+            comm: comm.into(),
+            target_dev: 1,
+            target_ino: 2,
+            operation: nn_model::FsProtectOperation::Unlink,
+            timestamp_ns: 0,
+        };
+        assert_eq!(share_uid(&by(0, "flood")), Some(0));
+        assert_eq!(share_uid(&by(0, "flood2")), share_uid(&by(0, "flood")));
+        assert_eq!(share_uid(&by(1_000, "flood")), Some(1_000));
+        assert_eq!(share_uid(&bpf(1, 0)), None);
+        let sole = Event::FsProtectDenial {
+            pid: 1,
+            uid: 0,
+            comm: "x".into(),
+            target_dev: 1,
+            target_ino: 2,
+            operation: nn_model::FsProtectOperation::KernelTaint,
+            timestamp_ns: 0,
+        };
+        assert_eq!(share_uid(&sole), None, "a sole trace takes the reserve");
+    }
+
+    /// Lot M15 (review F1): the wait budget of a saturated lane — whole
+    /// waits are taken from it before they are waited, so concurrent
+    /// waits never sum past it; a grant shrinks to what is left; once spent
+    /// none is given until the next window; what a refusal did not wait
+    /// goes back to its own window only.
+    #[test]
+    fn the_wait_budget_bounds_the_waits_of_a_window() {
+        const W: u64 = P0_WAIT_NS;
+        let mut b = WaitBudget::of_wait(W);
+        let t0 = 5_000;
+        let g1 = b.take(t0, W).expect("a whole wait");
+        assert_eq!(
+            g1,
+            WaitGrant {
+                window_ns: t0,
+                ns: W
+            }
+        );
+        let g2 = b.take(t0 + 1, W).expect("a second, concurrent");
+        assert_eq!(g2.ns, W);
+        assert_eq!(b.spent_ns(), DENIAL_WAIT_BUDGET_WAITS * W);
+        assert_eq!(b.take(t0 + 2, W), None, "spent: not made to wait");
+        // g1 found room after a tenth of its wait: the rest goes back
+        b.give_back(g1, W / 10);
+        assert_eq!(b.spent_ns(), 2 * W - (W - W / 10));
+        let g3 = b.take(t0 + 3, W).expect("what was given back");
+        assert_eq!(g3.ns, W - W / 10, "shrunk to what is left");
+        assert_eq!(b.take(t0 + 4, 1), None);
+        b.give_back(g2, W); // waited it all: nothing back
+        assert_eq!(b.take(t0 + 5, 1), None);
+        // the next window has its whole budget
+        let t1 = t0 + DENIAL_WAIT_WINDOW_NS;
+        assert_eq!(b.take(t1 - 1, 1), None, "still the first window");
+        let g4 = b.take(t1, W).expect("a new window");
+        assert_eq!(
+            g4,
+            WaitGrant {
+                window_ns: t1,
+                ns: W
+            }
+        );
+        assert_eq!(b.spent_ns(), W);
+        // a grant of the old window gives nothing to the new one
+        b.give_back(g3, 0);
+        assert_eq!(b.spent_ns(), W);
+        b.give_back(g4, 0);
+        assert_eq!(b.spent_ns(), 0);
+        assert_eq!(b.take(t1 + 1, 0), None, "no wait asked: none taken");
+        assert_eq!(b.spent_ns(), 0);
+        assert_eq!(
+            WaitBudget::of_wait(W).take(0, u64::MAX).map(|g| g.ns),
+            Some(DENIAL_WAIT_BUDGET_WAITS * W),
+            "at most the budget"
+        );
+        assert_eq!(DENIAL_WAIT_BUDGET_WAITS * W, 100_000_000, "100 ms a second");
     }
 }
