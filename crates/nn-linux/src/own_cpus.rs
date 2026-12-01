@@ -65,6 +65,22 @@ use std::path::{Path, PathBuf};
 /// The degradation's source while the agent is confined.
 pub const DEGRADATION: &str = "own_cpus";
 
+/// Lot 2.6 (A6, the residues of lot 349): the degradation's source while
+/// the watchdog may run on fewer CPUs than the agent should.
+pub const WATCHDOG_DEGRADATION: &str = "watchdog_cpus";
+/// Lot 2.6 (A6): the source of the signed records of the CPUs online at the
+/// agent's start taken offline, and of their return.
+pub const OFFLINE_RECORD: &str = "cpus_offline";
+/// Lot 2.6 (A6): the source of the signed record of the agent's threads
+/// widened back to the CPUs they should run on.
+pub const WIDENED_RECORD: &str = "own_cpus_widened";
+/// The agent's CPU self-test thread, which pins itself to each CPU in turn
+/// (`sensors::exec::every_cpu`): never widened.
+pub const SELFTEST_THREAD: &str = "nn-cpu-selftest";
+/// Lot 2.6 (A6): how many rounds in a row a narrowed affinity of the
+/// agent's threads holds before the agent widens them back.
+pub const WIDEN_AFTER_ROUNDS: u32 = 2;
+
 /// The cgroup v2 hierarchy.
 pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 /// The host's online CPUs.
@@ -482,6 +498,17 @@ pub struct Watch {
     /// The re-check of #558 (F7): [`Watch::host`] was read (its reads
     /// answered in time; until then each round tries again).
     pub host_read: bool,
+    /// Lot 2.6 (A6): the online CPUs of the first settled round.
+    pub start_online: Option<Vec<u32>>,
+    /// Lot 2.6 (A6): the CPUs of [`Watch::start_online`] offline at the last
+    /// record.
+    pub offline: Vec<u32>,
+    /// Lot 2.6 (A6): rounds in a row with a narrowed affinity of the agent's
+    /// threads in force.
+    pub affinity_rounds: u32,
+    /// Lot 2.6 (A6): the watchdog's confinement in force (its degradation's
+    /// line).
+    pub watchdog: Option<String>,
 }
 
 impl Watch {
@@ -1347,6 +1374,11 @@ pub fn round(w: &mut Watch, reader: &crate::state_read::TimedReader) -> Option<C
     };
     let step = w.step(&r, &again, &partitions);
     w.sources = sources;
+    // Lot 2.6 (A6): the CPUs taken offline, the agent's threads widened
+    // back, the watchdog's CPUs
+    offline_round(w, &r, &again);
+    widen_round(w, &r);
+    watchdog_round(w, &r, reader);
     match step {
         Step::Same | Step::Skipped => None,
         Step::Confined(c) => {
@@ -1369,6 +1401,457 @@ pub fn round(w: &mut Watch, reader: &crate::state_read::TimedReader) -> Option<C
             );
             crate::boot::degradation::withdraw(DEGRADATION, &[]);
             None
+        }
+    }
+}
+
+// ── lot 2.6 (A6): CPUs offline, masks widened back, the watchdog's CPUs ──
+
+/// The CPUs of `start` not in `now`.
+pub fn offline_of(start: &[u32], now: &[u32]) -> Vec<u32> {
+    start.iter().copied().filter(|c| !now.contains(c)).collect()
+}
+
+impl Watch {
+    /// Lot 2.6 (A6): a settled round's online CPUs against the first
+    /// settled round's — the record's line when the CPUs offline among them
+    /// changed (taken offline, or back), `None` otherwise. A CPU taken
+    /// offline narrows the online set, the cpusets and the affinities alike,
+    /// so the confinement's judge sees nothing: this record is its trace.
+    pub fn offline_step(&mut self, online: &[u32]) -> Option<String> {
+        if online.is_empty() {
+            return None;
+        }
+        let start = self
+            .start_online
+            .get_or_insert_with(|| online.to_vec())
+            .clone();
+        let now = offline_of(&start, online);
+        if now == self.offline {
+            return None;
+        }
+        self.offline = now.clone();
+        Some(if now.is_empty() {
+            format!(
+                "every CPU online at the agent's start ({}) is online again",
+                cpu_list_text(&start)
+            )
+        } else {
+            format!(
+                "CPUs {} of the {} online at the agent's start are offline (CPUs {} online \
+                 now): the agent's threads run on fewer CPUs",
+                cpu_list_text(&now),
+                cpu_list_text(&start),
+                cpu_list_text(online)
+            )
+        })
+    }
+}
+
+/// Lot 2.6 (A6): the CPUs taken offline and back, recorded (signed, never
+/// a degradation of the status) — judged only on a round whose reads all
+/// answered and whose online CPUs held through it (`again`: its second
+/// read), so a hotplug under way is recorded once it settles.
+fn offline_round(w: &mut Watch, r: &Reading, again: &[u32]) {
+    if r.unjudged.is_some() || r.online != again {
+        return;
+    }
+    if let Some(line) = w.offline_step(&r.online) {
+        tracing::warn!(detail = %line, "own CPUs: the host's online CPUs changed");
+        crate::boot::degradation::record(OFFLINE_RECORD, &line);
+    }
+}
+
+/// Lot 2.6 (A6): the threads to widen back to `target` — every one whose
+/// affinity lacks a CPU of it, but the CPU self-test's (`comm`: a thread's
+/// name, an error when it cannot be read: not widened).
+pub fn to_widen(
+    threads: &[(u32, Vec<u32>)],
+    target: &[u32],
+    comm: &dyn Fn(u32) -> std::io::Result<String>,
+) -> Vec<u32> {
+    threads
+        .iter()
+        .filter(|(_, cpus)| !subset(target, cpus))
+        .filter(|(tid, _)| matches!(comm(*tid), Ok(c) if c.trim() != SELFTEST_THREAD))
+        .map(|(tid, _)| *tid)
+        .collect()
+}
+
+/// One of the agent's threads given `cpus` (`sched_setaffinity`). Whether
+/// the kernel took it.
+fn set_affinity(tid: u32, cpus: &[u32]) -> bool {
+    // SAFETY: a zeroed cpu_set_t with bits below CPU_SETSIZE set, for one
+    // thread of this process.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        for c in cpus
+            .iter()
+            .filter(|c| (**c as usize) < libc::CPU_SETSIZE as usize)
+        {
+            libc::CPU_SET(*c as usize, &mut set);
+        }
+        libc::sched_setaffinity(
+            tid as libc::pid_t,
+            std::mem::size_of::<libc::cpu_set_t>(),
+            &set,
+        ) == 0
+    }
+}
+
+/// A thread's name (an error for a thread gone: never widened then).
+fn thread_comm(tid: u32) -> std::io::Result<String> {
+    crate::state_read::read_state(format!("/proc/self/task/{tid}/comm"))
+}
+
+/// Lot 2.6 (A6; lot 349's residue "the masks are not widened back"): a
+/// narrowed affinity of the agent's threads that held [`WIDEN_AFTER_ROUNDS`]
+/// rounds in a row is widened back to the CPUs they should run on (the
+/// cgroup's, of those expected) — the confinement stays signed, the
+/// widening is a signed record of its own, and the next round judges the
+/// threads again.
+fn widen_round(w: &mut Watch, r: &Reading) {
+    widen_round_with(w, r, &thread_comm, &mut set_affinity);
+}
+
+/// [`widen_round`] with the threads' names read by `comm` and their
+/// affinity set by `set` (tests).
+fn widen_round_with(
+    w: &mut Watch,
+    r: &Reading,
+    comm: &dyn Fn(u32) -> std::io::Result<String>,
+    set: &mut dyn FnMut(u32, &[u32]) -> bool,
+) {
+    let Some(c) = w
+        .current
+        .as_ref()
+        .filter(|c| matches!(c.cause, Cause::Affinity(..)))
+    else {
+        w.affinity_rounds = 0;
+        return;
+    };
+    w.affinity_rounds = w.affinity_rounds.saturating_add(1);
+    if w.affinity_rounds < WIDEN_AFTER_ROUNDS {
+        return;
+    }
+    let effective = r.effective.clone().unwrap_or_else(|| r.online.clone());
+    let target = intersect(&effective, &c.expected);
+    if target.is_empty() {
+        return;
+    }
+    let tids = to_widen(&r.threads, &target, comm);
+    if tids.is_empty() {
+        return;
+    }
+    let widened = tids.iter().filter(|t| set(**t, &target)).count();
+    let line = widened_line(widened, tids.len(), &target);
+    tracing::warn!(detail = %line, "own CPUs: the agent's threads widened back");
+    crate::boot::degradation::record(WIDENED_RECORD, &line);
+    w.affinity_rounds = 0;
+}
+
+/// Lot 2.6 (A6): the widening's record — `widened` of `of` threads given
+/// `target` back.
+fn widened_line(widened: usize, of: usize, target: &[u32]) -> String {
+    format!(
+        "{widened} of the {of} threads of the agent whose CPU affinity was narrowed widened \
+         back to CPUs {}",
+        cpu_list_text(target)
+    )
+}
+
+/// Lot 2.6 (A6): the watchdog's confinement — the CPUs every one of its
+/// threads may run on (the kernel's affinity already holds its cgroup's
+/// CPUs) against those the agent should run on.
+pub fn watchdog_line(threads: &[(u32, Vec<u32>)], expected: &[u32]) -> Option<String> {
+    let left = threads
+        .iter()
+        .map(|(_, c)| c.clone())
+        .reduce(|a, b| intersect(&a, &b))?;
+    if expected.is_empty() || subset(expected, &left) {
+        return None;
+    }
+    Some(format!(
+        "the watchdog may run on CPUs {} of the {} the agent should ({}): a partition, its \
+         cgroup's CPUs or its threads' affinity narrowed — its checks of the agent come late",
+        cpu_list_text(&intersect(&left, expected)),
+        cpu_list_text(expected),
+        expected.len()
+    ))
+}
+
+/// The watchdog's threads and their affinity: its pid from its pidfile,
+/// checked by its name, its `task` directory on procfs. An error when any
+/// of them cannot be read (the round judges nothing then).
+fn watchdog_threads() -> std::io::Result<Vec<(u32, Vec<u32>)>> {
+    let bad = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string());
+    let pidfile = Path::new(nn_core::posture::exempt::DEFAULT_WATCHDOG_PIDFILE);
+    let raw = crate::anchored::read_bounded(pidfile, 64)?;
+    let pid: u32 = std::str::from_utf8(&raw)
+        .map_err(|_| bad("the watchdog's pidfile is not text"))?
+        .trim()
+        .parse()
+        .map_err(|_| bad("the watchdog's pidfile holds no pid"))?;
+    let comm = crate::state_read::read_state(format!("/proc/{pid}/comm"))?;
+    if comm.trim() != crate::anti_tamper::WATCHDOG_COMM {
+        return Err(bad("the pidfile's process is not the watchdog"));
+    }
+    let task = open_source(
+        Path::new(&format!("/proc/{pid}/task")),
+        PROC_SUPER_MAGIC,
+        true,
+    )
+    .map_err(|e| bad(&e))?;
+    Ok(own_threads(&task))
+}
+
+/// Lot 2.6 (A6; lot 349's residue "the watchdog's CPUs are not watched"):
+/// the watchdog's CPUs judged at every round against the agent's
+/// expectation — a degradation while it is confined, withdrawn when it is
+/// not (a round that cannot read the watchdog leaves the one in force).
+fn watchdog_round(w: &mut Watch, r: &Reading, reader: &crate::state_read::TimedReader) {
+    if r.unjudged.is_some() || r.online.is_empty() {
+        return;
+    }
+    let Ok(Ok(threads)) = reader.run("the watchdog's CPUs", watchdog_threads) else {
+        return;
+    };
+    let start = w.start_cgroup.clone().unwrap_or_default();
+    let now = watchdog_line(&threads, &expected(&start, &w.host, r));
+    if now == w.watchdog {
+        return;
+    }
+    crate::boot::degradation::withdraw(WATCHDOG_DEGRADATION, &[]);
+    match &now {
+        Some(line) => {
+            tracing::warn!(detail = %line, "own CPUs: the watchdog runs on fewer CPUs than it should");
+            if crate::boot::degradation::report(WATCHDOG_DEGRADATION, line) {
+                crate::boot::degradation::flush();
+            }
+        }
+        None => tracing::info!("own CPUs: the watchdog may run on every CPU it should again"),
+    }
+    w.watchdog = now;
+}
+
+#[cfg(test)]
+mod lot_2_6_tests {
+    use super::*;
+
+    /// Lot 2.6 (A6; lot 349's residue): a CPU taken offline is recorded —
+    /// once per change, and its return too; before, nothing was, since it
+    /// narrows the online set, the cpusets and the affinities alike.
+    #[test]
+    fn cpus_taken_offline_and_back_are_recorded_once_per_change() {
+        let mut w = Watch::default();
+        assert_eq!(w.offline_step(&[0, 1, 2, 3]), None, "the start's");
+        assert_eq!(w.offline_step(&[0, 1, 2, 3]), None);
+        let off = w.offline_step(&[0, 1]).unwrap();
+        assert!(off.starts_with("CPUs 2-3 of the 0-3 online"), "{off}");
+        assert_eq!(w.offline_step(&[0, 1]), None, "the same: no new record");
+        let more = w.offline_step(&[0]).unwrap();
+        assert!(more.starts_with("CPUs 1-3 of the 0-3"), "{more}");
+        let back = w.offline_step(&[0, 1, 2, 3]).unwrap();
+        assert!(back.contains("online again"), "{back}");
+        assert_eq!(
+            w.offline_step(&[0, 1, 2, 3, 4]),
+            None,
+            "a CPU added is not one taken"
+        );
+        assert_eq!(w.offline_step(&[]), None, "an empty read says nothing");
+        assert_eq!(offline_of(&[0, 1, 2], &[1]), vec![0, 2]);
+    }
+
+    /// Lot 2.6 (A6; lot 349's residue): the threads widened back are those
+    /// whose affinity lacks a CPU they should run on — never the CPU
+    /// self-test's, which pins itself, nor a thread gone.
+    #[test]
+    fn the_narrowed_threads_are_widened_back_but_the_self_test_s() {
+        let threads = vec![
+            (10, vec![0, 1, 2, 3]),
+            (11, vec![0]),
+            (12, vec![2]),
+            (13, vec![1, 2]),
+        ];
+        let comm = |tid: u32| match tid {
+            12 => Ok(format!("{SELFTEST_THREAD}\n")),
+            13 => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            _ => Ok("tokio-runtime-w\n".to_string()),
+        };
+        assert_eq!(to_widen(&threads, &[0, 1, 2, 3], &comm), vec![11]);
+        assert!(
+            to_widen(&threads, &[0], &comm).is_empty(),
+            "nothing lacks CPU 0"
+        );
+    }
+
+    /// Lot 2.6 (A6): the widening waits for a narrowed affinity to hold
+    /// [`WIDEN_AFTER_ROUNDS`] rounds, and a confinement of another cause
+    /// widens nothing.
+    #[test]
+    fn the_widening_waits_for_the_narrowing_to_hold() {
+        // its signed record goes to the process's registry
+        let _g = crate::boot::degradation::TEST_LOCK.lock();
+        crate::boot::degradation::reset_for_tests();
+        let r = Reading {
+            online: vec![0, 1],
+            threads: vec![(999_999_999, vec![0])],
+            ..Reading::default()
+        };
+        let mut w = Watch {
+            current: Some(Confinement {
+                left: vec![0],
+                expected: vec![0, 1],
+                cause: Cause::Affinity(vec![(999_999_999, vec![0])], 1),
+            }),
+            ..Watch::default()
+        };
+        let comm = |_: u32| Ok("tokio-runtime-w".to_string());
+        let mut set_to: Vec<(u32, Vec<u32>)> = Vec::new();
+        let mut set = |t: u32, c: &[u32]| {
+            set_to.push((t, c.to_vec()));
+            true
+        };
+        widen_round_with(&mut w, &r, &comm, &mut set);
+        assert_eq!(w.affinity_rounds, 1, "not yet");
+        widen_round_with(&mut w, &r, &comm, &mut set);
+        assert_eq!(
+            set_to,
+            vec![(999_999_999, vec![0, 1])],
+            "widened at the second round"
+        );
+        assert_eq!(w.affinity_rounds, 0, "counted again from the widening");
+        // a thread gone (no name): nothing widened, the count kept
+        let gone = |_: u32| Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        let mut none = |_: u32, _: &[u32]| -> bool { panic!("a gone thread widened") };
+        widen_round_with(&mut w, &r, &gone, &mut none);
+        widen_round_with(&mut w, &r, &gone, &mut none);
+        assert_eq!(w.affinity_rounds, WIDEN_AFTER_ROUNDS);
+        w.current = Some(Confinement {
+            left: vec![0],
+            expected: vec![0, 1],
+            cause: Cause::Partition(Vec::new()),
+        });
+        widen_round_with(&mut w, &r, &gone, &mut none);
+        assert_eq!(w.affinity_rounds, 0, "another cause");
+        crate::boot::degradation::reset_for_tests();
+    }
+
+    /// Lot 2.6 (A6; lot 349's residue): the watchdog that may run on fewer
+    /// CPUs than the agent should is a degradation's line; one with every
+    /// CPU, or more, is not.
+    #[test]
+    fn a_watchdog_on_fewer_cpus_than_it_should_is_named() {
+        assert_eq!(watchdog_line(&[(1, vec![0, 1, 2, 3])], &[0, 1, 2, 3]), None);
+        assert_eq!(watchdog_line(&[(1, vec![0, 1, 2, 3])], &[0, 1]), None);
+        assert_eq!(watchdog_line(&[], &[0, 1]), None, "no thread read");
+        let l = watchdog_line(&[(1, vec![0, 1, 2, 3]), (2, vec![3])], &[0, 1, 2, 3]).unwrap();
+        assert!(
+            l.starts_with("the watchdog may run on CPUs 3 of the 0-3"),
+            "{l}"
+        );
+        assert!(watchdog_line(&[(1, vec![0])], &[]).is_none());
+    }
+
+    /// Lot 2.6 (A6; the lab's "cpus_offline not signed"): the round's
+    /// record of a CPU taken offline and back reaches the signed log — not
+    /// while the read is unjudged or the online CPUs move under it, once
+    /// when they hold, and once more when the CPU is back; its text has no
+    /// run of blanks (the record's lines were cut with them).
+    #[test]
+    fn the_round_signs_a_cpu_taken_offline_and_back_once_it_holds() {
+        use crate::boot::degradation;
+        let _g = degradation::TEST_LOCK.lock();
+        degradation::reset_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let key = crate::audit::AgentSigningKey::load_or_bootstrap(&dir.path().join("agent.sig"))
+            .unwrap();
+        let log = std::sync::Arc::new(parking_lot::Mutex::new(
+            crate::audit::AuditLog::open(&dir.path().join("audit.log"), key, [7u8; 16]).unwrap(),
+        ));
+        degradation::attach_audit_log(Some(log));
+        let rows = || -> Vec<String> {
+            std::fs::read_to_string(dir.path().join("audit.log"))
+                .unwrap_or_default()
+                .lines()
+                .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+                .filter(|v| v["extra"]["source"] == OFFLINE_RECORD)
+                .map(|v| {
+                    v["extra"]["detail"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string()
+                })
+                .collect()
+        };
+        let at = |online: &[u32], unjudged: bool| Reading {
+            online: online.to_vec(),
+            unjudged: unjudged.then(|| "a read did not answer".to_string()),
+            ..Reading::default()
+        };
+        let mut w = Watch::default();
+        offline_round(&mut w, &at(&[0, 1, 2, 3], false), &[0, 1, 2, 3]);
+        assert!(rows().is_empty(), "the start's CPUs: no record");
+        // CPU 1 goes offline during the round's reads, or offline and
+        // back: not yet
+        offline_round(&mut w, &at(&[0, 1, 2, 3], false), &[0, 2, 3]);
+        offline_round(&mut w, &at(&[0, 2, 3], false), &[0, 1, 2, 3]);
+        // a round whose reads did not all answer: not judged
+        offline_round(&mut w, &at(&[0, 2, 3], true), &[0, 2, 3]);
+        assert!(rows().is_empty(), "{:?}", rows());
+        offline_round(&mut w, &at(&[0, 2, 3], false), &[0, 2, 3]);
+        offline_round(&mut w, &at(&[0, 2, 3], false), &[0, 2, 3]);
+        let r = rows();
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert!(
+            r[0].starts_with(
+                "CPUs 1 of the 0-3 online at the agent's start are offline (CPUs 0,2-3 online now)"
+            ),
+            "{}",
+            r[0]
+        );
+        offline_round(&mut w, &at(&[0, 1, 2, 3], false), &[0, 1, 2, 3]);
+        let r = rows();
+        assert_eq!(r.len(), 2, "{r:?}");
+        assert_eq!(
+            r[1],
+            "every CPU online at the agent's start (0-3) is online again"
+        );
+        assert!(r.iter().all(|l| !l.contains("  ")), "{r:?}");
+        assert!(
+            degradation::snapshot().is_empty(),
+            "never a degradation of the status"
+        );
+        degradation::reset_for_tests();
+    }
+
+    /// Lot 2.6 (A6): the texts of the widening's and the watchdog's records
+    /// have no run of blanks either.
+    #[test]
+    fn the_widening_and_watchdog_texts_are_one_line_each() {
+        let w = watchdog_line(&[(1, vec![0])], &[0, 1]).unwrap();
+        assert!(w.contains("a partition, its cgroup's CPUs"), "{w}");
+        let l = widened_line(2, 3, &[0, 1, 3]);
+        assert_eq!(
+            l,
+            "2 of the 3 threads of the agent whose CPU affinity was narrowed widened back to \
+             CPUs 0-1,3"
+        );
+        assert!(!w.contains("  ") && !l.contains("  "), "{w} {l}");
+    }
+
+    /// Lot 2.6 (A6): the round runs the three watches with the agent's.
+    #[test]
+    fn the_round_watches_offline_cpus_widening_and_the_watchdog() {
+        let code = include_str!("own_cpus.rs");
+        let at = code.find("pub fn round(w: &mut Watch").unwrap();
+        let body = &code[at..at + code[at..].find("\n}\n").unwrap()];
+        for call in [
+            "offline_round(w, &r, &again);",
+            "widen_round(w, &r);",
+            "watchdog_round(w, &r, reader);",
+        ] {
+            assert!(body.contains(call), "{call}");
         }
     }
 }

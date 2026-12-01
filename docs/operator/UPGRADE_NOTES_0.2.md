@@ -320,6 +320,14 @@ experimental, off by default).
   fingerprint was then dropped. It is now kept for the connect (at most
   1,024 at once): more closed rows in `netflow.jsonl` and more open-flow
   snapshots carry `ja3`, `ja4` and `sni` (`NETWORK_TELEMETRY.md` §3).
+- **`nn-admin feedback-report` (lot FB1).** New: an anonymous report the
+  user reads and shares by hand ([the feedback page](https://github.com/northnarrow/northnarrow-new/blob/main/docs/FEEDBACK.md)). `nn-admin status`
+  adds one invitation line at most once a week when its output is a
+  terminal; scripts, pipes, `--json` and `NO_COLOR` never see it.
+  `sudo nn-admin feedback-report --stop-asking` (the command the line
+  names, run as the line's reader ran `status`) switches it off,
+  `feedback_invite = off` in `/etc/xdg/nn-admin/nn-admin.conf` for a host
+  (outside `/etc/northnarrow`, where self-protection refuses a new file).
 - Nothing to configure.
 
 ## 11. What the stage's lab round measured
@@ -615,3 +623,80 @@ third party's.
   (it held the watchdog for good). The watchdog removes the agent's
   pidfile only while it names the agent that exited, and renews the arm
   while it waits for the agent it started.
+## 15. The integrity round's host signals and the agent's CPUs (lot 2.6)
+
+- **New signed findings of the integrity round** (`integrity_drift`, every
+  30 s ±20 %):
+  - `protected_path_moved` (High): a directory of the agent's — its own
+    (`/etc/northnarrow`, `/var/lib/northnarrow`, `/run/northnarrow`), its
+    binaries' and its units' — no longer resolves to the inode it had at
+    the agent's start. An ancestor renamed or exchanged moves the agent's
+    tree from under the paths its next start reads. A round inside a
+    trusted-installer window judges none; the first round after one takes
+    a new baseline.
+  - `storage_low` (less than 64 MiB or 1,024 inodes left) and
+    `storage_full` (less than 1 MiB or 16 inodes, High) for each file
+    system of the state, run and config directories; one that counts no
+    inodes (btrfs, a tmpfs without `nr_inodes`) is judged by its bytes. The agent keeps an 8 MiB reserve
+    file, `/var/lib/northnarrow/storage.reserve` (made only with room for
+    it), and removes it when that file system is full, so the row has room;
+    it is made again once there is room. The room is the agent's own: it
+    writes as root, so on ext2/3/4 the blocks the file system keeps for
+    root (5% by default) count, and a user who fills the file system
+    raises nothing; elsewhere (XFS, btrfs, ZFS, NFS) no block is kept for
+    root, and a full file system is one for the agent too. While the
+    reserve is not in place its 8 MiB count as used, so `storage_full`
+    holds until the file system has room beyond it (releasing it is no
+    room), and a refill after it cleared is signed at the next round:
+    `storage_full` is never held back by the drifts' ten-minute back-off,
+    nor are `file_max_low`, `nr_open_low` and `protected_path_moved`.
+  - `file_max_low` (High): `fs.file-max` below the file handles in use plus
+    a quarter (and never below 8,192): new files and sockets of a process
+    without `CAP_SYS_ADMIN`, the agent's, fail. `nr_open_low` (High):
+    `fs.nr_open` below the agent's own hard file limit, so its unit's next
+    start fails to set `LimitNOFILE=`.
+  - `kernel_older_than_last_boot` (High), once: this boot runs an older
+    kernel release than the last boot the agent ran in (recorded in
+    `/var/lib/northnarrow/last-boot-kernel`). Two releases of one flavour
+    are compared by all their numbers; of two flavours (Ubuntu's `-aws`,
+    `-azure` or `-oem` and `-generic`, whose ABI numbers are apart), by
+    their upstream version only, and the row names both flavours. A record
+    that cannot be read (a directory, a FIFO, a link, an oversized file) is
+    the same High as unverifiable, and the record is written again.
+  - `clock_jump`, once per step: the wall clock stepped by more than 2 s
+    against the boot clock between two rounds (a suspend moves both and is
+    no step).
+  - `cgroup_not_unified`: `/sys/fs/cgroup` is a hybrid or legacy tree.
+- **A row the round could not write is signed later**: a drift found while
+  the audit log could not be written (a read-only or full file system) is
+  signed by the next round that can, with `found_at` and `signed_late`,
+  even when it ended meanwhile (then its end is signed right after). A
+  one-shot event (`kernel_older_than_last_boot`, `clock_jump`, a cgroup
+  floor's restore) waits the same way: at most 64, and the events past
+  them are counted in one row of their kind once those are signed; a
+  refused shutdown marker's file is removed only once its row is signed. A
+  read-only state, run or config directory is also a line of `nn-admin
+  status` (`state_fs_read_only`) at once, while it holds.
+- **`kernel.ftrace_enabled`**: the round notes a 0 as its degradation
+  (`ftrace_enabled`) before it puts 1 back, whatever the manifest's 5 s
+  refresh saw.
+- **The CPUs**: the watchdog's CPUs are judged like the agent's (the
+  `watchdog_cpus` degradation while it may run on fewer than the agent
+  should); CPUs online at the agent's start taken offline, and their
+  return, are signed records (`cpus_offline`); a narrowed CPU affinity of
+  the agent's own threads that holds two rounds is widened back, signed
+  (`own_cpus_widened`; the CPU self-test's thread is never widened).
+- **COMBAT at the start**: a COMBAT entered before the ladder is armed
+  would engage the ladder once it is, if the posture is still COMBAT then;
+  a release or an end before that drops it. The window is latent: no path
+  reaches COMBAT before the ladder today. The copy-on-first-write guard
+  starts before the ladder.
+- **Memory**: the agent bounds glibc's malloc arenas to 4 in its code (the
+  unit cannot: `MALLOC_*` variables are refused at the start) and gives its
+  free heap back every 5 minutes.
+
+*For you:* the reserve uses 8 MiB of `/var/lib`'s file system; an
+uninstall without `--purge` leaves it with the state (remove it by hand).
+An NTP step of more than 2 s at boot is one `clock_jump` record. A host
+that lowers `fs.file-max` or `fs.nr_open` on purpose keeps the High while
+the value holds.

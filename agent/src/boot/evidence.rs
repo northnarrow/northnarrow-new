@@ -807,6 +807,9 @@ pub(crate) fn stores(
             Some(p) => p.clone(),
             None => std::sync::Arc::new(northnarrow_agent::chainlog::NoProtection),
         };
+    // Lot 2.6 (the lab): the integrity round's own files in the state
+    // directory (its kernel record, its storage reserve) made in this dance.
+    northnarrow_agent::self_integrity::set_state_protection(rotation_protection.clone());
     // Lab follow-up (lab PR 188): the stale chain's compatibility line, now
     // that the state directory's protection exists — a missing file is
     // created with the directory's `chattr +i` lifted for that moment (a

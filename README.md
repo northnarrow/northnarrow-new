@@ -90,7 +90,9 @@ Refreshed as work lands. Stages are in the [roadmap after the alpha](ROADMAP.md#
   - done: the installer window per process tree. Only the process tree that asked for it gets its powers; everyone else is refused and recorded. A window is opened for one command, the agent stops itself on a verified request instead of systemd's signals, and system code is frozen for outsiders while the window is open, without breaking a normal package upgrade;
   - done: `install.sh`, `uninstall.sh` and the package hooks use the window per process tree (`apt`, `dpkg`, `dnf` and `rpm` checked in the lab on Ubuntu 24.04 and AlmaLinux 9) ([#658](https://github.com/northnarrow/northnarrow-new/pull/658));
   - done along the way: a full check of a rotating evidence log can no longer say `OK` with rows missing ([#659](https://github.com/northnarrow/northnarrow-new/pull/659)); the TLS fingerprint is kept when the hello is read before its connect ([#656](https://github.com/northnarrow/northnarrow-new/pull/656)); the signing library is updated for RUSTSEC-2026-0620, which NorthNarrow's builds were not exposed to ([#660](https://github.com/northnarrow/northnarrow-new/pull/660));
-  - in progress: upgrades with no protection gap (the old protections stay in place until the new ones are attached and verified); then the watchdog, integrity and systemd lots and the stage's lab round.
+  - done: an upgrade by `install.sh` with no instant without the kernel protections: the old agent hands its protections to the new one, signed, and lets go only after the new one has proven itself; and the 16 kernel hooks that vanished for several seconds at every agent restart are now pinned ([#662](https://github.com/northnarrow/northnarrow-new/pull/662));
+  - done: a flood can no longer drown the signed refusal it hides ([#667](https://github.com/northnarrow/northnarrow-new/pull/667)); a benign-workload and fault-injection harness, whose first results say plainly: do not switch a host that matters to `enforcing` yet ([#671](https://github.com/northnarrow/northnarrow-new/pull/671));
+  - in progress: the same handover for `apt` and `dnf` upgrades; the watchdog, integrity and systemd lots (in review); then the stage's lab round.
 <!-- working-on:end -->
 
 ---
@@ -518,6 +520,11 @@ binaries and its eBPF object with the manifest, and refuses to start on a mismat
 ## Report what you find
 
 Tried it? **[Tell us how it went](https://github.com/northnarrow/northnarrow-new/discussions/645)**, even just "it works" or "it won't start". The rest of this section is for precise reports.
+
+- **An anonymous feedback report:** `sudo nn-admin feedback-report` writes a file of numbers, and
+  words from fixed lists, about how NorthNarrow behaves on your kind of system, with no personal
+  data; read it, then share it by hand if you wish ([`FEEDBACK.md`](docs/FEEDBACK.md)). Nothing is
+  ever sent automatically.
 
 - **A bug, a false positive or a detection gap:** open an issue with its template
   ([new issue](https://github.com/northnarrow/northnarrow-new/issues/new/choose)): *Bug report*,

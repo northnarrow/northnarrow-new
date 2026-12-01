@@ -26,8 +26,8 @@ use crate::pipeline::{HostStopping, SystemdSnapshot, systemd_watch};
 /// What [`machine`] built.
 pub(crate) struct Posture {
     /// The COMBAT ladder's slot the posture's hooks read, set by
-    /// [`ladder`].
-    pub(crate) ladder_slot: Arc<std::sync::OnceLock<Arc<northnarrow_agent::combat::CombatLadder>>>,
+    /// [`ladder`] (lot 2.6: a COMBAT entered before keeps its entry there).
+    pub(crate) ladder_slot: Arc<LadderSlot>,
     pub(crate) exempt: ExemptPids,
     /// The operator's mass-write carve-outs and (lot 283c) the daemons'
     /// data directories in tag order, for the file-open sensor.
@@ -61,10 +61,12 @@ pub(crate) fn machine(
     // + the audit log are available (further down). The posture combat
     // hooks reference it through this slot, so an admin-forced COMBAT
     // engages the same ladder as a detector-driven one. The slot is set
-    // before the event loop / admin socket start — always populated by
-    // the time any COMBAT transition can fire the hooks.
-    let ladder_slot: Arc<std::sync::OnceLock<Arc<northnarrow_agent::combat::CombatLadder>>> =
-        Arc::new(std::sync::OnceLock::new());
+    // before the event loop / admin socket start. Lot 2.6 (A8, the review
+    // of #582f): a COMBAT that fires the hooks before it is set (a trigger
+    // of a task the start spawned first) is no longer skipped — its entry
+    // waits in the slot and engages the ladder when it is set, and a
+    // release before that drops it ([`HookSlot`]).
+    let ladder_slot: Arc<LadderSlot> = Arc::new(HookSlot::new());
 
     // Reaching COMBAT now means "enter active-response mode", NOT
     // "isolate". This entry hook engages the graduated ladder at STAGE 1
@@ -81,7 +83,7 @@ pub(crate) fn machine(
     let engage_hook: CombatEntryHook = {
         let ladder_for_entry = Arc::clone(&ladder_slot);
         Arc::new(move |entry: &northnarrow_agent::posture::CombatEntry| {
-            if let Some(ladder) = ladder_for_entry.get() {
+            if let Some(ladder) = ladder_for_entry.get_or_keep(entry) {
                 ladder.engage(entry, Instant::now());
             }
         })
@@ -149,7 +151,7 @@ pub(crate) fn machine(
                 // decays), and a stale chain the boot teardown could not
                 // remove is lifted — the answer is the tables, not a flag.
                 if scope == ReleaseScope::Combat {
-                    if let Some(ladder) = ladder_for_release.get() {
+                    if let Some(ladder) = ladder_for_release.get_or_drop() {
                         ladder.stand_down_and_wait(Instant::now(), LADDER_RELEASE_WAIT);
                     }
                 }
@@ -237,7 +239,7 @@ pub(crate) fn machine(
         let release_hook: CombatReleaseHook = Arc::new(
             move |token: UnlockToken, scope: ReleaseScope| -> ReleaseResult {
                 if scope == ReleaseScope::Combat {
-                    if let Some(ladder) = ladder_for_release.get() {
+                    if let Some(ladder) = ladder_for_release.get_or_drop() {
                         ladder.stand_down(Instant::now());
                     }
                 }
@@ -400,15 +402,38 @@ pub(crate) fn ladder(
     audit_log: &AuditHandle,
     exempt: &ExemptPids,
     posture: &PostureMachine,
-    ladder_slot: &std::sync::OnceLock<Arc<northnarrow_agent::combat::CombatLadder>>,
+    ladder_slot: &LadderSlot,
     overlay_gate: &Arc<northnarrow_agent::config::overlay_auth::OverlayGate>,
     lineage: &AuthSessionTracker,
     reloader: &northnarrow_agent::systemd_reload::Reloader,
 ) -> Combat {
-    // R11c (lab PR 264): the copy-on-first-write guard the NEUTRALIZE hook
-    // tells, filled once the guard has booted below (before, the hook found
-    // no running guard, as it found none in the process-wide state).
-    let cow_slot: Arc<std::sync::OnceLock<northnarrow_agent::cow::CowGuard>> = Arc::default();
+    // Lab PR 222: copy on first write (EXPERIMENTAL). Off without a signed
+    // `cow-guard.local` that says `enabled = true`; started here, after the
+    // anti-tamper hooks (its journals are registered in their map) and the
+    // audit log (its degradations and restores are signed rows). Lot 2.6
+    // (A8, the review of #582f): booted before the ladder and handed to its
+    // NEUTRALIZE hook by value — the slot it was handed through was set
+    // after the ladder, and a NEUTRALIZE in between restored nothing.
+    let cow_guard = northnarrow_agent::cow::boot(
+        &overlay_gate.verified(
+            OverlayKind::CowGuard,
+            std::path::Path::new(northnarrow_agent::cow::config::COW_GUARD_LOCAL),
+        ),
+        lineage.clone(),
+        audit_log.clone(),
+        northnarrow_agent::anti_tamper::prepare_pin_root().map(|p| p.to_path_buf()),
+        detect_only,
+        journal.clone(),
+    );
+    match cow_guard.state() {
+        northnarrow_agent::cow::GuardState::Off => {
+            debug!("copy on first write: off (no signed cow-guard.local enabling it)")
+        }
+        northnarrow_agent::cow::GuardState::Failed(why) => {
+            warn!(why = %why, "copy on first write: configured but not running")
+        }
+        northnarrow_agent::cow::GuardState::Running(_) => {}
+    }
     // Build the ladder with the system actuator (real kill / quarantine /
     // per-PID egress / full isolation) + the signed-audit evidence sink,
     // then publish it to the slot the posture combat hooks read. Driven
@@ -451,18 +476,16 @@ pub(crate) fn ladder(
         // copy-on-first-write guard restore what it rewrote (a no-op
         // without the guard, or without copies of that tree's writes).
         .with_neutralize_hook({
-            let cow_slot = Arc::clone(&cow_slot);
+            let cow = cow_guard.clone();
             Box::new(move |refs| {
-                if let Some(cow) = cow_slot.get() {
-                    cow.on_ladder_neutralized(
-                        refs.iter()
-                            .map(|r| northnarrow_agent::cow::trust::ProcId {
-                                pid: r.pid(),
-                                start: r.start_ticks().unwrap_or(0),
-                            })
-                            .collect(),
-                    )
-                }
+                cow.on_ladder_neutralized(
+                    refs.iter()
+                        .map(|r| northnarrow_agent::cow::trust::ProcId {
+                            pid: r.pid(),
+                            start: r.start_ticks().unwrap_or(0),
+                        })
+                        .collect(),
+                )
             })
         })
         // Review of #482: its degradations signed (a worker that could not
@@ -507,39 +530,27 @@ pub(crate) fn ladder(
         exempt.clone(),
         cli.resolved_watchdog_exe(),
     );
-    if ladder_slot.set(Arc::clone(&ladder)).is_err() {
-        warn!("COMBAT ladder slot already set — unexpected double-init");
+    // The review of #668 (P3-7): the entry that waited engages the ladder
+    // only if the posture is still COMBAT — one that ended meanwhile (its
+    // decay hook was not armed yet) is dropped, never engaged late.
+    match ladder_slot.set(
+        Arc::clone(&ladder),
+        || posture.current_kind() == PostureKind::Combat,
+        |ladder, entry| ladder.engage(&entry, Instant::now()),
+    ) {
+        Set::Already => warn!("COMBAT ladder slot already set — unexpected double-init"),
+        Set::Drained => {
+            warn!("a COMBAT entered before the ladder was armed: its entry engages the ladder now")
+        }
+        Set::Stale => warn!(
+            "a COMBAT entered before the ladder was armed and ended before it: its entry is dropped"
+        ),
+        Set::Empty => {}
     }
     info!(
         "COMBAT graduated-response ladder armed (INVESTIGATE → NEUTRALIZE → ISOLATE; \
          isolation is last resort)"
     );
-
-    // Lab PR 222: copy on first write (EXPERIMENTAL). Off without a signed
-    // `cow-guard.local` that says `enabled = true`; started here, after the
-    // anti-tamper hooks (its journals are registered in their map) and the
-    // audit log (its degradations and restores are signed rows).
-    let cow_guard = northnarrow_agent::cow::boot(
-        &overlay_gate.verified(
-            OverlayKind::CowGuard,
-            std::path::Path::new(northnarrow_agent::cow::config::COW_GUARD_LOCAL),
-        ),
-        lineage.clone(),
-        audit_log.clone(),
-        northnarrow_agent::anti_tamper::prepare_pin_root().map(|p| p.to_path_buf()),
-        detect_only,
-        journal.clone(),
-    );
-    match cow_guard.state() {
-        northnarrow_agent::cow::GuardState::Off => {
-            debug!("copy on first write: off (no signed cow-guard.local enabling it)")
-        }
-        northnarrow_agent::cow::GuardState::Failed(why) => {
-            warn!(why = %why, "copy on first write: configured but not running")
-        }
-        northnarrow_agent::cow::GuardState::Running(_) => {}
-    }
-    let _ = cow_slot.set(cow_guard.clone());
     let host_stopping = HostStopping::default();
 
     // Fast heartbeat advancing the time-bound INVESTIGATE deadline. The
@@ -630,5 +641,193 @@ pub(crate) fn audit_combat_reconcile(
             path = LOG_PATH,
             "could not write COMBAT reconcile audit line (non-fatal)"
         );
+    }
+}
+
+/// The COMBAT ladder's slot ([`HookSlot`] on the ladder and the posture's
+/// entry).
+pub(crate) type LadderSlot =
+    HookSlot<Arc<northnarrow_agent::combat::CombatLadder>, northnarrow_agent::posture::CombatEntry>;
+
+/// What [`HookSlot::set`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Set {
+    /// Set; no entry was waiting.
+    Empty,
+    /// Set, and the entry that waited was handed to it.
+    Drained,
+    /// Set; an entry waited, no longer current: dropped, not handed.
+    Stale,
+    /// It was set already: left as it was.
+    Already,
+}
+
+/// Lot 2.6 (A8; the P3 of the review of #582f): a value the posture's hooks
+/// use, set later in the start (the COMBAT ladder needs the posture it is
+/// hooked into). A hook that fires before it is set used to find nothing
+/// and skip its action: the episode of a COMBAT entered then never opened.
+/// Now the entry waits here ([`Self::get_or_keep`], the latest one), a
+/// release before the set drops it ([`Self::get_or_drop`]), and the set
+/// hands the one that waited to the value under the same lock
+/// ([`Self::set`]): no entry is lost between a hook's read and the set, and
+/// none is handed twice.
+pub(crate) struct HookSlot<T, E> {
+    state: parking_lot::Mutex<(Option<T>, Option<E>)>,
+}
+
+impl<T: Clone, E: Clone> HookSlot<T, E> {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: parking_lot::Mutex::new((None, None)),
+        }
+    }
+
+    /// The value once set; until then `entry` waits for it (replacing one
+    /// that waited) and the answer is `None`.
+    pub(crate) fn get_or_keep(&self, entry: &E) -> Option<T> {
+        let mut s = self.state.lock();
+        match &s.0 {
+            Some(v) => Some(v.clone()),
+            None => {
+                s.1 = Some(entry.clone());
+                None
+            }
+        }
+    }
+
+    /// The value once set; until then the entry that waited is dropped (a
+    /// release before the set: nothing to stand down, nothing to engage
+    /// later) and the answer is `None`.
+    pub(crate) fn get_or_drop(&self) -> Option<T> {
+        let mut s = self.state.lock();
+        if s.0.is_none() {
+            s.1 = None;
+        }
+        s.0.clone()
+    }
+
+    /// Set the value — once — and hand it the entry that waited, if one
+    /// did and it is `still` current (`drain`, under the slot's lock: a
+    /// hook that fires meanwhile waits, then finds the value). The review
+    /// of #668 (P3-7): an entry no longer current (its COMBAT ended before
+    /// the set) is dropped.
+    pub(crate) fn set(
+        &self,
+        value: T,
+        still: impl FnOnce() -> bool,
+        drain: impl FnOnce(&T, E),
+    ) -> Set {
+        let mut s = self.state.lock();
+        if s.0.is_some() {
+            return Set::Already;
+        }
+        let waited = s.1.take();
+        s.0 = Some(value);
+        match waited {
+            Some(e) if still() => {
+                if let Some(v) = &s.0 {
+                    drain(v, e);
+                }
+                Set::Drained
+            }
+            Some(_) => Set::Stale,
+            None => Set::Empty,
+        }
+    }
+}
+
+#[cfg(test)]
+mod hook_slot_tests {
+    use super::{HookSlot, Set};
+
+    #[test]
+    fn a_combat_entered_before_the_ladder_is_set_engages_it_at_the_set() {
+        let slot: HookSlot<u32, &str> = HookSlot::new();
+        assert_eq!(slot.get_or_keep(&"first"), None);
+        assert_eq!(slot.get_or_keep(&"latest"), None);
+        let mut handed = Vec::new();
+        assert_eq!(
+            slot.set(7, || true, |v, e| handed.push((*v, e))),
+            Set::Drained
+        );
+        assert_eq!(handed, vec![(7, "latest")]);
+        // once set, the hooks find it and nothing waits any more
+        assert_eq!(slot.get_or_keep(&"after"), Some(7));
+        assert_eq!(
+            slot.set(8, || true, |_, _| panic!("handed twice")),
+            Set::Already
+        );
+        assert_eq!(slot.get_or_drop(), Some(7));
+    }
+
+    #[test]
+    fn a_release_before_the_ladder_is_set_drops_the_entry_that_waited() {
+        let slot: HookSlot<u32, &str> = HookSlot::new();
+        assert_eq!(slot.get_or_keep(&"entry"), None);
+        assert_eq!(slot.get_or_drop(), None);
+        assert_eq!(
+            slot.set(1, || true, |_, _| panic!("a released entry engaged")),
+            Set::Empty
+        );
+    }
+
+    /// The review of #668 (P3-7): an entry whose COMBAT ended before the
+    /// set (the posture no longer COMBAT) is dropped at the set, never
+    /// engaged late; the start's set asks the posture.
+    #[test]
+    fn an_entry_whose_combat_ended_before_the_set_is_dropped() {
+        let slot: HookSlot<u32, &str> = HookSlot::new();
+        assert_eq!(slot.get_or_keep(&"entry"), None);
+        assert_eq!(
+            slot.set(1, || false, |_, _| panic!("a stale entry engaged")),
+            Set::Stale
+        );
+        assert_eq!(slot.get_or_keep(&"after"), Some(1));
+        let code = include_str!("posture.rs");
+        let at = code.find("match ladder_slot.set(").unwrap();
+        assert!(
+            code[at..at + 200].contains("|| posture.current_kind() == PostureKind::Combat,"),
+            "{}",
+            &code[at..at + 200]
+        );
+    }
+
+    #[test]
+    fn a_slot_set_with_no_entry_hands_nothing() {
+        let slot: HookSlot<u32, &str> = HookSlot::new();
+        assert_eq!(
+            slot.set(3, || true, |_, _| panic!("nothing waited")),
+            Set::Empty
+        );
+        assert_eq!(slot.get_or_keep(&"x"), Some(3));
+    }
+
+    #[test]
+    fn an_entry_racing_the_set_is_engaged_exactly_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        for _ in 0..200 {
+            let slot: Arc<HookSlot<u32, u32>> = Arc::new(HookSlot::new());
+            let engaged = Arc::new(AtomicU32::new(0));
+            let hook = {
+                let slot = Arc::clone(&slot);
+                let engaged = Arc::clone(&engaged);
+                std::thread::spawn(move || {
+                    if slot.get_or_keep(&1).is_some() {
+                        engaged.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+            };
+            let at_set = Arc::clone(&engaged);
+            slot.set(
+                9,
+                || true,
+                |_, _| {
+                    at_set.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+            hook.join().unwrap();
+            assert_eq!(engaged.load(Ordering::SeqCst), 1);
+        }
     }
 }
