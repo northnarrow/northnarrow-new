@@ -370,7 +370,9 @@ fn every_agent_registration_takes_the_slice_s_oom_count() {
     assert_eq!(
         wd.matches("(agent_started, agent_oom_kills) = agent_life(")
             .count(),
-        4,
+        // three holds' ends and the respawn; lot 2.5: and the agent an
+        // upgrade's stand-down resumes with
+        5,
         "each registration after the first"
     );
     let v = &wd[wd

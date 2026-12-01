@@ -144,6 +144,10 @@ async fn main() -> ExitCode {
             // this watchdog registered at its start must not stay protected
             // for whoever reuses it (idempotent after the teardown).
             let _ = unregister_self_pid(&bpffs_root, std::process::id());
+            // The review of #669 (P3-5): and the arm it declared (idempotent
+            // after the teardown) — no arm of a gone watchdog lasts into its
+            // successor's start
+            let _ = northnarrow_watchdog::arm::withdraw(&bpffs_root);
             // Lab PR 216: a status of its own, and a record the agent signs
             // — systemd restarts the watchdog (`Restart=always`).
             error!(
@@ -343,6 +347,25 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
             &hold_record_path(&cli.shutdown_marker),
             agent_pid,
         );
+        // Lot 2.5 (A2, R9-1): from now on the agent's vacated role is taken
+        // only while this watchdog arms it (its starts, its holds, an
+        // upgrade's stand-down); a failure is a signed degradation and
+        // leaves the successor's own test as before.
+        match northnarrow_watchdog::arm::declare(&cli.bpffs_root) {
+            Ok(()) => info!(
+                target: "watchdog.arm",
+                "the agent's vacated role is taken only while this watchdog arms it"
+            ),
+            Err(e) => {
+                warn!(target: "watchdog.arm", error = %e, "the arm of the agent's role not declared");
+                pin_handle_failed(
+                    &hold_record_path(&cli.shutdown_marker),
+                    agent_pid,
+                    "arm_agent_role",
+                    &e,
+                );
+            }
+        }
     }
 
     sd_notify_ready()
@@ -609,6 +632,19 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
                 };
                 // lot 357 (re-check 3 of #563, R3-2): bounded, off this thread
                 let verdict = check_shutdown_marker_bounded(&check);
+                // Lot 2.5: a window's stand-down follows the window's
+                // generation, as the kernel holds it at the exit
+                let verdict = match &verdict {
+                    ShutdownVerdict::Authorised(h) if h.stand_down.is_some() => {
+                        northnarrow_watchdog::follow_window(
+                            verdict,
+                            northnarrow_watchdog::arm::tree_window(&cli.bpffs_root).ok(),
+                            &cli.shutdown_marker,
+                            agent_pid,
+                        )
+                    }
+                    _ => verdict,
+                };
                 // Lot 374: the vacancy, signed by the surviving role, with
                 // its cause as the wait or systemd records it and what the
                 // shutdown marker said — after the evict, which the wait on
@@ -631,22 +667,59 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
                     // the review of #582 (F2 d): what the host would give a
                     // successor, as the vacancy begins
                     let (host, adopted, _) = judge_host(&cli.bpffs_root).await;
+                    let kind =
+                        northnarrow_watchdog::witness::vacancy_kind(&verdict, in_window, clean);
                     w.record_or_log(
-                        northnarrow_watchdog::witness::vacancy_kind(&verdict, in_window, clean),
+                        kind,
                         &format!(
-                            "{}; {}",
+                            "{}; {}{}",
                             northnarrow_watchdog::witness::vacancy_detail(
                                 agent_pid, &cause, &verdict, in_window,
                             ),
-                            host.detail
+                            host.detail,
+                            // lot 2.5: a release names its
+                            // boot, which no clock step moves
+                            northnarrow_watchdog::witness::release_boot(kind)
                         ),
                     );
                     record_adopted(w, adopted);
                 }
                 match verdict {
-                    ShutdownVerdict::Authorised => {
+                    // Lot 2.5: an upgrade's stand-down — the agent alone; the
+                    // watchdog keeps watching for the agent the window starts,
+                    // within the span the grant signed and the window's life
+                    ShutdownVerdict::Authorised(h) if h.keeps_watching() => {
+                        match stand_down(
+                            &cli,
+                            &backend,
+                            h,
+                            agent_pid,
+                            (&mut sigint, &mut sigterm),
+                            &agent_bin,
+                            &mut witness,
+                        )
+                        .await
+                        {
+                            StandDownEnd::Resumed(pid, fd) => {
+                                agent_pid = pid;
+                                agent_pidfd = fd;
+                                (agent_started, agent_oom_kills) = agent_life(pid);
+                                new_generation(&current_agent, &mut stuck_rx, pid);
+                                backoff = RestartBackoff::new();
+                                continue 'restart_loop;
+                            }
+                            // no agent back: the watchdog's own start, below
+                            StandDownEnd::Ended => {}
+                            StandDownEnd::Shutdown(name) => {
+                                stop_signal = Some(name);
+                                break 'restart_loop;
+                            }
+                        }
+                    }
+                    ShutdownVerdict::Authorised(h) => {
                         info!(
                             target: "watchdog.shutdown_marker",
+                            stop = %h.describe(),
                             "admin-authorised shutdown observed — watchdog standing down (no respawn)"
                         );
                         break 'restart_loop;
@@ -792,8 +865,9 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
 
                 // Best-effort: remove the dead agent's pidfile
                 // BEFORE respawn so the wait for the new agent
-                // doesn't immediately read the dead PID.
-                let _ = std::fs::remove_file(&cli.agent_pidfile);
+                // doesn't immediately read the dead PID (the review of
+                // #669, P3-6: a new agent's is kept).
+                northnarrow_watchdog::remove_exited_agent_pidfile(&cli.agent_pidfile, agent_pid);
 
                 // External audit WDG-009: a stop request is honoured while
                 // the respawn runs (the start job, then up to 30 s for the
@@ -927,22 +1001,20 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
 
     // Lab PR 216: the same teardown after a failure as after a stop — the
     // next watchdog (systemd restarts this one) registers itself again.
-    // Best-effort pidfile cleanup. Crash paths deliberately leave
-    // the file STALE; readers must re-confirm via /proc/<pid>.
-    if cli.pidfile.exists() {
-        if let Err(e) = std::fs::remove_file(&cli.pidfile) {
-            warn!(
-                error = %e,
-                path = %cli.pidfile.display(),
-                "pidfile cleanup failed on shutdown (left stale)"
-            );
-        }
-    }
+    // Lot 2.5: only a stop it was told to make removes its
+    // pidfile; a failure leaves it stale, as a crash does, so that the
+    // agent reads the watchdog gone, never "stopped by its own stop".
+    northnarrow_watchdog::teardown_pidfile(&cli.pidfile, failure.is_some());
 
     // Abort the ping task so it doesn't outlive the main loop
     // (cleaner shutdown for journald logs).
     ping_handle.abort();
 
+    // Lot 2.5 (A2, R9-1): no arm and no declaration once this watchdog is
+    // gone (the successor's own test decides, as before)
+    if let Err(e) = northnarrow_watchdog::arm::withdraw(&cli.bpffs_root) {
+        warn!(target: "watchdog.arm", error = %e, "the arm of the agent's role not withdrawn");
+    }
     if let Err(e) = unregister_self_pid(&cli.bpffs_root, own_pid) {
         debug!(target: "watchdog", error = %e, "own PID not evicted from PROTECTED_PIDS (no pin?)");
     }
@@ -978,8 +1050,10 @@ fn unrequested_stop(
     };
     let sender = stop_signal::last(signo);
     let at = sender.map_or_else(antitamper_bpf::monotonic_ns, |s| s.at_ns);
+    // lot 2.5: PID 1's own stop job while systemd stops is
+    // the host's shutdown too (a kernel that refuses no stop signal)
     let stop = stop_signal::judge(
-        stop_signal::host_shutdown(),
+        stop_signal::host_shutdown_for(sender, stop_signal::system_state_now),
         stop_signal::window_in_force(bpffs_root, at),
     );
     let what = sender.map_or_else(
@@ -1241,16 +1315,23 @@ async fn respawn_cycle(
     // handle dropped (death is observed via the new pidfd, never
     // waitpid — Child::drop is a no-op on Unix). Either way readiness
     // is the pidfile below, written after every LSM hook is attached.
-    // External audit WDG-009: off the runtime's only thread.
-    respawn_agent_off_runtime(backend)
-        .await
-        .context("starting the agent")?;
+    // Lot 2.5 (A2, R9-1): the role armed for this start only — after the
+    // gate's judgement, disarmed once the new agent is found, its start
+    // failed, or a stop signal ended the wait (the guard's drop).
+    let armed = northnarrow_watchdog::arm::arm_for_start(bpffs_root, hold_path, old_pid);
+    // The review of #669 (P3-5): renewed while the start and the wait for
+    // its agent run (a start job and a bootstrap past the arm's 30 s on a
+    // loaded host were refused the role: a false "tamper suspected" hold)
+    let started = async {
+        // External audit WDG-009: off the runtime's only thread.
+        respawn_agent_off_runtime(backend)
+            .await
+            .context("starting the agent")?;
 
-    // External audit WDG-003: the new agent is verified before it is
-    // protected or watched. External audit DEP-004: a queued start job
-    // proves nothing — the unit may fail its bpffs pre-flight, be skipped or
-    // be stopped before it runs; the missing pidfile is what says so.
-    let (new_pid, new_fd) =
+        // External audit WDG-003: the new agent is verified before it is
+        // protected or watched. External audit DEP-004: a queued start job
+        // proves nothing — the unit may fail its bpffs pre-flight, be skipped
+        // or be stopped before it runs; the missing pidfile is what says so.
         open_agent_pidfd_with_retry(pidfile, NEW_AGENT_PIDFILE_DEADLINE, agent_bin)
             .await
             .with_context(|| match backend {
@@ -1262,7 +1343,12 @@ async fn respawn_cycle(
                     "agent spawned, but no verified pidfile within {} s",
                     NEW_AGENT_PIDFILE_DEADLINE.as_secs()
                 ),
-            })?;
+            })
+    };
+    let (new_pid, new_fd) = tokio::select! {
+        r = started => r?,
+        never = northnarrow_watchdog::arm::keep_armed(armed.as_ref()) => match never {},
+    };
 
     // Lot 374: who took the role — where it was started and what it
     // shows. Only the restart of the agent's unit with nothing foreign in it
@@ -1317,6 +1403,173 @@ async fn respawn_cycle(
     }
 
     Ok((new_pid, new_fd, judged))
+}
+
+/// Lot 2.5: how an upgrade's stand-down ended.
+enum StandDownEnd {
+    /// The agent the window started took the role: supervised.
+    Resumed(u32, OwnedFd),
+    /// None came back: the watchdog starts the agent itself.
+    Ended,
+    /// A stop signal meanwhile.
+    Shutdown(&'static str),
+}
+
+/// Lot 2.5: how often a stand-down looks for the agent and the window.
+const STAND_DOWN_POLL: Duration = Duration::from_secs(1);
+
+/// Lot 2.5 (the stand-down semantics of an upgrade, lot 2.4a's flow): the
+/// agent stood down alone under the window's signed grant (`honoured`), the
+/// watchdog watching. Its vacancy row (written before) names the verb, the
+/// window's generation and the end of the span the grant signed. Meanwhile
+/// the agent's role stays armed for the start the window makes. It ends:
+/// - with a verified agent at the pidfile — the window's start — judged and
+///   signed as the successor of the stand-down ([`StandDownEnd::Resumed`]);
+/// - when the span the grant signed ends, or the kernel no longer holds the
+///   window it named ([`northnarrow_watchdog::arm::watch`]): signed
+///   (`role_stand_down_ended`), and the watchdog starts the agent again
+///   itself ([`StandDownEnd::Ended`]) — unless the window's start is under
+///   way, whose agent it then waits for;
+/// - at a stop signal.
+async fn stand_down(
+    cli: &Cli,
+    backend: &RespawnBackend,
+    honoured: northnarrow_watchdog::Honoured,
+    old_pid: u32,
+    (sigint, sigterm): (&mut Signal, &mut Signal),
+    agent_bin: &std::path::Path,
+    witness: &mut Option<northnarrow_watchdog::witness::Witness>,
+) -> StandDownEnd {
+    use northnarrow_watchdog::arm;
+    let Some(sd) = honoured.stand_down else {
+        return StandDownEnd::Ended;
+    };
+    let holds = hold_record_path(&cli.shutdown_marker);
+    // the dead agent's pidfile would read as live once its pid is reused;
+    // the review of #669 (P3-6): one the window's agent wrote already is
+    // kept
+    northnarrow_watchdog::remove_exited_agent_pidfile(&cli.agent_pidfile, old_pid);
+    let started = Instant::now();
+    sd_notify_status(&format!(
+        "the agent stood down for the window (generation {}): watching for the agent it starts",
+        sd.generation
+    ));
+    info!(
+        target: "watchdog.stand_down",
+        old_pid,
+        generation = sd.generation,
+        signed_until = honoured.signed_until,
+        "the agent stood down for the window's upgrade — watching for the agent the window starts"
+    );
+    let armed = arm::arm_for_start(&cli.bpffs_root, &holds, old_pid);
+    let mut poll = tokio::time::interval(STAND_DOWN_POLL);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut renew = tokio::time::interval(arm::ARM_REFRESH);
+    renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    renew.tick().await;
+    let looked: std::result::Result<(u32, OwnedFd), &'static str> = loop {
+        tokio::select! {
+            _ = sigint.recv() => return StandDownEnd::Shutdown("SIGINT"),
+            _ = sigterm.recv() => return StandDownEnd::Shutdown("SIGTERM"),
+            _ = renew.tick() => {
+                if let Some(Err(e)) = armed.as_ref().map(arm::Armed::renew) {
+                    warn!(target: "watchdog.arm", error = %e, "the agent's role not armed again");
+                }
+            }
+            _ = poll.tick() => {
+                if let Ok((pid, fd)) = northnarrow_watchdog::open_verified_agent(&cli.agent_pidfile, agent_bin) {
+                    if pid != old_pid {
+                        break Ok((pid, fd));
+                    }
+                }
+                let window = arm::tree_window(&cli.bpffs_root).ok();
+                if let arm::Watch::Ended(why) =
+                    arm::watch(sd.generation, honoured.signed_until, unix_now(), window)
+                {
+                    break Err(why);
+                }
+            }
+        }
+    };
+    // the window's start under way when the stand-down ends: its agent
+    let looked = match looked {
+        Ok(found) => Ok(found),
+        Err(why) => {
+            let role =
+                antitamper_bpf::role_slot(&cli.bpffs_root, antitamper_bpf::ROLE_SLOT_AGENT).ok();
+            let unit = match backend {
+                RespawnBackend::SystemdUnit { unit } => {
+                    let unit = unit.clone();
+                    tokio::time::timeout(
+                        UNIT_STATE_TIMEOUT,
+                        off_runtime(move || systemctl_unit_state(&unit)),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                }
+                RespawnBackend::ForkExec { .. } => None,
+            };
+            if northnarrow_watchdog::start_under_way(role, unit.as_deref()) {
+                tokio::select! {
+                    r = open_agent_pidfd_with_retry(&cli.agent_pidfile, NEW_AGENT_PIDFILE_DEADLINE, agent_bin) => r.map_err(|_| why),
+                    _ = sigint.recv() => return StandDownEnd::Shutdown("SIGINT"),
+                    _ = sigterm.recv() => return StandDownEnd::Shutdown("SIGTERM"),
+                }
+            } else {
+                Err(why)
+            }
+        }
+    };
+    drop(armed);
+    let held_for = started.elapsed().as_secs();
+    let what = format!(
+        "the window's stand-down of the agent (`{}`, the window's generation {}, {held_for} s)",
+        sd.verb.as_str(),
+        sd.generation
+    );
+    match looked {
+        Ok((pid, fd)) => {
+            let judged = judge_successor(old_pid, pid);
+            if let Some(w) = witness.as_mut() {
+                w.record_or_log(
+                    northnarrow_watchdog::witness::successor_kind(judged.given, judged.confirmed),
+                    &format!("after {what}: {}", judged.detail),
+                );
+            }
+            adopt_in_window(cli, witness).await;
+            if !judged.given {
+                warn!(
+                    target: "watchdog.tamper",
+                    pid,
+                    detail = %judged.detail,
+                    "the agent after the stand-down is not its unit's clean restart — the kernel \
+                     gave it the role; the watchdog does not re-register it"
+                );
+            } else if !pidfd_exited(&fd) {
+                if let Err(e) = reinsert_new_agent_pid(&cli.bpffs_root, pid) {
+                    warn!(target: "watchdog", error = %e, pid, "PROTECTED_PIDS reinsert after the stand-down failed");
+                    pin_handle_failed(&holds, pid, "reinsert_new_agent_pid", &e);
+                }
+            }
+            sd_notify_status(&format!("supervising agent pid {pid}"));
+            info!(target: "watchdog.stand_down", pid, held_for_secs = held_for, "the agent is back after the stand-down — supervision resumed");
+            StandDownEnd::Resumed(pid, fd)
+        }
+        Err(why) => {
+            warn!(target: "watchdog.stand_down", why, held_for_secs = held_for, "the stand-down ended with no agent back — the watchdog starts it");
+            if let Some(w) = witness.as_mut() {
+                w.record_or_log(
+                    nn_proto::witness::KIND_STAND_DOWN_ENDED,
+                    &format!(
+                        "{what} ended with no agent back (pid {old_pid} the last): {why}; the \
+                         watchdog starts the agent again"
+                    ),
+                );
+            }
+            StandDownEnd::Ended
+        }
+    }
 }
 
 /// Lot 374: what the watchdog found of the agent's successor.
@@ -1668,8 +1921,13 @@ async fn hold(
     witness: &mut Option<northnarrow_watchdog::witness::Witness>,
 ) -> std::result::Result<(u32, OwnedFd), &'static str> {
     let why = held.why;
-    // Once the dead agent's PID is reused its pidfile would read as live.
-    let _ = std::fs::remove_file(&cli.agent_pidfile);
+    // The review of #669 (P2-2): the respawn gate's refusal this hold
+    // stands on (its own, or its last retry's), while it stands
+    let mut refused =
+        (why == nn_proto::watchdog_hold::REASON_RESPAWN_HELD).then(|| held.detail.clone());
+    // Once the dead agent's PID is reused its pidfile would read as live
+    // (the review of #669, P3-6: a new agent's is kept).
+    northnarrow_watchdog::remove_exited_agent_pidfile(&cli.agent_pidfile, held.agent_pid);
     sd_notify_status(&hold_status_line(why, Duration::ZERO, retry.next_wait()));
     let unit_state = match backend {
         RespawnBackend::SystemdUnit { unit } => {
@@ -1725,10 +1983,15 @@ async fn hold(
             _ = sigterm.recv() => "SIGTERM",
         }
     };
+    // Lot 2.5 (A2, R9-1): an operator's start ends a hold, and its own
+    // retries start the agent: the role stays armed while it holds
+    let armed = northnarrow_watchdog::arm::arm_for_start(&cli.bpffs_root, &path, held.agent_pid);
     let outcome = tokio::select! {
         out = hold_until_agent_returns(&cli.agent_pidfile, HOLD_POLL, shutdown, agent_bin) => out,
-        never = hold_supervision(why, backend, &path, held.agent_pid, started, &mut *retry, &cli.bpffs_root) => match never {},
+        never = hold_supervision(why, backend, &path, held.agent_pid, started, (&mut *retry, &mut refused), &cli.bpffs_root) => match never {},
+        never = northnarrow_watchdog::arm::keep_armed(armed.as_ref()) => match never {},
     };
+    drop(armed);
     match outcome {
         HoldOutcome::Resumed { pid, pidfd } => {
             // Pings failed while no agent ran: those stuck signals are stale.
@@ -1738,11 +2001,18 @@ async fn hold(
             // clean restart.
             let judged = judge_successor(held.agent_pid, pid);
             let (given, successor) = (judged.given, judged.detail.clone());
+            // The review of #669 (P2-2): the hold armed the role while the
+            // gate refused the host — a start outside a window then took it
+            // unjudged (High; not refused: an operator's start ends a hold)
+            let in_window = antitamper_bpf::window_open(&cli.bpffs_root).unwrap_or(false);
+            let (kind, detail) = northnarrow_watchdog::witness::hold_successor_row(
+                refused.as_deref(),
+                in_window,
+                (judged.given, judged.confirmed),
+                &successor,
+            );
             if let Some(w) = witness.as_mut() {
-                w.record_or_log(
-                    northnarrow_watchdog::witness::successor_kind(judged.given, judged.confirmed),
-                    &successor,
-                );
+                w.record_or_log(kind, &detail);
             }
             // The re-check of #582 (N2): an operator's start inside a signed
             // window ends the hold with the host as the operator left it as
@@ -1811,7 +2081,7 @@ async fn hold_supervision(
     holds: &std::path::Path,
     agent_pid: u32,
     started: Instant,
-    retry: &mut HoldRetry,
+    (retry, refused): (&mut HoldRetry, &mut Option<String>),
     bpffs_root: &std::path::Path,
 ) -> std::convert::Infallible {
     let mut tick = ping_ticker(HOLD_STATUS_EVERY);
@@ -1863,6 +2133,9 @@ async fn hold_supervision(
                     found,
                 }
             });
+            // the review of #669 (P2-2): the gate's refusal the hold
+            // stands on, as this retry judged it
+            refused.clone_from(&host.hold);
             if let Some(why) = host.hold {
                 error!(target: "watchdog.tamper", attempt, why = %why, "hold retry skipped: the host changed during the vacancy");
                 let skipped = nn_proto::watchdog_hold::HoldRecord {

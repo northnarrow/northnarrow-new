@@ -562,6 +562,10 @@ fn benign_states_are_advisories_not_degradations() {
         // operator attached (each signed High, no sensor degraded)
         "role_preloaded_library",
         "cgroup_bpf_foreign",
+        // lot 2.6: an evidence file system near full (a full one is a
+        // degradation), a hybrid or legacy cgroup tree (a host's layout)
+        "storage_low",
+        "cgroup_not_unified",
     ];
     for k in advisories {
         assert_eq!(hold_of(k, "detected"), Hold::Advisory, "{k}");

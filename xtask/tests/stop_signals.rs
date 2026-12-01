@@ -44,6 +44,22 @@ fn the_agent_s_stop_signals_are_judged() {
         assert_eq!(w.matches(clean).count(), 1, "{clean} named elsewhere:\n{w}");
     }
     assert_eq!(w.matches(".recv() => {").count(), 3, "{w}");
+    // Lot 2.5: the SIGTERM arm's one clean stop outside the
+    // judgement is the host's shutdown, read once, exactly (a mutant
+    // `if true || …` made every SIGTERM a clean stop, and no test saw it)
+    assert_eq!(
+        w.matches("if pid1_is_systemd_shutdown() {").count(),
+        1,
+        "the SIGTERM arm's shutdown test:\n{w}"
+    );
+    assert_eq!(w.matches("pid1_is_systemd_shutdown()").count(), 1, "{w}");
+    assert_eq!(w.matches("return \"system_shutdown\";").count(), 1, "{w}");
+    let arm = &w[w.find("if pid1_is_systemd_shutdown() {").unwrap()..];
+    assert!(
+        arm.find("return \"system_shutdown\";").unwrap()
+            < arm.find("return signal_stop(libc::SIGTERM").unwrap(),
+        "the shutdown's clean stop is the arm's only other way out:\n{arm}"
+    );
     let s = body(&r, "signal_stop");
     for needle in [
         "let stop = stop_signal::judge(stop_signal::host_shutdown(), in_window);",
@@ -101,9 +117,10 @@ fn the_watchdog_s_stop_signals_are_judged() {
             );
         }
     }
-    // the loop's select, the respawn's two arms, the backoff, three holds
-    assert_eq!(judged, 7);
-    assert_eq!(run.matches("stop_signal = Some(").count(), 7);
+    // the loop's select, the respawn's two arms, the backoff, three holds,
+    // and (lot 2.5) an upgrade's stand-down
+    assert_eq!(judged, 8);
+    assert_eq!(run.matches("stop_signal = Some(").count(), 8);
     let after = &run[run.rfind("break 'restart_loop").unwrap()..];
     let judge = after
         .find("failure = unrequested_stop(&cli.bpffs_root, name, agent_pid);")
@@ -115,10 +132,25 @@ fn the_watchdog_s_stop_signals_are_judged() {
     let h = body(&m, "hold");
     assert!(h.contains("HoldOutcome::Shutdown(name) => {"), "{h}");
     assert!(h.contains("Err(name)"), "{h}");
+    // lot 2.5: an upgrade's stand-down ends at a stop signal, judged
+    let sd = body(&m, "stand_down");
+    assert_eq!(
+        sd.matches("return StandDownEnd::Shutdown(\"SIGTERM\")")
+            .count(),
+        2,
+        "{sd}"
+    );
+    assert_eq!(
+        sd.matches("return StandDownEnd::Shutdown(\"SIGINT\")")
+            .count(),
+        2,
+        "{sd}"
+    );
+    assert!(run.contains("StandDownEnd::Shutdown(name) => {"), "{run}");
     let u = body(&m, "unrequested_stop");
     for needle in [
         "let stop = stop_signal::judge(",
-        "stop_signal::host_shutdown(),",
+        "stop_signal::host_shutdown_for(sender, stop_signal::system_state_now),",
         "stop_signal::window_in_force(bpffs_root, at),",
         "if stop.requested() {",
         "return None;",

@@ -70,6 +70,36 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   by their own inodes. A leftover `-handover` never blocks a start (a High
   `upgrade_handover_leftover`). Package upgrades and upgrades from a
   release before this one keep their gap (KNOWN_LIMITATIONS).
+- Lot 2.5: the watchdog arms the agent's vacated role. While it
+  supervises, the kernel gives that role only to a start the watchdog
+  arms: its own restarts, an operator's start during a hold, and the
+  agent a window's upgrade starts; a watchdog that cannot write the arm
+  signs it. The shutdown marker carries a window's stand-down (`stop`,
+  `upgrade`) and the window's generation: the watchdog follows the
+  generation the kernel holds, and for `upgrade` keeps watching until the
+  agent the window starts takes the role, or the span the grant signed
+  ends or the kernel closes the window, then starts the agent itself
+  (`role_stand_down_ended`). The connect to systemd's private socket is
+  bounded. PID 1 is `systemd-shutdown` by its name and its executable;
+  on a degraded host PID 1's stop job while systemd stops is the
+  shutdown for the watchdog. A watchdog's failure leaves its pidfile. The
+  stop deadline's note after a freeze is signed; the wait for a
+  certification spans the agent's lives; the witness chain survives a
+  refused rotation or rename, bounds its cut copies and names the boot of
+  a release; a row appended while the previous one's slow sync still runs
+  waits for it instead of being lost (the root cause of a flaky test).
+  The review's fix round (#669): a start in a hold the respawn gate made,
+  outside a signed window, is signed `role_taken_by_another_start` (High;
+  the hold still arms, so that the operator's start ends it); the hold's
+  arm is renewed by a shared helper, tested on a paused clock, and a
+  failed renewal is signed (`arm_agent_role_renewal`); the respawn renews
+  the arm while it waits for its agent; a failure `run` returns and a
+  panic withdraw the arm; the agent's pidfile is removed only while it
+  names the agent that exited; `sd_notify` waits at most 250 ms for room
+  in PID 1's queue; a chain whose rotation is refused stops at 1 MiB with
+  a last row (`witness_chain_full`); appends to a path that does not
+  answer share one wait. A controlled restart in a script's window is
+  still `role_vacated` (High) until lot 2.4c (KNOWN_LIMITATIONS).
 - Lot 2.4a: `install.sh`, `uninstall.sh` and the package hooks use the
   trusted-installer window per process tree, never the host-wide one,
   when the installed `nn-admin` knows it: the package hooks ask
@@ -135,6 +165,42 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   KNOWN_LIMITATIONS.md: COMBAT's network isolation covers the host's
   network namespace only, and a process held by the exec quarantine can be
   resumed by its own session before the verdict.
+
+- Lot 2.6: the integrity round signs what the host does to the agent
+  without touching it. A directory of the agent's (its own, its binaries',
+  its units') that no longer resolves to the inode it had at the start
+  (an ancestor renamed or exchanged) is `protected_path_moved` (High); a
+  state, run or config file system near full is `storage_low`, one full
+  (of bytes or of inodes) `storage_full` (High), signed after the agent releases an 8 MiB reserve
+  it keeps in `/var/lib/northnarrow/storage.reserve` — judged on the agent's
+  own room (on ext2/3/4 the blocks kept for root count: a user who fills
+  the file system raises nothing), the released reserve counted as used
+  until it is made again, and a refill signed at the next round (never
+  held back, like the lot's other degradations); `fs.file-max` below
+  the handles in use is `file_max_low` and `fs.nr_open` below the agent's
+  own file limit `nr_open_low` (both High); a boot on an older kernel than
+  the last one (its numbers before the first letter: an Enterprise Linux
+  z-stream counts; of another flavour, such as Ubuntu's `-aws` and
+  `-generic`, its upstream version only) is `kernel_older_than_last_boot`
+  (High; also, as unverifiable, when the last boot's record cannot be
+  read), a step of the wall
+  clock past 2 s against the boot clock `clock_jump`, a hybrid or legacy
+  cgroup tree `cgroup_not_unified`. A drift whose row could not be written
+  (a read-only or full file system) is signed by the next round that can,
+  with when it was found (`found_at`, `signed_late`), even when it ended
+  meanwhile, and so is a one-shot event (an older kernel, a clock step, a
+  cgroup floor's restore: at most 64 wait, the rest counted in a signed
+  row; a refused shutdown marker's file is removed only once signed); a read-only state directory is also a line of `nn-admin
+  status` at once. The round notes `kernel.ftrace_enabled` = 0 as its
+  degradation before it puts the value back. The CPU watch also judges the
+  watchdog's CPUs (the `watchdog_cpus` degradation), signs CPUs taken
+  offline and back (`cpus_offline`), and widens the agent's own threads
+  back when a narrowed affinity holds two rounds (`own_cpus_widened`). A
+  COMBAT entered before the ladder is armed would engage it once armed, if
+  the posture is still COMBAT then (a latent window: no path reaches
+  COMBAT before the ladder today), and the copy-on-first-write guard is started before the
+  ladder, so a NEUTRALIZE always reaches it. The agent bounds glibc's
+  malloc arenas to 4 and gives its free heap back every 5 minutes.
 
 #### Fixed
 - Lot 2.4b: **about twenty of the agent's BPF-LSM links were not pinned

@@ -1273,6 +1273,7 @@ name = "northnarrow-watchdog"
 version = "0.1.1-alpha"
 dependencies = [
  "anyhow",
+ "aya",
  "clap",
  "ed25519-dalek",
  "hex",
@@ -1280,6 +1281,7 @@ dependencies = [
  "nn-model",
  "nn-proto",
  "northnarrow-antitamper-bpf",
+ "northnarrow-common",
  "serde_json",
  "tempfile",
  "tokio",
