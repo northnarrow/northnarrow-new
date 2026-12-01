@@ -252,6 +252,58 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   ladder, so a NEUTRALIZE always reaches it. The agent bounds glibc's
   malloc arenas to 4 and gives its free heap back every 5 minutes.
 
+- Lot 2.7: the loader's and the manager's files judged for our units.
+  - A bare name in `/etc/ld.so.preload` is looked up as the loader looks it
+    up: in `ld.so.cache`, then in the default directories, and in every
+    directory `ld.so.conf`/`ld.so.conf.d` names (what the next `ldconfig`
+    makes loadable). `nn-admin host-check` and the watchdog's respawn gate
+    share the rule: a library made loadable through the cache now holds the
+    respawn and fails the host check.
+  - The preload judges ask nothing of a file system that may not answer
+    (FUSE, a network or automounted one): every path is walked one name at
+    a time; a name reaching one is not judged (`Unjudged`), never waited on.
+  - The agent compares, at its start and every minute, what its next start
+    would load with what it runs: a library replaced at its path, the cache
+    resolving a release library to another file (the `glibc-hwcaps`
+    entry of the highest x86-64 level the CPU has, as the loader takes it),
+    an `ld.so.conf.d` directory holding a 64-bit library of such a name.
+    Each is the
+    `loader_next_start` degradation while it holds. A record only: no start
+    is stopped for it.
+  - The review of #666: every read of these judges — the preload list, the
+    cache, `ld.so.conf` and the directories its `include`s list, PID 1's
+    `system.conf.d`, the drop-ins and the paths their conditions name — goes
+    through the judged walk: a FUSE daemon that never answers on an
+    `include`'s directory no longer holds the agent's start before READY
+    (a ratchet forbids the plain reads there); what is not asked is a
+    record that it was not judged. A `..` is taken after the links before
+    it; the cache's header is found where glibc finds it, and a cache the
+    judge cannot read is not judged, never "no cache"; the `glibc-hwcaps`
+    subdirectories of the default and configured directories are searched;
+    the interpreter's `PT_INTERP` link is compared; a preload list is split
+    byte for byte as glibc splits it, and a `$ORIGIN` name is not judged. A
+    package transaction no longer silences the comparison until the agent
+    restarts: a file replaced after the last transaction is recorded, and a
+    line once raised stays until its difference ends.
+  - The re-check of #666: the judge of our own units' drop-in directories
+    (the integrity round, a trusted-installer window's close, the
+    installer's `--own-dropins` check) lists, inspects and reads them through
+    the same judged walk. A directory or a drop-in of ours on a file system
+    the judge does not ask is recorded `unverifiable` (`own_dropin_not_moved`;
+    `cannot judge <path>` in the installer's check, which exits 3), never
+    waited on and never moved; a drop-in of ours larger than 1 MiB cannot be
+    judged whole and is harmful, as one that cannot be read.
+  - PID 1's `system.conf` and `system.conf.d` are judged like a type-wide
+    drop-in: a `Default…=` setting that reaches our units (one they do not
+    set themselves: `DefaultLimitNOFILE=`, `DefaultEnvironment=` with a
+    variable of the judged list — `NN_`, `NORTHNARROW_`, the loader's) or an
+    inherited `CapabilityBoundingSet=` is `unit_dropin_harmful`; PID 1's
+    `CPUAffinity=` and NUMA policy (a tuning profile's, such as tuned's
+    `cpu-partitioning`) are a record only (`unit_dropin_breaks_agent`),
+    never a reload withheld.
+  - `northnarrow.slice` sets `CPUWeight=200`: a CPU flood of the host's
+    other services no longer takes the units' share (one half at most
+    against both default slices, two thirds against one).
 #### Fixed
 - Lot 2.4b: **about twenty of the agent's BPF-LSM links were not pinned
   and dropped at every restart or crash.** The FIM observers and the

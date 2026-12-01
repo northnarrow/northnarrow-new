@@ -69,6 +69,26 @@ pub fn harmful_here() -> Vec<Harm> {
     harmful(&roots, &HostLimits::read())
 }
 
+/// The tree whose unit search path `roots` is, all of it in its order
+/// (`/` for the agent's round, its reloads and the watchdog): where PID
+/// 1's manager configuration is read from too ([`manager_harms`]). `None`
+/// for any other list (a test's single directory).
+fn manager_root(roots: &[&Path]) -> Option<PathBuf> {
+    if roots.len() != UNIT_SEARCH_PATH.len() {
+        return None;
+    }
+    let prefix = roots[0]
+        .to_str()?
+        .strip_suffix(UNIT_SEARCH_PATH[0])
+        .map(|p| if p.is_empty() { "/" } else { p })?;
+    let prefix = Path::new(prefix);
+    roots
+        .iter()
+        .zip(UNIT_SEARCH_PATH)
+        .all(|(r, d)| *r == prefix.join(d.trim_start_matches('/')))
+        .then(|| prefix.to_path_buf())
+}
+
 /// The type- and slice-wide drop-in directories, under each directory of
 /// the unit search path, and whom they reach.
 pub const TYPE_DIRS: &[(&str, Reach)] =
@@ -413,7 +433,6 @@ fn condition(key: &str, value: &str, host: &HostLimits) -> Option<bool> {
         // an empty assignment resets the conditions
         return Some(true);
     }
-    let path = Path::new(p);
     let holds = match base {
         "Virtualization" => {
             let virt = host.virtualization.as_deref()?;
@@ -481,7 +500,7 @@ fn condition(key: &str, value: &str, host: &HostLimits) -> Option<bool> {
         // root holds every capability
         "Capability" => true,
         "FirstBoot" => {
-            let first = Path::new("/run/systemd/first-boot").exists();
+            let first = walked_exists("/run/systemd/first-boot")?;
             // the re-check of #582 (the mini-hunt of N0)
             match systemd_bool(p) {
                 Some(true) => first,
@@ -489,23 +508,73 @@ fn condition(key: &str, value: &str, host: &HostLimits) -> Option<bool> {
                 None => return None,
             }
         }
-        "PathExists" => path.exists(),
-        "PathIsDirectory" => path.is_dir(),
+        // the review of #666: every path a condition names is
+        // reached by the judged walk — one on a file system not asked (a
+        // FUSE daemon that never answers) is not evaluated (`None`), never
+        // waited on
+        "PathExists" => walked_exists(p)?,
+        "PathIsDirectory" => walked_kind(p)? == Some(libc::S_IFDIR),
         "FileNotEmpty" => {
-            crate::kernel_roots::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+            walked_kind(p)? == Some(libc::S_IFREG)
+                && crate::preload::found_walked(Path::new("/"), p)
+                    .ok()?
+                    .is_some_and(|w| w.file.metadata().is_ok_and(|m| m.len() > 0))
         }
-        "DirectoryNotEmpty" => std::fs::read_dir(path).is_ok_and(|mut d| d.next().is_some()),
+        "DirectoryNotEmpty" => match crate::preload::list_walked(Path::new("/"), p, 1) {
+            Ok((_, names)) => !names.is_empty(),
+            Err(e) if not_there(&e) => false,
+            Err(_) => return None,
+        },
         "FileIsExecutable" => {
-            use std::os::unix::fs::PermissionsExt;
-            crate::kernel_roots::metadata(path)
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            walked_kind(p)? == Some(libc::S_IFREG)
+                && crate::preload::found_walked(Path::new("/"), p)
+                    .ok()?
+                    .is_some_and(|w| w.cached.mode & 0o111 != 0)
         }
-        "PathIsSymbolicLink" => {
-            crate::kernel_roots::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
-        }
+        "PathIsSymbolicLink" => crate::preload::is_link_walked(Path::new("/"), p).ok()?,
         _ => return None,
     };
     Some(holds != neg)
+}
+
+/// Lot 2.7 (the review of #666): what a file the judge cannot read
+/// is — harmful as a whole (the review of #538, G1), except one on a file
+/// system the judge does not ask ([`crate::preload::NOT_ASKED`]: a FUSE,
+/// network or automounted one, which may never answer): that is a record
+/// that it was not judged, never a reload withheld for it (an NFS-root
+/// host's whole `/etc` is one).
+fn unjudgeable_kind(why: &str) -> Kind {
+    if why.starts_with(crate::preload::NOT_ASKED) {
+        Kind::BreaksAgent
+    } else {
+        Kind::Harmful
+    }
+}
+
+/// Lot 2.7 (the review of #666): something is at `p` (links
+/// followed), by the judged walk; `None` when it cannot be told.
+fn walked_exists(p: &str) -> Option<bool> {
+    Some(walked_kind(p)?.is_some())
+}
+
+/// The kind (`S_IFMT` bits) of what is at `p`, links followed, by the
+/// judged walk: `Some(None)` for nothing there, `None` when it cannot be
+/// told (a file system not asked, a refusal).
+fn walked_kind(p: &str) -> Option<Option<u32>> {
+    match crate::preload::found_walked(Path::new("/"), p) {
+        Ok(w) => Some(w.map(|w| w.cached.mode & libc::S_IFMT)),
+        Err(e) if not_there(&e) => Some(None),
+        Err(_) => None,
+    }
+}
+
+/// A walk that ended because nothing is there for anyone (too many links,
+/// a name too long).
+fn not_there(e: &std::io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP | libc::ENAMETOOLONG)
+    ) || (e.raw_os_error().is_none() && e.kind() == std::io::ErrorKind::InvalidInput)
 }
 
 /// The re-check of #582 (N0): a boolean as systemd's `parse_boolean`
@@ -685,7 +754,7 @@ pub fn harms(reach: Reach, key: &str, value: &str, host: &HostLimits) -> Option<
             // review of #538 (G1): what the judge cannot read — a FIFO
             // systemd reads from its writer, a socket, a device, a refused
             // file — is harmful, never an empty file
-            match read_config(Path::new(p)) {
+            match crate::preload::config_walked(Path::new(p)) {
                 Config::Absent => None,
                 Config::Unjudgeable(why) => Some(format!("EnvironmentFile={p}: {why}")),
                 Config::Text(text) => text.lines().find_map(|l| {
@@ -885,68 +954,474 @@ pub fn directives(text: &str) -> Vec<(String, String)> {
 
 /// The harmful directives of the type- and slice-wide drop-ins under
 /// `roots` (the unit search path). Reads only: nothing is moved, written
-/// or deleted.
+/// or deleted. Lot 2.7: a drop-in the agent signed is judged as any
+/// other until S13 turns its recognition on ([`SIGNED_DROPINS_RECOGNISED`]).
 pub fn harmful(roots: &[&Path], host: &HostLimits) -> Vec<Harm> {
+    harmful_with(roots, host, signed_verifier())
+}
+
+/// [`harmful`], a drop-in that `signed` verifies as the agent's
+/// ([`signed_by_agent`]) recognised and not judged; `None`: none is.
+pub fn harmful_with(roots: &[&Path], host: &HostLimits, signed: Option<Verifier>) -> Vec<Harm> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for root in roots {
         for (name, reach) in TYPE_DIRS {
             let dir = root.join(name);
-            let Ok(entries) = std::fs::read_dir(&dir) else {
+            // the review of #666: listed through the judged walk —
+            // a directory on a file system not asked is never listed, and
+            // is harmful as a whole (what PID 1 reads there is not known)
+            let Some(at) = dir.to_str() else {
                 continue;
             };
-            if let Ok(canon) = std::fs::canonicalize(&dir) {
-                if !seen.insert(canon) {
+            let (canon, names) = match crate::preload::list_walked(
+                Path::new("/"),
+                at,
+                crate::preload::DIR_NAMES_MAX,
+            ) {
+                Ok(l) => l,
+                Err(e)
+                    if e.raw_os_error().is_none()
+                        && e.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    out.push(Harm {
+                        path: dir.clone(),
+                        directive: String::new(),
+                        value: String::new(),
+                        why: format!("the drop-in directory could not be listed ({e}): not judged"),
+                        reach: *reach,
+                        kind: Kind::BreaksAgent,
+                    });
                     continue;
                 }
+                Err(_) => continue,
+            };
+            if !seen.insert(canon) {
+                continue;
             }
-            let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            let mut files: Vec<PathBuf> = names.into_iter().map(|n| dir.join(n)).collect();
             files.sort();
             for path in files {
                 if path.extension().and_then(|x| x.to_str()) != Some("conf") {
                     continue;
                 }
-                // lot 311 (F4): read as bytes — a drop-in with one byte that
-                // is not UTF-8 (a Latin-1 comment) was skipped whole, its
-                // harmful directives unseen; the review of #538 (G1): one
-                // the judge cannot read (a link to a FIFO, a device, a
-                // refused file) is harmful as a whole
-                let text = match read_config(&path) {
-                    Config::Absent => continue,
-                    Config::Text(t) => t,
-                    Config::Unjudgeable(why) => {
-                        out.push(Harm {
-                            path: path.clone(),
-                            directive: String::new(),
-                            value: String::new(),
-                            why,
-                            reach: *reach,
-                            kind: Kind::Harmful,
-                        });
-                        continue;
-                    }
-                };
-                for (key, value) in effective(directives(&text)) {
-                    let found = harms(*reach, &key, &value, host)
-                        .map(|w| (w, Kind::Harmful))
-                        .or_else(|| {
-                            (*reach == Reach::Services)
-                                .then(|| breaks(&key, &value))
-                                .flatten()
-                                .map(|w| (w, Kind::BreaksAgent))
-                        });
-                    if let Some((why, kind)) = found {
-                        out.push(Harm {
-                            path: path.clone(),
-                            directive: key,
-                            value,
-                            why,
-                            reach: *reach,
-                            kind,
-                        });
-                    }
-                }
+                out.extend(judge_file_with(&path, *reach, host, signed));
             }
+        }
+    }
+    // lot 2.7: PID 1's manager configuration, for the host's whole search
+    // path (every caller of the agent and the watchdog: one rule)
+    if let Some(root) = manager_root(roots) {
+        out.extend(manager_harms(&root, host));
+    }
+    out
+}
+
+/// Lot 2.7 (the re-check of #582): the harmful directives of
+/// ONE drop-in at `path` for whom `reach` names, by its lines — what the
+/// watchdog's reading of systemd's loaded copy needs to tell a new drop-in
+/// that changes the code our units run from one that does not. One the
+/// judge cannot read is harmful as a whole (the review of #538, G1).
+pub fn judge_file(path: &Path, reach: Reach, host: &HostLimits) -> Vec<Harm> {
+    judge_file_with(path, reach, host, signed_verifier())
+}
+
+fn judge_file_with(
+    path: &Path,
+    reach: Reach,
+    host: &HostLimits,
+    signed: Option<Verifier>,
+) -> Vec<Harm> {
+    // lot 311 (F4): read as bytes — a drop-in with one byte that is not
+    // UTF-8 (a Latin-1 comment) was skipped whole, its harmful directives
+    // unseen; the review of #538 (G1): one the judge cannot read (a link to
+    // a FIFO, a device, a refused file) is harmful as a whole
+    let text = match crate::preload::config_walked(path) {
+        Config::Absent => return Vec::new(),
+        Config::Text(t) => t,
+        Config::Unjudgeable(why) => {
+            let kind = unjudgeable_kind(&why);
+            return vec![Harm {
+                path: path.to_path_buf(),
+                directive: String::new(),
+                value: String::new(),
+                why,
+                reach,
+                kind,
+            }];
+        }
+    };
+    if signed.is_some_and(|v| signed_by_agent(&text, v)) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (key, value) in effective(directives(&text)) {
+        let found = harms(reach, &key, &value, host)
+            .map(|w| (w, Kind::Harmful))
+            .or_else(|| {
+                (reach == Reach::Services)
+                    .then(|| breaks(&key, &value))
+                    .flatten()
+                    .map(|w| (w, Kind::BreaksAgent))
+            });
+        if let Some((why, kind)) = found {
+            out.push(Harm {
+                path: path.to_path_buf(),
+                directive: key,
+                value,
+                why,
+                reach,
+                kind,
+            });
+        }
+    }
+    out
+}
+
+// ---- Lot 2.7: drop-ins the agent signed ----
+
+/// Lot 2.7 (the preparation of S13): a drop-in the agent wrote
+/// carries its signature on a comment line of its own, this mark followed
+/// by the signature in hex; the signature covers the file's bytes without
+/// that line.
+pub const SIGNED_MARK: &str = "# northnarrow-signed: ";
+
+/// Lot 2.7: whether the judge recognises a drop-in the agent signed.
+/// OFF until S13 (the agent's own proposals): until then a signed drop-in
+/// is judged as any other, whatever its signature says.
+pub const SIGNED_DROPINS_RECOGNISED: bool = false;
+
+/// What checks a signature: the signed bytes, the signature's bytes.
+pub type Verifier = fn(&[u8], &[u8]) -> bool;
+
+/// The check [`harmful`] and [`judge_file`] apply: none while the
+/// recognition is off. S13 turns it on by giving the agent's own check
+/// here (its key is the agent's); nothing else changes.
+fn signed_verifier() -> Option<Verifier> {
+    // S13: `SIGNED_DROPINS_RECOGNISED.then_some(<the agent's check>)`
+    None
+}
+
+/// Lot 2.7: `text` is a drop-in the agent signed — exactly one line
+/// is [`SIGNED_MARK`] and an even run of hex digits, and `verify` accepts
+/// it over the text without that line. A second mark, a mark inside a
+/// line, a signature that is not hex: not signed.
+pub fn signed_by_agent(text: &str, verify: Verifier) -> bool {
+    let mut sig = None;
+    let mut body = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        match line
+            .trim_end_matches(['\n', '\r'])
+            .strip_prefix(SIGNED_MARK)
+        {
+            Some(hex) => {
+                if sig.is_some() {
+                    return false;
+                }
+                sig = Some(hex.to_string());
+            }
+            None => body.push_str(line),
+        }
+    }
+    let Some(hex) = sig else {
+        return false;
+    };
+    let Some(bytes) = unhex(&hex) else {
+        return false;
+    };
+    !bytes.is_empty() && verify(body.as_bytes(), &bytes)
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+// ---- Lot 2.7: PID 1's manager configuration ----
+
+/// Lot 2.7: where PID 1 reads its manager configuration
+/// (`system.conf` and `system.conf.d/*.conf`), highest precedence first: a
+/// drop-in's name in an earlier directory masks the same name in a later
+/// one.
+pub const MANAGER_CONF_DIRS: &[&str] = &[
+    "/etc/systemd",
+    "/run/systemd",
+    "/usr/local/lib/systemd",
+    "/usr/lib/systemd",
+];
+
+/// Lot 2.7: the unit directives a manager `Default…=` setting gives
+/// every unit that does not set the directive itself (`DefaultLimitNOFILE=`
+/// is `LimitNOFILE=` for such a unit).
+pub const MANAGER_DEFAULTS: &[&str] = &[
+    "TimeoutStartSec",
+    "TimeoutStopSec",
+    "TimeoutAbortSec",
+    "DeviceTimeoutSec",
+    "RestartSec",
+    "StartLimitIntervalSec",
+    "StartLimitBurst",
+    "Environment",
+    "CPUAccounting",
+    "IOAccounting",
+    "IPAccounting",
+    "MemoryAccounting",
+    "TasksAccounting",
+    "TasksMax",
+    "LimitCPU",
+    "LimitFSIZE",
+    "LimitDATA",
+    "LimitSTACK",
+    "LimitCORE",
+    "LimitRSS",
+    "LimitNOFILE",
+    "LimitAS",
+    "LimitNPROC",
+    "LimitMEMLOCK",
+    "LimitLOCKS",
+    "LimitSIGPENDING",
+    "LimitMSGQUEUE",
+    "LimitNICE",
+    "LimitRTPRIO",
+    "LimitRTTIME",
+    "OOMPolicy",
+    "OOMScoreAdjust",
+    "MemoryPressureWatch",
+    "StandardOutput",
+    "StandardError",
+];
+
+/// Lot 2.7: what PID 1 sets for itself that every service it starts
+/// inherits, whatever the unit says: its CPU affinity and NUMA policy
+/// (a unit that sets none keeps PID 1's), its capability bounding set (a
+/// unit can only narrow it).
+pub const MANAGER_INHERITED: &[&str] = &[
+    "CPUAffinity",
+    "NUMAPolicy",
+    "NUMAMask",
+    "CapabilityBoundingSet",
+];
+
+/// The directives of [`MANAGER_DEFAULTS`] and [`MANAGER_INHERITED`] the
+/// agent's unit sets itself (its own value wins over a default). Kept equal
+/// to the shipped unit by `our_units_set_what_the_manager_judge_says`.
+pub const AGENT_SETS: &[&str] = &[
+    "TimeoutStartSec",
+    "TimeoutStopSec",
+    "StartLimitIntervalSec",
+    "LimitCORE",
+    "TasksMax",
+    "OOMPolicy",
+    "OOMScoreAdjust",
+    "CapabilityBoundingSet",
+    "Environment",
+];
+/// [`AGENT_SETS`] for the watchdog's unit.
+pub const WATCHDOG_SETS: &[&str] = &[
+    "TimeoutStartSec",
+    "TimeoutStopSec",
+    "RestartSec",
+    "StartLimitIntervalSec",
+    "LimitCORE",
+    "TasksMax",
+    "OOMPolicy",
+    "OOMScoreAdjust",
+    "CapabilityBoundingSet",
+    "Environment",
+];
+
+/// What a unit's own setting does not override: a default environment is
+/// the base the unit's `Environment=` adds to, PID 1's bounding set is the
+/// most a unit's can hold.
+const NEVER_OVERRIDDEN: &[&str] = &["Environment", "CapabilityBoundingSet"];
+
+/// Lot 2.7: the unit directive a manager setting `key` reaches our
+/// units as, and whom: `None` for a setting of the manager alone, or one
+/// both our units set themselves.
+pub fn manager_reach(key: &str) -> Option<(&str, Reach)> {
+    let directive = match key.strip_prefix("Default") {
+        Some(d) if MANAGER_DEFAULTS.contains(&d) => d,
+        _ if MANAGER_INHERITED.contains(&key) => key,
+        _ => return None,
+    };
+    let fixed = NEVER_OVERRIDDEN.contains(&directive);
+    let agent = !fixed && AGENT_SETS.contains(&directive);
+    let watchdog = !fixed && WATCHDOG_SETS.contains(&directive);
+    let reach = match (agent, watchdog) {
+        (false, false) => Reach::Services,
+        (true, false) => Reach::Watchdog,
+        (false, true) => Reach::Agent,
+        (true, true) => return None,
+    };
+    Some((directive, reach))
+}
+
+/// Lot 2.7: PID 1's manager
+/// configuration below `root` judged by what its `Default…=` settings
+/// and inherited ones do to OUR units ([`manager_reach`], [`harms`],
+/// [`breaks`]) — `system.conf` and every `system.conf.d/*.conf` PID 1
+/// reads (a name masked by an earlier directory skipped). Applied at the
+/// next boot, daemon-reload or daemon-reexec: harmful, like a drop-in —
+/// part of [`harmful`] for the host's whole search path (the agent's round,
+/// its reloads' check, the watchdog's).
+/// Each harm names the manager's file; its directive is the unit
+/// directive it becomes (`Environment`, `LimitNOFILE`…), its reason names
+/// the manager's setting.
+pub fn manager_harms(root: &Path, host: &HostLimits) -> Vec<Harm> {
+    let at = |p: &str| root.join(p.trim_start_matches('/'));
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut unlisted: Vec<(String, String)> = Vec::new();
+    for dir in MANAGER_CONF_DIRS {
+        let main = format!("{dir}/system.conf");
+        // the review of #666: through the judged walk, as every read
+        // below (a FUSE daemon that never answers is never asked)
+        let there = crate::preload::found_walked(root, &main);
+        if files.iter().all(|(n, _)| n != "system.conf") && !matches!(there, Ok(None)) {
+            files.push(("system.conf".into(), PathBuf::from(main)));
+        }
+    }
+    for dir in MANAGER_CONF_DIRS {
+        let d = format!("{dir}/system.conf.d");
+        let names = match crate::preload::list_walked(root, &d, crate::preload::DIR_NAMES_MAX) {
+            Ok((_, n)) => n,
+            Err(e) if not_there(&e) => continue,
+            Err(e) => {
+                unlisted.push((d, e.to_string()));
+                continue;
+            }
+        };
+        let mut names: Vec<String> = names
+            .into_iter()
+            .filter_map(|n| n.into_string().ok())
+            .filter(|n| n.ends_with(".conf"))
+            .collect();
+        names.sort();
+        for n in names {
+            if files.iter().all(|(x, _)| *x != n) {
+                files.push((n.clone(), PathBuf::from(format!("{d}/{n}"))));
+            }
+        }
+    }
+    // a directory not listed: what PID 1 reads there is not known — a
+    // record that it was not judged, never a reload withheld for it
+    let mut out: Vec<Harm> = unlisted
+        .into_iter()
+        .map(|(d, e)| Harm {
+            path: PathBuf::from(d),
+            directive: String::new(),
+            value: String::new(),
+            why: format!("PID 1's configuration directory could not be listed ({e}): not judged"),
+            reach: Reach::Services,
+            kind: Kind::BreaksAgent,
+        })
+        .collect();
+    for (_, shown) in files {
+        let text = match crate::preload::config_walked(&at(&shown.to_string_lossy())) {
+            Config::Absent => continue,
+            Config::Text(t) => t,
+            Config::Unjudgeable(why) => {
+                let kind = unjudgeable_kind(&why);
+                out.push(Harm {
+                    path: shown,
+                    directive: String::new(),
+                    value: String::new(),
+                    why: format!("PID 1's configuration: {why}"),
+                    reach: Reach::Services,
+                    kind,
+                });
+                continue;
+            }
+        };
+        for (key, value) in effective(directives(&text)) {
+            let Some((directive, reach)) = manager_reach(&key) else {
+                continue;
+            };
+            let found = if MANAGER_PLACEMENT.contains(&directive) {
+                placement(directive, &value, host).map(|w| (w, Kind::BreaksAgent))
+            } else {
+                harms(reach, directive, &value, host)
+                    .map(|w| (w, Kind::Harmful))
+                    .or_else(|| {
+                        matches!(reach, Reach::Services | Reach::Agent)
+                            .then(|| breaks(directive, &value))
+                            .flatten()
+                            .map(|w| (w, Kind::BreaksAgent))
+                    })
+            };
+            if let Some((why, kind)) = found {
+                out.push(Harm {
+                    path: shown.clone(),
+                    directive: directive.to_string(),
+                    value,
+                    why: format!("as PID 1's {key}=, {why}"),
+                    reach,
+                    kind,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The review of #666: PID 1's CPU affinity and NUMA policy —
+/// what a tuning profile sets on a benign host (tuned's
+/// `cpu-partitioning` writes `CPUAffinity=` into `system.conf`) — reach
+/// our units as a record only ([`Kind::BreaksAgent`]): never harmful, so
+/// never a reload withheld for them (the reloads that bring our units back
+/// to their floors).
+pub const MANAGER_PLACEMENT: &[&str] = &["CPUAffinity", "NUMAPolicy", "NUMAMask"];
+
+/// What PID 1's [`MANAGER_PLACEMENT`] setting does to our units, in
+/// words; `None` when nothing (no narrowing, the default policy).
+fn placement(directive: &str, v: &str, host: &HostLimits) -> Option<String> {
+    match directive {
+        "CPUAffinity" => harms(Reach::Services, "CPUAffinity", v, host),
+        "NUMAPolicy" => (!v.is_empty() && v != "default").then(|| format!("the NUMA policy {v}")),
+        "NUMAMask" => (!v.is_empty()).then(|| format!("the NUMA mask {v}")),
+        _ => None,
+    }
+}
+
+// ---- Lot 2.7: cgroup BPF on our units ----
+
+/// Lot 2.7: the unit settings systemd
+/// implements with a BPF program PID 1 attaches to the unit's cgroup — the
+/// IP filters and accounting, a custom program, socket-bind, the network
+/// interfaces, the device controller of cgroup v2 — and those that imply
+/// one (`PrivateDevices=` is `DevicePolicy=closed`, `ProtectClock=` a
+/// `DeviceAllow=`). Our units declare none (`our_units_declare_no_cgroup_bpf`):
+/// a program PID 1 attaches to our cgroups comes from a host's drop-in or
+/// default ([`cgroup_bpf_directives`]), never from our units.
+pub const CGROUP_BPF_DIRECTIVES: &[&str] = &[
+    "IPAddressAllow",
+    "IPAddressDeny",
+    "IPAccounting",
+    "IPIngressFilterPath",
+    "IPEgressFilterPath",
+    "BPFProgram",
+    "SocketBindAllow",
+    "SocketBindDeny",
+    "RestrictNetworkInterfaces",
+    "DeviceAllow",
+    "DevicePolicy",
+    "PrivateDevices",
+    "ProtectClock",
+];
+
+/// Lot 2.7: the [`CGROUP_BPF_DIRECTIVES`] a unit's or drop-in's text
+/// sets (to anything but an empty reset or a "no"), in its order.
+pub fn cgroup_bpf_directives(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (k, v) in effective(directives(text)) {
+        let off =
+            v.is_empty() || systemd_bool(&v) == Some(false) || (k == "DevicePolicy" && v == "auto");
+        if CGROUP_BPF_DIRECTIVES.contains(&k.as_str()) && !off && !out.contains(&k) {
+            out.push(k);
         }
     }
     out
@@ -955,6 +1430,34 @@ pub fn harmful(roots: &[&Path], host: &HostLimits) -> Vec<Harm> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The review of #666: a file on a file system the judge does not ask
+    /// is a record that it was not judged — never harmful, so never a
+    /// reload withheld for it (an NFS-root host's whole `/etc` is one) —
+    /// any other unreadable file stays harmful as a whole; PID 1's NUMA
+    /// policy is judged (a record), its default is nothing.
+    #[test]
+    fn what_is_not_asked_is_a_record_and_pid1_s_placement_is_judged() {
+        assert_eq!(
+            unjudgeable_kind(&format!("{} (mount 7)", crate::preload::NOT_ASKED)),
+            Kind::BreaksAgent
+        );
+        assert_eq!(
+            unjudgeable_kind("a FIFO, not a regular file"),
+            Kind::Harmful
+        );
+        let h = HostLimits::default();
+        assert_eq!(placement("NUMAPolicy", "default", &h), None);
+        assert_eq!(placement("NUMAPolicy", "", &h), None);
+        assert!(placement("NUMAPolicy", "bind", &h).is_some_and(|w| w.contains("bind")));
+        assert_eq!(placement("NUMAMask", "", &h), None);
+        assert!(placement("NUMAMask", "0-1", &h).is_some());
+        assert!(
+            MANAGER_INHERITED
+                .iter()
+                .all(|k| *k == "CapabilityBoundingSet" || MANAGER_PLACEMENT.contains(k))
+        );
+    }
 
     fn host() -> HostLimits {
         HostLimits {
@@ -1521,5 +2024,271 @@ mod tests {
         assert_eq!(systemd_bool("Y"), Some(true));
         assert_eq!(systemd_bool("oFf"), Some(false));
         assert_eq!(systemd_bool(""), None);
+    }
+    fn put(root: &Path, path: &str, text: &str) {
+        let p = root.join(path.trim_start_matches('/'));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    /// Lot 2.7 (named): PID 1's
+    /// `system.conf` and `system.conf.d` are judged by what their
+    /// `Default…=` and inherited settings do to our units, like a drop-in:
+    /// a default file limit or environment variable that reaches them, a
+    /// narrowed CPU affinity — harmful; a default both units override
+    /// (`TimeoutStopSec`, `OOMPolicy`, `TasksMax`), the manager's own
+    /// environment, a commented line, a name masked by `/etc` — not. On
+    /// main nothing read the manager's configuration: `harmful_here` saw
+    /// only drop-ins.
+    #[test]
+    fn a_manager_default_that_reaches_our_units_is_judged_like_a_drop_in() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        put(
+            r,
+            "/etc/systemd/system.conf",
+            "[Manager]\nDefaultLimitNOFILE=64\nDefaultTimeoutStopSec=1s\n\
+             ManagerEnvironment=NN_ENFORCE=0\n#DefaultLimitNPROC=1\n",
+        );
+        put(
+            r,
+            "/etc/systemd/system.conf.d/10-env.conf",
+            "[Manager]\nDefaultEnvironment=A=1 NN_ENFORCE=0\nCPUAffinity=0\n",
+        );
+        put(
+            r,
+            "/usr/lib/systemd/system.conf.d/10-env.conf",
+            "[Manager]\nDefaultLimitMEMLOCK=1K\n",
+        );
+        put(
+            r,
+            "/run/systemd/system.conf.d/20-x.conf",
+            "[Manager]\nDefaultOOMPolicy=kill\nDefaultTasksMax=4\nDefaultLimitNOFILE=65536\n",
+        );
+        put(
+            r,
+            "/run/systemd/system.conf.d/30-x.conf.off",
+            "DefaultLimitNOFILE=8\n",
+        );
+        let h = manager_harms(r, &host());
+        let got: Vec<(String, &str, Reach)> = h
+            .iter()
+            .map(|h| (h.path.display().to_string(), h.directive.as_str(), h.reach))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "/etc/systemd/system.conf".to_string(),
+                    "LimitNOFILE",
+                    Reach::Services
+                ),
+                (
+                    "/etc/systemd/system.conf.d/10-env.conf".to_string(),
+                    "Environment",
+                    Reach::Services
+                ),
+                (
+                    "/etc/systemd/system.conf.d/10-env.conf".to_string(),
+                    "CPUAffinity",
+                    Reach::Services
+                ),
+            ],
+            "{h:#?}"
+        );
+        // the review of #666: PID 1's CPU affinity is a record only
+        // (tuned's cpu-partitioning writes one on a benign host), never
+        // harmful: it never withholds the reloads that restore our floors
+        assert_eq!(
+            h.iter().map(|h| h.kind).collect::<Vec<_>>(),
+            [Kind::Harmful, Kind::Harmful, Kind::BreaksAgent],
+            "{h:#?}"
+        );
+        assert!(withholding(&h[2..]).is_none());
+        assert!(h[0].why.contains("DefaultLimitNOFILE="), "{}", h[0].why);
+        assert!(h[1].detail().contains("NN_ENFORCE"), "{}", h[1].detail());
+        // whom a default reaches: neither unit sets it, one does, both do
+        assert_eq!(
+            manager_reach("DefaultLimitNOFILE"),
+            Some(("LimitNOFILE", Reach::Services))
+        );
+        assert_eq!(
+            manager_reach("DefaultRestartSec"),
+            Some(("RestartSec", Reach::Agent))
+        );
+        assert_eq!(manager_reach("DefaultTimeoutStopSec"), None);
+        assert_eq!(
+            manager_reach("DefaultEnvironment"),
+            Some(("Environment", Reach::Services))
+        );
+        assert_eq!(manager_reach("ManagerEnvironment"), None);
+        assert_eq!(manager_reach("DefaultNope"), None);
+        // a configuration PID 1 reads and the judge cannot: harmful whole
+        let fifo = r.join("etc/systemd/system.conf.d/40-fifo.conf");
+        let c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let h = manager_harms(r, &host());
+        assert!(
+            h.iter()
+                .any(|h| h.path.ends_with("40-fifo.conf") && h.directive.is_empty()),
+            "{h:#?}"
+        );
+    }
+
+    /// Lot 2.7: the directives our units set themselves, as the
+    /// manager judge counts them, are what the shipped units set.
+    #[test]
+    fn our_units_set_what_the_manager_judge_says() {
+        for (unit, sets) in [
+            ("northnarrow-agent.service", AGENT_SETS),
+            ("northnarrow-watchdog.service", WATCHDOG_SETS),
+        ] {
+            let text = std::fs::read_to_string(
+                Path::new(concat!(env!("NN_REPO_ROOT"), "/deploy/systemd")).join(unit),
+            )
+            .unwrap();
+            let mut set: Vec<String> = directives(&text)
+                .into_iter()
+                .map(|(k, _)| k)
+                .filter(|k| {
+                    MANAGER_DEFAULTS.contains(&k.as_str())
+                        || MANAGER_INHERITED.contains(&k.as_str())
+                })
+                .collect();
+            set.sort();
+            set.dedup();
+            let mut want: Vec<String> = sets.iter().map(|s| s.to_string()).collect();
+            want.sort();
+            assert_eq!(set, want, "{unit}");
+        }
+    }
+
+    /// Lot 2.7 (named): our units
+    /// declare no setting that makes PID 1 attach a BPF program to their
+    /// cgroups — what lot 2.2's refusal of such an attach on our cgroups
+    /// rests on; a drop-in's are listed, an empty reset or a "no" is none.
+    #[test]
+    fn our_units_declare_no_cgroup_bpf() {
+        for unit in [
+            "northnarrow-agent.service",
+            "northnarrow-watchdog.service",
+            "northnarrow.slice",
+        ] {
+            let text = std::fs::read_to_string(
+                Path::new(concat!(env!("NN_REPO_ROOT"), "/deploy/systemd")).join(unit),
+            )
+            .unwrap();
+            assert_eq!(cgroup_bpf_directives(&text), Vec::<String>::new(), "{unit}");
+        }
+        assert_eq!(
+            cgroup_bpf_directives(
+                "[Service]\nIPAccounting=yes\nIPAddressDeny=\nPrivateDevices=no\n\
+                 DevicePolicy=auto\nSocketBindDeny=any\nBPFProgram=egress:/sys/fs/bpf/x\n"
+            ),
+            ["IPAccounting", "SocketBindDeny", "BPFProgram"]
+        );
+    }
+
+    fn accept_any(_: &[u8], _: &[u8]) -> bool {
+        true
+    }
+
+    fn accept_ab(body: &[u8], sig: &[u8]) -> bool {
+        sig == [0xab] && !body.windows(4).any(|w| w == b"EVIL")
+    }
+
+    /// Lot 2.7 (named; the preparation of S13): the judge recognises a
+    /// drop-in the agent signed — its mark on a line of its own, the
+    /// signature over the rest — and judges one edited after the signing,
+    /// one with two marks, or a mark inside a line as any other. While the
+    /// recognition is off (until S13), a signed harmful drop-in is harmful
+    /// whatever its signature, even with a check set.
+    #[test]
+    fn a_drop_in_the_agent_signed_is_recognised_only_once_switched_on() {
+        let d = tempfile::tempdir().unwrap();
+        let svc = d.path().join("service.d");
+        std::fs::create_dir_all(&svc).unwrap();
+        let signed = "[Service]\n# northnarrow-signed: ab\nEnvironment=NN_X=1\n";
+        std::fs::write(svc.join("50-agent.conf"), signed).unwrap();
+        let on = |text: &str| {
+            std::fs::write(svc.join("50-agent.conf"), text).unwrap();
+            harmful_with(&[d.path()], &host(), Some(accept_ab)).len()
+        };
+        assert_eq!(on(signed), 0, "recognised");
+        assert_eq!(
+            on(&signed.replace("NN_X", "NN_EVIL")),
+            1,
+            "edited after the signing"
+        );
+        assert_eq!(
+            on(&format!("{signed}# northnarrow-signed: ab\n")),
+            1,
+            "two marks"
+        );
+        assert_eq!(
+            on(&signed.replace("# north", "x # north")),
+            1,
+            "a mark inside a line"
+        );
+        assert_eq!(on(&signed.replace(": ab", ": a")), 1, "not hex");
+        assert_eq!(on(&signed.replace(": ab", ": cd")), 1, "another signature");
+        std::fs::write(svc.join("50-agent.conf"), signed.replace(": ab", ": ")).unwrap();
+        assert_eq!(
+            harmful_with(&[d.path()], &host(), Some(accept_any)).len(),
+            1,
+            "an empty signature"
+        );
+        // off until S13: judged as any other
+        const { assert!(!SIGNED_DROPINS_RECOGNISED, "off until S13") };
+        assert!(signed_verifier().is_none());
+        std::fs::write(svc.join("50-agent.conf"), signed).unwrap();
+        assert_eq!(harmful(&[d.path()], &host()).len(), 1);
+        assert_eq!(
+            judge_file(&svc.join("50-agent.conf"), Reach::Agent, &host()).len(),
+            1
+        );
+    }
+
+    /// Lot 2.7 (the re-check of #582): one drop-in judged by
+    /// its lines for whom it reaches — what tells the loaded copy's new
+    /// drop-in that changes our code from one that does not.
+    #[test]
+    fn one_drop_in_is_judged_by_its_lines() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("10-x.conf");
+        std::fs::write(&p, "[Service]\nTimeoutStopSec=1s\nCPUWeight=200\n").unwrap();
+        assert!(judge_file(&p, Reach::Agent, &host()).is_empty());
+        std::fs::write(&p, "[Service]\nEnvironment=A=1\nExecStartPre=/x\nNice=19\n").unwrap();
+        let h = judge_file(&p, Reach::Agent, &host());
+        let keys: Vec<&str> = h.iter().map(|h| h.directive.as_str()).collect();
+        assert_eq!(keys, ["ExecStartPre", "Nice"], "{h:#?}");
+        assert!(judge_file(&d.path().join("absent.conf"), Reach::Agent, &host()).is_empty());
+    }
+    /// Lot 2.7: [`harmful`] over a whole unit search path judges the
+    /// manager configuration of the same tree — the agent's round, its
+    /// reloads' check and the watchdog read one rule — and over any other
+    /// list it does not.
+    #[test]
+    fn the_whole_search_path_s_judge_reads_the_manager_s_configuration() {
+        let d = tempfile::tempdir().unwrap();
+        put(
+            d.path(),
+            "/etc/systemd/system.conf",
+            "[Manager]\nDefaultLimitNOFILE=64\n",
+        );
+        let roots: Vec<PathBuf> = UNIT_SEARCH_PATH
+            .iter()
+            .map(|r| d.path().join(r.trim_start_matches('/')))
+            .collect();
+        let all: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+        let h = harmful(&all, &host());
+        assert_eq!(h.len(), 1, "{h:#?}");
+        assert_eq!(h[0].directive, "LimitNOFILE");
+        assert!(harmful(&all[..3], &host()).is_empty(), "a part of it");
+        assert!(harmful(&[d.path()], &host()).is_empty(), "another list");
+        assert_eq!(manager_root(&all), Some(d.path().to_path_buf()));
+        let host_roots: Vec<&Path> = UNIT_SEARCH_PATH.iter().map(Path::new).collect();
+        assert_eq!(manager_root(&host_roots), Some(PathBuf::from("/")));
     }
 }

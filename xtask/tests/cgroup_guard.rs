@@ -1075,7 +1075,7 @@ fn the_reloads_and_the_floors_are_asked_where_they_must_be() {
     in_order(
         q,
         &[
-            "antitamper_bpf::kernel_roots::symlink_metadata(&from)",
+            "let meta = match lstat(&from, m) {",
             "let single = regular && meta_nlink(&meta) == 1;",
             "if !changed_since(&meta, pass.since) {",
             "keep_protected(&from, text.as_deref(), protect);",
