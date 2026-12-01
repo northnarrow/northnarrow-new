@@ -14,8 +14,13 @@
 # Without it the operation stops here, before any file changes, and the old
 # version keeps running.
 set -e
+# rpm's argument counts the package's instances recorded once this step is
+# done: 1 an install, 2 or more an upgrade. Lot 2.4c (lab r8, AlmaLinux 9):
+# a transaction cut by a power loss leaves both versions recorded, and the
+# operator's reinstall then gives 3 — read as none of ours, this hook ran
+# nothing and the running agent's protection refused the unpack.
 case "${1:-}" in
-    install|upgrade|1|2) ;;
+    install|upgrade|[1-9]*) ;;
     *) exit 0 ;;
 esac
 # Lot 2.4a, the lab round on AlmaLinux 9 (rpm 4.16.1, dnf 4.14): rpm gives
@@ -73,7 +78,7 @@ fi
 # handover: the gap of the purge path).
 step=--package-stop
 case "${1:-}" in
-    upgrade|2) [ "$bindir" = /usr/bin ] && step=--package-prepare ;;
+    upgrade|[2-9]|[1-9][0-9]*) [ "$bindir" = /usr/bin ] && step=--package-prepare ;;
 esac
 script=$(mktemp /run/nn-pkg-install.XXXXXX)
 cat > "$script" <<'NN_INSTALL_SH'

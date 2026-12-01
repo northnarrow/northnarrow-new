@@ -4138,12 +4138,12 @@ fn the_package_scripts_run_the_health_check() {
     let deb = section(
         "deploy/release/pkg/postinst.sh",
         "    configure)\n",
-        "    1|2)\n",
+        "    [1-9]*)\n",
     );
     assert!(deb.contains("install.sh --package-configure\n"), "{deb}");
     let rpm = section(
         "deploy/release/pkg/postinst.sh",
-        "    1|2)\n",
+        "    [1-9]*)\n",
         "        ;;\n    abort-",
     );
     assert!(
@@ -7769,6 +7769,73 @@ fn the_rpm_hooks_name_their_package_to_install_sh() {
     }
 }
 
+/// Lot 2.4c, lab r8 on AlmaLinux 9: power lost during the rpm transaction
+/// (after the new package's files, before the old one's erase) leaves both
+/// versions recorded, and the operator's reinstall with the key then gives
+/// the hooks 3 (rpm counts the instances recorded once the step is done).
+/// The hooks took 3 for none of their cases: the pre-unpack hook ran
+/// nothing, and the running agent's protection refused the unpack
+/// ("cpio: rename failed"). Any count of 2 or more is an upgrade.
+#[test]
+fn an_rpm_reinstall_after_a_power_loss_still_runs_our_hooks() {
+    let dir = case_dir("rpm-hook-count");
+    let (stub, bin) = (dir.join("stub"), dir.join("bin"));
+    fs::create_dir_all(&stub).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    write_exec(&stub.join("systemctl"), "exit 0");
+    write_exec(&bin.join("nn-admin"), "exit 0");
+    let probe = r#"echo "${RPM_PACKAGE_NAME:-unset} $*" >> "$NN_TEST_DIR/steps"; exit 0"#;
+    write_exec(&dir.join("install.sh"), probe);
+    let b = bin.display().to_string();
+    let preinst = read("deploy/release/pkg/preinst.sh")
+        .replace(
+            "[ -x /usr/bin/nn-admin ]; then bindir=/usr/bin",
+            &format!("[ -x {b}/nn-admin ]; then bindir={b}"),
+        )
+        .replace("[ \"$bindir\" = /usr/bin ]", &format!("[ \"$bindir\" = {b} ]"))
+        .replace(
+            "/run/nn-pkg-install.",
+            &format!("{}/nn-pkg-install.", dir.display()),
+        )
+        .replace("@INSTALL_SH@", probe);
+    assert!(!preinst.contains("= /usr/bin ]"), "{preinst}");
+    let postinst = read("deploy/release/pkg/postinst.sh").replace(
+        "/usr/share/northnarrow/deploy/install.sh",
+        &dir.join("install.sh").display().to_string(),
+    );
+    for (name, hook, arg, want) in [
+        ("preinst", &preinst, "1", Some("--package-stop")),
+        ("preinst", &preinst, "2", Some("--package-prepare")),
+        ("preinst", &preinst, "3", Some("--package-prepare")),
+        ("preinst", &preinst, "12", Some("--package-prepare")),
+        ("preinst", &preinst, "0", None),
+        ("postinst", &postinst, "1", Some("--package-configure --defer-health-check")),
+        ("postinst", &postinst, "2", Some("--package-configure --defer-health-check")),
+        ("postinst", &postinst, "3", Some("--package-configure --defer-health-check")),
+        ("postinst", &postinst, "0", None),
+    ] {
+        let _ = fs::remove_file(dir.join("steps"));
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(hook)
+            .arg(name)
+            .arg(arg)
+            .env("PATH", format!("{}:/usr/bin:/bin", stub.display()))
+            .env("NN_TEST_DIR", &dir)
+            .env("BPFFS_ROOT", dir.join("no-pins"))
+            .env_remove("RPM_PACKAGE_NAME")
+            .env_remove("DPKG_MAINTSCRIPT_PACKAGE")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{name} {arg}: {out:?}");
+        assert_eq!(
+            fs::read_to_string(dir.join("steps")).unwrap_or_default(),
+            want.map(|w| format!("northnarrow {w}\n")).unwrap_or_default(),
+            "{name} {arg}: the step install.sh is asked"
+        );
+    }
+}
+
 /// Row 9: the host-wide grant is asked only by the old-agent fallback
 /// (`legacy_trusted_installer_grant`, called where the installed nn-admin
 /// knows no `installer-window`) in the scripts and the package hooks.
@@ -9836,7 +9903,9 @@ fn the_package_upgrade_runs_the_handover_s_steps_in_order() {
     ));
     let pre = read("deploy/release/pkg/preinst.sh");
     assert!(
-        pre.contains("    upgrade|2) [ \"$bindir\" = /usr/bin ] && step=--package-prepare ;;"),
+        pre.contains(
+            "    upgrade|[2-9]|[1-9][0-9]*) [ \"$bindir\" = /usr/bin ] && step=--package-prepare ;;"
+        ),
         "{pre}"
     );
     assert!(pre.contains("bash \"$script\" \"$step\""), "{pre}");

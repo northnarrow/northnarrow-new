@@ -50,7 +50,10 @@ case "${1:-}" in
         BIN_DIR=/usr/bin UNIT_DIR=/usr/lib/systemd/system REPO_ROOT=/usr/share/northnarrow \
             bash /usr/share/northnarrow/deploy/install.sh --package-configure
         ;;
-    1|2)
+    [1-9]*)
+        # rpm's count of the recorded instances: 3 or more after a
+        # transaction cut by a power loss (both versions recorded; the
+        # pre-unpack hook's note)
         # lot 2.4c: the package handover names its successors from our
         # scriptlet's line only, and rpm sets no RPM_* variable: this hook
         # names its package to the install.sh it runs (as the pre-unpack
