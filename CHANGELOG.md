@@ -25,8 +25,13 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   often it would have denied, denied or alerted, and NorthNarrow's own
   health. Privacy by an allowlist of fields, tested with planted and
   random personal data (`docs/FEEDBACK.md`). `nn-admin status` invites the
-  user at most once a week, on a terminal only; `--stop-asking` switches
-  it off. A "Feedback report" issue template.
+  user at most once a week, on a terminal only; the line names the
+  command that switches it off (`sudo nn-admin feedback-report
+  --stop-asking` under `sudo`), or `/etc/xdg/nn-admin/nn-admin.conf` for
+  a host. Each detection counted by what its record says was done (an
+  anti-tamper record that let the operation through is `alerted`, not
+  `denied`); a value that could not be read is `unknown`, never `0`. A
+  "Feedback report" issue template.
 
 #### Changed
 - Lot 2.4b: `install.sh --upgrade` of a release tree hands the running

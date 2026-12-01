@@ -399,7 +399,7 @@ fn assert_clean(what: &str, text: &str, planted: &[String]) {
 #[test]
 fn a_host_full_of_personal_data_gives_a_report_without_any() {
     let (_dir, paths, files) = pii_host();
-    let mut inputs = collect::collect(&files, &paths, TODAY, 2, Duration::ZERO);
+    let mut inputs = collect::collect(&files, &paths, TODAY, DEFAULT_DAYS, 2, Duration::ZERO);
     inputs.chain_lines = Some(vec![
         ("/home/alice/audit.log".into(), false),
         ("audit".into(), false),
@@ -411,6 +411,7 @@ fn a_host_full_of_personal_data_gives_a_report_without_any() {
     assert_eq!(
         r.activity
             .iter()
+            .flatten()
             .map(|a| a.alerted + a.denied + a.would_deny)
             .sum::<u64>(),
         5
@@ -420,29 +421,33 @@ fn a_host_full_of_personal_data_gives_a_report_without_any() {
     assert_eq!(r.host.distro_version, None);
     assert_eq!(
         r.host.lsms,
-        vec!["lockdown", "capability", OTHER, OTHER, "bpf"]
+        Some(vec!["lockdown", "capability", OTHER, OTHER, "bpf"])
     );
     assert_eq!(r.host.cpus, Some(8));
     assert_eq!(r.host.ram, "8-16 GiB");
-    assert_eq!(r.health.restarts, 1);
+    assert_eq!(r.health.restarts, Some(1));
     assert_eq!(r.health.rss_mib_p50, Some(50));
     assert_eq!(r.health.rss_mib_p99, Some(50));
     // utime + stime of our process only
     assert_eq!(inputs.samples[0].cpu_ticks, 200);
     assert_eq!(r.northnarrow.response_mode, "enforce");
     assert_eq!(
-        r.activity.iter().filter(|a| a.rule == OTHER).count(),
+        r.activity
+            .iter()
+            .flatten()
+            .filter(|a| a.rule == OTHER)
+            .count(),
         1,
         "a rule id of no catalogue is `other`"
     );
     assert_eq!(r.northnarrow.posture, OTHER);
     assert_eq!(r.northnarrow.agent_version, "different");
     assert_eq!(r.northnarrow.deny_self_test, "inconclusive");
-    assert_eq!(r.northnarrow.rule_modes.len(), 1);
+    assert_eq!(r.northnarrow.rule_modes.as_ref().map(Vec::len), Some(1));
     assert!(r.chains.checked);
     assert_eq!(
         r.chains.verify_failures,
-        vec![
+        Some(vec![
             ChainFailure {
                 chain: "audit",
                 count: 1
@@ -451,10 +456,15 @@ fn a_host_full_of_personal_data_gives_a_report_without_any() {
                 chain: OTHER,
                 count: 1
             },
-        ]
+        ])
     );
     // only `/usr/bin/bash` is a named actor
-    let named: Vec<_> = r.activity.iter().filter_map(|a| a.actor).collect();
+    let named: Vec<_> = r
+        .activity
+        .iter()
+        .flatten()
+        .filter_map(|a| a.actor)
+        .collect();
     assert_eq!(named, vec!["bash"]);
     let planted: Vec<String> = PLANTED.iter().map(|s| s.to_string()).collect();
     assert_clean("text", &render_text(&r), &planted);
@@ -465,11 +475,11 @@ fn a_host_full_of_personal_data_gives_a_report_without_any() {
 fn the_same_host_gives_the_same_report() {
     let (_dir, paths, files) = pii_host();
     let a = build(
-        &collect::collect(&files, &paths, TODAY, 0, Duration::ZERO),
+        &collect::collect(&files, &paths, TODAY, 7, 0, Duration::ZERO),
         7,
     );
     let b = build(
-        &collect::collect(&files, &paths, TODAY, 0, Duration::ZERO),
+        &collect::collect(&files, &paths, TODAY, 7, 0, Duration::ZERO),
         7,
     );
     assert_eq!(a, b);
@@ -620,7 +630,7 @@ fn no_socket_in_the_feedback_code() {
 
 #[test]
 fn kernel_releases_keep_numbers_and_known_flavours_only() {
-    let k = |s: &str| kernel_version(s).map(|b| b.0);
+    let k = |s: &str| kernel_version(s).map(|b| b.as_str().to_string());
     assert_eq!(k("6.8.0-45-generic"), Some("6.8.0-45-generic".into()));
     assert_eq!(k("6.12.12+bpo-cloud-amd64"), Some("6.12.12".into()));
     assert_eq!(
@@ -647,7 +657,12 @@ fn distro_and_version_come_from_the_lists() {
     assert_eq!(numbers("1.22.333", 3), Some("1.22.333".into()));
     assert_eq!(numbers("1.2.3.4", 3), None);
     assert_eq!(numbers("12345", 3), None);
-    let os = |t: &str| (distro(Some(t)), distro_version(Some(t)).map(|b| b.0));
+    let os = |t: &str| {
+        (
+            distro(Some(t)),
+            distro_version(Some(t)).map(|b| b.as_str().to_string()),
+        )
+    };
     assert_eq!(
         os("ID=ubuntu\nVERSION_ID=\"24.04\""),
         ("ubuntu", Some("24.04".into()))
@@ -763,7 +778,13 @@ fn detections_are_counted_by_what_the_agent_did_within_the_window() {
                 0,
                 0,
             ),
-            rec("2026-11-29T00:00:00Z", "none", "AntiTamper", 0, 0),
+            rec(
+                "2026-11-29T00:00:00Z",
+                "denied in kernel (anti-tamper LSM hook)",
+                "AntiTamper",
+                0,
+                0,
+            ),
             rec("2026-11-29T00:00:00Z", "none", "File", 0, 0),
             rec("2026-11-29T00:00:00Z", "none", "File", 1000, 0),
             // outside the window: a day too old, a day ahead, no date
@@ -778,17 +799,19 @@ fn detections_are_counted_by_what_the_agent_did_within_the_window() {
     let row = |user: &str| {
         r.activity
             .iter()
+            .flatten()
             .find(|a| a.user == user)
             .map(|a| (a.would_deny, a.denied, a.alerted))
     };
     assert_eq!(row("root"), Some((4, 3, 1)));
     assert_eq!(row("non-root"), Some((0, 0, 1)));
-    assert_eq!(r.activity.len(), 2);
+    assert_eq!(r.activity.as_ref().map(Vec::len), Some(2));
     let one_day = build(&inputs, 1);
     assert_eq!(
         one_day
             .activity
             .iter()
+            .flatten()
             .map(|a| a.would_deny + a.denied + a.alerted)
             .sum::<u64>(),
         4
@@ -832,19 +855,20 @@ fn health_counts_runs_drops_and_degradation_codes() {
         ..Inputs::default()
     };
     let r = build(&inputs, 7);
-    assert_eq!(r.health.restarts, 2);
-    assert_eq!(r.health.event_drops.len(), 8);
+    assert_eq!(r.health.restarts, Some(2));
+    let drops = r.health.event_drops.clone().expect("the beats were read");
+    assert_eq!(drops.len(), 8);
     assert_eq!(
-        r.health.event_drops[0],
+        drops[0],
         EventDrop {
             stage: "kernel ring",
             count: 9
         }
     );
-    assert_eq!(r.health.event_drops[1].count, 2);
+    assert_eq!(drops[1].count, 2);
     assert_eq!(
         r.health.degradations,
-        vec![
+        Some(vec![
             Degradation {
                 code: "bpf_lsm",
                 runs: 2
@@ -853,12 +877,13 @@ fn health_counts_runs_drops_and_degradation_codes() {
                 code: OTHER,
                 runs: 2
             },
-        ]
+        ])
     );
     assert_eq!(
         r.health
             .attach_errors
             .iter()
+            .flatten()
             .map(|a| (a.code, a.count))
             .collect::<Vec<_>>(),
         vec![
@@ -871,7 +896,18 @@ fn health_counts_runs_drops_and_degradation_codes() {
     assert_eq!(r.health.uptime, "under 1 hour");
     assert_eq!(r.northnarrow.posture, "alerted");
     assert_eq!(r.northnarrow.response_mode, "enforce");
-    // no beats: no drops listed, unknowns
+    // a chain with no beats in the window: no drops listed
+    let quiet = build(
+        &Inputs {
+            today: TODAY,
+            heartbeats: Ok(Vec::new()),
+            ..Inputs::default()
+        },
+        7,
+    );
+    assert_eq!(quiet.health.event_drops, Some(Vec::new()));
+    assert_eq!(quiet.health.restarts, Some(0));
+    // nothing read: unknowns
     let empty = build(
         &Inputs {
             today: TODAY,
@@ -879,7 +915,7 @@ fn health_counts_runs_drops_and_degradation_codes() {
         },
         7,
     );
-    assert!(empty.health.event_drops.is_empty());
+    assert_eq!(empty.health.event_drops, None);
     assert_eq!(empty.health.uptime, UNKNOWN);
     assert_eq!(empty.northnarrow.agent_version, UNKNOWN);
     assert_eq!(empty.northnarrow.response_mode, UNKNOWN);
@@ -982,17 +1018,79 @@ fn a_chain_is_read_from_its_oldest_archive_to_its_active_file() {
     std::fs::write(nn_evidence::chainlog::archive_path_for(&active, 1), "one\n").expect("a1");
     std::fs::write(nn_evidence::chainlog::archive_path_for(&active, 2), "two\n").expect("a2");
     let lines = |v: &[&str]| Ok(v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    // lines without a day: every file is the window's
+    let from = window_start(TODAY, 7);
     // the active file is part of the chain: unread, the chain is unread
     assert_eq!(
-        collect::chain_lines(&active),
+        collect::chain_lines(&active, from),
         Err(std::io::ErrorKind::NotFound)
     );
     std::fs::write(&active, "").expect("active");
-    assert_eq!(collect::chain_lines(&active), lines(&["one", "two"]));
+    assert_eq!(collect::chain_lines(&active, from), lines(&["one", "two"]));
     std::fs::write(&active, "three\n").expect("active");
     assert_eq!(
-        collect::chain_lines(&active),
+        collect::chain_lines(&active, from),
         lines(&["one", "two", "three"])
+    );
+}
+
+/// The review of #672 (F5): a long chain is read from its newest file back
+/// to the window's start — never its oldest files first with the window's
+/// own newest records left out past the budget.
+#[test]
+fn a_long_chain_is_read_back_to_the_window_s_start_and_never_cut_silently() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let active = dir.path().join("detections.jsonl");
+    let line = |day: &str, n: u32| format!("{{\"ts\":\"{day}T10:00:00Z\",\"n\":{n}}}\n");
+    // archive 1, the oldest: long before the window, and unreadable (a
+    // directory): reading it would make the chain unread
+    std::fs::create_dir(nn_evidence::chainlog::archive_path_for(&active, 1)).expect("a1");
+    // archive 2 begins before the window and ends inside it
+    let a2 = line("2026-11-20", 1) + &line("2026-11-25", 2);
+    std::fs::write(nn_evidence::chainlog::archive_path_for(&active, 2), &a2).expect("a2");
+    let now = line("2026-11-29", 3) + &line("2026-11-30", 4);
+    std::fs::write(&active, &now).expect("active");
+    let from = window_start(TODAY, 7);
+    let read = collect::chain_lines(&active, from).expect("read back to the window's start");
+    let n: Vec<u64> = read
+        .iter()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok()?.get("n")?.as_u64())
+        .collect();
+    assert_eq!(n, vec![1, 2, 3, 4], "oldest first, the window whole");
+    // a window that reaches further back reads the older file too
+    assert_eq!(
+        collect::chain_lines(&active, window_start(TODAY, 30)),
+        Err(std::io::ErrorKind::IsADirectory)
+    );
+    // the budget spent on the newest files before the window's start: the
+    // chain is unknown, never its newest records dropped
+    let both = (now.len() + a2.len()) as u64;
+    assert_eq!(
+        collect::chain_lines_within(&active, from, both).map(|l| l.len()),
+        Ok(4)
+    );
+    assert_eq!(
+        collect::chain_lines_within(&active, from, both - 1),
+        Err(std::io::ErrorKind::FileTooLarge)
+    );
+    assert_eq!(
+        collect::chain_lines_within(&active, from, now.len() as u64 - 1),
+        Err(std::io::ErrorKind::FileTooLarge)
+    );
+    // a file that begins ON the window's first day: the older file may hold
+    // that day's earlier records, and is read
+    let day2 = tempfile::tempdir().expect("tempdir");
+    let active = day2.path().join("detections.jsonl");
+    std::fs::write(
+        nn_evidence::chainlog::archive_path_for(&active, 1),
+        line("2026-11-23", 5) + &line("2026-11-24", 6),
+    )
+    .expect("a1");
+    std::fs::write(&active, line("2026-11-24", 7)).expect("active");
+    assert_eq!(
+        collect::chain_lines(&active, from).map(|l| l.len()),
+        Ok(3),
+        "the window's first day whole"
     );
 }
 
@@ -1001,21 +1099,22 @@ fn rule_modes_never_carry_exemptions() {
     // no file: the built-in policy; a file that cannot be read: unknown
     let builtin = rule_modes(Err(&std::io::ErrorKind::NotFound));
     assert_eq!(builtin, rule_modes(Ok("")));
-    assert!(rule_modes(Err(&std::io::ErrorKind::PermissionDenied)).is_empty());
+    assert_eq!(rule_modes(Err(&std::io::ErrorKind::PermissionDenied)), None);
     let rule = some_rule();
     let modes = rule_modes(Ok(
         format!("alert {rule}\nexempt {rule} uid 4242\n").as_str()
     ));
     assert_eq!(
         modes,
-        vec![RuleMode {
+        Some(vec![RuleMode {
             rule,
             mode: "alert"
-        }]
+        }])
     );
     assert!(
         rule_modes(Ok("this is not a policy\n"))
             .iter()
+            .flatten()
             .all(|m| m.rule != OTHER)
     );
 }
@@ -1032,6 +1131,7 @@ fn home() -> (tempfile::TempDir, invite::Files) {
     let files = invite::Files {
         home: Some(dir.path().to_path_buf()),
         system_config: dir.path().join("system.conf"),
+        root: false,
     };
     (dir, files)
 }
@@ -1102,6 +1202,7 @@ fn the_invitation_never_writes_below_a_home_that_is_not_this_users() {
         // refuses it
         home: Some(std::path::PathBuf::from("/tmp")),
         system_config: std::path::PathBuf::from("/nonexistent"),
+        root: false,
     };
     assert_eq!(shown(&files, false, true, TODAY), None);
     assert!(invite::set_asking(&files, false).is_err());
@@ -1135,4 +1236,298 @@ fn the_invitation_never_writes_through_a_link_and_hides_when_it_cannot_record() 
         ..files
     };
     assert_eq!(shown(&no_home, false, true, TODAY), None);
+}
+
+// ------------------------------------------------------------ review of #672
+
+/// The review of #672 (F1): an anti-tamper record that let the operation
+/// through (`not refused: …`) was counted as `denied`, by its sensor. Each
+/// is counted by what its response says happened — the agent's own texts.
+#[test]
+fn anti_tamper_records_count_by_what_the_kernel_did_not_by_their_sensor() {
+    let rule = some_rule();
+    let at = |response: &str| {
+        json!({"ts": "2026-11-30T10:00:00Z", "rule_id": rule, "sensor": "AntiTamper",
+            "response": response, "principal": {"uid": 0, "comm": "x"}})
+        .to_string()
+    };
+    let inputs = Inputs {
+        today: TODAY,
+        detections: Ok(vec![
+            // let through, recorded
+            at(
+                "not refused: signal 9 to protected pid 4242 let through (PID 1 under the \
+                window's stop grant or as systemd-shutdown, the agent's family, the process \
+                itself)",
+            ),
+            at(
+                "not refused: program id 213 loaded inside a trusted-installer window, held — \
+                its runs, attaches and handles outside a window are refused",
+            ),
+            at(
+                "not refused: a taint flag of code entering the kernel, read by the \
+                kernel-state round",
+            ),
+            at("not refused: the trusted-installer window closed in kernel"),
+            at("recorded (the trusted-installer window's ring: grant)"),
+            // refused
+            at("denied in kernel (anti-tamper LSM hook)"),
+            at("denied in kernel (the BPF guard: a handle on the agent's own object)"),
+            at("refused by the coexistence policy: re-attached by its own service"),
+            at(
+                "the hook refused; the kernel's outcome not observed (a read-mode access \
+                check, which the kernel may let through past the hook)",
+            ),
+        ]),
+        ..Inputs::default()
+    };
+    let r = build(&inputs, 7);
+    let rows: Vec<_> = r.activity.iter().flatten().collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].would_deny, rows[0].denied, rows[0].alerted),
+        (0, 4, 5)
+    );
+}
+
+/// The forms of the other records: shadow and audit (`would …`), a record
+/// only (`recorded: the exec ran`), an action and how it went.
+#[test]
+fn every_response_form_is_counted_as_it_reads() {
+    use Outcome::*;
+    for (response, want) in [
+        (None, Alerted),
+        (Some("none"), Alerted),
+        (Some("would have: KillProcess"), WouldDeny),
+        (Some("would deny (audit): the exec ran"), WouldDeny),
+        (Some("would refuse"), WouldDeny),
+        (Some("suppressed (detect-only)"), WouldDeny),
+        (Some("recorded: the exec ran"), Alerted),
+        (
+            Some("recorded only (exploit guard v2, detect, caught at x): the task continues"),
+            Alerted,
+        ),
+        (Some("not refused: nothing to opt out of"), Alerted),
+        (Some("denied at exec (EACCES): x"), Denied),
+        (Some("killed in kernel (SIGKILL from x)"), Denied),
+        (Some("refused (-EPERM) and killed in kernel at x"), Denied),
+        (
+            Some("enforce: the kernel could not send SIGKILL from x — the task was NOT stopped"),
+            Denied,
+        ),
+        (Some("KillProcess"), Denied),
+        (Some("KillProcess (already gone)"), Denied),
+        (Some("Quarantine (failed: x)"), Denied),
+        // `none` is a whole response, not a prefix
+        (Some("nonesuch"), Denied),
+    ] {
+        assert_eq!(outcome_of(response), want, "{response:?}");
+    }
+    // every form is reached, the first that matches wins
+    for (form, outcome) in RESPONSE_FORMS {
+        assert_eq!(response_form(form), Some((*form, *outcome)), "{form}");
+    }
+}
+
+/// The review of #672 (F4, its probe made a test): without sudo the
+/// agent's records cannot be read, and the report said `activity: (none)`
+/// and `restarts: 0` — a quiet, healthy host. Every value not read is
+/// `unknown`, in the file as on the screen.
+#[test]
+fn records_that_could_not_be_read_are_unknown_never_zero_or_none() {
+    let denied = std::io::ErrorKind::PermissionDenied;
+    let inputs = Inputs {
+        today: TODAY,
+        os_release: Ok("ID=ubuntu\nVERSION_ID=\"24.04\"\n".into()),
+        kernel_release: Ok("6.8.0-45-generic\n".into()),
+        detections: Err(denied),
+        heartbeats: Err(denied),
+        manifest: Err(denied),
+        rule_policy: Err(denied),
+        ..Inputs::default()
+    };
+    let r = build(&inputs, 7);
+    assert_eq!(r.activity, None);
+    assert_eq!(r.health.restarts, None);
+    assert_eq!(r.health.event_drops, None);
+    assert_eq!(r.health.degradations, None);
+    assert_eq!(r.health.attach_errors, None);
+    assert_eq!(r.northnarrow.rule_modes, None);
+    assert_eq!(r.chains.verify_failures, None);
+    assert_eq!(r.host.lsms, None);
+    let t = render_text(&r);
+    for zero in [
+        "restarts: 0",
+        "(none)",
+        "degradations: (none)",
+        "event_drops: (none)",
+        "rule_modes: (none)",
+    ] {
+        assert!(!t.contains(zero), "`{zero}` for a record not read:\n{t}");
+    }
+    for unknown in [
+        "\n[activity]\nunknown\n",
+        "restarts: unknown",
+        "degradations: unknown",
+        "event_drops: unknown",
+        "attach_errors: unknown",
+        "rule_modes: unknown",
+        "verify_failures: unknown",
+        "uptime: unknown",
+        "cpu_percent_p50: unknown",
+        "lsms: unknown",
+        "bpf_lsm: unknown",
+    ] {
+        assert!(t.contains(unknown), "`{unknown}` missing:\n{t}");
+    }
+    let json = to_json(&r);
+    assert_eq!(json["activity"], Value::Null);
+    assert_eq!(json["health"]["restarts"], Value::Null);
+    // read and empty is `(none)`, under its own header
+    let quiet = build(
+        &Inputs {
+            today: TODAY,
+            detections: Ok(Vec::new()),
+            ..Inputs::default()
+        },
+        7,
+    );
+    assert_eq!(quiet.activity, Some(Vec::new()));
+    assert!(render_text(&quiet).contains("\n[activity]\n(none)\n"));
+}
+
+/// The review of #672 (F8): an empty or unknown `activity` is printed
+/// under its own header, never as if it were the `[host]` section's.
+#[test]
+fn a_list_of_the_report_is_under_its_own_header_even_empty() {
+    let r = build(
+        &Inputs {
+            today: TODAY,
+            detections: Ok(Vec::new()),
+            ..Inputs::default()
+        },
+        7,
+    );
+    let t = render_text(&r);
+    let host = t.split("\n[host]\n").nth(1).expect("[host]");
+    let host = host.split("\n\n").next().unwrap_or("");
+    assert!(!host.contains("activity"), "{host}");
+    assert!(is_list_field("activity"));
+    assert!(!is_list_field("health"));
+    assert!(!is_list_field("act"));
+}
+
+/// The review of #672 (F2): the invitation shows under `sudo nn-admin
+/// status`, where the setting is root's: the line names the command its
+/// reader must run — with `sudo` — to switch it off.
+#[test]
+fn the_invitation_names_the_command_that_switches_it_off_for_its_reader() {
+    let (_d, files) = home();
+    let as_root = invite::Files {
+        root: true,
+        ..files.clone()
+    };
+    let line = shown(&as_root, false, true, TODAY).expect("shown");
+    assert!(
+        line.contains("(`sudo nn-admin feedback-report --stop-asking`"),
+        "{line}"
+    );
+    let (_d2, user) = home();
+    let line = shown(&user, false, true, TODAY).expect("shown");
+    assert!(
+        line.contains("(`nn-admin feedback-report --stop-asking`"),
+        "{line}"
+    );
+    assert_eq!(invite::line(true), invite::LINE_AS_ROOT);
+    assert_eq!(invite::line(false), invite::LINE);
+    // the reader's switch is the one the next run reads
+    invite::set_asking(&as_root, false).expect("stop");
+    assert_eq!(shown(&as_root, false, true, TODAY + 30), None);
+}
+
+/// The review of #672 (F3): the host-wide setting is outside the agent's
+/// own configuration directory, where self-protection refuses a new file
+/// (the agent's test holds it outside every protected tree).
+#[test]
+fn the_host_setting_is_outside_the_agent_s_directory() {
+    let p = Path::new(invite::SYSTEM_CONFIG);
+    assert!(p.is_absolute());
+    assert!(!p.starts_with("/etc/northnarrow"), "{}", p.display());
+    assert_eq!(invite::Files::from_env().system_config, p);
+}
+
+/// The review of #672 (F6): a report string is never made from a string
+/// read of the host. `Built`'s field is private to its module; no
+/// constructor is added to it, and no `&'static str` is made by leaking.
+#[test]
+fn nothing_builds_a_report_string_but_its_constructors() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let main = std::fs::read_to_string(dir.join("feedback_report.rs")).expect("source");
+    let (before, rest) = main.split_once("\nmod built {\n").expect("mod built");
+    let (module, after) = rest.split_once("\n}\n").expect("the end of mod built");
+    let fns: BTreeSet<&str> = module
+        .lines()
+        .filter_map(|l| l.trim().split_once("fn ").map(|(_, r)| r))
+        .filter_map(|r| r.split('(').next())
+        .collect();
+    assert_eq!(
+        fns,
+        ["as_str", "day", "kernel", "version"].into_iter().collect(),
+        "a new way to make a Built"
+    );
+    let cli = std::fs::read_to_string(dir.join("cli.rs")).expect("cli.rs");
+    let cmd = cli
+        .split("\nfn feedback_report_cmd<")
+        .nth(1)
+        .and_then(|b| b.split("\n}\n").next())
+        .expect("feedback_report_cmd");
+    let others = [
+        ("feedback_report.rs", format!("{before}\n{after}")),
+        (
+            "collect.rs",
+            std::fs::read_to_string(dir.join("feedback_report/collect.rs")).expect("collect"),
+        ),
+        (
+            "invite.rs",
+            std::fs::read_to_string(dir.join("feedback_report/invite.rs")).expect("invite"),
+        ),
+        ("cli.rs feedback_report_cmd", cmd.to_string()),
+    ];
+    for (name, text) in &others {
+        for (n, line) in text.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            for word in [
+                "leak(",
+                "Built(",
+                "(Built)",
+                "Built {",
+                "unsafe",
+                "transmute",
+            ] {
+                if word == "Built {" && code.contains("impl Built {") {
+                    continue;
+                }
+                assert!(!code.contains(word), "{name}:{}: `{word}`", n + 1);
+            }
+        }
+    }
+    assert!(
+        others.iter().all(|(_, t)| t.lines().count() > 20),
+        "the ratchet reads the sources"
+    );
+}
+
+/// The review of #672 (F7): the notice says what the report holds
+/// exactly: numbers and words from fixed lists.
+#[test]
+fn the_notice_says_numbers_and_words_from_fixed_lists() {
+    let text = NOTICE.join(" ");
+    assert!(
+        text.contains("only numbers, and words from fixed lists"),
+        "{text}"
+    );
+    assert!(!text.contains("only numbers about"), "{text}");
+    for l in NOTICE {
+        assert!(l.chars().count() <= 72, "too wide for the box: {l}");
+    }
 }

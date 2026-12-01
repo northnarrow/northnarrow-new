@@ -324,8 +324,10 @@ experimental, off by default).
   user reads and shares by hand ([the feedback page](https://github.com/northnarrow/northnarrow-new/blob/main/docs/FEEDBACK.md)). `nn-admin status`
   adds one invitation line at most once a week when its output is a
   terminal; scripts, pipes, `--json` and `NO_COLOR` never see it.
-  `nn-admin feedback-report --stop-asking` switches it off for a user,
-  `feedback_invite = off` in `/etc/northnarrow/nn-admin.conf` for a host.
+  `sudo nn-admin feedback-report --stop-asking` (the command the line
+  names, run as the line's reader ran `status`) switches it off,
+  `feedback_invite = off` in `/etc/xdg/nn-admin/nn-admin.conf` for a host
+  (outside `/etc/northnarrow`, where self-protection refuses a new file).
 - Nothing to configure.
 
 ## 11. What the stage's lab round measured

@@ -282,3 +282,45 @@ impl AdminHost for AgentAdminHost {
         Box::new(AgentHostFiles)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    /// The review of #672 (F3): `docs/FEEDBACK.md` tells an administrator
+    /// to switch the feedback invitation off for a host by creating
+    /// nn-admin's host-wide setting file. They must be able to, with the
+    /// agent running, and raise no alarm: the file and the directories it
+    /// is made in lie outside every directory the agent's self-protection
+    /// registers (a new file there is refused, and recorded as tampering)
+    /// and outside every path the file-integrity monitor watches.
+    #[test]
+    fn the_feedback_host_setting_is_outside_every_protected_or_watched_path() {
+        use nn_linux::anti_tamper::filesystem as fs;
+        let setting = Path::new(nn_admin::feedback_report::invite::SYSTEM_CONFIG);
+        let mut guarded: Vec<&str> = vec![fs::CONFIG_DIR, fs::STATE_DIR];
+        guarded.extend(fs::NOCREATE_UNIT_DIRS);
+        guarded.extend(fs::BINARY_AND_UNIT_PATHS);
+        let fim = include_str!(concat!(env!("NN_REPO_ROOT"), "/configs/fim-paths.v1"));
+        let watched: Vec<&str> = fim
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with('/'))
+            .filter_map(|l| l.split_whitespace().next())
+            .collect();
+        assert!(watched.len() > 50, "the FIM list read: {}", watched.len());
+        for p in guarded.iter().chain(&watched) {
+            assert!(
+                !setting.starts_with(p),
+                "{} lies under {p}",
+                setting.display()
+            );
+            // nor is a directory it is made in (`mkdir -p`) one of them
+            assert!(
+                setting.ancestors().all(|a| a != Path::new(p)),
+                "{p} holds {}",
+                setting.display()
+            );
+        }
+    }
+}

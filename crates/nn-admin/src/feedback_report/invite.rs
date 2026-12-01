@@ -5,11 +5,19 @@
 //!
 //! The switch is nn-admin's own setting: `feedback_invite = off` in
 //! `$HOME/.config/nn-admin/nn-admin.conf` (or, for every user of the host,
-//! in `/etc/northnarrow/nn-admin.conf`; the user's file wins). The agent
-//! never reads it and it changes nothing the agent does, so it is not a
-//! signed operator setting. When the invitation was last shown is kept in
+//! in [`SYSTEM_CONFIG`]; the user's file wins). The agent never reads it
+//! and it changes nothing the agent does, so it is not a signed operator
+//! setting, and it lives outside the agent's own directories, which its
+//! self-protection keeps (`/etc/northnarrow` refuses a new file outside a
+//! trusted-installer window). When the invitation was last shown is kept in
 //! `$HOME/.local/state/nn-admin/feedback-invite`; when that cannot be
 //! written, the invitation is not shown (it must never show on every call).
+//!
+//! The setting and the state are the running user's: under `sudo` (the
+//! only way `nn-admin status`, and so the invitation, runs on most hosts)
+//! root's. So the line names `sudo nn-admin feedback-report --stop-asking`
+//! when it shows to root: the command its reader must run to switch off
+//! the line they saw.
 
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -18,16 +26,30 @@ use std::path::{Path, PathBuf};
 /// Days between two invitations.
 pub const EVERY_DAYS: i64 = 7;
 
-/// The line.
+/// The line, shown to a user other than root.
 pub const LINE: &str = "Could you help? `sudo nn-admin feedback-report` writes an anonymous \
 report on how NorthNarrow behaves here, for you to read and, if you like, share. \
 (`nn-admin feedback-report --stop-asking` hides this line.)";
 
+/// The line shown to root (`sudo nn-admin status`): the switch is root's
+/// setting, so the command that hides it runs under `sudo` too.
+pub const LINE_AS_ROOT: &str = "Could you help? `sudo nn-admin feedback-report` writes an \
+anonymous report on how NorthNarrow behaves here, for you to read and, if you like, share. \
+(`sudo nn-admin feedback-report --stop-asking` hides this line.)";
+
+/// The line for a run as root or not.
+pub fn line(root: bool) -> &'static str {
+    if root { LINE_AS_ROOT } else { LINE }
+}
+
 /// The setting's key.
 pub const KEY: &str = "feedback_invite";
 
-/// The host-wide setting file.
-pub const SYSTEM_CONFIG: &str = "/etc/northnarrow/nn-admin.conf";
+/// The host-wide setting file: the system-wide place of the XDG base
+/// directories (`$XDG_CONFIG_DIRS`' default `/etc/xdg`) beside the user's
+/// `~/.config/nn-admin/nn-admin.conf` — outside `/etc/northnarrow`, where
+/// the agent's self-protection refuses an administrator's new file.
+pub const SYSTEM_CONFIG: &str = "/etc/xdg/nn-admin/nn-admin.conf";
 
 /// Where the invitation's setting and state live.
 #[derive(Debug, Clone)]
@@ -36,16 +58,19 @@ pub struct Files {
     pub home: Option<PathBuf>,
     /// The host-wide setting file.
     pub system_config: PathBuf,
+    /// Whether this run is root's (the line names `sudo`).
+    pub root: bool,
 }
 
 impl Files {
-    /// `$HOME`, and the host-wide file.
+    /// `$HOME`, the host-wide file, and whether this run is root's.
     pub fn from_env() -> Self {
         Files {
             home: std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .filter(|h| h.is_absolute()),
             system_config: PathBuf::from(SYSTEM_CONFIG),
+            root: rustix::process::geteuid().is_root(),
         }
     }
 
@@ -128,7 +153,7 @@ pub fn take(
         return Ok(None);
     }
     write_below_home(files, &state, &format!("{today}\n"))?;
-    Ok(Some(LINE))
+    Ok(Some(line(files.root)))
 }
 
 /// Switch the invitation on or off in the user's config; the file written.

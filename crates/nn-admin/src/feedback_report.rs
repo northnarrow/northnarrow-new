@@ -88,22 +88,77 @@ pub const OTHER: &str = "other";
 /// The word for a value that could not be read.
 pub const UNKNOWN: &str = "unknown";
 
-/// A string of the report made only of digits, dots and dashes, and at most
-/// one word of a closed list: never a copy of what the host holds.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(transparent)]
-pub struct Built(String);
+pub use built::Built;
 
-impl Built {
-    /// `YYYY-MM-DD` of `day` (days since 1970-01-01).
-    pub fn day(day: i64) -> Self {
-        let (y, m, d) = civil_from_days(day);
-        Built(format!("{y:04}-{m:02}-{d:02}"))
-    }
+/// [`Built`] and its only constructors: its field is private to this
+/// module, so nothing else (the collector, the invitation, the CLI) can
+/// make one from a string it read (`nothing_builds_a_report_string_but_its_constructors`
+/// holds the module to these).
+mod built {
+    use serde::Serialize;
 
-    /// The text.
-    pub fn as_str(&self) -> &str {
-        &self.0
+    /// A string of the report made only of digits, dots and dashes, and at
+    /// most one word of a closed list: never a copy of what the host holds.
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+    #[serde(transparent)]
+    pub struct Built(String);
+
+    impl Built {
+        /// `YYYY-MM-DD` of `day` (days since 1970-01-01).
+        pub fn day(day: i64) -> Self {
+            let (y, m, d) = super::civil_from_days(day);
+            Built(format!("{y:04}-{m:02}-{d:02}"))
+        }
+
+        /// The text.
+        pub fn as_str(&self) -> &str {
+            &self.0
+        }
+
+        /// `s` when it is 1 to `max` groups of 1–4 digits joined by dots
+        /// ([`super::numbers`]).
+        pub(super) fn version(s: &str, max: usize) -> Option<Self> {
+            super::numbers(s, max).map(Built)
+        }
+
+        /// The kernel's release, rebuilt from its numbers and a flavour of
+        /// the list: `6.8.0-45-generic`, `5.14.0-427.el9`, `6.12.12`.
+        /// Anything a custom build adds (a name, a host) is dropped.
+        pub(super) fn kernel(release: &str) -> Option<Self> {
+            use super::{EL_TAGS, KERNEL_FLAVOURS, numbers};
+            let release = release.trim();
+            let end = release
+                .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .unwrap_or(release.len());
+            let base = numbers(release[..end].trim_end_matches('.'), 3)?;
+            let rest = &release[end..];
+            let mut out = base;
+            // the distribution's build number: `-45`, `-427.13.1`
+            if let Some(r) = rest.strip_prefix('-') {
+                let n_end = r
+                    .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+                    .unwrap_or(r.len());
+                if let Some(abi) = numbers(r[..n_end].trim_end_matches('.'), 4) {
+                    out.push('-');
+                    out.push_str(&abi);
+                }
+                let tail = &r[n_end..];
+                if let Some(f) = tail
+                    .strip_prefix('-')
+                    .and_then(|t| KERNEL_FLAVOURS.iter().find(|f| **f == t))
+                {
+                    out.push('-');
+                    out.push_str(f);
+                } else if let Some(tag) = r
+                    .split(['.', '_', '-'])
+                    .find_map(|w| EL_TAGS.iter().find(|t| **t == w))
+                {
+                    out.push('.');
+                    out.push_str(tag);
+                }
+            }
+            Some(Built(out))
+        }
     }
 }
 
@@ -115,7 +170,8 @@ pub struct Report {
     pub days: u32,
     pub northnarrow: Program,
     pub host: Host,
-    pub activity: Vec<Activity>,
+    /// `None` (`unknown`) when the detections could not be read.
+    pub activity: Option<Vec<Activity>>,
     pub health: Health,
     pub chains: Chains,
 }
@@ -136,8 +192,9 @@ pub struct Program {
     pub deny_hooks_expected: Option<u64>,
     /// `denied` (the deny hooks run), `not_denied`, `inconclusive`.
     pub deny_self_test: &'static str,
-    /// The rules the policy file on disk sets a mode for.
-    pub rule_modes: Vec<RuleMode>,
+    /// The rules the policy file on disk sets a mode for; `None`
+    /// (`unknown`) when it could not be read.
+    pub rule_modes: Option<Vec<RuleMode>>,
 }
 
 /// One rule's mode in the policy file.
@@ -157,7 +214,8 @@ pub struct Host {
     pub cpus: Option<u32>,
     /// A size class.
     pub ram: &'static str,
-    pub lsms: Vec<&'static str>,
+    /// `None` (`unknown`) when the kernel's list could not be read.
+    pub lsms: Option<Vec<&'static str>>,
     pub btf: Option<bool>,
     /// `active` or `not active`.
     pub bpf_lsm: &'static str,
@@ -187,10 +245,13 @@ pub struct Health {
     pub cpu_percent_p99: Option<f64>,
     pub rss_mib_p50: Option<u64>,
     pub rss_mib_p99: Option<u64>,
-    pub event_drops: Vec<EventDrop>,
-    pub degradations: Vec<Degradation>,
-    pub attach_errors: Vec<AttachError>,
-    pub restarts: u64,
+    /// `None` (`unknown`), as `degradations` and `restarts`, when the
+    /// heartbeat chain could not be read.
+    pub event_drops: Option<Vec<EventDrop>>,
+    pub degradations: Option<Vec<Degradation>>,
+    /// `None` (`unknown`) when the boot's manifest could not be read.
+    pub attach_errors: Option<Vec<AttachError>>,
+    pub restarts: Option<u64>,
     /// A bucket.
     pub uptime: &'static str,
 }
@@ -220,7 +281,8 @@ pub struct AttachError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Chains {
     pub checked: bool,
-    pub verify_failures: Vec<ChainFailure>,
+    /// `None` (`unknown`) when not checked.
+    pub verify_failures: Option<Vec<ChainFailure>>,
 }
 
 /// One chain's lines that did not verify.
@@ -451,7 +513,7 @@ fn word(list: &[&'static str], s: &str) -> &'static str {
 /// the same inputs give the same report.
 pub fn build(inputs: &Inputs, days: u32) -> Report {
     let days = days.clamp(1, MAX_DAYS);
-    let from = inputs.today - i64::from(days) + 1;
+    let from = window_start(inputs.today, days);
     let in_window = |ts: Option<&str>| {
         ts.and_then(day_of)
             .is_some_and(|d| d >= from && d <= inputs.today)
@@ -461,18 +523,24 @@ pub fn build(inputs: &Inputs, days: u32) -> Report {
         .as_deref()
         .ok()
         .and_then(|m| serde_json::from_str(m).ok());
-    let lines = |r: &Read<Vec<String>>| r.as_deref().unwrap_or(&[]).to_vec();
-    let beats: Vec<Value> = lines(&inputs.heartbeats)
-        .iter()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter(|b| in_window(b.get("ts").and_then(Value::as_str)))
-        .collect();
-    let lsms = lsm_list(inputs.lsm.as_deref().ok());
+    // a chain that could not be read: its numbers unknown, never zero
+    let beats: Option<Vec<Value>> = inputs.heartbeats.as_ref().ok().map(|lines| {
+        lines
+            .iter()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|b| in_window(b.get("ts").and_then(Value::as_str)))
+            .collect()
+    });
+    let lsms = inputs.lsm.as_deref().ok().map(lsm_list);
     Report {
         schema: SCHEMA,
         generated_on: Built::day(inputs.today),
         days,
-        northnarrow: program(manifest.as_ref(), &beats, inputs.rule_policy.as_deref()),
+        northnarrow: program(
+            manifest.as_ref(),
+            beats.as_deref().unwrap_or(&[]),
+            inputs.rule_policy.as_deref(),
+        ),
         host: Host {
             distro: distro(inputs.os_release.as_deref().ok()),
             distro_version: distro_version(inputs.os_release.as_deref().ok()),
@@ -484,18 +552,28 @@ pub fn build(inputs: &Inputs, days: u32) -> Report {
             arch: inputs.arch.as_deref().map_or(UNKNOWN, |a| word(ARCHES, a)),
             cpus: inputs.cpus.ok().map(|c| c.min(4096)),
             ram: ram_class(inputs.mem_total_kib.ok()),
-            bpf_lsm: match &inputs.lsm {
-                Err(_) => UNKNOWN,
-                Ok(_) if lsms.contains(&"bpf") => "active",
-                Ok(_) => "not active",
+            bpf_lsm: match &lsms {
+                None => UNKNOWN,
+                Some(l) if l.contains(&"bpf") => "active",
+                Some(_) => "not active",
             },
             lsms,
             btf: inputs.btf.ok(),
         },
-        activity: activity(&lines(&inputs.detections), &in_window),
-        health: health(&inputs.samples, &beats, manifest.as_ref()),
+        activity: inputs
+            .detections
+            .as_ref()
+            .ok()
+            .map(|lines| activity(lines, &in_window)),
+        health: health(&inputs.samples, beats.as_deref(), manifest.as_ref()),
         chains: chains(inputs.chain_lines.as_deref()),
     }
+}
+
+/// The first day of a window of `days` days (`1..=MAX_DAYS`) ending
+/// `today`, in days since 1970-01-01.
+pub fn window_start(today: i64, days: u32) -> i64 {
+    today - i64::from(days.clamp(1, MAX_DAYS)) + 1
 }
 
 /// `program`: the version, the modes.
@@ -542,14 +620,14 @@ fn program(
 }
 
 /// The modes the rule policy gives, by rule, as the agent's start reads the
-/// file (the built-in policy without one; none when the file could not be
-/// read: unknown); never its exemptions (paths, uids, units).
-fn rule_modes(policy: Result<&str, &std::io::ErrorKind>) -> Vec<RuleMode> {
+/// file (the built-in policy without one; `None`, unknown, when the file
+/// could not be read); never its exemptions (paths, uids, units).
+fn rule_modes(policy: Result<&str, &std::io::ErrorKind>) -> Option<Vec<RuleMode>> {
     use nn_core::decision::rule_policy::{DEFAULT_LOCAL, boot_policy};
     let text = match policy {
         Ok(t) => Some(t),
         Err(std::io::ErrorKind::NotFound) => None,
-        Err(_) => return Vec::new(),
+        Err(_) => return None,
     };
     let boot = boot_policy(text.map(|t| (std::path::Path::new(DEFAULT_LOCAL), t)));
     let mut out: Vec<RuleMode> = boot
@@ -561,7 +639,7 @@ fn rule_modes(policy: Result<&str, &std::io::ErrorKind>) -> Vec<RuleMode> {
         })
         .collect();
     out.sort();
-    out
+    Some(out)
 }
 
 /// A rule id of the catalogue compiled in, else [`OTHER`].
@@ -580,7 +658,7 @@ fn distro(os_release: Option<&str>) -> &'static str {
 /// `VERSION_ID`, when it is numbers: `24.04`, `13`, `9.4`.
 fn distro_version(os_release: Option<&str>) -> Option<Built> {
     let v = os_release.and_then(|t| os_release_value(t, "VERSION_ID"))?;
-    numbers(&v, 3).map(Built)
+    Built::version(&v, 3)
 }
 
 /// The value of `key` in an `os-release` text, unquoted.
@@ -603,41 +681,9 @@ fn numbers(s: &str, max: usize) -> Option<String> {
 }
 
 /// The kernel's release, rebuilt from its numbers and a flavour of the
-/// list: `6.8.0-45-generic`, `5.14.0-427.el9`, `6.12.12`. Anything a custom
-/// build adds (a name, a host) is dropped.
+/// list ([`Built::kernel`]).
 fn kernel_version(release: &str) -> Option<Built> {
-    let release = release.trim();
-    let end = release
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(release.len());
-    let base = numbers(release[..end].trim_end_matches('.'), 3)?;
-    let rest = &release[end..];
-    let mut out = base;
-    // the distribution's build number: `-45`, `-427.13.1`
-    if let Some(r) = rest.strip_prefix('-') {
-        let n_end = r
-            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-            .unwrap_or(r.len());
-        if let Some(abi) = numbers(r[..n_end].trim_end_matches('.'), 4) {
-            out.push('-');
-            out.push_str(&abi);
-        }
-        let tail = &r[n_end..];
-        if let Some(f) = tail
-            .strip_prefix('-')
-            .and_then(|t| KERNEL_FLAVOURS.iter().find(|f| **f == t))
-        {
-            out.push('-');
-            out.push_str(f);
-        } else if let Some(tag) = r
-            .split(['.', '_', '-'])
-            .find_map(|w| EL_TAGS.iter().find(|t| **t == w))
-        {
-            out.push('.');
-            out.push_str(tag);
-        }
-    }
-    Some(Built(out))
+    Built::kernel(release)
 }
 
 /// The RAM's size class.
@@ -657,38 +703,70 @@ fn ram_class(kib: Option<u64>) -> &'static str {
 }
 
 /// The active LSMs, in the kernel's order, each a word of the list.
-fn lsm_list(lsm: Option<&str>) -> Vec<&'static str> {
-    lsm.map(|l| {
-        l.trim()
-            .split(',')
-            .filter(|s| !s.is_empty())
-            .map(|s| word(LSMS, s.trim()))
-            .collect()
-    })
-    .unwrap_or_default()
+fn lsm_list(lsm: &str) -> Vec<&'static str> {
+    lsm.trim()
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(|s| word(LSMS, s.trim()))
+        .collect()
 }
 
-/// What a detection's `response` says the agent did.
-#[derive(Clone, Copy)]
-enum Outcome {
+/// What a detection's `response` says happened, as the report counts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// It would have acted: shadow, detect-only, audit.
     WouldDeny,
+    /// NorthNarrow acted, or refused (in the kernel or before it), or tried
+    /// to act (the record says how it went).
     Denied,
+    /// It let the operation through and recorded it, or only recorded.
     Alerted,
 }
 
-fn outcome(record: &Value) -> Outcome {
-    let response = record
-        .get("response")
-        .and_then(Value::as_str)
-        .unwrap_or("none");
-    let sensor = record.get("sensor").and_then(Value::as_str).unwrap_or("");
-    if response.starts_with("would have") || response.starts_with("suppressed") {
-        Outcome::WouldDeny
-    } else if response != "none" || sensor == "AntiTamper" {
-        Outcome::Denied
-    } else {
-        Outcome::Alerted
-    }
+/// How the agent's records' `response` begins, and what each form says
+/// happened — by what the record says was done, never by its sensor: an
+/// anti-tamper record that let the operation through (`not refused: signal
+/// 9 … let through`, a load held inside a window, a mount noted) is not a
+/// denial. A response of none of these forms is an action's name
+/// (`KillProcess`, `KillProcess (already gone)`): [`Outcome::Denied`].
+/// The agent's `every_anti_tamper_response_has_a_form_the_feedback_report_knows`
+/// holds every anti-tamper response to a form of this list.
+pub const RESPONSE_FORMS: &[(&str, Outcome)] = &[
+    // shadow and detect-only (`would have: KillProcess`), audit (`would
+    // deny (audit): the exec ran`, `would refuse`)
+    ("would ", Outcome::WouldDeny),
+    ("suppressed", Outcome::WouldDeny),
+    // a rule that only records
+    ("none", Outcome::Alerted),
+    // anti-tamper: let through, recorded
+    ("not refused", Outcome::Alerted),
+    // `recorded: the exec ran`, `recorded only (…)`, a window ring's record
+    ("recorded", Outcome::Alerted),
+    // `denied in kernel (…)`, `denied at exec (EACCES)`
+    ("denied", Outcome::Denied),
+    // `refused (-EPERM) and killed …`, `refused by the coexistence policy`
+    ("refused", Outcome::Denied),
+    // a read-mode check the hook refused (the kernel's outcome not observed)
+    ("the hook refused", Outcome::Denied),
+    ("killed", Outcome::Denied),
+    // enforce, the kill could not be sent (the record says so)
+    ("enforce:", Outcome::Denied),
+];
+
+/// The form of [`RESPONSE_FORMS`] `response` begins with (`none` whole).
+pub fn response_form(response: &str) -> Option<(&'static str, Outcome)> {
+    RESPONSE_FORMS.iter().copied().find(|(form, _)| {
+        if *form == "none" {
+            response == "none"
+        } else {
+            response.starts_with(form)
+        }
+    })
+}
+
+/// What a detection's `response` says happened (no response: none).
+pub fn outcome_of(response: Option<&str>) -> Outcome {
+    response_form(response.unwrap_or("none")).map_or(Outcome::Denied, |(_, o)| o)
 }
 
 /// The detections of the window, counted by rule and class of actor.
@@ -725,7 +803,7 @@ fn activity(lines: &[String], in_window: &dyn Fn(Option<&str>) -> bool) -> Vec<A
             .and_then(Value::as_u64)
             .unwrap_or(0);
         let c = counts.entry((rule, class, actor, user)).or_default();
-        let i = match outcome(&r) {
+        let i = match outcome_of(r.get("response").and_then(Value::as_str)) {
             Outcome::WouldDeny => 0,
             Outcome::Denied => 1,
             Outcome::Alerted => 2,
@@ -746,9 +824,12 @@ fn activity(lines: &[String], in_window: &dyn Fn(Option<&str>) -> bool) -> Vec<A
         .collect()
 }
 
-/// The health part: the samples, and the heartbeat's beats of the window.
-fn health(samples: &[Sample], beats: &[Value], manifest: Option<&Value>) -> Health {
+/// The health part: the samples, and the heartbeat's beats of the window
+/// (`None`: the chain could not be read, its numbers unknown).
+fn health(samples: &[Sample], beats: Option<&[Value]>, manifest: Option<&Value>) -> Health {
     let (cpu, rss) = sample_stats(samples);
+    let read = beats.is_some();
+    let beats = beats.unwrap_or(&[]);
     // per run: the beats' counters are since the run started
     let mut runs: BTreeMap<String, (Vec<u64>, BTreeSet<&'static str>)> = BTreeMap::new();
     let mut restarts = 0u64;
@@ -807,29 +888,34 @@ fn health(samples: &[Sample], beats: &[Value], manifest: Option<&Value>) -> Heal
         cpu_percent_p99: cpu.map(|c| c.1),
         rss_mib_p50: rss.map(|r| r.0),
         rss_mib_p99: rss.map(|r| r.1),
-        event_drops: if beats.is_empty() {
-            Vec::new()
-        } else {
-            nn_evidence::heartbeat::STAGE_NAMES
-                .iter()
-                .zip(drops)
-                .map(|(stage, count)| EventDrop { stage, count })
+        event_drops: read.then(|| {
+            if beats.is_empty() {
+                Vec::new()
+            } else {
+                nn_evidence::heartbeat::STAGE_NAMES
+                    .iter()
+                    .zip(drops)
+                    .map(|(stage, count)| EventDrop { stage, count })
+                    .collect()
+            }
+        }),
+        degradations: read.then(|| {
+            degradations
+                .into_iter()
+                .map(|(code, runs)| Degradation { code, runs })
                 .collect()
-        },
-        degradations: degradations
-            .into_iter()
-            .map(|(code, runs)| Degradation { code, runs })
-            .collect(),
+        }),
         attach_errors: attach_errors(manifest),
-        restarts,
+        restarts: read.then_some(restarts),
         uptime: uptime_bucket(uptime_ms),
     }
 }
 
 /// The hooks and sensors of the newest boot's manifest that did not attach,
-/// by kind; counts only, never their names or why.
-fn attach_errors(manifest: Option<&Value>) -> Vec<AttachError> {
-    let Some(m) = manifest else { return Vec::new() };
+/// by kind; counts only, never their names or why (`None`: no manifest
+/// read, unknown).
+fn attach_errors(manifest: Option<&Value>) -> Option<Vec<AttachError>> {
+    let m = manifest?;
     let len = |p: &str| m.pointer(p).and_then(Value::as_array).map_or(0, Vec::len) as u64;
     let codes = [
         ("deny_hook_missing", len("/deny_hooks/missing")),
@@ -837,10 +923,12 @@ fn attach_errors(manifest: Option<&Value>) -> Vec<AttachError> {
         ("source_on_fallback", len("/fallbacks")),
         ("source_missing", len("/missing")),
     ];
-    codes
-        .into_iter()
-        .map(|(code, count)| AttachError { code, count })
-        .collect()
+    Some(
+        codes
+            .into_iter()
+            .map(|(code, count)| AttachError { code, count })
+            .collect(),
+    )
 }
 
 /// The agent's uptime, as a bucket.
@@ -893,7 +981,7 @@ fn chains(lines: Option<&[(String, bool)]>) -> Chains {
     let Some(lines) = lines else {
         return Chains {
             checked: false,
-            verify_failures: Vec::new(),
+            verify_failures: None,
         };
     };
     let mut failures: BTreeMap<&'static str, u64> = BTreeMap::new();
@@ -904,10 +992,12 @@ fn chains(lines: Option<&[(String, bool)]>) -> Chains {
     }
     Chains {
         checked: true,
-        verify_failures: failures
-            .into_iter()
-            .map(|(chain, count)| ChainFailure { chain, count })
-            .collect(),
+        verify_failures: Some(
+            failures
+                .into_iter()
+                .map(|(chain, count)| ChainFailure { chain, count })
+                .collect(),
+        ),
     }
 }
 
@@ -960,7 +1050,9 @@ pub const NOTICE: &[&str] = &[
     "",
     "This report contains NO personal data: no user names, no host names,",
     "no IP addresses, none of your file paths and no command lines. It holds",
-    "only numbers about how NorthNarrow itself behaves on this kind of system.",
+    "only numbers, and words from fixed lists, about how NorthNarrow itself",
+    "behaves on this kind of system: the kind of system, NorthNarrow's",
+    "settings, and which well-known system programs set off its rules.",
     "",
     "Please read every line below before you send it. Nothing has been sent,",
     "and nothing will ever be sent automatically: you decide.",
@@ -1042,10 +1134,27 @@ pub fn render_text(report: &Report) -> String {
                 }
             }
             v if is_table(v) => render_table(&mut out, k, v),
+            // a list of the report's own (`activity`), empty or unknown:
+            // under its header, never read as the section's above
+            v @ (Value::Array(_) | Value::Null) if is_list_field(k) => {
+                out.push_str(&format!("\n[{k}]\n{}\n", list_text(v)));
+            }
             v => render_value(&mut out, k, v),
         }
     }
     out
+}
+
+/// Whether the JSON path `path` is a list of [`FIELDS`] (`activity`).
+fn is_list_field(path: &str) -> bool {
+    FIELDS
+        .iter()
+        .any(|f| f.strip_prefix(path).is_some_and(|r| r.starts_with("[]")))
+}
+
+/// An empty list's text, or an unknown one's.
+fn list_text(v: &Value) -> &'static str {
+    if v.is_null() { UNKNOWN } else { "(none)" }
 }
 
 /// The entries of `map` (at the JSON path `at`) in the order of [`FIELDS`].
@@ -1081,9 +1190,11 @@ fn scalar(v: &Value) -> String {
     }
 }
 
-/// `name: value` (a list of values joined).
+/// `name: value` (a list of values joined; a value that could not be read,
+/// `unknown`).
 fn render_value(out: &mut String, name: &str, v: &Value) {
     let text = match v {
+        Value::Null => UNKNOWN.to_string(),
         Value::Array(items) if items.is_empty() => "(none)".to_string(),
         Value::Array(items) => items.iter().map(scalar).collect::<Vec<_>>().join(", "),
         other => scalar(other),
