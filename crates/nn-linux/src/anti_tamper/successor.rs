@@ -214,6 +214,18 @@ pub fn open_staged(
     installed: &Path,
     want: [u8; 32],
 ) -> Result<Opened, String> {
+    open_placed(role, path, installed, want, Placement::Staged)
+}
+
+/// [`open_staged`] for a successor where `placement` says (lot 2.4c: the
+/// package flow names the installed files).
+pub fn open_placed(
+    role: u8,
+    path: &Path,
+    installed: &Path,
+    want: [u8; 32],
+    placement: Placement,
+) -> Result<Opened, String> {
     let what = role_name(role);
     let file = antitamper_bpf::kernel_roots::open(
         path,
@@ -231,7 +243,7 @@ pub fn open_staged(
         regular: m.file_type().is_file(),
     };
     let i = FileFacts::of(installed).map_err(|e| format!("{}: {e}", installed.display()))?;
-    let mut s = judge_facts(role, path, installed, f, i)?;
+    let mut s = judge_placed(role, path, installed, f, i, placement)?;
     s.i_generation = inode_generation(&file).map_err(|e| {
         format!(
             "{what} {}: its file system gives no inode generation ({e}): a reused inode number \
@@ -521,22 +533,50 @@ fn role_name(role: u8) -> &'static str {
 /// process that asks is run by the script the window's root runs — for an
 /// `install-script` root, the root itself (our packaged `install.sh`); for
 /// a `window-run` root, the signed command the root started (the script's
-/// shell, its direct child). A package manager's window names no
-/// successors here (its handover is the package flow's). `hop` gives a
-/// process's parent and start, `shell` whether it runs a system shell.
-/// `Ok` the script's shell (its pid); `Err` why.
+/// shell, its direct child). Lot 2.4c (the package flow): for a
+/// `package-manager` root, the script our package's scriptlet runs (the
+/// deb postinst, the rpm `%post`: a system shell, the root's direct child)
+/// — that scriptlet or the script marked as our package's (`ours`, its
+/// environment: `DPKG_MAINTSCRIPT_PACKAGE`, or the `RPM_PACKAGE_NAME` our
+/// rpm hooks export), the script's tree checked by the caller
+/// ([`PACKAGE_TREE`]). `hop` gives a process's parent and start, `shell`
+/// whether it runs a system shell. `Ok` the script's shell (its pid);
+/// `Err` why.
 pub fn installer_line(
     requester: u32,
     (root_tgid, root_start): (u32, u64),
     root_kind: &str,
     hop: &dyn Fn(u32) -> Result<(u32, u64), String>,
     shell: &dyn Fn(u32) -> Result<bool, String>,
+    ours: &dyn Fn(u32) -> Result<bool, String>,
 ) -> Result<u32, String> {
     let (script, _) = hop(requester)?;
     let (above, script_start) = hop(script)?;
     let root_ok = match root_kind {
         "install-script" => script == root_tgid && script_start == root_start,
         "window-run" => above == root_tgid && hop(root_tgid)?.1 == root_start,
+        "package-manager" => {
+            let (pm, _) = hop(above)?;
+            if pm != root_tgid || hop(root_tgid)?.1 != root_start {
+                return Err(format!(
+                    "a package-manager window names no upgrade's successors but through our \
+                     package's scriptlet: the requester {requester}'s script {script} is not run \
+                     by a scriptlet the root {root_tgid} started"
+                ));
+            }
+            if !shell(above)? {
+                return Err(format!(
+                    "the requester's scriptlet {above} runs no system shell: not our package's"
+                ));
+            }
+            if !(ours(script)? || ours(above)?) {
+                return Err(format!(
+                    "a package-manager window names no upgrade's successors but through our \
+                     package's scriptlet: neither {above} nor {script} is our package's"
+                ));
+            }
+            true
+        }
         other => {
             return Err(format!(
                 "a {other} window names no upgrade's successors (only our installer's run does)"
@@ -582,6 +622,44 @@ impl FileFacts {
     }
 }
 
+/// Where a successor is: staged beside the role binary (our installer's
+/// upgrade renames it over that file after the stop), or already at the
+/// role binary's path (lot 2.4c: the package manager unpacked it there
+/// while this agent ran on; `running` is the (device, inode) of the image
+/// the role runs now, which the successor must not be).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    Staged,
+    Installed { running: Option<(u64, u64)> },
+}
+
+/// Lot 2.4c: the tree of our packages' data (`install.sh`, the payload's
+/// `MANIFEST.sha256`): the only one whose script names a package flow's
+/// successors.
+pub const PACKAGE_TREE: &str = "/usr/share/northnarrow";
+
+/// Lot 2.4c: the placement a window of `root_kind` names its successors
+/// in, `running` the role's running image: a package manager's window
+/// names the installed files (its unpack put them there), any other our
+/// installer's staged ones.
+pub fn placement_for(root_kind: &str, running: Option<(u64, u64)>) -> Placement {
+    if root_kind == "package-manager" {
+        Placement::Installed { running }
+    } else {
+        Placement::Staged
+    }
+}
+
+/// Lot 2.4c: the path of the image `/proc/self/exe` names — the kernel
+/// appends ` (deleted)` once the package manager renamed a new file over
+/// it (the image runs on, by its inode).
+pub fn image_path(link: &Path) -> PathBuf {
+    match link.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(s) => PathBuf::from(s),
+        None => link.to_path_buf(),
+    }
+}
+
 /// The successor `path` may be for `role`, beside `installed` (the role's
 /// binary as this agent runs it: the upgrade renames the staged file over
 /// it, so it must be in the same directory and on the same device) —
@@ -593,16 +671,27 @@ pub fn judge(
     stat: impl Fn(&Path) -> std::io::Result<FileFacts>,
 ) -> Result<Successor, String> {
     let what = role_name(role);
-    shape(what, path, installed)?;
+    shape(what, path, installed, Placement::Staged)?;
     let f = stat(path).map_err(|e| format!("{what} {}: {e}", path.display()))?;
     let i = stat(installed).map_err(|e| format!("{}: {e}", installed.display()))?;
     judge_facts(role, path, installed, f, i)
 }
 
-/// The path checks of [`judge`]: absolute, beside `installed`, not it.
-fn shape(what: &str, path: &Path, installed: &Path) -> Result<(), String> {
+/// The path checks of [`judge`]: absolute, beside `installed`, not it — or,
+/// [`Placement::Installed`], `installed` itself.
+fn shape(what: &str, path: &Path, installed: &Path, placement: Placement) -> Result<(), String> {
     if !path.is_absolute() {
         return Err(format!("{what} {} is not an absolute path", path.display()));
+    }
+    if let Placement::Installed { .. } = placement {
+        if path != installed {
+            return Err(format!(
+                "{what} {} is not {} (a package's successor is the file its unpack installed)",
+                path.display(),
+                installed.display()
+            ));
+        }
+        return Ok(());
     }
     if path.parent() != installed.parent() {
         return Err(format!(
@@ -629,8 +718,33 @@ pub fn judge_facts(
     f: FileFacts,
     i: FileFacts,
 ) -> Result<Successor, String> {
+    judge_placed(role, path, installed, f, i, Placement::Staged)
+}
+
+/// [`judge_facts`] for a successor where `placement` says. Installed (the
+/// package flow): the file at the role binary's path, never the image the
+/// role runs now (an unpack that did not replace it names no successor).
+pub fn judge_placed(
+    role: u8,
+    path: &Path,
+    installed: &Path,
+    f: FileFacts,
+    i: FileFacts,
+    placement: Placement,
+) -> Result<Successor, String> {
     let what = role_name(role);
-    shape(what, path, installed)?;
+    shape(what, path, installed, placement)?;
+    if let Placement::Installed {
+        running: Some((dev, ino)),
+    } = placement
+    {
+        if (f.dev, f.ino) == (dev, ino) {
+            return Err(format!(
+                "{what} {} is the image this role runs now (the package manager did not replace it)",
+                path.display()
+            ));
+        }
+    }
     if !f.regular {
         return Err(format!("{what} {} is not a regular file", path.display()));
     }
@@ -1227,12 +1341,13 @@ mod tests {
         .collect();
         let hop = |p: u32| procs.get(&p).copied().ok_or_else(|| format!("{p} gone"));
         let shell = |p: u32| Ok(p == 800);
+        let ours = |_: u32| Ok(false);
         assert_eq!(
-            installer_line(900, (700, 70), "window-run", &hop, &shell).unwrap(),
+            installer_line(900, (700, 70), "window-run", &hop, &shell, &ours).unwrap(),
             800
         );
         assert_eq!(
-            installer_line(900, (800, 80), "install-script", &hop, &shell).unwrap(),
+            installer_line(900, (800, 80), "install-script", &hop, &shell, &ours).unwrap(),
             800
         );
         for (req, root, kind, why) in [
@@ -1267,12 +1382,146 @@ mod tests {
                 "names no upgrade's successors",
             ),
         ] {
-            let e = installer_line(req, root, kind, &hop, &shell).unwrap_err();
+            let e = installer_line(req, root, kind, &hop, &shell, &ours).unwrap_err();
             assert!(e.contains(why), "{req} {kind}: {e}");
         }
         let no_shell = |_: u32| Ok(false);
-        let e = installer_line(900, (700, 70), "window-run", &hop, &no_shell).unwrap_err();
+        let e = installer_line(900, (700, 70), "window-run", &hop, &no_shell, &ours).unwrap_err();
         assert!(e.contains("runs no system shell"), "{e}");
+    }
+
+    /// Named test (lot 2.4c, the package flow): a package manager's window
+    /// names successors only through our package's scriptlet — the
+    /// requester run by a system shell (the script) that the scriptlet, a
+    /// system shell the root started, runs, one of the two marked as our
+    /// package's (dpkg's `DPKG_MAINTSCRIPT_PACKAGE`, the `RPM_PACKAGE_NAME`
+    /// our rpm hook exports for its script). Any other line is refused.
+    #[test]
+    fn a_package_s_scriptlet_names_the_successors_its_unpack_installed() {
+        // 900 nn-admin -> 800 bash install.sh -> 750 sh postinst -> 700 dpkg
+        let procs: std::collections::HashMap<u32, (u32, u64)> = [
+            (900, (800, 90)),
+            (800, (750, 80)),
+            (750, (700, 75)),
+            (700, (600, 70)),
+            (600, (1, 60)),
+            (950, (900, 95)),
+            (960, (750, 96)),
+        ]
+        .into_iter()
+        .collect();
+        let hop = |p: u32| procs.get(&p).copied().ok_or_else(|| format!("{p} gone"));
+        let shell = |p: u32| Ok(p == 800 || p == 750 || p == 900);
+        let scriptlet = |p: u32| Ok(p == 750);
+        let script = |p: u32| Ok(p == 800);
+        let none = |_: u32| Ok(false);
+        let root = (700, 70);
+        assert_eq!(
+            installer_line(900, root, "package-manager", &hop, &shell, &scriptlet).unwrap(),
+            800
+        );
+        assert_eq!(
+            installer_line(900, root, "package-manager", &hop, &shell, &script).unwrap(),
+            800
+        );
+        for (req, root, shell, ours, why) in [
+            // no process of the line is our package's
+            (900, root, &shell as &dyn Fn(u32) -> Result<bool, String>, &none as &dyn Fn(u32) -> Result<bool, String>, "neither 750 nor 800"),
+            // another start of the root's pid
+            (900, (700, 71), &shell, &scriptlet, "not run by a scriptlet the root 700 started"),
+            // the requester one process deeper: its script is not the scriptlet's
+            (950, root, &shell, &scriptlet, "not run by a scriptlet the root 700 started"),
+            // the requester the scriptlet's own child: no script between
+            (960, root, &shell, &scriptlet, "not run by a scriptlet the root 700 started"),
+            // the window's root one hop higher (the front end)
+            (900, (600, 60), &shell, &scriptlet, "not run by a scriptlet the root 600 started"),
+        ] {
+            let e = installer_line(req, root, "package-manager", &hop, shell, ours).unwrap_err();
+            assert!(e.contains(why), "{req} {root:?}: {e}");
+            assert!(e.contains("names no upgrade's successors"), "{e}");
+        }
+        let no_scriptlet_shell = |p: u32| Ok(p == 800);
+        let e = installer_line(900, root, "package-manager", &hop, &no_scriptlet_shell, &scriptlet)
+            .unwrap_err();
+        assert!(e.contains("scriptlet 750 runs no system shell"), "{e}");
+        let no_script_shell = |p: u32| Ok(p == 750);
+        let e = installer_line(900, root, "package-manager", &hop, &no_script_shell, &scriptlet)
+            .unwrap_err();
+        assert!(e.contains("parent 800 runs no system shell"), "{e}");
+    }
+
+    /// Named test (lot 2.4c, the package flow): a package manager's window
+    /// names the installed files themselves — the role binary's own path,
+    /// with the same checks as a staged file (root's, not writable by
+    /// others, a regular file on its device) — and never the image the
+    /// role runs now; any other window still names only staged files
+    /// beside the installed one. `/proc/self/exe`'s ` (deleted)` (the
+    /// path the package manager replaced) names the installed path.
+    #[test]
+    fn a_package_s_successor_is_the_installed_file_never_the_running_image() {
+        let installed = Path::new("/usr/bin/northnarrow-agent");
+        let staged = Path::new("/usr/bin/northnarrow-agent.nn-new");
+        let i = facts(0, 0o100755, 2049, 77, true);
+        let pkg = Placement::Installed {
+            running: Some((2049, 10)),
+        };
+        let ok = judge_placed(ROLE_AGENT, installed, installed, i, i, pkg).unwrap();
+        assert_eq!((ok.key.ino, ok.path.as_path()), (77, installed));
+        // the watchdog's role: no running image is given
+        let wd = Path::new("/usr/bin/northnarrow-watchdog");
+        let ok = judge_placed(
+            ROLE_WATCHDOG,
+            wd,
+            wd,
+            i,
+            i,
+            Placement::Installed { running: None },
+        )
+        .unwrap();
+        assert_eq!(ok.role, ROLE_WATCHDOG);
+        for (path, f, placement, why) in [
+            (installed, facts(0, 0o100755, 2049, 10, true), pkg, "the image this role runs now"),
+            (staged, facts(0, 0o100755, 2049, 77, true), pkg, "a package's successor is the file its unpack installed"),
+            (Path::new("usr/bin/northnarrow-agent"), facts(0, 0o100755, 2049, 77, true), pkg, "not an absolute path"),
+            (installed, facts(1000, 0o100755, 2049, 77, true), pkg, "not root's"),
+            (installed, facts(0, 0o100775, 2049, 77, true), pkg, "not root's"),
+            (installed, facts(0, 0o100755, 2049, 77, false), pkg, "not a regular file"),
+            (installed, facts(0, 0o100755, 2050, 77, true), pkg, "another file system"),
+            // our installer's window: the installed binary is never a successor
+            (installed, facts(0, 0o100755, 2049, 77, true), Placement::Staged, "the installed binary itself"),
+        ] {
+            let e = judge_placed(ROLE_AGENT, path, installed, f, i, placement).unwrap_err();
+            assert!(e.contains(why), "{path:?} {placement:?}: {e}");
+        }
+        // the same device, another inode: only the inode tells them apart
+        let e = judge_placed(
+            ROLE_AGENT,
+            installed,
+            installed,
+            facts(0, 0o100755, 2049, 10, true),
+            i,
+            Placement::Installed {
+                running: Some((2050, 10)),
+            },
+        );
+        assert!(e.is_ok(), "{e:?}");
+        assert_eq!(
+            placement_for("package-manager", Some((1, 2))),
+            Placement::Installed {
+                running: Some((1, 2))
+            }
+        );
+        for kind in ["window-run", "install-script", "host-wide", ""] {
+            assert_eq!(placement_for(kind, Some((1, 2))), Placement::Staged, "{kind}");
+        }
+        for (link, want) in [
+            ("/usr/bin/northnarrow-agent (deleted)", "/usr/bin/northnarrow-agent"),
+            ("/usr/bin/northnarrow-agent", "/usr/bin/northnarrow-agent"),
+            ("/usr/bin/a (deleted) b", "/usr/bin/a (deleted) b"),
+            ("/usr/bin/a (deleted) (deleted)", "/usr/bin/a (deleted)"),
+        ] {
+            assert_eq!(image_path(Path::new(link)), Path::new(want), "{link}");
+        }
     }
 
     /// Named test (lot 2.4b, item 2): a flood of refusals signs at most

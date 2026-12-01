@@ -137,6 +137,15 @@ install -m 0644 docs/operator/*.md "$root/usr/share/doc/northnarrow/operator/"
 [[ -d LICENSES ]] && cp -r LICENSES "$root/usr/share/doc/northnarrow/LICENSES"
 find "$root" -type d -exec chmod 0755 {} +
 find "$root/usr/share" -type f -exec chmod go-w {} +
+# Lot 2.4c (the package flow's handover): the digests of the binaries and
+# units the package installs, in the data tree the packaged install.sh runs
+# from. The running agent holds each successor its unpack installed to this
+# file's line for it (one line per name, `./`-relative, as a release tree's
+# MANIFEST.sha256): root's, in the package's payload (the .rpm's is signed
+# with the package).
+( cd "$root" && find usr/bin usr/lib/systemd/system -type f -print0 | LC_ALL=C sort -z \
+    | xargs -0 sha256sum | sed 's#^\([0-9a-f]*\)  usr/#\1  ./usr/#' ) > "$root/usr/share/northnarrow/MANIFEST.sha256"
+chmod 0644 "$root/usr/share/northnarrow/MANIFEST.sha256"
 
 # ── maintainer scripts ────────────────────────────────────────────────
 # Inline install.sh / uninstall.sh where the template says so.
