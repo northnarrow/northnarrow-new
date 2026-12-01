@@ -1207,8 +1207,10 @@ fn crossing_allowed(kind: Kind, path: &Path, magic: u64) -> bool {
 }
 
 /// `f` on a helper thread, waited for at most [`WALK_DEADLINE`]; at once an
-/// error while [`WALKS_MAX`] earlier ones have not answered.
-fn bounded<T: Send + 'static>(
+/// error while [`WALKS_MAX`] earlier ones have not answered. Lot 2.5 (A9):
+/// also the connect to systemd's private socket (`systemd_bus`), a path
+/// walked by name that a mount which does not answer can hold.
+pub(crate) fn bounded<T: Send + 'static>(
     path: &Path,
     f: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
