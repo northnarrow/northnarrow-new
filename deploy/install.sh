@@ -4579,7 +4579,11 @@ if (( UPGRADE )) && (( ${#UNITS_TO_RESTART[@]} )); then
         # the rpm's %posttrans checks the restart list's units once more
         if (( DEFER_HEALTH )); then printf '%s\n' "${UNITS_TO_RESTART[@]}" > "$PKG_RESTART_FILE"; else rm -f "$PKG_RESTART_FILE"; fi
         echo ""
-        echo "install.sh: UPGRADE complete — the package's agent took over the hooks; health check passed ($new_ver)."
+        if (( HANDOVER )); then
+            echo "install.sh: UPGRADE complete — the package's agent took over the hooks; health check passed ($new_ver)."
+        else
+            echo "install.sh: UPGRADE complete — the package's agent started after the purge path (the gap said above); health check passed ($new_ver)."
+        fi
         exit 0
     fi
     if [[ $MODE == configure ]]; then
