@@ -862,6 +862,29 @@ not cause as an incident.
   `a_directory_of_the_agent_s_that_resolves_elsewhere_is_signed_high`,
   `a_drift_whose_row_could_not_be_written_is_signed_by_the_next_round_that_can`,
   `cpus_taken_offline_and_back_are_recorded_once_per_change`; lot 2.6.
+- **The integrity round's host signals have edges** (lot 2.6, the review
+  of its PR). `clock_jump` is a step of more than 2 s between two rounds:
+  smaller steps round after round, or a clock slewed or sped up by
+  `adjtimex` (it moves the wall and boot clocks alike), move the wall
+  clock without a row (root's `CAP_SYS_TIME` only). `protected_path_moved`
+  samples the trusted-installer window at each round: a window opened and
+  closed between two rounds (one about 2 s long) is not seen, and a change
+  made inside it is a High held until the next start. The storage reserve
+  is made with `fallocate`: a file system without it (ZFS before 2.2, NFS
+  v3) never has one, so its 8 MiB count as used there (`storage_full`
+  under 9 MiB) and the round tries again at every round. A file system
+  that keeps no blocks for root (XFS, btrfs, ZFS, NFS) can be filled by
+  any writer, and that is a real `storage_full`: the agent's records do
+  fail there. The last-boot record and the reserve are the agent's own
+  state files, not signed: root can write this boot's id into the record
+  before the agent starts, and the comparison is then silent (an
+  unreadable record is signed as unverifiable). *Evidence:*
+  `steps_of_the_wall_clock_under_the_threshold_are_not_signed`,
+  `a_window_takes_a_new_baseline_of_the_agent_s_directories`,
+  `a_released_reserve_does_not_clear_a_full_state_file_system`,
+  `the_agent_s_room_on_ext4_counts_the_blocks_kept_for_root`,
+  `an_unreadable_kernel_record_is_signed_unverifiable_and_written_again`;
+  lot 2.6.
 - **A trusted-installer window has no command to close it early** (R084).
   A window ends at its deadline; a new grant of 1 s re-arms that deadline,
   so the window closes about 2 s later. *Evidence:* internal check Phase 3b

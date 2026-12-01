@@ -2562,9 +2562,11 @@ impl ActiveSet {
 /// rows, and a refill of the state's file system held back for up to ten
 /// minutes was a full file system the status called fine. Its own
 /// hysteresis bounds the rows: it clears only with room beyond the reserve
-/// it released ([`storage_round_with`]).
+/// it released ([`storage_round_with`]). The mini-hunt: the lot's other
+/// degradations held while found, the same way (a limit lowered again, a
+/// directory moved again, inside ten minutes); only root moves them.
 fn never_held_back(kind: &str) -> bool {
-    kind == STORAGE_FULL
+    matches!(kind, STORAGE_FULL | FILE_MAX_LOW | NR_OPEN_LOW | PATH_MOVED)
 }
 
 /// External audit NN-AUD-114: at most [`MAX_PER_KIND`] findings of each
@@ -3217,6 +3219,24 @@ impl Checker {
         true
     }
 
+    /// External audit WDG-001: the shutdown markers the watchdog refused,
+    /// signed; the file is removed once every row is — the mini-hunt of the
+    /// review of #668: it was removed whatever the appends did, and a
+    /// refusal found while the audit log could not be written was lost.
+    fn sign_rejected_shutdowns(&mut self, rejected: &Path, at_boot: bool) {
+        let found = rejected_shutdowns(rejected);
+        if found.is_empty() {
+            return;
+        }
+        let signed: Vec<bool> = cap_per_kind(found)
+            .into_iter()
+            .map(|f| self.report_once(f, at_boot))
+            .collect();
+        if signed.iter().all(|s| *s) {
+            let _ = crate::anchored::remove_file(rejected);
+        }
+    }
+
     /// Lot 2.6 (A10; the review of #668, P2-2): the host's one-shot events
     /// signed — those that waited first, with when they were found
     /// (`found_at`, `signed_late`), then this round's (`new`, found at unix
@@ -3289,35 +3309,29 @@ impl Checker {
         self.apply(findings, unix_now(), at_boot);
         // Lot 2.6 (A10): a boot on an older kernel (the first round), a step
         // of the wall clock — each signed once, a late one when it can be
-        let events = self.signals.events();
-        self.sign_events(events, at_boot, unix_now());
-        self.own_dropins_round(at_boot);
+        let mut events = self.signals.events();
         // Lot 273c (the review of #490): resource values the registration
         // found below their floors and restored (at the attach, at a
-        // window's close): each a signed drift.
-        for r in antitamper_bpf::cgroup_floors::take_restores() {
-            self.report_once(
-                Finding {
+        // window's close): each a signed drift. The mini-hunt of the review
+        // of #668: taken once, they wait like the events (a row that failed
+        // lost them)
+        events.extend(
+            antitamper_bpf::cgroup_floors::take_restores()
+                .into_iter()
+                .map(|r| Finding {
                     kind: if r.ok {
                         "limit_floor_restored"
                     } else {
                         "limit_floor_not_restored"
                     },
                     detail: r.detail(),
-                },
-                at_boot,
-            );
-        }
+                }),
+        );
+        self.sign_events(events, at_boot, unix_now());
+        self.own_dropins_round(at_boot);
         // External audit WDG-001: shutdown markers the watchdog refused
         // (forged, replayed or stale) while the agent was down.
-        let rejected = Path::new(nn_proto::shutdown_marker::REJECTED_PATH);
-        let found = rejected_shutdowns(rejected);
-        if !found.is_empty() {
-            for f in cap_per_kind(found) {
-                self.report_once(f, at_boot);
-            }
-            let _ = crate::anchored::remove_file(rejected);
-        }
+        self.sign_rejected_shutdowns(Path::new(nn_proto::shutdown_marker::REJECTED_PATH), at_boot);
         // External audit DEP-004: the watchdog's holds (no agent after a
         // respawn, or the restart ceiling) while the agent was down.
         // Lot 353 (the review of #563, point 5): never dropped — taken
@@ -4385,6 +4399,19 @@ impl HostSignals {
         found.filter(|_| first)
     }
 
+    /// This round's comparison of the kernel ([`kernel_round`]): its finding,
+    /// handed on once.
+    fn kernel_read(&mut self, read: std::io::Result<(Option<Finding>, bool)>) -> Option<Finding> {
+        match read {
+            Ok((f, recorded)) => self.kernel_compared(f, recorded),
+            Err(e) => {
+                warn!(error = %e, "integrity: this boot's kernel not compared yet");
+                self.kernel_not_read();
+                None
+            }
+        }
+    }
+
     /// The review of #668 (P3-1): this boot's kernel not read (its views
     /// refused): a try too — the round gives up after
     /// [`KERNEL_RECORD_TRIES`], never warns every 30 s for good.
@@ -4400,15 +4427,8 @@ impl HostSignals {
     fn events(&mut self) -> Vec<Finding> {
         let mut out = Vec::new();
         if !self.kernel_done {
-            match kernel_round(&mut self.unmade) {
-                Ok((f, recorded)) => {
-                    out.extend(self.kernel_compared(f, recorded));
-                }
-                Err(e) => {
-                    warn!(error = %e, "integrity: this boot's kernel not compared yet");
-                    self.kernel_not_read();
-                }
-            }
+            let read = kernel_round(&mut self.unmade);
+            out.extend(self.kernel_read(read));
         }
         out.extend(self.clock.round());
         out
@@ -7663,12 +7683,21 @@ mod tests {
     fn a_refill_of_the_state_file_system_is_signed_at_the_next_round() {
         let dir = tempfile::tempdir().unwrap();
         let (mut c, path) = checker_with_log(dir.path());
-        let full = finding(STORAGE_FULL, "/var/lib/northnarrow: full");
+        let held: Vec<Finding> = [STORAGE_FULL, FILE_MAX_LOW, NR_OPEN_LOW, PATH_MOVED]
+            .into_iter()
+            .map(|k| finding(k, "found"))
+            .collect();
         let other = finding("unit_dropin", "/x.conf (mtime 1)");
         let t0 = 1_800_000_000;
-        c.apply(vec![full.clone(), other.clone()], t0, false);
+        let all = || {
+            held.iter()
+                .cloned()
+                .chain([other.clone()])
+                .collect::<Vec<_>>()
+        };
+        c.apply(all(), t0, false);
         c.apply(Vec::new(), t0 + 30, false);
-        c.apply(vec![full.clone(), other.clone()], t0 + 60, false);
+        c.apply(all(), t0 + 60, false);
         let ops = audit_ops(&path);
         let of = |k: &str| {
             ops.iter()
@@ -7676,11 +7705,14 @@ mod tests {
                 .map(|(op, _)| op.as_str())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(
-            of(STORAGE_FULL),
-            vec![AUDIT_OP, CLEARED_OP, AUDIT_OP],
-            "{ops:?}"
-        );
+        for f in &held {
+            assert_eq!(
+                of(f.kind),
+                vec![AUDIT_OP, CLEARED_OP, AUDIT_OP],
+                "{}: {ops:?}",
+                f.kind
+            );
+        }
         assert_eq!(
             of("unit_dropin"),
             vec![AUDIT_OP, CLEARED_OP],
@@ -7819,6 +7851,32 @@ mod tests {
         assert!(c.signals.pending.waiting.is_empty() && c.signals.pending.dropped.is_empty());
     }
 
+    /// The review of #668, the mini-hunt: a refused shutdown marker found
+    /// while the audit log could not be written stays in its file until its
+    /// row is signed (the file was removed whatever the appends did); a
+    /// cgroup floor's restore, taken once, waits like the events.
+    #[test]
+    fn a_refused_marker_or_a_floor_s_restore_whose_row_failed_is_signed_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut c, path) = checker_with_log(dir.path());
+        let rejected = dir.path().join("agent.shutdown_rejected");
+        std::fs::write(&rejected, "not a record\n").unwrap();
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir(&path).unwrap();
+        c.sign_rejected_shutdowns(&rejected, false);
+        let restored = finding("limit_floor_restored", "memory.max restored");
+        c.sign_events(vec![restored], false, 1_800_000_000);
+        assert!(rejected.exists(), "kept until signed");
+        std::fs::remove_dir(&path).unwrap();
+        c.sign_rejected_shutdowns(&rejected, false);
+        c.sign_events(Vec::new(), false, 1_800_000_030);
+        assert!(!rejected.exists(), "removed once signed");
+        assert_eq!(audit_rows(&path, "shutdown_marker_rejected").len(), 1);
+        let rows = audit_rows(&path, "limit_floor_restored");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["extra"]["signed_late"], true);
+    }
+
     fn audit_rows(path: &Path, kind: &str) -> Vec<serde_json::Value> {
         std::fs::read_to_string(path)
             .unwrap_or_default()
@@ -7872,7 +7930,7 @@ mod tests {
         let mut s = HostSignals::default();
         for _ in 0..KERNEL_RECORD_TRIES {
             assert!(!s.kernel_done);
-            s.kernel_not_read();
+            assert_eq!(s.kernel_read(Err(std::io::Error::other("refused"))), None);
         }
         assert!(
             s.kernel_done,
@@ -7947,8 +8005,12 @@ mod tests {
             .find("    fn round(&mut self, at_boot: bool) {")
             .unwrap();
         let body = &code[at..at + code[at..].find("\n    }\n}\n").unwrap()];
+        assert!(body.contains("let mut events = self.signals.events();"));
         assert!(body.contains(
-            "let events = self.signals.events();\n        self.sign_events(events, at_boot, unix_now());"
+            "antitamper_bpf::cgroup_floors::take_restores()\n                .into_iter()"
+        ));
+        assert!(body.contains(
+            "self.sign_events(events, at_boot, unix_now());\n        self.own_dropins_round(at_boot);"
         ));
         let at = code.find("pub fn spawn<G").unwrap();
         assert!(code[at..].contains("checker.signals.baseline(&own);"));
