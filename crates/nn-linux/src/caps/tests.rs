@@ -479,7 +479,10 @@ fn the_filter_lists_every_refused_call_with_its_x32_twin() {
 /// Run `body` in a forked child that is single-threaded, in a user
 /// namespace of its own (where it holds every capability): the sets are
 /// then exactly the roles'. `None` when the host refuses the namespace.
+/// Lot M16: forked only in a test process of its own
+/// ([`crate::fuse_testing::alone`]).
 fn in_userns(body: fn() -> i32) -> Option<i32> {
+    crate::fuse_testing::assert_alone();
     // SAFETY: fork; the child unshares and runs body, then _exit.
     let pid = unsafe { libc::fork() };
     assert!(pid >= 0, "fork");
@@ -514,6 +517,10 @@ fn full() -> CapSet {
 
 #[test]
 fn a_role_s_effective_set_is_exactly_its_own_and_the_core_s_comes_back() {
+    // lot M16: its namespace child forks in a test process of its own
+    if !crate::fuse_testing::alone() {
+        return;
+    }
     let rc = in_userns(|| {
         let all = full();
         if !all.contains(cap::BPF) || !all.contains(cap::SYS_ADMIN) {

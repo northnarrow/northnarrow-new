@@ -437,4 +437,65 @@ mod tests {
         assert!(f["at"].as_str().unwrap().ends_with('Z'));
         assert!(!d.path().join("run/upgrade-rolled-back.json.tmp").exists());
     }
+
+    /// Named test (lot 2.4b, the fix round's lab: a handover's rollback
+    /// said "signed record: none" on 6.8 and 5.14 while the restored agent
+    /// had signed `upgrade_rolled_back`). install.sh looked for the row past
+    /// the audit log's line count taken before the restored agent started;
+    /// the agent rotates the log at its start, and a handover's drained
+    /// records made the log long enough. The row is now found by the
+    /// transaction it names, in the log or a rotated one; another
+    /// transaction's row, or another row naming this one, is not it.
+    #[test]
+    fn install_sh_finds_the_restored_agent_s_row_by_its_transaction() {
+        let script =
+            fs::read_to_string(Path::new(env!("NN_REPO_ROOT")).join("deploy/install.sh")).unwrap();
+        let start = script.find("# >>> rollback_marker").expect("block");
+        let end = script.find("# <<< rollback_marker").expect("block end");
+        let block = &script[start..end];
+        let mut f = Map::new();
+        f.insert("txn".into(), Value::String("20261130T140244Z-25003".into()));
+        f.insert("stage".into(), Value::String("stop".into()));
+        let draft = audit_draft(&Marker::Read(f)).unwrap();
+        let row = serde_json::json!({ "op": draft.op, "extra": draft.extra }).to_string();
+        let other = row.replace("20261130T140244Z-25003", "20261130T134835Z-9476");
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("audit.log");
+        let found = |files: &[(&str, String)]| {
+            for e in fs::read_dir(d.path()).unwrap() {
+                fs::remove_file(e.unwrap().path()).unwrap();
+            }
+            for (name, text) in files {
+                fs::write(d.path().join(name), text).unwrap();
+            }
+            Command::new("bash")
+                .arg("-c")
+                .arg(format!("{block}\nrollback_signed \"$@\""))
+                .arg("bash")
+                .arg("20261130T140244Z-25003")
+                .arg(&log)
+                .status()
+                .unwrap()
+                .success()
+        };
+        // rotated at the restored agent's start: one line, the row
+        assert!(found(&[("audit.log", format!("{row}\n"))]));
+        // in the rotated log, the active one started after it
+        assert!(found(&[
+            ("audit.log", "{\"op\":\"agent_boot\"}\n".into()),
+            ("audit.log.1", format!("{{\"op\":\"x\"}}\n{row}\n")),
+        ]));
+        // an earlier rollback's row, and this transaction named by another row
+        assert!(!found(&[("audit.log", format!("{other}\n"))]));
+        assert!(!found(&[(
+            "audit.log",
+            "{\"op\":\"upgrade_started\",\"txn\":\"20261130T140244Z-25003\"}\n".into()
+        )]));
+        assert!(!found(&[]), "no log");
+        // and install.sh asks it so, by the transaction's own name
+        assert!(script.contains(
+            "elif rollback_signed \"$(basename \"$TXN_DIR\")\" \"$ETC_DIR/audit.log\"; then"
+        ));
+        assert!(!script.contains("audit_before"));
+    }
 }

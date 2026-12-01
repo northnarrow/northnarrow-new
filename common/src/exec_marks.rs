@@ -21,8 +21,11 @@
 //!
 //! The marks describe the file, never a path: a rename keeps them, a new
 //! file at the same path has none. A file rewritten in place keeps its
-//! inode; the lots that set [`MARK_ROLE`] clear it on any write-open of the
-//! inode (the image the agent verified is gone).
+//! inode, and nothing clears [`MARK_ROLE`] at a write-open: the inodes
+//! marked are kept from writes instead — the role binaries by the agent's
+//! inode protection, an upgrade's staged successor by its entry in the
+//! running set (lot 2.4b, the fix round of #662: every write refused while
+//! the entry exists).
 //!
 //! Shared by the eBPF programs and the agent. NOT `std`-gated.
 

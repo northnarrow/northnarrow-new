@@ -45,6 +45,58 @@ how.
   *Evidence:* `a_host_the_release_cannot_run_on_is_refused_with_what_to_do`;
   `install_sh_refuses_a_host_without_nft_unless_told`; lot 341; internal
   check Phase 2 §4.6.
+- **Upgrades that still leave a gap in the LSM hooks.** An `install.sh
+  --upgrade` of a release tree hands the old agent's BPF-LSM set over to
+  the new agent (INSTALL_UPGRADE_UNINSTALL.md §2.1, "The handover"): no
+  instant without our hooks. Three upgrades cannot hand over and keep the
+  gap they had — the old set removed before the new agent attaches:
+  - **from a release before the handover** (v0.1.1-alpha and older): the
+    old agent does not know the request (its package's `prerm` or the
+    script's purge path stops it first);
+  - **a package upgrade** (`apt`, `dnf`, `rpm -U`): the package's hooks
+    stop the agent before the unpack (the handover in the package flow is
+    the next lot);
+  - **a tree without `MANIFEST.sha256`** (a build from source), a tree not
+    root's (unpacked by another user, then run with `sudo`) or one the
+    running agent refuses (signed): the purge path, said on one line.
+
+  What the handover still trusts (the fix round of #662; the design's
+  trust model, "the upgrade's handover", in the repository): the tree's
+  `MANIFEST.sha256` is root's and not writable by others but not signed
+  with a release key; the proof probes the signal hook only (the other
+  hooks are counted attached, not probed); a root outside the window that
+  deletes or rewrites `/run/northnarrow/handover.state` makes the upgrade
+  wait and roll back with the old set kept (never act on it); the first
+  start after a boot has no predecessor to tell a planted pin root from an
+  earlier start's, and a leftover without a manifest that verifies keeps
+  the canonical root (it cannot be told either).
+  Measured in the lab (lot 2.4b, 30/11; a sampler every 100–400 ms of
+  `bpftool link show`, and of `/proc/kallsyms` where an enforcing BPF
+  guard refuses `bpftool`; "missing" is a program or link of our set
+  absent from a sample):
+
+  | upgrade | Ubuntu 22.04, 5.15 | Ubuntu 24.04, 6.8 | AlmaLinux 9, 5.14 |
+  |---|---|---|---|
+  | before this release: `install.sh --upgrade` (lot 2.4a's measure: none of our programs loaded) | not measured | 2.3 s | 29.9–30.6 s |
+  | this release → this release, `install.sh --upgrade` of a release tree (the handover) | no sample missing a link (`bpftool`, 115–137 samples per run, 3 runs; `/proc/kallsyms`, no program missing in 157–224); both sets attached ~4.7 s | the same (`bpftool`, 100–120 samples, 3 runs); both sets ~6.2 s | no sample missing a link (`bpftool`, 13 runs of 68–232 samples, 10 of them under a `bpf()` flood); both sets ~5.0–5.5 s |
+  | v0.1.1-alpha → this release (`.deb` / `.rpm`, the old package stops its agent) | below the old set's 32 hooks for 6.2 s, never fewer than 3 | below them for at least 14.2 s, never fewer than 3 | below them for at least 40.2 s (the first readable sample 7.6 s in: the old enforcing guard refuses `bpftool` before), never fewer than 3 |
+  | a controlled restart (`nn-admin window-stop --restart`), before this release | 16 links detached for 6.7 s | 10.2 s | not measured |
+  | the same, this release | no sample missing a link (545 samples, 3 restarts) | no sample missing a link (383 samples, 3 restarts) | no sample missing a link (313 samples, 4 restarts) |
+
+  Samples `bpftool` could not list whole (a program unloaded while it
+  listed them) are not judged and are counted apart: 4 of 549 on 5.15, 29
+  of 412 on 6.8 in the restarts above. A sample read from
+  `/proc/kallsyms` while many programs unload (the release of the old
+  set) can skip names: such samples (one in ~150, the same read counting
+  trampolines twice) are not counted as missing. An earlier count of "one
+  sample with four links missing" at a restart was the sampler's own:
+  `bpftool link show` prints a tracing link without its line end when it
+  cannot read the link's program at that instant, and the sampler read one
+  link per line — the same links were in that listing.
+  *For you:* upgrade from this release on with `install.sh --upgrade` of
+  the release tarball, inside a maintenance window for the package path.
+  *Evidence:* lot 2.4b lab rounds; `the_upgrade_runs_the_handover_s_steps_in_order`,
+  `an_upgrade_names_its_successors_before_the_stop_or_takes_the_purge_path`.
 - **A host with a library preload list.** When `/etc/ld.so.preload` names
   a library that exists (a command logger, another vendor's agent), every
   program on the host loads it, and the agent and the watchdog refuse to

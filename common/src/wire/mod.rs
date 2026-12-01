@@ -1095,6 +1095,60 @@ pub struct FsGrantV2 {
     pub first_grant_boot_ns: u64,
 }
 
+/// Lot 2.4b: an upgrade's staged successor in `SUCCESSOR_EXE_INODES`
+/// (keyed by the file's [`InodeKey`]): its role (as `OWN_EXE_INODES`
+/// values it), the inode's `i_generation` (read by the agent through the
+/// descriptor it hashed: an inode number freed and handed out again is
+/// another file, with another generation) and the window's generation it
+/// was named in — the hooks take the file for the role's successor only
+/// while `FS_GRANT_V2[0]` still holds that generation (a window closed by
+/// its agent zeroes the slot: the entry is void at once).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "std", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct SuccessorEntry {
+    pub role: u32,
+    pub i_generation: u32,
+    pub window_generation: u64,
+}
+
+impl SuccessorEntry {
+    /// The role this entry gives the executable whose inode has
+    /// `i_generation` (`None`: the field cannot be read on this kernel),
+    /// while the window slot holds `slot_generation`: 0 for none.
+    #[inline(always)]
+    pub fn role_for(&self, i_generation: Option<u32>, slot_generation: u64) -> u8 {
+        match i_generation {
+            Some(g)
+                if g == self.i_generation
+                    && self.window_generation != 0
+                    && self.window_generation == slot_generation
+                    && self.role <= u8::MAX as u32 =>
+            {
+                self.role as u8
+            }
+            _ => 0,
+        }
+    }
+
+    /// Lot 2.4b (the fix round's lab, HPR): whether this entry protects
+    /// the inode whose `i_generation` is `i_generation` (the F2 refusals:
+    /// its writes, its attributes, its shared mappings, its names). Only
+    /// the inode it was named with: a successor removed (a rollback's
+    /// `rm` of the staged binary, a window member's) frees its number, and
+    /// the file system hands it to the next file made (ext4 at once: the
+    /// rollback's own copy of `nn-admin` was refused, ROLLBACK INCOMPLETE)
+    /// — another file, with another generation. Unread (`None`): the
+    /// entry's, as before (fail closed).
+    #[inline(always)]
+    pub const fn holds(&self, i_generation: Option<u32>) -> bool {
+        match i_generation {
+            Some(g) => g == self.i_generation,
+            None => true,
+        }
+    }
+}
+
 /// Lot 2.2: the agent-absent grace (N = 60 s, the design's section 5).
 pub const WINDOW_AGENT_GRACE_NS: u64 = 60_000_000_000;
 
@@ -1555,6 +1609,55 @@ pub const FS_IOC32_SETFLAGS: u32 = ioc(IOC_WRITE, b'f', 2, 4);
 /// External audit EBPF-008: the eBPF side had `0x40285821` here, a number
 /// no ioctl uses, and did not filter it anyway.
 pub const FS_IOC_FSSETXATTR: u32 = ioc(IOC_WRITE, b'X', 32, 28);
+
+/// Lot 2.4b (fix round 2 of #662, N1): [`content_ioctl`] — not an ioctl
+/// that changes a file's content or its inode generation.
+pub const CONTENT_IOCTL_NONE: u8 = 0;
+/// [`content_ioctl`]: it changes the file of the descriptor the ioctl runs
+/// on (a clone, a range or space operation, a boot-loader swap, a new inode
+/// generation) — judged on that file's inode.
+pub const CONTENT_IOCTL_ON_FILE: u8 = 1;
+/// [`content_ioctl`]: the file it changes is named by a descriptor INSIDE
+/// its argument (an extent swap or exchange, a move of extents, a dedupe's
+/// destinations), which the hook cannot read soundly (the argument is user
+/// memory, read again by the kernel after the hook) — judged by whether any
+/// staged successor exists at all.
+pub const CONTENT_IOCTL_ANY_FILE: u8 = 2;
+
+/// Lot 2.4b (fix round 2 of #662, N1: an extent swap rewrote the staged
+/// successor after its hash, with no `file_permission` and its
+/// `i_generation` kept): the ioctls that change a regular file's content —
+/// or the inode generation the successor is bound by — without a write the
+/// `file_permission` hook judges, by `_IOC_TYPE` and `_IOC_NR` (the size and
+/// the direction left out: the 32-bit layouts of the same command, which
+/// `file_ioctl_compat` sees as the caller passed them, are covered too):
+/// - `FICLONE` / `FICLONERANGE` (`0x94`, 9 / 13; btrfs' `CLONE`), btrfs'
+///   `ENCODED_WRITE` (`0x94`, 64): on the file (the destination is the
+///   ioctl's descriptor);
+/// - `FIDEDUPERANGE` (`0x94`, 54): its destinations are in the argument;
+/// - ext4's `MOVE_EXT` (`'f'`, 15: the donor in the argument), `SWAP_BOOT`
+///   (`'f'`, 17), `SETVERSION_OLD` (`'f'`, 4) and `FS_IOC_SETVERSION`
+///   (`'v'`, 2: a new `i_generation`, through a read-only descriptor);
+/// - XFS' `SWAPEXT` (`'X'`, 109), `EXCHANGE_RANGE` (129) and
+///   `COMMIT_RANGE` (131): the other file in the argument; its
+///   `ALLOCSP`/`FREESP` (10, 11, 36, 37), `RESVSP`/`UNRESVSP` (40–43) and
+///   `ZERO_RANGE` (57): on the file;
+/// - f2fs' `MOVE_RANGE` (`0xf5`, 9): the destination in the argument.
+pub const fn content_ioctl(cmd: u32) -> u8 {
+    let ty = ((cmd >> 8) & 0xff) as u8;
+    let nr = (cmd & 0xff) as u8;
+    match (ty, nr) {
+        (0x94, 9) | (0x94, 13) | (0x94, 64) => CONTENT_IOCTL_ON_FILE,
+        (0x94, 54) => CONTENT_IOCTL_ANY_FILE,
+        (b'f', 15) => CONTENT_IOCTL_ANY_FILE,
+        (b'f', 17) | (b'f', 4) | (b'v', 2) => CONTENT_IOCTL_ON_FILE,
+        (b'X', 109) | (b'X', 129) | (b'X', 131) => CONTENT_IOCTL_ANY_FILE,
+        (b'X', 10) | (b'X', 11) | (b'X', 36) | (b'X', 37) => CONTENT_IOCTL_ON_FILE,
+        (b'X', 40..=43) | (b'X', 57) => CONTENT_IOCTL_ON_FILE,
+        (0xf5, 9) => CONTENT_IOCTL_ANY_FILE,
+        _ => CONTENT_IOCTL_NONE,
+    }
+}
 
 pub const FS_OP_UNLINK: u8 = 1;
 pub const FS_OP_RMDIR: u8 = 2;
@@ -3423,6 +3526,62 @@ mod tests {
         assert_eq!(WINDOW_AGENT_GRACE_NS, 60_000_000_000);
     }
 
+    /// Named test (lot 2.4b): a staged successor is the role's only for its
+    /// own inode generation (an inode number handed out again is another
+    /// file), only while the window slot holds the generation it was named
+    /// in (a closed window, 0, or a later one voids it), and never with the
+    /// generation unreadable.
+    #[test]
+    fn a_successor_is_void_for_a_reused_inode_or_a_closed_window() {
+        let e = SuccessorEntry {
+            role: 2,
+            i_generation: 0xdead_beef,
+            window_generation: 7,
+        };
+        assert_eq!(e.role_for(Some(0xdead_beef), 7), 2);
+        assert_eq!(e.role_for(Some(0xdead_bef0), 7), 0, "a reused inode number");
+        assert_eq!(e.role_for(None, 7), 0, "the generation cannot be read");
+        assert_eq!(e.role_for(Some(0xdead_beef), 0), 0, "the window closed");
+        assert_eq!(e.role_for(Some(0xdead_beef), 8), 0, "another window");
+        let unnamed = SuccessorEntry {
+            window_generation: 0,
+            ..e
+        };
+        assert_eq!(unnamed.role_for(Some(0xdead_beef), 0), 0, "no window named");
+        let wide = SuccessorEntry { role: 256, ..e };
+        assert_eq!(wide.role_for(Some(0xdead_beef), 7), 0, "no such role");
+        assert_eq!(core::mem::size_of::<SuccessorEntry>(), 16);
+    }
+
+    /// Named test (lot 2.4b, the fix round's lab: HPR and a refused stop
+    /// ended ROLLBACK INCOMPLETE on 6.8 and 5.14): the F2 refusals hold for
+    /// the staged successor's own inode only. The rollback removed the
+    /// staged binaries, ext4 handed their inode numbers to its next copies
+    /// (`nn-admin.nn-rollback`, `northnarrow-scan.nn-rollback`), and the
+    /// entry, keyed by number, refused their write-open to the installer.
+    /// Another generation is another file; an unread one stays refused.
+    #[test]
+    fn a_successor_s_protection_ends_with_its_inode() {
+        let e = SuccessorEntry {
+            role: 2,
+            i_generation: 0x1234_5678,
+            window_generation: 3,
+        };
+        assert!(e.holds(Some(0x1234_5678)), "the staged binary itself");
+        assert!(
+            !e.holds(Some(0x1234_5679)),
+            "its number handed to a new file"
+        );
+        assert!(!e.holds(Some(0)), "a new file of generation 0");
+        assert!(e.holds(None), "unread: refused, as before");
+        // the window's state is the role's test, not the protection's
+        let closed = SuccessorEntry {
+            window_generation: 0,
+            ..e
+        };
+        assert!(closed.holds(Some(0x1234_5678)));
+    }
+
     /// Lot 2.2: a renewal moves the deadline later only, never past
     /// 600 s from the first grant.
     #[test]
@@ -4031,6 +4190,54 @@ mod tests {
         assert_eq!(FS_IOC_SETFLAGS, 0x4008_6602);
         assert_eq!(FS_IOC32_SETFLAGS, 0x4004_6602);
         assert_eq!(FS_IOC_FSSETXATTR, 0x401c_5820);
+    }
+
+    /// Named test (lot 2.4b, fix round 2 of #662, N1): the content-changing
+    /// ioctls by their uapi numbers (x86-64, from the uapi structs' sizes;
+    /// the 32-bit layouts by the same type and number), and the classes: the extent swaps and moves whose
+    /// other file is in the argument are judged whatever descriptor they run
+    /// on; the chattr family and an ordinary ioctl are not content ones.
+    #[test]
+    fn the_content_changing_ioctls_by_their_uapi_numbers() {
+        let on = [
+            0x4004_9409u32, // FICLONE = _IOW(0x94, 9, int)
+            0x4020_940d,    // FICLONERANGE = _IOW(0x94, 13, struct file_clone_range)
+            0x0000_6611,    // EXT4_IOC_SWAP_BOOT = _IO('f', 17)
+            0x4008_7602,    // FS_IOC_SETVERSION = _IOW('v', 2, long)
+            0x4004_7602,    // FS_IOC32_SETVERSION
+            0x4008_6604,    // EXT4_IOC_SETVERSION_OLD
+            0x4030_582b,    // XFS_IOC_UNRESVSP64 = _IOW('X', 43, struct xfs_flock64)
+            0x402c_582b,    // ... its i386 layout
+            0x4030_5839,    // XFS_IOC_ZERO_RANGE
+            0x4030_580b,    // XFS_IOC_FREESP
+        ];
+        for c in on {
+            assert_eq!(content_ioctl(c), CONTENT_IOCTL_ON_FILE, "{c:#x}");
+        }
+        let any = [
+            0xc018_9436u32, // FIDEDUPERANGE = _IOWR(0x94, 54, struct file_dedupe_range)
+            0xc028_660f,    // EXT4_IOC_MOVE_EXT = _IOWR('f', 15, struct move_extent)
+            0xc0c0_586d,    // XFS_IOC_SWAPEXT = _IOWR('X', 109, struct xfs_swapext)
+            0xc0a4_586d,    // XFS_IOC_SWAPEXT_32 (i386: struct compat_xfs_swapext)
+            0x4028_5881,    // XFS_IOC_EXCHANGE_RANGE = _IOW('X', 129, struct xfs_exchange_range)
+            0x4058_5883,    // XFS_IOC_COMMIT_RANGE = _IOW('X', 131, struct xfs_commit_range)
+            0xc020_f509,    // F2FS_IOC_MOVE_RANGE = _IOWR(0xf5, 9, struct f2fs_move_range)
+        ];
+        for c in any {
+            assert_eq!(content_ioctl(c), CONTENT_IOCTL_ANY_FILE, "{c:#x}");
+        }
+        for c in [
+            FS_IOC_SETFLAGS,
+            FS_IOC32_SETFLAGS,
+            FS_IOC_FSSETXATTR,
+            0x8008_6601, // FS_IOC_GETFLAGS
+            0x8008_7601, // FS_IOC_GETVERSION
+            0x5401,      // TCGETS
+            0xc020_660b, // FS_IOC_FIEMAP
+            0xc004_5877, // FIFREEZE
+        ] {
+            assert_eq!(content_ioctl(c), CONTENT_IOCTL_NONE, "{c:#x}");
+        }
     }
 
     /// Lab PR 215: each command the observer reports has its uapi name,

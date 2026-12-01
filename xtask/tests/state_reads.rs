@@ -199,6 +199,15 @@ const KNOWN: &[(&str, &str, &str)] = &[
          conffile is vouched for, so each is foreign and the window is refused — never a file let \
          through",
     ),
+    // lot 2.4b: the handover's state file, read at a start that finds a
+    // handover directory
+    (
+        "crates/nn-linux/src/anti_tamper/bpf_defense.rs",
+        "read_to_string(format!(\"/proc/self/fdinfo/{fd}\"))",
+        "lot 2.4b (the fix round of #662, F1): the facts of a pinned object that would vouch \
+         for a previous start's pair (its program's tag, type, link type): unread, nothing \
+         vouches — the pair stays foreign (signed), never registered as the agent's own",
+    ),
     // lot 2.3a: the block devices behind the agent's files, read at the
     // start: a failed read leaves a device out of the set (the start's warn
     // and the lab's case say which), never a refusal of the agent's own

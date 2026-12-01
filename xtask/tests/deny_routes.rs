@@ -425,6 +425,14 @@ const SITES: &[(&str, &str, usize, Route)] = &[
     ),
     (
         "inode_protect.rs",
+        "try_file_ioctl",
+        1,
+        Enforced(
+            "a content-changing ioctl while an upgrade's successor is registered — an extent swap or move naming its file in the argument (XFS_IOC_SWAPEXT, EXT4_IOC_MOVE_EXT) refused to every caller, the others (a clone into it, a range or space operation, a new generation) on the successor's own descriptor: its code changed after its hash with no write (lot 2.4b, fix round 2 of #662, N1)",
+        ),
+    ),
+    (
+        "inode_protect.rs",
         "try_protected_open_deny",
         2,
         Enforced("a read-open of the agent's key, a write-open of its protected files"),
@@ -636,6 +644,14 @@ const SITES: &[(&str, &str, usize, Route)] = &[
         "protected_link_deny",
         1,
         Enforced(FROZEN_SYSTEM_CODE),
+    ),
+    (
+        "inode_protect.rs",
+        "protected_link_deny",
+        1,
+        Enforced(
+            "a new link to an upgrade's staged successor (the role binary the running set takes for its successor, by inode) outside the trusted-installer window: through a link it would be renamed or replaced past the installer (lot 2.4b, the fix round of #662, F2)",
+        ),
     ),
     (
         "inode_protect.rs",

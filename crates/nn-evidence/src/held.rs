@@ -199,6 +199,15 @@ pub const EVENT_KINDS: &[&str] = &[
     // reached its deadline with its command still running (the command
     // went on without the lift); an event
     "window_expired_command_running",
+    // lot 2.4b (fix round 3 of #662, HGB): an upgrade's handover adopted
+    // on a pin root the agent proved its own, the predecessor's next root
+    // lost to another directory at the name (set aside, its entries foreign
+    // pins); an event
+    "upgrade_handover_root_taken",
+    // fix round 4 of #662 (P2-A): a start that proved no pin root its own
+    // after an upgrade's handover (what was at the name set aside, the
+    // handover's set kept); an event
+    "upgrade_handover_root_unproven",
     // lot 2.6 (A10): this boot runs an older kernel than the last boot the
     // agent saw (a downgrade); an event of the boot, which no later round
     // undoes
@@ -248,6 +257,12 @@ pub const DEGRADATION_KINDS: &[&str] = &[
     // the pins of the agent's kernel objects
     "bpf_pin_vanished",
     "foreign_pin",
+    // lot 2.4b: a handover directory a start did not take (its manifest
+    // missing, invalid or not verified, its new root not fresh, its
+    // adoption failed): foreign pins left on the host until the
+    // installer's window removes them; the next start that no longer
+    // finds it ends the hold
+    "upgrade_handover_leftover",
     // the guarded sysctls: a harmful value set, restored or not
     "sysctl_restored",
     "sysctl_not_restored",

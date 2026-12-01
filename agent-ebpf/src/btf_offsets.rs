@@ -54,6 +54,21 @@ pub fn rt_opt(slot: u32, default: usize) -> Option<usize> {
     }
 }
 
+/// Lot 2.4b: like [`rt_opt`] with no compiled fallback — `None` also when
+/// the map is not armed (a field read only where a guessed offset would
+/// read another field: `inode.i_generation`, moved in 6.12).
+#[inline(always)]
+pub fn rt_armed(slot: u32) -> Option<usize> {
+    match BTF_OFFSETS.get(0) {
+        Some(magic) if *magic == BTF_OFFSETS_MAGIC => match BTF_OFFSETS.get(slot) {
+            Some(v) if *v == BTF_OFFSETS_ABSENT => None,
+            Some(v) => Some(*v as usize),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
 /// Position of an LSM hook argument in the hook's context, resolved by
 /// the agent from the running kernel's prototype (lab PR 164,
 /// `HOOK_ARGS`). `None` when the map is not armed, when the agent marked

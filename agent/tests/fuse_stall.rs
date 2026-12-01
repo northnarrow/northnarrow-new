@@ -353,6 +353,10 @@ fn run_loops(dir: &Path) -> i32 {
 /// decision's, under the FUSE over this process's own `/proc/<pid>/fd`.
 #[test]
 fn the_critical_loops_keep_going_under_a_fuse_that_answers_one_lookup() {
+    // lot M16: its namespace child forks in a test process of its own
+    if !nn_linux::fuse_testing::alone() {
+        return;
+    }
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().to_path_buf();
     // under CI a run that cannot happen here fails (`fuse_testing::ran`)

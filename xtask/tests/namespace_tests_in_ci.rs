@@ -20,6 +20,16 @@
 //!    `alarm(` before it runs anything, and so does every other forked child
 //!    that unshares a namespace — a child held fails its test.
 //!
+//! 4. lot M16 (`open_sensor::a_fuse_over_proc_does_not_hold_the_rule_refresh`'s
+//!    child died of SIGSEGV now and then: a fork of the parallel harness
+//!    inherits the other tests' threads' parked waiters, records in stacks
+//!    the child's glibc recycles): a namespace child is forked only in a
+//!    test process of its own. Every `in_userns` helper asserts it
+//!    (`assert_alone()`) before its fork, and every test that forks one —
+//!    through a helper or by hand — runs alone first (`if !…alone()`), or
+//!    relays the test run alone (`relayed_alone()`). An integration test
+//!    binary with a single test is a process of its own already.
+//!
 //! Each rule is shown failing on a planted violation. Lexical, comments
 //! blanked first.
 
@@ -190,6 +200,202 @@ fn unbounded_forks(rel: &str, code: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Lot M16: the start of the function `at` is in (the last `fn ` before it).
+fn enclosing_fn(code: &str, at: usize) -> usize {
+    code[..at]
+        .match_indices("fn ")
+        .filter(|&(i, _)| {
+            code[..i]
+                .chars()
+                .last()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+        })
+        .last()
+        .map_or(0, |(i, _)| i)
+}
+
+/// Lot M16: whether `code` runs its test alone first: an `if !…alone()`
+/// (the path before `alone` free), or a relay of the test run alone.
+fn runs_alone(code: &str) -> bool {
+    code.contains("= relayed_alone()")
+        || code.match_indices("alone()").any(|(i, _)| {
+            let before =
+                code[..i].trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == ':');
+            before.ends_with('!')
+        })
+}
+
+/// Lot M16: an integration test binary with a single test — libtest's
+/// thread and that test's: a process of its own already.
+fn single_test_binary(rel: &str, code: &str) -> bool {
+    let parts: Vec<&str> = rel.split('/').collect();
+    let top_level = parts.len() >= 2 && parts[parts.len() - 2] == "tests";
+    top_level && code.matches("#[test]").count() == 1
+}
+
+/// The calls of `name(` in `code` (not its definition, a method or a
+/// longer name): where each is.
+fn call_sites(code: &str, name: &str) -> Vec<usize> {
+    let pat = format!("{name}(");
+    code.match_indices(&pat)
+        .filter(|&(i, _)| {
+            let before = &code[..i];
+            let prev = before.chars().last();
+            let ident = prev.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.');
+            !ident && !before.trim_end().ends_with("fn")
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Whether the `libc::fork()` at `at` makes a namespace child (rule 3's
+/// reading: a `libc::unshare(` in the 2000 bytes after it before the next
+/// fork, or in a function of the file its `if pid == 0 {` block calls).
+fn forks_a_namespace_child(code: &str, at: usize) -> bool {
+    let rest = &code[at..];
+    let mut end = rest.len().min(2000);
+    while !rest.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut window = &rest[..end];
+    if let Some(next) = window[1..].find("libc::fork()") {
+        window = &window[..next + 1];
+    }
+    window.contains("libc::unshare(")
+        || window
+            .find("if pid == 0 {")
+            .filter(|&b| b < 300)
+            .is_some_and(|b| first_unshare(code, braced(rest, b + "if pid == 0 ".len())).is_some())
+}
+
+/// Rule 4's offences in one file's code (comments blanked).
+fn forked_from_the_harness(rel: &str, code: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if single_test_binary(rel, code) {
+        return out;
+    }
+    let line = |at: usize| code[..at].matches('\n').count() + 1;
+    for (at, _) in code.match_indices("fn in_userns(") {
+        let def = code[at..].find('{').map_or("", |o| braced(code, at + o));
+        let (asserted, fork) = (def.find("assert_alone()"), def.find("libc::fork()"));
+        if !matches!((asserted, fork), (Some(a), Some(f)) if a < f) {
+            out.push(format!(
+                "{rel}:{}: an in_userns helper that forks before assert_alone()",
+                line(at)
+            ));
+        }
+    }
+    let mut forks: Vec<usize> = call_sites(code, "in_userns");
+    forks.extend(
+        code.match_indices("libc::fork()")
+            .map(|(at, _)| at)
+            .filter(|&at| forks_a_namespace_child(code, at)),
+    );
+    for at in forks {
+        let start = enclosing_fn(code, at);
+        if code[start..].starts_with("fn in_userns(") || runs_alone(&code[start..at]) {
+            continue;
+        }
+        out.push(format!(
+            "{rel}:{}: a namespace child forked from the harness (no `if !…alone()` first)",
+            line(at)
+        ));
+    }
+    out
+}
+
+/// Lot M16: namespace forks in files another open PR holds, made to run
+/// alone once it merges — each file with its exact count (fixed: remove it).
+const NOT_YET_ALONE: &[(&str, usize)] = &[
+    // PR #662's file; its tests are antitamper-bpf's, which has no
+    // `alone()` of its own yet
+    ("antitamper-bpf/src/kernel_roots.rs", 4),
+];
+
+#[test]
+fn every_namespace_child_is_forked_in_a_test_process_of_its_own() {
+    let root = repo_root();
+    let mut files = Vec::new();
+    for dir in ["crates", "agent", "watchdog", "antitamper-bpf"] {
+        rs_files(&root.join(dir), &mut files);
+    }
+    let mut bad = Vec::new();
+    let mut alone = 0;
+    for f in &files {
+        let code = strip_comments(&std::fs::read_to_string(f).unwrap());
+        let rel = f.strip_prefix(&root).unwrap().display().to_string();
+        let found = forked_from_the_harness(&rel, &code);
+        alone += code.matches("alone() {").count();
+        match NOT_YET_ALONE.iter().find(|(p, _)| *p == rel) {
+            Some((_, n)) => assert_eq!(
+                found.len(),
+                *n,
+                "{rel}: its count in NOT_YET_ALONE is stale:\n{}",
+                found.join("\n")
+            ),
+            None => bad.extend(found),
+        }
+    }
+    assert!(alone >= 10, "the tests run alone were found ({alone})");
+    assert!(
+        bad.is_empty(),
+        "namespace children forked from the harness:\n{}",
+        bad.join("\n")
+    );
+}
+
+#[test]
+fn the_alone_rule_finds_a_child_forked_from_the_harness_planted_by_hand() {
+    let helper = "pub fn in_userns(body: impl FnOnce() -> i32) -> Option<i32> {\n    \
+                  assert_alone();\n    let pid = unsafe { libc::fork() };\n    \
+                  if pid == 0 { libc::alarm(60); libc::unshare(0); body(); }\n    None\n}\n";
+    let test = "#[test]\nfn t() {\n    if !crate::fuse_testing::alone() {\n        return;\n    }\n    \
+                let rc = in_userns(|| 0);\n}\n#[test]\nfn u() {}\n";
+    assert!(forked_from_the_harness("p.rs", &(helper.to_string() + test)).is_empty());
+    // the test without its first line
+    let bare = test.replace(
+        "if !crate::fuse_testing::alone() {\n        return;\n    }\n",
+        "",
+    );
+    assert_eq!(
+        forked_from_the_harness("p.rs", &(helper.to_string() + &bare)).len(),
+        1
+    );
+    // `alone()` named but not called first (a function of that name)
+    let named = bare.replace("fn t() {", "fn t() {\n    fn alone() -> i32 { 0 }");
+    assert_eq!(
+        forked_from_the_harness("p.rs", &(helper.to_string() + &named)).len(),
+        1
+    );
+    // the helper without its assertion
+    let unasserted = helper.replace("assert_alone();", "");
+    assert_eq!(
+        forked_from_the_harness("p.rs", &(unasserted + test)).len(),
+        1
+    );
+    // a fork by hand whose child unshares, without and with `alone()`
+    let by_hand = "#[test]\nfn v() {\n    let pid = unsafe { libc::fork() };\n    \
+                   if pid == 0 { libc::alarm(60); libc::unshare(libc::CLONE_NEWNS); }\n}\n#[test]\nfn w() {}\n";
+    assert_eq!(forked_from_the_harness("p.rs", by_hand).len(), 1);
+    let alone = by_hand.replace("fn v() {", "fn v() {\n    if !alone() { return; }");
+    assert!(forked_from_the_harness("p.rs", &alone).is_empty());
+    // a fork whose child does not unshare is not this rule's
+    let plain = by_hand.replace("libc::unshare(libc::CLONE_NEWNS);", "libc::_exit(0);");
+    assert!(forked_from_the_harness("p.rs", &plain).is_empty());
+    // a helper relaying its test run alone
+    let relay = "pub fn answers() -> Option<i32> {\n    if let Some(o) = relayed_alone() { return o; }\n    \
+                 ran(in_userns(|| 0))\n}\n#[test]\nfn x() {}\n#[test]\nfn y() {}\n";
+    assert!(forked_from_the_harness("p.rs", &(helper.to_string() + relay)).is_empty());
+    // an integration test binary with one test is a process of its own;
+    // with two it is not
+    let one = by_hand.replace("#[test]\nfn w() {}\n", "");
+    assert!(forked_from_the_harness("planted/tests/one.rs", &one).is_empty());
+    assert_eq!(
+        forked_from_the_harness("planted/tests/two.rs", by_hand).len(),
+        1
+    );
 }
 
 #[test]

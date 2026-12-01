@@ -1140,6 +1140,11 @@ fn high_kind(kind: &str) -> bool {
             | crate::anti_tamper::trusted_installer::PID1_ENV_CHANGED
             // the fix round of #654: a window expired, its command running
             | crate::anti_tamper::trusted_installer::WINDOW_EXPIRED_RUNNING
+            // lot 2.4b (fix round 3 of #662, HGB): the pin root's name taken
+            // at an upgrade's handover
+            | crate::anti_tamper::handover::HANDOVER_ROOT_TAKEN_KIND
+            // fix round 4 of #662 (P2-A): no pin root proven at a handover
+            | crate::anti_tamper::handover::HANDOVER_ROOT_UNPROVEN_KIND
             // lot 2.6: the host's signals that blind or stop the agent
             | PATH_MOVED
             | STORAGE_FULL
@@ -4462,6 +4467,16 @@ mod tests {
             crate::anti_tamper::role_watch::CGROUP_FOREIGN_KIND
         ));
         assert!(!high_kind("bpffs_mount"));
+    }
+
+    /// Lot 2.4b (fix rounds 3 and 4 of #662): an upgrade's handover adopted
+    /// on a pin root the agent proved its own, and a start that proved
+    /// none (P2-A), are signed High.
+    #[test]
+    fn the_handover_s_root_findings_are_high() {
+        use crate::anti_tamper::handover as ho;
+        assert!(high_kind(ho::HANDOVER_ROOT_TAKEN_KIND));
+        assert!(high_kind(ho::HANDOVER_ROOT_UNPROVEN_KIND));
     }
 
     /// Lot 357 (re-check 3 of #563, R3-1 and R3-3): the integrity round's
