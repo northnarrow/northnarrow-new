@@ -15968,3 +15968,74 @@ no level changed.
     `systemctl --failed` empty, two `watchdog_hold` records signed. The
     first round could not reach the hold: each agent start closes the
     host-wide window the probe stopped it under.
+- Lot 2.6 (S2 lane U, the integrity round's host signals and the agent's
+  CPUs; no level change). The integrity round signs, without refusing,
+  what the host does around the agent: a directory of the agent's that no
+  longer resolves to its start inode (`protected_path_moved`, High), its
+  file systems near full or full (`storage_low`, `storage_full` High, an
+  8 MiB reserve released so the row has room), `fs.file-max` /
+  `fs.nr_open` below the agent's need (`file_max_low`, `nr_open_low`,
+  High), a boot on an older kernel (`kernel_older_than_last_boot`, High),
+  a step of the wall clock (`clock_jump`), a hybrid or legacy cgroup tree
+  (`cgroup_not_unified`). A row the audit log could not take is signed by
+  the next round that can (`found_at`, `signed_late`); a read-only state
+  directory is a status line at once. The round's own state files are made
+  inside the state directory's `chattr +i` dance (the lab's first round
+  found them never made: EPERM under `+i`). The CPU watch judges the
+  watchdog's CPUs, signs CPUs taken offline and back, and widens the
+  agent's narrowed threads back. A COMBAT entered before the ladder is
+  armed engages it once armed. The agent bounds glibc's arenas to 4 and
+  the integrity round trims its free heap every 5 minutes. The PR's CI
+  found the first build's trim thread, started in `main`, kept every
+  sandboxed worker (the same binary, `--worker`) from entering its
+  sandbox, a worker being its process's only thread: the privileged
+  worker suites and the network suites' DNS and TLS cases failed on the
+  six guests; the trim moved into the round, and a test keeps a thread out
+  of `main`. 58 of 58 mutants of the new code caught. The PR's review then
+  found, and the fix round closed: the released reserve's own 8 MiB
+  cleared `storage_full` at the next round with the disk still full, and a
+  refill was held back up to ten minutes (the reserve now counts as used
+  until made again; `storage_full` is never held back); a one-shot event
+  (an older kernel, a clock step) whose row failed was lost (it now waits,
+  bounded); the room was an unprivileged writer's (`f_bavail`), so a user
+  filling an ext4 file system raised a false High (the agent's own room
+  now: the blocks ext4 keeps for root count); an unreadable kernel record
+  silenced every later boot (now signed as unverifiable); a switch from a
+  cloud kernel flavour to the generic one was a High downgrade (flavours
+  now compare their upstream version only). Its mini-hunt: the lot's other
+  degradations held while found (`file_max_low`, `nr_open_low`,
+  `protected_path_moved`) are never held back either, a cgroup floor's
+  restore waits like the events, and a refused shutdown marker's file is
+  removed only once its row is signed. 25 of 25 mutants of the fix round
+  caught (one survivor killed by a test added for it).
+  - Lab, as measured (2026-11-30, our own guests, one at a time; the
+    branch built on the guest and installed as an operator; Ubuntu
+    22.04's first round (the clock, the file limits, the storage, the
+    cgroup) and AlmaLinux's round before the fixes they found, Ubuntu
+    24.04's and Ubuntu 22.04's second round on the build after those
+    fixes; every round ran before the CI's worker fix and the review's
+    fixes):
+
+      | case | Ubuntu 22.04, 5.15 | Ubuntu 24.04, 6.8 | AlmaLinux 9.9, 5.14 |
+      |---|---|---|---|
+      | the wall clock stepped 1 h forward, then back | signed (the first round) | `clock_jump`, 2 rows (11 s and 31 s after) | 2 rows (21 s and 26 s after) |
+      | `fs.nr_open` set to 1024, then restored | `nr_open_low` High 27 s after, cleared | High 15 s after, cleared | High 7 s after, cleared |
+      | `fs.file-max` set to 8128, then restored | `file_max_low` High 13 s after, cleared | High 19 s after, cleared | High 30 s after, cleared |
+      | `/var/lib`'s file system filled | `storage_full` High 18 s after, but the reserve was never made: the state directory is `chattr +i` and the round's own files were refused (EPERM) — found here, fixed (made inside the directory's dance), not filled again on this guest | `storage_full` High 18 s after; the 8 MiB reserve released while full, made again after — but the next round read the released reserve's room and cleared `storage_full` (then `storage_low`) with the disk still full: found by the review in these rows, fixed after (unit tests), not filled again | XFS kept 2 MiB: `storage_low` only, which went drift / cleared every round while it held (its text carried the room left) — found here, fixed (the texts name the threshold), one finding on Ubuntu 24.04 after |
+      | CPU 1 taken offline 90 s, then online | `cpus_offline` signed 3 s after, its return 6 s after; no confinement row, the threads' masks unchanged | 3 s and 6 s, the same | 4 s and 6 s, the same |
+      | `kernel.ftrace_enabled=0` inside a window | the kernel refused the write (EBUSY): nothing to sign | `ftrace_enabled` status line 0 s after | status line 0 s after |
+      | the state file system remounted read-only, then read-write | `state_fs_read_only` status line 24 s after; the row signed late (`signed_late`) 34 s after read-write; chain verified | 7 s; signed late 27 s after read-write; chain verified | not run |
+      | a boot on an older kernel | a real boot on 5.15.0-203 after 5.15.0-204 (`grub-reboot`): `kernel_older_than_last_boot` High 1 s after the start, one row; the boot back on 5.15.0-204: the record rewritten, chain verified | the record set to a newer release, cold boot: High 1 s after the start, one row | not run (one kernel installed) |
+      | the cgroup tree | unified: no row | the same | the same |
+      | cold boot | both units active, 148 pins, the same 30 s later | both units, 152 pins | both units, 152 pins |
+      | the agent's memory under the corpus | not measured | RSS p50 87.2 MiB, VmHWM 102.3 MiB; at the 300 s trim 90.3 → 87.5 MiB (anon 44.2 → 41.4) | RSS p50 65.6 MiB, VmHWM 99.9 MiB; at the trims 67.3 → 59.0 and 68.4 → 59.9 MiB (anon 21.3 → 13.1, 22.4 → 14.0) |
+
+      The rounds ran before the CI's worker fix: the memory row is the
+      agent's alone, its sandboxed workers most likely refused (above), so
+      the cgroup's memory then held no worker — to be measured again with
+      the workers up before it sizes the unit's memory limits. Not run: the s2idle freeze (an s2idle guest never wakes under the
+      lab's hypervisor: it hung the AlmaLinux guest, and AlmaLinux's
+      read-only case was lost with it); the moved directory (refused
+      outside a window, unjudged inside one: unit tests only); a hybrid
+      cgroup tree (unit tests only); no A/B of the memory against `main`.
+      Host: the full gates, all green.

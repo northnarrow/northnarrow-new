@@ -153,6 +153,42 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   network namespace only, and a process held by the exec quarantine can be
   resumed by its own session before the verdict.
 
+- Lot 2.6: the integrity round signs what the host does to the agent
+  without touching it. A directory of the agent's (its own, its binaries',
+  its units') that no longer resolves to the inode it had at the start
+  (an ancestor renamed or exchanged) is `protected_path_moved` (High); a
+  state, run or config file system near full is `storage_low`, one full
+  (of bytes or of inodes) `storage_full` (High), signed after the agent releases an 8 MiB reserve
+  it keeps in `/var/lib/northnarrow/storage.reserve` — judged on the agent's
+  own room (on ext2/3/4 the blocks kept for root count: a user who fills
+  the file system raises nothing), the released reserve counted as used
+  until it is made again, and a refill signed at the next round (never
+  held back, like the lot's other degradations); `fs.file-max` below
+  the handles in use is `file_max_low` and `fs.nr_open` below the agent's
+  own file limit `nr_open_low` (both High); a boot on an older kernel than
+  the last one (its numbers before the first letter: an Enterprise Linux
+  z-stream counts; of another flavour, such as Ubuntu's `-aws` and
+  `-generic`, its upstream version only) is `kernel_older_than_last_boot`
+  (High; also, as unverifiable, when the last boot's record cannot be
+  read), a step of the wall
+  clock past 2 s against the boot clock `clock_jump`, a hybrid or legacy
+  cgroup tree `cgroup_not_unified`. A drift whose row could not be written
+  (a read-only or full file system) is signed by the next round that can,
+  with when it was found (`found_at`, `signed_late`), even when it ended
+  meanwhile, and so is a one-shot event (an older kernel, a clock step, a
+  cgroup floor's restore: at most 64 wait, the rest counted in a signed
+  row; a refused shutdown marker's file is removed only once signed); a read-only state directory is also a line of `nn-admin
+  status` at once. The round notes `kernel.ftrace_enabled` = 0 as its
+  degradation before it puts the value back. The CPU watch also judges the
+  watchdog's CPUs (the `watchdog_cpus` degradation), signs CPUs taken
+  offline and back (`cpus_offline`), and widens the agent's own threads
+  back when a narrowed affinity holds two rounds (`own_cpus_widened`). A
+  COMBAT entered before the ladder is armed would engage it once armed, if
+  the posture is still COMBAT then (a latent window: no path reaches
+  COMBAT before the ladder today), and the copy-on-first-write guard is started before the
+  ladder, so a NEUTRALIZE always reaches it. The agent bounds glibc's
+  malloc arenas to 4 and gives its free heap back every 5 minutes.
+
 #### Fixed
 - Lot 2.4b: **about twenty of the agent's BPF-LSM links were not pinned
   and dropped at every restart or crash.** The FIM observers and the
