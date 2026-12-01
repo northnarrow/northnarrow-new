@@ -97,6 +97,33 @@ pub const KIND_GATE_REFERENCE: &str = "respawn_gate_reference_moved";
 /// the chain ends at the watchdog's last whole row again (a note: torn, not
 /// cut).
 pub const KIND_CHAIN_TORN: &str = "witness_chain_torn";
+/// Lot 2.5: the words a release row ([`KIND_RELEASED`])
+/// ends with — the boot it was signed in (the kernel's `boot_id`), which
+/// the agent compares with its own: a clock step moves no boot.
+pub fn boot_note(boot_id: &str) -> String {
+    format!("this boot {}", boot_id.trim())
+}
+
+/// Lot 2.5: the boot a row's `detail` names
+/// ([`boot_note`], its last one); `None` for a row of a watchdog before it.
+pub fn boot_named(detail: &str) -> Option<&str> {
+    let at = detail.rfind("this boot ")?;
+    let id = detail[at + "this boot ".len()..]
+        .split(|c: char| c == ';' || c.is_whitespace())
+        .next()?;
+    (!id.is_empty()).then_some(id)
+}
+
+/// Lot 2.5: a window's stand-down of the agent alone (an upgrade) ended
+/// with no agent back — the span its grant signed ended, or the kernel no
+/// longer holds the window it named — and the watchdog starts the agent
+/// again itself (its successor row follows).
+pub const KIND_STAND_DOWN_ENDED: &str = "role_stand_down_ended";
+
+/// The review of #669 (P3-2): the chain reached what is read
+/// ([`CHAIN_MAX_BYTES`]) with its rotation refused — its last row: the rows
+/// after it, until it rotates, are the watchdog's journal's only.
+pub const KIND_CHAIN_FULL: &str = "witness_chain_full";
 
 /// The agent's watchdog round, in seconds: its refresh of the verified
 /// watchdog, then the import of the witness rows — the first at its start.
@@ -297,6 +324,12 @@ pub struct Imported {
     pub keys: Vec<String>,
     #[serde(default)]
     pub last: String,
+    /// Lot 2.5: the key whose rows wait for its certification, and the
+    /// rounds they waited — kept with the position, across the agent's
+    /// lives (an agent that started again more often than the wait lasts
+    /// never imported a foreign watchdog's rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<(String, u32)>,
 }
 
 /// How many certified keys [`Imported`] keeps (a watchdog's restarts).

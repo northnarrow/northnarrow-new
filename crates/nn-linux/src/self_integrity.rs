@@ -991,6 +991,23 @@ fn read_only_state() -> Vec<Finding> {
         .collect()
 }
 
+/// Lot 2.6: the degradation's source while a state, run or config
+/// directory is on a read-only file system ([`read_only_state`]).
+pub const READ_ONLY_DEGRADATION: &str = "state_fs_read_only";
+
+/// Lot 2.6: `findings` kept as the degradations of `source` while they
+/// hold — each one's detail a line of `nn-admin status` at once (signed by
+/// the registry's flush as soon as the audit log can be written), the
+/// lines of those that ended withdrawn. The round's own signed rows are
+/// the findings' (`integrity_drift`).
+pub fn hold_degradation(source: &str, findings: &[Finding]) {
+    let details: Vec<String> = findings.iter().map(|f| f.detail.clone()).collect();
+    crate::boot::degradation::withdraw(source, &details);
+    for d in &details {
+        crate::boot::degradation::report(source, d);
+    }
+}
+
 /// Lot 353 (pre-alpha Phase 3, X6): the kernel's views the agent reads —
 /// each mount point and the file systems that are its own there (a tmpfs
 /// at `/sys/fs/cgroup` is a hybrid or legacy cgroup host's).
@@ -1085,7 +1102,7 @@ fn refused_views(why: Vec<String>) -> Vec<Finding> {
 }
 
 /// The review of #567: the mount guard's drift kinds signed High (beside
-/// lot 353's, `Checker::record_detected`; the rest are the audit chain's
+/// lot 353's, `Checker::record_detected_since`; the rest are the audit chain's
 /// default).
 fn high_kind(kind: &str) -> bool {
     matches!(
@@ -1128,6 +1145,12 @@ fn high_kind(kind: &str) -> bool {
             | crate::anti_tamper::handover::HANDOVER_ROOT_TAKEN_KIND
             // fix round 4 of #662 (P2-A): no pin root proven at a handover
             | crate::anti_tamper::handover::HANDOVER_ROOT_UNPROVEN_KIND
+            // lot 2.6: the host's signals that blind or stop the agent
+            | PATH_MOVED
+            | STORAGE_FULL
+            | FILE_MAX_LOW
+            | NR_OPEN_LOW
+            | KERNEL_OLDER
     )
 }
 
@@ -2378,10 +2401,24 @@ impl LimitWatch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Emit {
     /// Present and reported; `reappeared`: times it came back since the
-    /// previous report, while the re-report was held back.
-    Detected { f: Finding, reappeared: u32 },
+    /// previous report, while the re-report was held back. Lot 2.6:
+    /// `since`, the unix second it was first found when its signed row is
+    /// late (an earlier round could not sign it).
+    Detected {
+        f: Finding,
+        reappeared: u32,
+        since: Option<u64>,
+    },
     /// Gone. `reappeared` as above, when the comebacks were never reported.
     Cleared { f: Finding, reappeared: u32 },
+    /// Lot 2.6: gone before any round could sign it (the audit log not
+    /// writable while it held: a read-only or full file system) — signed
+    /// now, found at unix second `since`, and ended.
+    Ended {
+        f: Finding,
+        reappeared: u32,
+        since: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2399,16 +2436,41 @@ struct History {
 struct ActiveSet {
     active: HashSet<Finding>,
     history: HashMap<Finding, History>,
+    /// Lot 2.6: present, and its signed row not written (the unix second it
+    /// was first found): reported again at every round until it is.
+    unsigned: HashMap<Finding, u64>,
+    /// Lot 2.6: those that ended before their row was written: signed at
+    /// the next round that can (at most [`MAX_ONCE`] wait).
+    ended_unsigned: Vec<(Finding, u32, u64)>,
 }
 
 impl ActiveSet {
     /// Diff `current` (already capped, [`cap_per_kind`]) against the
     /// previous round, at unix second `now`.
     fn update(&mut self, current: HashSet<Finding>, now: u64) -> Vec<Emit> {
-        let mut out = Vec::new();
+        let mut out: Vec<Emit> = std::mem::take(&mut self.ended_unsigned)
+            .into_iter()
+            .map(|(f, reappeared, since)| Emit::Ended {
+                f,
+                reappeared,
+                since,
+            })
+            .collect();
         let mut gone: Vec<&Finding> = self.active.difference(&current).collect();
         gone.sort_by(|a, b| (a.kind, &a.detail).cmp(&(b.kind, &b.detail)));
         for f in gone {
+            // lot 2.6: it ended before its row could be written — signed
+            // now, found then, and ended
+            if let Some(since) = self.unsigned.remove(f) {
+                let reappeared = self.history.get(f).map_or(0, |h| h.suppressed);
+                self.history.remove(f);
+                out.push(Emit::Ended {
+                    f: f.clone(),
+                    reappeared,
+                    since,
+                });
+                continue;
+            }
             if let Some(h) = self.history.get_mut(f) {
                 if h.reported {
                     h.reported = false;
@@ -2430,9 +2492,9 @@ impl ActiveSet {
             if h.reported {
                 continue;
             }
-            let due = h
-                .last_report
-                .is_none_or(|t| now.saturating_sub(t) >= REREPORT_SECS);
+            let due = never_held_back(f.kind)
+                || h.last_report
+                    .is_none_or(|t| now.saturating_sub(t) >= REREPORT_SECS);
             if !due {
                 // came back inside the back-off window: counted, held back
                 if !self.active.contains(f) {
@@ -2442,6 +2504,7 @@ impl ActiveSet {
                 out.push(Emit::Detected {
                     f: f.clone(),
                     reappeared: h.suppressed,
+                    since: self.unsigned.get(f).copied(),
                 });
                 h.last_report = Some(now);
                 h.suppressed = 0;
@@ -2469,6 +2532,46 @@ impl ActiveSet {
         self.active = current;
         out
     }
+
+    /// Lot 2.6: the row of `f` (present, emitted at unix second `now`) was
+    /// not written — it is emitted again at the next round, with when it
+    /// was first found.
+    fn not_signed(&mut self, f: &Finding, reappeared: u32, now: u64) {
+        if let Some(h) = self.history.get_mut(f) {
+            h.reported = false;
+            h.last_report = None;
+            h.suppressed = reappeared;
+        }
+        if self.unsigned.len() < MAX_ONCE || self.unsigned.contains_key(f) {
+            self.unsigned.entry(f.clone()).or_insert(now);
+        }
+    }
+
+    /// Lot 2.6: the row was written — nothing waits for it any more.
+    fn signed(&mut self, f: &Finding) {
+        self.unsigned.remove(f);
+    }
+
+    /// Lot 2.6: the late row of an ended finding was not written either —
+    /// it waits for the next round.
+    fn ended_not_signed(&mut self, f: Finding, reappeared: u32, since: u64) {
+        if self.ended_unsigned.len() < MAX_ONCE {
+            self.ended_unsigned.push((f, reappeared, since));
+        }
+    }
+}
+
+/// The review of #668 (P2-1): the kinds whose comeback is signed at once,
+/// never held back by the back-off ([`REREPORT_SECS`]): a degradation held
+/// while found (`nn-admin status`, the trust level) is read from the signed
+/// rows, and a refill of the state's file system held back for up to ten
+/// minutes was a full file system the status called fine. Its own
+/// hysteresis bounds the rows: it clears only with room beyond the reserve
+/// it released ([`storage_round_with`]). The mini-hunt: the lot's other
+/// degradations held while found, the same way (a limit lowered again, a
+/// directory moved again, inside ten minutes); only root moves them.
+fn never_held_back(kind: &str) -> bool {
+    matches!(kind, STORAGE_FULL | FILE_MAX_LOW | NR_OPEN_LOW | PATH_MOVED)
 }
 
 /// External audit NN-AUD-114: at most [`MAX_PER_KIND`] findings of each
@@ -2538,6 +2641,8 @@ struct Checker {
     /// Lot 389 (F2h-2): finalrd's remount of `/run` at the host's
     /// shutdown, as the rounds follow it.
     run_exec: RunExecWatch,
+    /// Lot 2.6: the host's signals.
+    signals: HostSignals,
 }
 
 /// Lot 389 (F2h-2): what the rounds keep of finalrd's remount of `/run` at
@@ -2751,7 +2856,11 @@ impl Checker {
                 show_pin_lock(self.pin_lock.status_line());
             }
         }
-        out.extend(read_only_state());
+        // lot 2.6 (the S2 cross-check): and a degradation while it holds —
+        // `nn-admin status` names it at once, before any row can be signed
+        let read_only = read_only_state();
+        hold_degradation(READ_ONLY_DEGRADATION, &read_only);
+        out.extend(read_only);
         out.extend(refused_views(antitamper_bpf::kernel_roots::unanchored()));
         out
     }
@@ -2761,10 +2870,16 @@ impl Checker {
     /// reported again at the next round. Whether it is signed (now or
     /// before).
     fn report_once(&mut self, f: Finding, at_boot: bool) -> bool {
+        self.report_once_since(f, at_boot, None)
+    }
+
+    /// [`Self::report_once`]; lot 2.6: `since`, the unix second a one-shot
+    /// finding whose row is late was found (`found_at` in the row).
+    fn report_once_since(&mut self, f: Finding, at_boot: bool, since: Option<u64>) -> bool {
         if self.once.contains(&f) {
             return true;
         }
-        if !self.record_detected(&f, at_boot, 0) {
+        if !self.record_detected_since(&f, at_boot, 0, since) {
             return false;
         }
         if self.once.len() >= MAX_ONCE {
@@ -2789,7 +2904,16 @@ impl Checker {
         self.append(AUDIT_OP, extra, "recorded");
     }
 
-    fn record_detected(&self, f: &Finding, at_boot: bool, reappeared: u32) -> bool {
+    /// A drift's signed row (`reappeared`: its comebacks held back); lot
+    /// 2.6: `since`, the unix second a finding whose row is late was first
+    /// found (`found_at` in the row). Whether it is signed.
+    fn record_detected_since(
+        &self,
+        f: &Finding,
+        at_boot: bool,
+        reappeared: u32,
+        since: Option<u64>,
+    ) -> bool {
         if f.kind == "bpffs_mount" {
             warn!(kind = f.kind, detail = %f.detail, at_boot, reappeared, "integrity: bpffs mounted outside /sys/fs/bpf");
         } else {
@@ -2828,6 +2952,10 @@ impl Checker {
         }
         if reappeared > 0 {
             extra["reappeared"] = reappeared.into();
+        }
+        if let Some(t) = since {
+            extra["found_at"] = t.into();
+            extra["signed_late"] = true.into();
         }
         self.append(AUDIT_OP, extra, "detected")
     }
@@ -2898,6 +3026,8 @@ impl Checker {
         // Lot 273d (the review of #492): the guarded sysctls; a harmful
         // value the kernel could not refuse (set before the start, inside
         // a window) put back.
+        // Lot 2.6 (C106b): `kernel.ftrace_enabled` noted before the restore
+        note_ftrace_first(Path::new("/"));
         c.extend(
             crate::sysctl_guard::check(
                 Path::new("/"),
@@ -2926,6 +3056,14 @@ impl Checker {
                 .filter(|f| !self.overlay_is_signed(f)),
         );
         c.extend(self.read_mounts());
+        // Lot 2.6: the host's signals (the agent's directories resolving
+        // elsewhere, its file systems near full, the file-handle limits, a
+        // cgroup tree that is not the unified one)
+        let window_open = self
+            .own_guard
+            .as_ref()
+            .is_some_and(|g| g.window.is_window_open());
+        c.extend(self.signals.state(&self.own_files, window_open));
         // Fix round 3 of #567: the pins of the objects the agent holds —
         // outside a trusted-installer window (inside one the installer
         // removes them; nothing is pinned again behind it)
@@ -3083,15 +3221,85 @@ impl Checker {
         true
     }
 
+    /// External audit WDG-001: the shutdown markers the watchdog refused,
+    /// signed; the file is removed once every row is — the mini-hunt of the
+    /// review of #668: it was removed whatever the appends did, and a
+    /// refusal found while the audit log could not be written was lost.
+    fn sign_rejected_shutdowns(&mut self, rejected: &Path, at_boot: bool) {
+        let found = rejected_shutdowns(rejected);
+        if found.is_empty() {
+            return;
+        }
+        let signed: Vec<bool> = cap_per_kind(found)
+            .into_iter()
+            .map(|f| self.report_once(f, at_boot))
+            .collect();
+        if signed.iter().all(|s| *s) {
+            let _ = crate::anchored::remove_file(rejected);
+        }
+    }
+
+    /// Lot 2.6 (A10; the review of #668, P2-2): the host's one-shot events
+    /// signed — those that waited first, with when they were found
+    /// (`found_at`, `signed_late`), then this round's (`new`, found at unix
+    /// second `now`). One whose row is not written waits for the next round
+    /// ([`PendingEvents`]): the kernel's comparison is made once a boot and
+    /// a clock's step is seen once, so a row lost to a read-only or full
+    /// audit log was an event lost for good.
+    fn sign_events(&mut self, new: Vec<Finding>, at_boot: bool, now: u64) {
+        let waiting = self.signals.pending.take();
+        let all = waiting
+            .into_iter()
+            .map(|(f, t)| (f, Some(t)))
+            .chain(new.into_iter().map(|f| (f, None)));
+        for (f, since) in all {
+            if !self.report_once_since(f.clone(), at_boot, since) {
+                self.signals.pending.keep(f, since.unwrap_or(now));
+            }
+        }
+        if self.signals.pending.waiting.is_empty() {
+            for f in self.signals.pending.not_kept(now) {
+                if !self.report_once_since(f.clone(), at_boot, Some(now)) {
+                    self.signals.pending.keep(f, now);
+                }
+            }
+        }
+    }
+
     /// Diff this round's state findings against the last round's and
     /// record what appeared and what went away.
+    ///
+    /// Lot 2.6: a row that could not be written (the audit log on a
+    /// read-only or full file system) is not taken as signed: the finding is
+    /// emitted again at every round until its row is written — with when it
+    /// was first found — and one that ended before then is signed as found
+    /// and ended at the first round that can write.
     fn apply(&mut self, findings: Vec<Finding>, now: u64, at_boot: bool) {
         for e in self.active.update(cap_per_kind(findings), now) {
             match e {
-                Emit::Detected { f, reappeared } => {
-                    self.record_detected(&f, at_boot, reappeared);
+                Emit::Detected {
+                    f,
+                    reappeared,
+                    since,
+                } => {
+                    if self.record_detected_since(&f, at_boot, reappeared, since) {
+                        self.active.signed(&f);
+                    } else {
+                        self.active.not_signed(&f, reappeared, since.unwrap_or(now));
+                    }
                 }
                 Emit::Cleared { f, reappeared } => self.record_cleared(&f, at_boot, reappeared),
+                Emit::Ended {
+                    f,
+                    reappeared,
+                    since,
+                } => {
+                    if self.record_detected_since(&f, at_boot, reappeared, Some(since)) {
+                        self.record_cleared(&f, at_boot, 0);
+                    } else {
+                        self.active.ended_not_signed(f, reappeared, since);
+                    }
+                }
             }
         }
     }
@@ -3101,33 +3309,31 @@ impl Checker {
         let mut findings = self.collect_round();
         self.judge_run_exec(&mut findings, started, at_boot);
         self.apply(findings, unix_now(), at_boot);
-        self.own_dropins_round(at_boot);
+        // Lot 2.6 (A10): a boot on an older kernel (the first round), a step
+        // of the wall clock — each signed once, a late one when it can be
+        let mut events = self.signals.events();
         // Lot 273c (the review of #490): resource values the registration
         // found below their floors and restored (at the attach, at a
-        // window's close): each a signed drift.
-        for r in antitamper_bpf::cgroup_floors::take_restores() {
-            self.report_once(
-                Finding {
+        // window's close): each a signed drift. The mini-hunt of the review
+        // of #668: taken once, they wait like the events (a row that failed
+        // lost them)
+        events.extend(
+            antitamper_bpf::cgroup_floors::take_restores()
+                .into_iter()
+                .map(|r| Finding {
                     kind: if r.ok {
                         "limit_floor_restored"
                     } else {
                         "limit_floor_not_restored"
                     },
                     detail: r.detail(),
-                },
-                at_boot,
-            );
-        }
+                }),
+        );
+        self.sign_events(events, at_boot, unix_now());
+        self.own_dropins_round(at_boot);
         // External audit WDG-001: shutdown markers the watchdog refused
         // (forged, replayed or stale) while the agent was down.
-        let rejected = Path::new(nn_proto::shutdown_marker::REJECTED_PATH);
-        let found = rejected_shutdowns(rejected);
-        if !found.is_empty() {
-            for f in cap_per_kind(found) {
-                self.report_once(f, at_boot);
-            }
-            let _ = crate::anchored::remove_file(rejected);
-        }
+        self.sign_rejected_shutdowns(Path::new(nn_proto::shutdown_marker::REJECTED_PATH), at_boot);
         // External audit DEP-004: the watchdog's holds (no agent after a
         // respawn, or the restart ceiling) while the agent was down.
         // Lot 353 (the review of #563, point 5): never dropped — taken
@@ -3265,7 +3471,11 @@ pub fn spawn<G: nn_core::config::overlay_auth::Vouch + 'static>(
             unchanged_at: crate::kernel_state::monotonic_ns() / 1000,
             ..RunExecWatch::default()
         },
+        signals: HostSignals::default(),
     };
+    // Lot 2.6 (C1): the agent's directories as they resolve at its start
+    let own = checker.own_files.clone();
+    checker.signals.baseline(&own);
     for f in weakening_env(&vars) {
         checker.report_once(f, true);
     }
@@ -3284,6 +3494,9 @@ pub fn spawn<G: nn_core::config::overlay_auth::Vouch + 'static>(
         jitter_pct = 20,
         "self-integrity check armed (unit drop-ins, set-property limits, oom_score_adj, mounts, admin keys on the host)"
     );
+    // Lot 2.6 (A13): the agent's free heap back to the kernel every
+    // [`TRIM_EVERY`], from this round (no thread of its own: see HeapTrim)
+    let mut trim = HeapTrim::new(std::time::Instant::now());
     tokio::spawn(async move {
         // the watchdog registers a few seconds after the agent
         tokio::time::sleep(Duration::from_secs(15)).await;
@@ -3315,8 +3528,929 @@ pub fn spawn<G: nn_core::config::overlay_auth::Vouch + 'static>(
                 );
             }
             crate::runtime::off_the_runtime(|| checker.round(false));
+            if trim.due(std::time::Instant::now()) {
+                crate::runtime::off_the_runtime(trim_heap);
+            }
         }
     });
+}
+
+/// Lot 2.6 (A13): how often the integrity round gives the agent's free
+/// heap back to the kernel.
+pub const TRIM_EVERY: Duration = Duration::from_secs(300);
+
+/// Lot 2.6 (A13): when the integrity round trims the agent's heap — the
+/// first round [`TRIM_EVERY`] after the last trim (or the round's start).
+/// The round's, not a thread's of its own: the agent's binary is also its
+/// sandboxed worker (`--worker`), which refuses its sandbox while its
+/// process runs a second thread, and the start's first steps run on one
+/// thread — a trim thread started in `main` broke both.
+#[derive(Debug)]
+pub struct HeapTrim {
+    last: std::time::Instant,
+}
+
+impl HeapTrim {
+    pub fn new(now: std::time::Instant) -> Self {
+        HeapTrim { last: now }
+    }
+
+    /// Whether a trim is due at `now`; if so, the next one is
+    /// [`TRIM_EVERY`] after it.
+    pub fn due(&mut self, now: std::time::Instant) -> bool {
+        if now.saturating_duration_since(self.last) < TRIM_EVERY {
+            return false;
+        }
+        self.last = now;
+        true
+    }
+}
+
+/// `malloc_trim(0)`: the free pages of every malloc arena back to the
+/// kernel (only free memory). Whether glibc released any; `false` off
+/// glibc.
+pub fn trim_heap() -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: malloc_trim takes glibc's own arena locks and touches only
+        // free chunks; no Rust allocation or invariant is involved.
+        unsafe { libc::malloc_trim(0) == 1 }
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        false
+    }
+}
+
+// ── Lot 2.6: the host's signals ─────────────────────────────────────────
+//
+// What the host can do to the agent without touching it, which the hooks do
+// not refuse (or not yet), signed by the round while it holds: a path of
+// the agent that resolves elsewhere (an ancestor renamed or exchanged), its
+// evidence file systems near full, the host's file-handle limits below the
+// agent's need, a cgroup tree that is not the unified one; and, once each,
+// a boot on an older kernel than the last one and a step of the wall clock.
+
+/// Lot 2.6 (the S2 cross-check, C1): a directory of the agent's — its own,
+/// those of its binaries and units — that no longer resolves to the inode
+/// it had at the agent's start (an ancestor renamed or exchanged moves the
+/// tree from under the paths the next start reads). High.
+pub const PATH_MOVED: &str = "protected_path_moved";
+/// Lot 2.6 (J3): a state, run or config directory's file system with less
+/// than [`STORAGE_FLOOR_BYTES`] or [`STORAGE_INODES_FLOOR`] inodes left.
+pub const STORAGE_LOW: &str = "storage_low";
+/// Lot 2.6 (J3): that file system full (under [`STORAGE_FULL_BYTES`]):
+/// the agent's reserve released to sign it. High.
+pub const STORAGE_FULL: &str = "storage_full";
+/// Lot 2.6 (I2): `fs.file-max` below the host's need (every new file and
+/// socket of a process without `CAP_SYS_ADMIN` — the agent's — fails). High.
+pub const FILE_MAX_LOW: &str = "file_max_low";
+/// Lot 2.6 (I2): `fs.nr_open` below the agent's own hard `RLIMIT_NOFILE`
+/// (its unit's next start fails to set its `LimitNOFILE=`). High.
+pub const NR_OPEN_LOW: &str = "nr_open_low";
+/// Lot 2.6 (A10): this boot runs an older kernel than the last boot the
+/// agent saw. High.
+pub const KERNEL_OLDER: &str = "kernel_older_than_last_boot";
+/// Lot 2.6 (A10): the wall clock stepped by more than [`CLOCK_JUMP_SECS`]
+/// against the boot clock between two rounds.
+pub const CLOCK_JUMP: &str = "clock_jump";
+/// Lot 2.6 (A10): `/sys/fs/cgroup` is not the unified (v2) tree: a hybrid
+/// or legacy host.
+pub const CGROUP_NOT_UNIFIED: &str = "cgroup_not_unified";
+
+pub const STORAGE_FLOOR_BYTES: u64 = 64 << 20;
+pub const STORAGE_FULL_BYTES: u64 = 1 << 20;
+pub const STORAGE_INODES_FLOOR: u64 = 1024;
+/// Lot 2.6 (J3): fewer inodes left than this is a full file system too.
+pub const STORAGE_FULL_INODES: u64 = 16;
+/// Lot 2.6 (J3): the inodes left of a file system that counts none.
+pub const INODES_NOT_COUNTED: u64 = u64::MAX;
+/// Lot 2.6 (J3): the reserve the agent keeps on its state directory's file
+/// system, released when it is full.
+pub const STORAGE_RESERVE: &str = "/var/lib/northnarrow/storage.reserve";
+pub const STORAGE_RESERVE_BYTES: u64 = 8 << 20;
+/// The kernel's own floor of `fs.file-max` (`NR_FILE`).
+pub const FILE_MAX_FLOOR: u64 = 8192;
+pub const CLOCK_JUMP_SECS: i64 = 2;
+/// Lot 2.6 (A10): the boot id and kernel release of the last boot the agent
+/// ran in.
+pub const LAST_BOOT_KERNEL: &str = "/var/lib/northnarrow/last-boot-kernel";
+
+const TMPFS_MAGIC: i64 = 0x0102_1994;
+
+/// A path's `(dev, ino)` as it resolves now (`None`: it does not).
+fn resolved(path: &str) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// Lot 2.6 (C1): the directories the round watches — the agent's own, those
+/// of its binaries (`own_files`) and units (only directories: an upgrade
+/// replaces files, never these).
+pub fn watched_dirs(own_files: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = vec![
+        CONFIG_DIR.to_string(),
+        crate::anti_tamper::filesystem::STATE_DIR.to_string(),
+        "/run/northnarrow".to_string(),
+    ];
+    let parents = own_files
+        .iter()
+        .map(String::as_str)
+        .chain(
+            crate::anti_tamper::filesystem::BINARY_AND_UNIT_PATHS
+                .iter()
+                .copied()
+                .filter(|p| p.starts_with("/etc/") || p.starts_with("/usr/")),
+        )
+        .filter_map(|p| Path::new(p).parent().and_then(|d| d.to_str()))
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    for d in parents {
+        if !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    out
+}
+
+/// Lot 2.6 (C1): each watched directory's `(dev, ino)` at the baseline
+/// against now — one that resolved then and resolves elsewhere or nowhere
+/// now is a [`PATH_MOVED`] finding.
+pub fn moved_dirs(
+    base: &[(String, Option<(u64, u64)>)],
+    now: &dyn Fn(&str) -> Option<(u64, u64)>,
+) -> Vec<Finding> {
+    base.iter()
+        .filter_map(|(p, was)| {
+            let was = (*was)?;
+            let is = now(p);
+            (is != Some(was)).then(|| Finding {
+                kind: PATH_MOVED,
+                detail: match is {
+                    Some((d, i)) => format!(
+                        "{p} resolves to inode {d}:{i}, not {}:{} as at the agent's start: an \
+                         ancestor renamed or exchanged — the next start reads its files there",
+                        was.0, was.1
+                    ),
+                    None => format!(
+                        "{p} no longer resolves (inode {}:{} at the agent's start): an ancestor \
+                         renamed or exchanged — the next start reads its files there",
+                        was.0, was.1
+                    ),
+                },
+            })
+        })
+        .collect()
+}
+
+/// Lot 2.6 (J3): one file system's room, in words. `avail_inodes` is
+/// [`INODES_NOT_COUNTED`] on a file system that counts none (btrfs, a
+/// tmpfs without `nr_inodes`): judged by its bytes alone.
+///
+/// Lot 2.6 (the lab, alma9): a finding is its kind and its text, and the
+/// round signs a new one (and clears the last) whenever the text changes —
+/// the room left, written into it, moved at every round of a busy host and
+/// a file system that stayed near full was a drift and its clearing every
+/// 30 s. The text names the threshold crossed, never the room left (the
+/// agent's debug log has it).
+pub fn storage_finding(dir: &str, avail_bytes: u64, avail_inodes: u64) -> Option<Finding> {
+    let found = if avail_bytes < STORAGE_FULL_BYTES {
+        Some(Finding {
+            kind: STORAGE_FULL,
+            detail: format!(
+                "{dir}: its file system is full (less than {} MiB left): the agent's records \
+                 there fail",
+                STORAGE_FULL_BYTES >> 20
+            ),
+        })
+    } else if avail_inodes < STORAGE_FULL_INODES {
+        Some(Finding {
+            kind: STORAGE_FULL,
+            detail: format!(
+                "{dir}: its file system has no inode left (fewer than {STORAGE_FULL_INODES}): \
+                 the agent's new files there (a rotated record, a replaced state file) fail"
+            ),
+        })
+    } else if avail_bytes < STORAGE_FLOOR_BYTES || avail_inodes < STORAGE_INODES_FLOOR {
+        let floor = if avail_inodes == INODES_NOT_COUNTED {
+            format!(
+                "less than {} MiB left; uncounted inodes",
+                STORAGE_FLOOR_BYTES >> 20
+            )
+        } else {
+            format!(
+                "less than {} MiB or {STORAGE_INODES_FLOOR} inodes left",
+                STORAGE_FLOOR_BYTES >> 20
+            )
+        };
+        Some(Finding {
+            kind: STORAGE_LOW,
+            detail: format!("{dir}: its file system is near full ({floor})"),
+        })
+    } else {
+        None
+    };
+    if found.is_some() {
+        tracing::debug!(
+            dir,
+            avail_bytes,
+            avail_inodes,
+            "integrity: a file system of the agent's is near full or full"
+        );
+    }
+    found
+}
+
+/// The inodes left that `statvfs` reports for a file system that counts no
+/// inodes (`f_files` 0: btrfs, a tmpfs mounted without `nr_inodes`).
+fn inodes_left(files: u64, ffree: u64) -> u64 {
+    if files == 0 {
+        INODES_NOT_COUNTED
+    } else {
+        ffree
+    }
+}
+
+/// A file system's room: the bytes and inodes left to the agent (uid 0,
+/// [`agent_blocks`]), and the file system's id.
+type Room = (u64, u64, u64);
+
+/// ext2, ext3 and ext4's `statfs` type.
+const EXT_SUPER_MAGIC: u64 = 0xEF53;
+
+/// Lot 2.6 (the review of #668, P2-3): the free blocks the agent can write
+/// — it writes as uid 0, and ext2/3/4 keep their reserved blocks (5% by
+/// default) for uid 0 (`s_resuid`), so there it has `f_bfree`, not the
+/// `f_bavail` of an unprivileged writer. Judged by `f_bavail`, any user who
+/// filled the file system (a download on a desktop) raised a false High
+/// `storage_full` — "the agent's records there fail" while they did not —
+/// and made the agent give its reserve to the writer filling it. Every
+/// other file system (XFS, btrfs, tmpfs, ZFS, NFS) keeps no blocks for uid
+/// 0: there `f_bavail` is what the agent has too (on btrfs the one that
+/// counts its metadata; on NFS the server's answer for its mapped user).
+fn agent_blocks(magic: Option<u64>, bfree: u64, bavail: u64) -> u64 {
+    if magic == Some(EXT_SUPER_MAGIC) {
+        bfree.max(bavail)
+    } else {
+        bavail
+    }
+}
+
+/// `statvfs` of `dir` (and its type): its [`Room`].
+fn room(dir: &str) -> Option<Room> {
+    let c = std::ffi::CString::new(dir).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a NUL-terminated path and a zeroed out-buffer.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let magic = crate::fs_type::magic_of_path(Path::new(dir));
+    Some((
+        agent_blocks(magic, st.f_bfree as u64, st.f_bavail as u64)
+            .saturating_mul(st.f_frsize as u64),
+        inodes_left(st.f_files as u64, st.f_ffree as u64),
+        st.f_fsid as u64,
+    ))
+}
+
+/// Lot 2.6 (the lab): the state directory's protection, set by the start
+/// once it exists ([`set_state_protection`]). The directory is `chattr +i`
+/// and its entries are the agent's alone: a file of the round's own there
+/// (its kernel record, its storage reserve) is made or removed only with
+/// the `+i` lifted in the shared dance (the rotations' own), and a new one
+/// is protected like the logs beside it. Without it (a test, a start whose
+/// protection failed) the entries are made directly, as the logs are then.
+static STATE_PROTECTION: std::sync::OnceLock<Arc<dyn crate::chainlog::ProtectionManager>> =
+    std::sync::OnceLock::new();
+
+/// Lot 2.6 (the lab): the start hands the round the state directory's
+/// protection (once; a second call changes nothing).
+pub fn set_state_protection(p: Arc<dyn crate::chainlog::ProtectionManager>) {
+    let _ = STATE_PROTECTION.set(p);
+}
+
+fn state_protection() -> &'static dyn crate::chainlog::ProtectionManager {
+    match STATE_PROTECTION.get() {
+        Some(p) => p.as_ref(),
+        None => &crate::chainlog::NoProtection,
+    }
+}
+
+/// Lot 2.6 (the lab): `path`, a file of the state directory, made (or
+/// replaced) by `make` inside `prot`'s dance, its inode then protected; the
+/// inode it replaces leaves the protected set first (review 80: a freed
+/// inode number, protected, is the next file's). Whether it was made.
+fn make_state_file(
+    prot: &dyn crate::chainlog::ProtectionManager,
+    path: &Path,
+    make: &mut dyn FnMut() -> std::io::Result<()>,
+    unmade: &mut Unmade,
+) -> bool {
+    if crate::anchored::symlink_metadata(path).is_ok() {
+        let _ = prot.release(path);
+    }
+    let made = prot
+        .with_mutable_dir(&mut || make().map_err(anyhow::Error::from))
+        .and_then(|()| prot.register_active(path));
+    if let Err(e) = &made {
+        unmade.say(path, e);
+    }
+    made.is_ok()
+}
+
+/// Lot 2.6 (the lab): the round's own files it could not make, each said
+/// once per run (the round tries again at every round) — kept by the
+/// round ([`HostSignals`]), never process-wide.
+#[derive(Debug, Default)]
+struct Unmade(Vec<PathBuf>);
+
+impl Unmade {
+    fn say(&mut self, path: &Path, e: &anyhow::Error) {
+        if self.0.len() < 8 && !self.0.iter().any(|p| p == path) {
+            self.0.push(path.to_path_buf());
+            warn!(error = %format!("{e:#}"), path = %path.display(), "integrity: a file of the round's own not made (tried again at every round)");
+        }
+    }
+}
+
+/// Lot 2.6 (J3): the reserve made where there is room for it and it is
+/// missing (`fallocate`, so its blocks are the file system's for real),
+/// inside `prot`'s dance. Whether it is in place.
+fn keep_reserve(
+    path: &Path,
+    avail_bytes: u64,
+    prot: &dyn crate::chainlog::ProtectionManager,
+    unmade: &mut Unmade,
+) -> bool {
+    use std::os::fd::AsRawFd;
+    if reserve_kept(path) {
+        return true;
+    }
+    if avail_bytes < STORAGE_FLOOR_BYTES + 2 * STORAGE_RESERVE_BYTES {
+        return false;
+    }
+    let mut make = || {
+        let f = crate::anchored::open(
+            path,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_CLOEXEC,
+            0o600,
+        )?;
+        // SAFETY: an open descriptor and a range from 0.
+        if unsafe { libc::fallocate(f.as_raw_fd(), 0, 0, STORAGE_RESERVE_BYTES as libc::off_t) }
+            != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    };
+    make_state_file(prot, path, &mut make, unmade)
+}
+
+/// Lot 2.6 (J3): whether the reserve at `path` is in place (a regular
+/// file of its full size).
+fn reserve_kept(path: &Path) -> bool {
+    crate::anchored::metadata(path).is_ok_and(|m| m.is_file() && m.len() >= STORAGE_RESERVE_BYTES)
+}
+
+/// Lot 2.6 (J3): the reserve released (removed inside `prot`'s dance, its
+/// inode out of the protected set first: its blocks and its inode given
+/// back) — whether it was there.
+fn release_reserve(path: &Path, prot: &dyn crate::chainlog::ProtectionManager) -> bool {
+    if crate::anchored::symlink_metadata(path).is_err() {
+        return false;
+    }
+    let _ = prot.release(path);
+    prot.with_mutable_dir(&mut || crate::anchored::remove_file(path).map_err(anyhow::Error::from))
+        .is_ok()
+}
+
+/// Lot 2.6 (J3): the round's storage findings — each distinct file system of
+/// the state, run and config directories once; the reserve released first
+/// when the state's is full (the finding's row then has room), and made
+/// again once there is room.
+fn storage_round(unmade: &mut Unmade) -> Vec<Finding> {
+    storage_round_with(
+        &STATE_DIRS,
+        Path::new(STORAGE_RESERVE),
+        &room,
+        state_protection(),
+        unmade,
+    )
+}
+
+/// [`storage_round`] on `dirs`, the reserve at `reserve`, the room read by
+/// `room`, the directory's protection `prot` (tests).
+fn storage_round_with(
+    dirs: &[&str],
+    reserve: &Path,
+    room: &dyn Fn(&str) -> Option<Room>,
+    prot: &dyn crate::chainlog::ProtectionManager,
+    unmade: &mut Unmade,
+) -> Vec<Finding> {
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for d in dirs {
+        let Some((bytes, inodes, fsid)) = room(d) else {
+            continue;
+        };
+        if seen.contains(&fsid) {
+            continue;
+        }
+        seen.push(fsid);
+        let ours = reserve.parent().is_some_and(|p| p == Path::new(d));
+        // the review of #668 (P2-1): while the reserve is not in place
+        // (released to sign a full file system, or not made yet) its room
+        // is counted as used — releasing it made room for the row only:
+        // the file system stays full until it has room beyond the reserve
+        // (the release alone cleared `storage_full` at the next round,
+        // the disk still full)
+        let (judged_bytes, judged_inodes) = if ours && !reserve_kept(reserve) {
+            (
+                bytes.saturating_sub(STORAGE_RESERVE_BYTES),
+                if inodes == INODES_NOT_COUNTED {
+                    inodes
+                } else {
+                    inodes.saturating_sub(1)
+                },
+            )
+        } else {
+            (bytes, inodes)
+        };
+        match storage_finding(d, judged_bytes, judged_inodes) {
+            Some(mut f) if f.kind == STORAGE_FULL && ours => {
+                // the same text at every round while it holds (released
+                // at its first): one finding, not one per round
+                if release_reserve(reserve, prot) {
+                    warn!(reserve = %reserve.display(), "integrity: the state's file system is full: the agent's reserve released to sign it");
+                }
+                f.detail.push_str(&format!(
+                    "; the agent's reserve there ({} MiB) is not kept while it is full",
+                    STORAGE_RESERVE_BYTES >> 20
+                ));
+                out.push(f);
+            }
+            Some(f) => out.push(f),
+            None if ours => {
+                keep_reserve(reserve, bytes, prot, unmade);
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+/// Lot 2.6 (I2): `fs.file-max` against the handles in use
+/// (`/proc/sys/fs/file-nr`: allocated, unused, max) and `fs.nr_open`
+/// against the agent's own hard `RLIMIT_NOFILE`.
+pub fn file_limit_findings(file_nr: &str, nr_open: Option<u64>, nofile_hard: u64) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let mut f = file_nr.split_whitespace().map(|n| n.parse::<u64>().ok());
+    if let (Some(Some(allocated)), Some(_), Some(Some(max))) = (f.next(), f.next(), f.next()) {
+        let need = FILE_MAX_FLOOR.max(allocated + allocated / 4 + 1024);
+        if max < need {
+            out.push(Finding {
+                kind: FILE_MAX_LOW,
+                // the handles in use move at every round: not in the
+                // text (one finding while it holds)
+                detail: format!(
+                    "fs.file-max is {max}, below the file handles in use plus a quarter and 1024 \
+                     (at least {FILE_MAX_FLOOR}): new files and sockets of the agent fail"
+                ),
+            });
+        }
+    }
+    if let Some(n) = nr_open {
+        if n < nofile_hard {
+            out.push(Finding {
+                kind: NR_OPEN_LOW,
+                detail: format!(
+                    "fs.nr_open is {n}, below the agent's file limit {nofile_hard}: its unit's \
+                     next start fails to set LimitNOFILE="
+                ),
+            });
+        }
+    }
+    out
+}
+
+/// The round's file limits; a read that fails is an error (the round keeps
+/// the findings it had: never cleared by a failed read).
+fn file_limits_round() -> std::io::Result<Vec<Finding>> {
+    let file_nr = antitamper_bpf::kernel_roots::read_to_string(Path::new("/proc/sys/fs/file-nr"))?;
+    let nr_open = antitamper_bpf::kernel_roots::read_to_string(Path::new("/proc/sys/fs/nr_open"))?;
+    // a value that is not a number (no kernel writes one) judges nothing
+    let nr_open = nr_open.trim().parse::<u64>().ok();
+    let mut lim: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: a zeroed out-buffer for this process's limit.
+    let hard = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } == 0 {
+        lim.rlim_max as u64
+    } else {
+        0
+    };
+    Ok(file_limit_findings(&file_nr, nr_open, hard))
+}
+
+/// Lot 2.6 (A10): `/sys/fs/cgroup`'s file system type, and whether a
+/// unified tree sits below it.
+pub fn cgroup_finding(fs_type: Option<i64>, unified_below: bool) -> Option<Finding> {
+    (fs_type? == TMPFS_MAGIC).then(|| Finding {
+        kind: CGROUP_NOT_UNIFIED,
+        detail: if unified_below {
+            "/sys/fs/cgroup is a hybrid tree (cgroup v1 controllers, v2 at \
+             /sys/fs/cgroup/unified): the agent's cgroup limits and its CPU and memory watches \
+             read the v2 tree only"
+                .to_string()
+        } else {
+            "/sys/fs/cgroup is a legacy (cgroup v1) tree: the agent's cgroup limits and its CPU \
+             and memory watches have no v2 tree to read"
+                .to_string()
+        },
+    })
+}
+
+fn cgroup_round() -> Option<Finding> {
+    use std::os::fd::AsRawFd;
+    let dir = match antitamper_bpf::kernel_roots::open(
+        "/sys/fs/cgroup",
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+    ) {
+        Ok(d) => d,
+        Err(_) => return None,
+    };
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: an open descriptor and a zeroed out-buffer.
+    let t = (unsafe { libc::fstatfs(dir.as_raw_fd(), &mut st) } == 0).then_some(st.f_type as i64);
+    cgroup_finding(
+        t,
+        antitamper_bpf::kernel_roots::is_dir(Path::new("/sys/fs/cgroup/unified")),
+    )
+}
+
+/// Lot 2.6 (A10): a kernel release's numbers before its first letter
+/// (`6.8.0-49-generic` → 6, 8, 0, 49; `5.14.0-611.5.1.el9_7.x86_64` →
+/// 5, 14, 0, 611, 5, 1): what two releases are compared by. A flavour's
+/// digits (`-64k`, `amd64`, `el9_7`) are none of them.
+pub fn release_numbers(release: &str) -> Vec<u64> {
+    let version = release
+        .find(|c: char| c.is_ascii_alphabetic())
+        .map_or(release, |i| &release[..i]);
+    version
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .take(8)
+        .filter_map(|s| s.parse().ok())
+        .collect()
+}
+
+/// The review of #668 (P3-2): a kernel release's flavour — what follows its
+/// version numbers (`generic`, `aws`, `azure`, `el9_7.x86_64`,
+/// `deb13-cloud-amd64`), its digits left out, so an Enterprise Linux minor
+/// (`el9_5`, `el9_7`) or a Debian release is the same flavour.
+pub fn release_flavour(release: &str) -> String {
+    release
+        .find(|c: char| c.is_ascii_alphabetic())
+        .map_or("", |i| &release[i..])
+        .chars()
+        .filter(|c| !c.is_ascii_digit())
+        .collect()
+}
+
+/// The review of #668 (P3-2): a release's upstream version, the numbers
+/// before its first `-` or `+` (`6.8.0-1016-aws` → 6, 8, 0).
+pub fn upstream_numbers(release: &str) -> Vec<u64> {
+    release_numbers(release.split(['-', '+']).next().unwrap_or(release))
+}
+
+/// Lot 2.6 (A10): the last boot's record (`<boot id> <release>`) against
+/// this boot's — a different boot on an older kernel is a [`KERNEL_OLDER`]
+/// finding.
+///
+/// The review of #668 (P3-2): two releases of one flavour are compared by
+/// all their numbers; of two flavours, by their upstream version only —
+/// Ubuntu numbers its cloud and OEM kernels' ABI apart from the generic one
+/// (`6.8.0-1016-aws` is no newer than `6.8.0-49-generic`), and a switch
+/// from one to the other was a High downgrade held until acknowledged.
+pub fn older_kernel(last: &str, boot_id: &str, release: &str) -> Option<Finding> {
+    let mut it = last.split_whitespace();
+    let (last_boot, last_release) = (it.next()?, it.next()?);
+    if last_boot == boot_id {
+        return None;
+    }
+    let (was_flavour, is_flavour) = (release_flavour(last_release), release_flavour(release));
+    let same = was_flavour == is_flavour;
+    let (was, is) = if same {
+        (release_numbers(last_release), release_numbers(release))
+    } else {
+        (upstream_numbers(last_release), upstream_numbers(release))
+    };
+    (!was.is_empty() && !is.is_empty() && is < was).then(|| Finding {
+        kind: KERNEL_OLDER,
+        detail: format!(
+            "this boot runs kernel {release}, older than {last_release} of the last boot the agent \
+             ran in: a downgrade (an older kernel may lack the hooks and fixes the agent was \
+             proven on){}",
+            if same {
+                String::new()
+            } else {
+                format!(
+                    "; another flavour ({} before, {} now): their upstream versions compared",
+                    flavour_name(&was_flavour),
+                    flavour_name(&is_flavour)
+                )
+            }
+        ),
+    })
+}
+
+fn flavour_name(f: &str) -> &str {
+    if f.is_empty() { "none" } else { f }
+}
+
+/// Lot 2.6 (A10): this boot's kernel against the last one recorded, and
+/// this boot recorded for the next: the finding, and whether this boot is
+/// recorded. A read of the kernel's own views that fails is an error: the
+/// next round tries again (a try, [`HostSignals::events`]).
+fn kernel_round(unmade: &mut Unmade) -> std::io::Result<(Option<Finding>, bool)> {
+    let boot_id =
+        antitamper_bpf::kernel_roots::read_to_string(Path::new("/proc/sys/kernel/random/boot_id"))?
+            .trim()
+            .to_string();
+    let release =
+        antitamper_bpf::kernel_roots::read_to_string(Path::new("/proc/sys/kernel/osrelease"))?
+            .trim()
+            .to_string();
+    Ok(kernel_record_round(
+        Path::new(LAST_BOOT_KERNEL),
+        &boot_id,
+        &release,
+        state_protection(),
+        unmade,
+    ))
+}
+
+/// [`kernel_round`] on the record at `path` (tests): this boot (`boot_id`,
+/// `release`) against it, and recorded in it.
+///
+/// The review of #668 (P3-1): a record that cannot be read — a directory,
+/// a FIFO, a symbolic link, one past its bound — was an error at every
+/// round: never compared, never written again, and every later boot
+/// silent. Now it is this boot's comparison [`KERNEL_OLDER`] as
+/// unverifiable (a downgrade is not ruled out), signed, and the record is
+/// written again.
+fn kernel_record_round(
+    path: &Path,
+    boot_id: &str,
+    release: &str,
+    prot: &dyn crate::chainlog::ProtectionManager,
+    unmade: &mut Unmade,
+) -> (Option<Finding>, bool) {
+    let (last, found) = match crate::anchored::read_bounded(path, 256) {
+        Ok(b) => {
+            let last = String::from_utf8_lossy(&b).to_string();
+            let found = older_kernel(&last, boot_id, release);
+            (Some(last), found)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
+        Err(e) => (
+            None,
+            Some(Finding {
+                kind: KERNEL_OLDER,
+                detail: format!(
+                    "this boot's kernel {release} is unverifiable against the last boot the agent \
+                     ran in: its record {} cannot be read ({e}) — a downgrade is not ruled out; \
+                     the record is written again",
+                    path.display()
+                ),
+            }),
+        ),
+    };
+    let mut recorded = true;
+    if last.as_deref().and_then(|l| l.split_whitespace().next()) != Some(boot_id) {
+        let body = format!("{boot_id} {release}\n");
+        // Lot 2.6 (the lab): the state directory is `chattr +i` — a plain
+        // replace was refused (EPERM) and no boot was ever recorded
+        let mut write = || crate::anchored::replace_file(path, body.as_bytes(), 0o600);
+        recorded = make_state_file(prot, path, &mut write, unmade);
+    }
+    (found, recorded)
+}
+
+/// Lot 2.6 (the lab): the rounds that try to record this boot's kernel
+/// before giving up for the run (about ten minutes).
+pub const KERNEL_RECORD_TRIES: u32 = 20;
+
+/// Lot 2.6 (A10): the wall clock against the boot clock, round to round.
+#[derive(Debug, Default)]
+struct ClockWatch {
+    /// `CLOCK_REALTIME - CLOCK_BOOTTIME` at the last round, ns.
+    offset: Option<i128>,
+}
+
+impl ClockWatch {
+    /// A step past [`CLOCK_JUMP_SECS`] since the last reading (`realtime`
+    /// and `boottime` in ns). Suspend moves both clocks alike; NTP's slew
+    /// moves the offset by milliseconds.
+    fn step(&mut self, realtime: i128, boottime: i128) -> Option<Finding> {
+        let now = realtime - boottime;
+        let was = self.offset.replace(now)?;
+        let delta = now - was;
+        (delta.abs() > i128::from(CLOCK_JUMP_SECS) * 1_000_000_000).then(|| Finding {
+            kind: CLOCK_JUMP,
+            detail: format!(
+                "the wall clock stepped {} by {:.3} s against the boot clock (at unix {}): \
+                 the records' times across it are not comparable",
+                if delta > 0 { "forward" } else { "back" },
+                delta.abs() as f64 / 1e9,
+                realtime / 1_000_000_000
+            ),
+        })
+    }
+
+    fn round(&mut self) -> Option<Finding> {
+        let ns = |clock| {
+            let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid clock id and a zeroed out-buffer.
+            (unsafe { libc::clock_gettime(clock, &mut t) } == 0)
+                .then(|| i128::from(t.tv_sec) * 1_000_000_000 + i128::from(t.tv_nsec))
+        };
+        let (r, b) = (ns(libc::CLOCK_REALTIME)?, ns(libc::CLOCK_BOOTTIME)?);
+        self.step(r, b)
+    }
+}
+
+/// Lot 2.6: what the round keeps of the host's signals.
+#[derive(Debug, Default)]
+struct HostSignals {
+    /// The watched directories and how they resolved at the baseline.
+    dirs: Vec<(String, Option<(u64, u64)>)>,
+    /// A trusted-installer window was open at a round since the baseline:
+    /// the next round outside one takes a new baseline.
+    window_seen: bool,
+    clock: ClockWatch,
+    kernel_done: bool,
+    /// Lot 2.6 (the lab): the comparison was made (its finding handed on).
+    kernel_compared: bool,
+    /// Lot 2.6 (the lab): the rounds that tried to record this boot.
+    kernel_tries: u32,
+    /// The file limits' findings of the last round that read them.
+    file_limits: Vec<Finding>,
+    /// Lot 2.6 (the lab): the round's own files it could not make.
+    unmade: Unmade,
+    /// The review of #668 (P2-2): the events whose row is not written yet.
+    pending: PendingEvents,
+}
+
+/// The one-shot events that wait at most ([`PendingEvents`]).
+pub const MAX_PENDING_EVENTS: usize = 64;
+
+/// The review of #668 (P2-2): the host's one-shot events whose row a round
+/// could not write, each with the unix second it was found: signed by the
+/// next round that can. Bounded: past [`MAX_PENDING_EVENTS`] an event is
+/// counted, never kept, and the count is signed — one row of its kind —
+/// once those that waited are.
+#[derive(Debug, Default)]
+struct PendingEvents {
+    waiting: Vec<(Finding, u64)>,
+    /// Per kind: the first event not kept, and how many were not.
+    dropped: BTreeMap<&'static str, (Finding, u32)>,
+}
+
+impl PendingEvents {
+    fn keep(&mut self, f: Finding, since: u64) {
+        if self.waiting.len() < MAX_PENDING_EVENTS {
+            self.waiting.push((f, since));
+        } else {
+            let n = &mut self.dropped.entry(f.kind).or_insert((f.clone(), 0)).1;
+            *n = n.saturating_add(1);
+            warn!(kind = f.kind, detail = %f.detail, "integrity: an event not kept while the audit log cannot be written (counted)");
+        }
+    }
+
+    fn take(&mut self) -> Vec<(Finding, u64)> {
+        std::mem::take(&mut self.waiting)
+    }
+
+    /// The counts of the events not kept, one finding of each kind (unix
+    /// second `now` in its text: each count is a row of its own).
+    fn not_kept(&mut self, now: u64) -> Vec<Finding> {
+        std::mem::take(&mut self.dropped)
+            .into_iter()
+            .map(|(kind, (f, n))| Finding {
+                detail: format!(
+                    "{n} more {kind} events found while the audit log could not be written, not \
+                     kept (cap {MAX_PENDING_EVENTS} waiting; counted until unix {now})"
+                ),
+                ..f
+            })
+            .collect()
+    }
+}
+
+impl HostSignals {
+    fn baseline(&mut self, own_files: &[String]) {
+        self.dirs = watched_dirs(own_files)
+            .into_iter()
+            .map(|d| {
+                let r = resolved(&d);
+                (d, r)
+            })
+            .collect();
+    }
+
+    /// The state findings of this round (`window_open`: a window is open).
+    fn state(&mut self, own_files: &[String], window_open: bool) -> Vec<Finding> {
+        let mut out = self.dirs_round(own_files, window_open);
+        out.extend(storage_round(&mut self.unmade));
+        match file_limits_round() {
+            Ok(f) => self.file_limits = f,
+            Err(e) => {
+                warn!(error = %e, "integrity: the file limits not read — the last reading stays")
+            }
+        }
+        out.extend(self.file_limits.iter().cloned());
+        out.extend(cgroup_round());
+        out
+    }
+
+    /// The watched directories judged: none inside a window, a new baseline
+    /// at the first round after one.
+    fn dirs_round(&mut self, own_files: &[String], window_open: bool) -> Vec<Finding> {
+        if window_open {
+            self.window_seen = true;
+        } else if self.window_seen {
+            self.window_seen = false;
+            self.baseline(own_files);
+        } else {
+            return moved_dirs(&self.dirs, &resolved);
+        }
+        Vec::new()
+    }
+
+    /// Lot 2.6 (the lab): the kernel's comparison of a round — its finding
+    /// handed on once; the record tried again at the next rounds until it
+    /// is written (at most [`KERNEL_RECORD_TRIES`]).
+    fn kernel_compared(&mut self, found: Option<Finding>, recorded: bool) -> Option<Finding> {
+        let first = !self.kernel_compared;
+        self.kernel_compared = true;
+        self.kernel_tries = self.kernel_tries.saturating_add(1);
+        self.kernel_done = recorded || self.kernel_tries >= KERNEL_RECORD_TRIES;
+        if self.kernel_done && !recorded {
+            warn!(
+                "integrity: this boot's kernel not recorded for the next (the state directory refused it)"
+            );
+        }
+        found.filter(|_| first)
+    }
+
+    /// This round's comparison of the kernel ([`kernel_round`]): its finding,
+    /// handed on once.
+    fn kernel_read(&mut self, read: std::io::Result<(Option<Finding>, bool)>) -> Option<Finding> {
+        match read {
+            Ok((f, recorded)) => self.kernel_compared(f, recorded),
+            Err(e) => {
+                warn!(error = %e, "integrity: this boot's kernel not compared yet");
+                self.kernel_not_read();
+                None
+            }
+        }
+    }
+
+    /// The review of #668 (P3-1): this boot's kernel not read (its views
+    /// refused): a try too — the round gives up after
+    /// [`KERNEL_RECORD_TRIES`], never warns every 30 s for good.
+    fn kernel_not_read(&mut self) {
+        self.kernel_tries = self.kernel_tries.saturating_add(1);
+        if self.kernel_tries >= KERNEL_RECORD_TRIES {
+            self.kernel_done = true;
+            warn!("integrity: this boot's kernel not compared (its views refused at every try)");
+        }
+    }
+
+    /// The one-shot findings of this round.
+    fn events(&mut self) -> Vec<Finding> {
+        let mut out = Vec::new();
+        if !self.kernel_done {
+            let read = kernel_round(&mut self.unmade);
+            out.extend(self.kernel_read(read));
+        }
+        out.extend(self.clock.round());
+        out
+    }
+}
+
+/// Lot 2.6 (C106b): `kernel.ftrace_enabled` noted (its degradation,
+/// `sysctl_guard::note_ftrace`) BEFORE the round's guarded sysctls put a
+/// harmful value back: the manifest's refresh notes it every 5 s, but a
+/// refresh late on a busy runtime let the round restore a 0 it had not
+/// noted, and the blinding was signed only as the restore. Now the
+/// degradation is signed in either order.
+fn note_ftrace_first(root: &Path) {
+    if !matches!(
+        crate::sysctl_guard::note_ftrace(root),
+        crate::sysctl_guard::Ftrace::On
+    ) {
+        warn!("integrity: kernel.ftrace_enabled is not on at the round — noted before its restore");
+    }
 }
 
 #[cfg(test)]
@@ -3665,7 +4799,7 @@ mod tests {
         assert_eq!(f[1].kind, "agent_restart_loop");
         let (c, path) = checker_with_log(dir.path());
         for x in &f {
-            c.record_detected(x, true, 0);
+            c.record_detected_since(x, true, 0, None);
         }
         let rows: Vec<serde_json::Value> = std::fs::read_to_string(&path)
             .unwrap()
@@ -3722,7 +4856,7 @@ mod tests {
             f[0].detail
         );
         let (c, path) = checker_with_log(dir.path());
-        assert!(c.record_detected(&f[0], false, 0));
+        assert!(c.record_detected_since(&f[0], false, 0, None));
         let log = std::fs::read_to_string(&path).unwrap();
         assert!(log.contains(PIN_HANDLE_FAILED), "{log}");
         let now = crate::boot::degradation::snapshot();
@@ -4459,7 +5593,7 @@ mod tests {
                 .contains("refused_views(antitamper_bpf::kernel_roots::unanchored())"),
             "every round reports the refused views"
         );
-        let high = &code[code.find("fn record_detected(").unwrap()..];
+        let high = &code[code.find("fn record_detected_since(").unwrap()..];
         assert!(high[..2000].contains("f.kind == \"mount_over_protected\""));
     }
 
@@ -5729,7 +6863,8 @@ mod tests {
             a.update(set(&[&f]), t0),
             vec![Emit::Detected {
                 f: f.clone(),
-                reappeared: 0
+                reappeared: 0,
+                since: None
             }]
         );
         // still there: nothing new
@@ -5748,7 +6883,8 @@ mod tests {
             a.update(set(&[&f]), t1),
             vec![Emit::Detected {
                 f: f.clone(),
-                reappeared: 0
+                reappeared: 0,
+                since: None
             }]
         );
         // flapping inside the window: held back, counted, and reported
@@ -5767,7 +6903,8 @@ mod tests {
             a.update(set(&[&f]), t1 + REREPORT_SECS),
             vec![Emit::Detected {
                 f: f.clone(),
-                reappeared: 2
+                reappeared: 2,
+                since: None
             }]
         );
         // held-back comebacks of a finding that is gone by the end of the
@@ -5804,6 +6941,7 @@ mod tests {
             audit_log: Some(Arc::new(Mutex::new(log))),
             own_guard: None,
             run_exec: RunExecWatch::default(),
+            signals: HostSignals::default(),
         };
         (checker, path)
     }
@@ -5902,7 +7040,7 @@ mod tests {
             "mount_over_protected",
             "/sys/fs/cgroup (fuse.nnf03, source nnf03, source root /) over the kernel's view",
         );
-        c.record_detected(&f, false, 0);
+        c.record_detected_since(&f, false, 0, None);
         let row: serde_json::Value = serde_json::from_str(
             std::fs::read_to_string(&path)
                 .unwrap()
@@ -5946,6 +7084,1013 @@ mod tests {
                 (CLEARED_OP.to_string(), "unit_dropin".to_string()),
             ]
         );
+    }
+
+    /// Lot 2.6 (the S2 cross-check: a read-only remount signed as soon as
+    /// the agent can write): a drift found while the audit log cannot be
+    /// written is not taken as signed — the next round that can write signs
+    /// it, once, with when it was found. Before, the round marked it
+    /// reported whatever the append did, and it was never signed.
+    #[test]
+    fn a_drift_whose_row_could_not_be_written_is_signed_by_the_next_round_that_can() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut c, path) = checker_with_log(dir.path());
+        let ro = finding("state_fs_read_only", "/var/lib/northnarrow is read-only");
+        // the appends fail (the log's file a directory now)
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir(&path).unwrap();
+        c.apply(vec![ro.clone()], 1_000, false);
+        c.apply(vec![ro.clone()], 1_030, false);
+        std::fs::remove_dir(&path).unwrap();
+        c.apply(vec![ro.clone()], 1_060, false);
+        c.apply(vec![ro.clone()], 1_090, false);
+        assert_eq!(
+            audit_ops(&path),
+            vec![(AUDIT_OP.to_string(), "state_fs_read_only".to_string())]
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"found_at\":1000"), "{text}");
+        assert!(text.contains("\"signed_late\":true"), "{text}");
+        c.apply(Vec::new(), 1_120, false);
+        assert_eq!(audit_ops(&path).len(), 2, "its end recorded");
+    }
+
+    /// Lot 2.6: a drift that ended before any round could write its row is
+    /// signed as found and ended at the first round that can.
+    #[test]
+    fn a_drift_that_ended_before_its_row_could_be_written_is_still_signed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut c, path) = checker_with_log(dir.path());
+        let ro = finding("state_fs_read_only", "/etc/northnarrow is read-only");
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir(&path).unwrap();
+        c.apply(vec![ro.clone()], 2_000, false);
+        // it ended, and the log still cannot be written: kept
+        c.apply(Vec::new(), 2_030, false);
+        std::fs::remove_dir(&path).unwrap();
+        c.apply(Vec::new(), 2_060, false);
+        c.apply(Vec::new(), 2_090, false);
+        assert_eq!(
+            audit_ops(&path),
+            vec![
+                (AUDIT_OP.to_string(), "state_fs_read_only".to_string()),
+                (CLEARED_OP.to_string(), "state_fs_read_only".to_string()),
+            ]
+        );
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("\"found_at\":2000")
+        );
+    }
+
+    /// Lot 2.6 (the S2 cross-check): a read-only state directory is a line
+    /// of `nn-admin status` while it holds — at once, whatever the audit log
+    /// can do — and leaves it when it ends; the round reads it with its
+    /// mounts.
+    #[test]
+    fn a_read_only_state_directory_is_shown_in_the_status_while_it_holds() {
+        use crate::boot::degradation;
+        let _g = degradation::TEST_LOCK.lock();
+        degradation::reset_for_tests();
+        let ro = finding("state_fs_read_only", "/var/lib/northnarrow is read-only");
+        hold_degradation(READ_ONLY_DEGRADATION, std::slice::from_ref(&ro));
+        hold_degradation(READ_ONLY_DEGRADATION, std::slice::from_ref(&ro));
+        assert_eq!(
+            degradation::snapshot(),
+            vec![format!("{READ_ONLY_DEGRADATION}: {}", ro.detail)]
+        );
+        hold_degradation(READ_ONLY_DEGRADATION, &[]);
+        assert!(degradation::snapshot().is_empty());
+        degradation::reset_for_tests();
+        let code = include_str!("self_integrity.rs");
+        let at = code.find("fn read_mounts(").unwrap();
+        let body = &code[at..at + code[at..].find("fn report_once(").unwrap()];
+        assert!(body.contains(
+            "let read_only = read_only_state();\n        hold_degradation(READ_ONLY_DEGRADATION, &read_only);"
+        ));
+    }
+
+    /// Lot 2.6 (the S2 cross-check, C1): a directory of the agent's that
+    /// resolves to another inode, or to none, than at its start is a High
+    /// finding; one absent at the start is not watched.
+    #[test]
+    fn a_directory_of_the_agent_s_that_resolves_elsewhere_is_signed_high() {
+        let base = vec![
+            ("/etc/northnarrow".to_string(), Some((8, 100))),
+            ("/var/lib/northnarrow".to_string(), Some((8, 200))),
+            ("/usr/bin".to_string(), None),
+        ];
+        let same = |p: &str| match p {
+            "/etc/northnarrow" => Some((8, 100)),
+            "/var/lib/northnarrow" => Some((8, 200)),
+            _ => Some((8, 9)),
+        };
+        assert!(moved_dirs(&base, &same).is_empty());
+        let moved = |p: &str| match p {
+            "/etc/northnarrow" => Some((8, 101)),
+            _ => None,
+        };
+        let f = moved_dirs(&base, &moved);
+        assert_eq!(f.len(), 2, "{f:?}");
+        assert!(f.iter().all(|f| f.kind == PATH_MOVED));
+        assert!(f[0].detail.contains("8:101") && f[0].detail.contains("not 8:100"));
+        assert!(f[1].detail.contains("no longer resolves"));
+        assert!(high_kind(PATH_MOVED));
+        let dirs = watched_dirs(&["/opt/nn/northnarrow-agent".to_string()]);
+        for d in [
+            CONFIG_DIR,
+            "/var/lib/northnarrow",
+            "/run/northnarrow",
+            "/opt/nn",
+        ] {
+            assert!(dirs.iter().any(|x| x == d), "{d} in {dirs:?}");
+        }
+        assert!(dirs.iter().any(|x| x == "/etc/systemd/system"));
+        assert!(
+            dirs.iter().all(|d| !d.starts_with("/run/systemd")),
+            "systemd's runtime directories are made again by systemd: {dirs:?}"
+        );
+    }
+
+    /// Lot 2.6 (C1): a window's upgrade may replace what the agent's
+    /// directories hold; a round inside a window judges none, and the first
+    /// round after it takes a new baseline.
+    #[test]
+    fn a_window_takes_a_new_baseline_of_the_agent_s_directories() {
+        let mut h = HostSignals {
+            dirs: vec![("/nonexistent/nn-k26".to_string(), Some((1, 1)))],
+            ..HostSignals::default()
+        };
+        let moved = |h: &mut HostSignals, window: bool| h.dirs_round(&[], window).len();
+        assert_eq!(moved(&mut h, true), 0, "inside a window");
+        assert_eq!(moved(&mut h, false), 0, "the first round after it");
+        assert!(
+            h.dirs.iter().all(|(d, _)| d != "/nonexistent/nn-k26"),
+            "a new baseline"
+        );
+        let mut h = HostSignals {
+            dirs: vec![("/nonexistent/nn-k26".to_string(), Some((1, 1)))],
+            ..HostSignals::default()
+        };
+        assert_eq!(moved(&mut h, false), 1, "outside any window");
+    }
+
+    /// Lot 2.6 (J3): a file system near full is a finding, one full a High
+    /// one; inodes count as well as bytes.
+    #[test]
+    fn a_state_file_system_near_full_or_full_is_signed() {
+        assert_eq!(
+            storage_finding("/var/lib/northnarrow", 1 << 30, 1 << 20),
+            None
+        );
+        let low = storage_finding("/var/lib/northnarrow", 10 << 20, 1 << 20).unwrap();
+        assert_eq!(low.kind, STORAGE_LOW);
+        let inodes = storage_finding("/var/lib/northnarrow", 1 << 30, 500).unwrap();
+        assert_eq!(inodes.kind, STORAGE_LOW);
+        assert!(
+            inodes.detail.contains("or 1024 inodes left"),
+            "{}",
+            inodes.detail
+        );
+        let full = storage_finding("/var/lib/northnarrow", 4096, 1 << 20).unwrap();
+        assert_eq!(full.kind, STORAGE_FULL);
+        assert!(high_kind(STORAGE_FULL) && !high_kind(STORAGE_LOW));
+        const { assert!(STORAGE_FULL_BYTES < STORAGE_RESERVE_BYTES) };
+        const { assert!(STORAGE_RESERVE_BYTES < STORAGE_FLOOR_BYTES) };
+        assert_eq!(
+            Path::new(STORAGE_RESERVE).parent(),
+            Some(Path::new(crate::anti_tamper::filesystem::STATE_DIR))
+        );
+    }
+
+    /// Lot 2.6 (J3): the reserve is made only where there is room, and
+    /// released whole.
+    #[test]
+    fn the_storage_reserve_is_made_with_room_and_released_when_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path().join("storage.reserve");
+        let np = &crate::chainlog::NoProtection;
+        let un = &mut Unmade::default();
+        assert!(
+            !keep_reserve(&r, STORAGE_FLOOR_BYTES, np, un),
+            "no room for it"
+        );
+        assert!(!r.exists());
+        assert!(keep_reserve(&r, 1 << 40, np, un));
+        assert_eq!(std::fs::metadata(&r).unwrap().len(), STORAGE_RESERVE_BYTES);
+        assert!(keep_reserve(&r, 0, np, un), "kept, whatever the room now");
+        assert!(release_reserve(&r, np));
+        assert!(!r.exists());
+        assert!(!release_reserve(&r, np), "nothing to release twice");
+    }
+
+    /// A state directory's protection that is `chattr +i` but in its dance:
+    /// a directory the test cannot write (mode 0500) except inside
+    /// `with_mutable_dir`, and a log of what was asked.
+    struct ImmutableDir {
+        dir: PathBuf,
+        log: Mutex<Vec<String>>,
+    }
+
+    impl crate::chainlog::ProtectionManager for ImmutableDir {
+        fn with_mutable_dir(
+            &self,
+            f: &mut dyn FnMut() -> anyhow::Result<()>,
+        ) -> anyhow::Result<()> {
+            use std::os::unix::fs::PermissionsExt;
+            self.log.lock().push("lift".into());
+            std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700))?;
+            let r = f();
+            std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o500))?;
+            r
+        }
+        fn register_active(&self, path: &Path) -> anyhow::Result<()> {
+            self.log.lock().push(format!(
+                "register {}",
+                path.file_name().unwrap().to_string_lossy()
+            ));
+            Ok(())
+        }
+        fn release(&self, path: &Path) -> anyhow::Result<()> {
+            self.log.lock().push(format!(
+                "release {}",
+                path.file_name().unwrap().to_string_lossy()
+            ));
+            Ok(())
+        }
+    }
+
+    /// Lot 2.6 (the lab, Ubuntu 22.04): the state directory is `chattr +i`
+    /// — the round's own files there (the storage reserve, the kernel
+    /// record) were never made (EPERM at every round). Each is made,
+    /// replaced or removed inside the directory's dance, a new one
+    /// protected, the inode it replaces or removes released first.
+    #[test]
+    fn the_round_s_own_files_are_made_and_removed_inside_the_state_directory_s_dance() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("state");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let prot = ImmutableDir {
+            dir: dir.clone(),
+            log: Mutex::new(Vec::new()),
+        };
+        let r = dir.join("storage.reserve");
+        let un = &mut Unmade::default();
+        assert!(keep_reserve(&r, 1 << 40, &prot, un));
+        assert_eq!(std::fs::metadata(&r).unwrap().len(), STORAGE_RESERVE_BYTES);
+        assert!(release_reserve(&r, &prot));
+        assert!(!r.exists());
+        let k = dir.join("last-boot-kernel");
+        for body in ["b1 6.8.0-49-generic\n", "b2 6.8.0-50-generic\n"] {
+            let mut write = || crate::anchored::replace_file(&k, body.as_bytes(), 0o600);
+            assert!(make_state_file(&prot, &k, &mut write, un));
+            assert_eq!(std::fs::read_to_string(&k).unwrap(), body);
+        }
+        assert_eq!(
+            *prot.log.lock(),
+            [
+                "lift",
+                "register storage.reserve",
+                "release storage.reserve",
+                "lift",
+                "lift",
+                "register last-boot-kernel",
+                "release last-boot-kernel",
+                "lift",
+                "register last-boot-kernel",
+            ]
+        );
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// Lot 2.6 (J3, the mini-hunt): a file system that counts no inodes
+    /// (btrfs, a tmpfs without `nr_inodes`: `f_files` 0) is judged by its
+    /// bytes alone — it was `storage_low` at every round — and one with no
+    /// inode left is full: the agent's new files there fail.
+    #[test]
+    fn a_file_system_counting_no_inodes_is_not_low_and_one_out_of_inodes_is_full() {
+        assert_eq!(inodes_left(0, 0), INODES_NOT_COUNTED);
+        assert_eq!(inodes_left(1 << 20, 5000), 5000);
+        let btrfs = inodes_left(0, 0);
+        assert_eq!(
+            storage_finding("/var/lib/northnarrow", 1 << 30, btrfs),
+            None
+        );
+        let low = storage_finding("/var/lib/northnarrow", 10 << 20, btrfs).unwrap();
+        assert_eq!(low.kind, STORAGE_LOW);
+        assert!(low.detail.contains("uncounted inodes"), "{}", low.detail);
+        let out = storage_finding("/var/lib/northnarrow", 1 << 30, 3).unwrap();
+        assert_eq!(out.kind, STORAGE_FULL);
+        assert!(out.detail.contains("no inode left"), "{}", out.detail);
+        assert_eq!(
+            storage_finding("/var/lib/northnarrow", 1 << 30, STORAGE_FULL_INODES)
+                .unwrap()
+                .kind,
+            STORAGE_LOW
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().to_str().unwrap().to_string();
+        let reserve = dir.path().join("storage.reserve");
+        let roomy = |_: &str| Some((1u64 << 40, 1u64 << 20, 7u64));
+        storage_round_with(
+            &[state.as_str()],
+            &reserve,
+            &roomy,
+            &crate::chainlog::NoProtection,
+            &mut Unmade::default(),
+        );
+        assert!(reserve.exists());
+        let no_inode = |_: &str| Some((1u64 << 40, 0u64, 7u64));
+        let f = storage_round_with(
+            &[state.as_str()],
+            &reserve,
+            &no_inode,
+            &crate::chainlog::NoProtection,
+            &mut Unmade::default(),
+        );
+        assert_eq!(f[0].kind, STORAGE_FULL);
+        assert!(
+            f[0].detail.contains("not kept while it is full"),
+            "{}",
+            f[0].detail
+        );
+        assert!(!reserve.exists(), "its inode given back as well");
+    }
+
+    /// Lot 2.6 (the lab, alma9: `storage_low` signed and cleared at every
+    /// round while the file system stayed near full): a condition whose
+    /// numbers move while it holds is one finding — the room left, the
+    /// inodes left, the file handles in use are not its text.
+    #[test]
+    fn a_condition_whose_numbers_move_while_it_holds_is_one_finding() {
+        let d = "/var/lib/northnarrow";
+        let low = storage_finding(d, 2 << 20, 6180).unwrap();
+        assert_eq!(low.kind, STORAGE_LOW);
+        assert_eq!(storage_finding(d, 3 << 20, 6060), Some(low.clone()));
+        assert_eq!(storage_finding(d, 60 << 20, 6996), Some(low.clone()));
+        assert_eq!(storage_finding(d, 1 << 30, 900), Some(low));
+        let full = storage_finding(d, 4096, 6180).unwrap();
+        assert_eq!(full.kind, STORAGE_FULL);
+        assert_eq!(storage_finding(d, 0, 10), Some(full));
+        let out = storage_finding(d, 1 << 30, 3).unwrap();
+        assert_eq!(storage_finding(d, 1 << 30, 9), Some(out));
+        let a = file_limit_findings("1504\t0\t8128", None, 0);
+        let b = file_limit_findings("1536\t0\t8128", None, 0);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a, b, "the handles in use are not the finding");
+    }
+
+    /// Lot 2.6 (J3): the round releases the reserve when the state's file
+    /// system is full — the row says so — makes it again once there is
+    /// room, and reads each file system once.
+    #[test]
+    fn the_round_releases_the_reserve_to_sign_a_full_state_file_system() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().to_str().unwrap().to_string();
+        let reserve = dir.path().join("storage.reserve");
+        let dirs = [state.as_str(), "/elsewhere-same-fs"];
+        let roomy = |_: &str| Some((1u64 << 40, 1u64 << 20, 7u64));
+        assert!(
+            storage_round_with(
+                &dirs,
+                &reserve,
+                &roomy,
+                &crate::chainlog::NoProtection,
+                &mut Unmade::default()
+            )
+            .is_empty()
+        );
+        assert!(reserve.exists(), "made with room");
+        let full = |_: &str| Some((4096u64, 1u64 << 20, 7u64));
+        let f = storage_round_with(
+            &dirs,
+            &reserve,
+            &full,
+            &crate::chainlog::NoProtection,
+            &mut Unmade::default(),
+        );
+        assert_eq!(f.len(), 1, "one file system, read once: {f:?}");
+        assert_eq!(f[0].kind, STORAGE_FULL);
+        assert!(
+            f[0].detail.contains("reserve there (8 MiB) is not kept"),
+            "{}",
+            f[0].detail
+        );
+        assert!(!reserve.exists());
+        let again = storage_round_with(
+            &dirs,
+            &reserve,
+            &full,
+            &crate::chainlog::NoProtection,
+            &mut Unmade::default(),
+        );
+        assert_eq!(
+            again, f,
+            "the same finding while it holds (nothing left to release)"
+        );
+        storage_round_with(
+            &dirs,
+            &reserve,
+            &roomy,
+            &crate::chainlog::NoProtection,
+            &mut Unmade::default(),
+        );
+        assert!(reserve.exists(), "made again");
+    }
+
+    /// Lot 2.6 (I2): `fs.file-max` below the handles in use (with room) and
+    /// `fs.nr_open` below the agent's own file limit are High findings.
+    #[test]
+    fn file_handle_limits_below_the_host_s_need_are_signed_high() {
+        assert!(
+            file_limit_findings("2048\t0\t9223372036854775807\n", Some(1 << 20), 524_288)
+                .is_empty()
+        );
+        let f = file_limit_findings("40000\t0\t42000\n", Some(1 << 20), 524_288);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].kind, FILE_MAX_LOW);
+        assert!(
+            f[0].detail.starts_with("fs.file-max is 42000,"),
+            "{}",
+            f[0].detail
+        );
+        // the need: the handles in use plus a quarter and 1024 (51024 here)
+        assert!(file_limit_findings("40000\t0\t51024\n", None, 0).is_empty());
+        assert_eq!(file_limit_findings("40000\t0\t51023\n", None, 0).len(), 1);
+        let f = file_limit_findings("100\t0\t4096\n", None, 524_288);
+        assert_eq!(f[0].kind, FILE_MAX_LOW, "below the kernel's own floor");
+        let f = file_limit_findings("100\t0\t1000000\n", Some(1024), 524_288);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].kind, NR_OPEN_LOW);
+        assert!(file_limit_findings("garbage", Some(1 << 20), 1024).is_empty());
+        assert!(high_kind(FILE_MAX_LOW) && high_kind(NR_OPEN_LOW));
+    }
+
+    /// Lot 2.6 (A10): a hybrid or legacy cgroup host is signed.
+    #[test]
+    fn a_cgroup_tree_that_is_not_the_unified_one_is_signed() {
+        const CGROUP2: i64 = 0x6367_7270;
+        assert_eq!(cgroup_finding(Some(CGROUP2), false), None);
+        assert_eq!(cgroup_finding(None, true), None);
+        let hybrid = cgroup_finding(Some(TMPFS_MAGIC), true).unwrap();
+        assert_eq!(hybrid.kind, CGROUP_NOT_UNIFIED);
+        assert!(hybrid.detail.contains("hybrid"));
+        assert!(
+            cgroup_finding(Some(TMPFS_MAGIC), false)
+                .unwrap()
+                .detail
+                .contains("legacy")
+        );
+    }
+
+    /// Lot 2.6 (A10): a new boot on an older kernel than the last one is a
+    /// High finding; the same boot (the agent restarted), the same or a
+    /// newer kernel, or another flavour of the same release is not.
+    #[test]
+    fn a_boot_on_an_older_kernel_than_the_last_is_signed_high() {
+        assert_eq!(release_numbers("6.8.0-49-generic"), vec![6, 8, 0, 49]);
+        assert_eq!(release_numbers("5.15.0-1060-azure"), vec![5, 15, 0, 1060]);
+        let last = "b1 6.8.0-49-generic\n";
+        let f = older_kernel(last, "b2", "6.8.0-31-generic").unwrap();
+        assert_eq!(f.kind, KERNEL_OLDER);
+        assert!(f.detail.contains("6.8.0-31-generic") && f.detail.contains("6.8.0-49-generic"));
+        assert!(older_kernel(last, "b2", "5.15.0-100-generic").is_some());
+        assert_eq!(
+            older_kernel(last, "b1", "5.15.0-100-generic"),
+            None,
+            "same boot"
+        );
+        assert_eq!(older_kernel(last, "b2", "6.8.0-49-lowlatency"), None);
+        assert_eq!(older_kernel(last, "b2", "6.11.0-1-generic"), None);
+        assert_eq!(older_kernel("", "b2", "6.8.0-1-generic"), None);
+        assert!(high_kind(KERNEL_OLDER));
+    }
+
+    /// Lot 2.6 (the lab): a boot whose record could not be written is
+    /// compared once — its finding handed on once — and recorded at a later
+    /// round; the tries end after [`KERNEL_RECORD_TRIES`] rounds.
+    #[test]
+    fn the_kernel_record_is_tried_again_and_its_finding_handed_on_once() {
+        let f = || {
+            Some(Finding {
+                kind: KERNEL_OLDER,
+                detail: "older".into(),
+            })
+        };
+        let mut s = HostSignals::default();
+        assert!(s.kernel_compared(f(), false).is_some());
+        assert!(!s.kernel_done, "tried again");
+        assert!(s.kernel_compared(f(), false).is_none(), "handed on once");
+        assert!(s.kernel_compared(f(), true).is_none());
+        assert!(s.kernel_done);
+        let mut s = HostSignals::default();
+        for _ in 0..KERNEL_RECORD_TRIES {
+            assert!(!s.kernel_done);
+            s.kernel_compared(None, false);
+        }
+        assert!(s.kernel_done, "given up for the run");
+    }
+
+    /// Lot 2.6 (A10, the mini-hunt): the numbers of a release end at its
+    /// first letter — an Enterprise Linux z-stream downgrade (611.5.1 after
+    /// 611.8.1) is older, and a flavour's digits (arm64's `-64k`, Debian's
+    /// `+deb13-amd64`) make no release older or newer.
+    #[test]
+    fn a_z_stream_kernel_downgrade_is_older_and_a_flavour_s_digits_are_not_a_version() {
+        assert_eq!(
+            release_numbers("5.14.0-611.5.1.el9_7.x86_64"),
+            vec![5, 14, 0, 611, 5, 1]
+        );
+        assert_eq!(release_numbers("6.12.41+deb13-amd64"), vec![6, 12, 41]);
+        assert_eq!(release_numbers("6.8.0-49-generic-64k"), vec![6, 8, 0, 49]);
+        let el = "b1 5.14.0-611.8.1.el9_7.x86_64\n";
+        assert!(older_kernel(el, "b2", "5.14.0-611.5.1.el9_7.x86_64").is_some());
+        assert_eq!(older_kernel(el, "b2", "5.14.0-611.8.1.el9_7.x86_64"), None);
+        let arm = "b1 6.8.0-49-generic-64k\n";
+        assert_eq!(older_kernel(arm, "b2", "6.8.0-49-generic"), None);
+        let deb = "b1 6.12.43+deb13-amd64\n";
+        assert!(older_kernel(deb, "b2", "6.12.41+deb13-amd64").is_some());
+        assert_eq!(older_kernel(deb, "b2", "6.12.43+deb13-cloud-amd64"), None);
+    }
+
+    /// Lot 2.6 (A10): a step of the wall clock against the boot clock past
+    /// the threshold is signed, either way; the first reading and a slew are
+    /// not.
+    #[test]
+    fn a_step_of_the_wall_clock_is_signed() {
+        let s = 1_000_000_000i128;
+        let mut c = ClockWatch::default();
+        assert_eq!(
+            c.step(1_800_000_000 * s, 100 * s),
+            None,
+            "the first reading"
+        );
+        assert_eq!(
+            c.step(1_800_000_030 * s + 5_000_000, 130 * s),
+            None,
+            "a slew"
+        );
+        let f = c.step(1_800_003_660 * s, 160 * s).unwrap();
+        assert_eq!(f.kind, CLOCK_JUMP);
+        assert!(f.detail.contains("forward by 3599.995"), "{}", f.detail);
+        let back = c.step(1_800_003_600 * s, 190 * s).unwrap();
+        assert!(back.detail.contains("back by 90"), "{}", back.detail);
+        // a suspend moves both clocks alike
+        assert_eq!(c.step(1_800_090_000 * s, 86_590 * s), None);
+    }
+
+    /// The review of #668 (P2-1): the reserve released to sign a full state
+    /// file system made room for the row only — its 8 MiB, read back at the
+    /// next round, cleared `storage_full` with the disk still full (the lab's
+    /// Ubuntu 24.04 rows: detected, then cleared and `storage_low` in the
+    /// same round). While the reserve is not in place its room counts as
+    /// used: the file system stays full, one finding, until it has room
+    /// beyond the reserve; the reserve is made again only with room for it.
+    #[test]
+    fn a_released_reserve_does_not_clear_a_full_state_file_system() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().to_str().unwrap().to_string();
+        let reserve = dir.path().join("storage.reserve");
+        let dirs = [state.as_str()];
+        let np = &crate::chainlog::NoProtection;
+        let round = |bytes: u64| {
+            let room = move |_: &str| Some((bytes, 1u64 << 20, 7u64));
+            storage_round_with(&dirs, &reserve, &room, np, &mut Unmade::default())
+        };
+        assert!(round(1 << 40).is_empty());
+        assert!(reserve.exists(), "made with room");
+        let full = round(4096);
+        assert_eq!(full.len(), 1, "{full:?}");
+        assert_eq!(full[0].kind, STORAGE_FULL);
+        assert!(!reserve.exists(), "released");
+        // the next round reads the reserve's room back: still full
+        assert_eq!(
+            round(4096 + STORAGE_RESERVE_BYTES),
+            full,
+            "the released reserve's room is no room"
+        );
+        assert_eq!(round(STORAGE_RESERVE_BYTES + STORAGE_FULL_BYTES - 1), full);
+        // room beyond the reserve: full no more, near full
+        let low = round(STORAGE_RESERVE_BYTES + 2 * STORAGE_FULL_BYTES);
+        assert_eq!(low.len(), 1, "{low:?}");
+        assert_eq!(low[0].kind, STORAGE_LOW);
+        assert!(!reserve.exists(), "no room to make it again yet");
+        // a file system with the reserve in place is judged by its room
+        assert!(round(1 << 40).is_empty());
+        assert!(reserve.exists(), "made again");
+        assert!(
+            round(STORAGE_FLOOR_BYTES).is_empty(),
+            "the reserve's room is kept"
+        );
+    }
+
+    /// The review of #668 (P2-1): a refill of the state's file system after
+    /// its `storage_full` cleared is signed at the next round — the back-off
+    /// held it back for up to ten minutes, and the status, read from the
+    /// signed rows, called a full file system fine. Other kinds still back
+    /// off.
+    #[test]
+    fn a_refill_of_the_state_file_system_is_signed_at_the_next_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut c, path) = checker_with_log(dir.path());
+        let held: Vec<Finding> = [STORAGE_FULL, FILE_MAX_LOW, NR_OPEN_LOW, PATH_MOVED]
+            .into_iter()
+            .map(|k| finding(k, "found"))
+            .collect();
+        let other = finding("unit_dropin", "/x.conf (mtime 1)");
+        let t0 = 1_800_000_000;
+        let all = || {
+            held.iter()
+                .cloned()
+                .chain([other.clone()])
+                .collect::<Vec<_>>()
+        };
+        c.apply(all(), t0, false);
+        c.apply(Vec::new(), t0 + 30, false);
+        c.apply(all(), t0 + 60, false);
+        let ops = audit_ops(&path);
+        let of = |k: &str| {
+            ops.iter()
+                .filter(|(_, kind)| kind == k)
+                .map(|(op, _)| op.as_str())
+                .collect::<Vec<_>>()
+        };
+        for f in &held {
+            assert_eq!(
+                of(f.kind),
+                vec![AUDIT_OP, CLEARED_OP, AUDIT_OP],
+                "{}: {ops:?}",
+                f.kind
+            );
+        }
+        assert_eq!(
+            of("unit_dropin"),
+            vec![AUDIT_OP, CLEARED_OP],
+            "held back: {ops:?}"
+        );
+    }
+
+    /// The review of #668 (P2-3): the agent writes as uid 0, and ext2/3/4
+    /// keep their reserved blocks for uid 0 — its room there is `f_bfree`.
+    /// Judged by `f_bavail`, a user who filled the file system raised a false
+    /// High `storage_full` (and took the agent's reserve). Elsewhere no
+    /// block is kept for uid 0: `f_bavail`.
+    #[test]
+    fn the_agent_s_room_on_ext4_counts_the_blocks_kept_for_root() {
+        const XFS: u64 = 0x5846_5342;
+        // a user filled it: nothing left to users, 5% left to root
+        let (bfree, bavail) = (50_000u64, 0u64);
+        assert_eq!(agent_blocks(Some(EXT_SUPER_MAGIC), bfree, bavail), bfree);
+        assert_eq!(agent_blocks(Some(XFS), bfree, bavail), 0);
+        assert_eq!(agent_blocks(None, bfree, bavail), 0);
+        let bytes = agent_blocks(Some(EXT_SUPER_MAGIC), bfree, bavail) * 4096;
+        assert_eq!(
+            storage_finding("/var/lib/northnarrow", bytes, 1 << 20),
+            None,
+            "the agent's records still have room"
+        );
+        // root's own blocks gone too: full
+        assert_eq!(
+            storage_finding(
+                "/var/lib/northnarrow",
+                agent_blocks(Some(EXT_SUPER_MAGIC), 10, 0) * 4096,
+                1 << 20
+            )
+            .unwrap()
+            .kind,
+            STORAGE_FULL
+        );
+        // the room read here is that of the agent's own view
+        let code = include_str!("self_integrity.rs");
+        let at = code.find("fn room(dir: &str)").unwrap();
+        let body = &code[at..at + code[at..].find("\n}\n").unwrap()];
+        assert!(
+            body.contains("agent_blocks(magic, st.f_bfree as u64, st.f_bavail as u64)"),
+            "{body}"
+        );
+    }
+
+    /// The review of #668 (P2-2): a step of the wall clock found at a round
+    /// whose row could not be written is signed by a later round that can,
+    /// with when it was found — it was lost for good (the step is seen
+    /// once).
+    #[test]
+    fn a_clock_step_whose_row_failed_is_signed_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut c, path) = checker_with_log(dir.path());
+        c.signals.kernel_done = true;
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir(&path).unwrap();
+        // a step of the wall clock at a round whose appends fail
+        c.signals.clock.offset = Some(0);
+        let first = c.signals.events();
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first[0].kind, CLOCK_JUMP);
+        c.sign_events(first, false, 1_800_000_000);
+        assert_eq!(c.signals.pending.waiting.len(), 1, "it waits");
+        std::fs::remove_dir(&path).unwrap();
+        // the next rounds can write
+        for _ in 0..3 {
+            let ev = c.signals.events();
+            c.sign_events(ev, false, 1_800_000_030);
+        }
+        c.apply(
+            vec![finding("unit_dropin", "/probe.conf (mtime 1)")],
+            5_000,
+            false,
+        );
+        let ops = audit_ops(&path);
+        assert!(
+            ops.iter().any(|(_, k)| k == "unit_dropin"),
+            "the log writes: {ops:?}"
+        );
+        let rows = audit_rows(&path, CLOCK_JUMP);
+        assert_eq!(rows.len(), 1, "the step signed once: {ops:?}");
+        assert_eq!(rows[0]["extra"]["found_at"], 1_800_000_000u64);
+        assert_eq!(rows[0]["extra"]["signed_late"], true);
+        assert!(c.signals.pending.waiting.is_empty());
+    }
+
+    /// The review of #668 (P2-2): the kernel's comparison is made once a boot
+    /// — a downgrade whose row the first round could not write is signed by
+    /// a later round, High, with when it was found.
+    #[test]
+    fn a_kernel_downgrade_whose_row_failed_is_signed_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut c, path) = checker_with_log(dir.path());
+        let older = older_kernel("b1 6.8.0-49-generic\n", "b2", "6.8.0-31-generic").unwrap();
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir(&path).unwrap();
+        c.sign_events(vec![older], true, 1_800_000_000);
+        std::fs::remove_dir(&path).unwrap();
+        c.sign_events(Vec::new(), false, 1_800_000_030);
+        c.sign_events(Vec::new(), false, 1_800_000_060);
+        let rows = audit_rows(&path, KERNEL_OLDER);
+        assert_eq!(rows.len(), 1, "signed once");
+        assert_eq!(rows[0]["extra"]["severity"], "high");
+        assert_eq!(rows[0]["extra"]["found_at"], 1_800_000_000u64);
+    }
+
+    /// The review of #668 (P2-2): the events that wait are bounded; past the
+    /// bound each is counted, and the count is signed — one row of its kind
+    /// — once those that waited are.
+    #[test]
+    fn the_events_that_wait_are_bounded_and_the_rest_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut c, path) = checker_with_log(dir.path());
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir(&path).unwrap();
+        let steps: Vec<Finding> = (0..MAX_PENDING_EVENTS + 3)
+            .map(|i| finding(CLOCK_JUMP, &format!("step {i}")))
+            .collect();
+        c.sign_events(steps, false, 1_800_000_000);
+        assert_eq!(c.signals.pending.waiting.len(), MAX_PENDING_EVENTS);
+        std::fs::remove_dir(&path).unwrap();
+        c.sign_events(Vec::new(), false, 1_800_000_030);
+        let rows = audit_rows(&path, CLOCK_JUMP);
+        assert_eq!(
+            rows.len(),
+            MAX_PENDING_EVENTS + 1,
+            "the kept and their count"
+        );
+        let last = rows.last().unwrap()["extra"]["detail"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(last.starts_with("3 more clock_jump events"), "{last}");
+        assert!(c.signals.pending.waiting.is_empty() && c.signals.pending.dropped.is_empty());
+    }
+
+    /// The review of #668, the mini-hunt: a refused shutdown marker found
+    /// while the audit log could not be written stays in its file until its
+    /// row is signed (the file was removed whatever the appends did); a
+    /// cgroup floor's restore, taken once, waits like the events.
+    #[test]
+    fn a_refused_marker_or_a_floor_s_restore_whose_row_failed_is_signed_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut c, path) = checker_with_log(dir.path());
+        let rejected = dir.path().join("agent.shutdown_rejected");
+        std::fs::write(&rejected, "not a record\n").unwrap();
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir(&path).unwrap();
+        c.sign_rejected_shutdowns(&rejected, false);
+        let restored = finding("limit_floor_restored", "memory.max restored");
+        c.sign_events(vec![restored], false, 1_800_000_000);
+        assert!(rejected.exists(), "kept until signed");
+        std::fs::remove_dir(&path).unwrap();
+        c.sign_rejected_shutdowns(&rejected, false);
+        c.sign_events(Vec::new(), false, 1_800_000_030);
+        assert!(!rejected.exists(), "removed once signed");
+        assert_eq!(audit_rows(&path, "shutdown_marker_rejected").len(), 1);
+        let rows = audit_rows(&path, "limit_floor_restored");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["extra"]["signed_late"], true);
+    }
+
+    fn audit_rows(path: &Path, kind: &str) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|v| v["op"] == AUDIT_OP && v["extra"]["kind"] == kind)
+            .collect()
+    }
+
+    /// The review of #668 (P3-1): a last-boot record that cannot be read (a
+    /// directory, a FIFO, one past its bound) was an error at every round —
+    /// never compared, never written again, every later boot silent. It is
+    /// this boot's comparison as unverifiable now, and written again; a
+    /// record that cannot be replaced is a try ([`KERNEL_RECORD_TRIES`]).
+    #[test]
+    fn an_unreadable_kernel_record_is_signed_unverifiable_and_written_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let np = &crate::chainlog::NoProtection;
+        let rec = dir.path().join("last-boot-kernel");
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+        // past its bound
+        std::fs::write(&rec, "b1 6.8.0-49-generic\n".repeat(40)).unwrap();
+        let (f, recorded) =
+            kernel_record_round(&rec, "b2", "6.8.0-31-generic", np, &mut Unmade::default());
+        let f = f.unwrap();
+        assert_eq!(f.kind, KERNEL_OLDER);
+        assert!(f.detail.contains("unverifiable"), "{}", f.detail);
+        assert!(recorded);
+        assert_eq!(read(&rec), "b2 6.8.0-31-generic\n", "written again");
+        // compared normally at the next boot
+        let (f, _) =
+            kernel_record_round(&rec, "b3", "6.8.0-49-generic", np, &mut Unmade::default());
+        assert_eq!(f, None);
+        // a FIFO
+        std::fs::remove_file(&rec).unwrap();
+        let c = std::ffi::CString::new(rec.to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (f, recorded) =
+            kernel_record_round(&rec, "b4", "6.8.0-49-generic", np, &mut Unmade::default());
+        assert!(f.unwrap().detail.contains("unverifiable"));
+        assert!(recorded);
+        assert_eq!(read(&rec), "b4 6.8.0-49-generic\n");
+        // a directory: signed, and not replaced — a try
+        std::fs::remove_file(&rec).unwrap();
+        std::fs::create_dir(&rec).unwrap();
+        let (f, recorded) =
+            kernel_record_round(&rec, "b5", "6.8.0-49-generic", np, &mut Unmade::default());
+        assert!(f.unwrap().detail.contains("unverifiable"));
+        assert!(!recorded);
+        let mut s = HostSignals::default();
+        for _ in 0..KERNEL_RECORD_TRIES {
+            assert!(!s.kernel_done);
+            assert_eq!(s.kernel_read(Err(std::io::Error::other("refused"))), None);
+        }
+        assert!(
+            s.kernel_done,
+            "views refused: given up for the run, not every 30 s"
+        );
+    }
+
+    /// The review of #668 (P3-2): Ubuntu numbers its cloud and OEM kernels'
+    /// ABI apart from the generic one — a switch of flavour compares the
+    /// upstream versions only (it was a High downgrade); within a flavour
+    /// every number counts.
+    #[test]
+    fn a_switch_of_kernel_flavour_compares_the_upstream_version_only() {
+        assert_eq!(release_flavour("6.8.0-1016-aws"), "aws");
+        assert_eq!(release_flavour("5.14.0-611.5.1.el9_7.x86_64"), "el_.x_");
+        assert_eq!(release_flavour("6.12.41+deb13-amd64"), "deb-amd");
+        assert_eq!(upstream_numbers("6.8.0-1016-aws"), vec![6, 8, 0]);
+        assert_eq!(
+            older_kernel("b1 6.8.0-1016-aws", "b2", "6.8.0-49-generic"),
+            None
+        );
+        assert_eq!(
+            older_kernel("b1 5.15.0-1070-azure", "b2", "5.15.0-204-generic"),
+            None
+        );
+        let f = older_kernel("b1 6.8.0-1016-aws", "b2", "5.15.0-204-generic").unwrap();
+        assert!(
+            f.detail
+                .contains("another flavour (aws before, generic now)"),
+            "{}",
+            f.detail
+        );
+        assert!(older_kernel("b1 6.8.0-1016-aws", "b2", "6.8.0-1012-aws").is_some());
+        // an Enterprise Linux minor is the same flavour
+        assert!(
+            older_kernel(
+                "b1 5.14.0-611.5.1.el9_7.x86_64",
+                "b2",
+                "5.14.0-503.11.1.el9_5.x86_64"
+            )
+            .is_some()
+        );
+    }
+
+    /// The review of #668 (P3-3), a known limit: the threshold is a step per
+    /// round — steps under it, round after round, move the wall clock
+    /// without a finding (100 steps of 1.9 s here). KNOWN_LIMITATIONS says so.
+    #[test]
+    fn steps_of_the_wall_clock_under_the_threshold_are_not_signed() {
+        let mut w = ClockWatch::default();
+        let mut boot: i128 = 0;
+        let mut real: i128 = 1_000_000_000_000;
+        assert!(w.step(real, boot).is_none());
+        for _ in 0..100 {
+            boot += 30_000_000_000;
+            real += 30_000_000_000 + 1_900_000_000;
+            assert!(w.step(real, boot).is_none());
+        }
+    }
+
+    /// Lot 2.6: the round runs the host's signals — the state findings with
+    /// the round's (judged inside no window), the events once each, the
+    /// directories' baseline at the start.
+    #[test]
+    fn the_round_runs_the_host_signals() {
+        let code = include_str!("self_integrity.rs");
+        let at = code.find("fn collect_round(").unwrap();
+        let body = &code[at..at + code[at..].find("fn apply(").unwrap()];
+        assert!(body.contains("c.extend(self.signals.state(&self.own_files, window_open));"));
+        assert!(body.contains(".is_some_and(|g| g.window.is_window_open());"));
+        let at = code
+            .find("    fn round(&mut self, at_boot: bool) {")
+            .unwrap();
+        let body = &code[at..at + code[at..].find("\n    }\n}\n").unwrap()];
+        assert!(body.contains("let mut events = self.signals.events();"));
+        assert!(body.contains(
+            "antitamper_bpf::cgroup_floors::take_restores()\n                .into_iter()"
+        ));
+        assert!(body.contains(
+            "self.sign_events(events, at_boot, unix_now());\n        self.own_dropins_round(at_boot);"
+        ));
+        let at = code.find("pub fn spawn<G").unwrap();
+        assert!(code[at..].contains("checker.signals.baseline(&own);"));
+    }
+
+    /// Lot 2.6 (C106b): the round notes `kernel.ftrace_enabled` = 0 (its
+    /// degradation) before its restore puts the value back — the blinding
+    /// is signed as such whatever the manifest's refresh did.
+    #[test]
+    fn the_round_notes_ftrace_off_before_it_restores_it() {
+        use crate::boot::degradation;
+        let _g = degradation::TEST_LOCK.lock();
+        degradation::reset_for_tests();
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("proc/sys/kernel");
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("ftrace_enabled"), "0\n").unwrap();
+        note_ftrace_first(d.path());
+        let s = degradation::snapshot();
+        assert!(s.iter().any(|l| l.starts_with("ftrace_enabled: ")), "{s:?}");
+        degradation::reset_for_tests();
+        let code = include_str!("self_integrity.rs");
+        let at = code.find("fn collect_round(").unwrap();
+        let body = &code[at..at + code[at..].find("fn apply(").unwrap()];
+        let n = body.find("note_ftrace_first(Path::new(\"/\"));").unwrap();
+        let c = body.find("crate::sysctl_guard::check(").unwrap();
+        assert!(n < c, "noted before the restore");
+    }
+
+    /// Lot 2.6 (A13): the round trims the agent's heap once every
+    /// [`TRIM_EVERY`], counted from the last trim (or its start).
+    #[test]
+    fn the_round_trims_the_heap_once_every_five_minutes() {
+        let t0 = std::time::Instant::now();
+        let mut t = HeapTrim::new(t0);
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        assert!(!t.due(at(0)));
+        assert!(!t.due(at(299)));
+        assert!(t.due(at(300)));
+        assert!(!t.due(at(301)), "counted from the last trim");
+        assert!(!t.due(at(599)));
+        assert!(t.due(at(620)));
+        assert!(!t.due(at(900)));
+        assert!(t.due(at(920)));
+        assert!(TRIM_EVERY >= Duration::from_secs(60) && TRIM_EVERY <= Duration::from_secs(900));
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            let _ = trim_heap();
+        }
+    }
+
+    /// Lot 2.6 (the CI's privileged worker suites): the trim runs in the
+    /// round's loop, after each round, off the runtime — no thread of its
+    /// own (a thread in `main` made every sandboxed worker refuse its
+    /// sandbox).
+    #[test]
+    fn the_heap_trim_is_the_round_s_and_starts_no_thread() {
+        let code = include_str!("self_integrity.rs");
+        let at = code.find("pub fn spawn<G").unwrap();
+        let body = &code[at..at + code[at..].find("\n}\n").unwrap()];
+        assert!(body.contains("let mut trim = HeapTrim::new(std::time::Instant::now());"));
+        assert!(body.contains(
+            "checker.round(false));\n            if trim.due(std::time::Instant::now()) {\n                crate::runtime::off_the_runtime(trim_heap);"
+        ));
+        let at = code.find("pub fn trim_heap()").unwrap();
+        let f = &code[at..at + code[at..].find("\n}\n").unwrap()];
+        assert!(!f.contains("spawn") && !f.contains("thread"), "{f}");
     }
 
     /// External audit NN-AUD-114: a directory of rewritten overlays cannot

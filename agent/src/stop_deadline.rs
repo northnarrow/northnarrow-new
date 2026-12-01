@@ -200,9 +200,15 @@ impl StopDeadline {
     /// `reason` is the way out of the loop, `note` what the deadline signs
     /// if it expires.
     pub(crate) fn begin(&self, reason: &'static str, note: Note) {
+        self.begin_at(Instant::now(), reason, note);
+    }
+
+    /// [`Self::begin`] as if the loop had ended at `at` (the tests: a
+    /// deadline thread that runs late).
+    fn begin_at(&self, at: Instant, reason: &'static str, note: Note) {
         let mut st = self.shared.state.lock();
         if st.begun.is_none() {
-            st.begun = Some((Instant::now(), reason));
+            st.begun = Some((at, reason));
             st.note = Some(note);
             self.shared.wake.notify_all();
         }
@@ -350,6 +356,12 @@ fn watch(shared: &Arc<Shared>, exit: &Exit) {
                 s.wake.notify_all();
             });
         if started.is_ok() {
+            // lot 2.5: a deadline thread that runs late — the
+            // process frozen or starved past the note's point (a cgroup
+            // freeze of the unit: every thread resumes together, past the
+            // budget's end) — still gives the note its part of the budget,
+            // from now: its signed row was lost, the exit at once
+            let exit_at = exit_at.max(Instant::now() + b.note);
             let mut st = shared.state.lock();
             while !st.noted && Instant::now() < exit_at {
                 shared.wake.wait_until(&mut st, exit_at);

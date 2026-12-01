@@ -1071,6 +1071,9 @@ mod tests {
     /// lease is taken again).
     #[test]
     fn no_other_writer_is_the_kernel_s_count_of_writable_files() {
+        if !crate::fuse_testing::alone() {
+            return;
+        }
         use std::os::fd::AsRawFd;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("staged");

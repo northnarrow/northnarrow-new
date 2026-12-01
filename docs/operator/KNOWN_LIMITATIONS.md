@@ -753,11 +753,21 @@ not cause as an incident.
     started before that judgement, outside a window, is
     recorded as the role taken by a start the watchdog did not make
     (`role_taken_by_another_start`, High), after that start.
-  - A clean stop inside a signed trusted-installer window (the operator's
-    restart or stop, also when cut at its deadline: exit status 75,
-    `stop_deadline`) is a note (`role_released_in_window`), as is a
-    shutdown the admin quorum signed (`role_released`); another exit inside
-    a window stays `role_vacated`.
+  - A clean stop inside the host-wide trusted-installer window (the
+    operator's restart or stop under `trusted-installer-grant`, also when
+    cut at its deadline: exit status 75, `stop_deadline`) is a note
+    (`role_released_in_window`), as is a shutdown the admin quorum signed
+    (`role_released`); another exit inside a window stays `role_vacated`.
+    *Not yet guaranteed:* the controlled restart a script asks inside its
+    window per process tree (`nn-admin window-stop --restart`:
+    `close_package_window` and the package hooks, since lot 2.4a) is
+    signed `role_vacated` (High) by the watchdog, one per restart — the
+    kernel's exit mark knows only the host-wide window, and the restart
+    writes no proof beside the window's grant. A later lot (2.4c) writes
+    a `restart` verb beside the grant, which the watchdog then signs as a
+    note. *For you:* after a package upgrade, a `role_vacated` row whose
+    cause is a clean exit, at the time of the package's window, is that
+    restart.
   - The watchdog's vacancy and its successor are signed by the live agent
     (`watchdog_gone`, then `watchdog_succession` or
     `watchdog_successor_foreign`). Each role's start judges the other
@@ -794,8 +804,30 @@ not cause as an incident.
   told from its unit's clean restart; what it signs then, its import of
   the watchdog's rows included, is not evidence, and neither is the
   absence of the watchdog's rows about it. The watchdog's judgement of the
-  host before a start covers the starts it makes: a start it did not make
-  is recorded after it, not prevented. While the watchdog is gone too, or
+  host before a start covers the starts it makes. Since lot 2.5 a start it
+  did not make takes no vacated agent role while the watchdog supervises:
+  the kernel gives the role only while the live watchdog arms it, which
+  it does for its own starts, while it holds (so that your
+  `systemctl start northnarrow-agent` ends a hold), and while an
+  upgrade's stand-down waits for the agent the window starts. A start
+  made in those spans takes the role and is recorded after it, as
+  before. A hold arms the role whatever held it, the respawn gate's
+  refusal included (a preload or a drop-in new since the watchdog's
+  start): there the gate does not bind, and a start outside a signed
+  window takes the role the gate refused. Such a start, made while the
+  gate's refusal stands (the hold's own, or its last retry's), is signed
+  as the role taken by a start the watchdog did not make
+  (`role_taken_by_another_start`, High, naming the refusal); not arming
+  such a hold is a later lot's, once that row has measured how often it
+  happens (a deny there would refuse your own start). *For you:* in a
+  hold the gate made (`role_respawn_held`), open a window before you
+  start the agent, as above. A watchdog that cannot write the arm says so (a signed
+  `pin_handle_failed` naming `arm_agent_role`, or `arm_agent_role_renewal`
+  when a hold's or a stand-down's renewal fails) and the role is then
+  taken as before the arm. A watchdog killed without a teardown (an OOM
+  kill, a SIGKILL inside a window) leaves its arm for at most 30 s; its
+  failures and its panics withdraw it. With the watchdog gone too, the successor's own test
+  decides, as before. While the watchdog is gone too, or
   runs without its witness (`witness_unavailable`, High), the agent's
   vacancy is recorded only by the next start (`previous_run`, the
   succession record, the gap it finds), and a change to the chains made
@@ -803,6 +835,22 @@ not cause as an incident.
   respawn backend) a vacated role is not taken again until the next boot.
   The agent judges a process that takes the watchdog's role at its next
   round, while the kernel's guard refuses one outside the unit at once.
+  Since the review of lot 2.5: a witness chain whose rotation is refused
+  (its old name taken) grows on to what the agent reads (1 MiB) and no
+  further: its last row says it is full (`witness_chain_full`, High) and
+  the rows after it, until it can rotate, are the watchdog's journal's
+  only. A status line to systemd (`STATUS=`, `READY=1`) that PID 1 does
+  not take within 250 ms is dropped, and the journal says so: a PID 1 that
+  stops reading no longer holds the watchdog. Appends to a path that does
+  not answer share one wait of 2 s, the later ones refused at once until
+  it answers. *Not yet guaranteed:* the agent's own rule for the host's
+  shutdown still reads PID 1's name only, so on a degraded host (no `bpf`
+  in the LSM chain) the agent signs a false unrequested stop at a reboot
+  (lot 2.6); the agent's liveness in a pinned map read by the watchdog,
+  and an alarm on an agent round that never returns, are lot 2.6's. The
+  stand-down's verb is outside the grant's signature: each verb is at
+  most as permissive as no verb (both roles stand down), and a later verb
+  must stay so.
   *Evidence:* `previous_run_none_abrupt_clean`;
   `the_agent_and_the_watchdog_are_the_oom_killer_s_last_pick`;
   `a_role_taken_after_its_holder_exited_is_high`;
@@ -840,8 +888,15 @@ not cause as an incident.
   `memory_deny_write_execute_off_is_judged_as_systemd_parses_it`;
   `a_start_with_a_loader_variable_refuses_itself_before_the_load_and_signs_it`;
   `a_preloaded_library_anywhere_is_foreign`;
-  `every_supported_library_layout_is_a_genuine_start`; internal check
-  Phase 3 §7.2.
+  `every_supported_library_layout_is_a_genuine_start`;
+  `a_hold_keeps_the_role_armed_until_it_ends`;
+  `a_failed_renewal_is_signed`; `a_panic_withdraws_the_arm`;
+  `a_start_in_a_hold_the_gate_refused_is_high_outside_a_window`;
+  `a_refused_rotation_never_takes_the_chain_past_what_is_read`;
+  `a_manager_that_does_not_read_never_holds_the_sender`;
+  `appends_on_a_path_that_does_not_answer_share_one_wait`;
+  `a_pidfile_is_removed_only_when_it_names_the_exited_agent`;
+  internal check Phase 3 §7.2.
 - **Weakening variables from the service manager's environment are
   ignored, not refused.** A variable that weakens the agent, set in the
   service manager's environment rather than in the agent's unit, is
@@ -976,6 +1031,54 @@ not cause as an incident.
   on a host that runs containers or hands out NICs, treat COMBAT's
   isolation as covering the host's own traffic, and cut the other paths
   yourself. *Evidence:* `jump_bases_follow_the_ruleset`.
+- **What the integrity round signs of the host, since lot 2.6.** Detected
+  and signed, not refused: a directory of the agent's resolving to another
+  inode than at its start (`protected_path_moved`, High; judged outside
+  trusted-installer windows only, a new baseline after each), its file
+  systems near full or full (`storage_low`, `storage_full`; an 8 MiB
+  reserve is released to sign the second, and a writer that fills the
+  freed room first can still take it), `fs.file-max` or `fs.nr_open` below
+  the agent's need (until the sysctl judges refuse them), a boot on an
+  older kernel (its record is the agent's own state file: a boot without
+  the agent in between is compared with the last one it saw), a step of
+  the wall clock past 2 s, a hybrid or legacy cgroup tree. The CPU watch
+  judges the watchdog's CPUs, signs CPUs taken offline and back (no
+  confinement: they narrow every set alike), and widens the agent's own
+  narrowed threads back after two rounds; a limit made before the agent's
+  first round is still its baseline. A read-only state directory is a line
+  of `nn-admin status` at once; its row is signed by the first round that
+  can write again, so a host read-only until the reboot keeps it in the
+  journal only. *Evidence:*
+  `a_directory_of_the_agent_s_that_resolves_elsewhere_is_signed_high`,
+  `a_drift_whose_row_could_not_be_written_is_signed_by_the_next_round_that_can`,
+  `cpus_taken_offline_and_back_are_recorded_once_per_change`; lot 2.6.
+- **The integrity round's host signals have edges** (lot 2.6, the review
+  of its PR). `clock_jump` is a step of more than 2 s between two rounds:
+  smaller steps round after round, or a clock slewed or sped up by
+  `adjtimex` (it moves the wall and boot clocks alike), move the wall
+  clock without a row (root's `CAP_SYS_TIME` only). `protected_path_moved`
+  samples the trusted-installer window at each round: a window opened and
+  closed between two rounds (one about 2 s long) is not seen, and a change
+  made inside it is a High held until the next start. The storage reserve
+  is made with `fallocate`: a file system without it (ZFS before 2.2, NFS
+  v3) never has one, so its 8 MiB count as used there (`storage_full`
+  under 9 MiB) and the round tries again at every round. A file system
+  that keeps no blocks for root (XFS, btrfs, ZFS, NFS) can be filled by
+  any writer, and that is a real `storage_full`: the agent's records do
+  fail there. The last-boot record and the reserve are the agent's own
+  state files, not signed: root can write this boot's id into the record
+  before the agent starts, and the comparison is then silent (an
+  unreadable record is signed as unverifiable). *Evidence:*
+  `steps_of_the_wall_clock_under_the_threshold_are_not_signed`,
+  `a_window_takes_a_new_baseline_of_the_agent_s_directories`,
+  `a_released_reserve_does_not_clear_a_full_state_file_system`,
+  `the_agent_s_room_on_ext4_counts_the_blocks_kept_for_root`,
+  `an_unreadable_kernel_record_is_signed_unverifiable_and_written_again`;
+  lot 2.6.
+- **A trusted-installer window has no command to close it early** (R084).
+  A window ends at its deadline; a new grant of 1 s re-arms that deadline,
+  so the window closes about 2 s later. *Evidence:* internal check Phase 3b
+  (R084, three Ubuntu guests).
 
 ## Detection coverage
 
@@ -1156,6 +1259,20 @@ reads `would have: <action>` when `enforcing` would have acted. The
 [rule catalogue](https://github.com/northnarrow/northnarrow-new/blob/main/docs/detection/RULE_CATALOGUE.md)
 lists the known false positives of each rule.
 
+- **Do not switch a host that matters to `enforcing` yet.** The
+  benign-workload harness (lot 2.8a; results in
+  `docs/validation/results/benign-2026-11-30-*.md`) ran ordinary
+  administration under `enforcing` on Ubuntu 24.04 and AlmaLinux 9. A
+  backup of `/etc` with an rsync mirror, followed by a cron drop-in
+  install, took the posture to COMBAT, and NEUTRALIZE signed attempted
+  kills and quarantines of benign processes (the targets had already
+  exited). The `utempter` helper of `script -qec` (the terminal
+  `install.sh` needs) was a kill target too (`NN-L-FIM-019`). The
+  `alpha` profile records instead of acting, by design
+  ([`ALPHA_PROFILE.md`](ALPHA_PROFILE.md)); the harness itself ran only
+  `enforcing`. The noise and
+  COMBAT-safety work that fixes them is planned right after
+  `v0.1.2-alpha`. *Evidence:* lot 2.8a.
 - **Expected on a quiet host, at Low:** one `NN-L-BPF-002` at each start
   of the agent or the watchdog; records at boot for systemd's own BPF
   programs; logrotate's daily run; on Debian 13 and Ubuntu 26.04 cloud

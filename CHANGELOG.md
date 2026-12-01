@@ -18,6 +18,40 @@ tagged `[0.1.1-alpha]`, which `verify-release-tag.sh version` and
 tag makes this block that version's dated section. What changes for an
 operator is in `UPGRADE_NOTES_0.2.md`.
 
+#### Added
+- Lot 2.8a: the benign-workload and fault-injection harness for the lab
+  guests (`deploy/lab/benign/`, driven from the host by `host-run.sh`).
+  Workloads: an apt/dnf package storm, `daemon-reload`/`daemon-reexec`
+  loops and an operator's unit file, podman churn, SQLite with root's
+  tar/rsync backups, logrotate and cron bursts, SELinux/AppArmor reloads, a
+  fork/exec storm. Faults: the agent SIGKILLed and OOM-killed (through a
+  signed window: no test hook), a clock jump, flooded rings, the state
+  directory on a small filesystem of its own, an N-2 upgrade with a
+  rollback (the published `v0.1.0-alpha`), a reboot in the middle of an
+  upgrade; and a syscall micro-benchmark with and without the agent. Per
+  scenario: the false positives with their rules, the drops by ring and
+  queue, the agent's CPU and RSS p50/p95/p99, the health after each fault,
+  held against `expected.tsv`; `xtask/tests/benign_harness.rs` checks its
+  lists, its guard and its parser. First results on Ubuntu 24.04 (6.8) and
+  AlmaLinux 9 (5.14): `docs/validation/results/benign-2026-11-30-*.md`.
+  It measures only: the false positives it found (root's backup of `/etc`
+  refused, an administrator's `bpftool` listing as 99 Highs, unit-file and
+  cron-drop-in installs as persistence, a COMBAT with kills on AlmaLinux)
+  are listed there for the lots that own the rules; no product change.
+- Lot FB1: `nn-admin feedback-report` writes an anonymous report the user
+  reads and shares by hand (nothing is sent; no socket is opened): the
+  version and modes, the kind of host, per rule and class of program how
+  often it would have denied, denied or alerted, and NorthNarrow's own
+  health. Privacy by an allowlist of fields, tested with planted and
+  random personal data (`docs/FEEDBACK.md`). `nn-admin status` invites the
+  user at most once a week, on a terminal only; the line names the
+  command that switches it off (`sudo nn-admin feedback-report
+  --stop-asking` under `sudo`), or `/etc/xdg/nn-admin/nn-admin.conf` for
+  a host. Each detection counted by what its record says was done (an
+  anti-tamper record that let the operation through is `alerted`, not
+  `denied`); a value that could not be read is `unknown`, never `0`. A
+  "Feedback report" issue template.
+
 #### Changed
 - Lot 2.4b: `install.sh --upgrade` of a release tree hands the running
   agent's BPF-LSM set over to the new agent instead of removing it first:
@@ -36,6 +70,36 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   by their own inodes. A leftover `-handover` never blocks a start (a High
   `upgrade_handover_leftover`). Package upgrades and upgrades from a
   release before this one keep their gap (KNOWN_LIMITATIONS).
+- Lot 2.5: the watchdog arms the agent's vacated role. While it
+  supervises, the kernel gives that role only to a start the watchdog
+  arms: its own restarts, an operator's start during a hold, and the
+  agent a window's upgrade starts; a watchdog that cannot write the arm
+  signs it. The shutdown marker carries a window's stand-down (`stop`,
+  `upgrade`) and the window's generation: the watchdog follows the
+  generation the kernel holds, and for `upgrade` keeps watching until the
+  agent the window starts takes the role, or the span the grant signed
+  ends or the kernel closes the window, then starts the agent itself
+  (`role_stand_down_ended`). The connect to systemd's private socket is
+  bounded. PID 1 is `systemd-shutdown` by its name and its executable;
+  on a degraded host PID 1's stop job while systemd stops is the
+  shutdown for the watchdog. A watchdog's failure leaves its pidfile. The
+  stop deadline's note after a freeze is signed; the wait for a
+  certification spans the agent's lives; the witness chain survives a
+  refused rotation or rename, bounds its cut copies and names the boot of
+  a release; a row appended while the previous one's slow sync still runs
+  waits for it instead of being lost (the root cause of a flaky test).
+  The review's fix round (#669): a start in a hold the respawn gate made,
+  outside a signed window, is signed `role_taken_by_another_start` (High;
+  the hold still arms, so that the operator's start ends it); the hold's
+  arm is renewed by a shared helper, tested on a paused clock, and a
+  failed renewal is signed (`arm_agent_role_renewal`); the respawn renews
+  the arm while it waits for its agent; a failure `run` returns and a
+  panic withdraw the arm; the agent's pidfile is removed only while it
+  names the agent that exited; `sd_notify` waits at most 250 ms for room
+  in PID 1's queue; a chain whose rotation is refused stops at 1 MiB with
+  a last row (`witness_chain_full`); appends to a path that does not
+  answer share one wait. A controlled restart in a script's window is
+  still `role_vacated` (High) until lot 2.4c (KNOWN_LIMITATIONS).
 - Lot 2.4a: `install.sh`, `uninstall.sh` and the package hooks use the
   trusted-installer window per process tree, never the host-wide one,
   when the installed `nn-admin` knows it: the package hooks ask
@@ -101,6 +165,42 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   KNOWN_LIMITATIONS.md: COMBAT's network isolation covers the host's
   network namespace only, and a process held by the exec quarantine can be
   resumed by its own session before the verdict.
+
+- Lot 2.6: the integrity round signs what the host does to the agent
+  without touching it. A directory of the agent's (its own, its binaries',
+  its units') that no longer resolves to the inode it had at the start
+  (an ancestor renamed or exchanged) is `protected_path_moved` (High); a
+  state, run or config file system near full is `storage_low`, one full
+  (of bytes or of inodes) `storage_full` (High), signed after the agent releases an 8 MiB reserve
+  it keeps in `/var/lib/northnarrow/storage.reserve` — judged on the agent's
+  own room (on ext2/3/4 the blocks kept for root count: a user who fills
+  the file system raises nothing), the released reserve counted as used
+  until it is made again, and a refill signed at the next round (never
+  held back, like the lot's other degradations); `fs.file-max` below
+  the handles in use is `file_max_low` and `fs.nr_open` below the agent's
+  own file limit `nr_open_low` (both High); a boot on an older kernel than
+  the last one (its numbers before the first letter: an Enterprise Linux
+  z-stream counts; of another flavour, such as Ubuntu's `-aws` and
+  `-generic`, its upstream version only) is `kernel_older_than_last_boot`
+  (High; also, as unverifiable, when the last boot's record cannot be
+  read), a step of the wall
+  clock past 2 s against the boot clock `clock_jump`, a hybrid or legacy
+  cgroup tree `cgroup_not_unified`. A drift whose row could not be written
+  (a read-only or full file system) is signed by the next round that can,
+  with when it was found (`found_at`, `signed_late`), even when it ended
+  meanwhile, and so is a one-shot event (an older kernel, a clock step, a
+  cgroup floor's restore: at most 64 wait, the rest counted in a signed
+  row; a refused shutdown marker's file is removed only once signed); a read-only state directory is also a line of `nn-admin
+  status` at once. The round notes `kernel.ftrace_enabled` = 0 as its
+  degradation before it puts the value back. The CPU watch also judges the
+  watchdog's CPUs (the `watchdog_cpus` degradation), signs CPUs taken
+  offline and back (`cpus_offline`), and widens the agent's own threads
+  back when a narrowed affinity holds two rounds (`own_cpus_widened`). A
+  COMBAT entered before the ladder is armed would engage it once armed, if
+  the posture is still COMBAT then (a latent window: no path reaches
+  COMBAT before the ladder today), and the copy-on-first-write guard is started before the
+  ladder, so a NEUTRALIZE always reaches it. The agent bounds glibc's
+  malloc arenas to 4 and gives its free heap back every 5 minutes.
 
 - Lot 2.7: the loader's and the manager's files judged for our units.
   - A bare name in `/etc/ld.so.preload` is looked up as the loader looks it
@@ -429,6 +529,17 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   harness, and an xtask rule keeps every namespace test so. The agent's own
   forks are not affected: their children make only system calls before
   `exec` or `_exit`.
+- Lot M17: in the tests, `chainlog::tests::a_torn_manifest_tail_is_attested_even_if_the_first_attestation_fails`
+  no longer fails now and then with "cut after its row" (seen once in CI).
+  The manifest's torn-tail repair was right in every failing run: the
+  check looked for the long fragment's `xxx` in the whole manifest, where
+  the base64 signature of a genuine row holds it too (each run has a fresh
+  key and time: about one run in 350). The test now checks the rows before
+  the fragment unchanged, every line after them a genuine signed row, the
+  repair's attestation first, and the newline that ends the file. Also in
+  the tests, `anti_tamper::successor::tests::no_other_writer_is_the_kernel_s_count_of_writable_files`
+  runs in a test process of its own: another test's fork, made while its
+  writer was open, kept the file writable in the child until its exec.
 - Lot M11: the closed row of an outbound TLS flow carries its ClientHello
   fingerprint even when the TLS pump read the hello before the connect
   reached the flow tracker. The connect's pump feeds the tracker after it
