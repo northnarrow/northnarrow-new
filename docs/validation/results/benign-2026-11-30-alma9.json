@@ -1,0 +1,2203 @@
+{
+ "agent": "northnarrow-agent 0.1.1-alpha",
+ "format": 1,
+ "guest": "alma9",
+ "kernel": "5.14.0-741.22.1.el9_9.x86_64",
+ "run": "alma9r1",
+ "scenarios": [
+  {
+   "agent": "northnarrow-agent 0.1.1-alpha",
+   "audit_ops": {
+    "capability_manifest_change": 1,
+    "telemetry_loss": 1,
+    "telemetry_status": 2
+   },
+   "decision_delay_p99_us": {
+    "P0": 758228,
+    "P1": 720895,
+    "P2": 22527,
+    "P3": 3071
+   },
+   "decision_over_budget": {},
+   "denial_counters": {},
+   "drops": {
+    "queue": {},
+    "ring": {},
+    "ring_rejected": {},
+    "stage": {}
+   },
+   "extra": {},
+   "false_positives": [
+    {
+     "count": 6,
+     "files": "",
+     "kind": "verdict",
+     "response": "none",
+     "rule": "NN-L-CHAIN-008_CrossPidPrivEscExfil",
+     "severity": "Medium",
+     "who": "dnf"
+    },
+    {
+     "count": 6,
+     "files": "",
+     "kind": "verdict",
+     "response": "none",
+     "rule": "NN-L-CHAIN-008_CrossPidPrivEscExfil",
+     "severity": "Medium",
+     "who": "dnf"
+    },
+    {
+     "count": 4,
+     "files": "",
+     "kind": "verdict",
+     "response": "none",
+     "rule": "NN-L-CHAIN-008_CrossPidPrivEscExfil",
+     "severity": "Medium",
+     "who": "dnf"
+    },
+    {
+     "count": 4,
+     "files": "",
+     "kind": "verdict",
+     "response": "none",
+     "rule": "NN-L-CHAIN-008_CrossPidPrivEscExfil",
+     "severity": "Medium",
+     "who": "dnf"
+    },
+    {
+     "count": 2,
+     "files": "",
+     "kind": "verdict",
+     "response": "none",
+     "rule": "NN-L-CHAIN-008_CrossPidPrivEscExfil",
+     "severity": "Medium",
+     "who": "dnf"
+    },
+    {
+     "count": 6,
+     "files": "",
+     "kind": "verdict",
+     "response": "none",
+     "rule": "NN-L-CHAIN-008_CrossPidPrivEscExfil",
+     "severity": "Medium",
+     "who": "dnf"
+    }
+   ],
+   "format": 1,
+   "guest": "alma9",
+   "health": {
+    "degradations": "[]",
+    "failed_units": "",
+    "label": "after the scenario",
+    "mid": [],
+    "ok": true,
+    "pins": "152",
+    "posture": "Observing",
+    "why": []
+   },
+   "health_raw": {
+    "agent": "active",
+    "agent_pid": "2816",
+    "cap_missing": "[]",
+    "chain_verify_rc": "0",
+    "chain_verify_tail": "OK      heartbeat        /var/lib/northnarrow/heartbeat.jsonl: 3 records, 0 archive(s) from seq 0, 0 checkpoint(s) reachable OK      heads            /etc/northnarrow/chain_heads.json: 0 head(s) anchored at 2026-11-30T20:46:50.847202Z, all",
+    "degradations": "[]",
+    "detect_only": "false",
+    "failed_units": "",
+    "label": "after the scenario",
+    "pins": "152",
+    "watchdog": "active"
+   },
+   "kernel": "5.14.0-741.22.1.el9_9.x86_64",
+   "notes": [
+    "posture Engaged at the start, reset to Observing",
+    "pinned set: tree jq rsync zip unzip bc lsof ed (already on the guest: jq rsync zip unzip ed)"
+   ],
+   "profile": "enforcing (install manifest)",
+   "rc": 0,
+   "records_low": 0,
+   "resources": {
+    "cpu_pct": {
+     "max": 8.99,
+     "p50": 3.99,
+     "p95": 7.99,
+     "p99": 8.99
+    },
+    "pid_changes": 0,
+    "rss_mib": {
+     "max": 74.57,
+     "p50": 74.13,
+     "p95": 74.54,
+     "p99": 74.57
+    },
+    "samples": 24
+   },
+   "run": "alma9r1",
+   "scenario": "w-pkg-storm",
+   "secs": 22.3,
+   "steps": [
+    {
+     "name": "dnf makecache",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 3.2
+    },
+    {
+     "name": "install the pinned set",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 5.6
+    },
+    {
+     "name": "reinstall the set (1)",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 2.6
+    },
+    {
+     "name": "reinstall the set (2)",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 2.1
+    },
+    {
+     "name": "upgrade the set (dnf upgrade)",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 2.0
+    },
+    {
+     "name": "remove what the run installed",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 0.7
+    },
+    {
+     "name": "install the set again",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 5.1
+    },
+    {
+     "name": "rpm --verify of the set",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 0.0
+    },
+    {
+     "name": "dnf clean packages",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 0.2
+    },
+    {
+     "name": "cleanup",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 0.8
+    }
+   ]
+  },
+  {
+   "agent": "northnarrow-agent 0.1.1-alpha",
+   "audit_ops": {
+    "event_bus_capped": 1,
+    "event_bus_coalesced": 1,
+    "telemetry_status": 2
+   },
+   "decision_delay_p99_us": {
+    "P0": 425983,
+    "P1": 10239,
+    "P2": 18431,
+    "P3": 3071
+   },
+   "decision_over_budget": {
+    "P0": 839
+   },
+   "denial_counters": {},
+   "drops": {
+    "queue": {},
+    "ring": {},
+    "ring_rejected": {},
+    "stage": {}
+   },
+   "extra": {},
+   "false_positives": [
+    {
+     "count": 8,
+     "files": "/etc/systemd/system/nn-benign-svc.service",
+     "kind": "verdict",
+     "response": "none",
+     "rule": "NN-L-FIM-009_SystemdUnitDropped",
+     "severity": "High",
+     "who": "install"
+    },
+    {
+     "count": 3,
+     "files": "",
+     "kind": "verdict",
+     "response": "the hook refused; the kernel's outcome not observed (a read-mode access check, which the kernel may let through past the hook)",
+     "rule": "NN-L-AT-001_AntiTamperDenial",
+     "severity": "Low",
+     "who": "ss"
+    },
+    {
+     "count": 3,
+     "files": "",
+     "kind": "verdict",
+     "response": "denied in kernel (the bpf LSM hook: a refused program type)",
+     "rule": "NN-L-AT-001_AntiTamperDenial",
+     "severity": "High",
+     "who": "bpftool"
+    },
+    {
+     "count": 1,
+     "files": "",
+     "kind": "verdict",
+     "response": "none",
+     "rule": "NN-L-BPF-001_BpfProgramLoaded",
+     "severity": "Medium",
+     "who": "bpftool"
+    },
+    {
+     "count": 99,
+     "files": "",
+     "kind": "verdict",
+     "response": "none",
+     "rule": "NN-L-BPF-002_BpfForeignHandleOrDetach",
+     "severity": "High",
+     "who": "bpftool"
+    },
+    {
+     "count": 3,
+     "files": "",
+     "kind": "verdict",
+     "response": "denied in kernel (the bpf LSM hook: a refused program type)",
+     "rule": "NN-L-AT-001_AntiTamperDenial",
+     "severity": "High",
+     "who": "bpftool"
+    },
+    {
+     "count": 1,
+     "files": "",
+     "kind": "verdict",
+     "response": "none",
+     "rule": "NN-L-BPF-001_BpfProgramLoaded",
+     "severity": "Medium",
+     "who": "bpftool"
+    }
+   ],
+   "format": 1,
+   "guest": "alma9",
+   "health": {
+    "degradations": "[]",
+    "failed_units": "",
+    "label": "after the scenario",
+    "mid": [],
+    "ok": true,
+    "pins": "152",
+    "posture": "Engaged",
+    "why": []
+   },
+   "health_raw": {
+    "agent": "active",
+    "agent_pid": "2816",
+    "cap_missing": "[]",
+    "chain_verify_rc": "0",
+    "chain_verify_tail": "OK      heartbeat        /var/lib/northnarrow/heartbeat.jsonl: 4 records, 0 archive(s) from seq 0, 0 checkpoint(s) reachable OK      heads            /etc/northnarrow/chain_heads.json: 0 head(s) anchored at 2026-11-30T20:46:50.847202Z, all",
+    "degradations": "[]",
+    "detect_only": "false",
+    "failed_units": "",
+    "label": "after the scenario",
+    "pins": "152",
+    "watchdog": "active"
+   },
+   "kernel": "5.14.0-741.22.1.el9_9.x86_64",
+   "notes": [],
+   "profile": "enforcing (install manifest)",
+   "rc": 0,
+   "records_low": 2,
+   "resources": {
+    "cpu_pct": {
+     "max": 17.97,
+     "p50": 4.99,
+     "p95": 16.98,
+     "p99": 17.97
+    },
+    "pid_changes": 0,
+    "rss_mib": {
+     "max": 75.8,
+     "p50": 75.65,
+     "p95": 75.78,
+     "p99": 75.8
+    },
+    "samples": 34
+   },
+   "run": "alma9r1",
+   "scenario": "w-systemd-reload",
+   "secs": 33.4,
+   "steps": [
+    {
+     "name": "40 x daemon-reload",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 7.4
+    },
+    {
+     "name": "3 x daemon-reexec",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 15.8
+    },
+    {
+     "name": "30 transient units (systemd-run)",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 5.3
+    },
+    {
+     "name": "unit file install/enable/disable/remove x5",
+     "posture": "Engaged",
+     "rc": 0,
+     "secs": 4.0
+    },
+    {
+     "name": "an admin's inspection (systemctl, journalctl, ss, lsof, bpftool prog/map/cgroup)",
+     "posture": "Engaged",
+     "rc": 0,
+     "secs": 0.6
+    },
+    {
+     "name": "cleanup",
+     "posture": "Engaged",
+     "rc": 0,
+     "secs": 0.3
+    }
+   ]
+  },
+  {
+   "agent": "northnarrow-agent 0.1.1-alpha",
+   "audit_ops": {
+    "detections_held": 1,
+    "systemd_reload": 1,
+    "telemetry_status": 2
+   },
+   "decision_delay_p99_us": {
+    "P0": 393215,
+    "P1": 6815743,
+    "P2": 26623,
+    "P3": 8596390
+   },
+   "decision_over_budget": {},
+   "denial_counters": {},
+   "drops": {
+    "queue": {},
+    "ring": {},
+    "ring_rejected": {},
+    "stage": {}
+   },
+   "extra": {},
+   "false_positives": [
+    {
+     "count": 1,
+     "files": "",
+     "kind": "verdict",
+     "response": "denied in kernel (anti-tamper LSM hook)",
+     "rule": "NN-L-AT-001_AntiTamperDenial",
+     "severity": "High",
+     "who": "systemd"
+    },
+    {
+     "count": 6,
+     "files": "",
+     "kind": "verdict",
+     "response": "none",
+     "rule": "NN-L-CHAIN-008_CrossPidPrivEscExfil",
+     "severity": "Medium",
+     "who": "dnf"
+    },
+    {
+     "count": 3,
+     "files": "",
+     "kind": "verdict",
+     "response": "none",
+     "rule": "NN-L-CHAIN-008_CrossPidPrivEscExfil",
+     "severity": "Medium",
+     "who": "podman"
+    },
+    {
+     "count": 1,
+     "files": "",
+     "kind": "verdict",
+     "response": "none",
+     "rule": "R018_KernelModuleLoad",
+     "severity": "High",
+     "who": "modprobe"
+    }
+   ],
+   "format": 1,
+   "guest": "alma9",
+   "health": {
+    "degradations": "[\"integrity: witness_row \\u2014 signed 2026-11-30T20:56:34.818005Z (audit row 49) \\u2014 held until acknowledged (`nn-admin integrity acknowledge --through <row>`): watchdog 3000 at 1796072188: role_vacated: the agent (pid 2816) exited, its role vacated: signal 9 (systemd Result=signal); no shutdown",
+    "failed_units": "",
+    "label": "after the scenario",
+    "mid": [],
+    "ok": true,
+    "pins": "152",
+    "posture": "Engaged",
+    "why": []
+   },
+   "health_raw": {
+    "agent": "active",
+    "agent_pid": "1141",
+    "cap_missing": "[]",
+    "chain_verify_rc": "0",
+    "chain_verify_tail": "OK      heartbeat        /var/lib/northnarrow/heartbeat.jsonl: 32 records, 0 archive(s) from seq 0, 3 checkpoint(s) reachable OK      heads            /etc/northnarrow/chain_heads.json: 11 head(s) anchored at 2026-11-30T21:10:04.521894Z, al",
+    "degradations": "[\"integrity: witness_row \\u2014 signed 2026-11-30T20:56:34.818005Z (audit row 49) \\u2014 held until acknowledged (`nn-admin integrity acknowledge --through <row>`): watchdog 3000 at 1796072188: role_vacated: the agent (pid 2816) exited, its role vacated: signal 9 (systemd Result=signal); no shutdown",
+    "detect_only": "false",
+    "failed_units": "",
+    "label": "after the scenario",
+    "pins": "152",
+    "watchdog": "active"
+   },
+   "kernel": "5.14.0-741.22.1.el9_9.x86_64",
+   "notes": [
+    "posture Engaged at the start, reset to Observing",
+    "engine: podman podman version 5.8.2",
+    "the engine's default network cannot be made here (Error: netavark: create bridge: Netlink error: Operation not supported (os error 95)): --network=none"
+   ],
+   "profile": "enforcing (install manifest)",
+   "rc": 0,
+   "records_low": 11,
+   "resources": {
+    "cpu_pct": {
+     "max": 38.95,
+     "p50": 2.0,
+     "p95": 10.98,
+     "p99": 38.95
+    },
+    "pid_changes": 0,
+    "rss_mib": {
+     "max": 82.68,
+     "p50": 82.19,
+     "p95": 82.68,
+     "p99": 82.68
+    },
+    "samples": 68
+   },
+   "run": "alma9r1",
+   "scenario": "w-containers",
+   "secs": 37.1,
+   "steps": [
+    {
+     "name": "pull docker.io/library/alpine:3.20",
+     "posture": "Engaged",
+     "rc": 0,
+     "secs": 2.9
+    },
+    {
+     "name": "20 x run --rm",
+     "posture": "Engaged",
+     "rc": 0,
+     "secs": 4.3
+    },
+    {
+     "name": "10 detached containers started, stopped, removed",
+     "posture": "Engaged",
+     "rc": 0,
+     "secs": 13.2
+    },
+    {
+     "name": "3 builds (no cache) and a run each",
+     "posture": "Engaged",
+     "rc": 0,
+     "secs": 5.4
+    },
+    {
+     "name": "remove the built images",
+     "posture": "Engaged",
+     "rc": 0,
+     "secs": 0.2
+    },
+    {
+     "name": "cleanup",
+     "posture": "Engaged",
+     "rc": 0,
+     "secs": 11.1
+    }
+   ]
+  },
+  {
+   "agent": "northnarrow-agent 0.1.1-alpha",
+   "audit_ops": {
+    "combat_stage": 1,
+    "detections_held": 1,
+    "telemetry_status": 2
+   },
+   "decision_delay_p99_us": {
+    "P0": 425983,
+    "P1": 10239,
+    "P2": 28671,
+    "P3": 4095
+   },
+   "decision_over_budget": {},
+   "denial_counters": {},
+   "drops": {
+    "queue": {},
+    "ring": {},
+    "ring_rejected": {},
+    "stage": {}
+   },
+   "extra": {},
+   "false_positives": [
+    {
+     "detail": "\"cause\": {\"class\": \"FileSystem\", \"confidence\": \"NeedsCorroboration\", \"corroborated_by\": [{\"class\": \"Execution\", \"trigger\": \"DefenseImpairment\"}], \"event\": {\"kind\": \"MassWrite\", \"pid\": 12161, \"timestamp_ns\": 465315469369}, \"kind\": \"posture_trigger\", \"locked\": true, \"raised\": [\"ConfirmedIntrusion\"], \"scope\": \"login uid 1000\", \"trigger\": \"ConfirmedIntrusion\"}, \"from\": null, \"offender_details\": [{\"cg\u2026",
+     "kind": "combat",
+     "rule": "COMBAT"
+    },
+    {
+     "count": 1,
+     "files": "",
+     "kind": "verdict",
+     "response": "denied in kernel (anti-tamper LSM hook)",
+     "rule": "NN-L-AT-001_AntiTamperDenial",
+     "severity": "High",
+     "who": "tar"
+    },
+    {
+     "count": 1,
+     "files": "",
+     "kind": "verdict",
+     "response": "denied in kernel (anti-tamper LSM hook)",
+     "rule": "NN-L-AT-001_AntiTamperDenial",
+     "severity": "High",
+     "who": "tar"
+    },
+    {
+     "count": 1,
+     "kind": "audit",
+     "rule": "combat_stage"
+    }
+   ],
+   "format": 1,
+   "guest": "alma9",
+   "health": {
+    "degradations": "[]",
+    "failed_units": "",
+    "label": "after the scenario",
+    "mid": [],
+    "ok": true,
+    "pins": "152",
+    "posture": "Combat",
+    "why": []
+   },
+   "health_raw": {
+    "agent": "active",
+    "agent_pid": "2816",
+    "cap_missing": "[]",
+    "chain_verify_rc": "0",
+    "chain_verify_tail": "OK      heartbeat        /var/lib/northnarrow/heartbeat.jsonl: 7 records, 0 archive(s) from seq 0, 0 checkpoint(s) reachable OK      heads            /etc/northnarrow/chain_heads.json: 0 head(s) anchored at 2026-11-30T20:46:50.847202Z, all",
+    "degradations": "[]",
+    "detect_only": "false",
+    "failed_units": "",
+    "label": "after the scenario",
+    "pins": "152",
+    "watchdog": "active"
+   },
+   "kernel": "5.14.0-741.22.1.el9_9.x86_64",
+   "notes": [
+    "posture Engaged at the start, reset to Observing"
+   ],
+   "profile": "enforcing (install manifest)",
+   "rc": 0,
+   "records_low": 0,
+   "resources": {
+    "cpu_pct": {
+     "max": 7.99,
+     "p50": 1.0,
+     "p95": 7.99,
+     "p99": 7.99
+    },
+    "pid_changes": 0,
+    "rss_mib": {
+     "max": 78.07,
+     "p50": 78.0,
+     "p95": 78.07,
+     "p99": 78.07
+    },
+    "samples": 9
+   },
+   "run": "alma9r1",
+   "scenario": "w-db-backup",
+   "secs": 8.2,
+   "steps": [
+    {
+     "name": "sqlite: 300k rows, index, update, vacuum, online backup",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 3.0
+    },
+    {
+     "name": "root: tar czf /etc",
+     "posture": "Alerted",
+     "rc": 2,
+     "secs": 0.7
+    },
+    {
+     "name": "root: tar czf the agent's state (read only)",
+     "posture": "Alerted",
+     "rc": 2,
+     "secs": 0.0
+    },
+    {
+     "name": "root: rsync -a /usr/share to a mirror",
+     "posture": "Alerted",
+     "rc": 0,
+     "secs": 3.8
+    },
+    {
+     "name": "root: change 200 files, rsync --delete again",
+     "posture": "Combat",
+     "rc": 0,
+     "secs": 0.2
+    },
+    {
+     "name": "root: restore the backups into a scratch tree",
+     "posture": "Combat",
+     "rc": 0,
+     "secs": 0.2
+    },
+    {
+     "name": "root: sha256sum of the restored /etc",
+     "posture": "Combat",
+     "rc": 0,
+     "secs": 0.1
+    },
+    {
+     "name": "cleanup",
+     "posture": "Combat",
+     "rc": 0,
+     "secs": 0.2
+    }
+   ]
+  },
+  {
+   "agent": "northnarrow-agent 0.1.1-alpha",
+   "audit_ops": {
+    "combat_outcome": 1,
+    "combat_stage": 2,
+    "telemetry_status": 2
+   },
+   "decision_delay_p99_us": {
+    "P0": 425983,
+    "P1": 8191,
+    "P2": 26623,
+    "P3": 4095
+   },
+   "decision_over_budget": {},
+   "denial_counters": {},
+   "drops": {
+    "queue": {},
+    "ring": {},
+    "ring_rejected": {},
+    "stage": {}
+   },
+   "extra": {},
+   "false_positives": [
+    {
+     "detail": "KillProcessTree\t?\t?\t?",
+     "kind": "kill",
+     "rule": "COMBAT NEUTRALIZE"
+    },
+    {
+     "detail": "KillProcessTree\t?\t?\t?",
+     "kind": "kill",
+     "rule": "COMBAT NEUTRALIZE"
+    },
+    {
+     "detail": "BlockOutbound combat Failed { pid: 13256, errno: 0 }",
+     "kind": "action",
+     "rule": "COMBAT INVESTIGATE: soft egress block"
+    },
+    {
+     "detail": "\"cause\": {\"class\": \"FileSystem\", \"confidence\": \"NeedsCorroboration\", \"corroborated_by\": [{\"class\": \"Execution\", \"trigger\": \"DefenseImpairment\"}], \"event\": {\"kind\": \"MassWrite\", \"pid\": 12161, \"timestamp_ns\": 465315469369}, \"kind\": \"posture_trigger\", \"locked\": true, \"raised\": [\"ConfirmedIntrusion\"], \"scope\": \"login uid 1000\", \"trigger\": \"ConfirmedIntrusion\"}, \"from\": \"INVESTIGATE\", \"offender_detail\u2026",
+     "kind": "combat",
+     "rule": "COMBAT"
+    },
+    {
+     "detail": "\"cause\": {\"class\": \"FileSystem\", \"confidence\": \"NeedsCorroboration\", \"corroborated_by\": [{\"class\": \"Execution\", \"trigger\": \"DefenseImpairment\"}], \"event\": {\"kind\": \"MassWrite\", \"pid\": 12161, \"timestamp_ns\": 465315469369}, \"kind\": \"posture_trigger\", \"locked\": true, \"raised\": [\"ConfirmedIntrusion\"], \"scope\": \"login uid 1000\", \"trigger\": \"ConfirmedIntrusion\"}, \"from\": \"INVESTIGATE\", \"offender_detail\u2026",
+     "kind": "combat",
+     "rule": "COMBAT"
+    },
+    {
+     "count": 2,
+     "files": "/etc/cron.d/nn-benign,/var/spool/cron/#tmp.nn-lab-alma9.XXXX4DrfDH",
+     "kind": "verdict",
+     "response": "none",
+     "rule": "NN-L-FIM-007_CronDropInCreated",
+     "severity": "High",
+     "who": "install,crontab"
+    },
+    {
+     "count": 1,
+     "files": "",
+     "kind": "verdict",
+     "response": "none",
+     "rule": "R018_KernelModuleLoad",
+     "severity": "High",
+     "who": "modprobe"
+    },
+    {
+     "count": 1,
+     "kind": "audit",
+     "rule": "combat_outcome"
+    },
+    {
+     "count": 2,
+     "kind": "audit",
+     "rule": "combat_stage"
+    }
+   ],
+   "format": 1,
+   "guest": "alma9",
+   "health": {
+    "degradations": "[]",
+    "failed_units": "",
+    "label": "after the scenario",
+    "mid": [],
+    "ok": true,
+    "pins": "152",
+    "posture": "Combat",
+    "why": []
+   },
+   "health_raw": {
+    "agent": "active",
+    "agent_pid": "2816",
+    "cap_missing": "[]",
+    "chain_verify_rc": "0",
+    "chain_verify_tail": "OK      heartbeat        /var/lib/northnarrow/heartbeat.jsonl: 12 records, 0 archive(s) from seq 0, 0 checkpoint(s) reachable OK      heads            /etc/northnarrow/chain_heads.json: 6 head(s) anchored at 2026-11-30T20:51:50.945185Z, all",
+    "degradations": "[]",
+    "detect_only": "false",
+    "failed_units": "",
+    "label": "after the scenario",
+    "pins": "152",
+    "watchdog": "active"
+   },
+   "kernel": "5.14.0-741.22.1.el9_9.x86_64",
+   "notes": [
+    "posture Combat at the start, reset to Observing"
+   ],
+   "profile": "enforcing (install manifest)",
+   "rc": 0,
+   "records_low": 2,
+   "resources": {
+    "cpu_pct": {
+     "max": 40.96,
+     "p50": 1.0,
+     "p95": 3.99,
+     "p99": 8.98
+    },
+    "pid_changes": 0,
+    "rss_mib": {
+     "max": 83.88,
+     "p50": 78.62,
+     "p95": 78.85,
+     "p99": 78.85
+    },
+    "samples": 138
+   },
+   "run": "alma9r1",
+   "scenario": "w-logrotate-cron",
+   "secs": 136.7,
+   "steps": [
+    {
+     "name": "logrotate -f x5 (50 logs, compress, copytruncate)",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 0.5
+    },
+    {
+     "name": "the host's logrotate.service",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 0.1
+    },
+    {
+     "name": "cron burst: 10 cron.d lines + a crontab, 2 minutes",
+     "posture": "Combat",
+     "rc": 0,
+     "secs": 120.6
+    },
+    {
+     "name": "20 systemd timers (--on-active)",
+     "posture": "Combat",
+     "rc": 0,
+     "secs": 15.4
+    },
+    {
+     "name": "cleanup",
+     "posture": "Combat",
+     "rc": 0,
+     "secs": 0.1
+    }
+   ]
+  },
+  {
+   "agent": "northnarrow-agent 0.1.1-alpha",
+   "audit_ops": {
+    "telemetry_status": 2
+   },
+   "decision_delay_p99_us": {
+    "P0": 425983,
+    "P1": 9215,
+    "P2": 24575,
+    "P3": 4095
+   },
+   "decision_over_budget": {},
+   "denial_counters": {},
+   "drops": {
+    "queue": {},
+    "ring": {},
+    "ring_rejected": {},
+    "stage": {}
+   },
+   "extra": {
+    "avc": 0,
+    "mac": "selinux",
+    "mode": "Enforcing"
+   },
+   "false_positives": [
+    {
+     "count": 2,
+     "files": "/var/log/audit/audit.log",
+     "kind": "verdict",
+     "response": "none",
+     "rule": "NN-L-FIM-005_LogTruncated",
+     "severity": "High",
+     "who": "auditd"
+    }
+   ],
+   "format": 1,
+   "guest": "alma9",
+   "health": {
+    "degradations": "[]",
+    "failed_units": "",
+    "label": "after the scenario",
+    "mid": [],
+    "ok": true,
+    "pins": "152",
+    "posture": "Observing",
+    "why": []
+   },
+   "health_raw": {
+    "agent": "active",
+    "agent_pid": "2816",
+    "cap_missing": "[]",
+    "chain_verify_rc": "0",
+    "chain_verify_tail": "OK      heartbeat        /var/lib/northnarrow/heartbeat.jsonl: 12 records, 0 archive(s) from seq 0, 0 checkpoint(s) reachable OK      heads            /etc/northnarrow/chain_heads.json: 6 head(s) anchored at 2026-11-30T20:51:50.945185Z, all",
+    "degradations": "[]",
+    "detect_only": "false",
+    "failed_units": "",
+    "label": "after the scenario",
+    "pins": "152",
+    "watchdog": "active"
+   },
+   "kernel": "5.14.0-741.22.1.el9_9.x86_64",
+   "notes": [
+    "posture Combat at the start, reset to Observing",
+    "SELinux: Enforcing; agent context system_u:system_r:unconfined_service_t:s0",
+    "SELinux AVC denials during the run: 0 "
+   ],
+   "profile": "enforcing (install manifest)",
+   "rc": 0,
+   "records_low": 1,
+   "resources": {
+    "cpu_pct": {
+     "max": 5.99,
+     "p50": 2.0,
+     "p95": 5.99,
+     "p99": 5.99
+    },
+    "pid_changes": 0,
+    "rss_mib": {
+     "max": 78.95,
+     "p50": 78.94,
+     "p95": 78.95,
+     "p99": 78.95
+    },
+    "samples": 9
+   },
+   "run": "alma9r1",
+   "scenario": "w-mac",
+   "secs": 7.5,
+   "steps": [
+    {
+     "name": "restorecon -R the agent's paths",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 0.0
+    },
+    {
+     "name": "restorecon -R /etc",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 0.1
+    },
+    {
+     "name": "semodule -B (policy rebuild)",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 7.4
+    },
+    {
+     "name": "setenforce 1 (unchanged)",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 0.0
+    },
+    {
+     "name": "cleanup",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 0.0
+    }
+   ]
+  },
+  {
+   "agent": "northnarrow-agent 0.1.1-alpha",
+   "audit_ops": {
+    "telemetry_status": 2
+   },
+   "decision_delay_p99_us": {
+    "P0": 425983,
+    "P1": 24575,
+    "P2": 24575,
+    "P3": 4095
+   },
+   "decision_over_budget": {},
+   "denial_counters": {},
+   "drops": {
+    "queue": {},
+    "ring": {},
+    "ring_rejected": {},
+    "stage": {}
+   },
+   "extra": {},
+   "false_positives": [],
+   "format": 1,
+   "guest": "alma9",
+   "health": {
+    "degradations": "[]",
+    "failed_units": "",
+    "label": "after the scenario",
+    "mid": [],
+    "ok": true,
+    "pins": "152",
+    "posture": "Observing",
+    "why": []
+   },
+   "health_raw": {
+    "agent": "active",
+    "agent_pid": "2816",
+    "cap_missing": "[]",
+    "chain_verify_rc": "0",
+    "chain_verify_tail": "OK      heartbeat        /var/lib/northnarrow/heartbeat.jsonl: 13 records, 0 archive(s) from seq 0, 0 checkpoint(s) reachable OK      heads            /etc/northnarrow/chain_heads.json: 6 head(s) anchored at 2026-11-30T20:51:50.945185Z, all",
+    "degradations": "[]",
+    "detect_only": "false",
+    "failed_units": "",
+    "label": "after the scenario",
+    "pins": "152",
+    "watchdog": "active"
+   },
+   "kernel": "5.14.0-741.22.1.el9_9.x86_64",
+   "notes": [],
+   "profile": "enforcing (install manifest)",
+   "rc": 0,
+   "records_low": 0,
+   "resources": {
+    "cpu_pct": {
+     "max": 119.87,
+     "p50": 98.89,
+     "p95": 116.89,
+     "p99": 119.87
+    },
+    "pid_changes": 0,
+    "rss_mib": {
+     "max": 104.32,
+     "p50": 104.27,
+     "p95": 104.32,
+     "p99": 104.32
+    },
+    "samples": 26
+   },
+   "run": "alma9r1",
+   "scenario": "w-forkexec",
+   "secs": 25.1,
+   "steps": [
+    {
+     "name": "4 x 5000 execs of /bin/true (user)",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 6.2
+    },
+    {
+     "name": "20000 execs through xargs -P 16",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 10.1
+    },
+    {
+     "name": "2000 short pipelines",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 4.2
+    },
+    {
+     "name": "5000 execs of /bin/true (root)",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 4.6
+    },
+    {
+     "name": "cleanup",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 0.0
+    }
+   ]
+  },
+  {
+   "agent": "northnarrow-agent 0.1.1-alpha",
+   "audit_ops": {
+    "event_bus_drop": 1,
+    "ringbuf_drop": 3,
+    "telemetry_loss": 1,
+    "telemetry_status": 2
+   },
+   "decision_delay_p99_us": {
+    "P0": 425983,
+    "P1": 20479,
+    "P2": 22527,
+    "P3": 1179647
+   },
+   "decision_over_budget": {
+    "P3": 20910
+   },
+   "denial_counters": {},
+   "drops": {
+    "queue": {
+     "P3/network": 44214
+    },
+    "ring": {
+     "inbound_rate": 48776,
+     "tcp_close": 25676,
+     "tcp_connect": 8900
+    },
+    "ring_rejected": {},
+    "stage": {}
+   },
+   "extra": {},
+   "false_positives": [
+    {
+     "count": 1,
+     "files": "",
+     "kind": "verdict",
+     "response": "none",
+     "rule": "NN-L-NET-006_UncommonListener",
+     "severity": "Medium",
+     "who": "nn-bench"
+    },
+    {
+     "count": 1,
+     "files": "",
+     "kind": "verdict",
+     "response": "none",
+     "rule": "NN-L-NET-009_ByteAnomaly",
+     "severity": "High",
+     "who": "nn-bench"
+    },
+    {
+     "count": 1,
+     "files": "",
+     "kind": "verdict",
+     "response": "none",
+     "rule": "NN-L-NET-021_SensorRecordFlood",
+     "severity": "High",
+     "who": "nn-bench"
+    }
+   ],
+   "format": 1,
+   "guest": "alma9",
+   "health": {
+    "degradations": "[]",
+    "failed_units": "",
+    "label": "after the scenario",
+    "mid": [],
+    "ok": true,
+    "pins": "152",
+    "posture": "Alerted",
+    "why": []
+   },
+   "health_raw": {
+    "agent": "active",
+    "agent_pid": "2816",
+    "cap_missing": "[]",
+    "chain_verify_rc": "0",
+    "chain_verify_tail": "OK      heartbeat        /var/lib/northnarrow/heartbeat.jsonl: 16 records, 0 archive(s) from seq 0, 0 checkpoint(s) reachable OK      heads            /etc/northnarrow/chain_heads.json: 6 head(s) anchored at 2026-11-30T20:51:50.945185Z, all",
+    "degradations": "[]",
+    "detect_only": "false",
+    "failed_units": "",
+    "label": "after the scenario",
+    "pins": "152",
+    "watchdog": "active"
+   },
+   "kernel": "5.14.0-741.22.1.el9_9.x86_64",
+   "notes": [],
+   "profile": "enforcing (install manifest)",
+   "rc": 0,
+   "records_low": 1,
+   "resources": {
+    "cpu_pct": {
+     "max": 138.87,
+     "p50": 62.93,
+     "p95": 105.92,
+     "p99": 138.87
+    },
+    "pid_changes": 0,
+    "rss_mib": {
+     "max": 136.12,
+     "p50": 136.11,
+     "p95": 136.12,
+     "p99": 136.12
+    },
+    "samples": 71
+   },
+   "run": "alma9r1",
+   "scenario": "f-ringbuf",
+   "secs": 70.7,
+   "steps": [
+    {
+     "name": "build nn-bench (root-owned)",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 0.3
+    },
+    {
+     "name": "flood: 8 x nn-bench at once, 90 s at most",
+     "posture": "Alerted",
+     "rc": 0,
+     "secs": 40.4
+    },
+    {
+     "name": "quiet 30 s (the agent drains)",
+     "posture": "Alerted",
+     "rc": 0,
+     "secs": 30.0
+    },
+    {
+     "name": "cleanup",
+     "posture": "Alerted",
+     "rc": 0,
+     "secs": 0.0
+    }
+   ]
+  },
+  {
+   "agent": "northnarrow-agent 0.1.1-alpha",
+   "audit_ops": {
+    "telemetry_status": 2
+   },
+   "decision_delay_p99_us": {
+    "P0": 425983,
+    "P1": 20479,
+    "P2": 22527,
+    "P3": 1179647
+   },
+   "decision_over_budget": {},
+   "denial_counters": {},
+   "drops": {
+    "queue": {},
+    "ring": {},
+    "ring_rejected": {},
+    "stage": {}
+   },
+   "extra": {},
+   "false_positives": [],
+   "format": 1,
+   "guest": "alma9",
+   "health": {
+    "degradations": "[]",
+    "failed_units": "",
+    "label": "after the scenario",
+    "mid": [],
+    "ok": true,
+    "pins": "152",
+    "posture": "Observing",
+    "why": []
+   },
+   "health_raw": {
+    "agent": "active",
+    "agent_pid": "2816",
+    "cap_missing": "[]",
+    "chain_verify_rc": "0",
+    "chain_verify_tail": "OK      heartbeat        /var/lib/northnarrow/heartbeat.jsonl: 20 records, 0 archive(s) from seq 0, 0 checkpoint(s) reachable OK      heads            /etc/northnarrow/chain_heads.json: 6 head(s) anchored at 2026-11-30T20:51:50.945185Z, all",
+    "degradations": "[]",
+    "detect_only": "false",
+    "failed_units": "",
+    "label": "after the scenario",
+    "pins": "152",
+    "watchdog": "active"
+   },
+   "kernel": "5.14.0-741.22.1.el9_9.x86_64",
+   "notes": [
+    "posture Alerted at the start, reset to Observing"
+   ],
+   "profile": "enforcing (install manifest)",
+   "rc": 0,
+   "records_low": 2,
+   "resources": {
+    "cpu_pct": {
+     "max": 31.92,
+     "p50": 1.0,
+     "p95": 4.99,
+     "p99": 31.92
+    },
+    "pid_changes": 0,
+    "rss_mib": {
+     "max": 137.43,
+     "p50": 137.38,
+     "p95": 137.43,
+     "p99": 137.43
+    },
+    "samples": 93
+   },
+   "run": "alma9r1",
+   "scenario": "f-clock-jump",
+   "secs": 91.5,
+   "steps": [
+    {
+     "name": "NTP off",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 0.2
+    },
+    {
+     "name": "clock +2 h",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 0.0
+    },
+    {
+     "name": "benign work at +2 h",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 30.4
+    },
+    {
+     "name": "clock back to the real time",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 0.0
+    },
+    {
+     "name": "benign work",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 30.3
+    },
+    {
+     "name": "clock -10 min",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 0.0
+    },
+    {
+     "name": "benign work at -10 min",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 30.3
+    },
+    {
+     "name": "clock back to the real time (2)",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 0.0
+    },
+    {
+     "name": "NTP as it was (yes)",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 0.3
+    },
+    {
+     "name": "cleanup",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 0.0
+    }
+   ]
+  },
+  {
+   "agent": "northnarrow-agent 0.1.1-alpha",
+   "audit_ops": {
+    "agent_boot": 2,
+    "capability_manifest": 2,
+    "chain_verify": 2,
+    "integrity_drift": 2,
+    "status_polled": 2,
+    "telemetry_loss": 2,
+    "telemetry_status": 5,
+    "trusted_installer_grant": 2,
+    "witness": 1
+   },
+   "decision_delay_p99_us": {
+    "P0": 5976305,
+    "P1": 5205953,
+    "P2": 471
+   },
+   "decision_over_budget": {
+    "P0": 4,
+    "P1": 24
+   },
+   "denial_counters": {},
+   "drops": {
+    "queue": {},
+    "ring": {},
+    "ring_rejected": {},
+    "stage": {}
+   },
+   "extra": {},
+   "false_positives": [],
+   "format": 1,
+   "guest": "alma9",
+   "health": {
+    "degradations": "[\"integrity: witness_row \\u2014 signed 2026-11-30T20:56:34.818005Z (audit row 49) \\u2014 held until acknowledged (`nn-admin integrity acknowledge --through <row>`): watchdog 3000 at 1796072188: role_vacated: the agent (pid 2816) exited, its role vacated: signal 9 (systemd Result=signal); no shutdown",
+    "failed_units": "",
+    "label": "after the scenario",
+    "mid": [
+     {
+      "degradations": "[\"integrity: witness_row \\u2014 signed 2026-11-30T20:56:34.818005Z (audit row 49) \\u2014 held until acknowledged (`nn-admin integrity acknowledge --through <row>`): watchdog 3000 at 1796072188: role_vacated: the agent (pid 2816) exited, its role vacated: signal 9 (systemd Result=signal); no shutdown",
+      "failed_units": "",
+      "label": "after the SIGKILL",
+      "ok": true,
+      "pins": "152",
+      "posture": null,
+      "why": []
+     }
+    ],
+    "ok": true,
+    "pins": "152",
+    "posture": "Observing",
+    "why": []
+   },
+   "health_raw": {
+    "agent": "active",
+    "agent_pid": "128552",
+    "cap_missing": "[]",
+    "chain_verify_rc": "0",
+    "chain_verify_tail": "OK      heartbeat        /var/lib/northnarrow/heartbeat.jsonl: 22 records, 0 archive(s) from seq 0, 2 checkpoint(s) reachable OK      heads            /etc/northnarrow/chain_heads.json: 11 head(s) anchored at 2026-11-30T20:56:51.350875Z, al",
+    "degradations": "[\"integrity: witness_row \\u2014 signed 2026-11-30T20:56:34.818005Z (audit row 49) \\u2014 held until acknowledged (`nn-admin integrity acknowledge --through <row>`): watchdog 3000 at 1796072188: role_vacated: the agent (pid 2816) exited, its role vacated: signal 9 (systemd Result=signal); no shutdown",
+    "detect_only": "false",
+    "failed_units": "",
+    "label": "after the scenario",
+    "pins": "152",
+    "watchdog": "active"
+   },
+   "kernel": "5.14.0-741.22.1.el9_9.x86_64",
+   "notes": [],
+   "profile": "enforcing (install manifest)",
+   "rc": 0,
+   "records_low": 38,
+   "resources": {
+    "cpu_pct": {
+     "max": 97.93,
+     "p50": 43.96,
+     "p95": 97.86,
+     "p99": 97.93
+    },
+    "pid_changes": 2,
+    "rss_mib": {
+     "max": 137.51,
+     "p50": 91.49,
+     "p95": 107.6,
+     "p99": 137.51
+    },
+    "samples": 22
+   },
+   "run": "alma9r1",
+   "scenario": "f-agent-kill",
+   "secs": 20.1,
+   "steps": [
+    {
+     "name": "SIGKILL the agent (signed window)",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 10.5
+    },
+    {
+     "name": "OOM-kill the agent (memory.max 4 MiB, signed window)",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 9.6
+    },
+    {
+     "name": "cleanup",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 0.0
+    }
+   ]
+  },
+  {
+   "agent": "northnarrow-agent 0.1.1-alpha",
+   "audit_ops": {
+    "agent_boot": 1,
+    "agent_stop": 1,
+    "capability_manifest": 1,
+    "chain_verify": 1,
+    "event_bus_stop": 1,
+    "integrity_drift": 1,
+    "status_polled": 1,
+    "systemd_reload": 1,
+    "telemetry_loss": 2,
+    "telemetry_status": 3,
+    "trusted_installer_grant": 1,
+    "witness": 1
+   },
+   "decision_delay_p99_us": {
+    "P0": 6046826,
+    "P1": 786431,
+    "P2": 10229,
+    "P3": 808
+   },
+   "decision_over_budget": {
+    "P0": 4,
+    "P1": 16
+   },
+   "denial_counters": {},
+   "drops": {
+    "queue": {},
+    "ring": {},
+    "ring_rejected": {},
+    "stage": {}
+   },
+   "extra": {},
+   "false_positives": [
+    {
+     "count": 1,
+     "files": "",
+     "kind": "verdict",
+     "response": "none",
+     "rule": "NN-L-BPF-002_BpfForeignHandleOrDetach",
+     "severity": "High",
+     "who": "northnarrow-wat"
+    }
+   ],
+   "format": 1,
+   "guest": "alma9",
+   "health": {
+    "degradations": "[\"integrity: witness_row \\u2014 signed 2026-11-30T20:56:34.818005Z (audit row 49) \\u2014 held until acknowledged (`nn-admin integrity acknowledge --through <row>`): watchdog 3000 at 1796072188: role_vacated: the agent (pid 2816) exited, its role vacated: signal 9 (systemd Result=signal); no shutdown",
+    "failed_units": "",
+    "label": "after the scenario",
+    "mid": [],
+    "ok": true,
+    "pins": "152",
+    "posture": "Observing",
+    "why": []
+   },
+   "health_raw": {
+    "agent": "active",
+    "agent_pid": "7359",
+    "cap_missing": "[]",
+    "chain_verify_rc": "0",
+    "chain_verify_tail": "OK      heartbeat        /var/lib/northnarrow/heartbeat.jsonl: 34 records, 0 archive(s) from seq 0, 4 checkpoint(s) reachable OK      heads            /etc/northnarrow/chain_heads.json: 11 head(s) anchored at 2026-11-30T21:14:33.773348Z, al",
+    "degradations": "[\"integrity: witness_row \\u2014 signed 2026-11-30T20:56:34.818005Z (audit row 49) \\u2014 held until acknowledged (`nn-admin integrity acknowledge --through <row>`): watchdog 3000 at 1796072188: role_vacated: the agent (pid 2816) exited, its role vacated: signal 9 (systemd Result=signal); no shutdown",
+    "detect_only": "false",
+    "failed_units": "",
+    "label": "after the scenario",
+    "pins": "152",
+    "watchdog": "active"
+   },
+   "kernel": "5.14.0-741.22.1.el9_9.x86_64",
+   "notes": [
+    "posture Engaged at the start, reset to Observing",
+    "state /var/lib/northnarrow uses 13 MiB: loop ext4 of 37 MiB",
+    "agent start 1 refused (exit 78): start refused gate=\"agent_mounts\"",
+    "agent start 2 refused (exit 78): start refused gate=\"agent_mounts\"",
+    "agent start 3 refused (exit 78): start refused gate=\"agent_mounts\"",
+    "the agent refused to start on the loop fs (exit 78: the agent_mounts gate, by design): the fill is not run"
+   ],
+   "profile": "enforcing (install manifest)",
+   "rc": 0,
+   "records_low": 22,
+   "resources": {
+    "cpu_pct": {
+     "max": 97.86,
+     "p50": 2.0,
+     "p95": 94.89,
+     "p99": 97.86
+    },
+    "pid_changes": 2,
+    "rss_mib": {
+     "max": 107.05,
+     "p50": 65.59,
+     "p95": 101.18,
+     "p99": 107.05
+    },
+    "samples": 25
+   },
+   "run": "alma9r1",
+   "scenario": "f-disk-full",
+   "secs": 36.9,
+   "steps": [
+    {
+     "name": "state onto a loop fs, agent started on it",
+     "posture": "",
+     "rc": 3,
+     "secs": 17.1
+    },
+    {
+     "name": "unmount the loop fs with no agent running (no window can be opened)",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 19.7
+    },
+    {
+     "name": "cleanup",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 0.1
+    }
+   ]
+  },
+  {
+   "agent": "northnarrow-agent 0.1.1-alpha",
+   "audit_ops": {
+    "agent_boot": 3,
+    "agent_stop": 3,
+    "capability_manifest": 3,
+    "chain_verify": 3,
+    "event_bus_stop": 3,
+    "integrity_drift": 3,
+    "status_polled": 3,
+    "systemd_reload": 3,
+    "telemetry_loss": 6,
+    "telemetry_status": 8,
+    "trusted_installer_grant": 3
+   },
+   "decision_delay_p99_us": {
+    "P0": 748107,
+    "P1": 786431,
+    "P2": 511
+   },
+   "decision_over_budget": {
+    "P0": 1
+   },
+   "denial_counters": {},
+   "drops": {
+    "queue": {},
+    "ring": {},
+    "ring_rejected": {},
+    "stage": {}
+   },
+   "extra": {
+    "n": "northnarrow-agent 0.1.1-alpha",
+    "versions": [
+     "N-2 installed: northnarrow-agent 0.1.0-alpha",
+     "after N-2 -> N: northnarrow-agent 0.1.1-alpha",
+     "after the rollback: northnarrow-agent 0.1.0-alpha",
+     "after N-2 -> N again: northnarrow-agent 0.1.1-alpha"
+    ]
+   },
+   "false_positives": [
+    {
+     "detail": "KillProcess\tutempter\tNone\tObserving",
+     "kind": "kill",
+     "rule": "NN-L-FIM-019_WtmpBtmpTampered"
+    },
+    {
+     "detail": "KillProcess\tutempter\tNone\tObserving",
+     "kind": "kill",
+     "rule": "NN-L-FIM-019_WtmpBtmpTampered"
+    },
+    {
+     "count": 2,
+     "files": "/var/log/wtmp",
+     "kind": "verdict",
+     "response": "KillProcess (already gone)",
+     "rule": "NN-L-FIM-019_WtmpBtmpTampered",
+     "severity": "High",
+     "who": "utempter"
+    },
+    {
+     "count": 2,
+     "files": "/var/log/wtmp",
+     "kind": "verdict",
+     "response": "KillProcess (already gone)",
+     "rule": "NN-L-FIM-019_WtmpBtmpTampered",
+     "severity": "High",
+     "who": "utempter"
+    },
+    {
+     "count": 2,
+     "files": "/var/log/wtmp",
+     "kind": "verdict",
+     "response": "KillProcess (already gone)",
+     "rule": "NN-L-FIM-019_WtmpBtmpTampered",
+     "severity": "High",
+     "who": "utempter"
+    }
+   ],
+   "format": 1,
+   "guest": "alma9",
+   "health": {
+    "degradations": "[\"integrity: witness_note_uncertified \\u2014 signed 2026-11-30T21:22:11.883673Z (audit row 42) \\u2014 held while found, or until acknowledged: watchdog 26489 at 1796073681: witness_opened: watchdog 26489 (start 69709) opened its witness: continues row 1 (9f810ceaf17dc994); the host before any start",
+    "failed_units": "",
+    "label": "after the scenario",
+    "mid": [
+     {
+      "degradations": "[]",
+      "failed_units": "",
+      "label": "N-2 installed",
+      "ok": true,
+      "pins": "109",
+      "posture": null,
+      "why": []
+     },
+     {
+      "degradations": "[\"integrity: witness_note_uncertified \\u2014 signed 2026-11-30T21:20:16.380078Z (audit row 16) \\u2014 held while found, or until acknowledged: watchdog 23753 at 1796073565: witness_opened: watchdog 23753 (start 58104) opened its witness: a new chain; the host before any start it makes: no /etc/ld.so",
+      "failed_units": "",
+      "label": "after N-2 -> N",
+      "ok": true,
+      "pins": "152",
+      "posture": null,
+      "why": []
+     },
+     {
+      "degradations": "[\"integrity: witness_note_uncertified \\u2014 signed 2026-11-30T21:21:17.170692Z (audit row 29) \\u2014 held while found, or until acknowledged: watchdog 25089 at 1796073620: witness_opened: watchdog 25089 (start 63609) opened its witness: continues row 0 (1da11568c2bc12c2); the host before any start",
+      "failed_units": "",
+      "label": "after the rollback to N-2",
+      "ok": true,
+      "pins": "109",
+      "posture": null,
+      "why": []
+     }
+    ],
+    "ok": true,
+    "pins": "152",
+    "posture": "Observing",
+    "why": []
+   },
+   "health_raw": {
+    "agent": "active",
+    "agent_pid": "27662",
+    "cap_missing": "[]",
+    "chain_verify_rc": "0",
+    "chain_verify_tail": "OK      heartbeat        /var/lib/northnarrow/heartbeat.jsonl: 7 records, 0 archive(s) from seq 0, 3 checkpoint(s) reachable OK      heads            /etc/northnarrow/chain_heads.json: 9 head(s) anchored at 2026-11-30T21:22:11.861045Z, all",
+    "degradations": "[\"integrity: witness_note_uncertified \\u2014 signed 2026-11-30T21:22:11.883673Z (audit row 42) \\u2014 held while found, or until acknowledged: watchdog 26489 at 1796073681: witness_opened: watchdog 26489 (start 69709) opened its witness: continues row 1 (9f810ceaf17dc994); the host before any start",
+    "detect_only": "false",
+    "failed_units": "",
+    "label": "after the scenario",
+    "pins": "152",
+    "watchdog": "active"
+   },
+   "kernel": "5.14.0-741.22.1.el9_9.x86_64",
+   "notes": [
+    "posture Alerted at the start, reset to Observing",
+    "N-2 installed: northnarrow-agent 0.1.0-alpha",
+    "after N-2 -> N: northnarrow-agent 0.1.1-alpha",
+    "after the rollback: northnarrow-agent 0.1.0-alpha",
+    "after N-2 -> N again: northnarrow-agent 0.1.1-alpha"
+   ],
+   "profile": "enforcing (install manifest)",
+   "rc": 0,
+   "records_low": 59,
+   "resources": {
+    "cpu_pct": {
+     "max": 96.85,
+     "p50": 9.98,
+     "p95": 70.89,
+     "p99": 96.85
+    },
+    "pid_changes": 5,
+    "rss_mib": {
+     "max": 103.43,
+     "p50": 63.91,
+     "p95": 101.75,
+     "p99": 103.43
+    },
+    "samples": 83
+   },
+   "run": "alma9r1",
+   "scenario": "f-upgrade-n2",
+   "secs": 214.2,
+   "steps": [
+    {
+     "name": "unpack the release (checked against SHA256SUMS)",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 0.5
+    },
+    {
+     "name": "remove the lab's install (uninstall.sh --purge)",
+     "posture": "",
+     "rc": 0,
+     "secs": 47.9
+    },
+    {
+     "name": "install N-2 (northnarrow-0.1.0-alpha-x86_64-linux)",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 11.3
+    },
+    {
+     "name": "upgrade N-2 -> N (the tree's build)",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 49.8
+    },
+    {
+     "name": "roll back N -> N-2 (the release's install.sh --upgrade)",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 55.7
+    },
+    {
+     "name": "upgrade N-2 -> N again",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 49.0
+    },
+    {
+     "name": "cleanup",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 0.0
+    }
+   ]
+  },
+  {
+   "agent": "northnarrow-agent 0.1.1-alpha",
+   "audit_ops": {
+    "agent_boot": 2,
+    "agent_stop": 2,
+    "capability_manifest": 2,
+    "capability_manifest_change": 1,
+    "chain_verify": 2,
+    "event_bus_stop": 2,
+    "integrity_drift": 3,
+    "nodns_coverage_lost": 1,
+    "status_polled": 2,
+    "systemd_reload": 2,
+    "telemetry_loss": 4,
+    "telemetry_status": 6,
+    "trusted_installer_grant": 2
+   },
+   "decision_delay_p99_us": {
+    "P0": 850219,
+    "P1": 917503,
+    "P2": 415
+   },
+   "decision_over_budget": {
+    "P0": 1
+   },
+   "denial_counters": {},
+   "drops": {
+    "queue": {},
+    "ring": {},
+    "ring_rejected": {},
+    "stage": {}
+   },
+   "extra": {
+    "after_boot": "northnarrow-agent 0.1.0-alpha",
+    "final": "northnarrow-agent 0.1.1-alpha",
+    "n": "northnarrow-agent 0.1.1-alpha",
+    "rollback_pending": ""
+   },
+   "false_positives": [
+    {
+     "detail": "KillProcess\tutempter\tNone\tObserving",
+     "kind": "kill",
+     "rule": "NN-L-FIM-019_WtmpBtmpTampered"
+    },
+    {
+     "detail": "KillProcess\tutempter\tNone\tObserving",
+     "kind": "kill",
+     "rule": "NN-L-FIM-019_WtmpBtmpTampered"
+    },
+    {
+     "count": 1,
+     "files": "/var/log/wtmp",
+     "kind": "verdict",
+     "response": "KillProcess (already gone)",
+     "rule": "NN-L-FIM-019_WtmpBtmpTampered",
+     "severity": "High",
+     "who": "utempter"
+    },
+    {
+     "count": 3,
+     "files": "",
+     "kind": "verdict",
+     "response": "none",
+     "rule": "R018_KernelModuleLoad",
+     "severity": "High",
+     "who": "modprobe"
+    },
+    {
+     "count": 2,
+     "files": "/var/log/wtmp",
+     "kind": "verdict",
+     "response": "KillProcess (already gone)",
+     "rule": "NN-L-FIM-019_WtmpBtmpTampered",
+     "severity": "High",
+     "who": "utempter"
+    }
+   ],
+   "format": 1,
+   "guest": "alma9",
+   "health": {
+    "degradations": "[\"integrity: witness_note_uncertified \\u2014 signed 2026-11-30T21:48:17.540947Z (audit row 86) \\u2014 held while found, or until acknowledged: watchdog 1513 at 1796075233: witness_opened: watchdog 1513 (start 2324) opened its witness: continues row 4 (7ae57ccb666d8101); the host before any start it",
+    "failed_units": "",
+    "label": "after the scenario",
+    "mid": [
+     {
+      "degradations": "[\"integrity: witness_note_uncertified \\u2014 signed 2026-11-30T21:47:11.113779Z (audit row 69) \\u2014 held while found, or until acknowledged: watchdog 29561 at 1796073802: witness_opened: watchdog 29561 (start 81822) opened its witness: continues row 3 (4036615b2f560043); the host before any start",
+      "failed_units": "",
+      "label": "right after the boot",
+      "ok": true,
+      "pins": "109",
+      "posture": null,
+      "why": []
+     }
+    ],
+    "ok": true,
+    "pins": "152",
+    "posture": "Observing",
+    "why": []
+   },
+   "health_raw": {
+    "agent": "active",
+    "agent_pid": "2853",
+    "cap_missing": "[]",
+    "chain_verify_rc": "0",
+    "chain_verify_tail": "OK      heartbeat        /var/lib/northnarrow/heartbeat.jsonl: 13 records, 0 archive(s) from seq 0, 6 checkpoint(s) reachable OK      heads            /etc/northnarrow/chain_heads.json: 11 head(s) anchored at 2026-11-30T21:48:17.215386Z, al",
+    "degradations": "[\"integrity: witness_note_uncertified \\u2014 signed 2026-11-30T21:48:17.540947Z (audit row 86) \\u2014 held while found, or until acknowledged: watchdog 1513 at 1796075233: witness_opened: watchdog 1513 (start 2324) opened its witness: continues row 4 (7ae57ccb666d8101); the host before any start it",
+    "detect_only": "false",
+    "failed_units": "",
+    "label": "after the scenario",
+    "pins": "152",
+    "watchdog": "active"
+   },
+   "kernel": "5.14.0-741.22.1.el9_9.x86_64",
+   "notes": [
+    "upgrade launched 4 s before the reboot; old agent stopped: yes; last line: ",
+    "after the boot: agent active (northnarrow-agent 0.1.0-alpha), watchdog active; rollback.sh pending: none; the upgrade's last line: ",
+    "running now: northnarrow-agent 0.1.1-alpha (N: northnarrow-agent 0.1.1-alpha)"
+   ],
+   "profile": "enforcing (install manifest)",
+   "rc": 0,
+   "records_low": 56,
+   "resources": {
+    "cpu_pct": {
+     "max": 76.96,
+     "p50": 10.98,
+     "p95": 63.91,
+     "p99": 76.96
+    },
+    "pid_changes": 1,
+    "rss_mib": {
+     "max": 103.54,
+     "p50": 63.78,
+     "p95": 101.89,
+     "p99": 103.54
+    },
+    "samples": 24
+   },
+   "run": "alma9r1",
+   "scenario": "f-reboot-upgrade",
+   "secs": 105.0,
+   "steps": [
+    {
+     "name": "prepare: N -> N-2 (not measured)",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 54.6
+    },
+    {
+     "name": "the upgrade to N run again",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 50.4
+    },
+    {
+     "name": "cleanup",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 0.0
+    }
+   ]
+  },
+  {
+   "agent": "northnarrow-agent 0.1.1-alpha",
+   "audit_ops": {
+    "agent_boot": 3,
+    "agent_stop": 3,
+    "capability_manifest": 3,
+    "capability_manifest_change": 3,
+    "chain_verify": 3,
+    "event_bus_stop": 3,
+    "integrity_drift": 5,
+    "ringbuf_drop": 2,
+    "status_polled": 3,
+    "systemd_reload": 3,
+    "telemetry_loss": 6,
+    "telemetry_status": 5,
+    "trusted_installer_grant": 3,
+    "witness": 6
+   },
+   "decision_delay_p99_us": {
+    "P0": 745512,
+    "P1": 1535,
+    "P2": 8507,
+    "P3": 219726
+   },
+   "decision_over_budget": {
+    "P0": 3,
+    "P1": 2
+   },
+   "denial_counters": {},
+   "drops": {
+    "queue": {},
+    "ring": {
+     "inbound_rate": 4666,
+     "tcp_close": 40
+    },
+    "ring_rejected": {},
+    "stage": {}
+   },
+   "extra": {
+    "bench": {
+     "connect": {
+      "off_ns": 21453.7,
+      "on_ns": 25551.3,
+      "overhead_pct": 19.1,
+      "rounds": 3
+     },
+     "exec": {
+      "off_ns": 738007.4,
+      "on_ns": 887311.4,
+      "overhead_pct": 20.2,
+      "rounds": 3
+     },
+     "getppid": {
+      "off_ns": 103.6,
+      "on_ns": 115.1,
+      "overhead_pct": 11.1,
+      "rounds": 3
+     },
+     "open": {
+      "off_ns": 2527.4,
+      "on_ns": 3577.3,
+      "overhead_pct": 41.5,
+      "rounds": 3
+     }
+    }
+   },
+   "false_positives": [
+    {
+     "count": 1,
+     "files": "",
+     "kind": "verdict",
+     "response": "none",
+     "rule": "NN-L-NET-006_UncommonListener",
+     "severity": "Medium",
+     "who": "nn-bench"
+    },
+    {
+     "count": 1,
+     "files": "",
+     "kind": "verdict",
+     "response": "none",
+     "rule": "NN-L-NET-021_SensorRecordFlood",
+     "severity": "High",
+     "who": "nn-bench"
+    },
+    {
+     "count": 1,
+     "files": "",
+     "kind": "verdict",
+     "response": "none",
+     "rule": "NN-L-NET-006_UncommonListener",
+     "severity": "Medium",
+     "who": "nn-bench"
+    },
+    {
+     "count": 1,
+     "files": "",
+     "kind": "verdict",
+     "response": "none",
+     "rule": "NN-L-NET-021_SensorRecordFlood",
+     "severity": "High",
+     "who": "nn-bench"
+    },
+    {
+     "count": 1,
+     "files": "",
+     "kind": "verdict",
+     "response": "none",
+     "rule": "NN-L-NET-006_UncommonListener",
+     "severity": "Medium",
+     "who": "nn-bench"
+    },
+    {
+     "count": 1,
+     "files": "",
+     "kind": "verdict",
+     "response": "none",
+     "rule": "NN-L-NET-021_SensorRecordFlood",
+     "severity": "High",
+     "who": "nn-bench"
+    }
+   ],
+   "format": 1,
+   "guest": "alma9",
+   "health": {
+    "degradations": "[\"integrity: witness_row \\u2014 signed 2026-11-30T20:56:34.818005Z (audit row 49) \\u2014 held until acknowledged (`nn-admin integrity acknowledge --through <row>`): watchdog 3000 at 1796072188: role_vacated: the agent (pid 2816) exited, its role vacated: signal 9 (systemd Result=signal); no shutdown",
+    "failed_units": "",
+    "label": "after the scenario",
+    "mid": [],
+    "ok": true,
+    "pins": "152",
+    "posture": "Observing",
+    "why": []
+   },
+   "health_raw": {
+    "agent": "active",
+    "agent_pid": "19334",
+    "cap_missing": "[]",
+    "chain_verify_rc": "0",
+    "chain_verify_tail": "OK      heartbeat        /var/lib/northnarrow/heartbeat.jsonl: 43 records, 0 archive(s) from seq 0, 7 checkpoint(s) reachable OK      heads            /etc/northnarrow/chain_heads.json: 11 head(s) anchored at 2026-11-30T21:17:14.517568Z, al",
+    "degradations": "[\"integrity: witness_row \\u2014 signed 2026-11-30T20:56:34.818005Z (audit row 49) \\u2014 held until acknowledged (`nn-admin integrity acknowledge --through <row>`): watchdog 3000 at 1796072188: role_vacated: the agent (pid 2816) exited, its role vacated: signal 9 (systemd Result=signal); no shutdown",
+    "detect_only": "false",
+    "failed_units": "",
+    "label": "after the scenario",
+    "pins": "152",
+    "watchdog": "active"
+   },
+   "kernel": "5.14.0-741.22.1.el9_9.x86_64",
+   "notes": [
+    "agent start 1 refused (exit 78): reading /etc/northnarrow/agent.sig.key: Operation not permitted ",
+    "agent start 1 refused (exit 78): reading /etc/northnarrow/agent.sig.key: Operation not permitted ",
+    "agent start 1 refused (exit 78): reading /etc/northnarrow/agent.sig.key: Operation not permitted "
+   ],
+   "profile": "enforcing (install manifest)",
+   "rc": 0,
+   "records_low": 66,
+   "resources": {
+    "cpu_pct": {
+     "max": 113.9,
+     "p50": 2.0,
+     "p95": 70.93,
+     "p99": 85.86
+    },
+    "pid_changes": 3,
+    "rss_mib": {
+     "max": 114.43,
+     "p50": 70.95,
+     "p95": 101.2,
+     "p99": 105.22
+    },
+    "samples": 149
+   },
+   "run": "alma9r1",
+   "scenario": "bench",
+   "secs": 112.2,
+   "steps": [
+    {
+     "name": "build nn-bench (root-owned)",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 0.0
+    },
+    {
+     "name": "round 1: agent off (window, pins purged)",
+     "posture": "",
+     "rc": 0,
+     "secs": 3.5
+    },
+    {
+     "name": "round 1: measure off",
+     "posture": "",
+     "rc": 0,
+     "secs": 2.4
+    },
+    {
+     "name": "round 1: agent on",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 27.8
+    },
+    {
+     "name": "round 1: measure on",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 2.9
+    },
+    {
+     "name": "round 2: agent off (window, pins purged)",
+     "posture": "",
+     "rc": 0,
+     "secs": 4.0
+    },
+    {
+     "name": "round 2: measure off",
+     "posture": "",
+     "rc": 0,
+     "secs": 2.5
+    },
+    {
+     "name": "round 2: agent on",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 28.6
+    },
+    {
+     "name": "round 2: measure on",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 3.2
+    },
+    {
+     "name": "round 3: agent off (window, pins purged)",
+     "posture": "",
+     "rc": 0,
+     "secs": 3.4
+    },
+    {
+     "name": "round 3: measure off",
+     "posture": "",
+     "rc": 0,
+     "secs": 2.7
+    },
+    {
+     "name": "round 3: agent on",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 28.1
+    },
+    {
+     "name": "round 3: measure on",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 3.1
+    },
+    {
+     "name": "cleanup",
+     "posture": "Observing",
+     "rc": 0,
+     "secs": 0.0
+    }
+   ]
+  }
+ ]
+}
