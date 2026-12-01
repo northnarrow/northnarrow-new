@@ -386,6 +386,79 @@ third party's.
   have the digest of the tree's verified `MANIFEST.sha256`, and an agent
   that prints no version stops the run (it used to go on as "unknown").
 
+
+## 13. The upgrade's handover: no gap in the LSM hooks (lot 2.4b)
+
+- **`install.sh --upgrade` of a release tarball** no longer removes the
+  running agent's hooks before the new agent loads. Before the stop the
+  script names the new agent and watchdog to the running agent
+  (`nn-admin window-successor`, new admin request): it registers them by
+  the tree's `MANIFEST.sha256`, their inode and its `i_generation`. The
+  old pin root moves to `/sys/fs/bpf/northnarrow-handover` and stays
+  attached until the new agent has attached its whole set and passed a
+  self-test only its own set can refuse (a `sleep` it starts, protected in
+  its new set alone, signalled by an unprotected child: the old set lets
+  the signal through); then the new agent releases the old set, drains and signs
+  its records, and signs one `upgrade_handover` record (the span, what was
+  released). A failed proof keeps the old set and rolls the upgrade back
+  (signed, `result: refused`). Both sets are attached for a few seconds:
+  expect two copies of each of our programs in `bpftool prog` meanwhile.
+- **New files while an upgrade runs**: `<bin>/.northnarrow-agent.nn-prev`
+  and `.northnarrow-watchdog.nn-prev` (the old binaries' inodes, for a
+  rollback; removed at the commit), `/var/lib/northnarrow/handover.manifest`
+  (removed after the release; format 2 since the fix round of #662: it
+  names the boot and the next pin root, `/sys/fs/bpf/northnarrow-next`,
+  which the old agent makes before its stop — a format-1 manifest of an
+  earlier build of this lot is not taken: the new agent runs alone, said)
+  and `/run/northnarrow/handover.state` (the new agent's word —
+  `attached`, `releasing`, `released`, `kept`, `alone` — signed with the
+  agent key for its window and boot; read with `nn-admin handover-state`,
+  never as raw text).
+- **A leftover `/sys/fs/bpf/northnarrow-handover`** (an interrupted
+  upgrade) never blocks a start: the agent runs on its own set and signs a
+  High `upgrade_handover_leftover`; the next `install.sh` or `uninstall.sh`
+  removes it inside its window.
+- **Every LSM program of the agent stays attached through a restart, an
+  upgrade or a crash.** Until this lot about twenty of them (the FIM
+  observers, the exploit guard's, the exec sensor's, `task_free`'s, the
+  kernel-read option's `locked_down` guard, and the exec policy's, the exec
+  quarantine's and the connect deny's when they are on) lived with the
+  agent's process: in the lab a controlled restart left them detached for
+  6.7 s (5.15) to 10.2 s (6.8). They are pinned now, as
+  `/sys/fs/bpf/northnarrow/{prog,link}_<program>`: expect about thirty more
+  entries in the pin root. A previous start's pins of a program the new
+  start does not run (its option turned off) are removed once it started.
+  A `debug-trigger` (lab) build's observing BPF guard still lives with the
+  process.
+- **A refused handover rolls back completely**: the installer waits for
+  the refusing new agent's exit, resets its failed unit and starts the old
+  agent, which adopts its own set again (`systemctl --failed` empty).
+- **A staged binary held open for writing takes the purge path.** The
+  running agent refuses to register a successor while any writable
+  descriptor or writable shared mapping of it exists (signed: an extent
+  swap through such a descriptor could rewrite it after its check); close
+  editors or tools holding the new binaries before the upgrade. While a
+  successor is registered (the seconds of a handover), the extent-swap and
+  move ioctls are refused on every file system (`xfs_fsr`, `e4defrag`,
+  `duperemove` fail with `EPERM` meanwhile), and so are the ioctls that
+  change the successor itself.
+- **A start that cannot prove its pin root its own is never refused for
+  it** (signed High, `upgrade_handover_root_unproven`): another root kept
+  filling every root it made. It sets aside what it found at the name
+  (`northnarrow-taken-<n>`, never loaded on), loads at the name as a plain
+  start does and never releases the handover's set; the next `install.sh`
+  or `uninstall.sh` removes it. With a verified manifest
+  and a root it proves its own (made, protected, empty) it adopts and
+  releases the old set as in a normal handover
+  (`upgrade_handover_root_taken`, High).
+- **A set of the handover attached beside the agent's own no longer
+  refuses the agent's watchdog**: the watchdog the agent's set admits is
+  made family there (its pid, its role slot; that set's role-only inodes
+  withdrawn), at each of its starts, and evicted there once it no longer
+  holds its role; each step is signed (`upgrade_handover_family`).
+- **Still with a gap**: an upgrade from v0.1.1-alpha or older, any
+  package-manager upgrade, a build from source (KNOWN_LIMITATIONS,
+  "Upgrades that still leave a gap in the LSM hooks").
 ## 15. The loader's files, PID 1's defaults and the units' slice (lot 2.7)
 
 - **`nn-admin host-check`, preload row.** A bare name in

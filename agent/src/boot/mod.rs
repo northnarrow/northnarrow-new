@@ -152,6 +152,11 @@ pub fn main() -> Result<()> {
     if cli.deny_self_test {
         std::process::exit(northnarrow_agent::boot::deny_selftest::run_child());
     }
+    if let Some(pid) = &cli.handover_self_test {
+        std::process::exit(northnarrow_agent::boot::deny_selftest::run_handover_child(
+            pid,
+        ));
+    }
     if cli.move_guard_self_test_target {
         std::process::exit(northnarrow_agent::boot::deny_selftest::run_move_target());
     }
@@ -362,6 +367,9 @@ async fn run(
         exploit_guard,
         anti_tamper,
         workers,
+        handover,
+        leftover,
+        handover_family,
     } = attach::load(
         &cli,
         &mut boot,
@@ -380,6 +388,7 @@ async fn run(
     let resolved_for_beat = Arc::clone(&resolved);
     let attach::SelfTested {
         self_test,
+        handover_test,
         expected_denial,
         trust_inputs,
     } = attach::self_test(
@@ -390,7 +399,11 @@ async fn run(
         &bpf_lsm_state,
         detect_only,
         &anti_tamper,
+        handover.is_some(),
     )?;
+    // Lot 2.4b: the handover self-test's outcome (its target protected in
+    // this start's set only), for an upgrade's handover proof
+    let handover_self_test = handover.as_ref().and(handover_test);
     let evidence::Attested {
         chain_anchor,
         audit_log,
@@ -580,6 +593,9 @@ async fn run(
         &signing_key,
         telemetry_probe.as_ref().map(|p| p.tag()),
     );
+    // Lot 2.4b: the set attached (the FIM observers last) — a previous
+    // start's pins of a program of the set this start does not run retired
+    attach::retire_unattached_set();
     // Lot 280c: the sensor self-test's FIM step creates its file in the
     // probe directory, watched through the FIM's own watch.
     if let (Some(probe), Some(fim)) = (&telemetry_probe, &fim_admin_state) {
@@ -661,6 +677,10 @@ async fn run(
                 Arc::new(move || sink.records_today())
                     as northnarrow_agent::admin_socket::RecordsTodaySource
             }),
+            // lot 2.4b: the handover manifest's writes, inside the dance
+            state_dir: state_protection
+                .clone()
+                .map(|p| p as Arc<dyn northnarrow_agent::chainlog::ProtectionManager>),
         },
         armed_for_admin,
     );
@@ -720,6 +740,16 @@ async fn run(
         &workers,
         export.clone(),
     )?;
+    // Lot 2.4b: the agent's key, for the handover manifest an upgrade's
+    // controlled stop signs (`anti_tamper::handover`; a trait object that
+    // only signs, R14c). Not before the attach: during a handover or after
+    // a restart the previous set's hooks close the key to this process
+    // until it is registered with them (`keys::NoKey::Closed`) — a
+    // handover's start installs it at its attach already (attach.rs, before
+    // its first signed state).
+    if let Ok(s) = signing_key.dyn_signer() {
+        northnarrow_agent::anti_tamper::handover::install_signer(s);
+    }
     // R12c-2 (lab PR 270): the signed heartbeat, once the agent is armed —
     // its `start` beat first, then one every interval; the stop writes its
     // `stop` beat.
@@ -762,6 +792,37 @@ async fn run(
     // Armed, the start beat written (or the heartbeat off, said): the admin
     // socket is bound now — every admin row follows the run's start rows.
     let _ = admin_armed.send(true);
+    // Lot 2.4b (lab round 4, H1): no handover and no leftover — a manifest
+    // there is a finished upgrade's, removed inside the state dir's dance
+    if handover.is_none() && leftover.is_none() {
+        attach::remove_finished_manifest(state_protection.as_deref().map(|p| p as _));
+    }
+    // Lot 2.4b: a handover directory this start did not take — signed, the
+    // installer told (`alone`): this start enforces on its own set
+    attach::note_handover_leftover(leftover, &audit_log);
+    attach::note_handover_root_taken(handover.as_ref(), &audit_log);
+    // fix round 4 of #662 (P3-C): the handover family thread's records
+    // (its watchdog admitted into a set of the handover, refused, evicted)
+    // signed from now on, the ones kept since the attach first
+    if let Some(sink) = handover_family.as_deref() {
+        northnarrow_agent::anti_tamper::handover::open_family_log(sink, audit_log.clone());
+    }
+    // Lot 2.4b (B4): an upgrade's handover — the predecessor's set released
+    // once the event loop has read the self-test's refusal from this
+    // start's own ring (or kept, signed, and this start exits)
+    if let Some(outcome) = handover_self_test {
+        attach::spawn_handover_release(
+            handover,
+            &anti_tamper,
+            outcome,
+            expected_denial.clone(),
+            audit_log.clone(),
+            state_protection
+                .clone()
+                .map(|p| p as std::sync::Arc<dyn northnarrow_agent::chainlog::ProtectionManager>),
+            Some(sensor.bus_stats()),
+        );
+    }
     let stopped = crate::run_loop::run(
         armed,
         &cli,
@@ -1447,6 +1508,38 @@ mod tests {
             assert!(!released);
         }
         assert!(live.iter().enumerate().all(|(i, v)| *v == i as u64));
+    }
+
+    /// Named test (lot 2.4b, the fix round of #662, F4): the handover's
+    /// state is signed with the agent's key, and a handover's start writes
+    /// its first one (`attached`) in its attach — the key is installed for
+    /// it there, before that word, or the word is never written (the
+    /// installer reads only signed ones) and every handover would time out.
+    /// Not at the preflight (lab, fix round: the previous set's hooks close
+    /// the key to a start not yet registered with them, the key was never
+    /// installed and every controlled stop with successors was refused).
+    #[test]
+    fn the_handover_s_key_is_held_before_the_attach_writes_its_state() {
+        let src = include_str!(concat!(env!("NN_REPO_ROOT"), "/agent/src/boot/mod.rs"));
+        let run = function(src, "async fn run(");
+        let at = |needle: &str| {
+            run.find(needle)
+                .unwrap_or_else(|| panic!("run: `{needle}` not found"))
+        };
+        // the stop's manifest: once the start is registered with its hooks
+        assert_eq!(run.matches("handover::install_signer(").count(), 1);
+        assert!(at("attach::load(") < at("handover::install_signer("));
+        // the handover's start: at its attach, before its first word
+        let attach = include_str!(concat!(env!("NN_REPO_ROOT"), "/agent/src/boot/attach.rs"));
+        let load = function(attach, "pub(crate) async fn load(");
+        let key = load
+            .find("ho::install_signer(s)")
+            .expect("the key installed in the attach");
+        let word = load
+            .find("&ho::State::Attached(h.manifest.generation)")
+            .expect("the attached word");
+        assert!(key < word, "the first word written before the key is held");
+        assert!(load[..key].contains("refusals.key.dyn_signer()"));
     }
 
     /// #482's CI (ubuntu2404): a signed shutdown answered before the run's

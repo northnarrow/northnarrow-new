@@ -192,6 +192,10 @@ mod tests {
     /// stayed.
     #[test]
     fn host_file_checks_never_hold_the_decision_under_a_fuse() {
+        // lot M16: its namespace child forks in a test process of its own
+        if !crate::fuse_testing::alone() {
+            return;
+        }
         use nn_core::decision::rule_policy::ActorFacts as _;
         let dir = tempfile::TempDir::new().unwrap();
         let proc_root = dir.path().join("proc");

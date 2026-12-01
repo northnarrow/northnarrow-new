@@ -246,6 +246,10 @@ type Reads = (
 /// `/proc/<pid>`: its uid not read, and said to be unread.
 #[test]
 fn the_decision_s_facts_are_never_read_through_a_mount_over_its_descriptors() {
+    // lot M16: its namespace child forks in a test process of its own
+    if !nn_linux::fuse_testing::alone() {
+        return;
+    }
     let rc = nn_linux::fuse_testing::in_userns(run);
     if let Some(rc) = nn_linux::fuse_testing::ran(rc) {
         assert_eq!(
