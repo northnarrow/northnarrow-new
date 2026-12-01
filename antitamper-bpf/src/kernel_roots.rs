@@ -1539,6 +1539,14 @@ pub fn read_dir<P: AsRef<Path>>(path: P) -> io::Result<Vec<OsString>> {
     read_dir_max(path, usize::MAX)
 }
 
+/// Lot 2.4b (fix round 2 of #662, N2): the names in the directory `f` is
+/// open on, at most `max` (`.` and `..` left out) — read through that
+/// descriptor (a duplicate of it), not through a path a rename may have
+/// moved.
+pub fn names_in(f: &File, max: usize) -> io::Result<Vec<OsString>> {
+    names_of(f.try_clone()?, max)
+}
+
 /// [`read_dir`], at most `max` names (the first the directory gives).
 pub fn read_dir_max<P: AsRef<Path>>(path: P, max: usize) -> io::Result<Vec<OsString>> {
     let path = path.as_ref();

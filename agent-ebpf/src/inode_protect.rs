@@ -802,6 +802,45 @@ unsafe fn deny_if_protected(operation: u8, target: *const c_void, hook: u32) -> 
     }
 }
 
+/// Lot 2.4b (fix round, F2): whether `operation` on `key` is refused because
+/// the inode is an upgrade's staged successor (in
+/// `bpf_defense::SUCCESSOR_EXE_INODES`, the role binaries the running set
+/// takes for its successors) while its entry exists — for that inode
+/// only, by its `i_generation` too (`bpf_defense::successor_holds`: a
+/// number freed by the successor's removal and handed to a new file is
+/// another file). Its content and its
+/// attributes — a write-open, each write (`file_permission`: a descriptor
+/// opened before the registration too), a truncation, a mode, an owner, an
+/// ioctl (the chattr family; a clone into it, a range or space operation, a
+/// new inode generation: `wire::content_ioctl`; an extent swap or move
+/// naming it in its argument is refused to all while any successor is
+/// registered, `try_file_ioctl`) — are refused to every caller: root, the window's members and the agent's
+/// family included. Its rename, its removal and a new link to it are
+/// refused to every caller outside the trusted-installer window: the
+/// installer renames it into place. A shared mapping of it is refused in
+/// `role_maps::nn_shared_map_refused`. The entry is written first, before
+/// the agent hashes the file through its descriptor (the hash then reads
+/// what the kernel keeps).
+#[inline(always)]
+unsafe fn successor_refuses(operation: u8, key: &InodeKey, inode: *const c_void) -> bool {
+    // SAFETY: a lookup of this program's map, nothing kept; the inode read
+    // through the helper only. The fix round's lab (HPR): its own inode only
+    // — a number its removal freed is another file's.
+    unsafe {
+        if !crate::bpf_defense::successor_holds(key, inode as *const u8) {
+            return false;
+        }
+    }
+    match operation {
+        // fix round 2 of #662 (N1): an ioctl too — the chattr family, and
+        // the ones that change its content or its generation
+        // (`try_file_ioctl`, `wire::content_ioctl`)
+        FS_OP_WRITE | FS_OP_SETATTR | FS_OP_IOCTL => true,
+        FS_OP_RENAME | FS_OP_UNLINK | FS_OP_LINK => !override_active(),
+        _ => false,
+    }
+}
+
 /// [`deny_if_protected`]'s decision without the record: the operation to
 /// sign and the inode when `operation` on `target` must be refused.
 #[inline(always)]
@@ -822,6 +861,11 @@ unsafe fn protected_verdict(operation: u8, target: *const c_void, hook: u32) -> 
         // `FS_PROTECT_MUTATE`, which the loader sets on every member, for
         // every other op. `operation` is a constant at each call site, so the
         // match folds away.
+        // Lot 2.4b (fix round, F2): an upgrade's staged successor, while its
+        // entry exists
+        if successor_refuses(operation, &key, target) {
+            return Some((operation, key));
+        }
         let flags = match PROTECTED_INODES.get(&key) {
             Some(f) => *f,
             None => {
@@ -1296,6 +1340,39 @@ unsafe fn try_file_ioctl(ctx: &LsmContext, hook: u32) -> i32 {
             return 0;
         }
 
+        // Lot 2.4b (fix round 2 of #662, N1: an XFS extent swap — or ext4's
+        // move of extents, a clone into it, a new inode generation — changed
+        // the staged successor after its hash, with no `file_permission` and
+        // its generation kept): while a successor is registered, refused to
+        // every caller, signed — the ones whose changed file is named inside
+        // the argument (user memory the kernel reads again after this hook:
+        // never judged by its content) whatever descriptor they run on, the
+        // others on the successor's own descriptor
+        let class = northnarrow_common::wire::content_ioctl(cmd);
+        if class != northnarrow_common::wire::CONTENT_IOCTL_NONE {
+            let file = crate::window_tree::raw_arg(ctx, 0) as *const u8;
+            if file.is_null() {
+                return 0;
+            }
+            let Ok(inode) = bpf_probe_read_kernel::<*const c_void>(file.add(off!(FILE_F_INODE_OFFSET)) as *const *const c_void) else {
+                crate::fail_open::bump(hook);
+                return 0;
+            };
+            let Some(key) = inode_key(inode, hook) else {
+                return 0;
+            };
+            let refused = if class == northnarrow_common::wire::CONTENT_IOCTL_ANY_FILE {
+                crate::bpf_defense::successor_live()
+            } else {
+                successor_refuses(FS_OP_IOCTL, &key, inode)
+            };
+            if refused {
+                emit_attempt(FS_OP_IOCTL, key);
+                return -EPERM;
+            }
+            return 0;
+        }
+
         if cmd != FS_IOC_SETFLAGS && cmd != FS_IOC32_SETFLAGS && cmd != FS_IOC_FSSETXATTR {
             return 0;
         }
@@ -1749,6 +1826,14 @@ pub fn protected_link_deny(ctx: LsmContext) -> i32 {
         // the frozen file)
         if frozen(crate::window_tree::raw_arg(&ctx, 0), FS_OP_LINK, 0, false) {
             return -EPERM;
+        }
+        // Lot 2.4b (fix round, F2): nor for an upgrade's staged successor,
+        // outside the trusted-installer window (only it is judged here: a
+        // protected file carries no NOCREATE bit)
+        if let Some(old_inode) = inode_from_dentry(ctx.arg(0), hook::INODE_LINK) {
+            if deny_if_protected(FS_OP_LINK, old_inode, hook::INODE_LINK) {
+                return -EPERM;
+            }
         }
         0
     }

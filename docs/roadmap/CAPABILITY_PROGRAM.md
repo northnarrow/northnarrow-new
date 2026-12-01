@@ -15611,6 +15611,128 @@ no level changed.
 
       Every new-to-new run used a window per tree (audit chain verified),
       never the host-wide one; `systemctl --failed` stayed empty.
+- **Lot 2.4b — an upgrade with no instant without our LSM set (stage S2,
+  lane K; no level change).** `install.sh --upgrade` of a release tree
+  hands the running agent's BPF-LSM set over to the new agent: the new
+  role binaries are registered with the old agent by the SHA-256 of
+  `MANIFEST.sha256`, their inode and `i_generation`, one per role, bound
+  to the window; the old agent signs a handover manifest and stops with
+  its links; its pin root is moved to `-handover`; the new agent adopts
+  only the pins the manifest names, attaches its own set on a fresh root,
+  proves it with a refusal only its own set can make (read from its own
+  ring), then releases the old set, drains and signs the old set's ring
+  records and signs one `upgrade_handover` record. The refusal is read
+  at the new agent's own denials' ring pump, before the event bus, and
+  the self-test is made again while it is unread (every 5 s, at most 4
+  more, within 30 s; every attempt must be refused): on alma9 under load
+  the tamper queue dropped the refusal (lab rounds r7 and r10, upgrades
+  rolled back, fail-closed); a late or missing proof says what the tamper
+  queue and the denials' ring dropped meanwhile. No proof keeps the old
+  set enforcing and rolls back; a crash between the attach and the
+  release re-adopts; a leftover never blocks a start. Also: every LSM
+  program of the set is pinned by its name (on `main`, 16 production
+  links lived with the process: a controlled restart left them detached
+  6.7 s on 5.15, 10.2 s on 6.8), and the handover manifest is written
+  inside the state directory's `chattr +i` dance (the lab's first rounds:
+  every first upgrade of an agent process was refused at the stop).
+  - Lab, as measured (2026-11-30, our own guests, the branch built on the
+    guest and packed as a release tree with `NN_PKG_LAB_FEATURES=1`; the
+    sampler reads `/proc/kallsyms` every 100–150 ms — the BPF guard
+    enforcing refuses `bpftool` — and, with the guard observing,
+    `bpftool link show` too; "missing" is a program or link of our set
+    absent from a sample):
+
+  | case | ubuntu2204, 5.15 | ubuntu2404, 6.8 | alma9, 5.14 |
+  |---|---|---|---|
+  | R0: a controlled restart (`window-stop --restart`), `bpftool` view | no sample missing a link: 545 samples over 3 restarts (4 not listable, unjudged) | none missing: 383 samples over 3 restarts (29 unjudged) | none missing: 313 samples over 4 restarts (10 unjudged) |
+  | H1: branch → branch `install.sh --upgrade` (the handover) | released; no sample missing a link in 3 runs (115–137 samples each); stop → attach 6.8–6.9 s, both sets ~4.7 s | released; none missing in 3 runs (100–120 samples); 10.7–10.8 s, both ~6.2 s | released; none missing (68 samples); under a `bpftool` flood loop, five consecutive upgrades each: 4 of 5 released with the re-probes alone (the fifth rolled back clean, fail-closed — the tamper queue dropped every probe's refusal), 5 of 5 with the refusal read at the ring pump, no probe again needed; none missing in any (69–198 samples); stop → attach ~10 s, both sets ~5.2 s |
+  | H2: the new agent refuses its proof (injected) | rc 3, rolled back clean: units active, `failed` empty, `upgrade_handover` `refused` signed, the restored agent re-adopted its set and released it | the same | the same; no sample missing a link (129) |
+  | H3: the new agent crashes between attach and release (injected) | re-adopted at its restart, released; none missing (137) | the same; none missing (120) | before the pump tap: the proof lost under load, so the old set was kept and the upgrade rolled back clean (none missing of 232) before the crash point; the restored agent re-adopted and released |
+  | H4: a corrupt leftover `-handover` at a restart | the start runs alone on its own set, `upgrade_handover_leftover` signed | the same | the same |
+  | cold boot after the upgrade | agent and watchdog active, pins and our LSM programs there, right after and 30 s later; `systemctl --failed` empty | the same | the same |
+  | v0.1.1-alpha → branch (`.deb`/`.rpm`; no handover possible) | below the old set's 32 hooks 6.2 s, never fewer than 3 | at least 14.2 s, never fewer than 3 | at least 40.2 s, never fewer than 3 |
+
+  The sampler's first count of "one restart sample with four links
+  missing" (5.15 2 of 2 rounds, 6.8 1 of 2) was its own: `bpftool link
+  show` printed seven tracing links on one line (it skips a link's line
+  end when it cannot read the link's program at that instant) and the
+  sampler read one link per line; the raw listing had every link, under
+  the same link ids as the listing taken right after it. The R0 rows
+  above are with the parser fixed.
+
+  - Host: the full gates; mutants of the new code: 16 of 16 (Rust) and 4
+    of 4 (`install.sh`) caught by a named test, plus the earlier rounds'
+    38 and 23; and this round's, on the restart-order ratchet and the proof's re-probes (15 of 15) and on the proof tap (12 of 12)
+  - The registration of the set pinned by name (part 9, after the first
+    lab-vm run of the branch: the privileged
+    `every_object_pinned_under_the_pin_directories_is_registered_as_the_agent_s`
+    red on 6.8, 6.1 and 7.0): every pin of the agent registers its objects
+    with the BPF guard before it names them (a registrar the census sets
+    in `held`), the census registers a previous start's pins of the set,
+    and the start says when its set is pinned. Lab, ubuntu2404 (6.8): the
+    e2e alone on a purged pin root, then again with the first run's 28 pins
+    of the set still there — green both times (39 s, 35 s); a
+    `bpftool -j link show` sampler (one link per id) through the second
+    run: 244 samples (6 unreadable, unjudged), `fim_unlink_observe`'s link
+    present at every one (its id replaced, 104 → 215), its pin too.
+  - The fix round of #662 (F1–F4, the drain's per-ring budgets, P3s;
+    then the lab's own finding, HPR). Lab, ubuntu2404 (6.8) and alma9
+    (5.14), branch → branch through a release-shaped tree, the BPF guard
+    enforcing for the successor cases: every upgrade that completed did
+    with no sample missing a link of the production set (bpftool, 66–146
+    samples per upgrade); a forged `handover.state` (51–67 raw words, over
+    the signed one too) ignored; a window member's descriptor opened before
+    the registration: write, `ftruncate`, a shared writable mapping and
+    `fchmod` refused (EPERM), and by path outside the window write-open,
+    truncate, chmod, link and rename refused; a shared mapping made before
+    the registration refuses it (signed; the purge path, its gap said). A
+    canonical root planted in the move's gap (a racer outside the window):
+    won once, set aside and the upgrade completed; won at every try, the
+    stop rolled back (exit 3), the next root took the name back, the
+    restored agent adopted its own set (released, no link missing) and
+    signed `upgrade_rolled_back`; a refused proof (H2) the same. Before the
+    HPR fix both rollbacks ended ROLLBACK INCOMPLETE on both kernels: the F2
+    refusals were keyed by inode number, and ext4 gave the removed
+    successors' numbers to the rollback's own copies. Cold boot after:
+    units active, 184 pins, 70 links, `systemctl --failed` empty. The
+    verifier on ubuntu2204 (5.15): 148 programs, none failing, highest
+    `module_read_file_observe` 466831 (51.9% of the 900k gate); 6.8's
+    highest `execmap_check` 261797 (29.1%). Mutants of the fix round: 36
+    of 36 and 3 of 3 (per ring), and 10 of 10 for the HPR fix, each caught
+    by a named test.
+  - Fix rounds 2 and 3 of #662 (the re-check's N1–N4; then the lab's own
+    finding, HGB). Lab, alma9 (5.14, XFS) and ubuntu2404 (6.8, ext4),
+    branch → branch: a member holding the staged successor read-write from
+    before its registration made the registration refused (signed; the
+    purge path, the upgrade complete); during a handover `XFS_IOC_SWAPEXT`,
+    `EXT4_IOC_MOVE_EXT` and a new generation on the successor were refused
+    (EPERM), no longer refused by our hooks after; a racer into the next root won its
+    window once on 6.8 (the stop refused, signed, the old agent running,
+    no link missing) and never on 5.14. HGB, a racer re-making the
+    canonical name that won all 6 tries of the move and of the rollback's
+    give-back: on fix round 2's code the restored agent kept the old set
+    as a leftover, which refused the restored watchdog (exit 11, ROLLBACK
+    INCOMPLETE, no agent after the next restart); with fix round 3 on both
+    kernels the restored agent adopted the old set on a root it proved its
+    own and released it (exit 3, a clean rollback; the watchdog active, no
+    exit 11, no link of the production set missing in 67 and 102 samples;
+    `upgrade_handover_root_taken` signed), and its restart kept that root.
+    HOL (6.8): an orphaned set of ours (moved to the handover's name in a
+    window, no manifest) beside a start alone: the watchdog started after
+    it was made family there (11 s after the start's leftover finding), no
+    exit 11, its witness opened. Cold boots after: units active, 184 pins, 70 links,
+    `systemctl --failed` empty. Mutants: 13 of 13 (fix round 2) and 9 of 9
+    (fix round 3), each caught by a named test.
+  - Fix round 4 of #662 (the second re-check's P2-A and three P3s; host
+    only, no lab round, no level change): a start that proves no pin root
+    now sets aside the directory its third try found filled too, so its
+    load meets an absent name instead of reusing the maps pinned there
+    (signed High apart, `upgrade_handover_root_unproven`; a map pinned at
+    the name in the seconds of that load stays a limit, lot 2.4c); the
+    watchdog made family in a set of the handover is admitted only when
+    its role slot names it again after the binary check, evicted there
+    once it no longer holds the role, and each step is signed
+    (`upgrade_handover_family`). Mutants: in the PR.
 - Lot M13 (lane M, the flaky tests root-caused; no level change, host
   only, no lab round). The actions chain's rotation test: the full verifier
   read a torn set (the archives listed before a rotation, the active file
@@ -15626,6 +15748,29 @@ no level changed.
   deadline's note names each stage and when it began. The posture image
   test's `None`: not reproduced (240 of 240 under 24 parallel copies); its
   failure now says the child's status, state and link.
+- Lot M16 (lane M, a flaky test root-caused; no level change, host only,
+  no lab round: no product path changed). The forked child of
+  `open_sensor::a_fuse_over_proc_does_not_hold_the_rule_refresh` died of
+  SIGSEGV now and then in the parallel test harness. Cause: a child forked
+  from the harness keeps the other tests' waiters parked on parking_lot
+  locks and condvars (the idle workers of their tokio runtimes) queued in
+  that library's process-wide table, their records in the stacks of threads
+  the child does not have; glibc recycles those stacks in the child, and
+  unmaps them past its 40 MiB cache, once the child makes and ends a thread.
+  Reproduced beside four idle runtimes: 3 of 10 children died, each core at
+  the same write (`parking_lot_core` `park`, appending through the stale
+  queue tail) into an unmapped stack. Fix: each namespace test runs in a
+  test process of its own (`fuse_testing::alone()`: the test binary run
+  again for that test alone, its failure, hang or empty run the caller's
+  failure), the namespace helpers refuse to fork from the harness, and an
+  xtask rule keeps every namespace test so (the four namespace forks of
+  `antitamper-bpf`'s `kernel_roots` tests are pinned in the rule until the
+  PR that holds that file merges). Under load (four CPU spinners, two
+  memory churners, two of four workers on one CPU), beside the same
+  runtimes: 8 of 40 children died before the fix, 0 of 220 after; the named
+  test (48 waiters parked in the harness) failed 10 of 10 the old way and
+  passed 220 of 220. The agent's own forks and `pre_exec` hooks make only
+  system calls before `exec` or `_exit`: not affected.
 - Lot FB1 (lane U, brought forward from S6; no level change). `nn-admin
   feedback-report`: an anonymous report the user reads and shares by hand
   (nothing is sent; the feedback code opens no socket and runs no program).

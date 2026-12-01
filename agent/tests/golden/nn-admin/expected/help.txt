@@ -33,6 +33,8 @@ exit: 2
 |   window-run               Run a command inside a trusted-installer window for its own process tree: the agent's protections are lifted for this command and every process it starts, and for nothing else on the host. The grant is signed by --key (its admin.pub line MUST carry the `trusted-installer` role). The command reads /dev/null as its input and gets a minimal environment: the system PATH, the locale, the terminal, HOME, USER, LOGNAME, NN_GRANT_KEY, the package tools' non-interactive switches, and NN_WINDOW_GENERATION (the window's number, for `window-stop` and `window-lease`). While the window is open, a process outside it cannot change the system's programs, libraries, the loader's configuration or the package managers' hooks. The window is refused when such a hook is owned by no package or differs from the package database (the refusal names each with its SHA-256); a modified configuration file is only reported. It is refused while another process runs a package transaction. The command runs in its own session; a terminal hang-up does not stop it, and SIGTERM or SIGINT is passed on to it. The window is renewed while the command runs, up to 600 s from its opening; it ends when the command exits, at that limit (said, and recorded), or at the agent's next start. The exit status is the command's
 |   installer-window         Open a trusted-installer window for the process tree of the script that runs this command (`--script`, the script's own path: the agent checks the script is what this command's parent runs), or of the package manager that runs this package's maintainer script (`--for-package`). The install and removal scripts call it; an operator uses `window-run`. Prints NN_WINDOW_GENERATION=<number> on success. A refusal is final: the host-wide window is not asked for instead
 |   window-stop              Inside a trusted-installer window for a process tree: stop the agent and the watchdog (they stand down and are not restarted), or with --restart restart the agent (the watchdog starts it again). Only a process inside the window may ask; systemd's stop signals stay refused. The agent signs the request's record before it stops
+|   window-successor         Inside a trusted-installer window for a process tree, from the installer's script only, before `window-stop`: name the new agent and watchdog binaries an upgrade staged beside the installed ones. The agent hashes each against the tree's MANIFEST.sha256 and registers it, so its deny hooks stay attached through the upgrade and take the new binaries for their successors. An agent that refuses (or does not know it: an older release) leaves the upgrade to drop the hooks first. Each registration and each refusal is signed
+|   handover-state           For the installer's script during an upgrade: the new agent's word on the handover (`attached`, `releasing`, `released`, `kept <why>`, `alone <why>`), printed only when its signature verifies with the agent's key and it is this window's and this boot's — otherwise `unknown <why>` (exit 3), on which the installer never removes the old set
 |   window-lease             Inside a trusted-installer window for a process tree: let systemd remove one of the units' enablement links (`--link`, its path in a `*.wants` or `*.requires` directory), once, within a few seconds — what `systemctl disable` needs while the agent's protection is live. Run it just before the `systemctl disable`, once per link. Only a process inside the window may ask; each use is signed
 |   response                 Undo what the response layer did: `response status` lists the processes the agent holds in its containment scopes, the quarantine vault and the COMBAT stage (`audit-read`); `response release` returns a contained process to the cgroup it came from and `response restore` writes a quarantined file back out of the vault (`response-manage`). The agent does the work and records it in the signed audit log
 |   remediate                Undo what ransomware rewrote, from the copy-on-first-write journal (`remediate ransomware`, `response-manage`). The agent restores and signs one `cow_restore` row per file
@@ -93,6 +95,8 @@ exit: 0
 |   window-run               Run a command inside a trusted-installer window for its own process tree: the agent's protections are lifted for this command and every process it starts, and for nothing else on the host. The grant is signed by --key (its admin.pub line MUST carry the `trusted-installer` role). The command reads /dev/null as its input and gets a minimal environment: the system PATH, the locale, the terminal, HOME, USER, LOGNAME, NN_GRANT_KEY, the package tools' non-interactive switches, and NN_WINDOW_GENERATION (the window's number, for `window-stop` and `window-lease`). While the window is open, a process outside it cannot change the system's programs, libraries, the loader's configuration or the package managers' hooks. The window is refused when such a hook is owned by no package or differs from the package database (the refusal names each with its SHA-256); a modified configuration file is only reported. It is refused while another process runs a package transaction. The command runs in its own session; a terminal hang-up does not stop it, and SIGTERM or SIGINT is passed on to it. The window is renewed while the command runs, up to 600 s from its opening; it ends when the command exits, at that limit (said, and recorded), or at the agent's next start. The exit status is the command's
 |   installer-window         Open a trusted-installer window for the process tree of the script that runs this command (`--script`, the script's own path: the agent checks the script is what this command's parent runs), or of the package manager that runs this package's maintainer script (`--for-package`). The install and removal scripts call it; an operator uses `window-run`. Prints NN_WINDOW_GENERATION=<number> on success. A refusal is final: the host-wide window is not asked for instead
 |   window-stop              Inside a trusted-installer window for a process tree: stop the agent and the watchdog (they stand down and are not restarted), or with --restart restart the agent (the watchdog starts it again). Only a process inside the window may ask; systemd's stop signals stay refused. The agent signs the request's record before it stops
+|   window-successor         Inside a trusted-installer window for a process tree, from the installer's script only, before `window-stop`: name the new agent and watchdog binaries an upgrade staged beside the installed ones. The agent hashes each against the tree's MANIFEST.sha256 and registers it, so its deny hooks stay attached through the upgrade and take the new binaries for their successors. An agent that refuses (or does not know it: an older release) leaves the upgrade to drop the hooks first. Each registration and each refusal is signed
+|   handover-state           For the installer's script during an upgrade: the new agent's word on the handover (`attached`, `releasing`, `released`, `kept <why>`, `alone <why>`), printed only when its signature verifies with the agent's key and it is this window's and this boot's — otherwise `unknown <why>` (exit 3), on which the installer never removes the old set
 |   window-lease             Inside a trusted-installer window for a process tree: let systemd remove one of the units' enablement links (`--link`, its path in a `*.wants` or `*.requires` directory), once, within a few seconds — what `systemctl disable` needs while the agent's protection is live. Run it just before the `systemctl disable`, once per link. Only a process inside the window may ask; each use is signed
 |   response                 Undo what the response layer did: `response status` lists the processes the agent holds in its containment scopes, the quarantine vault and the COMBAT stage (`audit-read`); `response release` returns a contained process to the cgroup it came from and `response restore` writes a quarantined file back out of the vault (`response-manage`). The agent does the work and records it in the signed audit log
 |   remediate                Undo what ransomware rewrote, from the copy-on-first-write journal (`remediate ransomware`, `response-manage`). The agent restores and signs one `cow_restore` row per file
@@ -2098,6 +2102,71 @@ $ nn-admin help window-stop
 exit: 0
 --- stdout
 (the same bytes as in help.window-stop.long)
+--- stderr
+(empty)
+
+### help.window-successor.long
+$ nn-admin window-successor --help
+exit: 0
+--- stdout
+| Inside a trusted-installer window for a process tree, from the installer's script only, before `window-stop`: name the new agent and watchdog binaries an upgrade staged beside the installed ones. The agent hashes each against the tree's MANIFEST.sha256 and registers it, so its deny hooks stay attached through the upgrade and take the new binaries for their successors. An agent that refuses (or does not know it: an older release) leaves the upgrade to drop the hooks first. Each registration and each refusal is signed
+|
+| Usage: nn-admin window-successor [OPTIONS] --agent <PATH> --watchdog <PATH>
+|
+| Options:
+|       --agent <PATH>             The staged agent binary (absolute, beside the installed one)
+|       --watchdog <PATH>          The staged watchdog binary (absolute, beside the installed one)
+|       --generation <GENERATION>  The window's number (default: NN_WINDOW_GENERATION)
+|       --socket <SOCKET>          Path of the agent's admin socket [default: /run/northnarrow/admin.sock]
+|   -h, --help                     Print help
+--- stderr
+(empty)
+
+### help.window-successor.short
+$ nn-admin window-successor -h
+exit: 0
+--- stdout
+(the same bytes as in help.window-successor.long)
+--- stderr
+(empty)
+
+### help.window-successor.subcommand
+$ nn-admin help window-successor
+exit: 0
+--- stdout
+(the same bytes as in help.window-successor.long)
+--- stderr
+(empty)
+
+### help.handover-state.long
+$ nn-admin handover-state --help
+exit: 0
+--- stdout
+| For the installer's script during an upgrade: the new agent's word on the handover (`attached`, `releasing`, `released`, `kept <why>`, `alone <why>`), printed only when its signature verifies with the agent's key and it is this window's and this boot's — otherwise `unknown <why>` (exit 3), on which the installer never removes the old set
+|
+| Usage: nn-admin handover-state [OPTIONS]
+|
+| Options:
+|       --state <PATH>                   The state file the new agent writes [default: /run/northnarrow/handover.state]
+|       --generation <GENERATION>        The window's number (default: NN_WINDOW_GENERATION)
+|       --agent-sig-key <AGENT_SIG_KEY>  Signing-key file whose published `agent.sig.pub` (next to it) verifies the state [default: /etc/northnarrow/agent.sig.key]
+|   -h, --help                           Print help
+--- stderr
+(empty)
+
+### help.handover-state.short
+$ nn-admin handover-state -h
+exit: 0
+--- stdout
+(the same bytes as in help.handover-state.long)
+--- stderr
+(empty)
+
+### help.handover-state.subcommand
+$ nn-admin help handover-state
+exit: 0
+--- stdout
+(the same bytes as in help.handover-state.long)
 --- stderr
 (empty)
 

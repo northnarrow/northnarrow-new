@@ -169,6 +169,19 @@ fn grant_now() -> Option<&'static FsGrantV2> {
     FS_GRANT_V2.get(0)
 }
 
+/// Lot 2.4b: the generation the window slot holds (0: none, or a window its
+/// agent closed) — what an upgrade's staged successor is bound to
+/// (`bpf_defense::exe_role`). Not whether the window is in force: the
+/// successor must stay the role's while the new agent loads, after the old
+/// agent's heartbeat has stopped.
+#[inline(always)]
+pub(crate) fn slot_generation() -> u64 {
+    match grant_now() {
+        Some(g) => g.generation,
+        None => 0,
+    }
+}
+
 #[inline(always)]
 fn closed(session: u32, generation: u64) -> bool {
     match TREE_CLOSED.get(0) {

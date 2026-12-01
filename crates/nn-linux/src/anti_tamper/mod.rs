@@ -50,6 +50,8 @@ pub use nn_core::anti_tamper::combat_allow;
 /// Lab PR 215: the deny hooks' fail-open counters (`DENY_FAIL_OPEN`).
 pub mod fail_open;
 pub mod filesystem;
+/// Lot 2.4b: the signed handover manifest (an upgrade with no gap).
+pub mod handover;
 pub mod mount_guard;
 pub mod network_isolate;
 /// The fix round of #654 (decision 3): no window opens in the middle of
@@ -60,6 +62,8 @@ pub mod pin_lock;
 /// Lot 2.2 (the review of #644): the preloaded libraries in the role
 /// processes, the census of the cgroup BPF programs on the agent's cgroups.
 pub mod role_watch;
+/// Lot 2.4b: an upgrade's staged successors (the handover).
+pub mod successor;
 /// FIM-009 self-upgrade (§15.1): userland arming path for the
 /// trusted-installer FS-pin override (fills the `FS_GRANT`
 /// stub the recon flagged).
@@ -475,6 +479,28 @@ fn attach_reporting(
     // the kernel before the hook attaches — installed after it, the lab's
     // 6.8 round recorded one read of journald's, made in between (journald
     // reads the agent's image for the attach's own log lines).
+    // Lot 2.4b: the map of an upgrade's staged successors, held for the
+    // window's member request (its id recorded at the load: the guard
+    // refuses a foreign write handle on it)
+    match ebpf
+        .take_map(successor::SUCCESSOR_MAP_NAME)
+        .ok_or_else(|| {
+            anyhow!(
+                "map {} missing from eBPF object",
+                successor::SUCCESSOR_MAP_NAME
+            )
+        })
+        .and_then(|m| {
+            aya::maps::HashMap::try_from(m)
+                .with_context(|| format!("{} is not a HashMap", successor::SUCCESSOR_MAP_NAME))
+        }) {
+        Ok(map) => successor::install_kernel_map(map),
+        Err(e) => warn!(
+            error = format!("{e:#}"),
+            "anti-tamper: an upgrade cannot hand over to its successor (its staged binaries \
+             cannot be named to the hooks): the upgrade drops the hooks first"
+        ),
+    }
     match ebpf
         .take_map(PTRACE_READ_QUIET_MAP_NAME)
         .ok_or_else(|| anyhow!("map {PTRACE_READ_QUIET_MAP_NAME} missing from eBPF object"))
