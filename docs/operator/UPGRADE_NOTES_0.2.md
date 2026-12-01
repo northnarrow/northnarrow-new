@@ -459,3 +459,44 @@ third party's.
 - **Still with a gap**: an upgrade from v0.1.1-alpha or older, any
   package-manager upgrade, a build from source (KNOWN_LIMITATIONS,
   "Upgrades that still leave a gap in the LSM hooks").
+
+## 17. The package flow without a gap, and the exit that works (lot 2.4c)
+
+- **A package upgrade hands the hooks over** (`apt`, `dnf`, `rpm -U`,
+  `dpkg -i`) when the running agent knows the handover (any release after
+  v0.1.1-alpha): the pre-unpack hook (`install.sh --package-prepare`)
+  leaves the agent running through the unpack, and the configure step
+  names the installed binaries as its successors, stops it and starts the
+  new agent beside its set (INSTALL_UPGRADE_UNINSTALL.md §6, "A package
+  upgrade with no gap"). From v0.1.1-alpha or older the first package
+  upgrade keeps its gap; the next one hands over.
+- **The packages ship `/usr/share/northnarrow/MANIFEST.sha256`**: the
+  installed binaries and units, our `postinst` / `%post` hook as the
+  package manager runs it, and `install.sh`. The agent names a package's
+  successors only for our configure hook, identified by those digests:
+  `rpm -vv` (which writes `set -x` before the hook) takes the purge path,
+  signed (`trusted_installer_tree_member_refused`).
+- **New files while a package upgrade runs**:
+  `/var/lib/northnarrow-upgrade/package-handover` (the transaction's
+  state, with the boot's id), the transaction's copies beside it,
+  hard links to the original inodes — `<bin>/.<name>.nn-prev` beside the
+  role binaries, `.<name>.nn-keep` beside every regular file of the
+  installed package under `/usr` — until the previous set is gone, and
+  after a rollback
+  `/var/lib/northnarrow-upgrade/package-rolled-back` (the configure step
+  and the `.rpm`'s `%posttrans` refuse until the package is installed
+  again). All are removed at the commit, the rollback or the package
+  manager's abort.
+- **A failed new agent rolls the package's files back** to the previous,
+  protected version; the package manager records the new one (`.deb`
+  half-configured, `.rpm` with a failed `%post` / `%posttrans`).
+- **An interrupted package upgrade**: before the agent's stop, the previous
+  agent runs on; after it, the host is protected again at the next boot or
+  by `NN_GRANT_KEY=… dpkg --configure -a` / `rpm -U --replacepkgs` with the
+  key (KNOWN_LIMITATIONS, "A package upgrade interrupted after the stop").
+- **The way out with the hooks pinned**: the scripts and the guide now
+  name a boot with `systemd.mask=northnarrow-agent.service
+  systemd.mask=northnarrow-watchdog.service` on the kernel command line,
+  not `systemctl disable` (refused while the hooks live). `rollback.sh`
+  run in such a boot restores and enables the previous version and starts
+  nothing (the system log says so; the next normal boot starts it).

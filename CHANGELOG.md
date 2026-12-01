@@ -19,6 +19,29 @@ tag makes this block that version's dated section. What changes for an
 operator is in `UPGRADE_NOTES_0.2.md`.
 
 #### Changed
+- Lot 2.4c: a package upgrade (`apt`, `dnf`, `rpm -U`, `dpkg -i`) hands the
+  running agent's BPF-LSM set over to the package's agent when the running
+  agent knows the handover: the agent runs on through the unpack, the
+  configure step names the installed binaries as its successors (by the
+  package's `MANIFEST.sha256`, which the packages now ship), stops it and
+  starts the new agent beside its set. Only our package's configure hook
+  may name them, identified by the SHA-256 of the scriptlet and of
+  `install.sh` read through one descriptor (`rpm -vv`, which changes the
+  hook, takes the purge path, signed). The pre-unpack hook keeps copies and
+  the original inodes of the package's files: a new agent that fails rolls
+  the files back by itself, the previous agent protected again and
+  `upgrade_rolled_back` signed, and the configure step refuses until the
+  package is installed again. A transaction prepared in another boot is
+  dropped and the configure step goes on as a plain one. Published
+  versions up to v0.1.1-alpha keep one gap on their first package upgrade
+  (KNOWN_LIMITATIONS).
+- Lot 2.4c: `install.sh`, `uninstall.sh`, `rollback.sh` and the guide no
+  longer tell you to `systemctl disable` the units and reboot while the
+  hooks are pinned (the enablement links are protected since lot 2.3a):
+  they name the exit that works, a boot with `systemd.mask=` on the kernel
+  command line; `rollback.sh` in such a boot restores and enables the
+  previous version and starts nothing. `install.sh` shows the agent's
+  `cannot judge` drop-in lines.
 - Lot 2.4b: `install.sh --upgrade` of a release tree hands the running
   agent's BPF-LSM set over to the new agent instead of removing it first:
   the new role binaries are named to the old agent before its stop

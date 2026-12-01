@@ -2162,7 +2162,12 @@ later scriptlets of other packages in the same transaction would be its
 members: our scriptlet closes it when its work ends, on every exit path —
 it goes with the agent's controlled stop on success, and a run that fails
 with the agent still running closes it through the agent's controlled
-restart (said, and recorded in the system log). `RPM_PACKAGE_NAME`, which
+restart (said, and recorded in the system log). One exception (lot 2.4c):
+the pre-unpack hook of an upgrade that hands over (§6, "A package upgrade
+with no gap") leaves its window open through the unpack, until the
+configure step's controlled stop or the package manager's exit — the
+scriptlets of other packages in the same run are members until then; they
+can name no successor. `RPM_PACKAGE_NAME`, which
 the `.rpm` hooks export for the `install.sh` they run (rpm 4.16 sets no
 `RPM_*` variable), is a hint for the script's choice of window only; the
 agent admits the window by the signed grant, the package manager's
@@ -2229,6 +2234,82 @@ both, the restart list stays in `/run/northnarrow-pkg-restart`, so running
 the configure step again (`dpkg --configure -a`) starts and checks the units
 again. A first install restarts and checks nothing.
 
+**A package upgrade with no gap (lot 2.4c).** When the running agent
+knows the handover (`nn-admin window-successor`: every release after
+v0.1.1-alpha), a package upgrade hands its hooks over as `install.sh
+--upgrade` does (§2.1, "The handover"), and the agent runs on through the
+unpack:
+
+1. The pre-unpack hook (`preinst upgrade`, `%pre` 2; `install.sh
+   --package-prepare`) opens the window for the package manager's process
+   tree and does **not** stop the agent. It copies every file the upgrade
+   may replace into a root-owned transaction directory under
+   `/var/lib/northnarrow-upgrade`, as `install.sh --upgrade` does, and
+   keeps the original inodes of the role binaries (`.<name>.nn-prev`) and
+   of every regular file of the installed package (`.<name>.nn-keep`) as
+   hard links beside them. The running set protects files by inode, and
+   ext4 hands a freed inode number to the next file created: without the
+   links, a file the package manager creates after the unpack (dpkg's own
+   database under `/var/lib/dpkg/updates`, in our lab) inherited a
+   protected number and was refused. The transaction's state, with the
+   boot's id, is in `/var/lib/northnarrow-upgrade/package-handover`.
+2. The configure step (`postinst configure`, `%post`; `install.sh
+   --package-configure`) runs in the pre-unpack hook's window when the
+   same package manager process runs both (`rpm`, `dnf`, `dpkg -i`), and
+   opens a new one with `NN_GRANT_KEY` otherwise (`apt-get` runs the
+   configure step in a second `dpkg`). It names the **installed**
+   binaries as the running agent's successors by their SHA-256 in the
+   package's `/usr/share/northnarrow/MANIFEST.sha256`, stops the agent
+   (its set stays attached), moves its pin root aside and starts the new
+   agent, which attaches its own set beside the old one, verifies it and
+   only then releases the old one. Then the health check, and the
+   transaction is committed: the copies and the links go.
+3. Only our package's configure hook may name the successors. The agent
+   reads the scriptlet the package manager runs and `install.sh` through
+   one descriptor each and compares their SHA-256 with the package's
+   manifest (it lists the `.deb`'s `postinst` and the `.rpm`'s `%post` as
+   rpm stores it); the environment the hook sets is necessary, never
+   enough. Another package's scriptlet in the same transaction, or our
+   hook as `rpm -vv` runs it (rpm writes `set -x` before it), names no
+   successor: refused and signed (`trusted_installer_tree_member_refused`),
+   and the upgrade takes the purge path (said; the gap of the purge path).
+4. A new agent that fails (its proof, its start or the health check) rolls
+   the files back from the copies, by their original inodes; the previous
+   agent starts and adopts its own set again, and signs
+   `upgrade_rolled_back`. The package manager still records the new
+   version: the `.deb` is half-configured, the `.rpm` installed with a
+   failed `%post`, and its `%posttrans` fails. Until the package is
+   installed again, the configure step and the `%posttrans` refuse and say
+   so (`/var/lib/northnarrow-upgrade/package-rolled-back`). Retry with
+   `NN_GRANT_KEY=… apt-get install --reinstall` / `dnf reinstall`, or
+   install the previous package (§6.2).
+
+A running agent of v0.1.1-alpha or older knows no successors: its package
+upgrade stops it before the unpack and keeps the gap it had (KNOWN_LIMITATIONS,
+"Upgrades that still leave a gap in the LSM hooks"). The upgrade after it
+hands over.
+
+**A package upgrade interrupted (lot 2.4c).** The successors a configure
+step names live as long as its window, which ends with the package
+manager's run: they never outlive it.
+
+- Interrupted **before the stop** (the unpack, or the configure step before
+  the agent's controlled stop): the previous agent runs on, enforcing. The
+  package is unconfigured; `NN_GRANT_KEY=… dpkg --configure -a` (rpm:
+  install the package again with the key) hands the hooks over.
+- Interrupted **after the stop** (the configure step killed, the power lost
+  mid-swap): the previous agent's set stays attached and enforcing in
+  `/sys/fs/bpf/northnarrow-handover`, but no agent runs in this boot —
+  no detection, no response — and nothing restarts it by itself: the
+  binaries in place are the new ones, which that set does not know.
+  The host is protected again **at the next boot** (the units are
+  enabled; the configure step, run again, drops the state of the other
+  boot and goes on as a plain one) or **by your action with the key**:
+  `sudo NN_GRANT_KEY=/path/to/admin.key dpkg --configure -a`, or on the
+  `.rpm` `sudo NN_GRANT_KEY=/path/to/admin.key rpm -U --replacepkgs
+  northnarrow-<ver>.x86_64.rpm`. A later release lets the watchdog
+  restart the agent on its own.
+
 ### 6.1 Verify a package before installing it
 
 The package's maintainer scripts run as root as soon as the package
@@ -2285,15 +2366,18 @@ re-serves it from a repository signed with a key the hosts trust.
 ### 6.2 What each package manager can roll back (lab PR 220)
 
 `install.sh --upgrade` rolls back on its own (§2): it keeps the copies. A
-package manager owns the files of a package upgrade, and the package's
-scripts cannot put the previous version back behind its back. What each
-one does when a NorthNarrow upgrade fails:
+package manager owns the files of a package upgrade; since lot 2.4c the
+package's scripts keep copies too, when the running agent knows the
+handover (§6, "A package upgrade with no gap"), and put the previous
+files back when the new agent fails — the package manager still records
+the new version. What each one does when a NorthNarrow upgrade fails:
 
 | Failure | dpkg / apt (`.deb`) | rpm / dnf (`.rpm`) |
 |---|---|---|
 | No usable `NN_GRANT_KEY` (the pre-unpack hook cannot stop the agent) | refused before any file changes; the previous version keeps running | the same (`%pre` fails, the package is not installed) |
 | The unpack fails (a file conflict, a full disk) | dpkg restores the previous files itself and its abort hooks start the stopped units again, failing loudly if one does not come back (DEP-010) | no rollback: check the units yourself (`systemctl is-active northnarrow-agent northnarrow-watchdog`) |
-| The new units do not pass the health check | **not restored**: the new files stay, the `postinst` fails, the package is half-configured; the units are as the failed start left them | **not restored**: the new package stays installed, the `%posttrans` fails |
+| The new units do not pass the health check, from a running agent that knows the handover (lot 2.4c, §6) | **restored by the configure step**: the previous files back from the copies, the previous agent running and protected, `upgrade_rolled_back` signed; the `postinst` fails and the package is half-configured | **restored by `%post`** the same way; rpm records the new package, `%post` and `%posttrans` fail |
+| The same, from v0.1.1-alpha or older (the pre-unpack hook stopped the agent) | **not restored**: the new files stay, the `postinst` fails, the package is half-configured; the units are as the failed start left them | **not restored**: the new package stays installed, the `%posttrans` fails |
 | Putting the previous version back | `sudo NN_GRANT_KEY=<key> dpkg -i northnarrow_<previous>_amd64.deb` (or `sudo NN_GRANT_KEY=<key> apt-get install northnarrow=<previous>` from a repository that has it) | `sudo NN_GRANT_KEY=<key> rpm -Uvh --oldpackage northnarrow-<previous>.x86_64.rpm`, or `dnf history undo` / `dnf downgrade northnarrow` when the previous package is still in a repository or dnf's cache |
 
 Keep the previous release's package until the upgraded host has passed its
