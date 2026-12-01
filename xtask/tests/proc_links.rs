@@ -179,6 +179,12 @@ const KNOWN: &[(&str, usize, &str)] = &[
         "the agent's own image (`/proc/self/exe`): read, no match",
     ),
     (
+        "agent/src/admin/handlers/window.rs",
+        1,
+        "lot 2.4c: the agent's own image (`/proc/self/exe`): its device and inode read, so a \
+         package's successor is never the running image — read, no match",
+    ),
+    (
         "crates/nn-linux/src/own_dropins.rs",
         1,
         "the agent's own image (`/proc/self/exe`): read, no match",

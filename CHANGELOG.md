@@ -53,6 +53,56 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   "Feedback report" issue template.
 
 #### Changed
+- Lot 2.4c: a package upgrade (`apt`, `dnf`, `rpm -U`, `dpkg -i`) hands the
+  running agent's BPF-LSM set over to the package's agent when the running
+  agent knows the handover: the agent runs on through the unpack, the
+  configure step names the installed binaries as its successors (by the
+  package's `MANIFEST.sha256`, which the packages now ship), stops it and
+  starts the new agent beside its set. Only our package's configure hook
+  may name them, identified by the SHA-256 of the scriptlet and of
+  `install.sh` read through one descriptor (`rpm -vv`, which changes the
+  hook, takes the purge path, signed). The pre-unpack hook keeps copies and
+  the original inodes of the package's files: a new agent that fails rolls
+  the files back by itself, the previous agent protected again and
+  `upgrade_rolled_back` signed, and the configure step refuses until the
+  package is installed again. Published
+  versions up to v0.1.1-alpha keep one gap on their first package upgrade
+  (KNOWN_LIMITATIONS).
+- Lot 2.4c: a package upgrade interrupted. A configure step ended after the
+  agent's stop no longer tries a plain start that cannot happen in that
+  boot: it says to reboot, then run it again with the key, and keeps the
+  original inodes the previous set protects until that set is gone. A
+  configure step with no transaction while the agent runs opens the
+  agent's window with the key, or refuses before writing anything. The
+  `.rpm` hooks take any count of 2 or more as an upgrade: after a power
+  loss rpm records both versions and the reinstall passes 3, which the
+  hooks ignored (the unpack was then refused by the running agent).
+- Lot 2.4c (fix round): a package upgrade interrupted before its configure
+  step rewrote the install manifest (a power loss, a crash, a reboot after
+  the unpack or after the stop) left a real upgrade's next boot without an
+  agent — it refuses binaries the manifest does not name — and the
+  configure step run after it ended "installed" starting nothing. That
+  step now starts the enabled units once it rewrote the manifest and runs
+  the health check, or fails saying what is missing, keeping the previous
+  version's copies of a transaction a power loss or a crash interrupted
+  until a step passes; the guide, KNOWN_LIMITATIONS and
+  UPGRADE_NOTES no longer say the agent starts by itself at that boot. The
+  original inodes of the package's files stay linked while any set of ours
+  may still name them — an agent that died before the configure step, an
+  earlier transaction unpacked but never configured, a refused stop, a
+  leftover handover directory at the commit (they were let go there, and
+  ext4 could hand a protected number to a new file). The package line's
+  scriptlet and `install.sh` are judged by the content their shells hold
+  open as well as by the file at their path. The manifest's limits are
+  said: nothing the agent checks signs it, and between the unpack and the
+  configure step a root can rewrite it with the files (KNOWN_LIMITATIONS).
+- Lot 2.4c: `install.sh`, `uninstall.sh`, `rollback.sh` and the guide no
+  longer tell you to `systemctl disable` the units and reboot while the
+  hooks are pinned (the enablement links are protected since lot 2.3a):
+  they name the exit that works, a boot with `systemd.mask=` on the kernel
+  command line; `rollback.sh` in such a boot restores and enables the
+  previous version and starts nothing. `install.sh` shows the agent's
+  `cannot judge` drop-in lines.
 - Lot 2.4b: `install.sh --upgrade` of a release tree hands the running
   agent's BPF-LSM set over to the new agent instead of removing it first:
   the new role binaries are named to the old agent before its stop

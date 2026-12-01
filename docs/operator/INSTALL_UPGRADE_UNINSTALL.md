@@ -144,9 +144,10 @@ the watchdog stays as it was — waits for its admin socket (30 s), opens
 the window, stops it again and goes on; the units end as they were (not
 restarted; the audit chain carries that agent's `agent_boot` and
 `agent_stop`). Without a key nothing is started or changed and the script
-names the two ways out: `--grant-key`, or `systemctl disable
-northnarrow-agent northnarrow-watchdog`, reboot (bpffs does not survive
-it), re-run, enable the units again. Before, `--grant-key` was ignored
+names the two ways out: `--grant-key`, or one boot with both units masked
+on the kernel command line (§4, "The exit with the hooks pinned"),
+the script run again in that boot (`install.sh` with `--no-enable`: the
+units stay enabled), then a normal reboot. Before, `--grant-key` was ignored
 in this state and the run ended in `PROTECTED`. An agent that does not
 start, a refused grant (the agent then keeps running: its stop needs the
 window) or a socket that does not come up is an explicit failure.
@@ -372,14 +373,23 @@ at `auth.crit`) and leaves `rollback.sh` in the transaction directory: the
 copies and the functions that restore them. Then:
 
 ```sh
-sudo systemctl disable northnarrow-agent northnarrow-watchdog
-sudo reboot                                      # bpffs does not survive it
+# boot once with both units masked: at the boot menu, add to the kernel
+# command line
+#   systemd.mask=northnarrow-agent.service systemd.mask=northnarrow-watchdog.service
 sudo bash /var/lib/northnarrow-upgrade/<time>-<pid>/rollback.sh
+sudo reboot                                      # a normal boot: the masks end
 ```
 
-It refuses while a unit runs or the pin root exists, then restores the
-previous files, enables the units that were enabled, starts the ones that
-ran (the previous agent signs `upgrade_rolled_back`) and runs the health
+`systemctl disable` is no way out there: since lot 2.3a the units'
+enablement links are protected while the hooks are pinned, with both units
+stopped too (lot 2.4c corrected the scripts' messages, which named it).
+In the masked boot neither unit starts, so no hook is pinned (bpffs does
+not survive a reboot). `rollback.sh` refuses while a unit runs or the pin
+root exists, then restores the previous files and enables the units that
+were enabled; in that masked boot it stops there (the previous version
+starts at the normal reboot). In a boot where the units are not masked it
+also starts the ones that ran (the previous agent signs
+`upgrade_rolled_back`) and runs the health
 check. When the new agent was refused for its install manifest (exit 78),
 "Recovering from a refused boot" in §5.1 opens its window without a reboot:
 start it once with the override, then re-run `install.sh --upgrade` from the
@@ -832,12 +842,20 @@ their exact names, nothing else in those directories.
 answered within 10 s (`ANSWER_TIMEOUT`), or, with stale protected pins, an
 installed agent that does not come up for the window. No window can open,
 and its hooks refuse the stop until the next boot (bpffs does not survive
-one). The script disables both units (their enablement links are not
-protected), copies itself to `/var/lib/northnarrow-uninstall/`, installs and
-enables `northnarrow-uninstall.service` — a one-shot ordered before the
-agent's unit that runs that copy with the same options and `--at-boot`,
-then removes itself — and exits **3**: reboot to finish. No key is needed on
-that path; nothing else is removed before the reboot. An agent that
+one). The script tries to disable both units, then copies itself to
+`/var/lib/northnarrow-uninstall/`, installs and enables
+`northnarrow-uninstall.service` — a one-shot ordered before the agent's
+unit that runs that copy with the same options and `--at-boot`, then
+removes itself — and exits **3**: reboot to finish. No key is needed on
+that path; nothing else is removed before the reboot. **With the hooks
+pinned the disable is refused** (lot 2.4c corrected this line, which said
+the enablement links were not protected: since lot 2.3a they are, with
+the agent stopped too): the script then stops (exit 1) with the exit that
+works today — one boot with both units masked on the kernel command line
+(`systemd.mask=northnarrow-agent.service
+systemd.mask=northnarrow-watchdog.service`, from the boot menu, that boot
+only), in which no hook is pinned and the script, run again, removes
+everything with no key. An agent that
 answers keeps the rule above: without the window, nothing is disabled.
 
 The lab verifies `uninstall.sh --purge --yes` leaves no binary, unit, pin,
@@ -1663,13 +1681,16 @@ no trusted-installer window can be opened (only a running agent opens one),
 so `uninstall.sh --grant-key` cannot stop the units or drop the pins. The
 pins do not survive a reboot:
 
-1. `sudo systemctl disable northnarrow-agent northnarrow-watchdog` (they
-   would start again at boot).
-2. Archive (step 0) — before the reboot, for the fallback chains.
-3. Reboot.
-4. `sudo ./deploy/uninstall.sh --purge` (no pins and both units inactive:
+1. Archive (step 0) — before the reboot, for the fallback chains.
+2. Reboot once with both units masked: at the boot menu, add
+   `systemd.mask=northnarrow-agent.service
+   systemd.mask=northnarrow-watchdog.service` to the kernel command line
+   (that boot only). `systemctl disable` does not work here: the units'
+   enablement links are protected while the hooks are pinned.
+3. `sudo ./deploy/uninstall.sh --purge` (no pins and both units inactive:
    no window is needed, and none is asked for).
-5. Install again (A.3); the units are enabled by the install.
+4. Reboot normally, then install again (A.3); the units are enabled by
+   the install.
 
 To keep the administrators' keys either way, copy `admin.pub` aside before
 the purge and put it back in a new `/etc/northnarrow` (0755, the file
@@ -1707,6 +1728,32 @@ supported.
   a hook argument it reads at a fixed position has moved
   (`KERNEL_COMPATIBILITY.md`, "Kernels from 6.9"). Verified on Debian 13
   (6.12) on 2026-10-16 (lab PR 164).
+- **The exit with the hooks pinned** (no agent answers, no key, or a
+  rollback the scripts could not finish). The deny hooks outlive their
+  agent on purpose, and since lot 2.3a they protect the units' enablement
+  links too, with both units stopped: `systemctl disable` is refused,
+  root's included. The exit that works today is one
+  boot with both units masked on the kernel command line — at the boot
+  menu add
+
+  ```
+  systemd.mask=northnarrow-agent.service systemd.mask=northnarrow-watchdog.service
+  ```
+
+  for that boot only. Neither unit starts, so no hook is pinned (bpffs does
+  not survive a reboot); run what the script named (`uninstall.sh`, the
+  upgrade's `rollback.sh`, `install.sh --no-enable`), then reboot normally:
+  the masks end with that boot. It needs a change of the boot command
+  line: at the console or the boot menu, or — by any root, remotely —
+  through the boot loader's configuration (`grubby --args`,
+  `/etc/default/grub` and `update-grub`, `grub-reboot`, `bootctl
+  set-oneshot`), which the agent does not watch: a root with no key can
+  take this exit too (KNOWN_LIMITATIONS, "Root can keep the agent from
+  starting at boot"). That boot is told: the off-host heartbeat verifier
+  says `NOT_BACK`, and the next start signs `boots_without_agent`. `install.sh`,
+  `uninstall.sh` and `rollback.sh` print this exit (lot 2.4c; they named
+  `systemctl disable` before). A way out that needs no boot menu, for a
+  host whose agent and watchdog are both gone for long, is planned.
 
 ## 5. Release artefacts and how to verify them
 
@@ -2121,7 +2168,16 @@ later scriptlets of other packages in the same transaction would be its
 members: our scriptlet closes it when its work ends, on every exit path —
 it goes with the agent's controlled stop on success, and a run that fails
 with the agent still running closes it through the agent's controlled
-restart (said, and recorded in the system log). `RPM_PACKAGE_NAME`, which
+restart (said, and recorded in the system log). One exception (lot 2.4c):
+the pre-unpack hook of an upgrade that hands over (§6, "A package upgrade
+with no gap") leaves its window open through the unpack, until the
+configure step's controlled stop or the package manager's exit — the
+scriptlets of other packages in the same run are members until then; they
+can name no successor while the package's manifest is the unpack's (a
+member — or, under apt, any root between its two `dpkg` runs — that
+rewrites the manifest together with the files it names is not told apart:
+KNOWN_LIMITATIONS, "The package flow trusts the package's files on
+disk"). `RPM_PACKAGE_NAME`, which
 the `.rpm` hooks export for the `install.sh` they run (rpm 4.16 sets no
 `RPM_*` variable), is a hint for the script's choice of window only; the
 agent admits the window by the signed grant, the package manager's
@@ -2188,6 +2244,127 @@ both, the restart list stays in `/run/northnarrow-pkg-restart`, so running
 the configure step again (`dpkg --configure -a`) starts and checks the units
 again. A first install restarts and checks nothing.
 
+**A package upgrade with no gap (lot 2.4c).** When the running agent
+knows the handover (`nn-admin window-successor`: every release after
+v0.1.1-alpha), a package upgrade hands its hooks over as `install.sh
+--upgrade` does (§2.1, "The handover"), and the agent runs on through the
+unpack:
+
+1. The pre-unpack hook (`preinst upgrade`, `%pre` 2; `install.sh
+   --package-prepare`) opens the window for the package manager's process
+   tree and does **not** stop the agent. It copies every file the upgrade
+   may replace into a root-owned transaction directory under
+   `/var/lib/northnarrow-upgrade`, as `install.sh --upgrade` does, and
+   keeps the original inodes of the role binaries (`.<name>.nn-prev`) and
+   of every regular file of the installed package (`.<name>.nn-keep`) as
+   hard links beside them. The running set protects files by inode, and
+   ext4 hands a freed inode number to the next file created: without the
+   links, a file the package manager creates after the unpack (dpkg's own
+   database under `/var/lib/dpkg/updates`, in our lab) inherited a
+   protected number and was refused. The transaction's state, with the
+   boot's id, is in `/var/lib/northnarrow-upgrade/package-handover`.
+2. The configure step (`postinst configure`, `%post`; `install.sh
+   --package-configure`) runs in the pre-unpack hook's window when the
+   same package manager process runs both (`rpm`, `dnf`, `dpkg -i`), and
+   opens a new one with `NN_GRANT_KEY` otherwise (`apt-get` runs the
+   configure step in a second `dpkg`). It names the **installed**
+   binaries as the running agent's successors by their SHA-256 in the
+   package's `/usr/share/northnarrow/MANIFEST.sha256`, stops the agent
+   (its set stays attached), moves its pin root aside and starts the new
+   agent, which attaches its own set beside the old one, verifies it and
+   only then releases the old one. Then the health check, and the
+   transaction is committed: the copies and the links go.
+3. Only our package's configure hook, as the package's manifest names
+   it, may name the successors. The agent reads the scriptlet the package
+   manager runs and `install.sh` through one descriptor each, compares
+   their SHA-256 with the package's manifest (it lists the `.deb`'s
+   `postinst` and the `.rpm`'s `%post` as rpm stores it), and requires
+   each shell to hold that same content open (the file it reads from:
+   another file put at the path is refused; a rewrite of that same file
+   in place is not told apart); the environment the hook sets is
+   necessary, never enough. The manifest itself is the package's file on
+   disk, root's, and signed by nothing the agent checks (the `.rpm`'s
+   signature covers the package file): a root that rewrites it together
+   with the scripts and the binaries between the unpack and the configure
+   step is not told apart (KNOWN_LIMITATIONS). Another package's scriptlet in the same transaction, or our
+   hook as `rpm -vv` runs it (rpm writes `set -x` before it), names no
+   successor: refused and signed (`trusted_installer_tree_member_refused`),
+   and the upgrade takes the purge path (said; the gap of the purge path).
+4. A new agent that fails (its proof, its start or the health check) rolls
+   the files back from the copies, by their original inodes; the previous
+   agent starts and adopts its own set again, and signs
+   `upgrade_rolled_back`. The package manager still records the new
+   version: the `.deb` is half-configured, the `.rpm` installed with a
+   failed `%post`, and its `%posttrans` fails. Until the package is
+   installed again, the configure step and the `%posttrans` refuse and say
+   so (`/var/lib/northnarrow-upgrade/package-rolled-back`). Retry with
+   `NN_GRANT_KEY=… apt-get install --reinstall` / `dnf reinstall`, or
+   install the previous package (§6.2).
+
+A running agent of v0.1.1-alpha or older knows no successors: its package
+upgrade stops it before the unpack and keeps the gap it had (KNOWN_LIMITATIONS,
+"Upgrades that still leave a gap in the LSM hooks"). The upgrade after it
+hands over.
+
+**A package upgrade interrupted (lot 2.4c).** The successors a configure
+step names live as long as its window, which ends with the package
+manager's run: they never outlive it.
+
+- **Who can end the configure step.** Not root from outside its window:
+  `kill -9` to it, a write to its scope's `cgroup.kill` and SysRq
+  (`/proc/sysrq-trigger`) are refused (`Operation not permitted`; the
+  window tree's signal guard since 2.3a, and the SysRq guard). What is
+  left is a power loss or a crash, and a process inside the window's own
+  tree: under apt or `dpkg -i`, another package's scriptlet of the same
+  dpkg run (KNOWN_LIMITATIONS).
+- Ended **before the stop**, in the same boot (the unpack, or the
+  configure step before the agent's controlled stop): the previous agent
+  runs on, enforcing (if it died meanwhile, its set stays pinned at the
+  canonical root and the configure step treats it as the case below). The
+  package is unconfigured;
+  `NN_GRANT_KEY=… dpkg --configure -a` (rpm: install the package again
+  with the key, below) hands the hooks over.
+- Ended **after the stop**, in the same boot: the previous agent's set
+  stays attached and enforcing in `/sys/fs/bpf/northnarrow-handover`, but
+  no agent runs in this boot — no detection, no response — and nothing
+  restarts it by itself: the binaries in place are the new ones, which
+  that set does not know. **The key does not help in this boot**: no
+  agent can start beside that set without a window, and no window opens
+  without an agent. The configure step run again says so (`no agent can
+  start in this boot`), keeps the original inodes that set protects, and
+  fails. **Reboot**, then run the configure step (below): a boot starts
+  the installed agent only when its binaries are the ones the install
+  manifest names, and the configure step rewrites that manifest.
+- **The power lost** (or a crash, or a reboot): what the next boot starts
+  depends on the install manifest. Lost once the configure step rewrote
+  it (while the new agent starts, during its health check), the boot
+  starts the new agent by itself. Lost before (after the unpack — under
+  apt the whole gap between its two `dpkg` runs —, after the stop and the
+  move), a real upgrade's boot **refuses the new agent** (its binaries are
+  not the ones the manifest names): no agent runs until the configure
+  step runs again. (The lab of lot 2.4c first packed one build three
+  times: the binaries did not change, and its boots started the agent at
+  each stage; a later lot lets the boot start protected.) The package
+  stays unconfigured — the `.deb` half-configured, the `.rpm` recorded
+  twice (`rpm -q northnarrow` lists both versions) — until then.
+
+The action with the key, after the boot: `sudo NN_GRANT_KEY=/path/to/admin.key
+dpkg --configure -a`, or on the `.rpm` `sudo NN_GRANT_KEY=/path/to/admin.key
+rpm -U --replacepkgs --oldpackage northnarrow-<ver>.x86_64.rpm` with the
+newer of the two packages (it removes both records). The key is needed
+only when an agent runs after the boot. The step drops the links of the
+other boot's transaction; it rewrites the install manifest; when no agent
+runs and the units are enabled, it starts them and runs the health check
+— it fails, naming what is missing, if the agent does not come up. After
+a power loss, a crash or a reboot it keeps that transaction's copies of
+the previous version (in `/var/lib/northnarrow-upgrade/<transaction>/backup`)
+until a configure step passes; a configure step that ended after the stop
+and was run again in the same boot (`no agent can start in this boot`)
+has removed them already, and the way back is then the previous package
+(§6.2). With an agent running it goes on as a plain configure step in
+its window (a controlled restart of the agent). A later release lets the watchdog
+restart the agent on its own after a configure step ended after the stop.
+
 ### 6.1 Verify a package before installing it
 
 The package's maintainer scripts run as root as soon as the package
@@ -2244,15 +2421,18 @@ re-serves it from a repository signed with a key the hosts trust.
 ### 6.2 What each package manager can roll back (lab PR 220)
 
 `install.sh --upgrade` rolls back on its own (§2): it keeps the copies. A
-package manager owns the files of a package upgrade, and the package's
-scripts cannot put the previous version back behind its back. What each
-one does when a NorthNarrow upgrade fails:
+package manager owns the files of a package upgrade; since lot 2.4c the
+package's scripts keep copies too, when the running agent knows the
+handover (§6, "A package upgrade with no gap"), and put the previous
+files back when the new agent fails — the package manager still records
+the new version. What each one does when a NorthNarrow upgrade fails:
 
 | Failure | dpkg / apt (`.deb`) | rpm / dnf (`.rpm`) |
 |---|---|---|
 | No usable `NN_GRANT_KEY` (the pre-unpack hook cannot stop the agent) | refused before any file changes; the previous version keeps running | the same (`%pre` fails, the package is not installed) |
 | The unpack fails (a file conflict, a full disk) | dpkg restores the previous files itself and its abort hooks start the stopped units again, failing loudly if one does not come back (DEP-010) | no rollback: check the units yourself (`systemctl is-active northnarrow-agent northnarrow-watchdog`) |
-| The new units do not pass the health check | **not restored**: the new files stay, the `postinst` fails, the package is half-configured; the units are as the failed start left them | **not restored**: the new package stays installed, the `%posttrans` fails |
+| The new units do not pass the health check, from a running agent that knows the handover (lot 2.4c, §6) | **restored by the configure step**: the previous files back from the copies, the previous agent running and protected, `upgrade_rolled_back` signed; the `postinst` fails and the package is half-configured | **restored by `%post`** the same way; rpm records the new package, `%post` and `%posttrans` fail |
+| The same, from v0.1.1-alpha or older (the pre-unpack hook stopped the agent) | **not restored**: the new files stay, the `postinst` fails, the package is half-configured; the units are as the failed start left them | **not restored**: the new package stays installed, the `%posttrans` fails |
 | Putting the previous version back | `sudo NN_GRANT_KEY=<key> dpkg -i northnarrow_<previous>_amd64.deb` (or `sudo NN_GRANT_KEY=<key> apt-get install northnarrow=<previous>` from a repository that has it) | `sudo NN_GRANT_KEY=<key> rpm -Uvh --oldpackage northnarrow-<previous>.x86_64.rpm`, or `dnf history undo` / `dnf downgrade northnarrow` when the previous package is still in a repository or dnf's cache |
 
 Keep the previous release's package until the upgraded host has passed its

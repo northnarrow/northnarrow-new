@@ -71,7 +71,7 @@ NN_HOST_ENV=(REPO_ROOT TARGET_DIR BIN_DIR UNIT_DIR EXPORT_DIR NN_AUDIT_GROUP)
 NN_TEST_ENV=(DROPIN_ROOT ETC_DIR STATE_DIR BPFFS_ROOT RUN_DIR JOURNALD_NS_CONF JOURNALD_NS_RUNTIME UPGRADE_TXN_ROOT
     HEALTH_TIMEOUT ROLLBACK_MARKER PKG_RESTART_FILE HOST_BTF HOST_LSM HOST_SYSTEMD_DIR HOST_OS_RELEASE HOST_BPFFS
     LOGIN_DEFS PROC_ROOT NFT_DIRS ADMIN_SOCKET ADMIN_SOCKET_WAIT BCC_TOOL_GLOBS BPF_TOOL_PATH OWN_IDS_FILE
-    LSM_DRAIN_TIMEOUT ENABLE_LINK_ROOT STAGE_ROOT FINISH_DIR ANSWER_TIMEOUT SELF_SCRIPT HANDOVER_EXIT_WAIT)
+    LSM_DRAIN_TIMEOUT ENABLE_LINK_ROOT STAGE_ROOT FINISH_DIR ANSWER_TIMEOUT SELF_SCRIPT HANDOVER_EXIT_WAIT PKG_HANDOVER_FILE PKG_ROLLED_BACK_FILE)
 NN_TEST_HARNESS=0
 if [[ $EUID -ne 0 ]]; then
     NN_TEST_HARNESS=1
@@ -94,7 +94,7 @@ NN_SCRIPT_ENV=(REPO_ROOT TARGET_DIR BIN_DIR UNIT_DIR DROPIN_ROOT ETC_DIR STATE_D
     JOURNALD_NS_CONF UPGRADE_TXN_ROOT HEALTH_TIMEOUT ROLLBACK_MARKER PKG_RESTART_FILE NN_AUDIT_GROUP HOST_BTF
     HOST_LSM HOST_SYSTEMD_DIR HOST_OS_RELEASE HOST_BPFFS LOGIN_DEFS PROC_ROOT NFT_DIRS ADMIN_SOCKET
     ADMIN_SOCKET_WAIT BCC_TOOL_GLOBS BPF_TOOL_PATH OWN_IDS_FILE LSM_DRAIN_TIMEOUT EXPORT_DIR ENABLE_LINK_ROOT
-    STAGE_ROOT HANDOVER_EXIT_WAIT)
+    STAGE_ROOT HANDOVER_EXIT_WAIT PKG_HANDOVER_FILE PKG_ROLLED_BACK_FILE)
 # (a real host's run again keeps its layout only: test_only_env above)
 (( ${NN_TEST_HARNESS:-1} )) || NN_SCRIPT_ENV=("${NN_HOST_ENV[@]}")
 NN_REEXEC_ARGS=()
@@ -119,6 +119,10 @@ JOURNALD_NS_CONF=${JOURNALD_NS_CONF:-/etc/systemd/journald@northnarrow.conf}
 # copies of every file a run replaces live here until the run is over —
 # outside the agent's own directories, which its hooks protect.
 UPGRADE_TXN_ROOT=${UPGRADE_TXN_ROOT:-/var/lib/northnarrow-upgrade}
+# lot 2.4c: a package transaction's state (its pre-unpack hook to its
+# configure step), and the record of one this host rolled back
+PKG_HANDOVER_FILE=${PKG_HANDOVER_FILE:-$UPGRADE_TXN_ROOT/package-handover}
+PKG_ROLLED_BACK_FILE=${PKG_ROLLED_BACK_FILE:-$UPGRADE_TXN_ROOT/package-rolled-back}
 # How long the restarted units have to prove their health (upgrade_health_check).
 HEALTH_TIMEOUT=${HEALTH_TIMEOUT:-60}
 # What a rolled-back upgrade leaves for the restored agent to sign
@@ -162,10 +166,16 @@ ADMIN_KEY_OUT=/root/northnarrow-admin.key
 #                        leaves the check to the rpm %posttrans)
 #   --package-verify     rpm %posttrans: that health check, once the whole
 #                        transaction is over
+#   --package-prepare    lot 2.4c, the pre-unpack hook of an upgrade: with a
+#                        running agent that takes successors, back the files
+#                        up and keep it running through the unpack (its
+#                        hooks stay enforcing); --package-configure then
+#                        hands them over. Else as --package-stop.
 # All three run with BIN_DIR=/usr/bin UNIT_DIR=/usr/lib/systemd/system and
 # REPO_ROOT=/usr/share/northnarrow (the package's data tree).
 MODE=full
 PKG_RESTART_FILE=${PKG_RESTART_FILE:-/run/northnarrow-pkg-restart}
+PKG_PREPARE=0
 DEFER_HEALTH=0
 VERIFY=1
 # Lab PR 220: a release tree installs only at "attested" — the default, so
@@ -239,6 +249,7 @@ while [[ $# -gt 0 ]]; do
         --grant-key) GRANT_KEY=$2; shift ;;
         --admin-key-out) ADMIN_KEY_OUT=$2; shift ;;
         --package-stop) MODE=stop ;;
+        --package-prepare) MODE=stop; PKG_PREPARE=1 ;;
         --package-configure) MODE=configure ;;
         --package-verify) MODE=verify ;;
         --defer-health-check) DEFER_HEALTH=1 ;;
@@ -325,6 +336,7 @@ while [[ $# -gt 0 ]]; do
             echo "  -h, --help             this help"
             echo "  For the package manager's hooks only (the .deb and .rpm call them; not for a manual install):"
             echo "  --package-stop         stop the running units before the package manager replaces the files"
+            echo "  --package-prepare      an upgrade's pre-unpack step: keep a running agent through the unpack when it can hand over"
             echo "  --package-configure    install the units and configuration the package put in place, and start them"
             echo "  --package-verify       check the started agent's health after a package transaction"
             echo "  --defer-health-check   with --package-configure: leave the health check to --package-verify"
@@ -1347,7 +1359,9 @@ txn_restore() {
         rm -f "$p.nn-new"
         # lot 2.4b: a role binary back by its own inode (`.nn-prev`), the
         # one the old set knows
-        if (( ${HANDOVER:-0} )) && handover_restore_role "$p"; then continue; fi
+        if (( ${HANDOVER:-0} || ${PKG_HANDOVER:-0} )) && handover_restore_role "$p"; then continue; fi
+        # lot 2.4c: the package flow's files back by their own inodes too
+        if (( ${PKG_HANDOVER:-0} )) && pkg_keep_restore "$p"; then continue; fi
         [[ -e "$TXN_DIR/backup$p" || -L "$TXN_DIR/backup$p" ]] || continue
         rm -f "$p.nn-rollback"
         if ! { mkdir -p "$(dirname "$p")" && cp -a "$TXN_DIR/backup$p" "$p.nn-rollback" && mv -fT "$p.nn-rollback" "$p"; }; then
@@ -1509,21 +1523,25 @@ txn_take_down_new() {
     ! nn_unit_has_procs northnarrow-agent && ! nn_unit_has_procs northnarrow-watchdog
 }
 # A pending rollback: this file's functions and the transaction's values in
-# $TXN_DIR/rollback.sh, to run once nothing protects the files any more —
-# both units disabled and the host rebooted (bpffs does not survive it).
+# $TXN_DIR/rollback.sh, to run once nothing protects the files any more: in
+# a boot with both units masked on the kernel command line (lot 2.4c:
+# `systemctl disable` is refused while the hooks are pinned, lot 2.3a).
 txn_write_resume() {   # <stage> <reason>
     local f="$TXN_DIR/rollback.sh"
     printf '%s\n' ${UNITS_TO_RESTART[@]+"${UNITS_TO_RESTART[@]}"} > "$TXN_DIR/units"
     {
         echo '#!/usr/bin/env bash'
         echo "# install.sh, $(date -u +%Y-%m-%dT%H:%M:%SZ): the upgrade $old_ver -> $new_ver failed ($1)"
-        echo "# and its rollback could not finish. Once neither NorthNarrow unit runs and $BPFFS_ROOT is gone:"
-        echo "#   systemctl disable northnarrow-agent northnarrow-watchdog; reboot; sudo bash $f"
-        echo "# It restores the previous files, enables and starts the previous units and checks them."
+        echo "# and its rollback could not finish. Boot once with both units masked (kernel command line:"
+        echo "#   systemd.mask=northnarrow-agent.service systemd.mask=northnarrow-watchdog.service), then"
+        echo "#   sudo bash $f; then reboot normally."
+        echo "# It restores the previous files and enables the previous units; in a boot where they are not"
+        echo "# masked it also starts them and checks them."
         echo 'set -uo pipefail'
         declare -p TXN_DIR BIN_DIR UNIT_DIR ETC_DIR RUN_DIR STATE_DIR BPFFS_ROOT ADMIN_SOCKET ROLLBACK_MARKER HEALTH_TIMEOUT NN_TS_RE NN_SELF
         declare -f txn_restore json_str write_rollback_marker unit_main_pid own_events agent_deny_hooks \
-            watchdog_registered health_once upgrade_health_check nn_rollback_resume
+            watchdog_registered health_once upgrade_health_check nn_rollback_resume nn_units_masked_at_boot \
+            masked_boot_help
         printf 'nn_rollback_resume %q %q %q %q\n' "$1" "$2" "$new_ver" "$old_ver"
     } > "$f" && chmod 0700 "$f"
 }
@@ -1534,15 +1552,17 @@ nn_rollback_resume() {   # (rollback.sh) <stage> <reason> <failed version> <rest
         echo "rollback.sh: must run as root" >&2
         return 1
     fi
+    local NN_SELF=rollback.sh
     for u in northnarrow-agent northnarrow-watchdog; do
         if systemctl is-active --quiet "$u.service"; then
-            echo "rollback.sh: $u is running and its hooks protect the files: systemctl disable" >&2
-            echo "rollback.sh: northnarrow-agent northnarrow-watchdog, reboot, then run this again" >&2
+            echo "rollback.sh: $u is running and its hooks protect the files:" >&2
+            masked_boot_help "run this again" >&2
             return 1
         fi
     done
     if [[ -d "$BPFFS_ROOT" ]]; then
-        echo "rollback.sh: $BPFFS_ROOT is still there (pinned hooks): disable both units, reboot, run this again" >&2
+        echo "rollback.sh: $BPFFS_ROOT is still there (pinned hooks):" >&2
+        masked_boot_help "run this again" >&2
         return 1
     fi
     if ! txn_restore; then
@@ -1551,9 +1571,20 @@ nn_rollback_resume() {   # (rollback.sh) <stage> <reason> <failed version> <rest
     fi
     systemctl daemon-reload
     while IFS= read -r u; do
-        if [[ -n "$u" ]]; then systemctl enable "$u"; fi
+        if [[ -n "$u" ]]; then
+            systemctl enable "$u" || echo "rollback.sh: WARNING: systemctl enable $u failed (masked in this boot: its enablement links were never removed)" >&2
+        fi
     done < "$TXN_DIR/enabled"
     mapfile -t units < "$TXN_DIR/units"
+    if (( ${#units[@]} )) && nn_units_masked_at_boot; then
+        # the marker lives in the run directory, which the reboot empties:
+        # the system log keeps this rollback instead (not signed)
+        logger -p auth.warning -t northnarrow-install -- "rollback.sh: $3 rolled back to $4 ($1: $2) in a boot that masks the units; they start at the next boot" 2>/dev/null || true
+        echo "rollback.sh: the previous files ($4) are back; this boot masks the units: reboot normally —"
+        echo "rollback.sh: the previous version starts at boot (${units[*]}); then remove $TXN_DIR"
+        echo "rollback.sh: (this rollback is in the system log, not signed: its marker would not survive the reboot)"
+        return 0
+    fi
     if (( ${#units[@]} )); then
         write_rollback_marker "$1" "$2" "$3" "$4" "$(basename "$TXN_DIR")" || echo "rollback.sh: WARNING: $ROLLBACK_MARKER not written" >&2
         for u in northnarrow-agent northnarrow-watchdog; do
@@ -1570,6 +1601,14 @@ nn_rollback_resume() {   # (rollback.sh) <stage> <reason> <failed version> <rest
     fi
     echo "rollback.sh: rolled back to $4${units[*]:+ (${units[*]} healthy)}; remove $TXN_DIR"
 }
+# Lot 2.4c: this boot masks our units on the kernel command line (the
+# exit `masked_boot_help` names): they cannot start in it.
+nn_units_masked_at_boot() {
+    local cmdline=/proc/cmdline
+    # test knob: honoured only off root, never on a real host
+    [[ $EUID == 0 ]] || cmdline=${NN_CMDLINE_FILE:-$cmdline}
+    grep -Eq '(^| )systemd\.mask=northnarrow-(agent|watchdog)(\.service)?( |$)' "$cmdline" 2>/dev/null
+}
 txn_stuck() {   # <stage> <reason> <why>
     local st
     txn_write_resume "$1" "$2"
@@ -1578,11 +1617,9 @@ txn_stuck() {   # <stage> <reason> <why>
     echo "install.sh: ROLLBACK INCOMPLETE — $3." >&2
     echo "install.sh: the upgrade $old_ver -> $new_ver failed ($1: $2), and the previous files are not all" >&2
     echo "install.sh: back ($st): this host may be without a working NorthNarrow agent. To finish:" >&2
-    echo "install.sh:   systemctl disable northnarrow-agent northnarrow-watchdog; reboot (bpffs does not survive it);" >&2
-    echo "install.sh:   sudo bash $TXN_DIR/rollback.sh — it restores the previous files from $TXN_DIR," >&2
-    echo "install.sh:   enables and starts the previous units and checks them" >&2
+    masked_boot_help "run: sudo bash $TXN_DIR/rollback.sh (it restores the previous files from $TXN_DIR and enables the previous units)" >&2
     echo "install.sh: (docs/operator/INSTALL_UPGRADE_UNINSTALL.md §2)." >&2
-    logger -p auth.crit -t northnarrow-install -- "upgrade rollback incomplete ($3): disable both units, reboot, run $TXN_DIR/rollback.sh" 2>/dev/null || true
+    logger -p auth.crit -t northnarrow-install -- "upgrade rollback incomplete ($3): boot once with systemd.mask=northnarrow-agent.service systemd.mask=northnarrow-watchdog.service, run $TXN_DIR/rollback.sh, reboot" 2>/dev/null || true
     exit 4
 }
 txn_rollback() {   # <exit status of the failure>
@@ -1645,6 +1682,8 @@ txn_rollback() {   # <exit status of the failure>
             record="none: the restored agent does not read $ROLLBACK_MARKER (older than lab PR 220); this message and the system log line are the record"
         fi
     fi
+    # lot 2.4c: before the copies go (its kept files are listed there)
+    if (( ${PKG_HANDOVER:-0} )); then pkg_handover_rolled_back "$stage" "$reason"; fi
     rm -rf "$TXN_DIR"
     echo "" >&2
     echo "install.sh: UPGRADE ROLLED BACK — $new_ver failed ($stage: $reason)." >&2
@@ -1951,6 +1990,14 @@ install_summary() {
 # <<< install_summary
 
 require_root
+# Lot 2.4c (the line lot FB1 wrote): one friendly line at the end of a
+# successful install or upgrade — on a terminal only, and only when the
+# installed nn-admin knows the verb (an older one never names it)
+feedback_line() {
+    [[ -t 1 ]] || return 0
+    "$BIN_DIR/nn-admin" feedback-report --help >/dev/null 2>&1 || return 0
+    echo "Thank you for trying NorthNarrow! To help us catch false alarms, \`sudo nn-admin feedback-report\` writes an anonymous report for you to read and share by hand (nothing is ever sent automatically)."
+}
 if [[ $MODE == verify ]]; then
     # Lab PR 220: the rpm %posttrans, after the whole transaction (the old
     # package's scriptlets included): the health of the units the configure
@@ -1959,6 +2006,8 @@ if [[ $MODE == verify ]]; then
     [[ -s "$PKG_RESTART_FILE" ]] || exit 0
     mapfile -t UNITS_TO_RESTART < "$PKG_RESTART_FILE"
     pkg_health_or_fail "${UNITS_TO_RESTART[@]}" || exit 1
+    # the rpm's last word on an upgrade it checked
+    feedback_line
     exit 0
 fi
 if [[ $MODE != full ]]; then
@@ -2493,6 +2542,19 @@ removed_advisor_preflight() {
     echo "install.sh: (docs/operator/UPGRADE_NOTES_WAVE4.md). Nothing was changed." >&2
     return 1
 }
+# The lines of the agent's `--own-dropins check` behind its exit 3, on
+# stderr: each drop-in it would move, and (the handed line of #666) each
+# one it cannot judge (`cannot judge <path>: <why>`) — the reason of a
+# refusal is never only the exit status.
+own_dropins_show() {   # <the check's output>
+    local l
+    while IFS= read -r l; do
+        case $l in
+            "would move "*) echo "install.sh:   ${l#would move }" >&2 ;;
+            "cannot judge "*) echo "install.sh:   $l" >&2 ;;
+        esac
+    done <<< "$1"
+}
 own_dropins_preflight() {
     (( ${DROPINS_CHECKED:-0} )) && return 0
     DROPINS_CHECKED=1
@@ -2508,9 +2570,7 @@ own_dropins_preflight() {
             return 0 ;;
     esac
     echo "install.sh: the drop-in directories of the agent's own units hold drop-ins this release's agent quarantines:" >&2
-    while IFS= read -r l; do
-        [[ $l == "would move "* ]] && echo "install.sh:   ${l#would move }" >&2
-    done <<< "$DROPINS_FOUND"
+    own_dropins_show "$DROPINS_FOUND"
     if (( ! ${ACCEPT_DROPIN_QUARANTINE:-0} )); then
         echo "install.sh: REFUSED — remove them (or move them out of those directories), or re-run with" >&2
         echo "install.sh: --accept-dropin-quarantine to have them moved to /var/lib/northnarrow/quarantine/dropins" >&2
@@ -2559,9 +2619,7 @@ own_dropins_warn() {
     own_dropins_kept "$found"
     (( rc == 3 )) || return 0
     echo "install.sh: WARNING: the drop-in directories of the agent's own units hold drop-ins this release's agent judges harmful — left in place:" >&2
-    while IFS= read -r l; do
-        [[ $l == "would move "* ]] && echo "install.sh:   ${l#would move }" >&2
-    done <<< "$found"
+    own_dropins_show "$found"
     echo "install.sh: remove them, or move them out inside a trusted-installer window (docs/operator/UPGRADE_NOTES_WAVE4.md section 9)." >&2
     return 0
 }
@@ -3325,9 +3383,591 @@ handover_restore_role() {   # <installed path>
 }
 handover_commit() {
     local r
+    # the fix round of #674 (P2-A): a leftover handover directory that could
+    # not be removed (`alone`) still names the previous role binaries'
+    # inodes: their links stay until it goes (the next upgrade, or a reboot)
+    if [[ -e "$(handover_dir)" || -L "$(handover_dir)" ]]; then
+        echo "$NN_SELF: $(handover_dir) is still there: the previous role binaries stay kept by their inodes (.nn-prev) until it goes"
+        return 0
+    fi
     for r in "${HANDOVER_ROLES[@]}"; do rm -f -- "$(handover_prev_of "$BIN_DIR/$r")"; done
 }
 # <<< upgrade_handover
+# >>> package_handover (run by xtask/tests/install_scripts.rs)
+# Lot 2.4c: a package upgrade with no instant without our hooks. The
+# pre-unpack hook (--package-prepare), with a running agent that takes
+# successors, leaves it RUNNING: the files it would replace are backed up
+# (the transaction directory), the role binaries kept by their inodes
+# (`.nn-prev`, as an upgrade by this script does: a restored agent is then
+# its own set's), and this state written — the window for the package
+# manager's tree stays open for the unpack, the hooks enforcing. The
+# configure step (--package-configure, pkg_handover_stop) names the
+# installed files to the running agent as its successors (held to the
+# package's MANIFEST.sha256 through one descriptor), asks its controlled
+# stop, moves its pin root aside and starts the package's agent beside it,
+# which releases the old set once its own is attached and proven. A
+# failure from the stop on rolls the files back to the previous version,
+# its agent adopting its own set again (txn_rollback), and leaves the
+# rolled-back record: the package manager reports the failure, and the next
+# configure step of the same package refuses until the package is
+# installed again (its files are the previous version's).
+PKG_HANDOVER=0
+PKG_RESUME_TXN=""
+PKG_KEPT=0
+PKG_PROC=/proc
+# test knob: honoured only off root, never on a real host
+[[ $EUID == 0 ]] || PKG_PROC=${NN_TEST_PROC:-$PKG_PROC}
+# <ppid> <start> of process $1 (/proc/<pid>/stat: fields 4 and 22, read
+# after the command's closing parenthesis).
+pkg_proc_ppid_start() {
+    local s
+    local -a f
+    s=$(cat -- "$PKG_PROC/$1/stat" 2>/dev/null) || return 1
+    s=${s##*) }
+    read -ra f <<< "$s"
+    [[ ${f[1]:-} =~ ^[0-9]+$ && ${f[19]:-} =~ ^[0-9]+$ ]] || return 1
+    echo "${f[1]} ${f[19]}"
+}
+# The process that started this script's scriptlet (the package manager
+# the window --for-package is rooted at), as "<pid> <start>".
+pkg_line_root() {
+    local sp=${NN_TEST_PPID:-$PPID} pm st
+    [[ $EUID == 0 ]] && sp=$PPID
+    read -r pm _ <<< "$(pkg_proc_ppid_start "$sp")" || return 1
+    [[ -n $pm ]] || return 1
+    read -r _ st <<< "$(pkg_proc_ppid_start "$pm")" || return 1
+    [[ -n $st ]] || return 1
+    echo "$pm $st"
+}
+# Lab round r1 on Ubuntu 24.04 (ext4): with the previous agent running
+# through the unpack, its set still protects the inodes of the files the
+# unpack replaced; ext4 gives their numbers to the next new files, and the
+# set refused their write-open — apt's second dpkg (the configure run,
+# outside any window) could not write its own database ("unable to create
+# /var/lib/dpkg/updates/tmp.i: Operation not permitted"). Every regular
+# file of the installed package is kept by its inode beside itself
+# (`.<name>.nn-keep`, the role binaries by their `.nn-prev`) until the
+# previous set is gone: dropped at the commit (released or purged), put
+# back by its own inode at a rollback (the restored agent's set knows it).
+# Lot 2.4c (resume after an interrupted upgrade): the boot a package
+# transaction was prepared in — a state from another boot is not resumed
+# (the reboot emptied the pin roots; the agent running now started from the
+# files in place)
+pkg_boot_id() {
+    local f=/proc/sys/kernel/random/boot_id
+    # test knob: honoured only off root, never on a real host
+    [[ $EUID == 0 ]] || f=${NN_TEST_BOOT_ID_FILE:-$f}
+    cat -- "$f" 2>/dev/null
+}
+pkg_keep_of() { echo "${1%/*}/.${1##*/}.nn-keep"; }
+pkg_keep_list() {   # the installed package's files, by its package manager
+    if command -v dpkg-query >/dev/null 2>&1 && dpkg-query -W northnarrow >/dev/null 2>&1; then
+        dpkg-query -L northnarrow 2>/dev/null
+    elif command -v rpm >/dev/null 2>&1 && rpm -q northnarrow >/dev/null 2>&1; then
+        rpm -ql northnarrow 2>/dev/null
+    fi
+}
+pkg_keep_files() {
+    local f
+    : > "$TXN_DIR/keep" || return 1
+    while IFS= read -r f; do
+        [[ $f == /usr/* && $f != *..* && -f $f && ! -L $f ]] || continue
+        case $f in "$BIN_DIR/northnarrow-agent"|"$BIN_DIR/northnarrow-watchdog") continue ;; esac
+        rm -f -- "$(pkg_keep_of "$f")"
+        ln -f -- "$f" "$(pkg_keep_of "$f")" 2>/dev/null || return 1
+        echo "$f" >> "$TXN_DIR/keep"
+    done < <(pkg_keep_list)
+}
+pkg_keep_restore() {   # <path>: back by its own inode
+    local k
+    k=$(pkg_keep_of "$1")
+    [[ -f $k && ! -L $k ]] && mv -fT -- "$k" "$1"
+}
+pkg_keep_drop() {
+    local f
+    [[ -n ${TXN_DIR:-} && -f $TXN_DIR/keep ]] || return 0
+    while IFS= read -r f; do
+        [[ -n $f ]] && rm -f -- "$(pkg_keep_of "$f")"
+    done < "$TXN_DIR/keep"
+}
+# A previous set left enforcing from the handover directory (the configure
+# step killed after the agent's stop) protects the original inodes of the
+# package's files until it goes — at the next boot, or removed in a window:
+# their links (.nn-keep, .nn-prev) are kept until then, named in
+# <state>.keep-deferred with the boot. A freed number would be handed to
+# the next file created (ext4) and that file refused.
+pkg_keep_deferred_file() { echo "$PKG_HANDOVER_FILE.keep-deferred"; }
+pkg_keep_link_ok() {   # <link>: one of our kept links, by its name
+    case $1 in */../*|*/..|*/./*) return 1 ;; esac
+    case ${1##*/} in .*.nn-keep|.*.nn-prev) ;; *) return 1 ;; esac
+    # test knob: honoured only off root, never on a real host
+    [[ $1 == /usr/* || $EUID != 0 ]]
+}
+# The fix round of #674 (P2-A): whether a previous set of ours may still
+# name the original inodes — its handover directory (`handover`), or the
+# canonical pin root holding pins (`root`: the set of a previous agent kept
+# running through the unpack, or of one that died since).
+pkg_prev_set_lives() {   # <handover|root>...
+    local s
+    for s in "$@"; do
+        case $s in
+            handover) [[ -e "$(handover_dir)" || -L "$(handover_dir)" ]] && return 0 ;;
+            root)
+                [[ -L $BPFFS_ROOT ]] && return 0
+                [[ -d $BPFFS_ROOT && -n $(ls -A -- "$BPFFS_ROOT" 2>/dev/null) ]] && return 0 ;;
+        esac
+    done
+    return 1
+}
+# The fix round of #674 (P2-A): one helper for every site that lets the
+# kept links go (.nn-keep of the files in $TXN_DIR/keep, .nn-prev of the
+# role binaries) — the commit, an agent gone before the configure step, an
+# earlier transaction's state. A link whose inode its own path still holds
+# goes (no number is freed); the others go only when no set in <sets>
+# lives, else they stay, named in the deferred record with the boot and
+# those sets, until that set is gone (pkg_keep_deferred_drop). PKG_KEPT=1
+# when one stayed. The staged role binaries go.
+pkg_links_let_go() {   # <sets>...
+    local f l r out
+    local -a paths=() kept=()
+    PKG_KEPT=0
+    if [[ -n ${TXN_DIR:-} && -f $TXN_DIR/keep ]]; then
+        while IFS= read -r f; do
+            [[ -n $f ]] && paths+=("$f")
+        done < "$TXN_DIR/keep"
+    fi
+    for r in "${HANDOVER_ROLES[@]}"; do
+        paths+=("$BIN_DIR/$r")
+        rm -f -- "$BIN_DIR/$r.nn-new"
+    done
+    for f in "${paths[@]}"; do
+        case $f in
+            "$BIN_DIR/northnarrow-agent"|"$BIN_DIR/northnarrow-watchdog") l=$(handover_prev_of "$f") ;;
+            *) l=$(pkg_keep_of "$f") ;;
+        esac
+        [[ -e $l || -L $l ]] || continue
+        if [[ $l -ef $f ]] || ! pkg_prev_set_lives "$@"; then
+            rm -f -- "$l"
+        else
+            kept+=("$l")
+        fi
+    done
+    (( ${#kept[@]} )) || return 0
+    PKG_KEPT=1
+    out=$(pkg_keep_deferred_file)
+    # a record of this boot is added to, never replaced
+    if ! { [[ -f $out && ! -L $out ]] && [[ $(sed -n 's/^boot=//p' "$out" | head -1) == "$(pkg_boot_id)" ]]; }; then
+        rm -f -- "$out"
+        echo "boot=$(pkg_boot_id)" > "$out" || return 0
+    fi
+    {
+        for r in "$@"; do echo "set=$r"; done
+        for l in "${kept[@]}"; do echo "link=$l"; done
+    } >> "$out" && chmod 0600 "$out"
+    echo "install.sh: a previous set of ours may still enforce ($*) until the next boot: the original inodes it protects stay kept until it goes"
+}
+# 1 while that set still enforces in this boot (the links kept)
+pkg_keep_deferred_drop() {
+    local f k v boot="" links=() sets=()
+    f=$(pkg_keep_deferred_file)
+    [[ -f $f && ! -L $f ]] || return 0
+    while IFS='=' read -r k v; do
+        case $k in
+            boot) boot=$v ;;
+            set) case $v in handover|root) sets+=("$v") ;; esac ;;
+            link) links+=("$v") ;;
+        esac
+    done < "$f"
+    (( ${#sets[@]} )) || sets=(handover)
+    if [[ $boot == "$(pkg_boot_id)" ]] && pkg_prev_set_lives "${sets[@]}"; then
+        return 1
+    fi
+    for v in ${links[@]+"${links[@]}"}; do
+        pkg_keep_link_ok "$v" && rm -f -- "$v"
+    done
+    rm -f -- "$f"
+    echo "$NN_SELF: the previous set is gone: the original inodes kept for it are let go"
+}
+# A state an earlier pre-unpack hook left whose configure step never ran
+# (its unpack failed, and rpm runs no abort hook; or an unpack that
+# completed and was never configured — `dpkg --unpack`, apt stopped by
+# another package): its copies dropped, its links let go. The fix round of
+# #674 (P2-A): a state of this boot whose unpack completed keeps the links
+# whose paths hold new files while the set the agent kept running names
+# them (it runs the previous image): 1, and no handover — the agent is
+# stopped for the unpack, its set purged, then they go.
+pkg_handover_drop_stale() {
+    local txn boot
+    [[ -e $PKG_HANDOVER_FILE ]] || return 0
+    txn=$(sed -n 's/^txn=//p' "$PKG_HANDOVER_FILE" | head -1)
+    boot=$(sed -n 's/^boot=//p' "$PKG_HANDOVER_FILE" | head -1)
+    echo "$NN_SELF: an earlier package transaction's state ($PKG_HANDOVER_FILE) is dropped: its configure step never ran"
+    [[ $txn == "$UPGRADE_TXN_ROOT"/* && $txn != *..* ]] || txn=""
+    if [[ $boot == "$(pkg_boot_id)" ]]; then
+        TXN_DIR=$txn pkg_links_let_go handover root
+    else
+        TXN_DIR=$txn pkg_links_let_go
+    fi
+    [[ -z $txn ]] || rm -rf -- "$txn"
+    rm -f -- "$PKG_HANDOVER_FILE"
+    (( ! PKG_KEPT ))
+}
+pkg_handover_prepare() {
+    local r u root
+    if ! pkg_keep_deferred_drop; then
+        # its links must not be replaced by this transaction's
+        echo "$NN_SELF: a previous set still enforces from $(handover_dir) (an earlier upgrade killed after its stop): no handover — the agent is stopped for the unpack" >&2
+        return 1
+    fi
+    # the fix round of #674 (mini-hunt of P2-A): a leftover handover
+    # directory with no record (an earlier script upgrade's, `alone`) still
+    # names the inodes of its role links: never replaced here
+    if pkg_prev_set_lives handover; then
+        echo "$NN_SELF: $(handover_dir) is still there (an earlier upgrade's set): no handover — the agent is stopped for the unpack" >&2
+        return 1
+    fi
+    if ! pkg_handover_drop_stale; then
+        echo "$NN_SELF: that transaction's unpack replaced files the running set still protects: no handover — the agent is stopped for the unpack" >&2
+        return 1
+    fi
+    rm -f -- "$PKG_ROLLED_BACK_FILE"
+    if ! root=$(pkg_line_root); then
+        echo "$NN_SELF: the package manager above this hook cannot be read: no handover — the agent is stopped for the unpack" >&2
+        return 1
+    fi
+    TXN_DIR="$UPGRADE_TXN_ROOT/$(date -u +%Y%m%dT%H%M%SZ)-$$"
+    if ! { install -d -m 0700 -o root -g root "$UPGRADE_TXN_ROOT" && chmod 0700 "$UPGRADE_TXN_ROOT" \
+           && install -d -m 0700 -o root -g root "$TXN_DIR" \
+           && txn_targets > "$TXN_DIR/targets" && txn_backup; }; then
+        echo "$NN_SELF: the installed files could not be backed up into $TXN_DIR: no handover — the agent is stopped for the unpack" >&2
+        rm -rf -- "$TXN_DIR"
+        return 1
+    fi
+    for u in northnarrow-agent northnarrow-watchdog; do
+        if systemctl is-enabled --quiet "$u.service" 2>/dev/null; then echo "$u.service"; fi
+    done > "$TXN_DIR/enabled"
+    for r in "${HANDOVER_ROLES[@]}"; do
+        rm -f -- "$(handover_prev_of "$BIN_DIR/$r")"
+        if ! ln -f -- "$BIN_DIR/$r" "$(handover_prev_of "$BIN_DIR/$r")" 2>/dev/null; then
+            echo "$NN_SELF: the installed $r could not be kept by its inode: no handover — the agent is stopped for the unpack" >&2
+            handover_forget
+            rm -rf -- "$TXN_DIR"
+            return 1
+        fi
+    done
+    if ! pkg_keep_files; then
+        echo "$NN_SELF: the installed package's files could not be kept by their inodes: no handover — the agent is stopped for the unpack" >&2
+        pkg_keep_drop
+        handover_forget
+        rm -rf -- "$TXN_DIR"
+        return 1
+    fi
+    if ! { printf 'txn=%s\nold_ver=%s\nunits=%s\nwindow=%s\nroot=%s\nboot=%s\nat=%s\n' "$TXN_DIR" "$old_ver" \
+             "${UNITS_TO_RESTART[*]}" "${NN_WINDOW_GENERATION:-}" "$root" "$(pkg_boot_id)" "$(date -u +%FT%TZ)" \
+             > "$PKG_HANDOVER_FILE.nn-new" && chmod 0600 "$PKG_HANDOVER_FILE.nn-new" \
+           && mv -fT -- "$PKG_HANDOVER_FILE.nn-new" "$PKG_HANDOVER_FILE"; }; then
+        echo "$NN_SELF: $PKG_HANDOVER_FILE could not be written: no handover — the agent is stopped for the unpack" >&2
+        rm -f -- "$PKG_HANDOVER_FILE.nn-new"
+        pkg_keep_drop
+        handover_forget
+        rm -rf -- "$TXN_DIR"
+        return 1
+    fi
+    # the units run on: nothing for an abort hook to start again
+    rm -f -- "$PKG_RESTART_FILE"
+    # the window stays open for the unpack (the configure step's stop ends it)
+    NN_PKG_WINDOW=0
+    echo "$NN_SELF: $old_ver keeps running through the unpack, its hooks enforcing; the package's configure step hands them over"
+    logger -p auth.notice -t northnarrow-install -- "$NN_SELF: package upgrade prepared ($TXN_DIR): the agent runs on through the unpack, window ${NN_WINDOW_GENERATION:-?}" 2>/dev/null || true
+    return 0
+}
+# The state the pre-unpack hook wrote, read field by field (never sourced):
+# the transaction directory (inside $UPGRADE_TXN_ROOT, with its targets),
+# the version and units that ran, the window and the line's root. 1 when
+# there is none, or none usable (said).
+pkg_handover_load() {
+    local k v txn="" units="" u
+    [[ -n ${PKG_HANDOVER_FILE:-} && -e $PKG_HANDOVER_FILE ]] || return 1
+    if [[ -L $PKG_HANDOVER_FILE || ! -f $PKG_HANDOVER_FILE ]]; then
+        echo "$NN_SELF: $PKG_HANDOVER_FILE is not a regular file: ignored" >&2
+        return 1
+    fi
+    PKG_OLD_VER="" PKG_WINDOW="" PKG_ROOT=""
+    local boot=""
+    while IFS='=' read -r k v; do
+        case $k in
+            boot) boot=$v ;;
+            txn) txn=$v ;;
+            old_ver) PKG_OLD_VER=$v ;;
+            units) units=$v ;;
+            window) PKG_WINDOW=$v ;;
+            root) PKG_ROOT=$v ;;
+        esac
+    done < "$PKG_HANDOVER_FILE"
+    if [[ $txn != "$UPGRADE_TXN_ROOT"/* || $txn == *..* || ! -d $txn || ! -s $txn/targets ]]; then
+        echo "$NN_SELF: $PKG_HANDOVER_FILE names no transaction of this host's ($txn): ignored" >&2
+        return 1
+    fi
+    UNITS_TO_RESTART=()
+    for u in $units; do
+        case $u in
+            northnarrow-agent|northnarrow-watchdog) UNITS_TO_RESTART+=("$u") ;;
+            *) echo "$NN_SELF: $PKG_HANDOVER_FILE names a unit not ours ($u): ignored" >&2; return 1 ;;
+        esac
+    done
+    [[ $PKG_WINDOW =~ ^[0-9]*$ && $PKG_ROOT =~ ^([0-9]+\ [0-9]+)?$ ]] || {
+        echo "$NN_SELF: $PKG_HANDOVER_FILE is malformed: ignored" >&2
+        return 1
+    }
+    if [[ $boot != "$(pkg_boot_id)" ]]; then
+        # no set of that boot is left: every link goes
+        TXN_DIR=$txn pkg_links_let_go
+        if systemctl is-active --quiet northnarrow-agent.service; then
+            echo "$NN_SELF: $PKG_HANDOVER_FILE was prepared in another boot (the host restarted during the package transaction): its agent and pin roots are gone, the agent running now started from the installed files — dropped, the configure step goes on as a plain one"
+            rm -rf -- "$txn"
+            rm -f -- "$PKG_HANDOVER_FILE"
+            return 1
+        fi
+        # The fix round of #674 (P1): a real upgrade interrupted before this
+        # step rewrote the install manifest — the boot refused the installed
+        # agent (its binaries are not the ones the manifest names). This step
+        # rewrites it, then starts the enabled units and checks their health
+        # (pkg_resume_units); the copies of the previous version stay until
+        # that check passed (pkg_resume_drop).
+        echo "$NN_SELF: $PKG_HANDOVER_FILE was prepared in another boot (the host restarted during the package transaction) and no agent runs: the boot refused the installed agent, whose binaries the install manifest does not name until this step rewrites it. The previous version's copies stay in $txn until the agent passes its health check."
+        PKG_RESUME_TXN=$txn
+        return 1
+    fi
+    TXN_DIR=$txn
+    old_ver=${PKG_OLD_VER:-unknown}
+    PKG_HANDOVER=1
+    UPGRADE=1
+}
+# The configure step of a prepared transaction: the window (the pre-unpack
+# hook's, when this step runs under the same package manager's process —
+# rpm, dpkg -i —, else a new one: apt runs the configure step in another
+# dpkg), the installed files named as the running agent's successors, its
+# controlled stop, then its pin root moved aside (the handover) or, when it
+# took no successors, purged (the gap of the purge path, said). Until the
+# stop completes a failure changes nothing: the previous agent runs on, the
+# state kept for a retry (`dpkg --configure -a`, `rpm --reinstall`); from
+# the stop on a failure rolls back (txn_on_exit).
+# Lot 2.4c (lab r7): a configure step with no transaction of this boot (the
+# host restarted mid-transaction: dropped above; or a configure run again)
+# while the agent runs: its writes under /etc/northnarrow need the agent's
+# window — with the key, or refused before anything is written.
+pkg_configure_window() {
+    systemctl is-active --quiet northnarrow-agent.service || return 0
+    (( ${NN_WINDOW_INHERITED:-0} )) && return 0
+    if [[ -z $GRANT_KEY ]]; then
+        echo "install.sh: the agent runs and protects its files: this configure step needs its window — nothing changed." >&2
+        echo "install.sh: Run: NN_GRANT_KEY=/path/to/admin.key dpkg --configure -a (rpm: install the package again with the key)" >&2
+        return 1
+    fi
+    NN_REEXEC_OK=1
+    open_trusted_installer_window "$GRANT_KEY" || {
+        echo "install.sh: no window: the package stays unconfigured, the running agent protected — run the configure step again" >&2
+        return 1
+    }
+}
+# The fix round of #674 (P1): a configure step with no transaction of this
+# boot and no restart list, while the agent does not run and its unit is
+# enabled — the boot refused the installed agent (a package upgrade
+# interrupted before this step rewrote the install manifest: the binaries
+# in place are not the ones it named), or the units were stopped by hand.
+# The enabled units are started once this step rewrote the manifest, and
+# their health checked (pkg_health_or_fail; the rpm's %posttrans): never
+# "installed" with no agent and no word. Their restart list is kept for
+# that check and for a configure step run again.
+pkg_resume_units() {
+    local u
+    systemctl is-active --quiet northnarrow-agent.service && return 0
+    systemctl is-enabled --quiet northnarrow-agent.service 2>/dev/null || return 0
+    UNITS_TO_RESTART=()
+    for u in northnarrow-agent northnarrow-watchdog; do
+        if systemctl is-enabled --quiet "$u.service" 2>/dev/null; then UNITS_TO_RESTART+=("$u"); fi
+    done
+    if ! printf '%s\n' "${UNITS_TO_RESTART[@]}" > "$PKG_RESTART_FILE"; then
+        echo "install.sh: $PKG_RESTART_FILE could not be written: the agent is not running and this configure step cannot check its start — nothing changed; run it again" >&2
+        return 1
+    fi
+    UPGRADE=1
+    echo "install.sh: the agent is not running and its units are enabled${PKG_RESUME_TXN:+ (the package transaction interrupted in another boot)}: this configure step starts ${UNITS_TO_RESTART[*]} once it rewrote the install manifest, and checks their health"
+}
+# The fix round of #674 (P1): the other boot's transaction, kept for its
+# copies until the agent this step started passed its health check.
+pkg_resume_drop() {
+    [[ -n ${PKG_RESUME_TXN:-} ]] || return 0
+    rm -rf -- "$PKG_RESUME_TXN"
+    rm -f -- "$PKG_HANDOVER_FILE"
+    echo "install.sh: the package transaction interrupted in another boot is complete: its copies ($PKG_RESUME_TXN) are removed"
+    PKG_RESUME_TXN=""
+}
+pkg_handover_stop() {
+    local here out outf rc=0 own_ids
+    new_ver=$("$BIN_DIR/northnarrow-agent" --version 2>/dev/null </dev/null | head -1) || true
+    new_ver=${new_ver:-unknown}
+    echo "install.sh: PACKAGE UPGRADE — running: $old_ver → installed by the package: $new_ver"
+    if (( ! ${#UNITS_TO_RESTART[@]} )) || ! systemctl is-active --quiet northnarrow-agent.service; then
+        if pkg_prev_set_lives handover root; then
+            # its set still enforces from the handover directory (a run
+            # killed after the stop) or — the fix round of #674 (P2-A) —
+            # from the canonical root (the agent died before this step: a
+            # crash, a kill, its restart into the unpacked binary): the
+            # inodes it protects stay kept, and nothing can configure or
+            # start in this boot — that set took no successor beyond the
+            # window, and refuses the configure step's writes with no agent
+            # to open one (lab r7). The units are enabled: the next boot
+            # starts the installed agent.
+            here=$(handover_dir)
+            pkg_prev_set_lives handover || here=$BPFFS_ROOT
+            echo "install.sh: the agent the pre-unpack hook kept running is not running now, and its set still enforces from $here: no agent can start in this boot (no window opens without one)" >&2
+            pkg_links_let_go handover root
+            rm -rf -- "$TXN_DIR"
+            rm -f -- "$PKG_HANDOVER_FILE"
+            PKG_HANDOVER=0
+            # the fix round of #674 (P1): the boot starts the installed agent
+            # only when its binaries are the ones the install manifest names
+            # — this step rewrites it, so a real upgrade's boot refuses it
+            echo "install.sh: reboot, then run the configure step again: NN_GRANT_KEY=/path/to/admin.key dpkg --configure -a (rpm: install the package again with the key; the key is needed only if an agent runs after the boot)." >&2
+            echo "install.sh: It rewrites the install manifest, starts the agent and checks its health. Until then no agent runs: the boot refuses an installed agent whose binaries changed (the manifest still names the previous ones)." >&2
+            return 3
+        fi
+        echo "install.sh: the agent the pre-unpack hook kept running is not running now: no handover — the package's units start as a plain start" >&2
+        pkg_links_let_go handover root
+        rm -rf -- "$TXN_DIR"
+        rm -f -- "$PKG_HANDOVER_FILE"
+        PKG_HANDOVER=0
+        return 0
+    fi
+    here=$(pkg_line_root) || here=""
+    if [[ -n $PKG_ROOT && $here == "$PKG_ROOT" && -n $PKG_WINDOW ]]; then
+        NN_WINDOW_INHERITED=1
+        NN_WINDOW_GENERATION=$PKG_WINDOW
+        export NN_WINDOW_GENERATION
+        nn_record_window inherited "the pre-unpack hook's window $PKG_WINDOW (the same package manager's run)"
+        echo "install.sh: inside the pre-unpack hook's window $PKG_WINDOW (the same package manager's run)"
+    else
+        if [[ -z $GRANT_KEY ]]; then
+            echo "install.sh: the configure step runs in another package manager's process than the pre-unpack hook (apt runs" >&2
+            echo "install.sh: dpkg twice): its window needs the trusted-installer key. $old_ver keeps running, protected." >&2
+            echo "install.sh: Run: NN_GRANT_KEY=/path/to/admin.key dpkg --configure -a" >&2
+            exit 1
+        fi
+        NN_REEXEC_OK=1
+        open_trusted_installer_window "$GRANT_KEY" || {
+            echo "install.sh: $old_ver keeps running, protected; the package stays unconfigured — run the configure step again" >&2
+            exit 1
+        }
+        # never closed through the agent's controlled restart here: a
+        # restart now would run the binary the unpack installed, which the
+        # running set does not know (it ends with the stop below, or at its
+        # deadline)
+        NN_PKG_WINDOW=0
+    fi
+    WINDOW_OPENED=1
+    # the successors: the files the unpack installed (the package's
+    # MANIFEST.sha256 holds their digests); asked from this shell itself
+    HANDOVER=0
+    if nn_admin_knows window-successor; then
+        outf=$(mktemp) || outf=""
+        if [[ -n $outf ]]; then
+            "$BIN_DIR/nn-admin" window-successor --agent "$BIN_DIR/northnarrow-agent" \
+                --watchdog "$BIN_DIR/northnarrow-watchdog" >"$outf" 2>&1 </dev/null || rc=$?
+            out=$(cat -- "$outf"); rm -f -- "$outf"
+            if (( rc == 0 )); then
+                rm -f -- "$HANDOVER_STATE"
+                HANDOVER=1
+                echo "install.sh: the package's binaries are named to the running agent: its set stays enforcing until the new agent proves its own"
+            else
+                echo "install.sh: the running agent did not take the package's binaries (signed by it): ${out//$'\n'/ } — the purge path (a gap until the new agent attaches)" >&2
+            fi
+        fi
+    fi
+    # the purge path: the role links stay until the commit (a refused stop
+    # keeps them for the retry; a rollback restores the role binaries by
+    # their own inodes, txn_restore) — the fix round of #674 (P2-A)
+    own_ids=$(read_own_prog_ids)
+    for u in northnarrow-watchdog northnarrow-agent; do
+        echo "install.sh: stopping $u ($(systemctl is-active "$u.service" 2>/dev/null | tr -d '\n'))"
+    done
+    if ! stop_nn_units; then
+        echo "install.sh: the agent refused its controlled stop: $old_ver keeps running, protected; the package stays unconfigured" >&2
+        exit 1
+    fi
+    # from here on a failure rolls the package's files back
+    TXN=1
+    TXN_T0=$(date '+%F %T')
+    TXN_SUMS=$(cat "$TXN_DIR/sums" 2>/dev/null)
+    TXN_PHASE=stop
+    trap txn_on_exit EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    for u in northnarrow-watchdog northnarrow-agent; do
+        if nn_unit_has_procs "$u"; then
+            TXN_REASON="$u did not stop"
+            exit 1
+        fi
+    done
+    if (( HANDOVER )); then
+        handover_move_root || { TXN_REASON="the pin root could not be moved aside for the handover"; exit 1; }
+    else
+        handover_drop_leftover
+        purge_pin_root || { TXN_REASON="the pin root could not be removed"; exit 1; }
+        wait_own_programs_unloaded "$own_ids" || { TXN_REASON="the previous BPF programs did not unload"; exit 1; }
+    fi
+}
+# The transaction committed: its state gone.
+pkg_handover_done() {
+    rm -f -- "$PKG_HANDOVER_FILE"
+    logger -p auth.notice -t northnarrow-install -- "$NN_SELF: package upgrade $old_ver -> $new_ver complete${HANDOVER:+ (handover $HANDOVER)}" 2>/dev/null || true
+}
+# Rolled back: the files are the previous version's while the package
+# manager records the new one — said where the package manager's next run
+# reads it.
+pkg_handover_rolled_back() {   # <stage> <reason>
+    local f
+    # the package's other files back by their own inodes too (the data
+    # tree): the restored set protects those, never a reused number
+    if [[ -n ${TXN_DIR:-} && -f $TXN_DIR/keep ]]; then
+        while IFS= read -r f; do
+            [[ -n $f ]] && { pkg_keep_restore "$f" || true; }
+        done < "$TXN_DIR/keep"
+    fi
+    rm -f -- "$PKG_HANDOVER_FILE"
+    { printf 'failed=%s\nrestored=%s\nstage=%s\nat=%s\n' "$new_ver" "$old_ver" "$1" "$(date -u +%FT%TZ)"; } \
+        > "$PKG_ROLLED_BACK_FILE" 2>/dev/null && chmod 0600 "$PKG_ROLLED_BACK_FILE"
+    echo "install.sh: the package manager records $new_ver, but its files were rolled back to $old_ver (running)." >&2
+    echo "install.sh: Install the package again to retry (apt-get install --reinstall / dnf reinstall, with NN_GRANT_KEY)," >&2
+    echo "install.sh: or install the previous package; until then the configure step and the rpm's check refuse." >&2
+}
+# A transaction this host rolled back: 1, said, until the package is
+# installed again (its pre-unpack hook clears it).
+pkg_rolled_back_check() {
+    local f="" r="" s=""
+    [[ -n ${PKG_ROLLED_BACK_FILE:-} && -f $PKG_ROLLED_BACK_FILE ]] || return 0
+    f=$(sed -n 's/^failed=//p' "$PKG_ROLLED_BACK_FILE" | head -1)
+    r=$(sed -n 's/^restored=//p' "$PKG_ROLLED_BACK_FILE" | head -1)
+    s=$(sed -n 's/^stage=//p' "$PKG_ROLLED_BACK_FILE" | head -1)
+    echo "install.sh: the package upgrade to ${f:-?} was ROLLED BACK (${s:-?}): this host runs ${r:-the previous version}, whose files" >&2
+    echo "install.sh: are in place. Install the package again to retry, or install the previous package ($PKG_ROLLED_BACK_FILE)." >&2
+    return 1
+}
+# <<< package_handover
+# >>> masked_boot (the same text in install.sh and uninstall.sh; xtask/tests/install_scripts.rs keeps them equal)
+# Lot 2.4c (the exit that works today): the units' enablement links are
+# protected while the hooks are pinned (lot 2.3a), with both units stopped
+# too, so `systemctl disable` is refused. A boot with both units masked on
+# the kernel command line starts neither: no hook is pinned in that boot,
+# and the masks end with it.
+masked_boot_help() {   # <what to do in that boot>
+    echo "$NN_SELF:     boot ONCE with both units masked: add to the kernel command line (the boot menu)"
+    echo "$NN_SELF:       systemd.mask=northnarrow-agent.service systemd.mask=northnarrow-watchdog.service"
+    echo "$NN_SELF:     — that boot only: neither unit starts and no hook is pinned —, $1,"
+    echo "$NN_SELF:     then reboot normally. (\`systemctl disable\` is refused while the hooks are pinned.)"
+}
+# <<< masked_boot
 # >>> stale_pin_root (the same text in install.sh and uninstall.sh; xtask/tests/install_scripts.rs keeps them equal)
 # External audit DEP-020 (NN-AUD-440): both units inactive and the pin root
 # of an agent that is gone still there. Its deny hooks outlive it on purpose,
@@ -3344,8 +3984,8 @@ stale_pin_root_help() {
     echo "$NN_SELF: opens only through a running agent. Either:"
     echo "$NN_SELF:   - re-run with --grant-key <admin key carrying the trusted-installer role>: the installed"
     echo "$NN_SELF:     agent is started for the window, then stopped again; or"
-    echo "$NN_SELF:   - systemctl disable northnarrow-agent northnarrow-watchdog, reboot (bpffs does not survive"
-    echo "$NN_SELF:     a reboot), re-run, then enable the units again."
+    echo "$NN_SELF:   - with no key:"
+    masked_boot_help "re-run this script (install.sh with --no-enable: the units stay enabled)"
 }
 start_agent_for_window() {
     local i
@@ -3367,11 +4007,21 @@ start_agent_for_window() {
 
 UNITS_TO_RESTART=()
 if [[ $MODE == configure ]]; then
+    # Lot 2.4c: a package transaction the pre-unpack hook prepared (the
+    # agent ran on through the unpack): its hooks handed over here. A
+    # configure step of a transaction this host rolled back refuses.
+    pkg_rolled_back_check || exit 1
+    pkg_keep_deferred_drop || true
+    if pkg_handover_load; then
+        pkg_handover_stop || exit 1
     # The package's pre-unpack hook already stopped the units and dropped
     # the pins; it left the list of units to start again.
-    if [[ -s "$PKG_RESTART_FILE" ]]; then
+    elif [[ -s "$PKG_RESTART_FILE" ]]; then
         mapfile -t UNITS_TO_RESTART < "$PKG_RESTART_FILE"
         UPGRADE=1
+    else
+        pkg_configure_window || exit 1
+        pkg_resume_units || exit 1
     fi
 else
 STARTED_FOR_WINDOW=0
@@ -3402,6 +4052,9 @@ if [[ $MODE == stop ]]; then
     # Written before anything is stopped: if a later step fails, the
     # package's abort hook still knows what to start again.
     rm -f "$PKG_RESTART_FILE"
+    # lot 2.4c: a new package transaction (an upgrade, a reinstall, the
+    # removal) ends the refusal a rolled-back one left (pkg_rolled_back_check)
+    rm -f -- "$PKG_ROLLED_BACK_FILE"
     if (( ${#UNITS_TO_RESTART[@]} )); then
         printf '%s\n' "${UNITS_TO_RESTART[@]}" > "$PKG_RESTART_FILE"
         UPGRADE=1
@@ -3506,6 +4159,13 @@ if (( ${#UNITS_TO_RESTART[@]} || STARTED_FOR_WINDOW )); then
     if [[ $MODE == full ]] && (( ! STARTED_FOR_WINDOW )) &&
         [[ $WINDOW_PATH == tree || $WINDOW_PATH == inherited ]]; then
         handover_prepare || exit 1
+    fi
+    # Lot 2.4c: an upgrade's pre-unpack hook, with an agent that takes
+    # successors — it keeps running through the unpack, its hooks
+    # enforcing; the configure step hands them over (pkg_handover_stop)
+    if [[ $MODE == stop ]] && (( ${PKG_PREPARE:-0} && ! STARTED_FOR_WINDOW )) && [[ $WINDOW_PATH == tree ]] &&
+        nn_admin_knows window-successor && pkg_handover_prepare; then
+        exit 0
     fi
     # Lab PR 220: from here on a failure rolls back (txn_on_exit).
     TXN_PHASE=stop
@@ -4226,6 +4886,36 @@ if (( UPGRADE )) && (( ${#UNITS_TO_RESTART[@]} )); then
         exit 1
     fi
     start_units "${UNITS_TO_RESTART[@]}"
+    if [[ $MODE == configure ]] && (( PKG_HANDOVER )); then
+        # lot 2.4c: the package transaction's health, checked here whatever
+        # the package format: a failure rolls the files back to the previous
+        # version (txn_on_exit), protected all along
+        TXN_PHASE=health_check
+        echo "install.sh: health check of ${UNITS_TO_RESTART[*]} (up to ${HEALTH_TIMEOUT}s)"
+        if ! upgrade_health_check "${UNITS_TO_RESTART[@]}"; then
+            TXN_REASON=$HEALTH_FAILURE
+            echo "install.sh: health check FAILED: $HEALTH_FAILURE" >&2
+            exit 1
+        fi
+        if [[ -n "$HEALTH_NOTE" ]]; then echo "install.sh: WARNING: $HEALTH_NOTE" >&2; fi
+        # the previous set is gone (released, or purged): its inodes may go —
+        # unless a leftover handover directory could not be removed (the fix
+        # round of #674, P2-A: kept until it goes)
+        pkg_links_let_go handover
+        txn_commit
+        pkg_handover_done
+        # the rpm's %posttrans checks the restart list's units once more
+        if (( DEFER_HEALTH )); then printf '%s\n' "${UNITS_TO_RESTART[@]}" > "$PKG_RESTART_FILE"; else rm -f "$PKG_RESTART_FILE"; fi
+        echo ""
+        if (( HANDOVER )); then
+            echo "install.sh: UPGRADE complete — the package's agent took over the hooks; health check passed ($new_ver)."
+        else
+            echo "install.sh: UPGRADE complete — the package's agent started after the purge path (the gap said above); health check passed ($new_ver)."
+        fi
+        # the rpm's %posttrans says it once its check passed
+        (( DEFER_HEALTH )) || feedback_line
+        exit 0
+    fi
     if [[ $MODE == configure ]]; then
         # Lab PR 220: the package hooks report an upgrade that does not pass
         # (pkg_health_or_fail); the rpm checks at the end of its transaction.
@@ -4233,9 +4923,14 @@ if (( UPGRADE )) && (( ${#UNITS_TO_RESTART[@]} )); then
             echo "install.sh: units restarted; their health check runs at the end of the transaction (%posttrans)"
             exit 0
         fi
-        pkg_health_or_fail "${UNITS_TO_RESTART[@]}" || exit 1
+        if ! pkg_health_or_fail "${UNITS_TO_RESTART[@]}"; then
+            [[ -z ${PKG_RESUME_TXN:-} ]] || echo "install.sh: the previous version's files stay in $PKG_RESUME_TXN/backup until a configure step passes its health check" >&2
+            exit 1
+        fi
+        pkg_resume_drop
         echo ""
         echo "install.sh: UPGRADE complete — health check passed; the audit chain carries a new agent_boot entry."
+        feedback_line
         exit 0
     fi
     # Lab PR 220: the upgrade is complete when the new units prove their
@@ -4264,6 +4959,7 @@ if (( UPGRADE )) && (( ${#UNITS_TO_RESTART[@]} )); then
     txn_commit
     echo ""
     echo "install.sh: UPGRADE complete — health check passed ($new_ver, $new_build); the audit chain carries a new agent_boot entry."
+    feedback_line
     exit 0
 fi
 txn_commit
@@ -4308,4 +5004,5 @@ fi
 
 echo ""
 echo "install.sh: install complete."
+feedback_line
 install_summary

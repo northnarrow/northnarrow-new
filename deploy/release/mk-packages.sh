@@ -152,6 +152,28 @@ for s in preinst postinst prerm postrm posttrans; do
     render "deploy/release/pkg/$s.sh" "$work/scripts/$s"
 done
 
+# Lot 2.4c (the package flow's handover): the digests of the binaries and
+# units the package installs, in the data tree the packaged install.sh runs
+# from. The running agent holds each successor its unpack installed to this
+# file's line for it (one line per name, `./`-relative, as a release tree's
+# MANIFEST.sha256): root's, in the package's payload — the .rpm's
+# signature covers the package file, and nothing the agent checks signs
+# this file once it is unpacked (KNOWN_LIMITATIONS, "The package flow
+# trusts the package's files on disk"). The configure hook and the install.sh it runs are
+# listed too: only that hook's line names successors — another package's
+# scriptlet runs its own file, whose digest is not here. The deb's
+# postinst is the rendered file as dpkg runs it; the rpm's %post is the
+# body rpmbuild keeps (trailing blanks stripped), checked after the build.
+( cd "$root" && find usr/bin usr/lib/systemd/system usr/share/northnarrow/deploy/install.sh -type f -print0 \
+    | LC_ALL=C sort -z | xargs -0 sha256sum | sed 's#^\([0-9a-f]*\)  usr/#\1  ./usr/#' ) > "$root/usr/share/northnarrow/MANIFEST.sha256"
+deb_hook_sha=$(sha256sum < "$work/scripts/postinst")
+rpm_hook=$(cat "$work/scripts/postinst")
+rpm_hook=${rpm_hook%"${rpm_hook##*[![:space:]]}"}
+rpm_hook_sha=$(printf '%s' "$rpm_hook" | sha256sum)
+printf '%s  ./scriptlets/deb-postinst\n%s  ./scriptlets/rpm-post\n' "${deb_hook_sha%% *}" "${rpm_hook_sha%% *}" \
+    >> "$root/usr/share/northnarrow/MANIFEST.sha256"
+chmod 0644 "$root/usr/share/northnarrow/MANIFEST.sha256"
+
 built=()
 # ── .deb ──────────────────────────────────────────────────────────────
 if [[ " $FORMATS " == *" deb "* ]]; then
@@ -248,6 +270,12 @@ EOT
     rpmbuild --quiet --define "_topdir $top" -bb "$top/SPECS/northnarrow.spec"
     pkg="$OUT/northnarrow-${ver}-${REL}.x86_64.rpm"
     cp "$top/RPMS/x86_64/northnarrow-${pkgver}-${REL}.x86_64.rpm" "$pkg"
+    # lot 2.4c: the %post rpm runs is the one its manifest lists
+    got=$(rpm -qp --qf '%{POSTIN}' "$pkg" | sha256sum)
+    if [[ ${got%% *} != "${rpm_hook_sha%% *}" ]]; then
+        echo "mk-packages: the .rpm's %post is not the one its MANIFEST.sha256 lists (rpm-post): the package flow could not name its successors" >&2
+        exit 1
+    fi
     built+=("$pkg")
 fi
 

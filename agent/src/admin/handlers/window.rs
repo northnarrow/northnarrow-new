@@ -232,7 +232,7 @@ fn successor_refused(ov: &TrustedInstallerOverride, why: String) -> WindowReply 
 /// staged successors (`req.agent`, `req.watchdog`). Our installer only:
 /// a member of the window `req.generation` ([`TrustedInstallerOverride::window_member`])
 /// whose parent is the script the window's root runs
-/// ([`successor::installer_line`]). Each file is opened once, judged,
+/// ([`successor::requester_line`]; lot 2.4c: a package flow's scriptlet and script held to our manifest by their content). Each file is opened once, judged,
 /// hashed through that descriptor against the `MANIFEST.sha256` of that
 /// script's tree, and its inode registered with its generation
 /// ([`successor::stage`]); the record naming both is signed.
@@ -263,10 +263,49 @@ pub(in crate::admin) fn dispatch_window_successor(
             proc.exe(p)
                 .map(|(_, exe)| nn_core::anti_tamper::trusted_installer::is_system_shell(&exe))
         };
-        let script_pid =
-            successor::installer_line(requester, (root_tgid, root_start), &kind, &hop, &shell)?;
-        let manifest = installer_manifest(&proc, script_pid)?;
-        let own = antitamper_bpf::kernel_roots::current_exe()
+        // lot 2.4c: a package's scriptlet — its environment names our
+        // package (never the identity on its own: both scripts of its line
+        // are held to our manifest by their content, `requester_line`)
+        let named = |p: u32| {
+            proc.environ(p).map(|env| {
+                nn_core::anti_tamper::trusted_installer::is_our_scriptlet_env(
+                    env.iter().map(String::as_str),
+                )
+            })
+        };
+        let manifest = |p: u32| installer_manifest(&proc, p, &kind);
+        let digest = |p: u32| {
+            let argv = proc.cmdline(p)?;
+            let (_, exe) = proc.exe(p)?;
+            successor::file_digest(&successor::shell_file(&exe, &argv)?)
+        };
+        // the fix round of #674 (P2-C): what the shell holds open, its
+        // script's descriptor among them (the content that runs)
+        let open = |p: u32| proc.open_file_digests(p);
+        let (_, manifest) = successor::requester_line(
+            requester,
+            (root_tgid, root_start),
+            &kind,
+            &successor::LineReaders {
+                hop: &hop,
+                shell: &shell,
+                named: &named,
+                manifest: &manifest,
+                digest: &digest,
+                open: &open,
+            },
+        )?;
+        // lot 2.4c: the package flow replaced the running image's path
+        // (` (deleted)`); the role binaries are named by that path
+        let own = successor::image_path(
+            &antitamper_bpf::kernel_roots::current_exe()
+                .map_err(|e| format!("the agent's own image: {e}"))?,
+        );
+        let running = antitamper_bpf::kernel_roots::metadata("/proc/self/exe")
+            .map(|m| {
+                use std::os::unix::fs::MetadataExt;
+                (m.dev(), m.ino())
+            })
             .map_err(|e| format!("the agent's own image: {e}"))?;
         let dir = own
             .parent()
@@ -285,11 +324,14 @@ pub(in crate::admin) fn dispatch_window_successor(
                 .and_then(|n| n.to_str())
                 .ok_or_else(|| format!("{} has no name", installed.display()))?;
             let want = successor::manifest_digest(&manifest, name)?;
+            // the agent's own image is the one this role must not name
+            let running = (role == successor::ROLE_AGENT).then_some(running);
             out.push(successor::open_staged(
                 role,
                 Path::new(path),
                 &installed,
                 want,
+                successor::placement_for(&kind, running),
             )?);
         }
         // fix round of #662 (F2): each inode protected first, then hashed
@@ -343,6 +385,7 @@ pub(in crate::admin) fn dispatch_window_successor(
 fn installer_manifest(
     proc: &nn_linux::anti_tamper::trusted_installer::ProcFs<'_>,
     pid: u32,
+    kind: &str,
 ) -> std::result::Result<String, String> {
     use nn_linux::anti_tamper::trusted_installer::LineReader;
     use std::io::Read;
@@ -362,6 +405,16 @@ fn installer_manifest(
         .parent()
         .and_then(Path::parent)
         .ok_or_else(|| format!("the script {} is in no tree", script.display()))?;
+    // lot 2.4c: a package manager's window — our package's own script only
+    if kind == "package-manager"
+        && tree != Path::new(nn_linux::anti_tamper::successor::PACKAGE_TREE)
+    {
+        return Err(format!(
+            "the script {} is not our package's (a package flow's successors are named from {})",
+            script.display(),
+            nn_linux::anti_tamper::successor::PACKAGE_TREE
+        ));
+    }
     let path = tree.join("MANIFEST.sha256");
     // the fix round of #662 (P3): never blocking — a FIFO put there is
     // refused below (not a regular file), never waited on by the handler

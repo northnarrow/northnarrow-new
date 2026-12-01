@@ -15876,6 +15876,101 @@ no level changed.
   The flood under many uids, where only the wait budget bounds the pump,
   is the host tests' (`a_flood_over_many_uids_waits_at_most_its_budget`),
   not measured in the lab.
+- **Lot 2.4c — the package flow without a gap, an interrupted package
+  upgrade, and the exit that works (stage S2, lane K; no level change).**
+  A package upgrade (`apt`, `dnf`, `rpm -U`, `dpkg -i`) from a release
+  with the handover keeps the old agent running and enforcing through the
+  unpack. The configure step names the INSTALLED binaries as the running
+  agent's successors — by the digest the package's `MANIFEST.sha256`
+  gives (root's file in the payload; nothing the agent checks signs it,
+  KNOWN_LIMITATIONS), read through one descriptor, and only from our own
+  configure hook's line, its scripts identified by their content and by
+  the descriptor each shell runs from —
+  then runs the 2.4b handover. A new agent that fails rolls back by itself
+  from a root-owned copy and signs `upgrade_rolled_back`; the original
+  inodes of the role binaries (`.nn-prev`) and of every installed package
+  file (`.nn-keep`) stay linked while the previous set lives, so ext4 hands
+  no protected inode number to a new file (the lab's first rounds: apt's
+  configure-run `dpkg` was refused creating a file that inherited one). A
+  configure step that ends after the stop: the successor entries never
+  outlive the window; the previous set enforces from `-handover` until the
+  next boot, with no agent; the key cannot help in that boot (the
+  configure step says to reboot); the next boot starts the new agent only
+  if the configure step had rewritten the install manifest — for a real
+  upgrade interrupted before (a power loss after the unpack, after the
+  stop), the boot refuses it and the configure step run again starts the
+  enabled units and checks them (the fix round of #674) (the watchdog's own
+  restart waits for its stand-down semantics, #669: the next lot). Root
+  cannot end the step from outside its window. The `.rpm` hooks take any
+  count of 2 or more as an upgrade (after a power loss rpm records both
+  versions and passes 3). The exit messages name
+  the `systemd.mask=` boot (the enablement links are protected since 2.3a).
+  - Lab, as measured (2026-12-01, our own guests: Ubuntu 24.04 / 6.8 and
+    AlmaLinux 9 / 5.14; the branch packed on the guest as three releases
+    of the same build — identical binaries, so every boot below found the
+    install manifest still matching: a real upgrade's boot refuses there,
+    the fix round's two-build round below; a sampler judging each sample from one
+    `bpftool link show` snapshot, every 100–270 ms; "missing" is a
+    production program of our set absent from a sample):
+
+    | case | Ubuntu 24.04 (`.deb`) | AlmaLinux 9 (`.rpm`) |
+    |---|---|---|
+    | release → release (the package handover) | 5 runs, 443–459 samples: none missing; the old agent ran through the unpack | 6 runs, 259–359 samples: none missing |
+    | a new package whose agent refuses its proof | rolled back by itself (`iF`, `upgrade_rolled_back` signed, the old agent re-adopted its set): 549 samples, none missing; installed again: 486, none | rolled back (failed scriptlet): 265, none; installed again: 209, none |
+    | a configure step the agent does not take as ours (`rpm -vv`'s `set -x`) | refused successor, the purge path: below the full set for 25.2 s | the same: 55.2 s |
+    | root's `kill -9` to the configure step, a write of its scope's `cgroup.kill` | refused while the window is open (`EPERM`); the upgrade completed | the same |
+    | another package's scriptlet of the same `dpkg -i` run kills our configure step after the stop (inside the window's tree) | no agent in that boot, the old set enforcing from `-handover` (3,160 samples over 310 s: none missing); the configure step again with the key refused (`no agent can start in this boot`), the original inodes kept; at the next boot the agent active after 1 s (184 pins); the key then completed the package: 165 samples, none missing | not run (`dpkg` only) |
+    | the power lost (`reboot(2)` at once) after the successors are named, after the stop and the move, while the new agent starts, during the health check | at each stage the agent active 1 s after the boot, by itself (184 pins); the key after the boot completed the package: 159–161 samples each, none missing | after the successors are named: active 1 s after the boot; the key's reinstall was refused at the unpack (rpm passed 3 to the hooks: fixed), then, fixed, completed it with one record left: 211 samples, none missing. The three later stages were not reached in that round (the state the first left) and were not run again |
+    An early alma9 round counted `module_write_observe` missing once in a
+    rolled-back upgrade: the sampler's own — it listed the links, then
+    named an unknown program with `bpftool prog show`, and that observer is
+    the one program re-attached (attach first, purge after) while the
+    restored agent attached: the program listed had been freed by the time
+    it was named. The fixed sampler judges one snapshot with names merged
+    over the boot (ids are never reused) and counts a link it cannot name
+    apart: 0 missing in every run above. The rounds that tried to end the
+    configure step with root's `kill -9` and with SysRq measured nothing
+    (both refused, the upgrade completed) and are not counted.
+  - Fix round (the review of #674). The power-loss rows above packed one
+    build three times: the binaries never changed, so each boot found the
+    install manifest still matching. A real upgrade interrupted before the
+    configure step rewrote that manifest boots an agent that refuses its
+    binaries (fatal in a release build), and the configure step run after
+    that boot ended `ii` starting nothing. Now that step (no transaction
+    of this boot, no restart list, the agent not running, its units
+    enabled) starts the enabled units once it rewrote the manifest and
+    runs the health check, or fails saying so, the previous version's
+    copies kept until a step passes (after a power loss or a crash; the
+    rc-3 path of a kill after the stop removes them); the texts say what
+    holds. The kept
+    links (`.nn-keep`, `.nn-prev`) now stay on every path while a set of
+    ours may still name their inodes (one helper: an agent that died
+    before the configure step, an earlier transaction unpacked but never
+    configured, a refused stop, a leftover handover directory at the
+    commit, a new pre-unpack hook beside such a leftover). With that,
+    a number in `OWN_EXE_INODES` (keyed by device and inode, no
+    generation) is freed only by a member of a window — the window's
+    documented residual; binding it to `i_generation` is the next lot's.
+    The package line's scripts are also held to the content their shells
+    hold open. No level change.
+    - Lab, as measured (2026-12-01, Ubuntu 24.04 / 6.8, our own guest,
+      the fix round's head d0f89e0f): TWO builds — release 2 the branch,
+      release 3 the branch plus one `#[used]` static in the agent and the
+      watchdog (agent and watchdog digests differ). The power lost when
+      dpkg printed `Setting up northnarrow` (B → A, its configure run
+      starting): the boot refused the installed agent (`refusing to start:
+      install-manifest check`, 4 times; the unit failed, no pin, no LSM
+      program of ours; the package `iF`), then `dpkg --configure -a` with
+      the key started both units after rewriting the manifest, the health
+      check passed, the copies went (184 pins, 73 of our LSM programs,
+      `ii`, no link left, the audit chain verified). The power lost on the
+      log line of the stop and the move (A → B) came after the manifest
+      rewrite (the terminal log lags): that boot started the new agent by
+      itself (active after 1 s), as the corrected texts say; the
+      configure step after it completed the package (`ii`). A cold boot
+      after both: the agent active after 1 s, 184 pins and 73 of our LSM
+      programs, the same 30 s later; the package removed under a tty, the
+      guest left clean.
 - Lot M17 (lane M, a flaky test root-caused; no level change, host only,
   no lab round: no product path changed).
   `chainlog::tests::a_torn_manifest_tail_is_attested_even_if_the_first_attestation_fails`

@@ -42,12 +42,15 @@
 # A WEDGED agent — its unit active but its admin socket
 # not answering, or an agent that does not come up for the window — cannot
 # open the trusted-installer window, and its hooks refuse the stop until the
-# next boot (bpffs does not survive one). The script then disables both
-# units (their enablement links are not protected), schedules the rest of
-# the removal for the next boot (northnarrow-uninstall.service, a one-shot
-# that runs a copy of this script with the same options, --at-boot, and
-# then removes itself) and exits 3: reboot to finish. No key is needed for
-# that path.
+# next boot (bpffs does not survive one). The script then tries to disable
+# both units, schedule the rest of the removal for the next boot
+# (northnarrow-uninstall.service, a one-shot that runs a copy of this script
+# with the same options, --at-boot, and then removes itself) and exit 3:
+# reboot to finish. No key is needed for that path. The enablement links
+# are protected while the hooks are pinned, so
+# with them pinned the disable is refused and the script stops (exit 1)
+# naming the exit that works: a boot with both units masked on the kernel
+# command line (`systemd.mask=`), then this script again.
 #
 # A unit that does not stop (no window on a protected host) stops the
 # script before anything is disabled or removed.
@@ -81,7 +84,7 @@ NN_HOST_ENV=(REPO_ROOT TARGET_DIR BIN_DIR UNIT_DIR EXPORT_DIR NN_AUDIT_GROUP)
 NN_TEST_ENV=(DROPIN_ROOT ETC_DIR STATE_DIR BPFFS_ROOT RUN_DIR JOURNALD_NS_CONF JOURNALD_NS_RUNTIME UPGRADE_TXN_ROOT
     HEALTH_TIMEOUT ROLLBACK_MARKER PKG_RESTART_FILE HOST_BTF HOST_LSM HOST_SYSTEMD_DIR HOST_OS_RELEASE HOST_BPFFS
     LOGIN_DEFS PROC_ROOT NFT_DIRS ADMIN_SOCKET ADMIN_SOCKET_WAIT BCC_TOOL_GLOBS BPF_TOOL_PATH OWN_IDS_FILE
-    LSM_DRAIN_TIMEOUT ENABLE_LINK_ROOT STAGE_ROOT FINISH_DIR ANSWER_TIMEOUT SELF_SCRIPT HANDOVER_EXIT_WAIT)
+    LSM_DRAIN_TIMEOUT ENABLE_LINK_ROOT STAGE_ROOT FINISH_DIR ANSWER_TIMEOUT SELF_SCRIPT HANDOVER_EXIT_WAIT PKG_HANDOVER_FILE PKG_ROLLED_BACK_FILE)
 NN_TEST_HARNESS=0
 if [[ $EUID -ne 0 ]]; then
     NN_TEST_HARNESS=1
@@ -598,6 +601,19 @@ disable_nn_unit() {   # <unit>
 # <<< tree_window
 
 NN_SELF=uninstall.sh
+# >>> masked_boot (the same text in install.sh and uninstall.sh; xtask/tests/install_scripts.rs keeps them equal)
+# Lot 2.4c (the exit that works today): the units' enablement links are
+# protected while the hooks are pinned (lot 2.3a), with both units stopped
+# too, so `systemctl disable` is refused. A boot with both units masked on
+# the kernel command line starts neither: no hook is pinned in that boot,
+# and the masks end with it.
+masked_boot_help() {   # <what to do in that boot>
+    echo "$NN_SELF:     boot ONCE with both units masked: add to the kernel command line (the boot menu)"
+    echo "$NN_SELF:       systemd.mask=northnarrow-agent.service systemd.mask=northnarrow-watchdog.service"
+    echo "$NN_SELF:     — that boot only: neither unit starts and no hook is pinned —, $1,"
+    echo "$NN_SELF:     then reboot normally. (\`systemctl disable\` is refused while the hooks are pinned.)"
+}
+# <<< masked_boot
 # >>> stale_pin_root (the same text in install.sh and uninstall.sh; xtask/tests/install_scripts.rs keeps them equal)
 # External audit DEP-020 (NN-AUD-440): both units inactive and the pin root
 # of an agent that is gone still there. Its deny hooks outlive it on purpose,
@@ -614,8 +630,8 @@ stale_pin_root_help() {
     echo "$NN_SELF: opens only through a running agent. Either:"
     echo "$NN_SELF:   - re-run with --grant-key <admin key carrying the trusted-installer role>: the installed"
     echo "$NN_SELF:     agent is started for the window, then stopped again; or"
-    echo "$NN_SELF:   - systemctl disable northnarrow-agent northnarrow-watchdog, reboot (bpffs does not survive"
-    echo "$NN_SELF:     a reboot), re-run, then enable the units again."
+    echo "$NN_SELF:   - with no key:"
+    masked_boot_help "re-run this script (install.sh with --no-enable: the units stay enabled)"
 }
 start_agent_for_window() {
     local i
@@ -661,7 +677,8 @@ agent_answers() {
 }
 # A wedged agent: both units disabled now, the removal finished at the next
 # boot by a one-shot unit running a copy of this script (--at-boot, the same
-# options), which then removes itself. Exit 3: reboot to finish.
+# options), which then removes itself. Exit 3: reboot to finish. A disable
+# the pinned hooks refuse (lot 2.3a) stops here with the masked boot.
 finish_at_boot() {   # <why>
     local u args=(--yes --at-boot)
     (( PURGE )) && args+=(--purge)
@@ -1004,8 +1021,8 @@ if pins_present; then
         echo "uninstall.sh: (review entry 39). Start the agent again (systemctl start northnarrow-agent) and re-run" >&2
         echo "uninstall.sh: with --grant-key <admin.key carrying the trusted-installer role>; or, if the agent" >&2
         echo "uninstall.sh: refuses to start (exit 78: its key lost or hidden), follow INSTALL_UPGRADE_UNINSTALL.md" >&2
-        echo "uninstall.sh: section 3.10, branch B: systemctl disable northnarrow-agent northnarrow-watchdog, archive," >&2
-        echo "uninstall.sh: reboot (bpffs does not survive one), then re-run without --grant-key." >&2
+        echo "uninstall.sh: section 3.10, branch B: archive first, then" >&2
+        masked_boot_help "re-run without --grant-key" >&2
         (( PACKAGE )) || exit 1
         echo "uninstall.sh: package removal continues; the pins detach at the next reboot" >&2
     fi

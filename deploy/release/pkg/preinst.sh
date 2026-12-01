@@ -14,8 +14,13 @@
 # Without it the operation stops here, before any file changes, and the old
 # version keeps running.
 set -e
+# rpm's argument counts the package's instances recorded once this step is
+# done: 1 an install, 2 or more an upgrade. Lot 2.4c (lab r8, AlmaLinux 9):
+# a transaction cut by a power loss leaves both versions recorded, and the
+# operator's reinstall then gives 3 — read as none of ours, this hook ran
+# nothing and the running agent's protection refused the unpack.
 case "${1:-}" in
-    install|upgrade|1|2) ;;
+    install|upgrade|[1-9]*) ;;
     *) exit 0 ;;
 esac
 # Lot 2.4a, the lab round on AlmaLinux 9 (rpm 4.16.1, dnf 4.14): rpm gives
@@ -66,12 +71,21 @@ if [ -x /usr/bin/nn-admin ]; then bindir=/usr/bin
 elif [ -x /usr/local/bin/nn-admin ]; then bindir=/usr/local/bin
 else exit 0   # nothing installed yet
 fi
+# Lot 2.4c: an upgrade of the package keeps a running agent that can hand
+# its hooks over running through the unpack (--package-prepare: its hooks
+# stay enforcing; the configure step hands them over); any other run stops
+# it first, as before (an install.sh layout, or an agent without the
+# handover: the gap of the purge path).
+step=--package-stop
+case "${1:-}" in
+    upgrade|[2-9]|[1-9][0-9]*) [ "$bindir" = /usr/bin ] && step=--package-prepare ;;
+esac
 script=$(mktemp /run/nn-pkg-install.XXXXXX)
 cat > "$script" <<'NN_INSTALL_SH'
 @INSTALL_SH@
 NN_INSTALL_SH
 rc=0
-BIN_DIR="$bindir" REPO_ROOT=/nonexistent bash "$script" --package-stop || rc=$?
+BIN_DIR="$bindir" REPO_ROOT=/nonexistent bash "$script" "$step" || rc=$?
 rm -f "$script"
 if [ "$rc" -ne 0 ]; then
     echo "northnarrow: could not stop the running agent for the package operation (the reason above); nothing was replaced." >&2

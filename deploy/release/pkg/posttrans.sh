@@ -11,6 +11,19 @@
 # install it again with NN_GRANT_KEY set (docs/operator/INSTALL_UPGRADE_UNINSTALL.md
 # §6.2). A first install restarted nothing and checks nothing.
 [ -f /usr/share/northnarrow/deploy/install.sh ] || exit 0
+# Lot 2.4c: a package upgrade whose configure step rolled the files back
+# to the previous version (its agent running, protected): rpm records the
+# new version, so this check fails, loudly, until the package is installed
+# again (its pre-unpack hook clears the record).
+rolled=/var/lib/northnarrow-upgrade/package-rolled-back
+# test knob: honoured only off root, never on a real host
+[ "$(id -u)" = 0 ] || rolled=${PKG_ROLLED_BACK_FILE:-$rolled}
+if [ -f "$rolled" ]; then
+    msg="the package upgrade was ROLLED BACK: this host runs the previous version ($(tr '\n' ' ' < "$rolled")); rpm records the new one - install the package again (dnf reinstall, with NN_GRANT_KEY) or install the previous one"
+    echo "northnarrow: $msg" >&2
+    logger -p auth.err -t northnarrow-pkg -- "$msg" 2>/dev/null || true
+    exit 1
+fi
 BIN_DIR=/usr/bin UNIT_DIR=/usr/lib/systemd/system REPO_ROOT=/usr/share/northnarrow \
     bash /usr/share/northnarrow/deploy/install.sh --package-verify || exit 1
 exit 0

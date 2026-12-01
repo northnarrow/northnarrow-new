@@ -699,7 +699,7 @@ exit 0"#,
         let prelude = format!(
             "{}\nMODE={mode}; UPGRADE={}; GRANT_KEY={}\n\
              BIN_DIR=$T/bin; AGENT_BIN={agent_bin}\n\
-             PKG_RESTART_FILE=$T/pkg-restart; BPFFS_ROOT=$T/pins\n{HOST_FACTS}\n{extra}",
+             PKG_RESTART_FILE=$T/pkg-restart; PKG_ROLLED_BACK_FILE=$T/pkg-rolled-back; BPFFS_ROOT=$T/pins\n{HOST_FACTS}\n{extra}",
             section("deploy/install.sh", "NN_SCRIPT_ENV=(", "\n\n"),
             u8::from(upgrade),
             key.map(|k| format!("$T/{k}")).unwrap_or_default(),
@@ -779,7 +779,10 @@ fn install_starts_the_agent_for_the_window_on_stale_pins() {
 }
 
 /// Without a key nothing is started and nothing changes; the refusal
-/// names both ways out.
+/// names both ways out. Lot 2.4c (S3): the second way out is the one that
+/// works with the hooks pinned — a boot with both units masked on the
+/// kernel command line —, never `systemctl disable`, which those hooks
+/// refuse since lot 2.3a (the enablement links are protected).
 #[test]
 fn install_on_stale_pins_without_a_key_names_the_ways_out() {
     let host = Host::new("install-stale-nokey", &[], true, true);
@@ -789,10 +792,197 @@ fn install_on_stale_pins_without_a_key_names_the_ways_out() {
     assert!(host.pins_left());
     for hint in [
         "--grant-key",
-        "reboot",
-        "systemctl disable northnarrow-agent northnarrow-watchdog",
+        "reboot normally",
+        "systemd.mask=northnarrow-agent.service systemd.mask=northnarrow-watchdog.service",
+        "--no-enable",
     ] {
         assert!(r.stderr.contains(hint), "{hint}: {r:#?}");
+    }
+    assert!(
+        !r.stderr.contains("systemctl disable northnarrow-agent"),
+        "{r:#?}"
+    );
+}
+
+/// Named test (lot 2.4c, S3): no message of our scripts names `systemctl
+/// disable` of our units as the operator's way out — since lot 2.3a the
+/// pinned hooks refuse it (the enablement links are protected, with both
+/// units stopped too). Each points at the exit that works: the masked boot
+/// (`masked_boot_help`, one text in both scripts' shared block). The
+/// guide says the same.
+#[test]
+fn no_script_names_systemctl_disable_as_the_way_out_with_the_hooks_pinned() {
+    for rel in [
+        "deploy/install.sh",
+        "deploy/uninstall.sh",
+        "deploy/release/pkg/preinst.sh",
+        "deploy/release/pkg/postinst.sh",
+        "deploy/release/pkg/prerm.sh",
+        "deploy/release/pkg/postrm.sh",
+        "deploy/release/pkg/posttrans.sh",
+    ] {
+        for (n, line) in read(rel).lines().enumerate() {
+            let l = line.trim_start();
+            let said =
+                l.starts_with("echo ") || l.starts_with("logger ") || l.starts_with("printf ");
+            assert!(
+                !(said && l.contains("systemctl disable northnarrow")),
+                "{rel}:{}: {line}",
+                n + 1
+            );
+            assert!(
+                !(said && l.contains("disable both units, reboot")),
+                "{rel}:{}: {line}",
+                n + 1
+            );
+        }
+    }
+    let shared = block("deploy/install.sh", "masked_boot");
+    assert_eq!(shared, block("deploy/uninstall.sh", "masked_boot"));
+    assert!(shared.contains("masked_boot_help() {"), "{shared}");
+    assert!(
+        shared.contains(
+            "systemd.mask=northnarrow-agent.service systemd.mask=northnarrow-watchdog.service"
+        ),
+        "{shared}"
+    );
+    // every place that names the exit calls the one text
+    let install = read("deploy/install.sh");
+    for f in [
+        "stale_pin_root_help() {",
+        "nn_rollback_resume() {",
+        "txn_stuck() {",
+    ] {
+        let body = &install[install.find(f).unwrap_or_else(|| panic!("{f}"))..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("masked_boot_help "), "{f}: {body}");
+    }
+    let resume = section("deploy/install.sh", "txn_write_resume() {", "\n}\n");
+    assert!(resume.contains("masked_boot_help"), "{resume}");
+    assert!(resume.contains("nn_units_masked_at_boot"), "{resume}");
+    let uninstall = read("deploy/uninstall.sh");
+    assert!(
+        uninstall.contains(
+            "section 3.10, branch B: archive first, then\" >&2\n        masked_boot_help "
+        ),
+        "uninstall.sh: the protected-pins refusal names the masked boot"
+    );
+    let guide = read("docs/operator/INSTALL_UPGRADE_UNINSTALL.md");
+    assert!(
+        !guide.contains("sudo systemctl disable northnarrow-agent northnarrow-watchdog"),
+        "the guide still gives `systemctl disable` as a step"
+    );
+    assert!(
+        !guide.contains("enablement links are not\nprotected"),
+        "the guide still says the enablement links are not protected"
+    );
+    assert!(guide.contains("The exit with the hooks pinned"));
+}
+
+/// Named test (lot 2.4c, S3): `rollback.sh` run in the boot the exit names
+/// (both units masked on the kernel command line, where neither can start)
+/// restores the previous files and the enablement, writes the rollback
+/// marker, starts nothing and says to reboot normally; in a boot that does
+/// not mask them it starts them and checks them, as before.
+#[test]
+fn rollback_sh_in_the_masked_boot_restores_and_leaves_the_start_to_the_next_boot() {
+    for (case, cmdline, masked) in [
+        (
+            "stuck-masked",
+            "BOOT_IMAGE=/vmlinuz ro systemd.mask=northnarrow-agent.service systemd.mask=northnarrow-watchdog.service quiet\n",
+            true,
+        ),
+        (
+            "stuck-masked-short",
+            "ro systemd.mask=northnarrow-agent systemd.mask=northnarrow-watchdog\n",
+            true,
+        ),
+        (
+            "stuck-unmasked",
+            "BOOT_IMAGE=/vmlinuz ro systemd.mask=other.service quiet\n",
+            false,
+        ),
+        (
+            "stuck-near",
+            "ro systemd.mask=northnarrow-agent.services\n",
+            false,
+        ),
+    ] {
+        let lab = Lab::new(case);
+        lab.install_old();
+        let before = lab.snapshot();
+        lab.binaries(
+            "new",
+            Build {
+                agent_fail: "start-pinned",
+                ..NEW
+            },
+        );
+        let r = lab.upgrade();
+        assert_eq!(r.status, 4, "{case}: {r:#?}");
+        assert!(
+            r.stderr.contains("systemd.mask=northnarrow-agent.service"),
+            "{case}: {r:#?}"
+        );
+        assert!(
+            !r.stderr.contains("systemctl disable northnarrow"),
+            "{case}: {r:#?}"
+        );
+        let script = lab.txn_entries()[0].join("rollback.sh");
+        let text = fs::read_to_string(&script).unwrap();
+        assert!(
+            text.contains("# systemd.mask=") || text.contains("#   systemd.mask="),
+            "{text}"
+        );
+        // the masked boot: bpffs and every process gone
+        fs::remove_dir_all(lab.root.join("pins")).unwrap();
+        for u in ["northnarrow-agent", "northnarrow-watchdog"] {
+            fs::write(lab.root.join(format!("state.{u}")), "inactive\n").unwrap();
+            fs::write(lab.root.join("cg").join(u).join("cgroup.procs"), "").unwrap();
+        }
+        let cmdline_file = lab.case.join("cmdline");
+        fs::write(&cmdline_file, cmdline).unwrap();
+        let mut cmd = Command::new("bash");
+        cmd.arg("-c").arg(text.replace("[[ $EUID != 0 ]]", "false"));
+        lab.env(&mut cmd);
+        cmd.env("NN_CMDLINE_FILE", &cmdline_file);
+        let r2 = lab.finish(cmd);
+        assert_eq!(r2.status, 0, "{case}: {r2:#?}");
+        let diff = snapshot_diff(&before, &lab.snapshot());
+        assert!(diff.is_empty(), "{case}: {diff:#?}");
+        assert_eq!(
+            lab.audit_rows("upgrade_rolled_back").len(),
+            usize::from(!masked),
+            "{case}"
+        );
+        if masked {
+            assert!(r2.stdout.contains("reboot normally"), "{case}: {r2:#?}");
+            assert!(
+                lab.logged().contains(
+                    "rollback.sh: northnarrow-agent 0.0.2 rolled back to northnarrow-agent 0.0.1"
+                ),
+                "{case}: {}",
+                lab.logged()
+            );
+            assert!(
+                started(&r2, "northnarrow-agent").is_empty(),
+                "{case}: {r2:#?}"
+            );
+            assert!(
+                started(&r2, "northnarrow-watchdog").is_empty(),
+                "{case}: {r2:#?}"
+            );
+        } else {
+            assert_eq!(
+                started(&r2, "northnarrow-agent"),
+                ["northnarrow-agent 0.0.1"],
+                "{case}: {r2:#?}"
+            );
+            assert!(
+                r2.stdout.contains("rolled back to northnarrow-agent 0.0.1"),
+                "{case}: {r2:#?}"
+            );
+        }
     }
 }
 
@@ -921,7 +1111,8 @@ fn the_operator_s_drop_ins_the_agent_would_quarantine_refuse_the_run_unless_acce
         echo "tree-agent $*" >> "$NN_TEST_DIR/calls"
         [ {check_rc} = 3 ] && printf '%s\n' \
             "would move {d}/10-pin.conf: found by the installer's check, sets CPUAffinity=0: fewer than the host's online ones" \
-            "would move {d}/override.conf: found by the installer's check, EnvironmentFile=/etc/default/northnarrow-agent lies outside /etc/northnarrow/"
+            "would move {d}/override.conf: found by the installer's check, EnvironmentFile=/etc/default/northnarrow-agent lies outside /etc/northnarrow/" \
+            "cannot judge {d}/90-x.conf: unverifiable (lot 2.4c: the handed line of #666)"
         exit {check_rc} ;;
     "--own-dropins quarantine")
         echo "tree-agent $*" >> "$NN_TEST_DIR/calls"
@@ -957,6 +1148,7 @@ exit 0"#
         &format!(
             "install.sh:   {d}/override.conf: found by the installer's check, EnvironmentFile=/etc/default/northnarrow-agent lies outside"
         ),
+        &format!("install.sh:   cannot judge {d}/90-x.conf: unverifiable"),
         "REFUSED — remove them",
         "--accept-dropin-quarantine",
         "Nothing was changed (the trusted-installer window this run opened ends at its deadline).",
@@ -3836,7 +4028,7 @@ fn the_package_configure_step_warns_of_the_drop_ins_the_agent_judges_harmful() {
     let d = "/etc/systemd/system/northnarrow-agent.service.d";
     fs::write(
         lab.root.join("own-dropins"),
-        format!("would move {d}/60-env.conf: found by the installer's check, EnvironmentFile=/etc/default/nn lies outside /etc/northnarrow/\n"),
+        format!("would move {d}/60-env.conf: found by the installer's check, EnvironmentFile=/etc/default/nn lies outside /etc/northnarrow/\ncannot judge {d}/70-y.conf: unverifiable\n"),
     )
     .unwrap();
     let _ = fs::remove_file(lab.root.join("own-dropins.calls"));
@@ -3847,6 +4039,7 @@ fn the_package_configure_step_warns_of_the_drop_ins_the_agent_judges_harmful() {
         &format!(
             "install.sh:   {d}/60-env.conf: found by the installer's check, EnvironmentFile=/etc/default/nn"
         ),
+        &format!("install.sh:   cannot judge {d}/70-y.conf: unverifiable"),
         "UPGRADE_NOTES_WAVE4.md section 9",
     ] {
         assert!(r.stderr.contains(want), "{want}: {r:#?}");
@@ -3945,12 +4138,12 @@ fn the_package_scripts_run_the_health_check() {
     let deb = section(
         "deploy/release/pkg/postinst.sh",
         "    configure)\n",
-        "    1|2)\n",
+        "    [1-9]*)\n",
     );
     assert!(deb.contains("install.sh --package-configure\n"), "{deb}");
     let rpm = section(
         "deploy/release/pkg/postinst.sh",
-        "    1|2)\n",
+        "    [1-9]*)\n",
         "        ;;\n    abort-",
     );
     assert!(
@@ -7576,6 +7769,104 @@ fn the_rpm_hooks_name_their_package_to_install_sh() {
     }
 }
 
+/// Lot 2.4c, lab r8 on AlmaLinux 9: power lost during the rpm transaction
+/// (after the new package's files, before the old one's erase) leaves both
+/// versions recorded, and the operator's reinstall with the key then gives
+/// the hooks 3 (rpm counts the instances recorded once the step is done).
+/// The hooks took 3 for none of their cases: the pre-unpack hook ran
+/// nothing, and the running agent's protection refused the unpack
+/// ("cpio: rename failed"). Any count of 2 or more is an upgrade.
+#[test]
+fn an_rpm_reinstall_after_a_power_loss_still_runs_our_hooks() {
+    let dir = case_dir("rpm-hook-count");
+    let (stub, bin) = (dir.join("stub"), dir.join("bin"));
+    fs::create_dir_all(&stub).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    write_exec(&stub.join("systemctl"), "exit 0");
+    write_exec(&bin.join("nn-admin"), "exit 0");
+    let probe = r#"echo "${RPM_PACKAGE_NAME:-unset} $*" >> "$NN_TEST_DIR/steps"; exit 0"#;
+    write_exec(&dir.join("install.sh"), probe);
+    let b = bin.display().to_string();
+    let preinst = read("deploy/release/pkg/preinst.sh")
+        .replace(
+            "[ -x /usr/bin/nn-admin ]; then bindir=/usr/bin",
+            &format!("[ -x {b}/nn-admin ]; then bindir={b}"),
+        )
+        .replace(
+            "[ \"$bindir\" = /usr/bin ]",
+            &format!("[ \"$bindir\" = {b} ]"),
+        )
+        .replace(
+            "/run/nn-pkg-install.",
+            &format!("{}/nn-pkg-install.", dir.display()),
+        )
+        .replace("@INSTALL_SH@", probe);
+    assert!(!preinst.contains("= /usr/bin ]"), "{preinst}");
+    let postinst = read("deploy/release/pkg/postinst.sh").replace(
+        "/usr/share/northnarrow/deploy/install.sh",
+        &dir.join("install.sh").display().to_string(),
+    );
+    // the removal hook reads the count the other way (the instances left):
+    // with both versions recorded, the older one's erase leaves 1 — not a
+    // removal — and only the last one's (0) stops the agent
+    let prerm = read("deploy/release/pkg/prerm.sh")
+        .replace(
+            "/usr/share/northnarrow/deploy/install.sh",
+            &dir.join("install.sh").display().to_string(),
+        )
+        .replace("rm -f /run/northnarrow-pkg-restart", ":");
+    for (name, hook, arg, want) in [
+        ("preinst", &preinst, "1", Some("--package-stop")),
+        ("preinst", &preinst, "2", Some("--package-prepare")),
+        ("preinst", &preinst, "3", Some("--package-prepare")),
+        ("preinst", &preinst, "12", Some("--package-prepare")),
+        ("preinst", &preinst, "0", None),
+        (
+            "postinst",
+            &postinst,
+            "1",
+            Some("--package-configure --defer-health-check"),
+        ),
+        (
+            "postinst",
+            &postinst,
+            "2",
+            Some("--package-configure --defer-health-check"),
+        ),
+        (
+            "postinst",
+            &postinst,
+            "3",
+            Some("--package-configure --defer-health-check"),
+        ),
+        ("postinst", &postinst, "0", None),
+        ("prerm", &prerm, "0", Some("--package-stop")),
+        ("prerm", &prerm, "1", None),
+        ("prerm", &prerm, "2", None),
+    ] {
+        let _ = fs::remove_file(dir.join("steps"));
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(hook)
+            .arg(name)
+            .arg(arg)
+            .env("PATH", format!("{}:/usr/bin:/bin", stub.display()))
+            .env("NN_TEST_DIR", &dir)
+            .env("BPFFS_ROOT", dir.join("no-pins"))
+            .env_remove("RPM_PACKAGE_NAME")
+            .env_remove("DPKG_MAINTSCRIPT_PACKAGE")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{name} {arg}: {out:?}");
+        assert_eq!(
+            fs::read_to_string(dir.join("steps")).unwrap_or_default(),
+            want.map(|w| format!("northnarrow {w}\n"))
+                .unwrap_or_default(),
+            "{name} {arg}: the step install.sh is asked"
+        );
+    }
+}
+
 /// Row 9: the host-wide grant is asked only by the old-agent fallback
 /// (`legacy_trusted_installer_grant`, called where the installed nn-admin
 /// knows no `installer-window`) in the scripts and the package hooks.
@@ -9584,6 +9875,117 @@ fn a_failed_handover_restores_the_role_binaries_by_their_own_inodes() {
     }
 }
 
+/// Named test (lot 2.4c): the package flow's handover in its order. The
+/// pre-unpack hook (`--package-prepare`) keeps a running agent that takes
+/// successors running: the files backed up and the role binaries kept by
+/// their inodes before the state is written, the window left open for the
+/// unpack, and nothing stopped (the hook exits before the stop phase). The
+/// configure step names the INSTALLED files, then asks the controlled stop,
+/// arms the rollback only once that stop completed, moves the pin root
+/// aside (or, with no successors, purges it), and checks the health
+/// itself, committing or rolling back (the rolled-back record written).
+/// The hooks call those steps: preinst `--package-prepare` for an upgrade
+/// only, the rpm %post names its package, the deb abort drops a prepared
+/// handover, the rpm %posttrans refuses a rolled-back transaction.
+#[test]
+fn the_package_upgrade_runs_the_handover_s_steps_in_order() {
+    let blk = block("deploy/install.sh", "package_handover");
+    let at = |what: &str| blk.find(what).unwrap_or_else(|| panic!("no `{what}`"));
+    let prep = &blk[at("pkg_handover_prepare() {")..at("pkg_handover_load() {")];
+    let p = |what: &str| prep.find(what).unwrap_or_else(|| panic!("no `{what}`"));
+    assert!(
+        p("txn_backup") < p("ln -f --") && p("ln -f --") < p("> \"$PKG_HANDOVER_FILE.nn-new\"")
+    );
+    assert!(p("NN_PKG_WINDOW=0") > p("mv -fT -- \"$PKG_HANDOVER_FILE.nn-new\""));
+    assert!(
+        !prep.contains("stop_nn_units"),
+        "the pre-unpack hook never stops the agent"
+    );
+    let stop = &blk[at("pkg_handover_stop() {")..at("pkg_handover_done() {")];
+    let q = |what: &str| stop.find(what).unwrap_or_else(|| panic!("no `{what}`"));
+    assert!(stop.contains("window-successor --agent \"$BIN_DIR/northnarrow-agent\" \\\n                --watchdog \"$BIN_DIR/northnarrow-watchdog\""));
+    assert!(q("window-successor") < q("if ! stop_nn_units; then"));
+    assert!(q("if ! stop_nn_units; then") < q("trap txn_on_exit EXIT"));
+    assert!(q("trap txn_on_exit EXIT") < q("handover_move_root ||"));
+    assert!(q("handover_move_root ||") < q("purge_pin_root ||"));
+    assert!(
+        q("open_trusted_installer_window") < q("NN_PKG_WINDOW=0")
+            && q("NN_PKG_WINDOW=0") < q("window-successor")
+    );
+    let install = read("deploy/install.sh");
+    let main = &install[install.find("# <<< package_handover").unwrap()..];
+    let m = |what: &str| main.find(what).unwrap_or_else(|| panic!("no `{what}`"));
+    assert!(
+        m("pkg_handover_load; then\n        pkg_handover_stop")
+            < m("nn_admin_knows window-successor && pkg_handover_prepare; then\n        exit 0")
+    );
+    assert!(
+        m("nn_admin_knows window-successor && pkg_handover_prepare") < m("    TXN_PHASE=stop\n")
+    );
+    let fin = &main[m("if [[ $MODE == configure ]] && (( PKG_HANDOVER )); then")..];
+    let f = |what: &str| fin.find(what).unwrap_or_else(|| panic!("no `{what}`"));
+    assert!(
+        f("upgrade_health_check") < f("txn_commit") && f("txn_commit") < f("pkg_handover_done")
+    );
+    assert!(f("pkg_handover_done") < f("if [[ $MODE == configure ]]; then"));
+    let rb = section("deploy/install.sh", "txn_rollback() {", "\n}\n");
+    assert!(rb.contains(
+        "if (( ${PKG_HANDOVER:-0} )); then pkg_handover_rolled_back \"$stage\" \"$reason\"; fi"
+    ));
+    let pre = read("deploy/release/pkg/preinst.sh");
+    assert!(
+        pre.contains(
+            "    upgrade|[2-9]|[1-9][0-9]*) [ \"$bindir\" = /usr/bin ] && step=--package-prepare ;;"
+        ),
+        "{pre}"
+    );
+    assert!(pre.contains("bash \"$script\" \"$step\""), "{pre}");
+    assert!(read("deploy/release/pkg/prerm.sh").contains("--package-stop"));
+    assert!(!read("deploy/release/pkg/prerm.sh").contains("--package-prepare"));
+    let post = read("deploy/release/pkg/postinst.sh");
+    assert!(
+        post.contains("RPM_PACKAGE_NAME=northnarrow BIN_DIR=/usr/bin"),
+        "{post}"
+    );
+    let postrm = read("deploy/release/pkg/postrm.sh");
+    assert!(
+        postrm.contains("        drop_prepared || true\n        restart_stopped || exit 1"),
+        "{postrm}"
+    );
+    let pt = read("deploy/release/pkg/posttrans.sh");
+    assert!(
+        pt.find("package-rolled-back").unwrap() < pt.rfind("--package-verify").unwrap(),
+        "{pt}"
+    );
+    let mk = read("deploy/release/mk-packages.sh");
+    assert!(
+        mk.contains("> \"$root/usr/share/northnarrow/MANIFEST.sha256\""),
+        "packages ship the payload's digests"
+    );
+    // the coordinator's strict delegation: the configure hook and its
+    // install.sh are listed by the names the agent holds them to
+    let succ = read("crates/nn-linux/src/anti_tamper/successor.rs");
+    assert!(
+        succ.contains("pub const CONFIGURE_HOOKS: [&str; 2] = [\"deb-postinst\", \"rpm-post\"];")
+    );
+    assert!(succ.contains("pub const PACKAGE_SCRIPT: &str = \"install.sh\";"));
+    assert!(
+        mk.contains("printf '%s  ./scriptlets/deb-postinst\\n%s  ./scriptlets/rpm-post\\n'"),
+        "{mk}"
+    );
+    assert!(
+        mk.contains("usr/share/northnarrow/deploy/install.sh -type f"),
+        "{mk}"
+    );
+    assert!(
+        mk.contains("got=$(rpm -qp --qf '%{POSTIN}' \"$pkg\" | sha256sum)"),
+        "the rpm's %post checked"
+    );
+    assert!(
+        mk.find("render \"deploy/release/pkg/$s.sh\"").unwrap() < mk.find("deb_hook_sha=").unwrap()
+    );
+}
+
 /// Named test (lot 2.4b, B5): the handover's steps in the upgrade, in
 /// their order — the successors named before the stop phase, the root
 /// moved aside (never purged) after the controlled stop, the role
@@ -9594,12 +9996,22 @@ fn a_failed_handover_restores_the_role_binaries_by_their_own_inodes() {
 fn the_upgrade_runs_the_handover_s_steps_in_order() {
     let s = read("deploy/install.sh");
     let at = |what: &str| s.find(what).unwrap_or_else(|| panic!("no `{what}`"));
-    let prepare = at("        handover_prepare || exit 1\n");
-    let stop_phase = at("    TXN_PHASE=stop\n");
-    let stop =
-        at("stop_nn_units || { TXN_REASON=\"the agent refused its controlled stop\"; exit 1; }");
-    let moved = at("handover_move_root || { TXN_REASON=");
-    let purge = at(
+    // the script's main flow, after the package_handover block (lot 2.4c:
+    // the package flow's own steps are checked by
+    // the_package_upgrade_runs_the_handover_s_steps_in_order)
+    let main = at("# <<< package_handover");
+    let at_main = |what: &str| {
+        main + s[main..]
+            .find(what)
+            .unwrap_or_else(|| panic!("no `{what}` in the main flow"))
+    };
+    let prepare = at_main("        handover_prepare || exit 1\n");
+    let stop_phase = at_main("    TXN_PHASE=stop\n");
+    let stop = at_main(
+        "stop_nn_units || { TXN_REASON=\"the agent refused its controlled stop\"; exit 1; }",
+    );
+    let moved = at_main("handover_move_root || { TXN_REASON=");
+    let purge = at_main(
         "        purge_pin_root || { TXN_REASON=\"the pin root could not be removed\"; exit 1; }",
     );
     assert!(prepare < stop_phase && stop_phase < stop && stop < moved && moved < purge);
@@ -9678,4 +10090,1171 @@ fn the_successors_are_asked_by_the_script_s_own_shell_never_a_subshell() {
             );
         }
     }
+}
+
+/// Lot 2.4c: the package_handover block (with the upgrade_handover one it
+/// calls) under stubs: `$T/calls` records the steps, `$T/proc` stands for
+/// /proc (the hook's line: 900 this script, 800 the scriptlet, 700 the
+/// package manager started at 7000), `$T/admin-rc` is `nn-admin
+/// window-successor`'s exit status.
+fn pkg_case(name: &str) -> PathBuf {
+    let dir = case_dir(name);
+    fs::create_dir_all(dir.join("bin")).unwrap();
+    fs::create_dir_all(dir.join("txn")).unwrap();
+    fs::create_dir_all(dir.join("bpf/northnarrow")).unwrap();
+    for r in ["northnarrow-agent", "northnarrow-watchdog"] {
+        fs::write(dir.join("bin").join(r), format!("old {r}")).unwrap();
+    }
+    for (pid, ppid, start) in [(900, 800, 9000), (800, 700, 8000), (700, 1, 7000)] {
+        fs::create_dir_all(dir.join(format!("proc/{pid}"))).unwrap();
+        // the command holds a space and a parenthesis: read past its last one
+        fs::write(
+            dir.join(format!("proc/{pid}/stat")),
+            format!(
+                "{pid} (a) b (c) S {ppid} 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 {start} 1 1\n"
+            ),
+        )
+        .unwrap();
+    }
+    write_exec(
+        &dir.join("bin/nn-admin"),
+        "echo \"nn-admin $*\" >> \"$T/calls\"\nrc=$(cat \"$T/admin-rc\" 2>/dev/null || echo 0)\n\
+         [ \"$rc\" = 0 ] || echo 'refused: the scriptlet runs no configure hook of our package' >&2\nexit \"$rc\"",
+    );
+    dir
+}
+
+fn pkg_run(dir: &Path, prelude: &str, cmd: &str) -> (i32, String, String) {
+    let script = format!(
+        "set -uo pipefail\nNN_SELF=install.sh\nT=$1\nexport T\nBIN_DIR=$T/bin\nBPFFS_ROOT=$T/bpf/northnarrow\n\
+         UPGRADE_TXN_ROOT=$T/txn\nPKG_HANDOVER_FILE=$T/txn/package-handover\n\
+         PKG_ROLLED_BACK_FILE=$T/txn/package-rolled-back\nPKG_RESTART_FILE=$T/pkg-restart\n\
+         NN_TEST_PROC=$T/proc\nNN_TEST_PPID=800\nNN_TEST_BOOT_ID_FILE=$T/boot_id\nGRANT_KEY=\nold_ver='agent 0.1'\nUNITS_TO_RESTART=(northnarrow-watchdog northnarrow-agent)\n\
+         TXN_DIR=\nTXN=0\nWINDOW_OPENED=0\nNN_WINDOW_INHERITED=0\nNN_PKG_WINDOW=1\nNN_WINDOW_GENERATION=5\n\
+         c() {{ echo \"$*\" >> \"$T/calls\"; }}\n\
+         install() {{ [ \"$1\" = -d ] && mkdir -p -- \"${{@: -1}}\"; }}\n\
+         systemctl() {{ c systemctl \"$@\"; case $1 in is-active) [ ! -e \"$T/agent-down\" ];; *) return 0;; esac; }}\n\
+         logger() {{ c logger \"$@\"; }}\ntxn_targets() {{ echo \"$BIN_DIR/northnarrow-agent\"; }}\n\
+         txn_backup() {{ c txn_backup; [ ! -e \"$T/backup-fails\" ] && : > \"$TXN_DIR/sums\"; }}\n\
+         nn_admin_knows() {{ [ ! -e \"$T/old-admin\" ]; }}\n\
+         open_trusted_installer_window() {{ c open_window \"$1\"; [ ! -e \"$T/window-refused\" ]; }}\n\
+         nn_record_window() {{ c record_window \"$1\"; }}\nstop_nn_units() {{ c stop_nn_units; [ ! -e \"$T/stop-refused\" ]; }}\n\
+         nn_unit_has_procs() {{ return 1; }}\nread_own_prog_ids() {{ echo 17; }}\n\
+         purge_pin_root() {{ c purge_pin_root; }}\nwait_own_programs_unloaded() {{ c wait_unloaded; }}\n\
+         txn_on_exit() {{ c txn_on_exit \"$TXN_PHASE\"; }}\n\
+         {}\n{}\nhandover_move_root() {{ c handover_move_root; }}\nhandover_drop_leftover() {{ c drop_leftover; }}\n\
+         HANDOVER_STATE=$T/handover.state\n{prelude}\n{cmd}\n",
+        block("deploy/install.sh", "upgrade_handover"),
+        block("deploy/install.sh", "package_handover"),
+    );
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .arg("bash")
+        .arg(dir)
+        .env_remove("PKG_HANDOVER_FILE")
+        .output()
+        .expect("bash runs");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// Named test (lot 2.4c): the package manager above the hook is read from
+/// /proc's `stat` past the command's last parenthesis — a command holding
+/// spaces and `)` never shifts the fields — as "<pid> <start>" of the
+/// scriptlet's parent; an unreadable or malformed line gives nothing.
+#[test]
+fn the_package_line_s_root_is_read_past_the_command_s_parentheses() {
+    let dir = pkg_case("pkg-line-root");
+    let (_, out, err) = pkg_run(
+        &dir,
+        "",
+        "pkg_line_root; echo rc=$?; pkg_proc_ppid_start 900",
+    );
+    assert!(out.contains("700 7000\nrc=0\n800 9000"), "{out}{err}");
+    fs::write(dir.join("proc/700/stat"), "700 (x) S 1 1\n").unwrap();
+    let (_, out, _) = pkg_run(&dir, "", "pkg_line_root; echo rc=$?");
+    assert_eq!(out.trim(), "rc=1");
+    fs::remove_dir_all(dir.join("proc/800")).unwrap();
+    let (_, out, _) = pkg_run(&dir, "", "pkg_line_root; echo rc=$?");
+    assert_eq!(out.trim(), "rc=1");
+}
+
+/// Named test (lot 2.4c): the pre-unpack hook of an upgrade never stops
+/// the agent: it backs the installed files up, keeps the role binaries by
+/// their inodes (`.nn-prev`), writes the state (transaction, version,
+/// units, window, the line's root) and drops the abort hook's restart
+/// list — the window left open for the unpack. A state an earlier,
+/// unfinished transaction left is dropped first; a line it cannot read or
+/// files it cannot back up leave nothing behind (the stop path follows).
+#[test]
+fn the_pre_unpack_hook_keeps_the_agent_running_and_its_files_kept() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = pkg_case("pkg-prepare");
+    fs::write(dir.join("pkg-restart"), "northnarrow-agent\n").unwrap();
+    fs::create_dir_all(dir.join("txn/old")).unwrap();
+    fs::write(dir.join("txn/package-rolled-back"), "failed=x\n").unwrap();
+    fs::write(
+        dir.join("txn/package-handover"),
+        format!("txn={}/txn/old\n", dir.display()),
+    )
+    .unwrap();
+    let (st, out, err) = pkg_run(
+        &dir,
+        "",
+        "pkg_handover_prepare; echo \"rc=$? W=$NN_PKG_WINDOW\"",
+    );
+    assert_eq!(st, 0, "{out}{err}");
+    assert!(out.contains("rc=0 W=0"), "{out}{err}");
+    assert!(
+        out.contains("an earlier package transaction's state"),
+        "{out}"
+    );
+    assert!(
+        !dir.join("txn/old").exists(),
+        "the earlier transaction's copies dropped"
+    );
+    assert!(!dir.join("txn/package-rolled-back").exists());
+    assert!(
+        !dir.join("pkg-restart").exists(),
+        "nothing for an abort hook to start"
+    );
+    let state = fs::read_to_string(dir.join("txn/package-handover")).unwrap();
+    let field = |k: &str| {
+        state
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{k}=")))
+            .unwrap_or_else(|| panic!("no {k}: {state}"))
+            .to_string()
+    };
+    assert_eq!(field("old_ver"), "agent 0.1");
+    assert_eq!(field("units"), "northnarrow-watchdog northnarrow-agent");
+    assert_eq!(field("window"), "5");
+    assert_eq!(field("root"), "700 7000");
+    let txn = PathBuf::from(field("txn"));
+    assert!(
+        txn.starts_with(dir.join("txn"))
+            && txn.join("targets").is_file()
+            && txn.join("enabled").is_file()
+    );
+    for r in ["northnarrow-agent", "northnarrow-watchdog"] {
+        let a = fs::metadata(dir.join("bin").join(r)).unwrap();
+        let b = fs::metadata(dir.join("bin").join(format!(".{r}.nn-prev"))).unwrap();
+        assert_eq!(
+            (a.dev(), a.ino()),
+            (b.dev(), b.ino()),
+            "{r} kept by its inode"
+        );
+    }
+    let calls = fs::read_to_string(dir.join("calls")).unwrap();
+    assert!(
+        calls.contains("txn_backup") && !calls.contains("stop"),
+        "{calls}"
+    );
+
+    for (case, knob) in [
+        ("pkg-prepare-noline", "noline"),
+        ("pkg-prepare-nobackup", "backup-fails"),
+        ("pkg-prepare-nolink", "ln-fails"),
+    ] {
+        let dir = pkg_case(case);
+        if knob == "noline" {
+            fs::remove_dir_all(dir.join("proc/700")).unwrap();
+        } else {
+            fs::write(dir.join(knob), "").unwrap();
+        }
+        // the second role's link fails: the first one's is dropped too
+        let ln = "ln() { case \"$*\" in *watchdog*) [ ! -e \"$T/ln-fails\" ] || return 1;; esac; command ln \"$@\"; }";
+        let (_, out, err) = pkg_run(&dir, ln, "pkg_handover_prepare; echo rc=$?");
+        assert!(
+            out.contains("rc=1") && err.contains("the agent is stopped for the unpack"),
+            "{case}: {out}{err}"
+        );
+        assert!(!dir.join("txn/package-handover").exists(), "{case}");
+        assert!(
+            !dir.join("bin/.northnarrow-agent.nn-prev").exists(),
+            "{case}"
+        );
+        assert_eq!(
+            fs::read_dir(dir.join("txn")).unwrap().count(),
+            0,
+            "{case}: no copies left"
+        );
+    }
+}
+
+/// Named test (lot 2.4c): the state the pre-unpack hook wrote is read
+/// field by field, never run: a transaction outside the host's root, a
+/// `..`, one with no targets, a unit not ours, a malformed window or root,
+/// a symbolic link — each ignored (said), nothing set; a well-formed one
+/// gives the configure step its transaction, version and units.
+#[test]
+fn the_package_state_is_read_field_by_field_or_ignored() {
+    let dir = pkg_case("pkg-load");
+    let t = dir.display().to_string();
+    fs::create_dir_all(dir.join("txn/t1")).unwrap();
+    fs::write(dir.join("txn/t1/targets"), "x\n").unwrap();
+    fs::create_dir_all(dir.join("txn/t2")).unwrap();
+    let load = "UNITS_TO_RESTART=(); pkg_handover_load; echo \"rc=$? H=${PKG_HANDOVER:-0} TXN=$TXN_DIR U=${UNITS_TO_RESTART[*]:-} V=$old_ver\"";
+    let ok = format!(
+        "txn={t}/txn/t1\nold_ver=agent 0.0.9\nunits=northnarrow-agent\nwindow=6\nroot=700 7000\n"
+    );
+    fs::write(dir.join("txn/package-handover"), &ok).unwrap();
+    let (_, out, err) = pkg_run(&dir, "", load);
+    assert!(
+        out.contains(&format!(
+            "rc=0 H=1 TXN={t}/txn/t1 U=northnarrow-agent V=agent 0.0.9"
+        )),
+        "{out}{err}"
+    );
+    for (bad, why) in [
+        (
+            "txn=/var/lib/elsewhere\n".to_string(),
+            "names no transaction",
+        ),
+        (format!("txn={t}/txn/t1/../t1\n"), "names no transaction"),
+        (format!("txn={t}/txn/t2\n"), "names no transaction"),
+        (
+            format!("txn={t}/txn/t1\nunits=northnarrow-agent sshd\n"),
+            "a unit not ours",
+        ),
+        (format!("txn={t}/txn/t1\nwindow=6;x\n"), "malformed"),
+        (format!("txn={t}/txn/t1\nroot=700\n"), "malformed"),
+        (format!("txn=$(touch {t}/pwned)\n"), "names no transaction"),
+    ] {
+        fs::write(dir.join("txn/package-handover"), &bad).unwrap();
+        let (_, out, err) = pkg_run(&dir, "", load);
+        assert!(out.contains("rc=1 H=0 TXN= U="), "{bad}: {out}{err}");
+        assert!(err.contains(why), "{bad}: {err}");
+    }
+    assert!(!dir.join("pwned").exists(), "never sourced");
+    // lot 2.4c (item 2): a state prepared in another boot is not resumed —
+    // dropped (its copies and kept links too), said, a plain configure
+    fs::write(dir.join("boot_id"), "boot-2\n").unwrap();
+    fs::write(
+        dir.join("txn/package-handover"),
+        format!("{ok}boot=boot-1\n"),
+    )
+    .unwrap();
+    fs::write(dir.join("bin/.northnarrow-agent.nn-prev"), "old").unwrap();
+    let (_, out, err) = pkg_run(&dir, "", load);
+    assert!(out.contains("rc=1 H=0"), "{out}{err}");
+    assert!(out.contains("prepared in another boot"), "{out}");
+    assert!(!dir.join("txn/t1").exists() && !dir.join("txn/package-handover").exists());
+    assert!(!dir.join("bin/.northnarrow-agent.nn-prev").exists());
+    fs::create_dir_all(dir.join("txn/t1")).unwrap();
+    fs::write(dir.join("txn/t1/targets"), "x\n").unwrap();
+    fs::write(
+        dir.join("txn/package-handover"),
+        format!("{ok}boot=boot-2\n"),
+    )
+    .unwrap();
+    let (_, out, err) = pkg_run(&dir, "", load);
+    assert!(out.contains("rc=0 H=1"), "the same boot: {out}{err}");
+    fs::remove_file(dir.join("boot_id")).unwrap();
+    fs::remove_file(dir.join("txn/package-handover")).unwrap();
+    fs::write(dir.join("elsewhere"), &ok).unwrap();
+    std::os::unix::fs::symlink(dir.join("elsewhere"), dir.join("txn/package-handover")).unwrap();
+    let (_, out, err) = pkg_run(&dir, "", load);
+    assert!(
+        out.contains("rc=1 H=0") && err.contains("not a regular file"),
+        "{out}{err}"
+    );
+}
+
+/// Named test (lot 2.4c): the configure step of a prepared transaction —
+/// under the same package manager's process the pre-unpack hook's window
+/// is inherited (none opened), the INSTALLED files named to the running
+/// agent, then its stop, then its pin root moved aside (never purged);
+/// refused (signed by the agent), the purge path, said, the kept inodes
+/// dropped; under another package manager's process (apt's second dpkg)
+/// a new window needs the key — without one nothing is stopped and the
+/// state is kept for a retry; a refused stop changes nothing either; an
+/// agent that no longer runs gives a plain start, the state dropped.
+#[test]
+fn the_configure_step_hands_the_hooks_over_or_purges_or_changes_nothing() {
+    let t = |d: &Path| d.display().to_string();
+    let prepared = |name: &str| {
+        let dir = pkg_case(name);
+        let (_, out, err) = pkg_run(&dir, "", "pkg_handover_prepare >/dev/null; echo rc=$?");
+        assert!(out.contains("rc=0"), "{out}{err}");
+        fs::remove_file(dir.join("calls")).unwrap();
+        dir
+    };
+    let stop = "pkg_handover_load && pkg_handover_stop; echo \"rc=$? H=$HANDOVER TXN=$TXN PHASE=${TXN_PHASE:-}\"";
+
+    let ok = prepared("pkg-configure-ok");
+    let (st, out, err) = pkg_run(&ok, "", stop);
+    assert_eq!(st, 0, "{out}{err}");
+    assert!(out.contains("rc=0 H=1 TXN=1 PHASE=stop"), "{out}{err}");
+    let calls = fs::read_to_string(ok.join("calls")).unwrap();
+    let at = |what: &str| {
+        calls
+            .find(what)
+            .unwrap_or_else(|| panic!("no `{what}`: {calls}"))
+    };
+    assert!(
+        !calls.contains("open_window"),
+        "the pre-unpack hook's window: {calls}"
+    );
+    assert!(calls.contains("record_window inherited"), "{calls}");
+    assert!(calls.contains(&format!(
+        "nn-admin window-successor --agent {0}/bin/northnarrow-agent --watchdog {0}/bin/northnarrow-watchdog",
+        t(&ok)
+    )));
+    assert!(
+        at("window-successor") < at("stop_nn_units")
+            && at("stop_nn_units") < at("handover_move_root")
+    );
+    assert!(!calls.contains("purge_pin_root"), "{calls}");
+    assert!(
+        ok.join("bin/.northnarrow-agent.nn-prev").exists(),
+        "kept for a rollback"
+    );
+
+    let refused = prepared("pkg-configure-refused");
+    fs::write(refused.join("admin-rc"), "1").unwrap();
+    let (_, out, err) = pkg_run(&refused, "", stop);
+    assert!(out.contains("rc=0 H=0 TXN=1"), "{out}{err}");
+    assert!(
+        err.contains("did not take the package's binaries") && err.contains("the purge path"),
+        "{err}"
+    );
+    let calls = fs::read_to_string(refused.join("calls")).unwrap();
+    assert!(
+        calls.contains("purge_pin_root") && !calls.contains("handover_move_root"),
+        "{calls}"
+    );
+    // the fix round of #674 (P2-A): the purge path keeps the role links
+    // until the commit too (a refused stop retries with them; a rollback
+    // puts the role binaries back by their own inodes)
+    assert!(
+        refused.join("bin/.northnarrow-agent.nn-prev").exists(),
+        "kept until the commit"
+    );
+
+    // apt: the configure step under another dpkg
+    let apt = prepared("pkg-configure-apt");
+    fs::write(
+        apt.join("proc/700/stat"),
+        "700 (dpkg) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 7777 1 1\n",
+    )
+    .unwrap();
+    let (st, out, err) = pkg_run(&apt, "", stop);
+    assert_eq!(st, 1, "{out}{err}");
+    assert!(
+        err.contains("needs the trusted-installer key") && err.contains("keeps running, protected"),
+        "{err}"
+    );
+    assert!(
+        !fs::read_to_string(apt.join("calls"))
+            .unwrap_or_default()
+            .contains("stop_nn_units")
+    );
+    assert!(
+        apt.join("txn/package-handover").exists(),
+        "kept for a retry"
+    );
+    let (st, out, err) = pkg_run(&apt, "GRANT_KEY=$T/key", stop);
+    assert_eq!(st, 0, "{out}{err}");
+    let calls = fs::read_to_string(apt.join("calls")).unwrap();
+    assert!(
+        calls.contains(&format!("open_window {}/key", t(&apt))),
+        "{calls}"
+    );
+    assert!(calls.find("open_window").unwrap() < calls.find("window-successor").unwrap());
+
+    let wedged = prepared("pkg-configure-stop-refused");
+    fs::write(wedged.join("stop-refused"), "").unwrap();
+    let (st, _, err) = pkg_run(&wedged, "", stop);
+    assert_eq!(st, 1);
+    assert!(
+        err.contains("refused its controlled stop") && err.contains("keeps running, protected"),
+        "{err}"
+    );
+    assert!(
+        !fs::read_to_string(wedged.join("calls"))
+            .unwrap()
+            .contains("txn_on_exit"),
+        "nothing to roll back"
+    );
+    assert!(wedged.join("txn/package-handover").exists());
+
+    let gone = prepared("pkg-configure-agent-gone");
+    fs::write(gone.join("agent-down"), "").unwrap();
+    let (_, out, err) = pkg_run(&gone, "", stop);
+    assert!(out.contains("rc=0 H=0 TXN=0"), "{out}{err}");
+    assert!(err.contains("a plain start"), "{err}");
+    assert!(!gone.join("txn/package-handover").exists());
+    assert!(!gone.join("bin/.northnarrow-agent.nn-prev").exists());
+}
+
+/// Named test (lot 2.4c, item 2): a configure step killed after the agent's
+/// stop leaves the previous set enforcing from the handover directory until
+/// the boot ends; the next configure finds the agent not running and starts
+/// the units as a plain start — but the original inodes that set protects
+/// stay kept (`.nn-keep`, `.nn-prev`: ext4 hands a freed number to the next
+/// file, which the set would refuse), named with the boot, until that set
+/// is gone (the directory removed, or another boot). Meanwhile a new
+/// pre-unpack hook takes no handover (its links would replace them). Only
+/// our links' names are ever removed.
+#[test]
+fn a_configure_step_killed_after_the_stop_keeps_the_inodes_until_the_previous_set_goes() {
+    use std::os::unix::fs::MetadataExt;
+    let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+    let dir = pkg_case("pkg-keep-deferred");
+    fs::write(dir.join("bin/nn-admin"), "old admin").unwrap();
+    fs::write(dir.join("boot_id"), "boot-1\n").unwrap();
+    let t = dir.display().to_string();
+    let prelude = format!(
+        "pkg_keep_list() {{ echo {t}/bin/nn-admin; }}\neval \"$(declare -f pkg_keep_files | sed 's#\\$f == /usr/\\*#$f == $T/*#')\""
+    );
+    let keep = dir.join("bin/.nn-admin.nn-keep");
+    let prev = dir.join("bin/.northnarrow-agent.nn-prev");
+    let deferred = dir.join("txn/package-handover.keep-deferred");
+    let (_, out, err) = pkg_run(
+        &dir,
+        &prelude,
+        "pkg_handover_prepare >/dev/null; echo rc=$?",
+    );
+    assert!(out.contains("rc=0"), "{out}{err}");
+    let (admin0, agent0) = (ino(&keep), ino(&prev));
+    // the unpack replaced the files (new inodes; a link whose path still
+    // holds its inode frees no number when it goes — the fix round of #674)
+    for f in ["bin/northnarrow-agent", "bin/nn-admin"] {
+        fs::remove_file(dir.join(f)).unwrap();
+        fs::write(dir.join(f), "new").unwrap();
+    }
+
+    // killed after the stop: no agent runs, its set is in the handover directory
+    fs::write(dir.join("agent-down"), "").unwrap();
+    fs::create_dir_all(dir.join("bpf/northnarrow-handover")).unwrap();
+    let (_, out, err) = pkg_run(
+        &dir,
+        &prelude,
+        "pkg_handover_load && pkg_handover_stop; echo \"rc=$? H=$HANDOVER\"",
+    );
+    // lab r7: nothing can start or configure in this boot (that set took no
+    // successor beyond the window and refuses the configure step's writes):
+    // the step fails, naming the boot and the key, never a plain start
+    assert!(out.contains("rc=3 H=0"), "{out}{err}");
+    assert!(err.contains("no agent can start in this boot"), "{err}");
+    assert!(
+        err.contains("reboot") && err.contains("NN_GRANT_KEY="),
+        "{err}"
+    );
+    assert!(!err.contains("a plain start"), "{err}");
+    assert!(out.contains("stay kept until it goes"), "{out}");
+    assert_eq!(ino(&keep), admin0, "the protected inode stays kept");
+    assert_eq!(ino(&prev), agent0, "the previous agent's inode stays kept");
+    assert!(!dir.join("txn/package-handover").exists());
+    let rec = fs::read_to_string(&deferred).unwrap();
+    assert!(rec.starts_with("boot=boot-1\n"), "{rec}");
+    assert!(rec.contains(&format!("link={}", keep.display())), "{rec}");
+    assert!(rec.contains(&format!("link={}", prev.display())), "{rec}");
+
+    // the same boot, that set still there: kept; a new pre-unpack hook stops the agent instead
+    let (_, out, err) = pkg_run(&dir, &prelude, "pkg_keep_deferred_drop; echo rc=$?");
+    assert!(out.contains("rc=1"), "{out}{err}");
+    assert!(keep.exists() && prev.exists() && deferred.exists());
+    fs::remove_file(dir.join("agent-down")).unwrap();
+    let (_, out, err) = pkg_run(
+        &dir,
+        &prelude,
+        "pkg_handover_prepare >/dev/null; echo rc=$?",
+    );
+    assert!(out.contains("rc=1"), "{out}{err}");
+    assert!(
+        err.contains("no handover — the agent is stopped for the unpack"),
+        "{err}"
+    );
+    assert_eq!(
+        ino(&keep),
+        admin0,
+        "not replaced by the new transaction's link"
+    );
+    assert!(!dir.join("txn/package-handover").exists());
+
+    // that set gone: the links go, the files stay
+    fs::remove_dir(dir.join("bpf/northnarrow-handover")).unwrap();
+    let (_, out, err) = pkg_run(&dir, &prelude, "pkg_keep_deferred_drop; echo rc=$?");
+    assert!(out.contains("rc=0") && out.contains("let go"), "{out}{err}");
+    assert!(!keep.exists() && !prev.exists() && !deferred.exists());
+    assert!(dir.join("bin/nn-admin").exists() && dir.join("bin/northnarrow-agent").exists());
+
+    // another boot: let go even with a directory of that name; only our links' names
+    fs::create_dir_all(dir.join("bpf/northnarrow-handover")).unwrap();
+    fs::write(&keep, "x").unwrap();
+    fs::write(dir.join("bin/.x.nn-keep"), "y").unwrap();
+    fs::write(
+        &deferred,
+        format!(
+            "boot=boot-0\nlink={k}\nlink={t}/bin/nn-admin\nlink={t}/bin/../bin/.x.nn-keep\n",
+            k = keep.display()
+        ),
+    )
+    .unwrap();
+    let (_, out, err) = pkg_run(&dir, &prelude, "pkg_keep_deferred_drop; echo rc=$?");
+    assert!(out.contains("rc=0"), "{out}{err}");
+    assert!(!keep.exists() && !deferred.exists());
+    assert!(dir.join("bin/nn-admin").exists(), "not one of our links");
+    assert!(dir.join("bin/.x.nn-keep").exists(), "a path with `..`");
+}
+
+/// Named test (the fix round of #674, P1): a real package upgrade
+/// interrupted before its configure step rewrote the install manifest (a
+/// power loss, a crash, a reboot after the unpack or after the stop): the
+/// boot refuses the new agent, whose binaries the manifest does not name.
+/// The configure step run after that boot finds no transaction of this
+/// boot, no restart list, the agent not running and its units enabled: it
+/// starts them once it rewrote the manifest and checks their health — never
+/// "installed" with no agent and no word. One that does not come up fails
+/// the step, saying what to do, the other boot's copies kept until a step
+/// passes; units not enabled (a first install) are not started; the rpm's
+/// %posttrans checks what its %post started.
+#[test]
+fn a_configure_step_after_a_boot_that_refused_the_new_agent_starts_it_or_fails() {
+    let other_boot = |lab: &Lab| -> PathBuf {
+        let txn = lab.root.join("txn/20261201T000000Z-1");
+        fs::create_dir_all(txn.join("backup")).unwrap();
+        fs::write(txn.join("targets"), "/usr/bin/northnarrow-agent\n").unwrap();
+        fs::write(
+            lab.root.join("txn/package-handover"),
+            format!(
+                "txn={}\nold_ver=agent 0.0.1\nunits=northnarrow-watchdog northnarrow-agent\nwindow=5\nroot=700 7000\nboot=a-boot-before\nat=x\n",
+                txn.display()
+            ),
+        )
+        .unwrap();
+        txn
+    };
+    let boot = |lab: &Lab, enabled: bool| {
+        let r = lab.install("new", &["--source-tree"]);
+        assert_eq!(r.status, 0, "{r:#?}");
+        if enabled {
+            assert!(lab.systemctl(&[
+                "enable",
+                "northnarrow-agent.service",
+                "northnarrow-watchdog.service"
+            ]));
+        }
+        // the boot refused the installed agent
+        fs::write(lab.root.join("state.northnarrow-agent"), "failed\n").unwrap();
+    };
+    let started = |r: &Run| {
+        r.calls
+            .iter()
+            .any(|c| c.starts_with("started northnarrow-agent"))
+    };
+
+    let lab = Lab::new("pkg-resume");
+    boot(&lab, true);
+    let txn = other_boot(&lab);
+    let r = lab.package(&["--package-configure"]);
+    assert_eq!(r.status, 0, "{r:#?}");
+    assert!(r.stdout.contains("this configure step starts northnarrow-agent northnarrow-watchdog once it rewrote the install manifest"), "{r:#?}");
+    assert!(started(&r), "{r:#?}");
+    assert!(r.stdout.contains("health check passed"), "{r:#?}");
+    assert_eq!(lab.state("northnarrow-agent"), "active");
+    assert!(
+        !txn.exists() && !lab.root.join("txn/package-handover").exists(),
+        "the copies go once it passed"
+    );
+    assert!(!lab.root.join("pkg-restart").exists());
+
+    // an agent that does not come up: the step fails, saying so; the copies stay
+    let lab = Lab::new("pkg-resume-unhealthy");
+    lab.binaries(
+        "new",
+        Build {
+            agent_fail: "health",
+            ..NEW
+        },
+    );
+    boot(&lab, true);
+    let txn = other_boot(&lab);
+    let r = lab.package(&["--package-configure"]);
+    assert_eq!(r.status, 1, "{r:#?}");
+    assert!(r.stderr.contains("did not pass its health check"), "{r:#?}");
+    assert!(
+        r.stderr.contains("stay in") && r.stderr.contains("until a configure step passes"),
+        "{r:#?}"
+    );
+    assert!(
+        txn.join("backup").is_dir(),
+        "kept: the previous version's files"
+    );
+    assert!(
+        lab.root.join("pkg-restart").exists(),
+        "kept for the configure step run again"
+    );
+
+    // the rpm: %post starts, %posttrans checks
+    let lab = Lab::new("pkg-resume-rpm");
+    boot(&lab, true);
+    other_boot(&lab);
+    let r = lab.package(&["--package-configure", "--defer-health-check"]);
+    assert_eq!(r.status, 0, "{r:#?}");
+    assert!(started(&r) && r.stdout.contains("%posttrans"), "{r:#?}");
+    let r = lab.package(&["--package-verify"]);
+    assert_eq!(r.status, 0, "{r:#?}");
+    assert!(r.stdout.contains("health check passed"), "{r:#?}");
+
+    // no state at all (a boot after a kill past the stop): the same start
+    let lab = Lab::new("pkg-resume-no-state");
+    boot(&lab, true);
+    let r = lab.package(&["--package-configure"]);
+    assert_eq!(r.status, 0, "{r:#?}");
+    assert!(
+        started(&r) && r.stdout.contains("health check passed"),
+        "{r:#?}"
+    );
+
+    // units not enabled (a first install): nothing started, as before
+    let lab = Lab::new("pkg-resume-not-enabled");
+    boot(&lab, false);
+    let r = lab.package(&["--package-configure"]);
+    assert_eq!(r.status, 0, "{r:#?}");
+    assert!(
+        !started(&r) && !lab.root.join("pkg-restart").exists(),
+        "{r:#?}"
+    );
+
+    // an agent that runs: nothing to start (the step runs in its window)
+    let dir = pkg_case("pkg-resume-running");
+    let probe = "UPGRADE=0; pkg_resume_units; echo \"rc=$? UP=$UPGRADE\"; [ -e \"$PKG_RESTART_FILE\" ] && echo listed";
+    let (_, out, err) = pkg_run(&dir, "", probe);
+    assert!(
+        out.contains("rc=0 UP=0") && !out.contains("listed"),
+        "{out}{err}"
+    );
+    fs::write(dir.join("agent-down"), "").unwrap();
+    let (_, out, err) = pkg_run(&dir, "", probe);
+    assert!(
+        out.contains("rc=0 UP=1") && out.contains("listed"),
+        "{out}{err}"
+    );
+}
+
+/// Named test (the fix round of #674, P2-A): no step lets a kept link go
+/// while a set of ours that names its inode may still enforce — ext4
+/// hands a freed number to the next file, which that set refuses, and a
+/// freed previous-agent number would carry the agent's role in it. Four
+/// sites, one helper (`pkg_links_let_go`):
+/// 1. the previous agent died before the configure step, its set pinned
+///    at the canonical root: the step keeps the links and fails (rc 3,
+///    reboot, then the configure step), never "a plain start";
+/// 2. a new pre-unpack hook in the same boot finds an earlier state whose
+///    unpack completed (the agent still runs the previous image): its
+///    links stay, no handover (the agent is stopped for the unpack);
+///    an earlier state whose unpack did not complete, or of another boot,
+///    is dropped and the handover goes on;
+/// 3. a refused stop on the purge path keeps the role links for the retry;
+/// 4. the commit with a leftover handover directory keeps them, and so
+///    does the 2.4b commit (`handover_commit`).
+#[test]
+fn the_kept_inodes_stay_while_any_set_of_ours_still_names_them() {
+    use std::os::unix::fs::MetadataExt;
+    let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+    let replace = |dir: &Path, what: &str| {
+        for f in ["bin/northnarrow-agent", "bin/nn-admin"] {
+            fs::remove_file(dir.join(f)).unwrap();
+            fs::write(dir.join(f), what).unwrap();
+        }
+    };
+    let setup = |name: &str| {
+        let dir = pkg_case(name);
+        fs::write(dir.join("bin/nn-admin"), "v1 admin").unwrap();
+        fs::write(dir.join("boot_id"), "boot-1\n").unwrap();
+        let t = dir.display().to_string();
+        let prelude = format!(
+            "pkg_keep_list() {{ echo {t}/bin/nn-admin; }}\neval \"$(declare -f pkg_keep_files | sed 's#\\$f == /usr/\\*#$f == $T/*#')\""
+        );
+        let (_, out, err) = pkg_run(
+            &dir,
+            &prelude,
+            "pkg_handover_prepare >/dev/null; echo rc=$?",
+        );
+        assert!(out.contains("rc=0"), "{name}: {out}{err}");
+        (dir, prelude)
+    };
+    let links = |dir: &Path| {
+        (
+            dir.join("bin/.nn-admin.nn-keep"),
+            dir.join("bin/.northnarrow-agent.nn-prev"),
+        )
+    };
+    let record =
+        |dir: &Path| fs::read_to_string(dir.join("txn/package-handover.keep-deferred")).unwrap();
+
+    // 1. the agent died before the configure step, its set at the canonical root
+    let (dir, prelude) = setup("pkg-keep-died");
+    let (keep, prev) = links(&dir);
+    let (admin1, agent1) = (ino(&keep), ino(&prev));
+    replace(&dir, "v2");
+    fs::write(dir.join("bpf/northnarrow/link_file_open_deny"), "").unwrap();
+    fs::write(dir.join("agent-down"), "").unwrap();
+    // a record of this boot already there is added to, never replaced
+    let earlier = dir.join("bin/.earlier.nn-keep");
+    fs::write(&earlier, "e").unwrap();
+    fs::write(
+        dir.join("txn/package-handover.keep-deferred"),
+        format!("boot=boot-1\nset=handover\nlink={}\n", earlier.display()),
+    )
+    .unwrap();
+    let (_, out, err) = pkg_run(
+        &dir,
+        &prelude,
+        "pkg_handover_load && pkg_handover_stop; echo \"rc=$? H=$HANDOVER\"",
+    );
+    assert!(out.contains("rc=3 H=0"), "{out}{err}");
+    assert!(
+        record(&dir).contains(&format!("link={}\n", earlier.display())),
+        "the earlier record's link is still named"
+    );
+    assert!(
+        err.contains(&format!(
+            "its set still enforces from {}",
+            dir.join("bpf/northnarrow").display()
+        )),
+        "{err}"
+    );
+    assert!(
+        err.contains("no agent can start in this boot") && !err.contains("a plain start"),
+        "{err}"
+    );
+    // the boot refuses a real upgrade's agent until the step rewrote the manifest (P1)
+    assert!(
+        err.contains("It rewrites the install manifest, starts the agent"),
+        "{err}"
+    );
+    assert_eq!(
+        (ino(&keep), ino(&prev)),
+        (admin1, agent1),
+        "the protected inodes stay kept"
+    );
+    let rec = record(&dir);
+    assert!(
+        rec.starts_with("boot=boot-1\n") && rec.contains("set=root\n"),
+        "{rec}"
+    );
+    assert!(rec.contains(&format!("link={}\n", keep.display())), "{rec}");
+    assert!(rec.contains(&format!("link={}\n", prev.display())), "{rec}");
+    let (_, out, err) = pkg_run(&dir, &prelude, "pkg_keep_deferred_drop; echo rc=$?");
+    assert!(
+        out.contains("rc=1") && keep.exists() && prev.exists(),
+        "{out}{err}"
+    );
+    // its pins gone: let go
+    fs::remove_file(dir.join("bpf/northnarrow/link_file_open_deny")).unwrap();
+    let (_, out, err) = pkg_run(&dir, &prelude, "pkg_keep_deferred_drop; echo rc=$?");
+    assert!(out.contains("rc=0") && out.contains("let go"), "{out}{err}");
+    assert!(!keep.exists() && !prev.exists() && !earlier.exists());
+
+    // 2. a new pre-unpack hook after an unpack that completed, the agent on the previous image
+    let (dir, prelude) = setup("pkg-keep-stale");
+    let (keep, prev) = links(&dir);
+    let (admin1, agent1) = (ino(&keep), ino(&prev));
+    replace(&dir, "v2");
+    fs::write(dir.join("bpf/northnarrow/link_file_open_deny"), "").unwrap();
+    let (_, out, err) = pkg_run(&dir, &prelude, "pkg_handover_prepare; echo rc=$?");
+    assert!(out.contains("rc=1"), "{out}{err}");
+    assert!(
+        err.contains("no handover — the agent is stopped for the unpack"),
+        "{err}"
+    );
+    assert_eq!(
+        (ino(&keep), ino(&prev)),
+        (admin1, agent1),
+        "never re-based on the files in place"
+    );
+    assert!(!dir.join("txn/package-handover").exists());
+    let rec = record(&dir);
+    assert!(
+        rec.contains("set=root\n") && rec.contains(&format!("link={}\n", prev.display())),
+        "{rec}"
+    );
+    // the agent stopped and its set purged (the stop path): they go at the configure step
+    fs::remove_file(dir.join("bpf/northnarrow/link_file_open_deny")).unwrap();
+    let (_, out, err) = pkg_run(&dir, &prelude, "pkg_keep_deferred_drop; echo rc=$?");
+    assert!(
+        out.contains("rc=0") && !keep.exists() && !prev.exists(),
+        "{out}{err}"
+    );
+    // an earlier state whose unpack did not complete: dropped, the handover goes on
+    let (dir, prelude) = setup("pkg-keep-stale-not-unpacked");
+    fs::write(dir.join("bpf/northnarrow/link_file_open_deny"), "").unwrap();
+    let (_, out, err) = pkg_run(
+        &dir,
+        &prelude,
+        "pkg_handover_prepare >/dev/null; echo rc=$?",
+    );
+    assert!(out.contains("rc=0"), "{out}{err}");
+    assert!(!dir.join("txn/package-handover.keep-deferred").exists());
+    // another boot's state: no set of that boot is left, dropped
+    let (dir, prelude) = setup("pkg-keep-stale-other-boot");
+    replace(&dir, "v2");
+    fs::write(dir.join("bpf/northnarrow/link_file_open_deny"), "").unwrap();
+    fs::write(dir.join("boot_id"), "boot-2\n").unwrap();
+    let (_, out, err) = pkg_run(
+        &dir,
+        &prelude,
+        "pkg_handover_prepare >/dev/null; echo rc=$?",
+    );
+    assert!(out.contains("rc=0"), "{out}{err}");
+    let (_, prev) = links(&dir);
+    assert_eq!(
+        ino(&prev),
+        ino(&dir.join("bin/northnarrow-agent")),
+        "the new transaction's own link"
+    );
+
+    // 3. the purge path, its stop refused: the role links stay for the retry
+    let (dir, prelude) = setup("pkg-keep-stop-refused");
+    let (_, prev) = links(&dir);
+    let agent1 = ino(&prev);
+    replace(&dir, "v2");
+    fs::write(dir.join("admin-rc"), "1").unwrap();
+    fs::write(dir.join("stop-refused"), "").unwrap();
+    let (st, out, err) = pkg_run(
+        &dir,
+        &prelude,
+        "pkg_handover_load && pkg_handover_stop; echo rc=$?",
+    );
+    assert_eq!(st, 1, "{out}{err}");
+    assert!(err.contains("refused its controlled stop"), "{err}");
+    assert_eq!(ino(&prev), agent1, "kept for the retry");
+    assert!(
+        dir.join("txn/package-handover").exists(),
+        "the state kept for the retry"
+    );
+
+    // 4. the commit with a leftover handover directory: kept, recorded
+    let (dir, prelude) = setup("pkg-keep-leftover");
+    let (keep, prev) = links(&dir);
+    replace(&dir, "v2");
+    fs::create_dir_all(dir.join("bpf/northnarrow-handover")).unwrap();
+    // the 2.4b commit alone keeps the role links too
+    let (_, out, err) = pkg_run(&dir, &prelude, "handover_commit");
+    assert!(
+        prev.exists() && out.contains("stay kept by their inodes"),
+        "{out}{err}"
+    );
+    let (_, out, err) = pkg_run(
+        &dir,
+        &prelude,
+        "pkg_handover_load; pkg_links_let_go handover; echo kept=$PKG_KEPT; handover_commit",
+    );
+    assert!(out.contains("kept=1"), "{out}{err}");
+    assert!(keep.exists() && prev.exists(), "{out}{err}");
+    assert!(record(&dir).contains("set=handover\n"));
+    // a new pre-unpack hook meanwhile (no record: a script upgrade's leftover) replaces no link
+    fs::remove_file(dir.join("txn/package-handover.keep-deferred")).unwrap();
+    let agent2 = ino(&prev);
+    let (_, out, err) = pkg_run(&dir, &prelude, "pkg_handover_prepare; echo rc=$?");
+    assert!(out.contains("rc=1"), "{out}{err}");
+    assert!(
+        err.contains("is still there (an earlier upgrade's set): no handover"),
+        "{err}"
+    );
+    assert_eq!(
+        ino(&prev),
+        agent2,
+        "the leftover set's inode is not replaced"
+    );
+    // that directory gone: the commit lets them go
+    fs::remove_dir(dir.join("bpf/northnarrow-handover")).unwrap();
+    let (_, out, err) = pkg_run(
+        &dir,
+        &prelude,
+        "pkg_handover_load; pkg_links_let_go handover; echo kept=$PKG_KEPT; handover_commit",
+    );
+    assert!(
+        out.contains("kept=0") && !keep.exists() && !prev.exists(),
+        "{out}{err}"
+    );
+}
+
+/// Named test (lot 2.4c, lab r7): a configure step with no transaction of
+/// this boot — the host restarted mid-transaction, the transaction dropped —
+/// while the agent runs writes under its protected files only inside its
+/// window: with the key it opens one, without the key it refuses before
+/// writing anything; with no agent running it needs none.
+#[test]
+fn a_configure_step_after_a_restart_opens_the_window_or_refuses_first() {
+    let dir = pkg_case("pkg-configure-window");
+    let stub = "open_trusted_installer_window() { echo \"OPEN $1\"; }";
+    let (_, out, err) = pkg_run(&dir, stub, "GRANT_KEY=; pkg_configure_window; echo rc=$?");
+    assert!(out.contains("rc=1") && !out.contains("OPEN"), "{out}{err}");
+    assert!(
+        err.contains("needs its window") && err.contains("NN_GRANT_KEY="),
+        "{err}"
+    );
+    let (_, out, err) = pkg_run(&dir, stub, "GRANT_KEY=/k; pkg_configure_window; echo rc=$?");
+    assert!(
+        out.contains("OPEN /k") && out.contains("rc=0"),
+        "{out}{err}"
+    );
+    let (_, out, err) = pkg_run(
+        &dir,
+        stub,
+        "GRANT_KEY=; NN_WINDOW_INHERITED=1; pkg_configure_window; echo rc=$?",
+    );
+    assert!(out.contains("rc=0") && !out.contains("OPEN"), "{out}{err}");
+    fs::write(dir.join("agent-down"), "").unwrap();
+    let (_, out, err) = pkg_run(&dir, stub, "GRANT_KEY=; pkg_configure_window; echo rc=$?");
+    assert!(out.contains("rc=0") && !out.contains("OPEN"), "{out}{err}");
+}
+
+/// Named test (lot 2.4c): a rolled-back package transaction is recorded
+/// where the package manager's next run reads it — the configure step
+/// refuses (said, with the way out) until a new transaction's pre-unpack
+/// hook clears it; a deb unpack that failed after the hook prepared drops
+/// the prepared links and copies (postrm abort-upgrade), the agent
+/// untouched.
+#[test]
+fn a_rolled_back_package_transaction_is_said_until_the_next_one() {
+    let dir = pkg_case("pkg-rolled-back");
+    let (_, out, err) = pkg_run(
+        &dir,
+        "new_ver='agent 0.2'",
+        "pkg_handover_rolled_back health 'not healthy'; pkg_rolled_back_check; echo rc=$?",
+    );
+    assert!(out.contains("rc=1"), "{out}{err}");
+    assert!(
+        err.contains("rolled back to agent 0.1")
+            && err.contains("upgrade to agent 0.2 was ROLLED BACK (health)"),
+        "{err}"
+    );
+    let rec = fs::read_to_string(dir.join("txn/package-rolled-back")).unwrap();
+    assert!(
+        rec.contains("failed=agent 0.2\nrestored=agent 0.1\nstage=health\n"),
+        "{rec}"
+    );
+    // a new transaction's stop (here the plain stop path) clears it
+    let host = Host::new("pkg-rolled-back-stop", &["northnarrow-agent"], false, false);
+    fs::write(host.dir.join("pkg-rolled-back"), "failed=x\n").unwrap();
+    let r = host.install("stop", true, None);
+    assert_eq!(r.status, 0, "{r:#?}");
+    assert!(!host.dir.join("pkg-rolled-back").exists(), "{r:#?}");
+
+    // the configure step of the rolled-back transaction refuses, said
+    let host = Host::new("pkg-rolled-back-configure", &[], false, false);
+    fs::write(
+        host.dir.join("pkg-rolled-back"),
+        "failed=agent 0.2\nrestored=agent 0.1\nstage=health\n",
+    )
+    .unwrap();
+    let r = host.install("configure", false, None);
+    assert_eq!(r.status, 1, "{r:#?}");
+    assert!(
+        r.stderr
+            .contains("the package upgrade to agent 0.2 was ROLLED BACK (health)"),
+        "{r:#?}"
+    );
+    assert!(
+        !r.calls.iter().any(|c| c.starts_with("systemctl start")),
+        "{r:#?}"
+    );
+
+    // postrm abort-upgrade after a prepared handover
+    let dir = pkg_case("pkg-abort");
+    let (_, out, err) = pkg_run(&dir, "", "pkg_handover_prepare >/dev/null; echo rc=$?");
+    assert!(out.contains("rc=0"), "{out}{err}");
+    let state = fs::read_to_string(dir.join("txn/package-handover")).unwrap();
+    let txn = state
+        .lines()
+        .find_map(|l| l.strip_prefix("txn="))
+        .unwrap()
+        .to_string();
+    let out = Command::new("sh")
+        .arg(repo_root().join("deploy/release/pkg/postrm.sh"))
+        .arg("abort-upgrade")
+        .env("PKG_HANDOVER_FILE", dir.join("txn/package-handover"))
+        .env("BIN_DIR", dir.join("bin"))
+        .env("PKG_RESTART_FILE", dir.join("pkg-restart"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("the prepared handover was dropped"));
+    assert!(!Path::new(&txn).exists() && !dir.join("txn/package-handover").exists());
+    assert!(!dir.join("bin/.northnarrow-agent.nn-prev").exists());
+    assert!(
+        dir.join("bin/northnarrow-agent").exists(),
+        "the running agent's file untouched"
+    );
+}
+
+/// Named test (lot 2.4c, the line lot FB1 wrote): the end of a successful
+/// install or upgrade invites the operator to `nn-admin feedback-report` —
+/// on a terminal only, and only when the installed nn-admin knows the verb
+/// (an older one never makes the script name it). Every success ending of
+/// install.sh says it (the rpm's once, after its %posttrans check).
+#[test]
+fn the_feedback_line_is_said_on_a_terminal_by_an_nn_admin_that_knows_it() {
+    const LINE: &str = "Thank you for trying NorthNarrow! To help us catch false alarms, `sudo nn-admin feedback-report` writes an anonymous report for you to read and share by hand (nothing is ever sent automatically).";
+    let f = section("deploy/install.sh", "feedback_line() {", "\n}\n");
+    let dir = case_dir("feedback-line");
+    let run = |knows: bool, tty: bool| -> String {
+        write_exec(
+            &dir.join("nn-admin"),
+            &format!(
+                "[ \"$1 $2\" = 'feedback-report --help' ] && exit {}; exit 2",
+                if knows { 0 } else { 2 }
+            ),
+        );
+        let code = format!(
+            "BIN_DIR='{}'\n{f}\n}}\nfeedback_line; echo rc=$?",
+            dir.display()
+        );
+        fs::write(dir.join("t.sh"), code).unwrap();
+        let mut cmd = if tty {
+            let mut c = Command::new("script");
+            c.arg("-qec")
+                .arg(format!("bash {}", dir.join("t.sh").display()))
+                .arg("/dev/null");
+            c
+        } else {
+            let mut c = Command::new("bash");
+            c.arg(dir.join("t.sh"));
+            c
+        };
+        let out = cmd
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("runs");
+        String::from_utf8_lossy(&out.stdout).replace('\r', "")
+    };
+    let said = run(true, true);
+    assert!(said.contains(&format!("{LINE}\nrc=0")), "{said}");
+    for (knows, tty) in [(false, true), (true, false), (false, false)] {
+        let out = run(knows, tty);
+        assert!(!out.contains("Thank you"), "knows={knows} tty={tty}: {out}");
+        assert!(out.contains("rc=0"), "{out}");
+    }
+    // every success ending says it
+    let install = read("deploy/install.sh");
+    for end in [
+        "echo \"install.sh: install complete.\"\nfeedback_line\n",
+        "agent_boot entry.\"\n    feedback_line\n",
+        "agent_boot entry.\"\n        feedback_line\n",
+        "        fi\n        # the rpm's %posttrans says it once its check passed\n        (( DEFER_HEALTH )) || feedback_line\n",
+        "    # the rpm's last word on an upgrade it checked\n    feedback_line\n",
+    ] {
+        assert!(install.contains(end), "{end}");
+    }
+    assert_eq!(
+        install.matches("feedback_line").count(),
+        6,
+        "the definition and five endings"
+    );
+}
+
+/// Named test (lot 2.4c, lab round r1 on ext4): the previous set protects
+/// the inodes of the files the unpack replaces, and ext4 gives their
+/// numbers to the next new files (apt's second dpkg could not write its
+/// database). The pre-unpack hook keeps every regular file of the
+/// installed package by its inode (`.<name>.nn-keep`; the role binaries
+/// by `.nn-prev`) — under /usr only, never through `..`; the commit drops
+/// them, a rollback puts each back by its own inode (the restored set's),
+/// an abort hook drops them.
+#[test]
+fn the_package_s_files_are_kept_by_their_inodes_until_the_previous_set_is_gone() {
+    use std::os::unix::fs::MetadataExt;
+    let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+    let dir = pkg_case("pkg-keep");
+    // the package's files: under $T (standing for /usr) by the list knob
+    fs::write(dir.join("bin/nn-admin"), "old admin").unwrap();
+    fs::create_dir_all(dir.join("share")).unwrap();
+    fs::write(dir.join("share/install.sh"), "old script").unwrap();
+    let t = dir.display().to_string();
+    let list = format!(
+        "pkg_keep_list() {{ printf '%s\\n' {t}/bin/nn-admin {t}/share/install.sh {t}/bin/northnarrow-agent {t}/share/../etc /etc/passwd {t}/share; }}\n\
+         pkg_keep_files_usr() {{ :; }}"
+    );
+    // the knob: $T stands for /usr in the case's paths
+    let prelude = format!(
+        "{list}\neval \"$(declare -f pkg_keep_files | sed 's#\\$f == /usr/\\*#$f == $T/*#')\""
+    );
+    let admin0 = ino(&dir.join("bin/nn-admin"));
+    let script0 = ino(&dir.join("share/install.sh"));
+    let (_, out, err) = pkg_run(
+        &dir,
+        &prelude,
+        "pkg_handover_prepare >/dev/null; echo rc=$?; cat \"$TXN_DIR/keep\"",
+    );
+    assert!(
+        out.contains(&format!("rc=0\n{t}/bin/nn-admin\n{t}/share/install.sh\n")),
+        "{out}{err}"
+    );
+    assert_eq!(ino(&dir.join("bin/.nn-admin.nn-keep")), admin0);
+    assert_eq!(ino(&dir.join("share/.install.sh.nn-keep")), script0);
+    assert!(
+        !dir.join("bin/.northnarrow-agent.nn-keep").exists(),
+        "the role binary is its .nn-prev"
+    );
+    assert!(!dir.join(".etc.nn-keep").exists() && !dir.join("share/.passwd.nn-keep").exists());
+    // the unpack replaces them (new inodes); a rollback puts the kept ones back
+    for f in ["bin/nn-admin", "share/install.sh"] {
+        fs::remove_file(dir.join(f)).unwrap();
+        fs::write(dir.join(f), "new").unwrap();
+    }
+    let txn = fs::read_to_string(dir.join("txn/package-handover")).unwrap();
+    let txn = txn
+        .lines()
+        .find_map(|l| l.strip_prefix("txn="))
+        .unwrap()
+        .to_string();
+    let (_, out, err) = pkg_run(
+        &dir,
+        &prelude,
+        &format!(
+            "TXN_DIR={txn}; PKG_HANDOVER=1; new_ver=n; pkg_handover_rolled_back start x 2>/dev/null; echo rc=$?"
+        ),
+    );
+    assert!(out.contains("rc=0"), "{out}{err}");
+    assert_eq!(
+        ino(&dir.join("bin/nn-admin")),
+        admin0,
+        "back by its own inode"
+    );
+    assert_eq!(ino(&dir.join("share/install.sh")), script0);
+    assert!(!dir.join("bin/.nn-admin.nn-keep").exists());
+    // the commit drops them
+    let dir = pkg_case("pkg-keep-commit");
+    fs::write(dir.join("bin/nn-admin"), "old admin").unwrap();
+    let t = dir.display().to_string();
+    let prelude = format!(
+        "pkg_keep_list() {{ echo {t}/bin/nn-admin; }}\neval \"$(declare -f pkg_keep_files | sed 's#\\$f == /usr/\\*#$f == $T/*#')\""
+    );
+    let (_, out, err) = pkg_run(
+        &dir,
+        &prelude,
+        "pkg_handover_prepare >/dev/null && pkg_links_let_go handover; echo rc=$?",
+    );
+    assert!(
+        out.contains("rc=0") && !dir.join("bin/.nn-admin.nn-keep").exists(),
+        "{out}{err}"
+    );
+    // the source: the commit lets them go (through the one helper of every
+    // drop site, the fix round of #674) before the copies go; the rollback
+    // puts them back before; a failed link refuses the handover
+    let install = read("deploy/install.sh");
+    assert!(install.contains(
+        "        pkg_links_let_go handover\n        txn_commit\n        pkg_handover_done"
+    ));
+    assert!(install.contains("    if (( ${PKG_HANDOVER:-0} )); then pkg_handover_rolled_back \"$stage\" \"$reason\"; fi\n    rm -rf \"$TXN_DIR\""));
+    assert!(install.contains(
+        "        if (( ${PKG_HANDOVER:-0} )) && pkg_keep_restore \"$p\"; then continue; fi"
+    ));
+    // the fix round of #674 (P2-A): the package flow's purge path puts the
+    // role binaries back by their own inodes too (their links stay until
+    // the commit)
+    assert!(install.contains(
+        "        if (( ${HANDOVER:-0} || ${PKG_HANDOVER:-0} )) && handover_restore_role \"$p\"; then continue; fi"
+    ));
+    assert!(read("deploy/release/pkg/postrm.sh").contains("rm -f \"${f%/*}/.${f##*/}.nn-keep\""));
 }
