@@ -46,8 +46,8 @@
 # both units, schedule the rest of the removal for the next boot
 # (northnarrow-uninstall.service, a one-shot that runs a copy of this script
 # with the same options, --at-boot, and then removes itself) and exit 3:
-# reboot to finish. No key is needed for that path. Lot 2.4c: since lot
-# 2.3a the enablement links are protected while the hooks are pinned, so
+# reboot to finish. No key is needed for that path. The enablement links
+# are protected while the hooks are pinned, so
 # with them pinned the disable is refused and the script stops (exit 1)
 # naming the exit that works: a boot with both units masked on the kernel
 # command line (`systemd.mask=`), then this script again.

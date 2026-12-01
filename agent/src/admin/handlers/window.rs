@@ -276,7 +276,8 @@ pub(in crate::admin) fn dispatch_window_successor(
         let manifest = |p: u32| installer_manifest(&proc, p, &kind);
         let digest = |p: u32| {
             let argv = proc.cmdline(p)?;
-            successor::file_digest(successor::shell_file(&argv)?)
+            let (_, exe) = proc.exe(p)?;
+            successor::file_digest(&successor::shell_file(&exe, &argv)?)
         };
         let (_, manifest) = successor::requester_line(
             requester,

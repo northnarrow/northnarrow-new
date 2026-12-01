@@ -614,19 +614,25 @@ pub const CONFIGURE_HOOKS: [&str; 2] = ["deb-postinst", "rpm-post"];
 /// Lot 2.4c: the script our configure hook runs, by its manifest name.
 pub const PACKAGE_SCRIPT: &str = "install.sh";
 
-/// Lot 2.4c: the file a shell of our package's line runs — its command
-/// line's first argument, an absolute path: dpkg runs a maintainer script
-/// by its path (the kernel gives its `#!` shell that path), rpm its
-/// scriptlet's copy (`/bin/sh <file> <n>`), our hook `bash <install.sh>`.
-/// A shell given an option first (`-c` its code, `-s` its input, `-e`)
-/// runs nothing that is held to the manifest here: refused.
-pub fn shell_file(argv: &[String]) -> Result<&Path, String> {
-    match argv.get(1) {
-        Some(a) if a.starts_with('/') => Ok(Path::new(a)),
-        Some(a) => Err(format!(
-            "the shell runs {a:?} first, not a script file by its absolute path"
+/// Lot 2.4c: the file a shell of our package's line runs — the shell
+/// `exe` with its command line `argv`, read by the one reader of an
+/// interpreter's options (`posture::script_args`, as a script root's shell
+/// is): an absolute path. dpkg runs a maintainer script by its path (the
+/// kernel gives its `#!` shell that path), rpm its scriptlet's copy
+/// (`/bin/sh <file> <n>`), our hook `bash <install.sh>`. A shell given code
+/// (`-c`, `-s`), running no script, or whose options are not understood
+/// runs nothing that is held to the manifest here: refused. The file's
+/// content is what is judged ([`file_digest`] against the manifest).
+pub fn shell_file(exe: &str, argv: &[String]) -> Result<PathBuf, String> {
+    use nn_core::posture::script_args::Runs;
+    match nn_core::posture::lineage::ExecIdentity::of_exec(exe, argv).runs {
+        Runs::Script(s) if s.starts_with('/') => Ok(PathBuf::from(&*s)),
+        Runs::Script(s) => Err(format!(
+            "the shell runs {s:?}, not a script file by its absolute path"
         )),
-        None => Err("the shell runs no script file".to_string()),
+        Runs::Code => Err("the shell is given code (-c, -s): no script file".to_string()),
+        Runs::Inline => Err("the shell runs no script file".to_string()),
+        Runs::Unknown(_) => Err("the shell's options are not understood".to_string()),
     }
 }
 
@@ -642,7 +648,7 @@ pub fn file_digest(path: &Path) -> Result<[u8; 32], String> {
     let m = file
         .metadata()
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    if !m.file_type().is_file() || m.uid() != 0 || m.mode() & 0o022 != 0 || m.len() > 4 << 20 {
+    if !m.is_file() || m.uid() != 0 || m.mode() & 0o022 != 0 || m.len() > 4 << 20 {
         return Err(format!(
             "{} is not root's regular file of at most 4 MiB that others may not write",
             path.display()
@@ -1802,13 +1808,17 @@ mod tests {
     }
 
     /// Named test (lot 2.4c): the file a shell of the package line runs is
-    /// its first argument, an absolute path — never code or input it is
-    /// given, never a path relative to a directory it chose.
+    /// the script the one reader of an interpreter's options names, by its
+    /// absolute path — never code or input it is given, never a path
+    /// relative to a directory it chose.
     #[test]
-    fn a_package_line_s_script_is_the_shell_s_first_argument_by_its_path() {
+    fn a_package_line_s_script_is_the_one_its_shell_runs_by_its_path() {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        for (argv, want) in [
+        let sh = "/usr/bin/dash";
+        let bash = "/usr/bin/bash";
+        for (exe, argv, want) in [
             (
+                sh,
                 a(&[
                     "/bin/sh",
                     "/var/lib/dpkg/info/northnarrow.postinst",
@@ -1818,10 +1828,12 @@ mod tests {
                 "/var/lib/dpkg/info/northnarrow.postinst",
             ),
             (
+                sh,
                 a(&["/bin/sh", "/var/tmp/rpm-tmp.Ab12", "2"]),
                 "/var/tmp/rpm-tmp.Ab12",
             ),
             (
+                bash,
                 a(&[
                     "bash",
                     "/usr/share/northnarrow/deploy/install.sh",
@@ -1829,23 +1841,36 @@ mod tests {
                 ]),
                 "/usr/share/northnarrow/deploy/install.sh",
             ),
-        ] {
-            assert_eq!(shell_file(&argv).unwrap(), Path::new(want));
-        }
-        for argv in [
-            a(&[
-                "/bin/sh",
-                "-c",
-                "code",
+            // an option the reader knows: the file it runs is still judged
+            // by its content against the manifest
+            (
+                sh,
+                a(&["/bin/sh", "-e", "/var/lib/dpkg/info/northnarrow.postinst"]),
                 "/var/lib/dpkg/info/northnarrow.postinst",
-            ]),
-            a(&["/bin/sh", "-s"]),
-            a(&["/bin/sh", "-e", "/var/lib/dpkg/info/northnarrow.postinst"]),
-            a(&["bash", "deploy/install.sh"]),
-            a(&["/bin/sh"]),
-            a(&[]),
+            ),
         ] {
-            assert!(shell_file(&argv).is_err(), "{argv:?}");
+            assert_eq!(shell_file(exe, &argv).unwrap(), Path::new(want), "{argv:?}");
+        }
+        for (exe, argv) in [
+            (
+                sh,
+                a(&[
+                    "/bin/sh",
+                    "-c",
+                    "code",
+                    "/var/lib/dpkg/info/northnarrow.postinst",
+                ]),
+            ),
+            (sh, a(&["/bin/sh", "-s"])),
+            (
+                sh,
+                a(&["/bin/sh", "-s", "/var/lib/dpkg/info/northnarrow.postinst"]),
+            ),
+            (bash, a(&["bash", "deploy/install.sh"])),
+            (sh, a(&["/bin/sh"])),
+            (sh, a(&[])),
+        ] {
+            assert!(shell_file(exe, &argv).is_err(), "{argv:?}");
         }
     }
 
