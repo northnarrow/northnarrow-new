@@ -221,6 +221,10 @@ struct TreeWindow {
     /// Lot 2.3b (D1): the grant as the operator signed it (its payload and
     /// signatures): the watchdog's stand-down at a controlled stop.
     proof: Option<(nn_proto::admin_signed_payload::SignedPayload, Vec<[u8; 64]>)>,
+    /// Lot 2.4b: the root's kind as the signed grant named it (its
+    /// `root_kind` note): an upgrade's successors are named by our
+    /// installer's own line only ([`Self::tree_root`]).
+    root_kind: Option<String>,
 }
 
 impl TrustedInstallerOverride {
@@ -727,6 +731,26 @@ impl TrustedInstallerOverride {
         self.tree.lock().open.as_ref().map(|w| w.grant.generation)
     }
 
+    /// Lot 2.4b: the open tree window's root — its tgid, its start and its
+    /// kind as the signed grant named it (`None`: no window open, or a
+    /// grant that named no kind).
+    pub fn tree_root(&self) -> Option<(u32, u64, String)> {
+        let tree = self.tree.lock();
+        let w = tree.open.as_ref()?;
+        Some((
+            w.grant.root_tgid,
+            w.grant.root_start_ticks,
+            w.root_kind.clone()?,
+        ))
+    }
+
+    /// Lot 2.4b: an upgrade's successors registered for the window
+    /// `generation` — the signed record (`trusted_installer_tree_successor`)
+    /// naming them (`extra`).
+    pub fn record_successors(&self, extra: serde_json::Value, result: String) {
+        self.audit_tree("trusted_installer_tree_successor", extra, result);
+    }
+
     /// The agent's own processes, never on a tree's line: this process and
     /// the roles the kernel's `ROLE_TGIDS` names (the agent, the watchdog).
     /// `Err` when the pin root is there and the roles cannot be read: the
@@ -889,6 +913,13 @@ impl TrustedInstallerOverride {
                     "members": line.iter().map(|(pid, _)| *pid).collect::<Vec<u32>>(),
                     "expires_boot_ns": g.expires_boot_ns,
                 });
+                // lot 2.4b: the root's kind kept for the successors' request
+                if let Some(w) = self.tree.lock().open.as_mut() {
+                    w.root_kind = notes
+                        .get("root_kind")
+                        .and_then(|k| k.as_str())
+                        .map(str::to_string);
+                }
                 if let (Some(e), serde_json::Value::Object(n)) = (extra.as_object_mut(), notes) {
                     e.extend(n);
                 }
@@ -1105,6 +1136,7 @@ impl TrustedInstallerOverride {
             beat_failed: false,
             pid1_env,
             proof: None,
+            root_kind: None,
         });
         self.tree_armed.store(true, Ordering::SeqCst);
         Ok((grant, gate_notes))

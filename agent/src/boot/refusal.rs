@@ -189,7 +189,7 @@ pub(crate) fn conclude_unsigned(refusal: Refusal, why: &str, withdraw: impl FnOn
 }
 
 /// The one exit of a refused start (review #466 F7).
-fn exit_refused(status: i32) -> ! {
+pub(crate) fn exit_refused(status: i32) -> ! {
     std::process::exit(status)
 }
 

@@ -3828,6 +3828,64 @@ fn every_object_pinned_under_the_pin_directories_is_registered_as_the_agent_s() 
     assert!(reg.contains("mode=\"observe\""), "{reg}");
     let armed = line_with("link self-check armed", Duration::from_secs(60))
         .unwrap_or_else(|| panic!("no link self-check armed\n{}", tail(agent_log())));
+    // 1b. Lot 2.4b (part 9): in the middle of the start too. The set
+    //     pinned by name (the exploit guard, the FIM observers …) is pinned
+    //     after the census, a previous start's pins of it replaced one by
+    //     one (attach, then the old pin out, then the new one in): every
+    //     object read here is already the agent's — registered before its
+    //     pin names it (`held::pin_registered`), a previous start's from
+    //     the census on. A pin replaced between the listing and its read
+    //     is gone (`ENOENT`): the one miss allowed while the start pins.
+    //     The branch's first lab-vm run read the exploit guard's program
+    //     pins refused (`EPERM`, the content judge's for a program not
+    //     the agent's, before 6.9) and 28 objects in no registration
+    //     (7.0).
+    {
+        let early = common::raw_bpf::pinned_under(Path::new("/sys/fs/bpf"), "northnarrow");
+        let own = common::raw_bpf::own_ids()
+            .unwrap_or_else(|e| panic!("the agent's OWN_BPF_IDS: {e}\n{}", tail(agent_log())));
+        let text = agent_log();
+        let gone = |e: &str| e.contains("errno 2") || e.contains("os error 2");
+        let refused: Vec<String> = early
+            .iter()
+            .filter_map(|(p, o)| match o {
+                Err(e) if !gone(e) => Some(format!("{}: {e}", p.display())),
+                Ok((k, id, _))
+                    if !own.contains(&(*k, *id))
+                        && !text.lines().any(|l| {
+                            l.contains("is not one of its objects")
+                                && l.contains(&format!("{}:", p.display()))
+                        }) =>
+                {
+                    Some(format!(
+                        "{} (kind {k}, id {id}): not the agent's",
+                        p.display()
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            refused.is_empty(),
+            "while the start pins its set, {} of the {} pins under /sys/fs/bpf/northnarrow* \
+             are unreadable or not the agent's:\n{}",
+            refused.len(),
+            early.len(),
+            refused.join("\n")
+        );
+    }
+    // Then the walk below reads the pins once the start pinned its whole
+    // set: only this start's left.
+    line_with(
+        "the start's set pinned by name attached",
+        Duration::from_secs(90),
+    )
+    .unwrap_or_else(|| {
+        panic!(
+            "the start never finished pinning its set\n{}",
+            tail(agent_log())
+        )
+    });
     assert!(
         agent_log().contains("the start-in-cgroup tracker is attached"),
         "the start-in-cgroup tracker did not attach on this kernel: nothing to check of its \

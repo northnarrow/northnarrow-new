@@ -300,7 +300,7 @@ fn the_judge_is_linked_to_the_root_cgroup_multi() {
         body(&d, "register_own_objects"),
         &[
             "let walk = pin_root.map(pinned_objects).unwrap_or_default();",
-            "let pins = split_pins(&walk, &own_maps, &own_progs);",
+            "let pins = split_pins(&walk, &own_maps, &own_progs, &vouch);",
             "let link_ids = own_links_of(held_objects(), &pins, &own_progs);",
             "names: pin_names,",
         ],
