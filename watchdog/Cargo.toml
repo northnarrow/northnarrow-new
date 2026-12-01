@@ -22,11 +22,17 @@ path = "src/lib.rs"
 # AND the bpffs/pin helpers without dragging the agent's
 # tokio/posture/decision transitive cone.
 antitamper-bpf = { workspace = true }
+# Lot 2.5 (A2, R9-1): the watchdog writes the agent role's arm
+# (`WATCHDOG_ARM`) and reads the window per process tree (`FS_GRANT_V2`)
+# from the agent's pins: the maps' names and layouts are `common`'s, the
+# handles aya's (as antitamper-bpf's own).
+aya = { workspace = true }
+common = { workspace = true }
 # Wave 4 restructure, R03 (lab PR 240): the quorum, the shutdown marker, the
 # watchdog hold and the status reply it decodes (they were `common`'s).
 nn-proto = { workspace = true }
 # R02 (lab PR 240): log escaping and the posture kind (tests), `common`'s
-# until then; the watchdog names nothing of `common` any more.
+# until then.
 nn-model = { workspace = true }
 # tokio current-thread flavour — the watchdog has at most three
 # concurrent waits at any moment (agent pidfd, SIGTERM/SIGINT,

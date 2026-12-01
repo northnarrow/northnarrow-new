@@ -15902,3 +15902,171 @@ no level changed.
   a writer (shown on the host: a forked child holding a closed writer makes
   `F_SETLEASE` fail with `EAGAIN` until it exits). It runs alone now
   (`fuse_testing::alone()`); the gates then passed.
+- **Lot 2.5 — the watchdog's round: the arm of the agent's role, the
+  window's stand-down, systemd (stage S2, lane U; no level change).** The
+  watchdog arms the agent's vacated role (R9-1's binding gate, the eBPF
+  side lot 2.2's): declared once it supervises its first agent, armed for
+  each start it makes, while it holds and while an upgrade's stand-down
+  waits, withdrawn at its exit; a start nobody armed takes no vacated
+  agent role while it supervises. The shutdown marker carries a window's
+  stand-down (`stop`, `upgrade`) and generation; the watchdog follows the
+  generation the kernel holds, and for `upgrade` keeps watching within the
+  span the grant signed and the window's life, then starts the agent
+  itself (`role_stand_down_ended`); the agent's writer of the verb comes
+  with a later lot. The connect to systemd's private socket is bounded
+  (the kernel views' helper); PID 1 is `systemd-shutdown` by its comm and
+  executable, and on a degraded host PID 1's stop job while systemd stops
+  is the shutdown for the watchdog. A watchdog's failure leaves its
+  pidfile; a late stop deadline signs its note; the certification wait
+  spans the agent's lives; the witness chain survives a refused rotation
+  or rename, bounds its cut copies and names the boot of a release.
+  - Lab, as measured (2026-11-30, our own guests, the branch built on the
+    guest with the lab's features; each round cleaned before and after,
+    left powered off): AlmaLinux 9.9 (5.14, systemd 252) and Ubuntu 24.04
+    (6.8, systemd 255). The watchdog declared the arm at each start; a
+    window member's controlled restart was respawned with the role armed
+    then disarmed, nothing refused, `systemctl --failed` empty (both; on
+    Ubuntu in a second round: the first could not end the agent, the lab's
+    trigger file was read empty, and the probe now uses the controlled
+    restart). The watchdog signed that restart's vacancy `role_vacated`
+    (High): the kernel's exit mark knows only the host-wide window, and a
+    controlled restart writes no proof the watchdog could honour (as found
+    before this lot; the restart's verb is the agent's, with the
+    stand-down's);
+    `daemon-reload` then `daemon-reexec` left both roles running with the
+    same pids, no unrequested stop and no bus timeout (both); the window's
+    controlled stop stood both roles down, the marker honoured, and a plain
+    start brought both back with the arm declared again (both); a clean
+    `systemctl poweroff` and a cold boot: both roles active, nothing
+    failed, no unrequested stop of the shutdown in the previous boot's
+    journal nor in the signed records (both). Not reached in the lab: the
+    restart ceiling's hold (the controlled restarts were slower than its
+    window), and the `upgrade` stand-down (its writer comes with a later
+    lot): unit tests only.
+  - The review's fix round (#669): a start in a hold the respawn gate
+    made, outside a signed window, is signed `role_taken_by_another_start`
+    (High) — the hold still arms the role, so that the operator's start
+    ends it (not refused: measured first); the hold's arm renewed by a
+    shared helper tested on a paused clock, a failed renewal signed, the
+    respawn's arm renewed while it waits, the arm withdrawn on failures and
+    panics; the agent's pidfile removed only while it names the agent that
+    exited; `sd_notify` bounded (250 ms); a chain whose rotation is refused
+    stops at what is read with a last row (`witness_chain_full`); appends
+    to a path that does not answer share one wait. A controlled restart in
+    a script's window is still `role_vacated` (High) until lot 2.4c
+    (KNOWN_LIMITATIONS). No level change. Lab, as measured (2026-11-30,
+    our own guest, cleaned before and after, left powered off): Ubuntu
+    24.04 (6.8, systemd 255), the guard enforcing (the agent's
+    `mode="enforce"`): six stops of the agent in 61 s, each under a
+    short host-wide window of its own, tripped the restart ceiling's
+    hold; the role armed at each of the five respawns and through the
+    hold, which went on 46 s past the last window with no renewal
+    failed; meanwhile a transient unit running the agent's binary exited
+    78 before it took any role, the agent's unit and the hold untouched;
+    the operator's `systemctl start` outside a window ended the hold
+    (`supervision resumed`, the role disarmed), both roles active,
+    `systemctl --failed` empty, two `watchdog_hold` records signed. The
+    first round could not reach the hold: each agent start closes the
+    host-wide window the probe stopped it under.
+- Lot 2.6 (S2 lane U, the integrity round's host signals and the agent's
+  CPUs; no level change). The integrity round signs, without refusing,
+  what the host does around the agent: a directory of the agent's that no
+  longer resolves to its start inode (`protected_path_moved`, High), its
+  file systems near full or full (`storage_low`, `storage_full` High, an
+  8 MiB reserve released so the row has room), `fs.file-max` /
+  `fs.nr_open` below the agent's need (`file_max_low`, `nr_open_low`,
+  High), a boot on an older kernel (`kernel_older_than_last_boot`, High),
+  a step of the wall clock (`clock_jump`), a hybrid or legacy cgroup tree
+  (`cgroup_not_unified`). A row the audit log could not take is signed by
+  the next round that can (`found_at`, `signed_late`); a read-only state
+  directory is a status line at once. The round's own state files are made
+  inside the state directory's `chattr +i` dance (the lab's first round
+  found them never made: EPERM under `+i`). The CPU watch judges the
+  watchdog's CPUs, signs CPUs taken offline and back, and widens the
+  agent's narrowed threads back. A COMBAT entered before the ladder is
+  armed engages it once armed. The agent bounds glibc's arenas to 4 and
+  the integrity round trims its free heap every 5 minutes. The PR's CI
+  found the first build's trim thread, started in `main`, kept every
+  sandboxed worker (the same binary, `--worker`) from entering its
+  sandbox, a worker being its process's only thread: the privileged
+  worker suites and the network suites' DNS and TLS cases failed on the
+  six guests; the trim moved into the round, and a test keeps a thread out
+  of `main`. 58 of 58 mutants of the new code caught. The PR's review then
+  found, and the fix round closed: the released reserve's own 8 MiB
+  cleared `storage_full` at the next round with the disk still full, and a
+  refill was held back up to ten minutes (the reserve now counts as used
+  until made again; `storage_full` is never held back); a one-shot event
+  (an older kernel, a clock step) whose row failed was lost (it now waits,
+  bounded); the room was an unprivileged writer's (`f_bavail`), so a user
+  filling an ext4 file system raised a false High (the agent's own room
+  now: the blocks ext4 keeps for root count); an unreadable kernel record
+  silenced every later boot (now signed as unverifiable); a switch from a
+  cloud kernel flavour to the generic one was a High downgrade (flavours
+  now compare their upstream version only). Its mini-hunt: the lot's other
+  degradations held while found (`file_max_low`, `nr_open_low`,
+  `protected_path_moved`) are never held back either, a cgroup floor's
+  restore waits like the events, and a refused shutdown marker's file is
+  removed only once its row is signed. 25 of 25 mutants of the fix round
+  caught (one survivor killed by a test added for it).
+  - Lab, as measured (2026-11-30, our own guests, one at a time; the
+    branch built on the guest and installed as an operator; Ubuntu
+    22.04's first round (the clock, the file limits, the storage, the
+    cgroup) and AlmaLinux's round before the fixes they found, Ubuntu
+    24.04's and Ubuntu 22.04's second round on the build after those
+    fixes; every round ran before the CI's worker fix and the review's
+    fixes):
+
+      | case | Ubuntu 22.04, 5.15 | Ubuntu 24.04, 6.8 | AlmaLinux 9.9, 5.14 |
+      |---|---|---|---|
+      | the wall clock stepped 1 h forward, then back | signed (the first round) | `clock_jump`, 2 rows (11 s and 31 s after) | 2 rows (21 s and 26 s after) |
+      | `fs.nr_open` set to 1024, then restored | `nr_open_low` High 27 s after, cleared | High 15 s after, cleared | High 7 s after, cleared |
+      | `fs.file-max` set to 8128, then restored | `file_max_low` High 13 s after, cleared | High 19 s after, cleared | High 30 s after, cleared |
+      | `/var/lib`'s file system filled | `storage_full` High 18 s after, but the reserve was never made: the state directory is `chattr +i` and the round's own files were refused (EPERM) — found here, fixed (made inside the directory's dance), not filled again on this guest | `storage_full` High 18 s after; the 8 MiB reserve released while full, made again after — but the next round read the released reserve's room and cleared `storage_full` (then `storage_low`) with the disk still full: found by the review in these rows, fixed after (unit tests), not filled again | XFS kept 2 MiB: `storage_low` only, which went drift / cleared every round while it held (its text carried the room left) — found here, fixed (the texts name the threshold), one finding on Ubuntu 24.04 after |
+      | CPU 1 taken offline 90 s, then online | `cpus_offline` signed 3 s after, its return 6 s after; no confinement row, the threads' masks unchanged | 3 s and 6 s, the same | 4 s and 6 s, the same |
+      | `kernel.ftrace_enabled=0` inside a window | the kernel refused the write (EBUSY): nothing to sign | `ftrace_enabled` status line 0 s after | status line 0 s after |
+      | the state file system remounted read-only, then read-write | `state_fs_read_only` status line 24 s after; the row signed late (`signed_late`) 34 s after read-write; chain verified | 7 s; signed late 27 s after read-write; chain verified | not run |
+      | a boot on an older kernel | a real boot on 5.15.0-203 after 5.15.0-204 (`grub-reboot`): `kernel_older_than_last_boot` High 1 s after the start, one row; the boot back on 5.15.0-204: the record rewritten, chain verified | the record set to a newer release, cold boot: High 1 s after the start, one row | not run (one kernel installed) |
+      | the cgroup tree | unified: no row | the same | the same |
+      | cold boot | both units active, 148 pins, the same 30 s later | both units, 152 pins | both units, 152 pins |
+      | the agent's memory under the corpus | not measured | RSS p50 87.2 MiB, VmHWM 102.3 MiB; at the 300 s trim 90.3 → 87.5 MiB (anon 44.2 → 41.4) | RSS p50 65.6 MiB, VmHWM 99.9 MiB; at the trims 67.3 → 59.0 and 68.4 → 59.9 MiB (anon 21.3 → 13.1, 22.4 → 14.0) |
+
+      The rounds ran before the CI's worker fix: the memory row is the
+      agent's alone, its sandboxed workers most likely refused (above), so
+      the cgroup's memory then held no worker — to be measured again with
+      the workers up before it sizes the unit's memory limits. Not run: the s2idle freeze (an s2idle guest never wakes under the
+      lab's hypervisor: it hung the AlmaLinux guest, and AlmaLinux's
+      read-only case was lost with it); the moved directory (refused
+      outside a window, unjudged inside one: unit tests only); a hybrid
+      cgroup tree (unit tests only); no A/B of the memory against `main`.
+      Host: the full gates, all green.
+- Lot FB1 (lane U, brought forward from S6; no level change). `nn-admin
+  feedback-report`: an anonymous report the user reads and shares by hand
+  (nothing is sent; the feedback code opens no socket and runs no program).
+  Privacy by an allowlist of fields, as types: every string is a word of a
+  closed list or built from numbers; the field list is held equal to the
+  report's JSON and to `docs/FEEDBACK.md`; a host fixture full of personal
+  data and 128 random cases (proptest) give reports with none of it. The
+  kernel's views are read through the agent's anchored roots
+  (`AdminHost::host_files`); NorthNarrow's own processes are found by their
+  systemd unit's cgroup, since the agent's self-protection keeps
+  `/proc/<pid>/exe` from root. `nn-admin status` invites once a week, on a
+  terminal only. Lab, ubuntu2404 (6.8), after the `dev` corpus: the report
+  read line by line held no host name, user name, machine or boot id, IP or
+  MAC address, nor any path of the host; `--out` refused an existing file
+  and a link; the invitation showed once on a terminal, not in a pipe, not
+  with `--json`, not after `--stop-asking`, again after `--ask-again`.
+  Round 1 found the CPU and memory samples empty (the exe link refused):
+  fixed by the unit's cgroup; round 2 sampled the agent ten times (RSS
+  103 MiB, CPU p50 0.0 %) and left the guest clean (agent uninstalled,
+  no overlay, no pin). The review's fix round (host only, no new lab
+  round): each detection is counted by the form its response begins with
+  (an anti-tamper record that let the operation through, `not refused: …`,
+  is `alerted`; it was `denied` by its sensor), and an agent test holds
+  every anti-tamper response the agent writes to a form the report knows;
+  a record not read is `unknown`, never `0` or `(none)`; the chains are
+  read from the newest file back to the window's start (a window not
+  reached within the budget is `unknown`); the invitation names `sudo` for
+  root's switch; the host-wide switch moved to
+  `/etc/xdg/nn-admin/nn-admin.conf`, outside the trees self-protection and
+  the file-integrity monitor guard (an agent test); `Built`'s field is
+  private to its constructors' module.

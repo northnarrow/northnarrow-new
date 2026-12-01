@@ -47,6 +47,7 @@ exit: 0
 |   integrity                The signed integrity findings `nn-admin status` holds (a cut or rewritten chain, an unauthorized overlay, a modified default list, a drift of the host): `integrity acknowledge --through <row>` signs the operator's acknowledgement (`triage` or `config-manage`), and the findings whose newest audit row is at or before it leave the status
 |   config                   Operator configuration the agent loads only when an admin key signed it (`config overlay set|sign|status`)
 |   policy                   The signed per-rule response policy (`rule-policy.local`): which rules enforce, alert, audit or are off, their exemptions. `show` the policy in force, `set` a new one (signed, applied at once), `test` a candidate on sample events
+|   feedback-report          Write an anonymous feedback report to a file: numbers about how NorthNarrow behaves on this kind of system (its version and modes, the kind of host, how often each rule fired and for which class of program, its own health), with no personal data: no user names, host names, IP addresses, file paths of yours or command lines. Nothing is sent: read the file, then share it by hand if you wish. Run it as root (sudo) to read the agent's records. `--stop-asking` hides the weekly invitation under `nn-admin status`; `--ask-again` shows it again
 |   help                     Print this message or the help of the given subcommand(s)
 |
 | Options:
