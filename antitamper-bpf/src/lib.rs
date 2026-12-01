@@ -416,6 +416,37 @@ struct PodInodeKey(common::wire::InodeKey);
 // SAFETY: `InodeKey` is `#[repr(C)]`, two `u64`, no padding.
 unsafe impl aya::Pod for PodInodeKey {}
 
+/// Lot 2.4b (fix round 3 of #662, HGB): every entry of the pinned
+/// `ROLE_WRITE_INODES` at `bpffs_root` withdrawn — in a set this start did
+/// not load (the handover's directory), whose roles are by ITS binaries
+/// (its frozen `OWN_EXE_INODES`, its window's successors): a rollback's
+/// restored copies and an upgrade's new binaries are other inodes, so the
+/// watchdog's own chain stayed refused to the watchdog there (EPERM) for as
+/// long as that set stayed attached. The family's exemption of that set
+/// still applies to them; this start's own set keeps each role's rule (the
+/// watchdog registers its chain there at every open). How many.
+pub fn withdraw_role_inodes(bpffs_root: &Path) -> Result<usize> {
+    let pin = bpffs_root.join(ROLE_WRITE_INODES_MAP_NAME);
+    let data = MapData::from_pin(&pin).with_context(|| {
+        format!(
+            "opening pinned {ROLE_WRITE_INODES_MAP_NAME} at {}",
+            pin.display()
+        )
+    })?;
+    let mut roles: AyaHashMap<MapData, PodInodeKey, u8> =
+        AyaHashMap::try_from(AyaMap::HashMap(data)).with_context(|| {
+            format!("{ROLE_WRITE_INODES_MAP_NAME} is not a HashMap<InodeKey, u8>")
+        })?;
+    let keys: Vec<PodInodeKey> = roles.keys().filter_map(|k| k.ok()).collect();
+    let mut n = 0;
+    for k in keys {
+        if roles.remove(&k).is_ok() {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 /// The review of #582 (F2 c): the regular file at `path` (never a link's
 /// target) protected for role `role` alone — in the pinned
 /// `PROTECTED_INODES` like the agent's other chains (no write, truncation,
@@ -529,6 +560,36 @@ pub const PROTECTED_OBSERVERS_MAP_NAME: &str = "PROTECTED_OBSERVERS";
 /// `EbpfLoader::default_map_pin_directory` (maps) and `FdLink::pin` (links)
 /// sharing one root.
 pub const DEFAULT_BPFFS_ROOT: &str = "/sys/fs/bpf/northnarrow";
+
+/// Lot 2.4b: the suffix of the handover directory ([`handover_dir`]).
+pub const HANDOVER_SUFFIX: &str = "-handover";
+
+/// Lot 2.4b: where an upgrade moves the predecessor's pin root instead of
+/// removing it (`<root>-handover`, beside it: under the prefix the BPF
+/// guard keeps from foreign handles). Its links stay pinned, its deny hooks
+/// enforcing, until the new agent has attached and verified every one of
+/// its programs in a fresh `root` and releases them
+/// ([`held::release_predecessor`]). `None` for a root with no name.
+pub fn handover_dir(root: &Path) -> Option<PathBuf> {
+    let name = root.file_name()?;
+    let mut n = name.to_os_string();
+    n.push(HANDOVER_SUFFIX);
+    Some(root.with_file_name(n))
+}
+
+/// Lot 2.4b (the fix round of #662, F3): the suffix of the pin root an old
+/// agent makes for its successor before its controlled stop
+/// ([`next_root_dir`]).
+pub const NEXT_SUFFIX: &str = "-next";
+
+/// Lot 2.4b (the fix round of #662, F3): the next pin root's path beside
+/// `root` (`<root>-next`): made and kept by the old set, renamed to the
+/// root's name by the installer once the root is moved aside.
+pub fn next_root_dir(root: &Path) -> Option<PathBuf> {
+    let mut n = root.file_name()?.to_os_string();
+    n.push(NEXT_SUFFIX);
+    Some(root.with_file_name(n))
+}
 
 /// `statfs(2)` magic for a BPF filesystem mount (`uapi/linux/magic.h`
 /// `BPF_FS_MAGIC`). Used to fail *soft* with an actionable message
@@ -775,6 +836,200 @@ pub fn attach_transient(
     Ok(())
 }
 
+/// Lot 2.4b: the LSM programs of the agent's set that [`attach_set_lsm`]
+/// pins under their own program's name (`prog_<program>`,
+/// `link_<program>`) — the observers, sensors and guards that lived with
+/// the agent's process until then: about twenty of its LSM links detached
+/// at every restart, upgrade or crash, for the seconds until the next start
+/// attached its own (6.7 s on 5.15, 10.2 s on 6.8, measured). A start takes
+/// a previous start's pin of one of them for that start's
+/// ([`previous_set_pin`]): this start replaces it when it attaches the
+/// program (attach before purge), or retires it ([`retire_unattached_set`])
+/// when it does not; the BPF guard registers their link pins' names from
+/// its census on (some attach after it).
+pub const SET_PINNED_BY_NAME: [&str; 21] = [
+    // before the census: the exec sensor, the exec quarantine's and the
+    // exec policy's checks, the kernel-read option's `locked_down` guard
+    "exec_check_lsm",
+    "execq_exec_failed",
+    "exec_env_lsm",
+    "execmap_check",
+    "kernel_read_guard",
+    // after it: the exploit guard, the FIM observers and the file-open
+    // sensor's, `task_free`'s buffer release, the connect deny
+    "epg_lite_capable",
+    "epg_lite_exec",
+    "epg_lite_file_open",
+    "fim_setattr_observe",
+    "fim_create_observe",
+    "fim_unlink_observe",
+    "fim_rename_observe",
+    "fim_link_observe",
+    "fim_file_open_observe",
+    "fim_file_open_sensor",
+    "fim_write_intent_observe",
+    "fim_close_emit_observe",
+    "open_sensor_rmdir",
+    "fim_file_cap_observe",
+    "nn_task_free",
+    "socket_connect_deny",
+];
+
+/// Lot 2.4b (fix round, F1): the hook each program of
+/// [`SET_PINNED_BY_NAME`] attaches on, in the same order. [`attach_set_lsm`]
+/// refuses any other, and the census loads a program of the set it has not
+/// loaded yet on this hook ([`load_set_program`]) to compare a previous
+/// start's pinned program with this start's by tag.
+pub const SET_HOOKS: [(&str, &str); 21] = [
+    ("exec_check_lsm", "bprm_check_security"),
+    ("execq_exec_failed", "file_free_security"),
+    ("exec_env_lsm", "bprm_check_security"),
+    ("execmap_check", "mmap_file"),
+    ("kernel_read_guard", "locked_down"),
+    ("epg_lite_capable", "capable"),
+    ("epg_lite_exec", "bprm_check_security"),
+    ("epg_lite_file_open", "file_open"),
+    ("fim_setattr_observe", "inode_setattr"),
+    ("fim_create_observe", "inode_create"),
+    ("fim_unlink_observe", "inode_unlink"),
+    ("fim_rename_observe", "inode_rename"),
+    ("fim_link_observe", "inode_link"),
+    ("fim_file_open_observe", "file_open"),
+    ("fim_file_open_sensor", "file_open"),
+    ("fim_write_intent_observe", "file_permission"),
+    ("fim_close_emit_observe", "file_free_security"),
+    ("open_sensor_rmdir", "inode_rmdir"),
+    ("fim_file_cap_observe", "inode_post_setxattr"),
+    ("nn_task_free", "task_free"),
+    ("socket_connect_deny", "socket_connect"),
+];
+
+/// Lot 2.4b (fix round, F1): the hook of `program` in [`SET_HOOKS`].
+pub fn set_hook(program: &str) -> Option<&'static str> {
+    SET_HOOKS
+        .iter()
+        .find(|(p, _)| *p == program)
+        .map(|(_, h)| *h)
+}
+
+/// Lot 2.4b (fix round, F1): load — not attach — this start's `program` of
+/// the set pinned by name on its hook ([`SET_HOOKS`]), so its kernel tag can
+/// be read before the program is attached: the census takes a previous
+/// start's pinned program for that start's only when its tag is this
+/// start's program's. A program loaded already is left as it is;
+/// [`attach_set_lsm`] attaches this load later (no second load).
+pub fn load_set_program(ebpf: &mut Ebpf, program: &str, btf: &Btf) -> Result<()> {
+    let hook = set_hook(program)
+        .ok_or_else(|| anyhow!("{program} is not one of the set's programs pinned by name"))?;
+    let prog: &mut Lsm = ebpf
+        .program_mut(program)
+        .ok_or_else(|| anyhow!("program {program} missing from eBPF object"))?
+        .try_into()
+        .with_context(|| format!("program {program} is not an LSM program"))?;
+    if prog.fd().is_err() {
+        prog.load(hook, btf)
+            .with_context(|| format!("verifier rejected LSM program `{program}`"))?;
+    }
+    Ok(())
+}
+
+/// Lot 2.4b: the pin root the agent's start pins its set in, set once by
+/// the start ([`pin_set_in`]) — not set, [`attach_set_lsm`] attaches for
+/// the process's life (a test, a tool, a host without bpffs).
+static SET_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Lot 2.4b: the start's pin root for [`attach_set_lsm`] (the first call
+/// wins: one start per process).
+pub fn pin_set_in(root: &Path) {
+    let _ = SET_ROOT.set(root.to_path_buf());
+}
+
+/// Lot 2.4b: the pin root [`pin_set_in`] gave, if any.
+pub fn set_root() -> Option<&'static Path> {
+    SET_ROOT.get().map(PathBuf::as_path)
+}
+
+/// Lot 2.4b: attach `program_name` (one of [`SET_PINNED_BY_NAME`]) on
+/// `hook_name` the way the deny hooks are: this start's program attached
+/// before a previous start's pins of it go, then pinned and held under its
+/// own name in the start's pin root — it keeps running through the
+/// agent's restart, upgrade or crash. Without a pin root
+/// ([`pin_set_in`] not called), or for a program not listed (refused: the
+/// census and [`retire_unattached_set`] know only the listed), as
+/// before: for the process's life.
+pub fn attach_set_lsm(
+    ebpf: &mut Ebpf,
+    program_name: &str,
+    hook_name: &str,
+    btf: &Btf,
+) -> Result<()> {
+    if !SET_PINNED_BY_NAME.contains(&program_name) {
+        anyhow::bail!("{program_name} is not one of the set's programs pinned by name");
+    }
+    // fix round (F1): on its listed hook only — the census may have loaded
+    // it there already
+    if set_hook(program_name) != Some(hook_name) {
+        anyhow::bail!(
+            "{program_name} attaches on {:?}, not {hook_name}",
+            set_hook(program_name)
+        );
+    }
+    let Some(root) = set_root() else {
+        return attach_transient(ebpf, program_name, hook_name, btf);
+    };
+    reattach_fresh_as(ebpf, program_name, hook_name, btf, root, program_name).map(drop)
+}
+
+/// Lot 2.4b: retire `program_name`'s pins in the start's pin root (a
+/// caller that unloads the program again: the exploit guard's all or
+/// none).
+pub fn retire_set_lsm(program_name: &str) {
+    if let Some(root) = set_root() {
+        retire_set_lsm_in(root, program_name);
+    }
+}
+
+/// [`retire_set_lsm`] in `root`: the program's link pin, then its program
+/// pin.
+fn retire_set_lsm_in(root: &Path, program_name: &str) {
+    let (prog_path, link_path) = lsm_pin_paths(root, program_name);
+    purge_stale_pin(&link_path);
+    purge_stale_pin(&prog_path);
+}
+
+/// Lot 2.4b: whether `name`, an entry of the pin root, is a pin of one of
+/// [`SET_PINNED_BY_NAME`] (`prog_<program>`, `link_<program>`) — what the
+/// census takes for a previous start's when its object runs a program of
+/// that name, not for a foreign entry.
+pub fn previous_set_pin(name: &str) -> Option<&'static str> {
+    let program = name
+        .strip_prefix("link_")
+        .or_else(|| name.strip_prefix("prog_"))?;
+    SET_PINNED_BY_NAME.iter().copied().find(|p| *p == program)
+}
+
+/// Lot 2.4b: once the start attached its set, the pins of
+/// [`SET_PINNED_BY_NAME`] in `root` that this process does not hold — a
+/// previous start's program this one does not run (its option is off now,
+/// its attach was refused) — unlinked: what the operator turned off does
+/// not go on running from a pin. The paths retired.
+pub fn retire_unattached_set(root: &Path) -> Vec<PathBuf> {
+    let held: std::collections::HashSet<PathBuf> =
+        held::held_now().into_iter().map(|(p, _, _)| p).collect();
+    let mut retired = Vec::new();
+    for program in SET_PINNED_BY_NAME {
+        let (prog_path, link_path) = lsm_pin_paths(root, program);
+        for path in [link_path, prog_path] {
+            if held.contains(&path) || std::fs::symlink_metadata(&path).is_err() {
+                continue;
+            }
+            purge_stale_pin(&path);
+            retired.push(path);
+        }
+    }
+    retired
+}
+
 /// Attach an LSM **deny** hook with cross-restart persistence, ALWAYS
 /// freshly — never reusing the prior boot's pinned link. This is the
 /// BUG-024 fix for the `FS_PROTECT_EVENTS` producers (the `inode_*` deny
@@ -836,7 +1091,23 @@ pub fn reattach_fresh_held(
         );
         return Ok(None);
     };
-    let (prog_path, link_path) = lsm_pin_paths(root, hook_name);
+    reattach_fresh_as(ebpf, program_name, hook_name, btf, root, hook_name)
+}
+
+/// Lot 2.4b: [`reattach_fresh_held`]'s attach-before-purge, its pins named
+/// by `pin_name` (`prog_<pin_name>`, `link_<pin_name>`): the hook's name for
+/// the deny hooks, the program's for [`attach_set_lsm`]. A program this
+/// process already loaded (an earlier attach of it failed) is attached
+/// without a second load.
+fn reattach_fresh_as(
+    ebpf: &mut Ebpf,
+    program_name: &str,
+    hook_name: &str,
+    btf: &Btf,
+    root: &Path,
+    pin_name: &str,
+) -> Result<Option<PinnedLink>> {
+    let (prog_path, link_path) = lsm_pin_paths(root, pin_name);
 
     // Step 1 — load + attach the FRESH program. A prior boot's pinned link
     // (if present) is still firing here, so old + new overlap: zero gap.
@@ -845,8 +1116,10 @@ pub fn reattach_fresh_held(
         .ok_or_else(|| anyhow!("program {program_name} missing from eBPF object"))?
         .try_into()
         .with_context(|| format!("program {program_name} is not an LSM program"))?;
-    prog.load(hook_name, btf)
-        .with_context(|| format!("verifier rejected LSM program `{program_name}`"))?;
+    if prog.fd().is_err() {
+        prog.load(hook_name, btf)
+            .with_context(|| format!("verifier rejected LSM program `{program_name}`"))?;
+    }
     let link_id = prog.attach().with_context(|| {
         format!("attaching fresh LSM program `{program_name}` to hook `{hook_name}`")
     })?;
@@ -1309,6 +1582,91 @@ fn is_not_found_err(e: &aya::maps::MapError) -> bool {
 mod tests {
     use super::*;
 
+    /// Named test (lot 2.4b, the unpinned links): every program of the set
+    /// pinned by name is an LSM program of the eBPF object (a name the
+    /// census and the sweep could never meet is a program left unpinned),
+    /// each listed once.
+    #[test]
+    fn the_set_pinned_by_name_names_lsm_programs_of_the_object() {
+        let dir = Path::new(concat!(env!("NN_REPO_ROOT"), "/agent-ebpf/src"));
+        let mut lsm = std::collections::HashSet::new();
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let text = std::fs::read_to_string(e.path()).unwrap_or_default();
+            let mut rest = text.as_str();
+            while let Some(i) = rest.find("#[lsm(") {
+                rest = &rest[i..];
+                let f = rest.find("fn ").unwrap() + 3;
+                let name: String = rest[f..]
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                lsm.insert(name);
+                rest = &rest[f..];
+            }
+        }
+        assert!(lsm.len() > 50, "{lsm:?}");
+        let mut seen = std::collections::HashSet::new();
+        for p in SET_PINNED_BY_NAME {
+            assert!(lsm.contains(p), "{p} is no LSM program of the object");
+            assert!(seen.insert(p), "{p} listed twice");
+        }
+    }
+
+    /// Named test (lot 2.4b): a previous start's pins of a program of the
+    /// set that this process does not hold are retired once the start
+    /// attached its set; anything else in the root stays.
+    #[test]
+    fn a_previous_start_s_set_pin_this_start_does_not_run_is_retired() {
+        let root = tempfile::tempdir().unwrap();
+        for n in [
+            "link_socket_connect_deny",
+            "prog_socket_connect_deny",
+            "link_task_kill",
+            "link_other",
+            "link_nn_task_free",
+            "prog_nn_task_free",
+        ] {
+            std::fs::write(root.path().join(n), "").unwrap();
+        }
+        // this start's own pins of the set (held): never retired
+        held::keep_for_test(&root.path().join("link_nn_task_free"), held::Kind::Link);
+        held::keep_for_test(&root.path().join("prog_nn_task_free"), held::Kind::Prog);
+        assert_eq!(
+            previous_set_pin("link_socket_connect_deny"),
+            Some("socket_connect_deny")
+        );
+        assert_eq!(previous_set_pin("prog_nn_task_free"), Some("nn_task_free"));
+        assert_eq!(previous_set_pin("link_task_kill"), None);
+        assert_eq!(previous_set_pin("socket_connect_deny"), None);
+        let retired = retire_unattached_set(root.path());
+        assert_eq!(retired.len(), 2, "{retired:?}");
+        assert!(!root.path().join("link_socket_connect_deny").exists());
+        assert!(!root.path().join("prog_socket_connect_deny").exists());
+        assert!(root.path().join("link_task_kill").exists());
+        assert!(root.path().join("link_other").exists());
+        assert!(
+            root.path().join("link_nn_task_free").exists(),
+            "a held pin retired"
+        );
+        assert!(
+            root.path().join("prog_nn_task_free").exists(),
+            "a held pin retired"
+        );
+        // a program unloaded again (the exploit guard's all or none): both
+        // of its pins go, the link's included
+        std::fs::write(root.path().join("link_epg_lite_exec"), "").unwrap();
+        std::fs::write(root.path().join("prog_epg_lite_exec"), "").unwrap();
+        retire_set_lsm_in(root.path(), "epg_lite_exec");
+        assert!(
+            !root.path().join("link_epg_lite_exec").exists(),
+            "its link kept"
+        );
+        assert!(
+            !root.path().join("prog_epg_lite_exec").exists(),
+            "its program kept"
+        );
+    }
+
     /// The re-check of #582 (N4, N5): the process in the other role is a
     /// succession nobody judged only when it took its role while this role
     /// was vacant — after (or just before) this role's last exit — or when
@@ -1473,6 +1831,21 @@ mod tests {
         // PID 0 is the kernel's swapper, not exposed via /proc.
         let res = read_proc_comm(0);
         assert!(res.is_none(), "expected None for PID 0, got {res:?}");
+    }
+
+    /// Named test (lot 2.4b fix round, F1): every program of the set pinned
+    /// by name has its hook, in the same order, and the attach refuses any
+    /// other hook (the census may have loaded the program on its listed one).
+    #[test]
+    fn every_program_of_the_set_has_its_one_hook() {
+        let names: Vec<&str> = SET_HOOKS.iter().map(|(p, _)| *p).collect();
+        assert_eq!(names, SET_PINNED_BY_NAME.to_vec());
+        assert_eq!(set_hook("socket_connect_deny"), Some("socket_connect"));
+        assert_eq!(set_hook("planted"), None);
+        let src = include_str!("lib.rs");
+        let body = &src[src.find("pub fn attach_set_lsm(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("if set_hook(program_name) != Some(hook_name) {"));
     }
 
     #[test]

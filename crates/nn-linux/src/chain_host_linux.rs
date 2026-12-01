@@ -450,6 +450,10 @@ mod tests {
     /// a user namespace.
     #[test]
     fn a_tmpfs_over_proc_does_not_stop_the_signed_records() {
+        // lot M16: its namespace child forks in a test process of its own
+        if !crate::fuse_testing::alone() {
+            return;
+        }
         let dir = TempDir::new().unwrap();
         let audit_path = dir.path().join("audit.jsonl");
         let mut audit = AuditLog::open(&audit_path, key(dir.path()), [3; 16]).unwrap();

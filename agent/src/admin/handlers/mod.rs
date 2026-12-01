@@ -284,10 +284,24 @@ pub(super) fn dispatch(
                 (client.pid, client.peer_pidfd.as_deref()),
                 marker_path,
                 shutdown_signal,
+                handles
+                    .state_dir
+                    .as_deref()
+                    .unwrap_or(&crate::chainlog::NoProtection),
             ))
         }
         AdminMessage::WindowLeaseRequest(req) => {
             AdminMessage::WindowReply(window::dispatch_window_lease(
+                req,
+                installer_override,
+                (client.pid, client.peer_pidfd.as_deref()),
+            ))
+        }
+        // Lot 2.4b: the window's installer names an upgrade's successors
+        // (the handover) — authenticated as the member requests, and only
+        // from the window's own script
+        AdminMessage::WindowSuccessorRequest(req) => {
+            AdminMessage::WindowReply(window::dispatch_window_successor(
                 req,
                 installer_override,
                 (client.pid, client.peer_pidfd.as_deref()),

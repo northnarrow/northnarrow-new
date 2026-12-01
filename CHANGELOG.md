@@ -19,6 +19,23 @@ tag makes this block that version's dated section. What changes for an
 operator is in `UPGRADE_NOTES_0.2.md`.
 
 #### Changed
+- Lot 2.4b: `install.sh --upgrade` of a release tree hands the running
+  agent's BPF-LSM set over to the new agent instead of removing it first:
+  the new role binaries are named to the old agent before its stop
+  (`nn-admin window-successor`, new admin request `WindowSuccessorRequest`;
+  registered by the SHA-256 of `MANIFEST.sha256`, the inode and its
+  `i_generation`, one per role, bound to the window), the old set's pins
+  are moved to `<pin root>-handover` and stay attached, and the new agent
+  releases them only after its whole set attached and a self-test only
+  its own set can refuse was refused (a target protected in the new set
+  alone, so the old set lets the signal through; the refusal read from
+  its own ring). The old set's
+  ring records are drained and signed until the release; one signed
+  `upgrade_handover` record names the span. No proof: the old set stays,
+  the refusal is signed and the upgrade rolls back to the old binaries
+  by their own inodes. A leftover `-handover` never blocks a start (a High
+  `upgrade_handover_leftover`). Package upgrades and upgrades from a
+  release before this one keep their gap (KNOWN_LIMITATIONS).
 - Lot 2.4a: `install.sh`, `uninstall.sh` and the package hooks use the
   trusted-installer window per process tree, never the host-wide one,
   when the installed `nn-admin` knows it: the package hooks ask
@@ -86,6 +103,220 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   resumed by its own session before the verdict.
 
 #### Fixed
+- Lot 2.4b: **about twenty of the agent's BPF-LSM links were not pinned
+  and dropped at every restart or crash.** The FIM observers and the
+  file-open sensor's programs (ten), the exploit guard's three LSM
+  programs, the exec sensor's `bprm_check_security` program, `task_free`'s
+  buffer release and the kernel-read option's `locked_down` guard (and,
+  when their options are on, the exec policy's two checks, the exec
+  quarantine's failed-exec program and the connect deny) were attached
+  for the agent process's life only: a controlled restart, an upgrade or
+  a crash detached them until the next start attached its own — measured
+  in the lab, a controlled restart left 30 of the 66 LSM programs of a lab
+  build (16 of them in a production build) detached for 6.7 s on 5.15 and
+  10.2 s on 6.8; after a crash, for as long as the agent stayed down. The
+  deny hooks proper (`task_kill`, `ptrace_access_check`, the `inode_*` and
+  mount guards, the BPF guard of a production build) were pinned and kept
+  enforcing. Now every LSM program of the set is pinned and held under its
+  own program's name (`attach_set_lsm`): this start's program is attached
+  before the previous start's pins go, a previous start's pins of a
+  program this start does not run are retired once it attached its set,
+  and their pin names are registered with the BPF guard. Lab (`bpftool
+  link show` every ~180 ms through three controlled restarts each, Ubuntu
+  22.04 and 24.04): no sample with a link of the production set missing
+  (545 and 383 samples). An earlier count of one such sample per restart
+  was the lab sampler's own (it read `bpftool`'s listing one link per
+  line; `bpftool` prints a tracing link without its line end when it
+  cannot read the link's program at that instant). Only
+  a `debug-trigger` build's observing BPF guard (six programs, the lab's
+  and the tests' builds) still lives with the process. Ratchets:
+  `every_lsm_link_of_the_agent_is_pinned`, and
+  `a_restart_attaches_before_it_retires_the_previous_pins` (every
+  function that attaches a program again attaches it before the previous
+  start's pins go, and pins it after).
+- Lot 2.4b (the fix round of #662, from its review and adversarial pass):
+  - **the census took any planted pin pair for a previous start's.** A
+    `link_<p>` + `prog_<p>` pair of a name of the set pinned by name, in
+    any `/sys/fs/bpf/northnarrow*` directory and of any program type, was
+    registered as the agent's own (no `foreign_pin`, hidden from the
+    cross-view, its handles refused to others) at every start. A previous
+    start's pair is now taken only in the start's own pin root, for an LSM
+    program whose kernel tag is this start's program of that name (loaded
+    for that, not attached) behind an LSM tracing link running it; any
+    other is a signed `foreign_pin`, never registered, and one holding a
+    name of the set in the root is moved aside (still pinned), never
+    unpinned by this start (`a_set_pin_pair_beside_the_pin_root_is_foreign`,
+    `a_set_pin_pair_in_the_root_must_be_this_start_s_code`);
+  - **an upgrade's staged successor could be rewritten after its digest
+    check.** Its inode is now written into the running set first (no role
+    yet), then checked for a shared mapping, then hashed through the same
+    descriptor, then given its role; while its entry exists every write
+    (each one: a descriptor opened before too), a truncation, a new mode
+    or owner and a shared mapping are refused to every caller, and a
+    rename, removal or new link outside the window
+    (`a_successor_is_protected_before_its_hash_and_given_its_role_after`,
+    `a_successor_mapped_shared_is_refused`, ratchet
+    `a_staged_successor_is_kept_from_every_write_after_its_check`);
+  - **the new agent's "fresh" pin root was a one-time look, and a state
+    line any root could write made a planted root "this handover's own".**
+    The old agent now makes its successor's root itself before its stop
+    (`<root>-next`, exclusive, kept by its set) and names its device and
+    inode, and the boot, in the signed manifest; the installer renames it
+    to the root's name at once; the new agent pins only there. Another
+    directory at that name is set aside (its entries foreign, signed) and
+    the name made again (`the_new_root_is_the_one_the_predecessor_made`,
+    `the_old_agent_s_next_root_takes_the_name_at_once`);
+  - **the installer trusted the raw first line of
+    `/run/northnarrow/handover.state`.** Any root outside the window could
+    write it: `alone` made `install.sh` remove the old set before the new
+    one attached, `released` made it commit an upgrade the new agent could
+    still refuse. The new agent now signs its word with the agent key, for
+    its window and its boot (`nn_proto::handover_state`), and the script
+    reads it only through the new `nn-admin handover-state`; anything else
+    is `unknown`, on which nothing is removed or committed
+    (`a_forged_handover_state_never_removes_the_old_set`,
+    `the_installer_takes_the_handover_s_word_only_signed_for_its_window`,
+    `the_installer_reads_only_the_agent_s_signed_state_of_its_window_and_boot`,
+    `the_handover_s_key_is_held_before_the_attach_writes_its_state`);
+  - **past 256 drained records of the old set only a count was signed:** a
+    flood of trivial refusals hid the one that mattered. The budgets are
+    now per ring (the fix round's lab: a foreign `bpftool` listing took
+    them all with the BPF guard's records, and the deny hooks' refusals of
+    the same handover were only counted), and the rest are coalesced in one
+    signed `upgrade_handover_predecessor_summary` per (actor, object,
+    hook), bounded
+    (`a_flood_past_the_signed_records_cannot_hide_the_one_that_matters`,
+    `a_flood_in_one_ring_cannot_hide_another_ring_s_records`);
+  - **a refused or interrupted handover ended ROLLBACK INCOMPLETE (exit
+    4) on 6.8 and 5.14** (the fix round's lab: a refused stop, and a pin
+    root planted while the old one moved aside). The successor's refusals
+    were keyed by the inode's number alone: the rollback removed the
+    staged binaries, ext4 handed their numbers to its next copies, and the
+    old set refused the installer the write-open of `nn-admin` and
+    `northnarrow-scan` (members included, as F2 wants for the successor
+    itself). Every F2 refusal now asks for the entry of the inode's own
+    generation (`a_successor_s_protection_ends_with_its_inode`, ratchet
+    `the_successor_s_protection_ends_with_its_own_inode`). A directory made
+    at the canonical root's name between the installer's two renames is
+    set aside (`northnarrow-planted-<n>`, kept, never reused) and the rename
+    tried again, 3 times; a stop that still fails gives the name back to
+    the next root, so that the restored agent adopts its own set
+    (`a_root_planted_during_the_move_is_set_aside_never_reused`);
+  - the handover's proof maker (`Verified::from_selftest`) is now checked
+    by name, lexed, in every product file (an alias, a function pointer or
+    another function of the deny self-test escaped the textual rule); the
+    successor's and `MANIFEST.sha256`'s opens no longer block on a FIFO.
+- Lot 2.4b (fix round 2 of #662, from its re-check):
+  - **an extent swap rewrote the staged successor after its hash.** A
+    descriptor opened read-write before the registration took
+    `XFS_IOC_SWAPEXT` (XFS, AlmaLinux 9's root) or `EXT4_IOC_MOVE_EXT`:
+    neither calls `file_permission`, and the inode's generation stays. The
+    registration is now refused while any writable descriptor of the inode
+    exists (the kernel's own count, read as a read lease: another
+    process's descriptor, one in flight over a socket, io_uring's, a
+    writable shared mapping's), signed, and the upgrade takes the purge
+    path (`a_successor_with_a_writable_descriptor_is_refused`,
+    `no_other_writer_is_the_kernel_s_count_of_writable_files`). While a
+    successor is registered the content-changing ioctls are refused to
+    every caller, signed: on the successor (a clone into it, a range or
+    space operation, a new `i_generation` — `FS_IOC_SETVERSION` needs only
+    a read-only descriptor — and the chattr family), and the ones that
+    name the changed file inside their argument (an extent swap or
+    exchange, a move of extents, a dedupe, f2fs' move of a range) whatever
+    descriptor they run on (`the_content_changing_ioctls_by_their_uapi_numbers`);
+  - **the next root was trusted from its `mkdir` on.** A map another root
+    pinned in `northnarrow-next` in the microseconds before the old agent
+    protected it would have been reused by the new agent. The directory is
+    now made, opened, protected, then found empty on that descriptor (and
+    still at its name), or the stop is refused, signed, and the old agent
+    runs on; a populated one an earlier stop left is set aside, never
+    reused (`the_next_root_is_proven_empty_on_its_descriptor_once_protected`);
+  - **a start that did not take the handover could load on a root it
+    could not prove its own** (the rollback's give-back lost to a racer:
+    the re-made root unprotected, or the planted one reused when the
+    set-aside failed). Such a start now keeps the root only when it is a
+    protected directory of the handover's set; else it sets it aside and
+    makes the name again, protected in that set and found empty
+    (`a_leftover_start_never_reuses_a_root_it_cannot_prove_its_own`). Fix round
+    3: with a verified manifest of this boot and a root so proven, the
+    predecessor's set is adopted and released on the proof as in a normal
+    handover (`upgrade_handover_root_taken`, High;
+    `a_verified_handover_on_a_proven_root_is_adopted_and_released_on_the_proof`)
+    — the lab's give-back case had kept it attached for good, refusing the
+    restored watchdog (ROLLBACK INCOMPLETE). A start that cannot prove a
+    root is never refused for it (it loads as a plain start does, signed
+    High) and never releases that set;
+  - **a set of the handover attached beside the agent's own refused the
+    agent's watchdog**: the agent registers itself there, the watchdog only
+    in the agent's root, and that set's role-only inodes (the witness chain)
+    are by its own binaries. The watchdog this start's set admits is now
+    made family there at each of its starts, that set's role-only inodes
+    withdrawn (each role's rule stays this start's set's); the watchdog
+    tries its witness again for 5 s while such a set is there
+    (`a_set_of_the_handover_admits_the_watchdog_this_start_s_set_admitted`);
+  - **with that leftover in place, every restart set the agent's own live
+    root aside** and attached one more set. The root an earlier start made
+    and protected in the handover's set is now kept, its own pins with it
+    (`a_restart_keeps_the_root_an_earlier_leftover_start_proved`);
+  - fix round 4: **a start that proved no pin root left the directory its
+    third try found filled at the name, and its load reused the maps
+    pinned there.** That directory is set aside too: the load meets an
+    absent name, never loads on a directory found there (only a refused
+    rename leaves it, said), signed High apart
+    (`upgrade_handover_root_unproven`;
+    `a_leftover_start_never_reuses_a_root_it_cannot_prove_its_own`). A map
+    pinned at the name in the seconds of that load is still a limit (lot
+    2.4c);
+  - fix round 4: **the watchdog made family in a set of the handover** is
+    admitted only when its role slot names it again after the binary
+    check, and evicted there once the slot no longer names it or it no
+    longer runs the binary — an exited watchdog stayed exempt there until
+    the next was admitted
+    (`the_watchdog_made_family_is_re_read_after_its_check_and_evicted_once_gone`);
+    each step (`admitted`, `refused`, `evicted`) is signed
+    (`upgrade_handover_family`; the journal only before:
+    `the_watchdog_s_admission_into_a_set_of_the_handover_is_signed`).
+- Lot 2.4b: the set pinned by name is pinned after the BPF guard's
+  census, and its objects joined the guard's own ids (`OWN_BPF_IDS`) only
+  at the start's late pass: for the seconds in between, a foreign root
+  could take a handle on them by id, and on kernels before 6.9 the content
+  judge refused an `OBJ_GET` of the exploit guard's program pins as a
+  foreign program's (lab-vm, the privileged
+  `every_object_pinned_under_the_pin_directories_is_registered_as_the_agent_s`:
+  `EPERM` on Ubuntu 24.04 and Debian 12; on 7.0, 28 pins in no
+  registration). A previous start's pins of the set, still running until
+  this start replaces or retires them, were in no registration either.
+  Now the census sets a registrar in `held`, and every pin the agent makes
+  registers its objects (a link's program with it) before the pin names
+  them (`a_pin_s_objects_are_the_agent_s_before_the_pin_names_them`;
+  ratchet `every_pin_registers_its_objects_before_it_names_them`); the
+  census registers the previous start's pins of the set as the agent's
+  (`a_previous_start_s_pinned_set_program_is_not_foreign`); the start says
+  when it pinned its whole set, and the e2e reads the pins both in the
+  middle of the start and after that line. The brief absence of one pin
+  (`link_fim_unlink_observe`, Debian 12) was the walk meeting this start's
+  replacement of that pin (the new link attached first, then the old pin
+  out, then the new one in): the link itself is attached throughout.
+- Lot 2.4b: an upgrade's handover proof lost under load rolled the upgrade
+  back (lab, AlmaLinux 9: fail-closed, the old set kept enforcing). The
+  refusal record waited at most 50 ms for room in a full tamper queue and
+  was dropped there: a flood of the BPF guard's events (any root calling
+  `bpf()` in a loop) keeps that queue full. The new agent now reads the
+  refusal where its own denials' ring is pumped, before the event bus
+  (`the_proof_tap_sees_only_the_armed_attempt_s_refusal`; the predecessor's
+  rings never reach that pump), makes the handover self-test again every
+  5 s, at most 4 more times within 30 s, while it is unread (every attempt
+  must be refused: `the_handover_probes_again_while_its_refusal_is_unread`),
+  and a late or missing proof says what the tamper queue and the denials'
+  ring dropped meanwhile.
+- Lot 2.4b: a refused upgrade handover (`kept`) rolled back incompletely:
+  the installer found the refusing new agent still running (it exits on
+  its own a moment after its refusal), took the path of an agent that
+  runs, and could not open its window — both units down, the old set
+  partial. It now waits for that exit, resets the failed unit and lets the
+  restored agent adopt its own set again
+  (`a_refused_handover_s_rollback_waits_for_the_new_agent_s_exit`).
+
 - Lot M15: in the event bus, a flood no longer drowns the refusal it
   hides — a refusal that reaches user space is never lost silently (it is
   judged, or named in a signed row). Under a sustained `bpf()` flood
@@ -132,6 +363,20 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   longer waits forever on a lock another test held at the fork (the CI test
   job held for hours twice), every such child is bounded, and the CI test
   job has a 45-minute bound.
+- Lot M16: in the tests, a namespace test's child no longer dies of
+  SIGSEGV now and then (`open_sensor::a_fuse_over_proc_does_not_hold_the_rule_refresh`,
+  seen twice in full runs). A child forked from the parallel test harness
+  kept the other tests' waiters parked on parking_lot locks and condvars
+  (tokio's runtimes park there) in that library's process-wide queues,
+  their records in the stacks of threads the child does not have. glibc
+  recycles those stacks in the child, and unmaps them past its 40 MiB cache,
+  once the child makes and ends a thread; the child's next park in such a
+  queue wrote into an unmapped stack. Each namespace test now runs in a
+  test process of its own (the test binary run again for that test alone)
+  and forks its child there; the namespace helpers refuse to fork from the
+  harness, and an xtask rule keeps every namespace test so. The agent's own
+  forks are not affected: their children make only system calls before
+  `exec` or `_exit`.
 - Lot M11: the closed row of an outbound TLS flow carries its ClientHello
   fingerprint even when the TLS pump read the hello before the connect
   reached the flow tracker. The connect's pump feeds the tracker after it

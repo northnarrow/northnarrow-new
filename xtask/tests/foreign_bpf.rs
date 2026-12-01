@@ -230,7 +230,7 @@ fn the_bpf_guard_s_hooks_are_pinned() {
     .unwrap();
     let lib = code("antitamper-bpf/src/lib.rs");
     in_order(
-        body(&lib, "reattach_fresh_held"),
+        body(&lib, "reattach_fresh_as"),
         &[
             "prog.attach()",
             "purge_stale_pin(&link_path);",
@@ -1513,7 +1513,7 @@ fn the_kernel_read_option_refuses_what_it_names() {
     in_order(
         body(&u, "arm_kernel_read"),
         &[
-            "antitamper_bpf::attach_transient(ebpf, KERNEL_READ_PROGRAM, KERNEL_READ_HOOK, btf)",
+            "antitamper_bpf::attach_set_lsm(ebpf, KERNEL_READ_PROGRAM, KERNEL_READ_HOOK, btf)",
             "match attach_guard_hook(\n        ebpf,\n        PERF_GUARD_PROGRAM,\n        PERF_GUARD_HOOK,\n        btf,\n        pin_root,\n        enforce,\n    ) {",
             "write_kernel_read_conf(&mut a)?;",
         ],

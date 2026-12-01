@@ -99,6 +99,15 @@ pub(crate) fn start(
                 // window's heartbeat, and its close at its deadline, at the
                 // kernel's close or at its root's end
                 installer_ticker.tree_tick(nn_linux::anti_tamper::trusted_installer::boottime_ns());
+                // lot 2.4b: an upgrade's successors live only as long as the
+                // window they were named in
+                if nn_linux::anti_tamper::successor::retain_window(
+                    installer_ticker.tree_generation(),
+                ) {
+                    info!(
+                        "anti-tamper: the window closed: an upgrade's staged successors are forgotten"
+                    );
+                }
             });
         }
     });

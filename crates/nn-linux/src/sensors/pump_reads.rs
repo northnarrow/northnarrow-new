@@ -2034,6 +2034,10 @@ mod tests {
     /// table read before. In a user and mount namespace of the test's own.
     #[test]
     fn a_mount_made_since_the_table_is_judged_only_once_read() {
+        // lot M16: its namespace child forks in a test process of its own
+        if !crate::fuse_testing::alone() {
+            return;
+        }
         // the statics the child reads and signs through, made before the
         // fork (one being made at the fork would never be in the child)
         let _ = STALE.lock().holding();
