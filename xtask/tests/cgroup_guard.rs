@@ -974,7 +974,7 @@ fn the_reloads_and_the_floors_are_asked_where_they_must_be() {
         &wm,
         &[
             "northnarrow_watchdog::check_systemds_copy(&hold, pid)",
-            "let _ = std::fs::remove_file(&cli.agent_pidfile);",
+            "northnarrow_watchdog::remove_exited_agent_pidfile(&cli.agent_pidfile, agent_pid);",
             "r = respawn_cycle(",
         ],
     )

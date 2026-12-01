@@ -32,11 +32,22 @@ pub fn notify(message: &[u8]) -> io::Result<Option<OsString>> {
     Ok(Some(value))
 }
 
+/// The review of #669 (P3-4): the longest a datagram waits for room in the
+/// manager's queue. `$NOTIFY_SOCKET` is writable by every process: a PID 1
+/// that stops reading (stuck, or held stopped under `ptrace` by root) let
+/// its queue fill, and the next blocking send held the caller's thread for
+/// good — the watchdog's only runtime thread (no signal, no record, no
+/// retry). Past it the message is not sent (`WouldBlock`), and the caller
+/// says so.
+pub const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Send `message` to the socket `notify_socket` names: an absolute path,
-/// or `@name` for `name` in the abstract namespace.
+/// or `@name` for `name` in the abstract namespace — waiting at most
+/// [`SEND_TIMEOUT`] for room in its queue.
 pub fn send(notify_socket: &OsStr, message: &[u8]) -> io::Result<()> {
     let addr = address(notify_socket)?;
     let sock = UnixDatagram::unbound()?;
+    sock.set_write_timeout(Some(SEND_TIMEOUT))?;
     let sent = sock.send_to_addr(message, &addr)?;
     if sent != message.len() {
         return Err(io::Error::new(
@@ -128,5 +139,39 @@ mod tests {
                 .as_pathname()
                 .is_some()
         );
+    }
+
+    /// The review of #669 (P3-4): a manager that no longer reads its
+    /// socket never holds the sender: once its queue is full each send
+    /// fails within [`SEND_TIMEOUT`] (`WouldBlock`), the messages dropped.
+    #[test]
+    fn a_manager_that_does_not_read_never_holds_the_sender() {
+        let name = unique("full");
+        let addr = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+        let _deaf = UnixDatagram::bind_addr(&addr).unwrap();
+        let value = format!("@{name}");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut refused = 0;
+            for _ in 0..10_000 {
+                let t = std::time::Instant::now();
+                match send(OsStr::new(&value), b"STATUS=holding\n") {
+                    Ok(()) => {}
+                    Err(e) => {
+                        assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
+                        assert!(t.elapsed() < SEND_TIMEOUT * 4, "{:?}", t.elapsed());
+                        refused += 1;
+                        if refused == 3 {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(refused);
+        });
+        let refused = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("a send blocked on a manager that does not read");
+        assert_eq!(refused, 3, "the queue never filled");
     }
 }

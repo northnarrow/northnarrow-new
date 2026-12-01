@@ -126,6 +126,13 @@ fn sites(c: &Corpus<'_>, rel: &str) -> Vec<Site> {
 /// caller wrote.
 const KNOWN: &[(&str, usize, &str)] = &[
     (
+        "antitamper-bpf/src/stop_signal.rs",
+        1,
+        "lot 2.5 (A9): PID 1's executable (`/proc/1/exe`), the kernel's answer, compared with \
+         `systemd-shutdown`'s fixed paths, as the kernel hook's identity test of the host's \
+         shutdown — matched against nothing a caller wrote; unreadable, the comm decides as before",
+    ),
+    (
         "crates/nn-linux/src/anti_tamper/pin_lock.rs",
         1,
         "lot 359: the agent's own `/proc/self/exe`, read beneath the `/proc` root, to run its own \
