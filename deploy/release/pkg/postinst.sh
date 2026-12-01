@@ -51,7 +51,11 @@ case "${1:-}" in
             bash /usr/share/northnarrow/deploy/install.sh --package-configure
         ;;
     1|2)
-        BIN_DIR=/usr/bin UNIT_DIR=/usr/lib/systemd/system REPO_ROOT=/usr/share/northnarrow \
+        # lot 2.4c: the package handover names its successors from our
+        # scriptlet's line only, and rpm sets no RPM_* variable: this hook
+        # names its package to the install.sh it runs (as the pre-unpack
+        # hook does)
+        RPM_PACKAGE_NAME=northnarrow BIN_DIR=/usr/bin UNIT_DIR=/usr/lib/systemd/system REPO_ROOT=/usr/share/northnarrow \
             bash /usr/share/northnarrow/deploy/install.sh --package-configure --defer-health-check
         ;;
     abort-upgrade|abort-remove|abort-deconfigure)

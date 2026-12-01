@@ -49,6 +49,24 @@ restart_stopped() {
     rm -f "$list"
 }
 # <<< restart_stopped
+# Lot 2.4c: an unpack that failed after our pre-unpack hook prepared a
+# handover (the agent ran on, the files restored by dpkg): the role links
+# and the copies it kept are dropped; the agent runs on as it was.
+drop_prepared() {
+    state=/var/lib/northnarrow-upgrade/package-handover
+    bindir=/usr/bin
+    # test knobs: honoured only off root, never on a real host
+    [ "$(id -u)" = 0 ] || { state=${PKG_HANDOVER_FILE:-$state}; bindir=${BIN_DIR:-$bindir}; }
+    [ -f "$state" ] || return 0
+    txn=$(sed -n 's/^txn=//p' "$state" | head -1)
+    rm -f "$bindir/.northnarrow-agent.nn-prev" "$bindir/.northnarrow-watchdog.nn-prev"
+    case "$txn" in
+        *..*) ;;
+        "${state%/*}"/*) rm -rf "$txn" ;;
+    esac
+    rm -f "$state"
+    echo "northnarrow: the prepared handover was dropped (the unpack failed); the running agent is unchanged" >&2
+}
 case "${1:-}" in
     # the files are already gone: a failed cleanup is reported, it does not
     # leave the package half-removed
@@ -56,6 +74,7 @@ case "${1:-}" in
     purge) cleanup --purge || echo "northnarrow: purge incomplete" >&2 ;;
     abort-install|abort-upgrade)
         # our pre-unpack hook stopped a previous install, then the operation failed
+        drop_prepared || true
         restart_stopped || exit 1
         ;;
 esac

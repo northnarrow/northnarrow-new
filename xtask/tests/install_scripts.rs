@@ -9725,6 +9725,61 @@ fn a_failed_handover_restores_the_role_binaries_by_their_own_inodes() {
     }
 }
 
+/// Named test (lot 2.4c): the package flow's handover in its order. The
+/// pre-unpack hook (`--package-prepare`) keeps a running agent that takes
+/// successors running: the files backed up and the role binaries kept by
+/// their inodes before the state is written, the window left open for the
+/// unpack, and nothing stopped (the hook exits before the stop phase). The
+/// configure step names the INSTALLED files, then asks the controlled stop,
+/// arms the rollback only once that stop completed, moves the pin root
+/// aside (or, with no successors, purges it), and checks the health
+/// itself, committing or rolling back (the rolled-back record written).
+/// The hooks call those steps: preinst `--package-prepare` for an upgrade
+/// only, the rpm %post names its package, the deb abort drops a prepared
+/// handover, the rpm %posttrans refuses a rolled-back transaction.
+#[test]
+fn the_package_upgrade_runs_the_handover_s_steps_in_order() {
+    let blk = block("deploy/install.sh", "package_handover");
+    let at = |what: &str| blk.find(what).unwrap_or_else(|| panic!("no `{what}`"));
+    let prep = &blk[at("pkg_handover_prepare() {")..at("pkg_handover_load() {")];
+    let p = |what: &str| prep.find(what).unwrap_or_else(|| panic!("no `{what}`"));
+    assert!(p("txn_backup") < p("ln -f --") && p("ln -f --") < p("> \"$PKG_HANDOVER_FILE.nn-new\""));
+    assert!(p("NN_PKG_WINDOW=0") > p("mv -fT -- \"$PKG_HANDOVER_FILE.nn-new\""));
+    assert!(!prep.contains("stop_nn_units"), "the pre-unpack hook never stops the agent");
+    let stop = &blk[at("pkg_handover_stop() {")..at("pkg_handover_done() {")];
+    let q = |what: &str| stop.find(what).unwrap_or_else(|| panic!("no `{what}`"));
+    assert!(stop.contains("window-successor --agent \"$BIN_DIR/northnarrow-agent\" \\\n                --watchdog \"$BIN_DIR/northnarrow-watchdog\""));
+    assert!(q("window-successor") < q("if ! stop_nn_units; then"));
+    assert!(q("if ! stop_nn_units; then") < q("trap txn_on_exit EXIT"));
+    assert!(q("trap txn_on_exit EXIT") < q("handover_move_root ||"));
+    assert!(q("handover_move_root ||") < q("purge_pin_root ||"));
+    assert!(q("open_trusted_installer_window") < q("NN_PKG_WINDOW=0") && q("NN_PKG_WINDOW=0") < q("window-successor"));
+    let install = read("deploy/install.sh");
+    let main = &install[install.find("# <<< package_handover").unwrap()..];
+    let m = |what: &str| main.find(what).unwrap_or_else(|| panic!("no `{what}`"));
+    assert!(m("pkg_handover_load; then\n        pkg_handover_stop") < m("nn_admin_knows window-successor && pkg_handover_prepare; then\n        exit 0"));
+    assert!(m("nn_admin_knows window-successor && pkg_handover_prepare") < m("    TXN_PHASE=stop\n"));
+    let fin = &main[m("if [[ $MODE == configure ]] && (( PKG_HANDOVER )); then")..];
+    let f = |what: &str| fin.find(what).unwrap_or_else(|| panic!("no `{what}`"));
+    assert!(f("upgrade_health_check") < f("txn_commit") && f("txn_commit") < f("pkg_handover_done"));
+    assert!(f("pkg_handover_done") < f("if [[ $MODE == configure ]]; then"));
+    let rb = section("deploy/install.sh", "txn_rollback() {", "\n}\n");
+    assert!(rb.contains("if (( ${PKG_HANDOVER:-0} )); then pkg_handover_rolled_back \"$stage\" \"$reason\"; fi"));
+    let pre = read("deploy/release/pkg/preinst.sh");
+    assert!(pre.contains("    upgrade|2) [ \"$bindir\" = /usr/bin ] && step=--package-prepare ;;"), "{pre}");
+    assert!(pre.contains("bash \"$script\" \"$step\""), "{pre}");
+    assert!(read("deploy/release/pkg/prerm.sh").contains("--package-stop"));
+    assert!(!read("deploy/release/pkg/prerm.sh").contains("--package-prepare"));
+    let post = read("deploy/release/pkg/postinst.sh");
+    assert!(post.contains("RPM_PACKAGE_NAME=northnarrow BIN_DIR=/usr/bin"), "{post}");
+    let postrm = read("deploy/release/pkg/postrm.sh");
+    assert!(postrm.contains("        drop_prepared || true\n        restart_stopped || exit 1"), "{postrm}");
+    let pt = read("deploy/release/pkg/posttrans.sh");
+    assert!(pt.find("package-rolled-back").unwrap() < pt.rfind("--package-verify").unwrap(), "{pt}");
+    let mk = read("deploy/release/mk-packages.sh");
+    assert!(mk.contains("> \"$root/usr/share/northnarrow/MANIFEST.sha256\""), "packages ship the payload's digests");
+}
+
 /// Named test (lot 2.4b, B5): the handover's steps in the upgrade, in
 /// their order — the successors named before the stop phase, the root
 /// moved aside (never purged) after the controlled stop, the role
@@ -9735,12 +9790,21 @@ fn a_failed_handover_restores_the_role_binaries_by_their_own_inodes() {
 fn the_upgrade_runs_the_handover_s_steps_in_order() {
     let s = read("deploy/install.sh");
     let at = |what: &str| s.find(what).unwrap_or_else(|| panic!("no `{what}`"));
-    let prepare = at("        handover_prepare || exit 1\n");
-    let stop_phase = at("    TXN_PHASE=stop\n");
+    // the script's main flow, after the package_handover block (lot 2.4c:
+    // the package flow's own steps are checked by
+    // the_package_upgrade_runs_the_handover_s_steps_in_order)
+    let main = at("# <<< package_handover");
+    let at_main = |what: &str| {
+        main + s[main..]
+            .find(what)
+            .unwrap_or_else(|| panic!("no `{what}` in the main flow"))
+    };
+    let prepare = at_main("        handover_prepare || exit 1\n");
+    let stop_phase = at_main("    TXN_PHASE=stop\n");
     let stop =
-        at("stop_nn_units || { TXN_REASON=\"the agent refused its controlled stop\"; exit 1; }");
-    let moved = at("handover_move_root || { TXN_REASON=");
-    let purge = at(
+        at_main("stop_nn_units || { TXN_REASON=\"the agent refused its controlled stop\"; exit 1; }");
+    let moved = at_main("handover_move_root || { TXN_REASON=");
+    let purge = at_main(
         "        purge_pin_root || { TXN_REASON=\"the pin root could not be removed\"; exit 1; }",
     );
     assert!(prepare < stop_phase && stop_phase < stop && stop < moved && moved < purge);
