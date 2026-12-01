@@ -7792,7 +7792,10 @@ fn an_rpm_reinstall_after_a_power_loss_still_runs_our_hooks() {
             "[ -x /usr/bin/nn-admin ]; then bindir=/usr/bin",
             &format!("[ -x {b}/nn-admin ]; then bindir={b}"),
         )
-        .replace("[ \"$bindir\" = /usr/bin ]", &format!("[ \"$bindir\" = {b} ]"))
+        .replace(
+            "[ \"$bindir\" = /usr/bin ]",
+            &format!("[ \"$bindir\" = {b} ]"),
+        )
         .replace(
             "/run/nn-pkg-install.",
             &format!("{}/nn-pkg-install.", dir.display()),
@@ -7803,16 +7806,43 @@ fn an_rpm_reinstall_after_a_power_loss_still_runs_our_hooks() {
         "/usr/share/northnarrow/deploy/install.sh",
         &dir.join("install.sh").display().to_string(),
     );
+    // the removal hook reads the count the other way (the instances left):
+    // with both versions recorded, the older one's erase leaves 1 — not a
+    // removal — and only the last one's (0) stops the agent
+    let prerm = read("deploy/release/pkg/prerm.sh")
+        .replace(
+            "/usr/share/northnarrow/deploy/install.sh",
+            &dir.join("install.sh").display().to_string(),
+        )
+        .replace("rm -f /run/northnarrow-pkg-restart", ":");
     for (name, hook, arg, want) in [
         ("preinst", &preinst, "1", Some("--package-stop")),
         ("preinst", &preinst, "2", Some("--package-prepare")),
         ("preinst", &preinst, "3", Some("--package-prepare")),
         ("preinst", &preinst, "12", Some("--package-prepare")),
         ("preinst", &preinst, "0", None),
-        ("postinst", &postinst, "1", Some("--package-configure --defer-health-check")),
-        ("postinst", &postinst, "2", Some("--package-configure --defer-health-check")),
-        ("postinst", &postinst, "3", Some("--package-configure --defer-health-check")),
+        (
+            "postinst",
+            &postinst,
+            "1",
+            Some("--package-configure --defer-health-check"),
+        ),
+        (
+            "postinst",
+            &postinst,
+            "2",
+            Some("--package-configure --defer-health-check"),
+        ),
+        (
+            "postinst",
+            &postinst,
+            "3",
+            Some("--package-configure --defer-health-check"),
+        ),
         ("postinst", &postinst, "0", None),
+        ("prerm", &prerm, "0", Some("--package-stop")),
+        ("prerm", &prerm, "1", None),
+        ("prerm", &prerm, "2", None),
     ] {
         let _ = fs::remove_file(dir.join("steps"));
         let out = Command::new("sh")
@@ -7830,7 +7860,8 @@ fn an_rpm_reinstall_after_a_power_loss_still_runs_our_hooks() {
         assert!(out.status.success(), "{name} {arg}: {out:?}");
         assert_eq!(
             fs::read_to_string(dir.join("steps")).unwrap_or_default(),
-            want.map(|w| format!("northnarrow {w}\n")).unwrap_or_default(),
+            want.map(|w| format!("northnarrow {w}\n"))
+                .unwrap_or_default(),
             "{name} {arg}: the step install.sh is asked"
         );
     }
