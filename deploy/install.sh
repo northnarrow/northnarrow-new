@@ -1987,6 +1987,14 @@ install_summary() {
 # <<< install_summary
 
 require_root
+# Lot 2.4c (the line lot FB1 wrote): one friendly line at the end of a
+# successful install or upgrade — on a terminal only, and only when the
+# installed nn-admin knows the verb (an older one never names it)
+feedback_line() {
+    [[ -t 1 ]] || return 0
+    "$BIN_DIR/nn-admin" feedback-report --help >/dev/null 2>&1 || return 0
+    echo "Thank you for trying NorthNarrow! To help us catch false alarms, \`sudo nn-admin feedback-report\` writes an anonymous report for you to read and share by hand (nothing is ever sent automatically)."
+}
 if [[ $MODE == verify ]]; then
     # Lab PR 220: the rpm %posttrans, after the whole transaction (the old
     # package's scriptlets included): the health of the units the configure
@@ -1995,6 +2003,8 @@ if [[ $MODE == verify ]]; then
     [[ -s "$PKG_RESTART_FILE" ]] || exit 0
     mapfile -t UNITS_TO_RESTART < "$PKG_RESTART_FILE"
     pkg_health_or_fail "${UNITS_TO_RESTART[@]}" || exit 1
+    # the rpm's last word on an upgrade it checked
+    feedback_line
     exit 0
 fi
 if [[ $MODE != full ]]; then
@@ -4593,6 +4603,8 @@ if (( UPGRADE )) && (( ${#UNITS_TO_RESTART[@]} )); then
         else
             echo "install.sh: UPGRADE complete — the package's agent started after the purge path (the gap said above); health check passed ($new_ver)."
         fi
+        # the rpm's %posttrans says it once its check passed
+        (( DEFER_HEALTH )) || feedback_line
         exit 0
     fi
     if [[ $MODE == configure ]]; then
@@ -4605,6 +4617,7 @@ if (( UPGRADE )) && (( ${#UNITS_TO_RESTART[@]} )); then
         pkg_health_or_fail "${UNITS_TO_RESTART[@]}" || exit 1
         echo ""
         echo "install.sh: UPGRADE complete — health check passed; the audit chain carries a new agent_boot entry."
+        feedback_line
         exit 0
     fi
     # Lab PR 220: the upgrade is complete when the new units prove their
@@ -4633,6 +4646,7 @@ if (( UPGRADE )) && (( ${#UNITS_TO_RESTART[@]} )); then
     txn_commit
     echo ""
     echo "install.sh: UPGRADE complete — health check passed ($new_ver, $new_build); the audit chain carries a new agent_boot entry."
+    feedback_line
     exit 0
 fi
 txn_commit
@@ -4677,4 +4691,5 @@ fi
 
 echo ""
 echo "install.sh: install complete."
+feedback_line
 install_summary

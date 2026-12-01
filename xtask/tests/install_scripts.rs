@@ -10437,3 +10437,68 @@ fn a_rolled_back_package_transaction_is_said_until_the_next_one() {
         "the running agent's file untouched"
     );
 }
+
+/// Named test (lot 2.4c, the line lot FB1 wrote): the end of a successful
+/// install or upgrade invites the operator to `nn-admin feedback-report` —
+/// on a terminal only, and only when the installed nn-admin knows the verb
+/// (an older one never makes the script name it). Every success ending of
+/// install.sh says it (the rpm's once, after its %posttrans check).
+#[test]
+fn the_feedback_line_is_said_on_a_terminal_by_an_nn_admin_that_knows_it() {
+    const LINE: &str = "Thank you for trying NorthNarrow! To help us catch false alarms, `sudo nn-admin feedback-report` writes an anonymous report for you to read and share by hand (nothing is ever sent automatically).";
+    let f = section("deploy/install.sh", "feedback_line() {", "\n}\n");
+    let dir = case_dir("feedback-line");
+    let run = |knows: bool, tty: bool| -> String {
+        write_exec(
+            &dir.join("nn-admin"),
+            &format!(
+                "[ \"$1 $2\" = 'feedback-report --help' ] && exit {}; exit 2",
+                if knows { 0 } else { 2 }
+            ),
+        );
+        let code = format!(
+            "BIN_DIR='{}'\n{f}\n}}\nfeedback_line; echo rc=$?",
+            dir.display()
+        );
+        fs::write(dir.join("t.sh"), code).unwrap();
+        let mut cmd = if tty {
+            let mut c = Command::new("script");
+            c.arg("-qec")
+                .arg(format!("bash {}", dir.join("t.sh").display()))
+                .arg("/dev/null");
+            c
+        } else {
+            let mut c = Command::new("bash");
+            c.arg(dir.join("t.sh"));
+            c
+        };
+        let out = cmd
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("runs");
+        String::from_utf8_lossy(&out.stdout).replace('\r', "")
+    };
+    let said = run(true, true);
+    assert!(said.contains(&format!("{LINE}\nrc=0")), "{said}");
+    for (knows, tty) in [(false, true), (true, false), (false, false)] {
+        let out = run(knows, tty);
+        assert!(!out.contains("Thank you"), "knows={knows} tty={tty}: {out}");
+        assert!(out.contains("rc=0"), "{out}");
+    }
+    // every success ending says it
+    let install = read("deploy/install.sh");
+    for end in [
+        "echo \"install.sh: install complete.\"\nfeedback_line\n",
+        "agent_boot entry.\"\n    feedback_line\n",
+        "agent_boot entry.\"\n        feedback_line\n",
+        "        fi\n        # the rpm's %posttrans says it once its check passed\n        (( DEFER_HEALTH )) || feedback_line\n",
+        "    # the rpm's last word on an upgrade it checked\n    feedback_line\n",
+    ] {
+        assert!(install.contains(end), "{end}");
+    }
+    assert_eq!(
+        install.matches("feedback_line").count(),
+        6,
+        "the definition and five endings"
+    );
+}
