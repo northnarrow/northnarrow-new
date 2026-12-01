@@ -3619,6 +3619,13 @@ pkg_handover_prepare() {
         echo "$NN_SELF: a previous set still enforces from $(handover_dir) (an earlier upgrade killed after its stop): no handover — the agent is stopped for the unpack" >&2
         return 1
     fi
+    # the fix round of #674 (mini-hunt of P2-A): a leftover handover
+    # directory with no record (an earlier script upgrade's, `alone`) still
+    # names the inodes of its role links: never replaced here
+    if pkg_prev_set_lives handover; then
+        echo "$NN_SELF: $(handover_dir) is still there (an earlier upgrade's set): no handover — the agent is stopped for the unpack" >&2
+        return 1
+    fi
     if ! pkg_handover_drop_stale; then
         echo "$NN_SELF: that transaction's unpack replaced files the running set still protects: no handover — the agent is stopped for the unpack" >&2
         return 1

@@ -10951,6 +10951,20 @@ fn the_kept_inodes_stay_while_any_set_of_ours_still_names_them() {
     assert!(out.contains("kept=1"), "{out}{err}");
     assert!(keep.exists() && prev.exists(), "{out}{err}");
     assert!(record(&dir).contains("set=handover\n"));
+    // a new pre-unpack hook meanwhile (no record: a script upgrade's leftover) replaces no link
+    fs::remove_file(dir.join("txn/package-handover.keep-deferred")).unwrap();
+    let agent2 = ino(&prev);
+    let (_, out, err) = pkg_run(&dir, &prelude, "pkg_handover_prepare; echo rc=$?");
+    assert!(out.contains("rc=1"), "{out}{err}");
+    assert!(
+        err.contains("is still there (an earlier upgrade's set): no handover"),
+        "{err}"
+    );
+    assert_eq!(
+        ino(&prev),
+        agent2,
+        "the leftover set's inode is not replaced"
+    );
     // that directory gone: the commit lets them go
     fs::remove_dir(dir.join("bpf/northnarrow-handover")).unwrap();
     let (_, out, err) = pkg_run(
