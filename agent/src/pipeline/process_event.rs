@@ -2167,4 +2167,170 @@ mod tests {
         assert_ne!(posture_at, PostureKind::Observing, "the posture driven");
         assert!(!stood_down);
     }
+
+    /// The review of #672 (F1): `nn-admin feedback-report` counts a record
+    /// by the form its response begins with
+    /// (`nn_admin::feedback_report::RESPONSE_FORMS`), never by its sensor:
+    /// it counted every anti-tamper record as a denial, the let-through
+    /// ones (`not refused: …`) too. Every anti-tamper response the agent
+    /// writes — one denial record of each operation, the held load's
+    /// outliving, a held use of an unread slot, a memory view's open, one
+    /// record of each window ring kind — begins with a form the report
+    /// knows, and the one it says: a let-through is never a denial. A new
+    /// wording fails here until the report knows how to count it.
+    #[test]
+    fn every_anti_tamper_response_has_a_form_the_feedback_report_knows() {
+        use nn_admin::feedback_report::{Outcome, outcome_of, response_form};
+        use nn_model::{FsProtectOperation as Op, WindowClass, WindowRecordKind as K};
+        let tmp = tempfile::tempdir().unwrap();
+        let exec = Executor::with_config(ExecutorConfig::for_test(tmp.path()));
+        let journal = ActionJournal::memory();
+        let sink = northnarrow_agent::detection_store::DetectionSink::for_test(4096, 0);
+        let cow = northnarrow_agent::cow::CowGuard::off_for_test();
+        let dispatcher = Dispatcher::start(
+            exec.clone(),
+            journal.clone(),
+            Followups {
+                sink: Some(sink.clone()),
+                cow: cow.clone(),
+            },
+            None,
+        );
+        let engine = RuleEngine::with_default_rules();
+        let correlation = CorrelationBuffer::with_default_capacity();
+        let posture = PostureMachine::new();
+        let ladder = northnarrow_agent::combat::CombatLadder::new(
+            Box::new(northnarrow_agent::combat::SystemActuator::new(
+                exec.clone(),
+                None,
+                true,
+                journal.clone(),
+            )),
+            Box::new(northnarrow_agent::combat::AuditEvidence::new(None)),
+            Box::new(northnarrow_agent::combat::NoProtectedProcs),
+            northnarrow_agent::combat::LadderConfig::default(),
+        );
+        let expected = northnarrow_agent::boot::deny_selftest::ExpectedDenial::default();
+        let stopping = HostStopping::default();
+        let systemd = SystemdSnapshot::default();
+        let judge = |e: Event| {
+            process_event(
+                &engine,
+                &exec,
+                &correlation,
+                &posture,
+                &ladder,
+                None,
+                Some(&sink),
+                &expected,
+                &stopping,
+                &systemd,
+                &cow,
+                &dispatcher,
+                e,
+            )
+        };
+        // each record a uid of its own: the record budget is per uid
+        let denial = |pid: u32, op: Op, dev: u64| Event::FsProtectDenial {
+            pid,
+            uid: pid,
+            comm: "probe".to_string(),
+            target_dev: dev,
+            target_ino: 7,
+            operation: op,
+            timestamp_ns: 1_000 + u64::from(pid),
+        };
+        let mut pid = 952_000u32;
+        let mut operations = 0;
+        for byte in 0..=u8::MAX {
+            let op = Op::from_wire(byte);
+            if matches!(op, Op::Unknown(_)) {
+                continue;
+            }
+            pid += 1;
+            operations += 1;
+            judge(denial(pid, op, 0));
+        }
+        // the branches a record's own fields choose
+        for (op, dev) in [
+            (
+                Op::BpfHeldLoad,
+                common::wire::bpf_held_dev(common::wire::BPF_HELD_OUTLIVED, 0),
+            ),
+            (
+                Op::BpfHeldUse,
+                common::wire::bpf_held_dev(common::wire::BPF_HELD_SLOT_UNREAD, 0),
+            ),
+            (Op::PtraceRead, common::ptrace_read::VIEW_OPEN),
+        ] {
+            pid += 1;
+            judge(denial(pid, op, dev));
+        }
+        for byte in 0..=u8::MAX {
+            let kind = K::from_wire(byte);
+            if matches!(kind, K::Unknown(_)) {
+                continue;
+            }
+            pid += 1;
+            let outsider = kind == K::OutsiderRefused;
+            judge(Event::WindowRecord {
+                tgid: pid,
+                start_ticks: 77,
+                generation: 9,
+                kind,
+                class: if outsider {
+                    WindowClass::Outsider
+                } else {
+                    WindowClass::NoWindow
+                },
+                operation: outsider.then_some(Op::Unlink),
+                detail: 0,
+                seq: u64::from(pid),
+                cpu: 0,
+                boot_ns: 1,
+            });
+        }
+        dispatcher.stop(Duration::from_secs(10));
+        let records = sink.queued_for_test();
+        let at: Vec<_> = records
+            .iter()
+            .filter(|r| {
+                r.rule_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("NN-L-AT-"))
+            })
+            .collect();
+        assert!(
+            at.len() >= operations,
+            "{} anti-tamper records of {operations} operations",
+            at.len()
+        );
+        for r in &at {
+            let Some((_, form)) = response_form(&r.response) else {
+                panic!(
+                    "{:?} ({:?}): a response of no form nn-admin feedback-report knows: {}",
+                    r.rule_id, r.operation, r.response
+                );
+            };
+            assert_eq!(outcome_of(Some(&r.response)), form);
+            if r.response.starts_with("not refused") {
+                assert_eq!(form, Outcome::Alerted, "{}", r.response);
+            }
+            if r.response.starts_with("denied in kernel") {
+                assert_eq!(form, Outcome::Denied, "{}", r.response);
+            }
+        }
+        let count = |o: Outcome| {
+            at.iter()
+                .filter(|r| outcome_of(Some(&r.response)) == o)
+                .count()
+        };
+        assert!(count(Outcome::Alerted) > 0 && count(Outcome::Denied) > 0);
+        // the review's own case: a fatal signal let through
+        let fatal = at
+            .iter()
+            .find(|r| r.operation.as_deref() == Some("fatal_signal"))
+            .expect("the fatal signal's record");
+        assert_eq!(outcome_of(Some(&fatal.response)), Outcome::Alerted);
+    }
 }

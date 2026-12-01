@@ -35,7 +35,9 @@ path. Options:
 | `--ask-again` | show the invitation again |
 
 Run it with `sudo`: the agent's records are readable by root only. Without
-it the report still works, with fewer numbers.
+it the report still works, with fewer numbers: every value that could not
+be read says `unknown` (never `0` or `(none)`, which mean "read, and
+nothing there").
 
 The command samples NorthNarrow's own processes for about three seconds, to
 measure its CPU and memory use; the agent keeps no history of them yet.
@@ -73,9 +75,9 @@ this table: adding a field fails until this page lists it.
 | `activity[].actor_class` | the kind of program that triggered it: `system_service`, `package_manager`, `shell`, `interpreter`, `container_runtime`, `other` |
 | `activity[].actor` | the program's name, only for a well-known distribution program (from a fixed list, e.g. `dpkg`, `systemd-journald`) in a standard system directory (`/usr/bin`, …); otherwise empty |
 | `activity[].user` | `root` or `non-root` (never which user) |
-| `activity[].would_deny` | how many times the rule would have acted (shadow or detect-only) |
-| `activity[].denied` | how many times NorthNarrow acted (or the kernel refused) |
-| `activity[].alerted` | how many times it only recorded an alert |
+| `activity[].would_deny` | how many times the rule would have acted (shadow, detect-only or audit) |
+| `activity[].denied` | how many times NorthNarrow refused or acted (or tried to: its record says how it went) |
+| `activity[].alerted` | how many times it let the operation through and recorded it, or only recorded an alert |
 | `health.samples` | how many samples of NorthNarrow's processes were taken now |
 | `health.cpu_percent_p50` | their CPU use, median (% of one CPU) |
 | `health.cpu_percent_p99` | their CPU use, 99th percentile |
@@ -87,12 +89,23 @@ this table: adding a field fails until this page lists it.
 | `health.degradations[].runs` | in how many of the agent's runs it was seen |
 | `health.attach_errors[].code` | `deny_hook_missing`, `observe_hook_missing`, `source_on_fallback`, `source_missing` |
 | `health.attach_errors[].count` | how many, at the agent's last start |
-| `health.restarts` | how many times the agent started in the window |
+| `health.restarts` | how many times the agent started in the window (of the days its heartbeat chain still holds) |
 | `health.uptime` | the agent's uptime as a bucket (`1 to 7 days`) |
 | `chains.checked` | whether the signed record chains could be verified (needs root) |
 | `chains.verify_failures[].chain` | a chain with lines that did not verify (`audit`, `detections`, …) |
 | `chains.verify_failures[].count` | how many (a count only) |
 <!-- /fields -->
+
+Each count is read by what the record says was done, never by which part of
+NorthNarrow wrote it: a self-protection record that let an operation through
+(`not refused: …`, such as a signal to a protected process at shutdown) is
+counted in `alerted`, not `denied`.
+
+The detections are read from the newest back to the first day of the
+window. The health numbers come from the agent's heartbeat chain, which
+keeps about a week of beats (20 MiB, a beat of about 1 KiB every 30 s):
+with a longer `--days`, the health part covers the days the chain still
+holds, while the activity covers the whole window.
 
 ## What is never in a report
 
@@ -112,7 +125,9 @@ of them reaches the report.
 
   This report contains NO personal data: no user names, no host names,
   no IP addresses, none of your file paths and no command lines. It holds
-  only numbers about how NorthNarrow itself behaves on this kind of system.
+  only numbers, and words from fixed lists, about how NorthNarrow itself
+  behaves on this kind of system: the kind of system, NorthNarrow's
+  settings, and which well-known system programs set off its rules.
 
   Please read every line below before you send it. Nothing has been sent,
   and nothing will ever be sent automatically: you decide.
@@ -207,24 +222,42 @@ including one that says "nothing fired".
 
 `nn-admin status` shows one friendly line inviting you to send a report: at
 most once a week, only when its output is a terminal (never in a script or
-a pipe), and never with `--json` or with `NO_COLOR` set. To switch it off:
+a pipe), and never with `--json` or with `NO_COLOR` set. The line names the
+command that switches it off; after `sudo nn-admin status`, the usual way,
+that is:
 
 ```
-nn-admin feedback-report --stop-asking
+sudo nn-admin feedback-report --stop-asking
 ```
 
-That writes `feedback_invite = off` to `~/.config/nn-admin/nn-admin.conf`
-(`--ask-again` writes `on`). An administrator can switch it off for every
-user of a host with the same line in `/etc/northnarrow/nn-admin.conf`; a
-user's own file wins. This setting belongs to `nn-admin` alone: the agent
-never reads it and nothing it does changes, so it is not a signed operator
-setting. When the invitation was last shown is kept in
+The setting is the user's who runs the command: with `sudo`, root's. It
+writes `feedback_invite = off` to that user's
+`~/.config/nn-admin/nn-admin.conf` (root's is
+`/root/.config/nn-admin/nn-admin.conf`; `--ask-again` writes `on`), and it
+is that file the next `sudo nn-admin status` reads.
+
+An administrator can switch it off for every user of a host:
+
+```
+sudo mkdir -p /etc/xdg/nn-admin
+echo 'feedback_invite = off' | sudo tee /etc/xdg/nn-admin/nn-admin.conf
+```
+
+A user's own file wins. The file lies outside NorthNarrow's own
+directories on purpose: `/etc/northnarrow` belongs to the agent, whose
+self-protection refuses a new file there (and records the attempt) outside
+a trusted-installer window. This setting belongs to `nn-admin` alone: the
+agent never reads it and nothing it does changes, so it is not a signed
+operator setting. When the invitation was last shown is kept in
 `~/.local/state/nn-admin/feedback-invite`; if that cannot be written, the
 invitation is not shown.
 
 ## Privacy (GDPR)
 
 The report is designed to contain no personal data, so sending one shares
-no personal data with the project. If you paste something personal by
-mistake (in the report or around it), tell us in the same thread or through
-[SECURITY.md](../SECURITY.md)'s private contact and we will delete it.
+no personal data with the project. Posting it on GitHub, in the discussion
+or an issue, links it to your GitHub account, as anything you post there:
+GitHub's privacy statement applies to that. If you paste something personal
+by mistake (in the report or around it), tell us in the same thread or
+through [SECURITY.md](../SECURITY.md)'s private contact and we will delete
+it.

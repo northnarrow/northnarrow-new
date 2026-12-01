@@ -15790,4 +15790,15 @@ no level changed.
   Round 1 found the CPU and memory samples empty (the exe link refused):
   fixed by the unit's cgroup; round 2 sampled the agent ten times (RSS
   103 MiB, CPU p50 0.0 %) and left the guest clean (agent uninstalled,
-  no overlay, no pin).
+  no overlay, no pin). The review's fix round (host only, no new lab
+  round): each detection is counted by the form its response begins with
+  (an anti-tamper record that let the operation through, `not refused: …`,
+  is `alerted`; it was `denied` by its sensor), and an agent test holds
+  every anti-tamper response the agent writes to a form the report knows;
+  a record not read is `unknown`, never `0` or `(none)`; the chains are
+  read from the newest file back to the window's start (a window not
+  reached within the budget is `unknown`); the invitation names `sudo` for
+  root's switch; the host-wide switch moved to
+  `/etc/xdg/nn-admin/nn-admin.conf`, outside the trees self-protection and
+  the file-integrity monitor guard (an agent test); `Built`'s field is
+  private to its constructors' module.

@@ -5062,6 +5062,7 @@ fn feedback_report_cmd<H: AdminHost>(
         files.as_ref(),
         &paths,
         today,
+        days,
         10,
         std::time::Duration::from_millis(300),
     );

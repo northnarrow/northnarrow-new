@@ -33,16 +33,18 @@ const MAX_LINE: usize = 1 << 20;
 /// The most bytes read of one chain, every file together.
 const MAX_CHAIN_BYTES: u64 = 512 << 20;
 
-/// Read the host (`files`, and the chains at `paths`) for a report of
-/// `today` (days since 1970-01-01): `samples` samples of NorthNarrow's
-/// processes, `interval` apart.
+/// Read the host (`files`, and the chains at `paths`) for a report of the
+/// `days` days up to `today` (days since 1970-01-01): `samples` samples of
+/// NorthNarrow's processes, `interval` apart.
 pub fn collect(
     files: &dyn HostFiles,
     paths: &Paths,
     today: i64,
+    days: u32,
     samples: u32,
     interval: Duration,
 ) -> Inputs {
+    let from = super::window_start(today, days);
     let text = |p: &str| files.read_to_string(Path::new(p)).map_err(|e| e.kind());
     Inputs {
         today,
@@ -57,8 +59,8 @@ pub fn collect(
         btf: files
             .exists(Path::new("/sys/kernel/btf/vmlinux"))
             .map_err(|e| e.kind()),
-        detections: chain_lines(&paths.detections),
-        heartbeats: chain_lines(&paths.heartbeat),
+        detections: chain_lines(&paths.detections, from),
+        heartbeats: chain_lines(&paths.heartbeat, from),
         manifest: newest_manifest(&paths.audit_log),
         rule_policy: std::fs::read_to_string(&paths.rule_policy).map_err(|e| e.kind()),
         samples: sample_processes(files, samples, interval),
@@ -93,30 +95,60 @@ pub fn mem_total(meminfo: &str) -> Option<u64> {
     })
 }
 
-/// Every line of the chain whose active file is `active`: its archives
-/// (oldest first), then the active file; a file that cannot be read makes
-/// the chain unread (its numbers unknown, never a part of them).
-pub fn chain_lines(active: &Path) -> Read<Vec<String>> {
-    let mut files = nn_evidence::chainlog::archives_newest_first(active);
-    files.reverse();
-    files.push(active.to_path_buf());
-    let mut budget = MAX_CHAIN_BYTES;
-    let mut out = Vec::new();
+/// The lines of the chain whose active file is `active` that a window
+/// starting on day `from` can hold, oldest first: read from the active file
+/// back through its archives (newest first), up to the first file that
+/// begins before the window (the older ones are all before it). A file that
+/// cannot be read makes the chain unread (its numbers unknown, never a part
+/// of them), and so does a window not reached within [`MAX_CHAIN_BYTES`]:
+/// what would be left out is the window's own start, silently.
+pub fn chain_lines(active: &Path, from: i64) -> Read<Vec<String>> {
+    chain_lines_within(active, from, MAX_CHAIN_BYTES)
+}
+
+/// [`chain_lines`] within `budget` bytes, every file together.
+pub fn chain_lines_within(active: &Path, from: i64, budget: u64) -> Read<Vec<String>> {
+    use std::io::Read as _;
+    let mut files = vec![active.to_path_buf()];
+    files.extend(nn_evidence::chainlog::archives_newest_first(active));
+    let mut left = budget;
+    let mut newest_first: Vec<Vec<String>> = Vec::new();
     for f in files {
-        let text = std::fs::read(&f).map_err(|e| e.kind())?;
+        // never more than the budget in memory: one byte past it is enough
+        // to know it ran out
+        let mut text = Vec::new();
+        std::fs::File::open(&f)
+            .and_then(|file| file.take(left.saturating_add(1)).read_to_end(&mut text))
+            .map_err(|e| e.kind())?;
         let len = text.len() as u64;
-        if len > budget {
+        if len > left {
+            return Err(ErrorKind::FileTooLarge);
+        }
+        left -= len;
+        let lines: Vec<String> = text
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty() && l.len() <= MAX_LINE)
+            .filter_map(|l| std::str::from_utf8(l).ok())
+            .map(str::to_string)
+            .collect();
+        let begins_before = lines
+            .iter()
+            .find_map(|l| line_day(l))
+            .is_some_and(|d| d < from);
+        newest_first.push(lines);
+        if begins_before {
             break;
         }
-        budget -= len;
-        out.extend(
-            text.split(|b| *b == b'\n')
-                .filter(|l| !l.is_empty() && l.len() <= MAX_LINE)
-                .filter_map(|l| std::str::from_utf8(l).ok())
-                .map(str::to_string),
-        );
     }
-    Ok(out)
+    Ok(newest_first.into_iter().rev().flatten().collect())
+}
+
+/// The day of a chain line's `ts`, when it has one.
+fn line_day(line: &str) -> Option<i64> {
+    let v = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    v.get("ts")
+        .and_then(serde_json::Value::as_str)
+        .and_then(super::day_of)
 }
 
 /// The `extra` of the audit chain's newest `capability_manifest` row (the
