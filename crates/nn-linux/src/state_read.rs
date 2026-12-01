@@ -571,6 +571,10 @@ mod tests {
     /// the host refuses one.
     #[test]
     fn a_state_read_is_not_held_by_a_mount_laid_over_its_view() {
+        // lot M16: its namespace child forks in a test process of its own
+        if !crate::fuse_testing::alone() {
+            return;
+        }
         let _ = antitamper_bpf::kernel_roots::init();
         let (Ok(controllers), Ok(release)) = (
             std::fs::read_to_string("/sys/fs/cgroup/cgroup.controllers"),
