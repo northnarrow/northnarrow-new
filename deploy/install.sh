@@ -3666,21 +3666,48 @@ pkg_handover_load() {
 # stop completes a failure changes nothing: the previous agent runs on, the
 # state kept for a retry (`dpkg --configure -a`, `rpm --reinstall`); from
 # the stop on a failure rolls back (txn_on_exit).
+# Lot 2.4c (lab r7): a configure step with no transaction of this boot (the
+# host restarted mid-transaction: dropped above; or a configure run again)
+# while the agent runs: its writes under /etc/northnarrow need the agent's
+# window — with the key, or refused before anything is written.
+pkg_configure_window() {
+    systemctl is-active --quiet northnarrow-agent.service || return 0
+    (( ${NN_WINDOW_INHERITED:-0} )) && return 0
+    if [[ -z $GRANT_KEY ]]; then
+        echo "install.sh: the agent runs and protects its files: this configure step needs its window — nothing changed." >&2
+        echo "install.sh: Run: NN_GRANT_KEY=/path/to/admin.key dpkg --configure -a (rpm: install the package again with the key)" >&2
+        return 1
+    fi
+    NN_REEXEC_OK=1
+    open_trusted_installer_window "$GRANT_KEY" || {
+        echo "install.sh: no window: the package stays unconfigured, the running agent protected — run the configure step again" >&2
+        return 1
+    }
+}
 pkg_handover_stop() {
     local here out outf rc=0 own_ids
     new_ver=$("$BIN_DIR/northnarrow-agent" --version 2>/dev/null </dev/null | head -1) || true
     new_ver=${new_ver:-unknown}
     echo "install.sh: PACKAGE UPGRADE — running: $old_ver → installed by the package: $new_ver"
     if (( ! ${#UNITS_TO_RESTART[@]} )) || ! systemctl is-active --quiet northnarrow-agent.service; then
-        echo "install.sh: the agent the pre-unpack hook kept running is not running now: no handover — the package's units start as a plain start" >&2
         if [[ -e "$(handover_dir)" || -L "$(handover_dir)" ]]; then
             # its set still enforces from the handover directory (a run
-            # killed after the stop): the inodes it protects stay kept
+            # killed after the stop): the inodes it protects stay kept, and
+            # nothing can configure or start in this boot — that set took
+            # no successor beyond the window, and refuses the configure
+            # step's writes with no agent to open one (lab r7). The units
+            # are enabled: the next boot starts the installed agent.
+            echo "install.sh: the agent the pre-unpack hook kept running is not running now, and its set still enforces from $(handover_dir): no agent can start in this boot (no window opens without one)" >&2
             pkg_keep_defer
-        else
-            pkg_keep_drop
-            handover_forget
+            rm -rf -- "$TXN_DIR"
+            rm -f -- "$PKG_HANDOVER_FILE"
+            PKG_HANDOVER=0
+            echo "install.sh: reboot — the units are enabled and the installed agent starts at boot — then run the configure step again with the key: NN_GRANT_KEY=/path/to/admin.key dpkg --configure -a (rpm: install the package again with the key)" >&2
+            return 3
         fi
+        echo "install.sh: the agent the pre-unpack hook kept running is not running now: no handover — the package's units start as a plain start" >&2
+        pkg_keep_drop
+        handover_forget
         rm -rf -- "$TXN_DIR"
         rm -f -- "$PKG_HANDOVER_FILE"
         PKG_HANDOVER=0
@@ -3858,12 +3885,14 @@ if [[ $MODE == configure ]]; then
     pkg_rolled_back_check || exit 1
     pkg_keep_deferred_drop || true
     if pkg_handover_load; then
-        pkg_handover_stop
+        pkg_handover_stop || exit 1
     # The package's pre-unpack hook already stopped the units and dropped
     # the pins; it left the list of units to start again.
     elif [[ -s "$PKG_RESTART_FILE" ]]; then
         mapfile -t UNITS_TO_RESTART < "$PKG_RESTART_FILE"
         UPGRADE=1
+    else
+        pkg_configure_window || exit 1
     fi
 else
 STARTED_FOR_WINDOW=0

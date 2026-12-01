@@ -10425,8 +10425,16 @@ fn a_configure_step_killed_after_the_stop_keeps_the_inodes_until_the_previous_se
         &prelude,
         "pkg_handover_load && pkg_handover_stop; echo \"rc=$? H=$HANDOVER\"",
     );
-    assert!(out.contains("rc=0 H=0"), "{out}{err}");
-    assert!(err.contains("a plain start"), "{err}");
+    // lab r7: nothing can start or configure in this boot (that set took no
+    // successor beyond the window and refuses the configure step's writes):
+    // the step fails, naming the boot and the key, never a plain start
+    assert!(out.contains("rc=3 H=0"), "{out}{err}");
+    assert!(err.contains("no agent can start in this boot"), "{err}");
+    assert!(
+        err.contains("reboot") && err.contains("NN_GRANT_KEY="),
+        "{err}"
+    );
+    assert!(!err.contains("a plain start"), "{err}");
     assert!(out.contains("stay kept until it goes"), "{out}");
     assert_eq!(ino(&keep), admin0, "the protected inode stays kept");
     assert_eq!(ino(&prev), agent0, "the previous agent's inode stays kept");
@@ -10482,6 +10490,37 @@ fn a_configure_step_killed_after_the_stop_keeps_the_inodes_until_the_previous_se
     assert!(!keep.exists() && !deferred.exists());
     assert!(dir.join("bin/nn-admin").exists(), "not one of our links");
     assert!(dir.join("bin/.x.nn-keep").exists(), "a path with `..`");
+}
+
+/// Named test (lot 2.4c, lab r7): a configure step with no transaction of
+/// this boot — the host restarted mid-transaction, the transaction dropped —
+/// while the agent runs writes under its protected files only inside its
+/// window: with the key it opens one, without the key it refuses before
+/// writing anything; with no agent running it needs none.
+#[test]
+fn a_configure_step_after_a_restart_opens_the_window_or_refuses_first() {
+    let dir = pkg_case("pkg-configure-window");
+    let stub = "open_trusted_installer_window() { echo \"OPEN $1\"; }";
+    let (_, out, err) = pkg_run(&dir, stub, "GRANT_KEY=; pkg_configure_window; echo rc=$?");
+    assert!(out.contains("rc=1") && !out.contains("OPEN"), "{out}{err}");
+    assert!(
+        err.contains("needs its window") && err.contains("NN_GRANT_KEY="),
+        "{err}"
+    );
+    let (_, out, err) = pkg_run(&dir, stub, "GRANT_KEY=/k; pkg_configure_window; echo rc=$?");
+    assert!(
+        out.contains("OPEN /k") && out.contains("rc=0"),
+        "{out}{err}"
+    );
+    let (_, out, err) = pkg_run(
+        &dir,
+        stub,
+        "GRANT_KEY=; NN_WINDOW_INHERITED=1; pkg_configure_window; echo rc=$?",
+    );
+    assert!(out.contains("rc=0") && !out.contains("OPEN"), "{out}{err}");
+    fs::write(dir.join("agent-down"), "").unwrap();
+    let (_, out, err) = pkg_run(&dir, stub, "GRANT_KEY=; pkg_configure_window; echo rc=$?");
+    assert!(out.contains("rc=0") && !out.contains("OPEN"), "{out}{err}");
 }
 
 /// Named test (lot 2.4c): a rolled-back package transaction is recorded

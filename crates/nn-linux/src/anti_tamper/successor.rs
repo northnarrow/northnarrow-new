@@ -209,23 +209,13 @@ pub struct Opened {
     pub want: [u8; 32],
 }
 
-/// Open `path`, the staged binary for `role` (no symbolic link followed,
-/// never blocking: a FIFO put there is refused, not waited on), and read
-/// its facts and its inode generation through that descriptor, judged
-/// ([`judge_facts`]) against `installed`'s. Nothing is hashed yet: the
-/// inode is protected first ([`register_in`]).
+/// Open `path`, the binary for `role` where `placement` says it is — the
+/// staged copy, or (lot 2.4c: the package flow) the installed file — no
+/// symbolic link followed, never blocking: a FIFO put there is refused, not
+/// waited on; read its facts and its inode generation through that
+/// descriptor, judged ([`judge_placed`]) against `installed`'s. Nothing is
+/// hashed yet: the inode is protected first ([`register_in`]).
 pub fn open_staged(
-    role: u8,
-    path: &Path,
-    installed: &Path,
-    want: [u8; 32],
-) -> Result<Opened, String> {
-    open_placed(role, path, installed, want, Placement::Staged)
-}
-
-/// [`open_staged`] for a successor where `placement` says (lot 2.4c: the
-/// package flow names the installed files).
-pub fn open_placed(
     role: u8,
     path: &Path,
     installed: &Path,

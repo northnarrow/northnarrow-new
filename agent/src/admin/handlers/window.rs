@@ -322,7 +322,7 @@ pub(in crate::admin) fn dispatch_window_successor(
             let want = successor::manifest_digest(&manifest, name)?;
             // the agent's own image is the one this role must not name
             let running = (role == successor::ROLE_AGENT).then_some(running);
-            out.push(successor::open_placed(
+            out.push(successor::open_staged(
                 role,
                 Path::new(path),
                 &installed,
