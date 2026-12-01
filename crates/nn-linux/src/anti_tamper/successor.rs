@@ -1317,6 +1317,12 @@ mod tests {
     /// lease is taken again).
     #[test]
     fn no_other_writer_is_the_kernel_s_count_of_writable_files() {
+        // in a test process of its own (lot M16's helper): a child another
+        // test forks while the shared writable mapping below exists inherits
+        // it, and the kernel counts the file writable until that child ends
+        if !crate::fuse_testing::alone() {
+            return;
+        }
         use std::os::fd::AsRawFd;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("staged");
