@@ -15969,3 +15969,29 @@ no level changed.
       after both: the agent active after 1 s, 184 pins and 73 of our LSM
       programs, the same 30 s later; the package removed under a tty, the
       guest left clean.
+- Lot M17 (lane M, a flaky test root-caused; no level change, host only,
+  no lab round: no product path changed).
+  `chainlog::tests::a_torn_manifest_tail_is_attested_even_if_the_first_attestation_fails`
+  failed once in CI with "cut after its row". The evidence path was checked
+  first: in every failing run the manifest's torn tail was attested once
+  (the right offset and fingerprint), the log set verified, and the file
+  was exactly the clean rows plus the attesting row. Cause: the test looked
+  for the long fragment's `xxx` in the whole manifest text, where the base64
+  `agent_sig` of a genuine row holds it too (a fresh key and time each run;
+  nine signatures per run, about one run in 350). A diagnostic build failed
+  8 of 3000 times under load, each with `xxx` inside a signature, including
+  runs whose fragment has no `x` at all. Before the fix: 2 of 2000 (16
+  parallel copies), 8 of 3000 (24 copies beside 24 CPU spinners and 4 GB
+  held), 5 of 1500 (8 copies on one CPU). Fix: the test checks the clean
+  rows unchanged, every line after them a genuine signed row, the
+  attestation first, and the closing newline; a fragment byte cannot stand
+  in a genuine row. Three mutants of the cut (no cut, one byte long, one
+  byte short) each fail it. After the fix, under the same three loads: 0 of
+  3000, 0 of 1500 and 0 of 2000 (15 of 6500 before). In the same gates,
+  `anti_tamper::successor::tests::no_other_writer_is_the_kernel_s_count_of_writable_files`
+  failed 3 of 3 full runs (400 of 400 alone): another test's fork or
+  spawn, made while the test's writer or shared mapping was open, held the
+  writable file in the child until its exec or exit, and the read lease saw
+  a writer (shown on the host: a forked child holding a closed writer makes
+  `F_SETLEASE` fail with `EAGAIN` until it exits). It runs alone now
+  (`fuse_testing::alone()`); the gates then passed.

@@ -8061,7 +8061,8 @@ mod tests {
                 log.checkpoint().unwrap();
             }
             let manifest = manifest_path_for(&active);
-            let clean = fs::metadata(&manifest).unwrap().len();
+            let clean_rows = fs::read(&manifest).unwrap();
+            let clean = clean_rows.len() as u64;
             append_raw(&manifest, &fragment);
             if partial {
                 host::inject(Fault::ShortWriteAt { keep: 12 });
@@ -8091,10 +8092,36 @@ mod tests {
                 assert_eq!(attested[0].3, sha256_hex(&fragment));
             }
             verify_log_set::<TestPayload>(&active, &pk).unwrap();
-            let text = fs::read_to_string(&manifest).unwrap();
+            // Cut after its row: the clean rows as they were, then whole
+            // genuine rows only, the attestation first, and the newline
+            // that ends the last. No byte of the fragment can stand in a
+            // genuine row. (The check looked for the long fragment's `xxx`
+            // in the whole text, where a base64 `agent_sig` holds it too,
+            // in about one run in 300 of this test.)
+            let bytes = fs::read(&manifest).unwrap();
+            let (kept, rest) = bytes.split_at(clean.min(bytes.len() as u64) as usize);
             assert!(
-                text.ends_with('\n') && !text.contains("xxx"),
-                "cut after its row"
+                kept == clean_rows,
+                "partial {partial}: the clean rows changed"
+            );
+            let shown = String::from_utf8_lossy(rest);
+            assert!(
+                rest.ends_with(b"\n"),
+                "partial {partial}: cut inside a row: {shown}"
+            );
+            let rows: Vec<&[u8]> = rest[..rest.len() - 1].split(|&b| b == b'\n').collect();
+            for row in &rows {
+                assert!(
+                    manifest_line_is_genuine(row, TestPayload::KIND, &pk),
+                    "partial {partial}: a line past the clean rows is not a row: {shown}"
+                );
+            }
+            assert!(
+                matches!(
+                    serde_json::from_slice::<ManifestLine>(rows[0]).map(|l| l.manifest.event),
+                    Ok(ManifestEvent::TornTailRepaired { .. })
+                ),
+                "partial {partial}: the attestation is not where the fragment was: {shown}"
             );
         }
     }
