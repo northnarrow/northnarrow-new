@@ -81,7 +81,7 @@ NN_HOST_ENV=(REPO_ROOT TARGET_DIR BIN_DIR UNIT_DIR EXPORT_DIR NN_AUDIT_GROUP)
 NN_TEST_ENV=(DROPIN_ROOT ETC_DIR STATE_DIR BPFFS_ROOT RUN_DIR JOURNALD_NS_CONF JOURNALD_NS_RUNTIME UPGRADE_TXN_ROOT
     HEALTH_TIMEOUT ROLLBACK_MARKER PKG_RESTART_FILE HOST_BTF HOST_LSM HOST_SYSTEMD_DIR HOST_OS_RELEASE HOST_BPFFS
     LOGIN_DEFS PROC_ROOT NFT_DIRS ADMIN_SOCKET ADMIN_SOCKET_WAIT BCC_TOOL_GLOBS BPF_TOOL_PATH OWN_IDS_FILE
-    LSM_DRAIN_TIMEOUT ENABLE_LINK_ROOT STAGE_ROOT FINISH_DIR ANSWER_TIMEOUT SELF_SCRIPT)
+    LSM_DRAIN_TIMEOUT ENABLE_LINK_ROOT STAGE_ROOT FINISH_DIR ANSWER_TIMEOUT SELF_SCRIPT HANDOVER_EXIT_WAIT)
 NN_TEST_HARNESS=0
 if [[ $EUID -ne 0 ]]; then
     NN_TEST_HARNESS=1
@@ -777,9 +777,17 @@ units_inactive() {
 # removes them with it). Lot 280a: and the cgroup/sysctl judge's, whose
 # link removed detaches it from the root cgroup. Lot 285: and the module
 # files' write history's (its maps, its observer on file_open).
+# (lot 2.4b: and an upgrade's leftover handover directory, `-handover`:
+# its set's pins go inside this script's window as the tracker's do)
 tracker_pin_dirs() {
     local d
     for d in "$BPFFS_ROOT"-cgroup-join-v* "$BPFFS_ROOT"-sysctl "$BPFFS_ROOT"-module-writes; do
+        [[ -d "$d" ]] && echo "$d"
+    done
+    [[ -d "$BPFFS_ROOT"-handover ]] && echo "$BPFFS_ROOT-handover"
+    # fix round of #662 (F3): the next root an old agent made for an
+    # upgrade, and a root set aside by a start that would not reuse it
+    for d in "$BPFFS_ROOT"-next "$BPFFS_ROOT"-taken-*; do
         [[ -d "$d" ]] && echo "$d"
     done
     return 0

@@ -144,13 +144,33 @@ struct Expected {
     target: u32,
     from_ns: u64,
     until_ns: u64,
+    /// Lot 2.4b: the handover's self-test ([`run_handover`]): its target is
+    /// protected in this start's set only, so its refusal is the proof.
+    proof: bool,
 }
 
 /// The self-tests' own denials, which the event loop takes once each (R11c,
 /// lab PR 264: what [`run`] returns; clones share it; lot 273b: the move
 /// guard's too, [`ExpectedDenial::also`]).
+///
+/// Lot 2.4b: the second field says the handover self-test's refusal
+/// ([`run_handover`]) was taken — from this start's own rings, the only ones
+/// the event loop hands to [`ExpectedDenial::take`] (a predecessor's ring
+/// drained during an upgrade's handover never is): the handover's proof
+/// ([`handover_proof`]). The ordinary self-test's refusal never sets it:
+/// its target, the agent, is protected in the predecessor's set too.
+///
+/// Lot 2.4b (lab round r10): the third field says a handover self-test of
+/// this start armed the process's proof tap
+/// (`nn_linux::anti_tamper::handover::PROOF_TAP`, read at this start's own
+/// denials' ring pump, before the event bus): its refusal counts there
+/// too — under a flood the tamper queue can drop it before the event loop.
 #[derive(Clone, Debug, Default)]
-pub struct ExpectedDenial(Arc<Mutex<Vec<Expected>>>);
+pub struct ExpectedDenial(
+    Arc<Mutex<Vec<Expected>>>,
+    Arc<std::sync::atomic::AtomicBool>,
+    Arc<std::sync::atomic::AtomicBool>,
+);
 
 /// `CLOCK_MONOTONIC` in nanoseconds, the clock of `bpf_ktime_get_ns`.
 fn monotonic_ns() -> u64 {
@@ -165,14 +185,33 @@ fn monotonic_ns() -> u64 {
 
 impl ExpectedDenial {
     fn arm(child: u32, target: u32, from_ns: u64, until_ns: u64) -> Self {
-        Self(Arc::new(Mutex::new(vec![Expected {
+        Self(
+            Arc::new(Mutex::new(vec![Expected {
+                operation: FsProtectOperation::Signal,
+                child,
+                detail: SELFTEST_SIGNAL as u64,
+                target,
+                from_ns,
+                until_ns,
+                proof: false,
+            }])),
+            Arc::default(),
+            Arc::default(),
+        )
+    }
+
+    /// Lot 2.4b: the handover self-test's refusal (its signaller `child`,
+    /// its `target` protected in this start's set only) — the proof.
+    fn arm_handover(&self, child: u32, target: u32, from_ns: u64, until_ns: u64) {
+        self.0.lock().push(Expected {
             operation: FsProtectOperation::Signal,
             child,
             detail: SELFTEST_SIGNAL as u64,
             target,
             from_ns,
             until_ns,
-        }])))
+            proof: true,
+        });
     }
 
     /// Lot 273b: the move guard's self-test denial too (its mover `child`,
@@ -185,6 +224,7 @@ impl ExpectedDenial {
             target,
             from_ns,
             until_ns,
+            proof: false,
         });
     }
 
@@ -193,16 +233,63 @@ impl ExpectedDenial {
     pub fn also(&self, other: &ExpectedDenial) {
         let more = other.0.lock().clone();
         self.0.lock().extend(more);
+        if other.2.load(std::sync::atomic::Ordering::SeqCst) {
+            self.2.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     /// `true` when `event` is the self-test's own denial (consumed: once).
     /// The event loop calls it first, before the posture and the rules.
     pub fn take(&self, event: &Event) -> bool {
-        take_expected_denial(&self.0, event)
+        match take_expected_denial(&self.0, event) {
+            Some(proof) => {
+                if proof {
+                    self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Lot 2.4b: the handover self-test's refusal (its target protected in
+    /// this start's set only) was read from this start's own ring.
+    pub fn handover_refusal_seen(&self) -> bool {
+        self.1.load(std::sync::atomic::Ordering::SeqCst)
+            || (self.2.load(std::sync::atomic::Ordering::SeqCst)
+                && nn_linux::anti_tamper::handover::PROOF_TAP.seen())
     }
 }
 
-fn take_expected_denial(expected: &Mutex<Vec<Expected>>, event: &Event) -> bool {
+/// Lot 2.4b (the hardened handover's requirement 5): the proof that frees
+/// the predecessor's set — made here only (`xtask/tests/held_pins.rs`):
+/// every program of this start attached (`attached`, none `missing`), the
+/// handover self-test's attempt refused (`outcome`, [`run_handover`]) and
+/// that refusal read from this start's own ring (`expected`). Its target is
+/// protected in this start's set only, so the predecessor's set lets the
+/// signal through and only this start's hooks can refuse it — whichever
+/// set's link runs first (lab round r3: the predecessor's refused the
+/// ordinary self-test, whose target is protected in both). A timeout, an
+/// inconclusive or a delivered attempt is no proof (fail-closed: the old
+/// set stays enforcing).
+pub fn handover_proof(
+    attached: usize,
+    missing: &[String],
+    outcome: &SelfTestOutcome,
+    expected: &ExpectedDenial,
+) -> Result<antitamper_bpf::held::Verified, String> {
+    antitamper_bpf::held::Verified::from_selftest(
+        attached,
+        missing,
+        *outcome == SelfTestOutcome::Denied,
+        expected.handover_refusal_seen(),
+    )
+    .map_err(|why| format!("{why} (self-test: {})", outcome.describe()))
+}
+
+/// The expectation `event` meets, removed (`Some(proof)`: whether it was
+/// the handover's).
+fn take_expected_denial(expected: &Mutex<Vec<Expected>>, event: &Event) -> Option<bool> {
     let Event::FsProtectDenial {
         pid,
         operation,
@@ -212,25 +299,23 @@ fn take_expected_denial(expected: &Mutex<Vec<Expected>>, event: &Event) -> bool 
         ..
     } = event
     else {
-        return false;
+        return None;
     };
     let mut slot = expected.lock();
-    let Some(i) = slot.iter().position(|e| {
+    let i = slot.iter().position(|e| {
         *operation == e.operation
             && *pid == e.child
             && *target_dev == e.detail
             && *target_ino == e.target as u64
             && (e.from_ns..=e.until_ns).contains(timestamp_ns)
-    }) else {
-        return false;
-    };
-    slot.remove(i);
+    })?;
+    let e = slot.remove(i);
     info!(
         child = pid,
         operation = %operation,
         "deny self-test: its refused attempt reached the evidence ring (expected, not an attempt)"
     );
-    true
+    Some(e.proof)
 }
 
 /// Run the self-test with `exe` (the agent's own binary, the path
@@ -436,6 +521,160 @@ pub fn run_move(
     (outcome, expected)
 }
 
+/// Lot 2.4b: the handover self-test's signaller flag (hidden from
+/// `--help`): `--handover-self-test <pid>`.
+pub const HANDOVER_FLAG: &str = "--handover-self-test";
+/// Lot 2.4b: the handover self-test's target — not the agent's binary (a
+/// process running it is a new instance the predecessor's set protects in
+/// its first seconds), not a member of any window: a plain `sleep`.
+pub const HANDOVER_TARGETS: [&str; 2] = ["/usr/bin/sleep", "/bin/sleep"];
+
+/// Lot 2.4b: the signaller's side — [`SELFTEST_SIGNAL`] to `pid`, the exit
+/// status [`run_child`]'s.
+pub fn run_handover_child(pid: &str) -> i32 {
+    use nix::errno::Errno;
+    use nix::sys::signal::{Signal, kill};
+    let Ok(pid) = pid.parse::<i32>() else {
+        return EXIT_OTHER;
+    };
+    if pid <= 1 {
+        return EXIT_NO_TARGET;
+    }
+    let Ok(sig) = Signal::try_from(SELFTEST_SIGNAL) else {
+        return EXIT_OTHER;
+    };
+    match kill(nix::unistd::Pid::from_raw(pid), sig) {
+        Ok(()) => EXIT_DELIVERED,
+        Err(Errno::EPERM) => EXIT_DENIED,
+        Err(Errno::ESRCH) => EXIT_NO_TARGET,
+        Err(_) => EXIT_OTHER,
+    }
+}
+
+/// Lot 2.4b (the hardened handover's requirement 5, after lab round r3):
+/// the self-test whose refusal frees the predecessor's set. A target
+/// (`target`, a `sleep`) is protected in THIS start's set only (`roles`:
+/// the pin root's `PROTECTED_PIDS`, this start's), and an unprotected child
+/// of the agent's binary (`exe`, [`HANDOVER_FLAG`]) signals it: the
+/// predecessor's set lets it through (the target is none of its), so a
+/// refusal is this start's hooks' — whichever set's link runs first. The
+/// expectation is armed for the event loop, which reads the refusal from
+/// this start's own ring ([`ExpectedDenial::handover_refusal_seen`]).
+pub fn run_handover(
+    exe: &Path,
+    target: &Path,
+    roles: &dyn MoveRoles,
+) -> (SelfTestOutcome, ExpectedDenial) {
+    let expected = ExpectedDenial::default();
+    let quiet = |c: &mut Command| {
+        c.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+    };
+    let mut target_cmd = Command::new(target);
+    target_cmd.arg(MOVE_TARGET_LIFETIME_SECS.to_string());
+    quiet(&mut target_cmd);
+    let mut helper = match target_cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                SelfTestOutcome::Inconclusive(format!(
+                    "cannot spawn the handover self-test's target {}: {e}",
+                    target.display()
+                )),
+                expected,
+            );
+        }
+    };
+    let target_pid = helper.id();
+    let outcome = match roles.register(target_pid) {
+        Err(e) => SelfTestOutcome::Inconclusive(format!("the target is not protected: {e}")),
+        Ok(()) => {
+            let from_ns = monotonic_ns();
+            let mut signaller = Command::new(exe);
+            signaller.arg(HANDOVER_FLAG).arg(target_pid.to_string());
+            quiet(&mut signaller);
+            match signaller.spawn() {
+                Err(e) => {
+                    SelfTestOutcome::Inconclusive(format!("cannot spawn {HANDOVER_FLAG}: {e}"))
+                }
+                Ok(mut child) => {
+                    let outcome = reap(&mut child, "handover self-test's signaller");
+                    let until_ns = monotonic_ns();
+                    expected.arm_handover(child.id(), target_pid, from_ns, until_ns);
+                    // lot 2.4b (lab round r10): and at this start's own
+                    // denials' ring pump, before the event bus
+                    nn_linux::anti_tamper::handover::PROOF_TAP.arm(
+                        child.id(),
+                        SELFTEST_SIGNAL as u64,
+                        u64::from(target_pid),
+                        from_ns,
+                        until_ns,
+                    );
+                    expected.2.store(true, std::sync::atomic::Ordering::SeqCst);
+                    outcome
+                }
+            }
+        }
+    };
+    let _ = helper.kill();
+    let _ = helper.wait();
+    if let Err(e) = roles.evict(target_pid) {
+        warn!(pid = target_pid, error = %e, "handover self-test: the target's role not evicted");
+    }
+    (outcome, expected)
+}
+
+/// Lot 2.4b: the first of [`HANDOVER_TARGETS`] that is there.
+pub fn handover_target() -> Option<&'static Path> {
+    HANDOVER_TARGETS.iter().map(Path::new).find(|p| p.is_file())
+}
+
+/// Lot 2.4b (lab round r7, alma9 under load): how long the release thread
+/// waits for the handover self-test's refusal before it probes again. A
+/// refusal record is one event: a full tamper queue drops it after 50 ms
+/// (`nn_core::bus::when_full`), a full kernel ring or a spent budget never
+/// writes it — each a moment's state, so a fresh attempt a moment later is
+/// recorded; the proof stays the same (a target protected in this start's
+/// set only, its refusal read from this start's own ring).
+pub const HANDOVER_PROBE_EVERY: Duration = Duration::from_secs(5);
+
+/// Lot 2.4b: the most probes the release thread makes after the start's
+/// own, within its wait.
+pub const HANDOVER_REPROBES: u32 = 4;
+
+/// Lot 2.4b: the outcome the handover's proof judges once `next` was made
+/// after the probes judged `so_far`: refused only when every probe was —
+/// one attempt delivered, or one not measured, is no proof, whichever
+/// refusal was read (fail-closed: the old set stays enforcing).
+pub fn combined_outcome(so_far: &SelfTestOutcome, next: &SelfTestOutcome) -> SelfTestOutcome {
+    match (so_far, next) {
+        (SelfTestOutcome::NotDenied, _) | (_, SelfTestOutcome::NotDenied) => {
+            SelfTestOutcome::NotDenied
+        }
+        (SelfTestOutcome::Inconclusive(why), _) | (_, SelfTestOutcome::Inconclusive(why)) => {
+            SelfTestOutcome::Inconclusive(why.clone())
+        }
+        (SelfTestOutcome::Denied, SelfTestOutcome::Denied) => SelfTestOutcome::Denied,
+    }
+}
+
+/// Lot 2.4b: whether the release thread probes again now — the refusal not
+/// read yet (`seen`), the last probe [`HANDOVER_PROBE_EVERY`] ago or more,
+/// fewer than [`HANDOVER_REPROBES`] made, and every probe so far refused
+/// (`so_far`: one that was not is no proof whatever follows).
+pub fn reprobe_due(
+    seen: bool,
+    since_last: Duration,
+    reprobes: u32,
+    so_far: &SelfTestOutcome,
+) -> bool {
+    !seen
+        && since_last >= HANDOVER_PROBE_EVERY
+        && reprobes < HANDOVER_REPROBES
+        && *so_far == SelfTestOutcome::Denied
+}
+
 /// Lot 273b: the journal line for the move guard's `outcome`, and the
 /// signed detail when it is not [`SelfTestOutcome::Denied`].
 pub fn report_move(outcome: &SelfTestOutcome) -> Option<String> {
@@ -529,6 +768,169 @@ mod tests {
             target_ino: target,
             operation: FsProtectOperation::Signal,
             timestamp_ns: ts,
+        }
+    }
+
+    /// Named test (lot 2.4b, lab round r7 on alma9: a proof lost under
+    /// load rolled the upgrade back): the release thread probes again —
+    /// only while the refusal is unread, every HANDOVER_PROBE_EVERY, at
+    /// most HANDOVER_REPROBES times, and only while every probe so far was
+    /// refused; one probe delivered or not measured makes the outcome no
+    /// proof, whatever refusal is read later.
+    #[test]
+    fn the_handover_probes_again_while_its_refusal_is_unread() {
+        let every = HANDOVER_PROBE_EVERY;
+        let d = SelfTestOutcome::Denied;
+        assert!(reprobe_due(false, every, 0, &d));
+        assert!(reprobe_due(false, every * 3, HANDOVER_REPROBES - 1, &d));
+        assert!(!reprobe_due(true, every, 0, &d), "read: no probe");
+        assert!(
+            !reprobe_due(false, every - Duration::from_millis(1), 0, &d),
+            "too soon"
+        );
+        assert!(!reprobe_due(false, every, HANDOVER_REPROBES, &d), "bounded");
+        assert!(!reprobe_due(false, every, 0, &SelfTestOutcome::NotDenied));
+        assert!(!reprobe_due(
+            false,
+            every,
+            0,
+            &SelfTestOutcome::Inconclusive("x".into())
+        ));
+        // every probe refused: a refusal; any other: none
+        assert_eq!(combined_outcome(&d, &d), d);
+        for other in [
+            SelfTestOutcome::NotDenied,
+            SelfTestOutcome::Inconclusive("spawn".into()),
+        ] {
+            assert_eq!(combined_outcome(&d, &other), other);
+            assert_eq!(combined_outcome(&other, &d), other);
+        }
+        assert_eq!(
+            combined_outcome(
+                &SelfTestOutcome::Inconclusive("a".into()),
+                &SelfTestOutcome::NotDenied
+            ),
+            SelfTestOutcome::NotDenied
+        );
+        // a later probe's refusal read is a proof only with every outcome
+        // refused
+        let expected = ExpectedDenial::default();
+        expected.arm_handover(4242, 100, 1_000, 2_000);
+        expected.arm_handover(4343, 101, 3_000, 4_000);
+        let sig = SELFTEST_SIGNAL as u64;
+        assert!(expected.take(&denial(4343, sig, 101, 3_500)));
+        assert!(handover_proof(30, &[], &combined_outcome(&d, &d), &expected).is_ok());
+        assert!(
+            handover_proof(
+                30,
+                &[],
+                &combined_outcome(&d, &SelfTestOutcome::NotDenied),
+                &expected
+            )
+            .is_err()
+        );
+    }
+
+    /// Named test (lot 2.4b, lab round r10: under a `bpf()` flood the
+    /// tamper queue dropped every probe's refusal before the event loop):
+    /// the refusal read at this start's own denials' ring pump (the
+    /// process's proof tap) is the proof too — for an expectation the
+    /// handover self-test armed there (`tapped`), carried by `also`; never
+    /// for one it did not.
+    #[test]
+    fn a_handover_refusal_read_at_the_ring_pump_is_the_proof() {
+        let sig = SELFTEST_SIGNAL as u64;
+        let tap = &nn_linux::anti_tamper::handover::PROOF_TAP;
+        let expected = ExpectedDenial::default();
+        expected.arm_handover(4545, 77, 1_000, 2_000);
+        tap.open();
+        tap.observe(&denial(4545, sig, 77, 1_500));
+        tap.arm(4545, sig, 77, 1_000, 2_000);
+        assert!(tap.seen());
+        assert!(
+            !expected.handover_refusal_seen(),
+            "an expectation the run did not arm at the tap"
+        );
+        // what `run_handover` does once it armed the tap
+        expected.2.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(expected.handover_refusal_seen());
+        let shared = ExpectedDenial::default();
+        assert!(!shared.handover_refusal_seen());
+        shared.also(&expected);
+        assert!(shared.handover_refusal_seen(), "carried by also");
+        assert!(handover_proof(30, &[], &SelfTestOutcome::Denied, &shared).is_ok());
+        tap.close();
+    }
+
+    /// Named test (lot 2.4b, requirement 5): the handover's proof needs
+    /// the handover self-test's refusal READ from this start's own ring —
+    /// the child's exit status alone is none; an inconclusive or delivered
+    /// attempt (a timeout) is none; a program missing is none.
+    #[test]
+    fn the_handover_proof_needs_the_refusal_read_from_the_own_ring() {
+        let sig = SELFTEST_SIGNAL as u64;
+        let expected = ExpectedDenial::default();
+        expected.arm_handover(4242, 100, 1_000, 2_000);
+        let e = handover_proof(30, &[], &SelfTestOutcome::Denied, &expected).unwrap_err();
+        assert!(e.contains("own ring"), "{e}");
+        // another child's refusal is not the self-test's
+        assert!(!expected.take(&denial(4243, sig, 100, 1_500)));
+        assert!(!expected.handover_refusal_seen());
+        assert!(expected.take(&denial(4242, sig, 100, 1_500)));
+        assert!(expected.handover_refusal_seen());
+        assert_eq!(
+            handover_proof(30, &[], &SelfTestOutcome::Denied, &expected)
+                .unwrap()
+                .programs(),
+            30
+        );
+        let timeout = SelfTestOutcome::Inconclusive("the child did not exit within 5 s".into());
+        let e = handover_proof(30, &[], &timeout, &expected).unwrap_err();
+        assert!(
+            e.contains("not refused") && e.contains("inconclusive"),
+            "{e}"
+        );
+        assert!(handover_proof(30, &[], &SelfTestOutcome::NotDenied, &expected).is_err());
+        assert!(handover_proof(30, &["x".into()], &SelfTestOutcome::Denied, &expected).is_err());
+        // a clone shares what was seen
+        assert!(expected.clone().handover_refusal_seen());
+    }
+
+    /// Named test (lot 2.4b, after lab round r3): a refusal the
+    /// predecessor's set produces never yields `Verified`. Its set protects
+    /// the agent (preregistered for the handover), so it refuses the
+    /// ordinary self-test's signal to the agent — taken, never the proof;
+    /// the handover self-test's target is protected in this start's set
+    /// only, and a signal to anything else (the agent) by its signaller is
+    /// not its refusal.
+    #[test]
+    fn a_refusal_by_the_predecessor_s_set_never_proves_the_handover() {
+        let sig = SELFTEST_SIGNAL as u64;
+        let (agent, ordinary_child, signaller, target): (u32, u32, u32, u32) =
+            (100, 4242, 4343, 200);
+        let expected = ExpectedDenial::arm(ordinary_child, agent, 1_000, 2_000);
+        let handover = ExpectedDenial::default();
+        handover.arm_handover(signaller, target, 3_000, 4_000);
+        expected.also(&handover);
+        // the predecessor's refusal of the ordinary self-test: taken (no
+        // COMBAT), no proof
+        assert!(expected.take(&denial(ordinary_child, sig, agent.into(), 1_500)));
+        assert!(!expected.handover_refusal_seen());
+        assert!(handover_proof(30, &[], &SelfTestOutcome::Denied, &expected).is_err());
+        // the signaller's signal to the agent: not the handover's refusal
+        assert!(!expected.take(&denial(signaller, sig, agent.into(), 3_500)));
+        assert!(!expected.handover_refusal_seen());
+        // out of its span
+        assert!(!expected.take(&denial(signaller, sig, target.into(), 4_500)));
+        assert!(handover_proof(30, &[], &SelfTestOutcome::Denied, &expected).is_err());
+        // this start's refusal of the signal to its own target: the proof
+        assert!(expected.take(&denial(signaller, sig, target.into(), 3_500)));
+        assert!(expected.handover_refusal_seen());
+        assert!(handover_proof(30, &[], &SelfTestOutcome::Denied, &expected).is_ok());
+        // the handover's target is none of the predecessor's: no binary of
+        // ours (a new instance there) and an absolute path
+        for t in HANDOVER_TARGETS {
+            assert!(t.starts_with('/') && t.ends_with("/sleep"), "{t}");
         }
     }
 

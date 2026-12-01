@@ -119,12 +119,41 @@ fn the_agent_and_the_watchdog_never_arm_a_file_s_owner() {
     // self-test's target process, to be refused by this very hook; the pipe
     // is closed at once. Its uses are inside `fn sigio_step` only, which
     // only the child's attempts call (below).
+    // Lot 2.4b (fix round 2 of #662, N1): the second — the staged
+    // successor's writer probe (`successor::no_other_writer`): a read lease
+    // taken and given back at once on the agent's own read-only descriptor,
+    // only to read the kernel's count of the file's writers. Nothing of it
+    // waits on a signal: a break's (set to `SIGURG`, ignored by default) is
+    // refused to the agent by this very hook anyway.
     let child_rel = "crates/nn-linux/src/telemetry_probe/deny.rs";
+    let probe_rel = "crates/nn-linux/src/anti_tamper/successor.rs";
     let mut child_uses = 0;
+    let mut probe_uses = 0;
     let mut found = Vec::new();
     for f in &files {
         let rel = f.strip_prefix(&root).unwrap().display().to_string();
         let c = strip_comments(&fs::read_to_string(f).unwrap());
+        if rel == probe_rel {
+            let start = c
+                .find("pub fn no_other_writer(")
+                .expect("fn no_other_writer");
+            let open = start + c[start..].find('{').unwrap();
+            let end = open + support::matching_brace(&c[open..]);
+            let (a, b) = (
+                c[..start].matches('\n').count() + 1,
+                c[..end].matches('\n').count() + 1,
+            );
+            for name in OWNER_SIGNAL_NAMES {
+                for line in uses_of(&c, name) {
+                    if (a..=b).contains(&line) && (name == "F_SETLEASE" || name == "F_SETSIG") {
+                        probe_uses += 1;
+                    } else {
+                        found.push(format!("{rel}:{line}: {name}"));
+                    }
+                }
+            }
+            continue;
+        }
         let excepted = if rel == child_rel {
             let start = c.find("fn sigio_step(").expect("fn sigio_step");
             let open = start + c[start..].find('{').unwrap();
@@ -150,6 +179,7 @@ fn the_agent_and_the_watchdog_never_arm_a_file_s_owner() {
         child_uses >= 2,
         "the deny self-test's owner step: {child_uses} uses"
     );
+    assert!(probe_uses >= 2, "the writer probe: {probe_uses} uses");
     // the step is the child's: called by its attempts only, which only the
     // child's run calls, which only the probe child's entry point calls
     let d = code(child_rel);
@@ -1037,7 +1067,9 @@ fn task_kill_protects_a_new_instance_guards_the_members_and_records_fatal_signal
     in_order(
         body(&t, "new_instance"),
         &[
-            "Some(k) => crate::bpf_defense::OWN_EXE_INODES.get(&k).copied().unwrap_or(0),",
+            // lot 2.4b: the role through `exe_role` (our binaries, then an
+            // upgrade's staged successors: tested below)
+            "Some(k) => crate::bpf_defense::exe_role(&k, task),",
             "if role == 0 {\n            return false;\n        }",
             "let holder = crate::bpf_defense::ROLE_TGIDS.get(u32::from(role - 1)).copied();",
             "task.add(off!(TASK_STRUCT_START_TIME_OFFSET))",
@@ -1877,4 +1909,405 @@ fn a_held_process_is_resumed_by_the_agent_only_and_the_socket_is_protected() {
         code("crates/nn-linux/src/anti_tamper/mount_guard.rs")
             .contains("\"/run/northnarrow\".to_string(),")
     );
+}
+
+/// Named test (lot 2.4b, the fix round of #662, F2): an upgrade's staged
+/// successor is kept from what would change it after its digest check,
+/// while its entry exists — a write-open and each write (`file_permission`:
+/// a descriptor opened before too), a truncation or another mode or owner,
+/// and a shared mapping of it, refused to every caller, before any family
+/// or window exemption is read; its rename, removal and a new link to it to
+/// every caller outside the trusted-installer window (the installer renames
+/// it into place). The agent writes the entry FIRST (no role), then checks
+/// for a shared mapping made before, then hashes through the same
+/// descriptor, then gives the entry its role; it opens the staged file
+/// without blocking.
+#[test]
+fn a_staged_successor_is_kept_from_every_write_after_its_check() {
+    let ip = code("agent-ebpf/src/inode_protect.rs");
+    let refuses = body(&ip, "successor_refuses");
+    in_order(
+        refuses,
+        &[
+            "if !crate::bpf_defense::successor_holds(key, inode as *const u8) {",
+            "FS_OP_WRITE | FS_OP_SETATTR | FS_OP_IOCTL => true,",
+            "FS_OP_RENAME | FS_OP_UNLINK | FS_OP_LINK => !override_active(),",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&ip, "protected_verdict"),
+        &[
+            "if successor_refuses(operation, &key, target) {\n            return Some((operation, key));\n        }",
+            "let flags = match PROTECTED_INODES.get(&key) {",
+            "if override_active() && !window_kept(&key) {",
+            "crate::task_kill::is_exempt_pid(caller_tgid)",
+        ],
+    )
+    .unwrap();
+    assert!(body(&ip, "protected_link_deny").contains(
+        "if let Some(old_inode) = inode_from_dentry(ctx.arg(0), hook::INODE_LINK) {\n            if deny_if_protected(FS_OP_LINK, old_inode, hook::INODE_LINK) {"
+    ));
+    assert!(
+        body(&ip, "try_protected_write_deny")
+            .contains("protected_verdict(FS_OP_WRITE, inode, hook::FILE_PERMISSION)")
+    );
+    let rm = code("agent-ebpf/src/role_maps.rs");
+    in_order(
+        body(&rm, "nn_shared_map_refused"),
+        &[
+            "if fmode & FMODE_WRITE == 0 {",
+            "if crate::bpf_defense::successor_holds(&key, inode as *const u8) {\n            crate::inode_protect::emit_attempt(FS_OP_SHARED_MAP, key);\n            return 1;\n        }",
+            "if crate::task_kill::is_exempt_pid(tgid) {",
+        ],
+    )
+    .unwrap();
+    let su = code("crates/nn-linux/src/anti_tamper/successor.rs");
+    in_order(
+        body(&su, "register_in"),
+        &[
+            "map.put(&o.successor.key, entry(o, 0))",
+            "let by = shared(&o.successor.key);",
+            "if let Err(why) = writers(&o.file) {",
+            "digest_of(&mut o.file)",
+            "held_to_manifest(what, &o.successor.path, &got, &o.want)",
+            "map.put(&o.successor.key, entry(o, u32::from(o.successor.role)))",
+        ],
+    )
+    .unwrap();
+    assert!(body(&su, "open_staged").contains("libc::O_NONBLOCK"));
+    assert!(
+        body(&su, "stage_opened")
+            .contains("&shared_mappings,\n            &no_other_writer,\n        )?")
+    );
+    let w = code("agent/src/admin/handlers/window.rs");
+    assert!(w.contains("successor::stage_opened(ov.bpffs_root(), req.generation, out)"));
+    // the tree's manifest, opened never blocking too (P3)
+    assert!(
+        body(&w, "installer_manifest")
+            .contains("libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,")
+    );
+    assert!(
+        !su.contains("pub fn stage("),
+        "no registration outside that order"
+    );
+}
+
+/// Named test (lot 2.4b, the fix round's lab: HPR and a refused stop ended
+/// ROLLBACK INCOMPLETE, rc 4, on 6.8 and 5.14). The F2 refusals were keyed
+/// by the inode's number alone: the rollback removed the staged successors
+/// (a window member may), ext4 handed their numbers to its next copies, and
+/// the old set refused the installer the write-open of `nn-admin` and
+/// `northnarrow-scan` — for every caller, members included. Every F2
+/// refusal now asks `successor_holds` (the entry, for the inode generation
+/// it was named with: `SuccessorEntry::holds`); the map is read nowhere
+/// else but the role's own test, which checks the generation too.
+#[test]
+fn the_successor_s_protection_ends_with_its_own_inode() {
+    let bd = code("agent-ebpf/src/bpf_defense.rs");
+    in_order(
+        body(&bd, "successor_holds"),
+        &[
+            "match SUCCESSOR_EXE_INODES.get(k).copied() {",
+            "Some(e) => e.holds(inode_generation(inode)),",
+            "None => false,",
+        ],
+    )
+    .unwrap();
+    assert!(
+        body(&bd, "inode_generation")
+            .contains("rt_armed(crate::btf_offsets::slot::INODE_I_GENERATION_OFFSET)?")
+    );
+    assert!(
+        body(&bd, "exe_role").contains(
+            "e.role_for(task_exe_generation(task), crate::window_tree::slot_generation())"
+        )
+    );
+    // the map, read only there: never by number alone
+    let dir = repo_root().join("agent-ebpf/src");
+    let mut seen = Vec::new();
+    for e in fs::read_dir(&dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.extension().and_then(|x| x.to_str()) != Some("rs") {
+            continue;
+        }
+        let name = p.file_name().unwrap().to_string_lossy().to_string();
+        let src = code(&format!("agent-ebpf/src/{name}"));
+        for (i, _) in src.match_indices("SUCCESSOR_EXE_INODES.get(") {
+            let f = src[..i].rfind("fn ").map(|j| &src[j..]).unwrap_or("");
+            let f = f[3..].split('(').next().unwrap_or("").to_string();
+            seen.push(format!("{name}:{f}"));
+        }
+    }
+    seen.sort();
+    assert_eq!(
+        seen,
+        ["bpf_defense.rs:exe_role", "bpf_defense.rs:successor_holds"],
+        "SUCCESSOR_EXE_INODES read by number alone"
+    );
+    let ip = code("agent-ebpf/src/inode_protect.rs");
+    assert!(body(&ip, "successor_refuses").contains("successor_holds(key, inode as *const u8)"));
+    let rm = code("agent-ebpf/src/role_maps.rs");
+    assert!(
+        body(&rm, "nn_shared_map_refused").contains("successor_holds(&key, inode as *const u8)")
+    );
+}
+
+/// Named test (lot 2.4b, fix round 2 of #662, N1 and N3): while a staged
+/// successor is registered, the content-changing ioctls are refused in the
+/// kernel — the ones naming the changed file inside their argument while
+/// any successor exists (the argument is user memory: never judged by its
+/// content), the others on the successor's own descriptor (`FS_OP_IOCTL`
+/// among its refusals to every caller) — before the chattr family's
+/// filter; and (fix round 3) a start with no pin root it can prove its own
+/// is never refused for it, a set of the handover beside it made to admit
+/// its watchdog. (Fix round 4 named it after what it asserts: the start is
+/// NOT refused.)
+#[test]
+fn the_successor_s_content_ioctls_are_refused_and_an_unproven_root_never_refuses_the_start() {
+    let ip = code("agent-ebpf/src/inode_protect.rs");
+    in_order(
+        body(&ip, "try_file_ioctl"),
+        &[
+            "let class = northnarrow_common::wire::content_ioctl(cmd);",
+            "if class == northnarrow_common::wire::CONTENT_IOCTL_ANY_FILE {\n                crate::bpf_defense::successor_live()",
+            "successor_refuses(FS_OP_IOCTL, &key, inode)",
+            "emit_attempt(FS_OP_IOCTL, key);\n                return -EPERM;",
+            "if cmd != FS_IOC_SETFLAGS && cmd != FS_IOC32_SETFLAGS && cmd != FS_IOC_FSSETXATTR {",
+        ],
+    )
+    .unwrap();
+    assert!(
+        body(&ip, "successor_refuses")
+            .contains("FS_OP_WRITE | FS_OP_SETATTR | FS_OP_IOCTL => true,")
+    );
+    let bd = code("agent-ebpf/src/bpf_defense.rs");
+    assert!(body(&bd, "successor_live").contains("&SUCCESSOR_EXE_INODES as *const"));
+    assert!(body(&bd, "successor_live").contains("visited > 0"));
+    // fix round 3 of #662 (HGB, the coordinator's rule: an agent left
+    // stopped is the worst outcome): an unproven root never refuses the
+    // start — it never adopts the handover's set either (the take's own
+    // test) — and a set of the handover attached beside this start's own is
+    // made to admit the watchdog this set admits, once this set is attached
+    let a = code("agent/src/boot/attach.rs");
+    assert!(
+        !body(&a, "load").contains("\"handover_root\""),
+        "a refused start"
+    );
+    in_order(
+        body(&a, "load"),
+        &[
+            "let (mut handover, leftover) = adopt_handover(refusals);",
+            "northnarrow_agent::anti_tamper::prepare_pin_root()",
+            "boot.done(BootStep::AntiTamper)?;",
+            "if handover.is_some() || leftover.is_some() {",
+            "handover::spawn_handover_family(",
+        ],
+    )
+    .unwrap();
+    assert!(body(&a, "adopt_handover").contains("ho::with_handover_set(&dir, |proof| {"));
+    // the watchdog's side: its witness tried again while a set of the
+    // handover is there (that set refuses its chain until the agent makes
+    // it family), and only then
+    let w = code("watchdog/src/main.rs");
+    assert!(body(&w, "open_witness").contains("match open_noting_patient(cli, own_pid, note) {"));
+    in_order(
+        body(&w, "open_noting_patient"),
+        &[
+            "let mut last = open();",
+            "antitamper_bpf::handover_dir(&cli.bpffs_root).is_some_and(|d| d.is_dir())",
+            "if last.is_ok() || !handover {\n        return last;",
+            "while last.is_err() && std::time::Instant::now() < until {",
+            "last = open();",
+        ],
+    )
+    .unwrap();
+}
+
+/// Named test (lot 2.4b, the fix round of #662, F3): the new agent never
+/// reuses a pin root it did not get from its predecessor. The old agent
+/// makes the next root itself before its stop — exclusively, registered in
+/// its own set — and signs its device and inode, and the boot, in the
+/// manifest; the start pins only into that directory (checked before any
+/// adoption), sets any other aside and makes the name again; no state line
+/// any root could write decides it any more; the installer gives the name
+/// to the next root right after the move.
+#[test]
+fn the_successor_pins_only_into_the_root_its_predecessor_made() {
+    let h = code("crates/nn-linux/src/anti_tamper/handover.rs");
+    in_order(
+        body(&h, "write_for_stop"),
+        &[
+            "pin_rings(root)?;",
+            "let next_root = make_next_root(root)?;",
+            "boot_id: boot_id()?,",
+            "let text = m.signed_with(signer.as_ref())?;",
+        ],
+    )
+    .unwrap();
+    let make = body(&h, "make_next_root");
+    in_order(
+        make,
+        &[
+            "super::filesystem::register_runtime_inodes(",
+            "super::filesystem::PROTECTED_DIR_FLAGS",
+            "make_next_root_with(root, &protect, &release)",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&h, "make_next_root_with"),
+        &[
+            "std::fs::remove_dir(&next)",
+            "let key = make_proven_dir(&next, protect, release)",
+        ],
+    )
+    .unwrap();
+    // fix round 2 of #662 (N2, N3): made, protected, then proven empty on
+    // its own descriptor
+    let proven = body(&h, "make_proven_dir");
+    in_order(
+        proven,
+        &[
+            ".create(path)",
+            "libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW",
+            "protect(key)",
+            "antitamper_bpf::kernel_roots::names_in(&dir, 8)",
+            "if !names.is_empty() {",
+            "release(key);",
+        ],
+    )
+    .unwrap();
+    assert!(!proven.contains("recursive(true)"), "created exclusively");
+    in_order(
+        body(&h, "take_with"),
+        &[
+            "if let Err(why) = this_boot(&manifest) {",
+            "let root_taken = match the_next_root(root, &manifest) {",
+            "Err(why) => match prove_root(root, proof) {",
+            "match adopt(dir, &manifest.pins) {",
+        ],
+    )
+    .unwrap();
+    assert!(body(&h, "take_with").contains("prove_root(root, proof)"));
+    assert!(body(&h, "prove_root").contains("take_back_root(root, proof)"));
+    assert!(
+        body(&h, "take_back_root").contains("make_proven_dir(root, proof.protect, proof.release)")
+    );
+    assert!(
+        !h.contains("fn fresh_root("),
+        "no one-time look at the root"
+    );
+    assert!(
+        !body(&h, "take_with").contains("State::"),
+        "no state line decides it"
+    );
+    assert!(body(&h, "the_next_root").contains("key != m.next_root"));
+    let i = fs::read_to_string(repo_root().join("deploy/install.sh")).unwrap();
+    let mv = &i[i.find("handover_move_root() {").unwrap()..];
+    let mv = &mv[..mv.find("\n}\n").unwrap()];
+    in_order(
+        mv,
+        &[
+            "mv -T -- \"$BPFFS_ROOT\" \"$(handover_dir)\" || return 1",
+            "handover_next_takes_name || return 1",
+        ],
+    )
+    .unwrap();
+    // the fix round's lab (HPR): the next root's rename, tried again with a
+    // planted name set aside, never removed
+    let nt = &i[i.find("handover_next_takes_name() {").unwrap()..];
+    let nt = &nt[..nt.find("\n}\n").unwrap()];
+    in_order(
+        nt,
+        &[
+            "if mv -T -- \"$(handover_next_dir)\" \"$BPFFS_ROOT\" 2>/dev/null; then",
+            "aside=\"${BPFFS_ROOT%/}-planted-",
+            "mv -T -- \"$BPFFS_ROOT\" \"$aside\"",
+        ],
+    )
+    .unwrap();
+    assert!(!nt.contains("rm "), "a planted root is never removed");
+}
+
+/// Named test (lot 2.4b): the role of an executable is our binaries'
+/// (`OWN_EXE_INODES`, frozen at the registration), then an upgrade's
+/// staged successors' (`SUCCESSOR_EXE_INODES`) — in every place the hooks
+/// ask it: the fresh-instance and own-binary tests, `task_kill`'s new
+/// instance. The successors' map is never pinned (a restart loads it
+/// empty) and never frozen (the agent writes it at a member's request).
+/// The hardened design (items 3 and 4): a successor is the role's only for
+/// the inode generation it was registered with, read from an armed offset
+/// map (no compiled guess), and only while the window slot holds the
+/// window it was named in; one per role.
+#[test]
+fn the_role_of_an_executable_is_ours_then_an_upgrades_successor() {
+    let d = code("agent-ebpf/src/bpf_defense.rs");
+    in_order(
+        body(&d, "exe_role"),
+        &[
+            "if let Some(r) = OWN_EXE_INODES.get(k) {\n            return *r;\n        }",
+            "let Some(e) = SUCCESSOR_EXE_INODES.get(k).copied() else {\n            return 0;\n        };",
+            "e.role_for(task_exe_generation(task), crate::window_tree::slot_generation())",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&d, "task_exe_generation"),
+        &[
+            "off!(MM_STRUCT_EXE_FILE_OFFSET)",
+            "off!(FILE_F_INODE_OFFSET)",
+            "inode_generation(inode)",
+        ],
+    )
+    .unwrap();
+    // the fix round's lab (HPR): the generation's read shared with the F2
+    // refusals' test (`successor_holds`)
+    in_order(
+        body(&d, "inode_generation"),
+        &[
+            "crate::btf_offsets::rt_armed(crate::btf_offsets::slot::INODE_I_GENERATION_OFFSET)?",
+            "if inode.is_null() {",
+            "bpf_probe_read_kernel::<u32>(inode.add(off) as *const u32).ok()",
+        ],
+    )
+    .unwrap();
+    let o = code("agent-ebpf/src/btf_offsets.rs");
+    in_order(
+        body(&o, "rt_armed"),
+        &[
+            "Some(v) if *v == BTF_OFFSETS_ABSENT => None,",
+            "None => None,",
+            "_ => None,",
+        ],
+    )
+    .unwrap();
+    // no compiled value of the offset exists to fall back on: `off!` and
+    // `off_opt!` need a constant of the slot's name, and there is none
+    let c = code("common/src/btf_offsets.rs");
+    assert!(!c.contains("pub const INODE_I_GENERATION_OFFSET: usize"));
+    assert!(c.contains("expected: INODE_I_GENERATION_EXPECTED,"));
+    assert!(!d.contains("off!(INODE_I_GENERATION_OFFSET)"));
+    assert!(!d.contains("off_opt!(INODE_I_GENERATION_OFFSET)"));
+    assert_eq!(d.matches("slot::INODE_I_GENERATION_OFFSET").count(), 1);
+    let w = code("agent-ebpf/src/window_tree.rs");
+    assert!(body(&w, "slot_generation").contains("Some(g) => g.generation,"));
+    assert!(d.contains(
+        "pub static SUCCESSOR_EXE_INODES: HashMap<InodeKey, SuccessorEntry> = HashMap::with_max_entries(2, 0);"
+    ));
+    assert!(
+        body(&d, "caller_role")
+            .contains("Some(k) => exe_role(&k, unsafe { bpf_get_current_task() } as *const u8),")
+    );
+    assert!(body(&d, "task_runs_own_binary").contains("Some(k) => exe_role(&k, task) != 0,"));
+    // no other lookup of the frozen map decides a role
+    assert_eq!(d.matches("OWN_EXE_INODES.get(").count(), 1);
+    let t = code("agent-ebpf/src/task_kill.rs");
+    assert!(!t.contains("OWN_EXE_INODES.get("));
+    let u = code("crates/nn-linux/src/anti_tamper/bpf_defense.rs");
+    let frozen = &u[u
+        .find("const FROZEN_AT_REGISTRATION")
+        .expect("the frozen list")..];
+    let frozen = &frozen[..frozen.find(';').unwrap()];
+    assert!(!frozen.contains("SUCCESSOR_EXE_INODES"), "{frozen}");
 }

@@ -2600,6 +2600,187 @@ object the agent cannot prove its own by id (an earlier build's map left in
 a pin directory) is reported, not protected by id; its path stays refused by
 the prefix.
 
+### Lot 2.4b — every LSM program of the set is pinned
+
+Until lot 2.4b "pinned links survive agent restarts" held for the deny
+hooks only. About twenty LSM programs of the set were attached for the
+agent process's life: the FIM observers and the file-open sensor's, the
+exploit guard's three, the exec sensor's `bprm_check_security` program,
+`task_free`'s buffer release, the kernel-read option's `locked_down` guard
+(and the exec policy's, the exec quarantine's and the connect deny's when
+their options are on). A controlled restart, an upgrade or a crash
+detached them until the next start attached its own: in the lab, 30 of a
+lab build's 66 LSM programs (16 in a production build) for 6.7 s on 5.15
+and 10.2 s on 6.8 per controlled restart, and for as long as the agent
+stayed down after a crash.
+
+- **Mechanism.** `antitamper_bpf::attach_set_lsm` attaches each of them
+  (`SET_PINNED_BY_NAME`) as the deny hooks are: this start's program first,
+  then the previous start's pins go, then the new program and link are
+  pinned and held under the program's own name (`prog_<program>`,
+  `link_<program>`; several share a hook with a deny hook, whose pin is
+  named by the hook).
+- **Census.** Some attach after the BPF guard's census (the FIM observers,
+  the exploit guard, the connect deny). A previous start's pin pair of one
+  of them is that start's, not a `foreign_pin`, only when the kernel
+  vouches for it (the fix round of #662, F1): it is in this start's own pin
+  root (never in another `/sys/fs/bpf/northnarrow*` directory, and the
+  `-handover` root only through the signed manifest), its `prog_` pin is an
+  LSM program whose tag is the tag of that program in this start's loaded
+  object, and its `link_` pin is a tracing link of attach type
+  `BPF_LSM_MAC` running that same program (`/proc/self/fdinfo` of each
+  pin). A set-named pin in the root that is not vouched for stays foreign
+  (signed) and is renamed aside (`foreign-<name>`, still pinned): never
+  registered as the agent's, never silently unpinned by the attach or the
+  retirement. Every pin the agent makes registers its program's and its
+  link's ids in `OWN_BPF_IDS` before the pin names them (part 9:
+  `held::pin_registered`, its registrar set by the census), and a vouched
+  previous pair is registered as the agent's until it is replaced.
+- **Retirement.** Once the start attached its set (the FIM observers
+  last), a previous start's pins of a program this start does not run
+  (its option off now, its attach refused) are unlinked: what the operator
+  turned off does not go on running from a pin.
+- **Ratchet and lab.** `xtask/tests/held_pins.rs`
+  `every_lsm_link_of_the_agent_is_pinned` allows an LSM attach outside the
+  set's helpers in a short, reasoned list only; the lab's `pinmap` case
+  checks that every LSM link of a running agent is held by a pin, and its
+  controlled restart that none of our LSM programs is missing at any
+  100 ms sample (with the BPF guard enforcing, from the kernel's own view,
+  `/proc/kallsyms`).
+- **Residual.** A `debug-trigger` build's observing BPF guard (six
+  programs; the lab's and the tests' builds) still lives with the process:
+  its type refusals would otherwise outlive a stopped lab or test agent. A
+  production build's enforcing guard is pinned. The sensors' tracing
+  programs (fentry, kprobes, tracepoints) still live with the process:
+  their events have no reader while the agent is down. (Before part 9 the
+  links of the programs attached after the census were not in
+  `OWN_BPF_IDS`; every pin now registers its ids before it names them.)
+
+### Lot 2.4b — the upgrade's handover: what an upgrade trusts
+
+An `install.sh --upgrade` of a release tree inside its own window keeps the
+running set enforcing until the new agent proves its own
+(`docs/operator/INSTALL_UPGRADE_UNINSTALL.md` §2.1). What each step trusts,
+and what defends it:
+
+- **The successors.** The role is given by the executable's inode; the new
+  binaries have new inodes, and `OWN_EXE_INODES` is frozen at the
+  registration. The running agent registers the two staged binaries in an
+  unfrozen map (`SUCCESSOR_EXE_INODES`, at most 2 entries, written only by
+  the agent) — asked only by the window root's script. The order closes
+  the window between the check and the use (F2): the inode is protected
+  first (an entry with no role: from then on the running set refuses to
+  everyone — root, the window's members and the agent included — a
+  write-open, each write through a descriptor opened before, a truncation,
+  a new mode or owner and a shared writable mapping; and outside the
+  window a rename, a removal or a new link), a process that already maps
+  it shared refuses the registration, and so does any writable descriptor
+  of it (fix round 2, N1: the kernel's count of its files open for
+  writing, read as a read lease — an XFS extent swap or an ext4 move of
+  extents through a descriptor opened before rewrites the file with no
+  `file_permission` and its generation kept), then the file is hashed through the
+  same descriptor against the tree's `MANIFEST.sha256` (root's, not
+  writable by others, **not signed**: the anchor is the window's own tree),
+  and only then the role is given. A mismatch drops the entry. While an
+  entry exists the content-changing ioctls are refused to every caller: on
+  the successor (a clone into it, a range or space operation, a new
+  `i_generation`, the chattr family) and, the ones naming the changed file
+  inside their argument (user memory the kernel reads again after the
+  hook), whatever descriptor they run on (`wire::content_ioctl`). Every one
+  of these refusals asks for the entry of the inode's own generation
+  (`successor_holds`, `SuccessorEntry::holds`; an unread generation is the
+  entry's): the numbers are reused, and the fix round's lab saw the
+  rollback's own copies of `nn-admin` and `northnarrow-scan` take the
+  numbers of the successors it had just removed — and be refused to the
+  installer.
+- **The next root.** The old agent makes its successor's pin root before
+  its stop (`northnarrow-next`, created exclusively, kept by its own set),
+  and its signed manifest names it by device and inode (F3). Fix round 2
+  (N2): made, opened, protected, then found empty on that descriptor —
+  an entry being made when the protection came holds the directory's lock
+  until the listing sees it — or the stop is refused (signed); the new
+  agent trusts what it holds because nothing outside the family could add
+  to it from its protection on. The installer
+  renames it to the canonical name right after moving the old root aside;
+  the new agent pins only into the directory the manifest names. A
+  directory planted at the canonical name is set aside — by the installer
+  between its renames (`northnarrow-planted-<n>`, 3 tries, then the
+  rollback, which gives the name back to the next root so that the
+  restored agent adopts its own set), or by the new agent
+  (`northnarrow-taken-<n>`) — each entry signed as foreign, never reused.
+  The name itself is free for an instant between the two renames (no
+  exchange rename on every supported kernel): a root outside the window
+  that keeps winning that race makes the upgrade roll back (the old set
+  enforcing throughout). A start that does not take the handover (the
+  rollback's give-back lost too) keeps the root only when it is a
+  protected directory of the handover's set (the next root, or one an
+  earlier start made — kept at a restart: no set piles up), else sets it
+  aside and makes the name again, protected in that set and found empty
+  (fix round 2, N3 and N4). Fix round 3: with a verified manifest of this
+  boot a root so proven adopts the predecessor (released on the proof, as
+  with the next root; signed High); an unproven root never refuses the
+  start and never releases the predecessor. What holds for an unproven
+  root (fix round 4, P2-A: the directory the third try found filled had
+  stayed at the name, and the load reused its maps): every directory
+  found at the name is set aside, the last one too, so the load meets an
+  absent name and pins there as a plain start does (signed High,
+  `upgrade_handover_root_unproven`). It is not proven its own: a map
+  another root pins at the name in the seconds of that load can still be
+  reused, and a directory whose rename is refused (a mount on it) is
+  loaded on, said in the finding. A unique root made exclusively and
+  swapped into the name is lot 2.4c's. The proof itself (`ours`,
+  `protect`) reads and writes the `-handover` set's `PROTECTED_INODES`
+  whatever its manifest: that is sound only when the set is ours (only
+  our family writes it); a root that made that directory itself holds
+  both maps, which needs no set of ours guarding the canonical root
+  (before the boot's first start, or after an uninstall, where root wins
+  anyway). While a set of the handover stays attached beside the agent's
+  own — any set at that name, an adopted one or a leftover, whose maps
+  the agent only writes into (nothing is taken from it: the pid comes
+  from the agent's own set) — the watchdog the agent's set admits (the
+  holder of its role slot, the slot read again after its binary check,
+  `(dev, ino)` of `/proc/<pid>/exe`) is made family in it and its
+  role-only inodes are withdrawn: their rule is by that set's own
+  binaries, which a rollback's copies and an upgrade's new binaries are
+  not; the agent's own set keeps each role's rule, so nothing widens while
+  it is attached. The watchdog made family is evicted there once the slot
+  no longer names it or it no longer runs the binary (within 250 ms).
+  Each step is signed (`upgrade_handover_family`: `admitted`, `refused`,
+  `evicted`; the ones before the audit log opens kept and signed then).
+- **The manifest.** Signed with the agent key, it names the window's
+  generation, the boot id (another boot's is none), the next root and every
+  pin of the set by kind and id; the new agent adopts only the pins it
+  names, and drains only the rings it names.
+- **The installer's word (F4).** The new agent's state
+  (`/run/northnarrow/handover.state`, a directory any root can write) is
+  signed with the agent key and names the window and the boot; the script
+  reads it only through `nn-admin handover-state`. Anything else is
+  `unknown`, and `unknown` removes nothing and commits nothing. A forged
+  `alone` once made the script remove the old set before the new one was
+  attached.
+- **The proof.** The old set goes only on a `held::Verified`, which only
+  `handover_proof` (the deny self-test) makes: every program of the new
+  set attached and its self-test's signal refused and read from the new
+  set's own ring. `Verified` has private fields and no `Default` or
+  `Clone`; its maker `from_selftest` is named nowhere in the product code
+  but there (`xtask/tests/held_pins.rs`, a lexed check: an alias or a
+  function pointer names it too).
+- **The old set's records.** Drained from its pinned rings and signed as
+  the predecessor's: the first 256 of each ring one by one, the rest
+  coalesced in one signed summary per (actor, object, hook), bounded per
+  ring (64 keys, then 64 hooks, then one count): a flood in one ring (a
+  foreign `bpftool` listing, in the lab) takes no other ring's budget.
+- **Residual.** The tree's `MANIFEST.sha256` is not signed with a release
+  key: a root member of the window could present its own tree. The proof
+  tests the signal hook; another hook of the new set attached but inert is
+  not probed (the attach report counts it). A root outside the window can
+  delete or rewrite the state file: the script then waits and rolls back
+  with the old set kept (no gap) — or, the old set already released and
+  the new agent running, goes on.
+  The first start after a boot has no predecessor: a canonical root
+  planted before it is not told from an earlier start's. A package upgrade
+  (`apt`, `dnf`) still stops the agent before the unpack (the gap).
+
 ## Lot 304 — the known system programs: told by their loader, never by their name
 
 **Goal.** A systemd host loads two BPF programs at boot, before the agent

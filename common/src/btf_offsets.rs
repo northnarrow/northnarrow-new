@@ -2115,6 +2115,16 @@ pub const REVALIDATE: &[OffsetSpec] = &[
         alt_paths: &[],
         optional: true,
     },
+    // Lot 2.4b: the inode's generation, which an upgrade's staged
+    // successor is registered with (an inode number reused is another file).
+    OffsetSpec {
+        name: "INODE_I_GENERATION_OFFSET",
+        struct_name: "inode",
+        field_path: &["i_generation"],
+        expected: INODE_I_GENERATION_EXPECTED,
+        alt_paths: &[],
+        optional: true,
+    },
 ];
 
 /// Structs defined by a kernel module rather than vmlinux, and the module
@@ -2331,16 +2341,17 @@ pub mod slot {
     // two.
     pub const TASK_STRUCT_PTRACE_OFFSET: u32 = 168;
     pub const TASK_STRUCT_SECCOMP_MODE_OFFSET: u32 = 169;
-    // enum slots 170–171 (`ITER_UBUF_VALUE_SLOT`, `ITER_IOVEC_VALUE_SLOT`)
-    pub const TP_SCHED_EXEC_FILENAME_OFFSET: u32 = 172;
-    pub const TP_SYS_ENTER_EXECVE_FILENAME_OFFSET: u32 = 173;
-    pub const TP_SYS_ENTER_OPENAT_FILENAME_OFFSET: u32 = 174;
-    pub const TP_SYS_ENTER_OPENAT_FLAGS_OFFSET: u32 = 175;
-    pub const TP_IOURING_SUBMIT_OPCODE_OFFSET: u32 = 176;
-    pub const TP_IOURING_SUBMIT_SQ_THREAD_OFFSET: u32 = 177;
-    pub const TP_IOURING_CREATE_FD_OFFSET: u32 = 178;
-    pub const TP_IOURING_CREATE_SQ_ENTRIES_OFFSET: u32 = 179;
-    pub const TP_IOURING_CREATE_FLAGS_OFFSET: u32 = 180;
+    pub const INODE_I_GENERATION_OFFSET: u32 = 170;
+    // enum slots 171–172 (`ITER_UBUF_VALUE_SLOT`, `ITER_IOVEC_VALUE_SLOT`)
+    pub const TP_SCHED_EXEC_FILENAME_OFFSET: u32 = 173;
+    pub const TP_SYS_ENTER_EXECVE_FILENAME_OFFSET: u32 = 174;
+    pub const TP_SYS_ENTER_OPENAT_FILENAME_OFFSET: u32 = 175;
+    pub const TP_SYS_ENTER_OPENAT_FLAGS_OFFSET: u32 = 176;
+    pub const TP_IOURING_SUBMIT_OPCODE_OFFSET: u32 = 177;
+    pub const TP_IOURING_SUBMIT_SQ_THREAD_OFFSET: u32 = 178;
+    pub const TP_IOURING_CREATE_FD_OFFSET: u32 = 179;
+    pub const TP_IOURING_CREATE_SQ_ENTRIES_OFFSET: u32 = 180;
+    pub const TP_IOURING_CREATE_FLAGS_OFFSET: u32 = 181;
     // Lot 322: `sys_enter_execve.envp` and `sys_enter_execveat.envp` (lab
     // PR 226, slots 140–141) are no longer read: the environment is read
     // from the exec's own registers (`PT_REGS_R10_OFFSET`).
@@ -2518,6 +2529,7 @@ pub const SLOT_TABLE: &[(&str, u32)] = &[
     ("VM_AREA_STRUCT_VM_FLAGS_OFFSET", 167),
     ("TASK_STRUCT_PTRACE_OFFSET", 168),
     ("TASK_STRUCT_SECCOMP_MODE_OFFSET", 169),
+    ("INODE_I_GENERATION_OFFSET", 170),
 ];
 
 /// BPF self-defence (Tappa 10.8): `struct bpf_map`, `struct bpf_prog` and
@@ -2571,6 +2583,19 @@ pub const INODE_I_SIZE_OFFSET: usize = 96;
 /// up to 6.10, `i_ctime_nsec` a `u32` from 6.11).
 pub const INODE_I_CTIME_SEC_OFFSET: usize = 136;
 pub const INODE_I_CTIME_NSEC_OFFSET: usize = 144;
+/// Lot 2.4b: `inode.i_generation`, the number a file system gives each
+/// inode it hands out (ext4, xfs, btrfs: `FS_IOC_GETVERSION`): an upgrade's
+/// staged successor is the role's only for its own generation, so an inode
+/// number freed and handed out again is another file. Optional, and read
+/// only from an armed map (`rt_armed`: no compiled fallback, a guessed
+/// offset would read another field) — hence no `INODE_I_GENERATION_OFFSET`
+/// constant: `off!` cannot name it (`xtask/tests/self_defense.rs`). This
+/// value only tells a drift in the boot's report: the 6.8 build kernel's.
+/// Measured in the lab from each kernel's BTF: 6.8 (Ubuntu 24.04) 592,
+/// 5.15 (Ubuntu 22.04) 592, 6.18 (WSL2) 124 (moved by the packing of
+/// `struct inode` in 6.12); resolved at boot on every kernel, the
+/// successor refused where it is not (`anti_tamper::successor`).
+pub const INODE_I_GENERATION_EXPECTED: usize = 592;
 /// `task_struct.signal` and `signal_struct.tty` (lab PR 226, EXPERIMENTAL
 /// exec policy): the caller's controlling terminal. Compiled values:
 /// `signal` three pointers after `files` on 6.8 (`files`, `io_uring`,
@@ -2878,24 +2903,24 @@ pub const TRACEPOINT_FIELDS: &[TracepointFieldSpec] = &[
 
 /// Tracepoint-field slots follow the enum slots.
 pub const TRACEPOINT_SLOT_TABLE: &[(&str, u32)] = &[
-    ("TP_SCHED_EXEC_FILENAME_OFFSET", 172),
-    ("TP_SYS_ENTER_EXECVE_FILENAME_OFFSET", 173),
-    ("TP_SYS_ENTER_OPENAT_FILENAME_OFFSET", 174),
-    ("TP_SYS_ENTER_OPENAT_FLAGS_OFFSET", 175),
-    ("TP_IOURING_SUBMIT_OPCODE_OFFSET", 176),
-    ("TP_IOURING_SUBMIT_SQ_THREAD_OFFSET", 177),
-    ("TP_IOURING_CREATE_FD_OFFSET", 178),
-    ("TP_IOURING_CREATE_SQ_ENTRIES_OFFSET", 179),
-    ("TP_IOURING_CREATE_FLAGS_OFFSET", 180),
+    ("TP_SCHED_EXEC_FILENAME_OFFSET", 173),
+    ("TP_SYS_ENTER_EXECVE_FILENAME_OFFSET", 174),
+    ("TP_SYS_ENTER_OPENAT_FILENAME_OFFSET", 175),
+    ("TP_SYS_ENTER_OPENAT_FLAGS_OFFSET", 176),
+    ("TP_IOURING_SUBMIT_OPCODE_OFFSET", 177),
+    ("TP_IOURING_SUBMIT_SQ_THREAD_OFFSET", 178),
+    ("TP_IOURING_CREATE_FD_OFFSET", 179),
+    ("TP_IOURING_CREATE_SQ_ENTRIES_OFFSET", 180),
+    ("TP_IOURING_CREATE_FLAGS_OFFSET", 181),
 ];
 
 /// Enum-value slots follow the offset slots.
-pub const ENUM_SLOT_TABLE: &[(&str, u32)] = &[("ITER_UBUF_VALUE", 170), ("ITER_IOVEC_VALUE", 171)];
+pub const ENUM_SLOT_TABLE: &[(&str, u32)] = &[("ITER_UBUF_VALUE", 171), ("ITER_IOVEC_VALUE", 172)];
 
 /// Slot of [`ITER_UBUF_VALUE`] in the `BTF_OFFSETS` map.
-pub const ITER_UBUF_VALUE_SLOT: u32 = 170;
+pub const ITER_UBUF_VALUE_SLOT: u32 = 171;
 /// Slot of [`ITER_IOVEC_VALUE`] in the `BTF_OFFSETS` map.
-pub const ITER_IOVEC_VALUE_SLOT: u32 = 171;
+pub const ITER_IOVEC_VALUE_SLOT: u32 = 172;
 
 // ───────────────────────────────────────
 //  LSM hook prototypes (lab PR 164).
@@ -2965,20 +2990,20 @@ pub const HOOK_ARGS: &[HookArgSpec] = &[
 
 /// Hook-argument slots follow the tracepoint slots.
 pub const HOOK_ARG_SLOT_TABLE: &[(&str, u32)] = &[
-    ("INODE_SETATTR_DENTRY_ARG", 181),
-    ("INODE_SETXATTR_DENTRY_ARG", 182),
-    ("INODE_REMOVEXATTR_DENTRY_ARG", 183),
+    ("INODE_SETATTR_DENTRY_ARG", 182),
+    ("INODE_SETXATTR_DENTRY_ARG", 183),
+    ("INODE_REMOVEXATTR_DENTRY_ARG", 184),
 ];
 
 /// Slot of the position of `inode_setattr`'s dentry: 0 up to 6.8, 1 from
 /// 6.9.
-pub const INODE_SETATTR_DENTRY_ARG_SLOT: u32 = 181;
+pub const INODE_SETATTR_DENTRY_ARG_SLOT: u32 = 182;
 /// Slot of the position of `inode_setxattr`'s dentry: 0 on 5.7 to 5.11,
 /// 1 from 5.12. The attribute name follows it.
-pub const INODE_SETXATTR_DENTRY_ARG_SLOT: u32 = 182;
+pub const INODE_SETXATTR_DENTRY_ARG_SLOT: u32 = 183;
 /// Slot of the position of `inode_removexattr`'s dentry (as
 /// `inode_setxattr`).
-pub const INODE_REMOVEXATTR_DENTRY_ARG_SLOT: u32 = 183;
+pub const INODE_REMOVEXATTR_DENTRY_ARG_SLOT: u32 = 184;
 
 /// Upper bound on a resolved position: every hook the agent attaches has
 /// at most six arguments. The eBPF reader bounds the slot value by it.
@@ -3229,13 +3254,14 @@ mod tests {
     /// more (`mount.mnt_mounts`, `.mnt_child`, slots 152–153); lot 324
     /// one (`pt_regs.di`, slot 159); lot 2.1 one (`inode.i_rdev`, slot
     /// 160); lot 2.2 seven (161–167); lot 2.3a two (`task_struct.ptrace`,
-    /// `.seccomp.mode`, 168–169).
+    /// `.seccomp.mode`, 168–169); lot 2.4b one (`inode.i_generation`,
+    /// slot 170).
     #[test]
     fn revalidate_table_is_complete() {
         assert_eq!(
             REVALIDATE.len(),
-            169,
-            "REVALIDATE must cover all 169 offsets"
+            170,
+            "REVALIDATE must cover all 170 offsets"
         );
         // lot 2.1: an optional entry of vmlinux's `struct inode`, after the
         // inode number it follows by its `i_nlink` union
@@ -3357,7 +3383,7 @@ mod tests {
             assert_eq!(spec.name, *name, "slot table out of order at {i}");
             assert_eq!(*slot, i as u32 + 1);
         }
-        assert_eq!(BTF_OFFSETS_SLOTS, 184);
+        assert_eq!(BTF_OFFSETS_SLOTS, 185);
         assert_eq!(ENUM_SLOT_TABLE[0].1, ITER_UBUF_VALUE_SLOT);
         assert_eq!(ENUM_SLOT_TABLE[0].0, ENUM_VALUES[0].name);
         assert_eq!(ENUM_SLOT_TABLE[1].1, ITER_IOVEC_VALUE_SLOT);
@@ -3453,9 +3479,9 @@ mod tests {
         // #567 four more (148–151), its re-check 2 two more (152–153)
         // lot 370 two more (154–155), lot 374 three more (156–158), lot
         // 324 one more (159)
-        assert_eq!(slot::TP_SCHED_EXEC_FILENAME_OFFSET, 172);
-        assert_eq!(slot::TP_SYS_ENTER_OPENAT_FLAGS_OFFSET, 175);
-        assert_eq!(slot::TP_IOURING_CREATE_FLAGS_OFFSET, 180);
+        assert_eq!(slot::TP_SCHED_EXEC_FILENAME_OFFSET, 173);
+        assert_eq!(slot::TP_SYS_ENTER_OPENAT_FLAGS_OFFSET, 176);
+        assert_eq!(slot::TP_IOURING_CREATE_FLAGS_OFFSET, 181);
         assert_eq!(TP_SCHED_EXEC_FILENAME_OFFSET, 8);
     }
 
@@ -3478,14 +3504,14 @@ mod tests {
         }
         // lot 357: nine offset slots before them, the review of #567 four
         // more, its re-check 2 two more (lot 324: one more)
-        assert_eq!(INODE_SETATTR_DENTRY_ARG_SLOT, 181);
-        assert_eq!(INODE_SETXATTR_DENTRY_ARG_SLOT, 182);
-        assert_eq!(INODE_REMOVEXATTR_DENTRY_ARG_SLOT, 183);
-        assert_eq!(HOOK_ARG_SLOT_TABLE[0], ("INODE_SETATTR_DENTRY_ARG", 181));
-        assert_eq!(HOOK_ARG_SLOT_TABLE[1], ("INODE_SETXATTR_DENTRY_ARG", 182));
+        assert_eq!(INODE_SETATTR_DENTRY_ARG_SLOT, 182);
+        assert_eq!(INODE_SETXATTR_DENTRY_ARG_SLOT, 183);
+        assert_eq!(INODE_REMOVEXATTR_DENTRY_ARG_SLOT, 184);
+        assert_eq!(HOOK_ARG_SLOT_TABLE[0], ("INODE_SETATTR_DENTRY_ARG", 182));
+        assert_eq!(HOOK_ARG_SLOT_TABLE[1], ("INODE_SETXATTR_DENTRY_ARG", 183));
         assert_eq!(
             HOOK_ARG_SLOT_TABLE[2],
-            ("INODE_REMOVEXATTR_DENTRY_ARG", 183)
+            ("INODE_REMOVEXATTR_DENTRY_ARG", 184)
         );
         // a position and the argument after it stay below the bound
         assert!(HOOK_ARGS.iter().all(|h| h.compiled + 1 < HOOK_ARG_MAX));

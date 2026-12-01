@@ -31,7 +31,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Context, Result, anyhow};
 use aya::Ebpf;
-use aya::programs::Lsm;
 use common::wire::execpol::{counter, mode};
 use parking_lot::Mutex;
 use tracing::{info, warn};
@@ -213,31 +212,17 @@ fn attach_commit(ebpf: &mut Ebpf) -> Result<()> {
 fn attach_env_lsm(ebpf: &mut Ebpf) -> Result<()> {
     let btf = antitamper_bpf::kernel_roots::vmlinux_btf()
         .context("loading vmlinux BTF for the environment check")?;
-    let prog: &mut Lsm = ebpf
-        .program_mut(ENV_PROGRAM)
-        .ok_or_else(|| anyhow!("program {ENV_PROGRAM} missing from the eBPF object"))?
-        .try_into()
-        .with_context(|| format!("program {ENV_PROGRAM} is not LSM"))?;
-    prog.load("bprm_check_security", &btf)
-        .with_context(|| format!("verifier rejected `{ENV_PROGRAM}`"))?;
-    prog.attach()
-        .with_context(|| format!("attaching `{ENV_PROGRAM}`"))?;
-    Ok(())
+    // lot 2.4b: pinned by name in the start's pin root
+    antitamper_bpf::attach_set_lsm(ebpf, ENV_PROGRAM, "bprm_check_security", &btf)
+        .with_context(|| format!("attaching `{ENV_PROGRAM}`"))
 }
 
 fn attach_map_lsm(ebpf: &mut Ebpf) -> Result<()> {
     let btf = antitamper_bpf::kernel_roots::vmlinux_btf()
         .context("loading vmlinux BTF for the mapping check")?;
-    let prog: &mut Lsm = ebpf
-        .program_mut(MAP_PROGRAM)
-        .ok_or_else(|| anyhow!("program {MAP_PROGRAM} missing from the eBPF object"))?
-        .try_into()
-        .with_context(|| format!("program {MAP_PROGRAM} is not LSM"))?;
-    prog.load("mmap_file", &btf)
-        .with_context(|| format!("verifier rejected `{MAP_PROGRAM}`"))?;
-    prog.attach()
-        .with_context(|| format!("attaching `{MAP_PROGRAM}`"))?;
-    Ok(())
+    // lot 2.4b: pinned by name in the start's pin root
+    antitamper_bpf::attach_set_lsm(ebpf, MAP_PROGRAM, "mmap_file", &btf)
+        .with_context(|| format!("attaching `{MAP_PROGRAM}`"))
 }
 
 /// From the multiplexer, once the exec sensor's mode is known and the exec

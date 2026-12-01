@@ -1738,6 +1738,24 @@ pub struct WindowLeaseRequest {
     pub action: LeaseAction,
 }
 
+/// Lot 2.4b — an upgrade's successors, named by the window's root (our
+/// installer: `install.sh --upgrade`) just before it asks the controlled
+/// stop: `agent` and `watchdog` are the absolute paths of the new role
+/// binaries it staged beside the installed ones. The agent opens each,
+/// hashes it through that descriptor against the tree's `MANIFEST.sha256`
+/// and registers that descriptor's inode, so the deny hooks it leaves
+/// pinned through the upgrade take the new binaries for the roles'
+/// successors (the handover). Authenticated as [`WindowControlRequest`],
+/// and only from the window's root's own request line. Replied to with
+/// [`AdminMessage::WindowReply`]; an agent that does not know it (an older
+/// release) leaves the upgrade to drop the hooks first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowSuccessorRequest {
+    pub generation: u64,
+    pub agent: String,
+    pub watchdog: String,
+}
+
 /// Lot 2.3b: the longest [`WindowReply::detail`] the agent sends.
 pub const MAX_WINDOW_DETAIL: usize = 4096;
 
@@ -2289,6 +2307,9 @@ pub enum AdminMessage {
     /// Lot 2.3b — the reply to a tree grant, a controlled stop or restart,
     /// and a lease.
     WindowReply(WindowReply),
+    /// Lot 2.4b — the window's root names an upgrade's staged successors
+    /// (the handover). Replied to with [`AdminMessage::WindowReply`].
+    WindowSuccessorRequest(WindowSuccessorRequest),
 
     // ── debug-only, LAST (external audit ASK-016, lab PR 170) ─────
     // A `cfg` variant shifts the postcard discriminant of every variant
@@ -2710,7 +2731,14 @@ mod tests {
         });
         assert_eq!(first(&lease), 63, "WindowLeaseRequest");
         let reply = AdminMessage::WindowReply(WindowReply::new(AdminResult::Success, 1, ""));
-        assert_eq!(first(&reply), 64, "the last production variant");
+        assert_eq!(first(&reply), 64, "WindowReply");
+        // Lot 2.4b: the successors' request, appended after the reply
+        let successor = AdminMessage::WindowSuccessorRequest(WindowSuccessorRequest {
+            generation: 1,
+            agent: String::new(),
+            watchdog: String::new(),
+        });
+        assert_eq!(first(&successor), 65, "the last production variant");
         assert_eq!(
             first(&AdminMessage::StatusResponse(StatusResponse::public(
                 PostureKind::Observing,
@@ -2724,12 +2752,14 @@ mod tests {
         );
         #[cfg(feature = "debug-trigger")]
         {
-            // lot 2.3b: after the window's three appended variants
+            // lot 2.3b: after the window's three appended variants; lot
+            // 2.4b: and after the successors' request (65) — the debug
+            // variants stay LAST, so the production ones never move
             assert_eq!(
                 first(&AdminMessage::DebugForcePosture(DebugForcePosture::Combat)),
-                65
+                66
             );
-            assert_eq!(first(&AdminMessage::DebugForcePostureAck), 66);
+            assert_eq!(first(&AdminMessage::DebugForcePostureAck), 67);
         }
     }
 
@@ -3132,7 +3162,8 @@ mod tests {
                 | AdminMessage::TrustedInstallerTreeGrantRequest(_)
                 | AdminMessage::WindowControlRequest(_)
                 | AdminMessage::WindowLeaseRequest(_)
-                | AdminMessage::WindowReply(_) => {}
+                | AdminMessage::WindowReply(_)
+                | AdminMessage::WindowSuccessorRequest(_) => {}
             }
         }
     }
@@ -4642,6 +4673,13 @@ mod tests {
                 action,
             }));
         }
+        roundtrip(AdminMessage::WindowSuccessorRequest(
+            WindowSuccessorRequest {
+                generation: 7,
+                agent: "/usr/local/bin/.northnarrow-agent.nn-new".to_string(),
+                watchdog: "/usr/local/bin/.northnarrow-watchdog.nn-new".to_string(),
+            },
+        ));
         roundtrip(AdminMessage::WindowReply(WindowReply::new(
             AdminResult::ActionFailed,
             3,
