@@ -144,9 +144,10 @@ the watchdog stays as it was — waits for its admin socket (30 s), opens
 the window, stops it again and goes on; the units end as they were (not
 restarted; the audit chain carries that agent's `agent_boot` and
 `agent_stop`). Without a key nothing is started or changed and the script
-names the two ways out: `--grant-key`, or `systemctl disable
-northnarrow-agent northnarrow-watchdog`, reboot (bpffs does not survive
-it), re-run, enable the units again. Before, `--grant-key` was ignored
+names the two ways out: `--grant-key`, or one boot with both units masked
+on the kernel command line (§4, "The exit with the hooks pinned"),
+the script run again in that boot (`install.sh` with `--no-enable`: the
+units stay enabled), then a normal reboot. Before, `--grant-key` was ignored
 in this state and the run ended in `PROTECTED`. An agent that does not
 start, a refused grant (the agent then keeps running: its stop needs the
 window) or a socket that does not come up is an explicit failure.
@@ -372,14 +373,23 @@ at `auth.crit`) and leaves `rollback.sh` in the transaction directory: the
 copies and the functions that restore them. Then:
 
 ```sh
-sudo systemctl disable northnarrow-agent northnarrow-watchdog
-sudo reboot                                      # bpffs does not survive it
+# boot once with both units masked: at the boot menu, add to the kernel
+# command line
+#   systemd.mask=northnarrow-agent.service systemd.mask=northnarrow-watchdog.service
 sudo bash /var/lib/northnarrow-upgrade/<time>-<pid>/rollback.sh
+sudo reboot                                      # a normal boot: the masks end
 ```
 
-It refuses while a unit runs or the pin root exists, then restores the
-previous files, enables the units that were enabled, starts the ones that
-ran (the previous agent signs `upgrade_rolled_back`) and runs the health
+`systemctl disable` is no way out there: since lot 2.3a the units'
+enablement links are protected while the hooks are pinned, with both units
+stopped too (lot 2.4c corrected the scripts' messages, which named it).
+In the masked boot neither unit starts, so no hook is pinned (bpffs does
+not survive a reboot). `rollback.sh` refuses while a unit runs or the pin
+root exists, then restores the previous files and enables the units that
+were enabled; in that masked boot it stops there (the previous version
+starts at the normal reboot). In a boot where the units are not masked it
+also starts the ones that ran (the previous agent signs
+`upgrade_rolled_back`) and runs the health
 check. When the new agent was refused for its install manifest (exit 78),
 "Recovering from a refused boot" in §5.1 opens its window without a reboot:
 start it once with the override, then re-run `install.sh --upgrade` from the
@@ -832,12 +842,20 @@ their exact names, nothing else in those directories.
 answered within 10 s (`ANSWER_TIMEOUT`), or, with stale protected pins, an
 installed agent that does not come up for the window. No window can open,
 and its hooks refuse the stop until the next boot (bpffs does not survive
-one). The script disables both units (their enablement links are not
-protected), copies itself to `/var/lib/northnarrow-uninstall/`, installs and
-enables `northnarrow-uninstall.service` — a one-shot ordered before the
-agent's unit that runs that copy with the same options and `--at-boot`,
-then removes itself — and exits **3**: reboot to finish. No key is needed on
-that path; nothing else is removed before the reboot. An agent that
+one). The script tries to disable both units, then copies itself to
+`/var/lib/northnarrow-uninstall/`, installs and enables
+`northnarrow-uninstall.service` — a one-shot ordered before the agent's
+unit that runs that copy with the same options and `--at-boot`, then
+removes itself — and exits **3**: reboot to finish. No key is needed on
+that path; nothing else is removed before the reboot. **With the hooks
+pinned the disable is refused** (lot 2.4c corrected this line, which said
+the enablement links were not protected: since lot 2.3a they are, with
+the agent stopped too): the script then stops (exit 1) with the exit that
+works today — one boot with both units masked on the kernel command line
+(`systemd.mask=northnarrow-agent.service
+systemd.mask=northnarrow-watchdog.service`, from the boot menu, that boot
+only), in which no hook is pinned and the script, run again, removes
+everything with no key. An agent that
 answers keeps the rule above: without the window, nothing is disabled.
 
 The lab verifies `uninstall.sh --purge --yes` leaves no binary, unit, pin,
@@ -1663,13 +1681,16 @@ no trusted-installer window can be opened (only a running agent opens one),
 so `uninstall.sh --grant-key` cannot stop the units or drop the pins. The
 pins do not survive a reboot:
 
-1. `sudo systemctl disable northnarrow-agent northnarrow-watchdog` (they
-   would start again at boot).
-2. Archive (step 0) — before the reboot, for the fallback chains.
-3. Reboot.
-4. `sudo ./deploy/uninstall.sh --purge` (no pins and both units inactive:
+1. Archive (step 0) — before the reboot, for the fallback chains.
+2. Reboot once with both units masked: at the boot menu, add
+   `systemd.mask=northnarrow-agent.service
+   systemd.mask=northnarrow-watchdog.service` to the kernel command line
+   (that boot only). `systemctl disable` does not work here: the units'
+   enablement links are protected while the hooks are pinned.
+3. `sudo ./deploy/uninstall.sh --purge` (no pins and both units inactive:
    no window is needed, and none is asked for).
-5. Install again (A.3); the units are enabled by the install.
+4. Reboot normally, then install again (A.3); the units are enabled by
+   the install.
 
 To keep the administrators' keys either way, copy `admin.pub` aside before
 the purge and put it back in a new `/etc/northnarrow` (0755, the file
@@ -1707,6 +1728,26 @@ supported.
   a hook argument it reads at a fixed position has moved
   (`KERNEL_COMPATIBILITY.md`, "Kernels from 6.9"). Verified on Debian 13
   (6.12) on 2026-10-16 (lab PR 164).
+- **The exit with the hooks pinned** (no agent answers, no key, or a
+  rollback the scripts could not finish). The deny hooks outlive their
+  agent on purpose, and since lot 2.3a they protect the units' enablement
+  links too, with both units stopped: `systemctl disable` is refused,
+  root's included. The exit that works today is one
+  boot with both units masked on the kernel command line — at the boot
+  menu add
+
+  ```
+  systemd.mask=northnarrow-agent.service systemd.mask=northnarrow-watchdog.service
+  ```
+
+  for that boot only. Neither unit starts, so no hook is pinned (bpffs does
+  not survive a reboot); run what the script named (`uninstall.sh`, the
+  upgrade's `rollback.sh`, `install.sh --no-enable`), then reboot normally:
+  the masks end with that boot. It needs the console or the boot menu,
+  which is the point: a remote root cannot take it. `install.sh`,
+  `uninstall.sh` and `rollback.sh` print this exit (lot 2.4c; they named
+  `systemctl disable` before). A way out that needs no boot menu, for a
+  host whose agent and watchdog are both gone for long, is planned.
 
 ## 5. Release artefacts and how to verify them
 

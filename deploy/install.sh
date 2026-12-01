@@ -1509,21 +1509,25 @@ txn_take_down_new() {
     ! nn_unit_has_procs northnarrow-agent && ! nn_unit_has_procs northnarrow-watchdog
 }
 # A pending rollback: this file's functions and the transaction's values in
-# $TXN_DIR/rollback.sh, to run once nothing protects the files any more —
-# both units disabled and the host rebooted (bpffs does not survive it).
+# $TXN_DIR/rollback.sh, to run once nothing protects the files any more: in
+# a boot with both units masked on the kernel command line (lot 2.4c:
+# `systemctl disable` is refused while the hooks are pinned, lot 2.3a).
 txn_write_resume() {   # <stage> <reason>
     local f="$TXN_DIR/rollback.sh"
     printf '%s\n' ${UNITS_TO_RESTART[@]+"${UNITS_TO_RESTART[@]}"} > "$TXN_DIR/units"
     {
         echo '#!/usr/bin/env bash'
         echo "# install.sh, $(date -u +%Y-%m-%dT%H:%M:%SZ): the upgrade $old_ver -> $new_ver failed ($1)"
-        echo "# and its rollback could not finish. Once neither NorthNarrow unit runs and $BPFFS_ROOT is gone:"
-        echo "#   systemctl disable northnarrow-agent northnarrow-watchdog; reboot; sudo bash $f"
-        echo "# It restores the previous files, enables and starts the previous units and checks them."
+        echo "# and its rollback could not finish. Boot once with both units masked (kernel command line:"
+        echo "#   systemd.mask=northnarrow-agent.service systemd.mask=northnarrow-watchdog.service), then"
+        echo "#   sudo bash $f; then reboot normally."
+        echo "# It restores the previous files and enables the previous units; in a boot where they are not"
+        echo "# masked it also starts them and checks them."
         echo 'set -uo pipefail'
         declare -p TXN_DIR BIN_DIR UNIT_DIR ETC_DIR RUN_DIR STATE_DIR BPFFS_ROOT ADMIN_SOCKET ROLLBACK_MARKER HEALTH_TIMEOUT NN_TS_RE NN_SELF
         declare -f txn_restore json_str write_rollback_marker unit_main_pid own_events agent_deny_hooks \
-            watchdog_registered health_once upgrade_health_check nn_rollback_resume
+            watchdog_registered health_once upgrade_health_check nn_rollback_resume nn_units_masked_at_boot \
+            masked_boot_help
         printf 'nn_rollback_resume %q %q %q %q\n' "$1" "$2" "$new_ver" "$old_ver"
     } > "$f" && chmod 0700 "$f"
 }
@@ -1534,15 +1538,17 @@ nn_rollback_resume() {   # (rollback.sh) <stage> <reason> <failed version> <rest
         echo "rollback.sh: must run as root" >&2
         return 1
     fi
+    local NN_SELF=rollback.sh
     for u in northnarrow-agent northnarrow-watchdog; do
         if systemctl is-active --quiet "$u.service"; then
-            echo "rollback.sh: $u is running and its hooks protect the files: systemctl disable" >&2
-            echo "rollback.sh: northnarrow-agent northnarrow-watchdog, reboot, then run this again" >&2
+            echo "rollback.sh: $u is running and its hooks protect the files:" >&2
+            masked_boot_help "run this again" >&2
             return 1
         fi
     done
     if [[ -d "$BPFFS_ROOT" ]]; then
-        echo "rollback.sh: $BPFFS_ROOT is still there (pinned hooks): disable both units, reboot, run this again" >&2
+        echo "rollback.sh: $BPFFS_ROOT is still there (pinned hooks):" >&2
+        masked_boot_help "run this again" >&2
         return 1
     fi
     if ! txn_restore; then
@@ -1551,9 +1557,20 @@ nn_rollback_resume() {   # (rollback.sh) <stage> <reason> <failed version> <rest
     fi
     systemctl daemon-reload
     while IFS= read -r u; do
-        if [[ -n "$u" ]]; then systemctl enable "$u"; fi
+        if [[ -n "$u" ]]; then
+            systemctl enable "$u" || echo "rollback.sh: WARNING: systemctl enable $u failed (masked in this boot: its enablement links were never removed)" >&2
+        fi
     done < "$TXN_DIR/enabled"
     mapfile -t units < "$TXN_DIR/units"
+    if (( ${#units[@]} )) && nn_units_masked_at_boot; then
+        # the marker lives in the run directory, which the reboot empties:
+        # the system log keeps this rollback instead (not signed)
+        logger -p auth.warning -t northnarrow-install -- "rollback.sh: $3 rolled back to $4 ($1: $2) in a boot that masks the units; they start at the next boot" 2>/dev/null || true
+        echo "rollback.sh: the previous files ($4) are back; this boot masks the units: reboot normally —"
+        echo "rollback.sh: the previous version starts at boot (${units[*]}); then remove $TXN_DIR"
+        echo "rollback.sh: (this rollback is in the system log, not signed: its marker would not survive the reboot)"
+        return 0
+    fi
     if (( ${#units[@]} )); then
         write_rollback_marker "$1" "$2" "$3" "$4" "$(basename "$TXN_DIR")" || echo "rollback.sh: WARNING: $ROLLBACK_MARKER not written" >&2
         for u in northnarrow-agent northnarrow-watchdog; do
@@ -1570,6 +1587,14 @@ nn_rollback_resume() {   # (rollback.sh) <stage> <reason> <failed version> <rest
     fi
     echo "rollback.sh: rolled back to $4${units[*]:+ (${units[*]} healthy)}; remove $TXN_DIR"
 }
+# Lot 2.4c: this boot masks our units on the kernel command line (the
+# exit `masked_boot_help` names): they cannot start in it.
+nn_units_masked_at_boot() {
+    local cmdline=/proc/cmdline
+    # test knob: honoured only off root, never on a real host
+    [[ $EUID == 0 ]] || cmdline=${NN_CMDLINE_FILE:-$cmdline}
+    grep -Eq '(^| )systemd\.mask=northnarrow-(agent|watchdog)(\.service)?( |$)' "$cmdline" 2>/dev/null
+}
 txn_stuck() {   # <stage> <reason> <why>
     local st
     txn_write_resume "$1" "$2"
@@ -1578,11 +1603,9 @@ txn_stuck() {   # <stage> <reason> <why>
     echo "install.sh: ROLLBACK INCOMPLETE — $3." >&2
     echo "install.sh: the upgrade $old_ver -> $new_ver failed ($1: $2), and the previous files are not all" >&2
     echo "install.sh: back ($st): this host may be without a working NorthNarrow agent. To finish:" >&2
-    echo "install.sh:   systemctl disable northnarrow-agent northnarrow-watchdog; reboot (bpffs does not survive it);" >&2
-    echo "install.sh:   sudo bash $TXN_DIR/rollback.sh — it restores the previous files from $TXN_DIR," >&2
-    echo "install.sh:   enables and starts the previous units and checks them" >&2
+    masked_boot_help "run: sudo bash $TXN_DIR/rollback.sh (it restores the previous files from $TXN_DIR and enables the previous units)" >&2
     echo "install.sh: (docs/operator/INSTALL_UPGRADE_UNINSTALL.md §2)." >&2
-    logger -p auth.crit -t northnarrow-install -- "upgrade rollback incomplete ($3): disable both units, reboot, run $TXN_DIR/rollback.sh" 2>/dev/null || true
+    logger -p auth.crit -t northnarrow-install -- "upgrade rollback incomplete ($3): boot once with systemd.mask=northnarrow-agent.service systemd.mask=northnarrow-watchdog.service, run $TXN_DIR/rollback.sh, reboot" 2>/dev/null || true
     exit 4
 }
 txn_rollback() {   # <exit status of the failure>
@@ -3328,6 +3351,19 @@ handover_commit() {
     for r in "${HANDOVER_ROLES[@]}"; do rm -f -- "$(handover_prev_of "$BIN_DIR/$r")"; done
 }
 # <<< upgrade_handover
+# >>> masked_boot (the same text in install.sh and uninstall.sh; xtask/tests/install_scripts.rs keeps them equal)
+# Lot 2.4c (the exit that works today): the units' enablement links are
+# protected while the hooks are pinned (lot 2.3a), with both units stopped
+# too, so `systemctl disable` is refused. A boot with both units masked on
+# the kernel command line starts neither: no hook is pinned in that boot,
+# and the masks end with it.
+masked_boot_help() {   # <what to do in that boot>
+    echo "$NN_SELF:     boot ONCE with both units masked: add to the kernel command line (the boot menu)"
+    echo "$NN_SELF:       systemd.mask=northnarrow-agent.service systemd.mask=northnarrow-watchdog.service"
+    echo "$NN_SELF:     — that boot only: neither unit starts and no hook is pinned —, $1,"
+    echo "$NN_SELF:     then reboot normally. (\`systemctl disable\` is refused while the hooks are pinned.)"
+}
+# <<< masked_boot
 # >>> stale_pin_root (the same text in install.sh and uninstall.sh; xtask/tests/install_scripts.rs keeps them equal)
 # External audit DEP-020 (NN-AUD-440): both units inactive and the pin root
 # of an agent that is gone still there. Its deny hooks outlive it on purpose,
@@ -3344,8 +3380,8 @@ stale_pin_root_help() {
     echo "$NN_SELF: opens only through a running agent. Either:"
     echo "$NN_SELF:   - re-run with --grant-key <admin key carrying the trusted-installer role>: the installed"
     echo "$NN_SELF:     agent is started for the window, then stopped again; or"
-    echo "$NN_SELF:   - systemctl disable northnarrow-agent northnarrow-watchdog, reboot (bpffs does not survive"
-    echo "$NN_SELF:     a reboot), re-run, then enable the units again."
+    echo "$NN_SELF:   - with no key:"
+    masked_boot_help "re-run this script (install.sh with --no-enable: the units stay enabled)"
 }
 start_agent_for_window() {
     local i

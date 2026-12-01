@@ -779,7 +779,10 @@ fn install_starts_the_agent_for_the_window_on_stale_pins() {
 }
 
 /// Without a key nothing is started and nothing changes; the refusal
-/// names both ways out.
+/// names both ways out. Lot 2.4c (S3): the second way out is the one that
+/// works with the hooks pinned — a boot with both units masked on the
+/// kernel command line —, never `systemctl disable`, which those hooks
+/// refuse since lot 2.3a (the enablement links are protected).
 #[test]
 fn install_on_stale_pins_without_a_key_names_the_ways_out() {
     let host = Host::new("install-stale-nokey", &[], true, true);
@@ -789,10 +792,148 @@ fn install_on_stale_pins_without_a_key_names_the_ways_out() {
     assert!(host.pins_left());
     for hint in [
         "--grant-key",
-        "reboot",
-        "systemctl disable northnarrow-agent northnarrow-watchdog",
+        "reboot normally",
+        "systemd.mask=northnarrow-agent.service systemd.mask=northnarrow-watchdog.service",
+        "--no-enable",
     ] {
         assert!(r.stderr.contains(hint), "{hint}: {r:#?}");
+    }
+    assert!(
+        !r.stderr.contains("systemctl disable northnarrow-agent"),
+        "{r:#?}"
+    );
+}
+
+/// Named test (lot 2.4c, S3): no message of our scripts names `systemctl
+/// disable` of our units as the operator's way out — since lot 2.3a the
+/// pinned hooks refuse it (the enablement links are protected, with both
+/// units stopped too). Each points at the exit that works: the masked boot
+/// (`masked_boot_help`, one text in both scripts' shared block). The
+/// guide says the same.
+#[test]
+fn no_script_names_systemctl_disable_as_the_way_out_with_the_hooks_pinned() {
+    for rel in [
+        "deploy/install.sh",
+        "deploy/uninstall.sh",
+        "deploy/release/pkg/preinst.sh",
+        "deploy/release/pkg/postinst.sh",
+        "deploy/release/pkg/prerm.sh",
+        "deploy/release/pkg/postrm.sh",
+        "deploy/release/pkg/posttrans.sh",
+    ] {
+        for (n, line) in read(rel).lines().enumerate() {
+            let l = line.trim_start();
+            let said = l.starts_with("echo ") || l.starts_with("logger ") || l.starts_with("printf ");
+            assert!(
+                !(said && l.contains("systemctl disable northnarrow")),
+                "{rel}:{}: {line}",
+                n + 1
+            );
+            assert!(
+                !(said && l.contains("disable both units, reboot")),
+                "{rel}:{}: {line}",
+                n + 1
+            );
+        }
+    }
+    let shared = block("deploy/install.sh", "masked_boot");
+    assert_eq!(shared, block("deploy/uninstall.sh", "masked_boot"));
+    assert!(shared.contains("masked_boot_help() {"), "{shared}");
+    assert!(
+        shared.contains("systemd.mask=northnarrow-agent.service systemd.mask=northnarrow-watchdog.service"),
+        "{shared}"
+    );
+    // every place that names the exit calls the one text
+    let install = read("deploy/install.sh");
+    for f in ["stale_pin_root_help() {", "nn_rollback_resume() {", "txn_stuck() {"] {
+        let body = &install[install.find(f).unwrap_or_else(|| panic!("{f}"))..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("masked_boot_help "), "{f}: {body}");
+    }
+    let resume = section("deploy/install.sh", "txn_write_resume() {", "\n}\n");
+    assert!(resume.contains("masked_boot_help"), "{resume}");
+    assert!(resume.contains("nn_units_masked_at_boot"), "{resume}");
+    let uninstall = read("deploy/uninstall.sh");
+    assert!(
+        uninstall.contains("section 3.10, branch B: archive first, then\" >&2\n        masked_boot_help "),
+        "uninstall.sh: the protected-pins refusal names the masked boot"
+    );
+    let guide = read("docs/operator/INSTALL_UPGRADE_UNINSTALL.md");
+    assert!(
+        !guide.contains("sudo systemctl disable northnarrow-agent northnarrow-watchdog"),
+        "the guide still gives `systemctl disable` as a step"
+    );
+    assert!(
+        !guide.contains("enablement links are not\nprotected"),
+        "the guide still says the enablement links are not protected"
+    );
+    assert!(guide.contains("The exit with the hooks pinned"));
+}
+
+/// Named test (lot 2.4c, S3): `rollback.sh` run in the boot the exit names
+/// (both units masked on the kernel command line, where neither can start)
+/// restores the previous files and the enablement, writes the rollback
+/// marker, starts nothing and says to reboot normally; in a boot that does
+/// not mask them it starts them and checks them, as before.
+#[test]
+fn rollback_sh_in_the_masked_boot_restores_and_leaves_the_start_to_the_next_boot() {
+    for (case, cmdline, masked) in [
+        ("stuck-masked", "BOOT_IMAGE=/vmlinuz ro systemd.mask=northnarrow-agent.service systemd.mask=northnarrow-watchdog.service quiet\n", true),
+        ("stuck-masked-short", "ro systemd.mask=northnarrow-agent systemd.mask=northnarrow-watchdog\n", true),
+        ("stuck-unmasked", "BOOT_IMAGE=/vmlinuz ro systemd.mask=other.service quiet\n", false),
+        ("stuck-near", "ro systemd.mask=northnarrow-agent.services\n", false),
+    ] {
+        let lab = Lab::new(case);
+        lab.install_old();
+        let before = lab.snapshot();
+        lab.binaries(
+            "new",
+            Build {
+                agent_fail: "start-pinned",
+                ..NEW
+            },
+        );
+        let r = lab.upgrade();
+        assert_eq!(r.status, 4, "{case}: {r:#?}");
+        assert!(r.stderr.contains("systemd.mask=northnarrow-agent.service"), "{case}: {r:#?}");
+        assert!(!r.stderr.contains("systemctl disable northnarrow"), "{case}: {r:#?}");
+        let script = lab.txn_entries()[0].join("rollback.sh");
+        let text = fs::read_to_string(&script).unwrap();
+        assert!(text.contains("# systemd.mask=") || text.contains("#   systemd.mask="), "{text}");
+        // the masked boot: bpffs and every process gone
+        fs::remove_dir_all(lab.root.join("pins")).unwrap();
+        for u in ["northnarrow-agent", "northnarrow-watchdog"] {
+            fs::write(lab.root.join(format!("state.{u}")), "inactive\n").unwrap();
+            fs::write(lab.root.join("cg").join(u).join("cgroup.procs"), "").unwrap();
+        }
+        let cmdline_file = lab.case.join("cmdline");
+        fs::write(&cmdline_file, cmdline).unwrap();
+        let mut cmd = Command::new("bash");
+        cmd.arg("-c").arg(text.replace("[[ $EUID != 0 ]]", "false"));
+        lab.env(&mut cmd);
+        cmd.env("NN_CMDLINE_FILE", &cmdline_file);
+        let r2 = lab.finish(cmd);
+        assert_eq!(r2.status, 0, "{case}: {r2:#?}");
+        let diff = snapshot_diff(&before, &lab.snapshot());
+        assert!(diff.is_empty(), "{case}: {diff:#?}");
+        assert_eq!(lab.audit_rows("upgrade_rolled_back").len(), usize::from(!masked), "{case}");
+        if masked {
+            assert!(r2.stdout.contains("reboot normally"), "{case}: {r2:#?}");
+            assert!(
+                lab.logged().contains("rollback.sh: northnarrow-agent 0.0.2 rolled back to northnarrow-agent 0.0.1"),
+                "{case}: {}",
+                lab.logged()
+            );
+            assert!(started(&r2, "northnarrow-agent").is_empty(), "{case}: {r2:#?}");
+            assert!(started(&r2, "northnarrow-watchdog").is_empty(), "{case}: {r2:#?}");
+        } else {
+            assert_eq!(
+                started(&r2, "northnarrow-agent"),
+                ["northnarrow-agent 0.0.1"],
+                "{case}: {r2:#?}"
+            );
+            assert!(r2.stdout.contains("rolled back to northnarrow-agent 0.0.1"), "{case}: {r2:#?}");
+        }
     }
 }
 
