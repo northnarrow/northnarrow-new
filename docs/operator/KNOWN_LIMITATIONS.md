@@ -101,6 +101,31 @@ how.
   the release tarball, inside a maintenance window for the package path.
   *Evidence:* lot 2.4b lab rounds; `the_upgrade_runs_the_handover_s_steps_in_order`,
   `an_upgrade_names_its_successors_before_the_stop_or_takes_the_purge_path`.
+- **A package upgrade interrupted after the agent's stop.** The package's
+  configure step stops the old agent, then starts the new one beside the
+  old set (lot 2.4c). If that step ends between the two in the same boot,
+  the old set stays attached and enforcing (in
+  `/sys/fs/bpf/northnarrow-handover`) but **no agent runs until the next
+  boot**: no detection, no response, nothing restarts it, and the key
+  cannot help in that boot (no agent starts without a window, no window
+  opens without an agent; the configure step run again says so and
+  fails). Root cannot end the step from outside its window (`kill -9`,
+  its scope's `cgroup.kill` and SysRq are refused); under apt or
+  `dpkg -i`, another package's scriptlet in the same dpkg run can, being
+  inside the window's tree. A power loss at any stage is not this case:
+  the agent starts at the next boot by itself. Either way the package
+  stays unconfigured (the `.rpm` recorded in both versions) until the
+  configure step runs again with the key after the boot. The watchdog
+  restarting the agent on its own needs its stand-down semantics first:
+  the next lot.
+  *For you:* after a failed or interrupted package upgrade, check
+  `systemctl is-active northnarrow-agent`; if it is inactive, reboot,
+  then `NN_GRANT_KEY=… dpkg --configure -a` (rpm: `rpm -U --replacepkgs
+  --oldpackage` of the newer package, with the key) — §6 of the guide.
+  *Evidence:* lot 2.4c lab rounds (Ubuntu 24.04, AlmaLinux 9: a kill
+  from another package's scriptlet after the stop, the power lost at four
+  stages); `a_configure_step_killed_after_the_stop_keeps_the_inodes_until_the_previous_set_goes`,
+  `an_rpm_reinstall_after_a_power_loss_still_runs_our_hooks`.
 - **A host with a library preload list.** When `/etc/ld.so.preload` names
   a library that exists (a command logger, another vendor's agent), every
   program on the host loads it, and the agent and the watchdog refuse to

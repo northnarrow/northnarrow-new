@@ -35,6 +35,15 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   dropped and the configure step goes on as a plain one. Published
   versions up to v0.1.1-alpha keep one gap on their first package upgrade
   (KNOWN_LIMITATIONS).
+- Lot 2.4c: a package upgrade interrupted. A configure step ended after the
+  agent's stop no longer tries a plain start that cannot happen in that
+  boot: it says to reboot, then run it again with the key, and keeps the
+  original inodes the previous set protects until that set is gone. A
+  configure step with no transaction while the agent runs opens the
+  agent's window with the key, or refuses before writing anything. The
+  `.rpm` hooks take any count of 2 or more as an upgrade: after a power
+  loss rpm records both versions and the reinstall passes 3, which the
+  hooks ignored (the unpack was then refused by the running agent).
 - Lot 2.4c: `install.sh`, `uninstall.sh`, `rollback.sh` and the guide no
   longer tell you to `systemctl disable` the units and reboot while the
   hooks are pinned (the enablement links are protected since lot 2.3a):

@@ -491,9 +491,14 @@ third party's.
   protected version; the package manager records the new one (`.deb`
   half-configured, `.rpm` with a failed `%post` / `%posttrans`).
 - **An interrupted package upgrade**: before the agent's stop, the previous
-  agent runs on; after it, the host is protected again at the next boot or
-  by `NN_GRANT_KEY=… dpkg --configure -a` / `rpm -U --replacepkgs` with the
-  key (KNOWN_LIMITATIONS, "A package upgrade interrupted after the stop").
+  agent runs on; after it, no agent runs until the next boot (the key
+  cannot help in that boot: the configure step says to reboot), and a
+  power loss at any stage starts the agent at the next boot. After the
+  boot, `NN_GRANT_KEY=… dpkg --configure -a` / `rpm -U --replacepkgs
+  --oldpackage` of the newer package completes it (KNOWN_LIMITATIONS, "A
+  package upgrade interrupted after the agent's stop"). Root cannot end
+  the configure step from outside its window (`kill -9`, `cgroup.kill`,
+  SysRq refused).
 - **The way out with the hooks pinned**: the scripts and the guide now
   name a boot with `systemd.mask=northnarrow-agent.service
   systemd.mask=northnarrow-watchdog.service` on the kernel command line,

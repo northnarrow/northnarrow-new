@@ -2293,22 +2293,42 @@ hands over.
 step names live as long as its window, which ends with the package
 manager's run: they never outlive it.
 
-- Interrupted **before the stop** (the unpack, or the configure step before
-  the agent's controlled stop): the previous agent runs on, enforcing. The
-  package is unconfigured; `NN_GRANT_KEY=… dpkg --configure -a` (rpm:
-  install the package again with the key) hands the hooks over.
-- Interrupted **after the stop** (the configure step killed, the power lost
-  mid-swap): the previous agent's set stays attached and enforcing in
-  `/sys/fs/bpf/northnarrow-handover`, but no agent runs in this boot —
-  no detection, no response — and nothing restarts it by itself: the
-  binaries in place are the new ones, which that set does not know.
-  The host is protected again **at the next boot** (the units are
-  enabled; the configure step, run again, drops the state of the other
-  boot and goes on as a plain one) or **by your action with the key**:
-  `sudo NN_GRANT_KEY=/path/to/admin.key dpkg --configure -a`, or on the
-  `.rpm` `sudo NN_GRANT_KEY=/path/to/admin.key rpm -U --replacepkgs
-  northnarrow-<ver>.x86_64.rpm`. A later release lets the watchdog
-  restart the agent on its own.
+- **Who can end the configure step.** Not root from outside its window:
+  `kill -9` to it, a write to its scope's `cgroup.kill` and SysRq
+  (`/proc/sysrq-trigger`) are refused (`Operation not permitted`; the
+  window tree's signal guard since 2.3a, and the SysRq guard). What is
+  left is a power loss or a crash, and a process inside the window's own
+  tree: under apt or `dpkg -i`, another package's scriptlet of the same
+  dpkg run (KNOWN_LIMITATIONS).
+- Ended **before the stop**, in the same boot (the unpack, or the
+  configure step before the agent's controlled stop): the previous agent
+  runs on, enforcing. The package is unconfigured;
+  `NN_GRANT_KEY=… dpkg --configure -a` (rpm: install the package again
+  with the key, below) hands the hooks over.
+- Ended **after the stop**, in the same boot: the previous agent's set
+  stays attached and enforcing in `/sys/fs/bpf/northnarrow-handover`, but
+  no agent runs in this boot — no detection, no response — and nothing
+  restarts it by itself: the binaries in place are the new ones, which
+  that set does not know. **The key does not help in this boot**: no
+  agent can start beside that set without a window, and no window opens
+  without an agent. The configure step run again says so (`no agent can
+  start in this boot`), keeps the original inodes that set protects, and
+  fails. **Reboot**: the units are enabled, and the agent starts at the
+  boot from the installed files. Then run the configure step with the key
+  (below).
+- **The power lost** at any stage: at the next boot the agent starts by
+  itself from the installed files (lab: active within a second, its set
+  complete, at each stage). The package stays unconfigured — the `.deb`
+  half-configured, the `.rpm` recorded twice (`rpm -q northnarrow` lists
+  both versions) — until your action with the key.
+
+The action with the key, after the boot: `sudo NN_GRANT_KEY=/path/to/admin.key
+dpkg --configure -a`, or on the `.rpm` `sudo NN_GRANT_KEY=/path/to/admin.key
+rpm -U --replacepkgs --oldpackage northnarrow-<ver>.x86_64.rpm` with the
+newer of the two packages (it removes both records). It drops the state
+of the other boot and goes on as a plain configure step in its own window
+(a controlled restart of the agent). A later release lets the watchdog
+restart the agent on its own after a configure step ended after the stop.
 
 ### 6.1 Verify a package before installing it
 
