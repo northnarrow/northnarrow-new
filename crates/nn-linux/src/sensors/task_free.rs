@@ -44,17 +44,9 @@ pub fn ensure(ebpf: &mut Ebpf, btf: &Btf) -> Result<bool> {
     if attached() {
         return Ok(false);
     }
-    let loaded = ebpf.program(PROGRAM).is_some_and(|p| p.fd().is_ok());
-    if loaded {
-        let prog: &mut aya::programs::Lsm = ebpf
-            .program_mut(PROGRAM)
-            .ok_or_else(|| anyhow!("program {PROGRAM} missing from the eBPF object"))?
-            .try_into()
-            .context(PROGRAM)?;
-        prog.attach().context("attaching task_free")?;
-    } else {
-        antitamper_bpf::attach_transient(ebpf, PROGRAM, HOOK, btf)?;
-    }
+    // lot 2.4b: pinned by name in the start's pin root; a program loaded by
+    // an earlier call whose attach failed is attached without a second load
+    antitamper_bpf::attach_set_lsm(ebpf, PROGRAM, HOOK, btf).context("attaching task_free")?;
     let map = ebpf
         .map_mut(ARMED_MAP)
         .ok_or_else(|| anyhow!("{ARMED_MAP} missing from the eBPF object"))?;

@@ -36,7 +36,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use antitamper_bpf::attach_transient;
+use antitamper_bpf::attach_set_lsm;
 use anyhow::{Context, Result, anyhow};
 use aya::maps::{HashMap as AyaHashMap, MapData, ring_buf::RingBuf};
 use aya::{Btf, Ebpf};
@@ -177,7 +177,8 @@ pub fn observe_programs_missing(attached: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// Attach the six FIM observe programs via [`attach_transient`].
+/// Attach the FIM observe programs via [`attach_set_lsm`] (lot 2.4b:
+/// pinned by name in the start's pin root, they run through a restart).
 /// Each program is loaded against its hook (the BTF lookup
 /// produces the verifier-required type info) and attached;
 /// failures of any one program are logged WARN and skipped —
@@ -206,7 +207,7 @@ pub fn attach_observe_programs(
                      each take a share of the file-open sensor's buffers"
                 );
             }
-            match attach_transient(ebpf, OPEN_SENSOR_PROGRAM, hook, btf) {
+            match attach_set_lsm(ebpf, OPEN_SENSOR_PROGRAM, hook, btf) {
                 Ok(()) => {
                     info!(
                         program = OPEN_SENSOR_PROGRAM,
@@ -247,11 +248,11 @@ pub fn attach_observe_programs(
             );
             continue;
         }
-        match attach_transient(ebpf, program, hook, btf) {
+        match attach_set_lsm(ebpf, program, hook, btf) {
             Ok(()) => {
                 info!(
                     program,
-                    hook, "fim: LSM observe program attached (transient — re-attaches on restart)"
+                    hook, "fim: LSM observe program attached (pinned: runs through a restart)"
                 );
                 attached.push(*program);
             }

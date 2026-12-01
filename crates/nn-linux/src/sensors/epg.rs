@@ -476,17 +476,11 @@ fn load_btf_tp(ebpf: &mut Ebpf, prog: &str, tp: &str, btf: &Btf) -> Result<(), S
     Ok(())
 }
 
+/// Lot 2.4b: pinned by name in the start's pin root (retired again by
+/// [`unload_all`]).
 fn load_lsm(ebpf: &mut Ebpf, prog: &str, hook: &str, btf: &Btf) -> Result<(), String> {
-    let p: &mut Lsm = ebpf
-        .program_mut(prog)
-        .ok_or_else(|| format!("program {prog} missing from the eBPF object"))?
-        .try_into()
-        .map_err(|e| format!("{prog} is not an LSM program: {e}"))?;
-    p.load(hook, btf)
-        .map_err(|e| format!("verifier rejected {prog} ({hook}): {e:#}"))?;
-    p.attach()
-        .map_err(|e| format!("attaching {prog} to {hook}: {e:#}"))?;
-    Ok(())
+    antitamper_bpf::attach_set_lsm(ebpf, prog, hook, btf)
+        .map_err(|e| format!("attaching {prog} to {hook}: {e:#}"))
 }
 
 /// Detach and unload every guard program that is loaded (failure path).
@@ -511,6 +505,7 @@ fn unload_all(ebpf: &mut Ebpf) {
         }
     }
     for (prog, _) in LITE_LSM {
+        antitamper_bpf::retire_set_lsm(prog);
         if let Some(Ok(p)) = ebpf.program_mut(prog).map(<&mut Lsm>::try_from) {
             let _ = p.unload();
         }
