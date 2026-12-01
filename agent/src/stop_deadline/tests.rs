@@ -180,6 +180,64 @@ fn a_blocked_stage_is_noted_then_cut_within_the_budget() {
     assert_eq!(exits.lock().len(), 1, "one exit");
 }
 
+/// Lot 2.5: a deadline thread that runs late — past the end of
+/// the budget, as after a freeze of the unit's cgroup that every thread
+/// leaves together — still gives the note its part of the budget: the
+/// note's signed row is written before the exit (it was lost: the exit came
+/// at once), and the exit follows within that part.
+#[test]
+fn a_late_deadline_still_gives_the_note_its_part() {
+    let (exits, exit) = recorder();
+    let stop = StopDeadline::start_with(SHORT, exit);
+    std::thread::sleep(Duration::from_millis(20));
+    let (notes, note) = noted();
+    let slow = Box::new(move |e: &Expired| {
+        // a note that takes a while (the audit log's fsync)
+        std::thread::sleep(Duration::from_millis(150));
+        note(e);
+    });
+    let woke = Instant::now();
+    // the loop ended "long ago": the thread finds the whole budget past
+    stop.begin_at(
+        woke - (SHORT.total + Duration::from_secs(1)),
+        "sigterm",
+        slow,
+    );
+    let (status, exited) = first_exit(&exits, SHORT.note + SLACK).expect("the deadline exits");
+    assert_eq!(status, EXIT_STATUS);
+    let notes = notes.lock();
+    assert_eq!(notes.len(), 1, "the note was written before the exit");
+    assert!(exited >= notes[0].1, "the exit follows the note");
+    assert!(
+        exited <= woke + SHORT.note + SLACK,
+        "within the note's part: {:?}",
+        exited - woke
+    );
+}
+
+/// The same late thread with a note that blocks: the exit comes at the end
+/// of the note's part, never later.
+#[test]
+fn a_late_deadline_with_a_blocked_note_exits_after_the_note_s_part() {
+    let (exits, exit) = recorder();
+    let stop = StopDeadline::start_with(SHORT, exit);
+    std::thread::sleep(Duration::from_millis(20));
+    let woke = Instant::now();
+    stop.begin_at(
+        woke - (SHORT.total + Duration::from_secs(1)),
+        "sigterm",
+        Box::new(|_: &Expired| {
+            loop {
+                std::thread::park();
+            }
+        }),
+    );
+    let (status, exited) = first_exit(&exits, SHORT.note + SLACK).expect("the deadline exits");
+    assert_eq!(status, EXIT_STATUS);
+    assert!(exited >= woke + SHORT.note, "{:?}", exited - woke);
+    assert!(exited <= woke + SHORT.note + SLACK, "{:?}", exited - woke);
+}
+
 /// A note that blocks (a log line, a disk) does not hold the exit: it
 /// comes at the end of the budget.
 #[test]

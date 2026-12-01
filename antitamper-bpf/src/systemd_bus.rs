@@ -345,10 +345,82 @@ pub fn reload(socket: &Path) -> io::Result<()> {
     reload_verified(socket, Duration::from_secs(30)).map(|_| ())
 }
 
+/// Lot 2.5 (A9): the connect itself, bounded — every round and every
+/// reload asked systemd by path, unbounded: a listener whose backlog is
+/// full, or a path component that does not answer (a mount over `/run`'s
+/// directories), held the caller's thread for good, with no alarm. The
+/// connect is made non-blocking (a full backlog is `EAGAIN` at once, never
+/// a wait), on the kernel views' bounded helper
+/// ([`crate::kernel_roots::bounded`]: waited for at most its deadline, a
+/// few unanswered at once, the next refused at once until one returns).
+fn connect_within(socket: &Path) -> io::Result<UnixStream> {
+    let path = socket.to_path_buf();
+    crate::kernel_roots::bounded(socket, move || connect_nonblocking(&path))
+}
+
+/// A stream connection to the Unix socket at `path`, made without waiting
+/// on the listener (`SOCK_NONBLOCK`: a full backlog is `EAGAIN`), then
+/// blocking again for the caller's bounded reads and writes.
+fn connect_nonblocking(path: &Path) -> io::Result<UnixStream> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: `sockaddr_un` is plain data; all zeros is a valid value.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.is_empty() || bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is no Unix socket path", path.display()),
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (d, b) in addr.sun_path.iter_mut().zip(bytes) {
+        *d = *b as libc::c_char;
+    }
+    // SAFETY: a plain socket(2) call.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just created and is owned by nothing else.
+    let s = unsafe { UnixStream::from_raw_fd(fd) };
+    let len = (std::mem::size_of::<libc::sa_family_t>() + bytes.len()) as libc::socklen_t;
+    // SAFETY: `addr` is a valid `sockaddr_un` of `len` bytes.
+    let r = unsafe {
+        libc::connect(
+            fd,
+            &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+            len,
+        )
+    };
+    if r != 0 {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::EAGAIN) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "{}: its listener's backlog is full (not answering)",
+                    path.display()
+                ),
+            ));
+        }
+        return Err(e);
+    }
+    s.set_nonblocking(false)?;
+    Ok(s)
+}
+
 /// A connection to systemd's private socket served by PID 1, authenticated
-/// (SASL EXTERNAL) and with fd passing agreed.
+/// (SASL EXTERNAL) and with fd passing agreed. Lot 2.5 (A9): the connect is
+/// bounded as the reads and writes are (`timeout`) ([`connect_within`]).
 fn connect(socket: &Path, timeout: Duration) -> io::Result<UnixStream> {
-    let mut s = UnixStream::connect(socket)?;
+    let mut s = connect_within(socket)?;
     // Only systemd itself answers: a socket mounted over the private one
     // by root would otherwise make the agent believe the host is stopping
     // (and stand its active response down).
@@ -716,6 +788,102 @@ fn parse_reply(msg: &[u8], serial: u32) -> io::Result<Option<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A listener at `path` with a backlog of 0 that never accepts, its one
+    /// pending slot already taken: the next connect finds it full.
+    fn full_listener(path: &Path) -> (std::os::fd::OwnedFd, UnixStream) {
+        let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+        let fd: std::os::fd::OwnedFd = listener.into();
+        // SAFETY: listen(2) again on the listener's own descriptor: its
+        // backlog becomes 0.
+        assert_eq!(
+            unsafe { libc::listen(std::os::fd::AsRawFd::as_raw_fd(&fd), 0) },
+            0
+        );
+        let first = UnixStream::connect(path).unwrap();
+        (fd, first)
+    }
+
+    /// Lot 2.5 (A9): a listener at systemd's socket path that never
+    /// answers no longer holds the caller: the connect is bounded (a full
+    /// backlog is refused at once), and the error says why — main's
+    /// `UnixStream::connect` waited for good.
+    #[test]
+    fn a_listener_that_never_accepts_does_not_hold_the_caller() {
+        let dir = std::env::temp_dir().join(format!("nn-sdbus-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("private");
+        let (_listener, _first) = full_listener(&path);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(connect(&p, Duration::from_millis(500)).map(|_| ()));
+        });
+        let r = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the connect returned within its bound");
+        let e = r.expect_err("a listener that never answers is no connection");
+        assert!(
+            e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut,
+            "{e}"
+        );
+        assert!(e.to_string().contains("private"), "{e}");
+        // the connect itself never waits on the listener: a full backlog is
+        // refused at once (a blocking connect would wait for good)
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(connect_nonblocking(&p).map(|_| ()));
+        });
+        let e = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("refused at once, never waited")
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
+        assert!(e.to_string().contains("backlog is full"), "{e}");
+        // a path that is no socket path at all
+        let e = connect_nonblocking(Path::new("")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        let long = Path::new("/").join("x".repeat(200));
+        assert_eq!(
+            connect_nonblocking(&long).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Lot 2.5 (A9): a listener that answers but is not PID 1 is still no
+    /// systemd; a connect that is made leaves the socket blocking again, for
+    /// the bounded reads and writes.
+    #[test]
+    fn a_connection_is_blocking_again_and_only_pid_1_is_systemd() {
+        let dir = std::env::temp_dir().join(format!("nn-sdbus1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("private");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let s = connect_within(&path).expect("connected");
+        assert!(
+            !s.nonblocking_probe(),
+            "blocking again for the bounded reads"
+        );
+        let e = connect(&path, Duration::from_secs(2)).unwrap_err();
+        assert!(e.to_string().contains("not systemd"), "{e}");
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    trait NonblockingProbe {
+        fn nonblocking_probe(&self) -> bool;
+    }
+    impl NonblockingProbe for UnixStream {
+        fn nonblocking_probe(&self) -> bool {
+            // SAFETY: F_GETFL on an open descriptor.
+            let fl = unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(self), libc::F_GETFL) };
+            fl >= 0 && fl & libc::O_NONBLOCK != 0
+        }
+    }
 
     /// Lot 273c: no SIGHUP unless PID 1 serves the socket — another init,
     /// or a socket mounted over systemd's, is not signalled.

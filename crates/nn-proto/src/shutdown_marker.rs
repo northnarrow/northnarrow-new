@@ -86,6 +86,41 @@ pub const STAND_DOWN_QUORUM: u8 = 1;
 /// was signed (the window's ceiling, 600 s): its signed span, clamped.
 pub const MAX_STAND_DOWN_SECS: u64 = 600;
 
+/// Lot 2.5: what a window's controlled stop asks of the watchdog
+/// ([`StandDown`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StandDownVerb {
+    /// Both roles stand down (an uninstall, an operator's stop): the
+    /// watchdog exits, as for a marker without a stand-down.
+    Stop,
+    /// The agent alone stands down (an upgrade): the watchdog keeps
+    /// watching. It lets the agent's vacated role be taken by the start the
+    /// window makes, and starts the agent again itself when none has come
+    /// back by the end of the span the grant signed, or when the window
+    /// with this generation is no longer in force in the kernel.
+    Upgrade,
+}
+
+impl StandDownVerb {
+    /// The verb's name, as the records print it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Upgrade => "upgrade",
+        }
+    }
+}
+
+/// Lot 2.5: the stand-down a window's controlled stop writes beside the
+/// window's signed grant: the verb, and the window's generation (the
+/// kernel's number for that grant this boot), which the watchdog follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StandDown {
+    pub verb: StandDownVerb,
+    pub generation: u64,
+}
+
 /// What the agent leaves for the watchdog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShutdownMarker {
@@ -97,6 +132,10 @@ pub struct ShutdownMarker {
     pub signatures: Vec<String>,
     /// The pid of the agent that verified the request and is exiting.
     pub agent_pid: u32,
+    /// Lot 2.5: a window's stand-down (only beside a window's grant);
+    /// absent, a window's grant stands both roles down, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stand_down: Option<StandDown>,
 }
 
 impl ShutdownMarker {
@@ -110,7 +149,16 @@ impl ShutdownMarker {
             payload: hex::encode(encode_cbor(payload)?),
             signatures: signatures.iter().map(hex::encode).collect(),
             agent_pid,
+            stand_down: None,
         })
+    }
+
+    /// Lot 2.5: the marker with a window's stand-down (`verb`, the window's
+    /// `generation`).
+    #[must_use]
+    pub fn with_stand_down(mut self, verb: StandDownVerb, generation: u64) -> Self {
+        self.stand_down = Some(StandDown { verb, generation });
+        self
     }
 
     /// The marker as the single JSON line the agent writes.
@@ -148,6 +196,29 @@ pub struct Authorised {
     pub grace_secs: u64,
     /// Indices into the key set of the keys that signed.
     pub signers: Vec<usize>,
+    /// Lot 2.5: a window's stand-down, as the marker named it (only beside
+    /// a window's grant; [`verify`] refuses one beside a shutdown).
+    pub stand_down: Option<StandDown>,
+}
+
+impl Authorised {
+    /// Lot 2.5: the end of what the signature allows (unix seconds): the
+    /// signed time plus the span it signed (a shutdown's grace, a window's
+    /// span), never more. A stand-down never lasts past it.
+    pub const fn signed_until(&self) -> u64 {
+        self.ts.saturating_add(self.grace_secs)
+    }
+
+    /// Lot 2.5: the watchdog keeps watching (an upgrade's stand-down).
+    pub fn keeps_watching(&self) -> bool {
+        matches!(
+            self.stand_down,
+            Some(StandDown {
+                verb: StandDownVerb::Upgrade,
+                ..
+            })
+        )
+    }
 }
 
 /// Why a marker was not honoured.
@@ -179,6 +250,9 @@ pub enum Rejection {
     /// [`admin_quorum::MAX_SUBMITTED_SIGNATURES`]; none was checked.
     TooManySignatures(usize),
     Replayed,
+    /// Lot 2.5: a stand-down beside a payload that is no window's grant (a
+    /// shutdown stands both roles down, always).
+    StandDownWithoutWindow,
 }
 
 impl fmt::Display for Rejection {
@@ -214,6 +288,10 @@ impl fmt::Display for Rejection {
                 admin_quorum::MAX_SUBMITTED_SIGNATURES
             ),
             Rejection::Replayed => write!(f, "this authorisation was already honoured (replay)"),
+            Rejection::StandDownWithoutWindow => write!(
+                f,
+                "a stand-down beside a payload that is not a window's signed grant"
+            ),
         }
     }
 }
@@ -263,6 +341,10 @@ pub fn verify(
         ),
         _ => return Err(Rejection::NotAShutdown),
     };
+    // lot 2.5: a stand-down only beside a window's grant
+    if marker.stand_down.is_some() && role != Role::TrustedInstaller {
+        return Err(Rejection::StandDownWithoutWindow);
+    }
     if payload.agent_id != exp.agent_id {
         return Err(Rejection::OtherAgent);
     }
@@ -312,6 +394,7 @@ pub fn verify(
         ts,
         grace_secs,
         signers: admin_quorum::distinct_matches(&per_signature),
+        stand_down: marker.stand_down,
     })
 }
 
@@ -640,6 +723,94 @@ mod tests {
             verify(&signed(&tree(NOW), &[&installer], 9), &e, |_| false),
             Err(Rejection::WrongPid { .. })
         ));
+    }
+
+    /// Lot 2.5: a window's stand-down — the verb and the window's
+    /// generation beside its grant — is honoured with the grant and bounded
+    /// by the span it signed; beside a shutdown it is refused; a marker
+    /// without one reads as before (both roles stand down), in both
+    /// directions of the format.
+    #[test]
+    fn a_stand_down_follows_the_window_s_grant_and_its_signed_span() {
+        let seed = std::process::id().to_le_bytes();
+        let installer =
+            SigningKey::from_bytes(&core::array::from_fn(|i| seed[i % 4] ^ (i as u8) ^ 0x3c));
+        let window_nonce: [u8; 32] = core::array::from_fn(|i| seed[i % 4] ^ (i as u8) ^ 0xc3);
+        let mut a = admins();
+        a.keys.push(AdminKey {
+            key: installer.verifying_key(),
+            roles: alloc::vec![Role::TrustedInstaller],
+        });
+        let e = exp(&a.keys);
+        let tree = SignedPayload::new_trusted_installer_tree_grant(
+            window_nonce,
+            NOW - 20,
+            AGENT,
+            120,
+            700,
+            7_000,
+        );
+        let m = signed(&tree, &[&installer], 4242).with_stand_down(StandDownVerb::Upgrade, 9);
+        let ok = verify(&m, &e, |_| false).expect("honoured");
+        assert_eq!(
+            ok.stand_down,
+            Some(StandDown {
+                verb: StandDownVerb::Upgrade,
+                generation: 9
+            })
+        );
+        assert!(ok.keeps_watching());
+        assert_eq!(
+            ok.signed_until(),
+            NOW - 20 + 120,
+            "the span the grant signed"
+        );
+        // the line round-trips; the verb is spelled as the records print it
+        let line = m.to_line();
+        assert!(
+            line.contains("\"verb\":\"upgrade\"") && line.contains("\"generation\":9"),
+            "{line}"
+        );
+        assert_eq!(ShutdownMarker::parse(&line).unwrap(), m);
+        let stop = signed(&tree, &[&installer], 4242).with_stand_down(StandDownVerb::Stop, 9);
+        let ok = verify(&stop, &e, |_| false).expect("honoured");
+        assert!(!ok.keeps_watching());
+        assert_eq!(StandDownVerb::Stop.as_str(), "stop");
+        // no stand-down: both roles stand down, and the line carries none
+        let plain = signed(&tree, &[&installer], 4242);
+        assert!(!plain.to_line().contains("stand_down"));
+        let ok = verify(&plain, &e, |_| false).expect("honoured");
+        assert!(ok.stand_down.is_none() && !ok.keeps_watching());
+        // a marker written before the field parses, with none
+        let old = r#"{"version":2,"payload":"00","signatures":[],"agent_pid":7}"#;
+        assert_eq!(ShutdownMarker::parse(old).unwrap().stand_down, None);
+        // a verb no agent writes is no marker (refused, the agent started again)
+        let bogus = r#"{"version":2,"payload":"00","signatures":[],"agent_pid":7,"stand_down":{"verb":"pause","generation":1}}"#;
+        assert!(matches!(
+            ShutdownMarker::parse(bogus),
+            Err(Rejection::Malformed(_))
+        ));
+        // beside a shutdown, refused: a shutdown stands both roles down
+        let sd = signed(&shutdown(NOW, 30), &[&a.sks[0], &a.sks[1]], 4242)
+            .with_stand_down(StandDownVerb::Upgrade, 1);
+        assert_eq!(
+            verify(&sd, &e, |_| false),
+            Err(Rejection::StandDownWithoutWindow)
+        );
+        let sd = signed(&shutdown(NOW, 30), &[&a.sks[0], &a.sks[1]], 4242)
+            .with_stand_down(StandDownVerb::Stop, 1);
+        assert_eq!(
+            verify(&sd, &e, |_| false),
+            Err(Rejection::StandDownWithoutWindow)
+        );
+        // a shutdown's own bound is its grace
+        let ok = verify(
+            &signed(&shutdown(NOW - 5, 30), &[&a.sks[0], &a.sks[1]], 4242),
+            &e,
+            |_| false,
+        )
+        .expect("honoured");
+        assert_eq!(ok.signed_until(), NOW - 5 + 30);
     }
 
     /// External audit AUT-005 / AUT-001: a marker is judged as the agent

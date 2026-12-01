@@ -170,10 +170,6 @@ pub fn published_key(pid: u32) -> Result<String, String> {
 pub struct WitnessReader {
     dir: PathBuf,
     imported: Option<Imported>,
-    /// The review of #586 (P2-2): the key whose rows wait for its
-    /// certification, and the rounds they waited (kept once spent: that
-    /// key's later rows do not wait again).
-    waiting: Option<(String, u32)>,
 }
 
 impl WitnessReader {
@@ -181,21 +177,26 @@ impl WitnessReader {
         WitnessReader {
             dir: dir.to_path_buf(),
             imported: None,
-            waiting: None,
         }
     }
 
     /// Whether the rows of `key` wait one more round for its
-    /// certification ([`UNCERTIFIED_WAIT_ROUNDS`] at most).
+    /// certification ([`UNCERTIFIED_WAIT_ROUNDS`] at most). The review of
+    /// #586 (P2-2): the key and the rounds it waited are kept once spent
+    /// (that key's later rows do not wait again). Lot 2.5: kept in the
+    /// import position ([`Imported::waiting`]), so the rounds of the agent's
+    /// earlier lives count — they were this life's only, and an agent that
+    /// started again within the wait never imported the rows.
     fn waits(&mut self, key: &str) -> bool {
-        let rounds = match &self.waiting {
+        let rounds = match &self.position().waiting {
             Some((k, n)) if k == key => *n,
             _ => 0,
         };
         if rounds >= UNCERTIFIED_WAIT_ROUNDS {
             return false;
         }
-        self.waiting = Some((key.to_string(), rounds + 1));
+        self.position().waiting = Some((key.to_string(), rounds + 1));
+        self.save();
         true
     }
 
@@ -291,6 +292,7 @@ impl WitnessReader {
                 let from_start = Imported {
                     keys: self.position().keys.clone(),
                     last: String::new(),
+                    waiting: None,
                 };
                 let mut whole = to_import(&text, &from_start);
                 if !whole.position_lost {
@@ -389,8 +391,12 @@ impl WitnessReader {
                 nn_proto::witness::Judged::Valid { row, .. } => Some(row),
                 nn_proto::witness::Judged::Broken { .. } => None,
             });
+        // unread, the release is judged by its time, as before
+        let boot_id = this_boot_id();
         last.is_some_and(|row| {
-            row.kind == KIND_RELEASED && row.at >= boot_at && self.position().certified(&row.key)
+            row.kind == KIND_RELEASED
+                && released_this_boot(&row.detail, row.at, boot_at, boot_id.as_deref().ok())
+                && self.position().certified(&row.key)
         })
     }
 
@@ -400,6 +406,28 @@ impl WitnessReader {
             self.position().last = h;
             self.save();
         }
+    }
+}
+
+/// The kernel's id of this boot.
+fn this_boot_id() -> std::io::Result<String> {
+    Ok(
+        antitamper_bpf::kernel_roots::read_to_string("/proc/sys/kernel/random/boot_id")?
+            .trim()
+            .to_string(),
+    )
+}
+
+/// Lot 2.5: a release row of `detail`, signed at `at`
+/// (unix seconds), is this boot's — by the boot it names
+/// ([`nn_proto::witness::boot_note`]) against this boot's `boot_id`, which
+/// no clock step moves; a row naming none (a watchdog before it), or this
+/// boot's id not read, by its time against the boot's (`boot_at`) as
+/// before.
+pub fn released_this_boot(detail: &str, at: u64, boot_at: u64, boot_id: Option<&str>) -> bool {
+    match (nn_proto::witness::boot_named(detail), boot_id) {
+        (Some(named), Some(id)) => named == id.trim(),
+        _ => at >= boot_at,
     }
 }
 
@@ -913,6 +941,41 @@ mod tests {
         assert!(!reader(true).ends_with_signed_release());
     }
 
+    /// Lot 2.5: a release is this boot's by the boot it
+    /// names — a clock stepped either way changes nothing (a release of
+    /// this boot before an NTP step was a false "not this boot", a previous
+    /// boot's with the clock set back was taken as this boot's); a row
+    /// naming no boot keeps the time rule.
+    #[test]
+    fn a_release_is_this_boot_s_by_its_boot_not_its_clock() {
+        let id = "8d0c5d5e-7f0a-4b8e-9d2c-1c1f0e9a7b10";
+        let other = "11111111-2222-3333-4444-555555555555";
+        let note = nn_proto::witness::boot_note(&format!("{id}\n"));
+        let detail = format!("the agent (pid 7) exited; a shutdown; {note}");
+        // signed "before the boot" by the clock (a step forward since)
+        assert!(released_this_boot(&detail, 100, 200, Some(id)));
+        assert!(released_this_boot(
+            &detail,
+            100,
+            200,
+            Some(&format!("{id}\n"))
+        ));
+        // another boot's, though its clock says this boot (set back)
+        let old = format!("x; {}", nn_proto::witness::boot_note(other));
+        assert!(!released_this_boot(&old, 300, 200, Some(id)));
+        // no boot named (an older watchdog), or this boot's id not read
+        assert!(released_this_boot("x", 300, 200, Some(id)));
+        assert!(!released_this_boot("x", 100, 200, Some(id)));
+        assert!(!released_this_boot(&detail, 100, 200, None));
+        assert!(released_this_boot(&detail, 300, 200, None));
+        assert_eq!(nn_proto::witness::boot_named(&detail), Some(id));
+        assert_eq!(nn_proto::witness::boot_named("this boot "), None);
+        assert_eq!(
+            nn_proto::witness::boot_named(&format!("{note}; and more")),
+            Some(id)
+        );
+    }
+
     /// A memory file named as the watchdog's key file, empty, unsealed:
     /// [`fill_key_file`] writes its body once its holder's pid is known.
     fn key_file() -> std::os::fd::OwnedFd {
@@ -1250,6 +1313,53 @@ mod tests {
         assert_eq!(
             f.iter().map(|x| x.kind).collect::<Vec<_>>(),
             [WITNESS_UNCERTIFIED]
+        );
+    }
+
+    /// Lot 2.5: the wait for a certification counts the rounds of the
+    /// agent's earlier lives — an agent started again before the wait ends
+    /// (a new reader each life) still imports the rows once the rounds are
+    /// spent; on main each life began the wait again and never imported
+    /// them.
+    #[test]
+    fn the_wait_for_a_certification_spans_the_agent_s_lives() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(IMPORTED_FILE), b"").unwrap();
+        let k = WitnessKey::from_seed([32; 32]);
+        append_row(dir.path(), &k, 300, KIND_VACATED);
+        let publishes = k.public_hex();
+        let live = move |_| Ok(publishes.clone());
+        for life in 0..UNCERTIFIED_WAIT_ROUNDS {
+            // each life of the agent: a new reader, one round
+            let mut r = WitnessReader::new(dir.path());
+            let (f, last) = r.pending_with(&live);
+            assert!(f.is_empty() && last.is_none(), "life {life}: {f:?}");
+        }
+        let mut r = WitnessReader::new(dir.path());
+        let (f, last) = r.pending_with(&live);
+        assert_eq!(
+            f.iter().map(|x| x.kind).collect::<Vec<_>>(),
+            [WITNESS_UNCERTIFIED]
+        );
+        r.commit(last);
+        // kept once spent, in the position the next life reads
+        let kept: Imported =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join(IMPORTED_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(
+            kept.waiting,
+            Some((k.public_hex(), UNCERTIFIED_WAIT_ROUNDS))
+        );
+        append_row(dir.path(), &k, 300, KIND_VACATED);
+        let (f, _) = WitnessReader::new(dir.path()).pending_with(&|_| Ok(k.public_hex()));
+        assert_eq!(f.len(), 1, "that key's later rows do not wait again: {f:?}");
+        // a position written before the field reads as no wait
+        let old: Imported = serde_json::from_str(r#"{"keys":[],"last":""}"#).unwrap();
+        assert_eq!(old.waiting, None);
+        assert!(
+            !serde_json::to_string(&Imported::default())
+                .unwrap()
+                .contains("waiting")
         );
     }
 
