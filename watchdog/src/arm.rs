@@ -417,7 +417,8 @@ mod tests {
     /// its generation, open by the kernel's own test (deadline, heartbeat).
     #[test]
     fn the_tree_window_is_the_kernel_s_own_test() {
-        let s = 0x1234;
+        // a boot's session, as the agent draws it at its start (never 0)
+        let s = std::process::id().wrapping_mul(0x9E37_79B9) | 1;
         let now = 100_000_000_000;
         let w = tree_window_of(&grant(s, 9, now + 1, now - 1), s, now);
         assert_eq!(
