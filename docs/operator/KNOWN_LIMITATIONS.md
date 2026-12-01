@@ -1151,6 +1151,20 @@ reads `would have: <action>` when `enforcing` would have acted. The
 [rule catalogue](https://github.com/northnarrow/northnarrow-new/blob/main/docs/detection/RULE_CATALOGUE.md)
 lists the known false positives of each rule.
 
+- **Do not switch a host that matters to `enforcing` yet.** The
+  benign-workload harness (lot 2.8a; results in
+  `docs/validation/results/benign-2026-11-30-*.md`) ran ordinary
+  administration under `enforcing` on Ubuntu 24.04 and AlmaLinux 9. A
+  backup of `/etc` with an rsync mirror, followed by a cron drop-in
+  install, took the posture to COMBAT, and NEUTRALIZE signed attempted
+  kills and quarantines of benign processes (the targets had already
+  exited). The `utempter` helper of `script -qec` (the terminal
+  `install.sh` needs) was a kill target too (`NN-L-FIM-019`). The
+  `alpha` profile records instead of acting, by design
+  ([`ALPHA_PROFILE.md`](ALPHA_PROFILE.md)); the harness itself ran only
+  `enforcing`. The noise and
+  COMBAT-safety work that fixes them is planned right after
+  `v0.1.2-alpha`. *Evidence:* lot 2.8a.
 - **Expected on a quiet host, at Low:** one `NN-L-BPF-002` at each start
   of the agent or the watchdog; records at boot for systemd's own BPF
   programs; logrotate's daily run; on Debian 13 and Ubuntu 26.04 cloud
