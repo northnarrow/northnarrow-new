@@ -18,6 +18,27 @@ tagged `[0.1.1-alpha]`, which `verify-release-tag.sh version` and
 tag makes this block that version's dated section. What changes for an
 operator is in `UPGRADE_NOTES_0.2.md`.
 
+#### Added
+- Lot 2.8a: the benign-workload and fault-injection harness for the lab
+  guests (`deploy/lab/benign/`, driven from the host by `host-run.sh`).
+  Workloads: an apt/dnf package storm, `daemon-reload`/`daemon-reexec`
+  loops and an operator's unit file, podman churn, SQLite with root's
+  tar/rsync backups, logrotate and cron bursts, SELinux/AppArmor reloads, a
+  fork/exec storm. Faults: the agent SIGKILLed and OOM-killed (through a
+  signed window: no test hook), a clock jump, flooded rings, the state
+  directory on a small filesystem of its own, an N-2 upgrade with a
+  rollback (the published `v0.1.0-alpha`), a reboot in the middle of an
+  upgrade; and a syscall micro-benchmark with and without the agent. Per
+  scenario: the false positives with their rules, the drops by ring and
+  queue, the agent's CPU and RSS p50/p95/p99, the health after each fault,
+  held against `expected.tsv`; `xtask/tests/benign_harness.rs` checks its
+  lists, its guard and its parser. First results on Ubuntu 24.04 (6.8) and
+  AlmaLinux 9 (5.14): `docs/validation/results/benign-2026-11-30-*.md`.
+  It measures only: the false positives it found (root's backup of `/etc`
+  refused, an administrator's `bpftool` listing as 99 Highs, unit-file and
+  cron-drop-in installs as persistence, a COMBAT with kills on AlmaLinux)
+  are listed there for the lots that own the rules; no product change.
+
 #### Changed
 - Lot 2.4b: `install.sh --upgrade` of a release tree hands the running
   agent's BPF-LSM set over to the new agent instead of removing it first:
@@ -347,6 +368,34 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   restored agent adopt its own set again
   (`a_refused_handover_s_rollback_waits_for_the_new_agent_s_exit`).
 
+- Lot M15: in the event bus, a flood no longer drowns the refusal it
+  hides — a refusal that reaches user space is never lost silently (it is
+  judged, or named in a signed row). Under a sustained `bpf()` flood
+  (root's `bpftool` loops), the `bpf()` records took every flood slot of
+  the event bus's tamper queue, and each refused operation waited 50 ms and
+  was dropped — the real attack's among them, signed only as a count. The
+  queue's flood slots are now two lanes, the refusals' and the `bpf()`
+  records', each leaving the other at least a quarter of them; on a
+  saturated lane, a uid that holds an eighth of the refusals' lane is not
+  made to wait, and the lane's waits come from a budget of 100 ms a second,
+  past which every refusal that finds no room at once is not made to wait
+  whatever its uid or program name — so a flood holds the refusals' pump
+  at most that long a second however it names itself, and another uid's
+  refusal takes the next free slot; and every refusal the queue does not
+  take, a capped one included, is named in a signed `event_bus_refusals`
+  row within a second of a drop and at each sample — per (actor, object,
+  hook) with its count and its first and last time, then per (object,
+  hook) and per hook with their first and last actor, at a bounded size.
+  The drops stay counted in `event_bus_drop` and raise `TelemetryLoss` as
+  before (`docs/architecture/EVENT_BUS.md` §2c-2). And when a root flood of
+  refusals spends uid 0's NN-L-AT-001 record budget, a held refusal's
+  sample in `detections_held` is now its hook and object (with the `comm`
+  and pid that tried), not its `comm` alone — in the agent's held records
+  and the bus's held repeats and capped refusals alike: another program's
+  refusal of another operation or object keeps a sample of its own. Not
+  covered: a refusal flood on every CPU can still spend the kernel's
+  per-CPU budget of attempt records, or fill its ring, before user space —
+  those refusals are counted drops, not named (KNOWN_LIMITATIONS).
 - Lot M13: four tests that failed now and then, each traced to its cause.
   `nn-admin chain verify` (and every full check of a rotating log) could
   report a set `OK` with rows missing, or a false break, when the agent
@@ -379,6 +428,17 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   harness, and an xtask rule keeps every namespace test so. The agent's own
   forks are not affected: their children make only system calls before
   `exec` or `_exit`.
+- Lot M17: in the tests, `chainlog::tests::a_torn_manifest_tail_is_attested_even_if_the_first_attestation_fails`
+  no longer fails now and then with "cut after its row" (seen once in CI).
+  The manifest's torn-tail repair was right in every failing run: the
+  check looked for the long fragment's `xxx` in the whole manifest, where
+  the base64 signature of a genuine row holds it too (each run has a fresh
+  key and time: about one run in 350). The test now checks the rows before
+  the fragment unchanged, every line after them a genuine signed row, the
+  repair's attestation first, and the newline that ends the file. Also in
+  the tests, `anti_tamper::successor::tests::no_other_writer_is_the_kernel_s_count_of_writable_files`
+  runs in a test process of its own: another test's fork, made while its
+  writer was open, kept the file writable in the child until its exec.
 - Lot M11: the closed row of an outbound TLS flow carries its ClientHello
   fingerprint even when the TLS pump read the hello before the connect
   reached the flow tracker. The connect's pump feeds the tracker after it
