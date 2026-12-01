@@ -15748,6 +15748,28 @@ no level changed.
   deadline's note names each stage and when it began. The posture image
   test's `None`: not reproduced (240 of 240 under 24 parallel copies); its
   failure now says the child's status, state and link.
+- Lot 2.8a (lane L, the benign-workload and fault-injection harness; no
+  level change, lab only, as measured on 30/11 with the branch's agent).
+  `deploy/lab/benign/` runs the work a server does and the faults it meets
+  on a leased guest, and records per scenario the false positives, the
+  drops, the agent's CPU/RSS and the health after each fault
+  (`docs/validation/results/benign-2026-11-30-{ubuntu2404,alma9}.md`).
+
+  | | Ubuntu 24.04, 6.8 | AlmaLinux 9.9, 5.14 |
+  |---|---|---|
+  | workloads without a false positive | 2 of 7 (`w-mac`, `w-forkexec`) | 1 of 7 (`w-forkexec`) |
+  | root's `tar czf /etc` | fails: `agent.sig.key` refused (`NN-L-AT-001` ×2) | the same; with a backup's mass `touch` it led to COMBAT and a signed kill + quarantine of two (exited) trees |
+  | root's `bpftool prog show` | `NN-L-BPF-002` High ×99 | ×99 |
+  | events dropped by the workloads | 4 025 exec events under the fork/exec storm | 0 |
+  | agent CPU p99 / RSS, workloads | 11–64 % / 84–95 MiB | 6–39 % / 74–83 MiB |
+  | syscall overhead, open / exec / connect | +23 / +22 / +31 % | +42 / +20 / +19 % |
+  | SIGKILL, OOM kill, clock jump, ring flood | back and healthy after each | the same |
+  | N-2 (`v0.1.0-alpha`) → N → rollback → N | rc 0, healthy at each step | the same (`utempter` killed under `script`: `NN-L-FIM-019`) |
+  | reboot in the middle of an upgrade | the old agent came back healthy; the upgrade run again went through | the same |
+  | state directory on its own filesystem | the agent refuses to start (`agent_mounts`, by design); once the window is gone its unmount is refused too: a reboot is the only way back | the agent refuses to start; unmounted at once, it came back (the late unmount not tried) |
+
+  The two guests ran at the same time on one host: the CPU and benchmark
+  figures carry that noise.
 - Lot M16 (lane M, a flaky test root-caused; no level change, host only,
   no lab round: no product path changed). The forked child of
   `open_sensor::a_fuse_over_proc_does_not_hold_the_rule_refresh` died of
@@ -15771,6 +15793,115 @@ no level changed.
   test (48 waiters parked in the harness) failed 10 of 10 the old way and
   passed 220 of 220. The agent's own forks and `pre_exec` hooks make only
   system calls before `exec` or `_exit`: not affected.
+- Lot M15 (lane M, self-protection evidence: in the event bus, a flood
+  never drowns the refusal it hides; no level change). What it guarantees:
+  a refusal that reaches user space is never lost silently — judged, or
+  named in a signed row; what it does not: a refusal flood on every CPU can
+  still spend the kernel's per-CPU budget of attempt records or fill its
+  ring before user space (counted drops, stages 1–2; the eBPF follow-up). Lot 2.4b's lab saw the event bus's
+  tamper queue drop every refused operation under a sustained `bpf()`
+  flood (the `bpf()` records took every flood slot; each refusal waited
+  50 ms and was dropped): the deny held, the chain only counted the drops.
+  P0's flood slots are now two lanes, each leaving the other a quarter of
+  them (720 of 960 at most per lane); on a saturated lane a uid holding an
+  eighth of the refusals' lane is not made to wait, and the lane's waits
+  come from a budget of 100 ms a second, whatever the identity; every
+  refusal not queued is named in a signed `event_bus_refusals` row per
+  (actor, object, hook), then per (object, hook) and per hook, at a bounded
+  size (`docs/architecture/EVENT_BUS.md` §2c-2). Host tests: 10 in nn-core,
+  12 in nn-linux, 1 in the agent; `a_bpf_flood_leaves_the_refusals_their_lane` and the
+  flooder's wait (50 refusals: 1.07 s on `main`, none made to wait here)
+  fail on `main`. Two older bus tests changed their input, not their
+  assertions: the waiting refusal is another actor's, and a `bpf()` record
+  fills the `bpf()` lane's reserve for "P0 full but the reserve". The lab
+  round also found the record budget's variant: a root flood of refusals
+  spent uid 0's NN-L-AT-001 budget and another program's refusals were held
+  under their `comm` alone; a held refusal's sample is now its hook and
+  object (`a_held_refusal_is_named_by_its_hook_and_object`). Mutants: 40 of
+  40 caught (5 survivors of the first rounds got tests).
+
+  The review's fix round: the share was per (uid, `comm`), which root picks
+  — a second `comm`, or nine, made the flood "under share" again, each
+  refusal holding the pump its 50 ms as before (the review's probe). The
+  share is now the uid's, and the waits on the saturated lane come from a
+  budget of two waits a second (`WaitBudget`): past it, every refusal that
+  finds no room at once is named at once, whatever its uid or `comm`
+  (`a_flood_that_renames_itself_is_not_made_to_wait`,
+  `a_flood_over_many_uids_waits_at_most_its_budget`,
+  `what_a_refusal_did_not_wait_goes_back_to_the_budget`: they fail on the
+  PR's first head). The bus's own held samples (coalesced repeats, capped
+  refusals, evicted windows) are keyed by hook and object like the agent's
+  (`refusal_held_sample`), and the `event_bus_refusals` row is signed with
+  P0's drop row, within a second of a drop
+  (`the_refusals_dropped_are_named_with_p0_s_drop_row`).
+
+  Lab, ubuntu2404 (6.8), the same probe on this branch and on `main`: 4
+  root `bpftool` loops and 2 root loops of refused `chmod`s of `admin.pub`
+  (CPUs 0–1), the decision thread stalled 25 s (the lab trigger, as at a
+  start), and from another program on CPU 3 — a CPU without the flood, so
+  the kernel's per-CPU budget of attempt records was not the flood's —
+  three `chattr -i` of the state directory and three `chmod` of
+  `admin.pub` during the stall:
+
+  | | `main` | this branch |
+  |---|---|---|
+  | P0 refusals dropped (signed `event_bus_drop`) | 474 | 2,351 (2,326 not made to wait) |
+  | the 6 attempts in the signed chain with pid, hook and object | 0 | 6 (`event_bus_refusals`, per actor) |
+  | the flood named | `event_bus_capped` (bpftool, chmod) | the same, and `event_bus_refusals` (8 keys of `chmod`, the rest per object: 2,321 with first and last pid) |
+  | audit chain | verified | verified |
+
+  Without the stall (rounds 1–3: the flood alone, or a stall trigger the
+  agent's run directory refused outside a window), P0 never filled on 6.8 —
+  the cap kept the `bpftool` flood within the consumer; its kernel ring
+  dropped 17,000 records a second instead — and every attempt was judged
+  on both: an NN-L-AT-001 record each with the `bpftool` flood alone
+  (rounds 1–2); with the `chmod` flood (round 3, before the held-sample
+  change) held by uid 0's record budget, 2 of 6 named by `comm` and first
+  pid, 4 only counted.
+
+  Lab after the review's fixes, ubuntu2404 (6.8), round 5: the same load
+  and stall, but the root loops of refused `chmod`s cycle over 12 program
+  names (no (uid, `comm`) holds the lane's share), on this branch and on
+  the PR's first head (share per (uid, `comm`)); the attempts again from
+  another program on CPU 3, a CPU without the flood:
+
+  | | first head | this branch |
+  |---|---|---|
+  | P0 refusals dropped (signed `event_bus_drop`) | 457 | 2,358 |
+  | of them not made to wait | 0 | 2,337 (the flood's uid over its share; budget not reached) |
+  | the 6 attempts in the signed chain with pid, hook and object | 3 (the 3 `chattr -i` nowhere) | 6 (`event_bus_refusals`, per actor) |
+  | `event_bus_refusals` rows | 3 | 25 (with P0's drop rows, about one a second) |
+  | audit chain | verified | verified |
+
+  The flood under many uids, where only the wait budget bounds the pump,
+  is the host tests' (`a_flood_over_many_uids_waits_at_most_its_budget`),
+  not measured in the lab.
+- Lot M17 (lane M, a flaky test root-caused; no level change, host only,
+  no lab round: no product path changed).
+  `chainlog::tests::a_torn_manifest_tail_is_attested_even_if_the_first_attestation_fails`
+  failed once in CI with "cut after its row". The evidence path was checked
+  first: in every failing run the manifest's torn tail was attested once
+  (the right offset and fingerprint), the log set verified, and the file
+  was exactly the clean rows plus the attesting row. Cause: the test looked
+  for the long fragment's `xxx` in the whole manifest text, where the base64
+  `agent_sig` of a genuine row holds it too (a fresh key and time each run;
+  nine signatures per run, about one run in 350). A diagnostic build failed
+  8 of 3000 times under load, each with `xxx` inside a signature, including
+  runs whose fragment has no `x` at all. Before the fix: 2 of 2000 (16
+  parallel copies), 8 of 3000 (24 copies beside 24 CPU spinners and 4 GB
+  held), 5 of 1500 (8 copies on one CPU). Fix: the test checks the clean
+  rows unchanged, every line after them a genuine signed row, the
+  attestation first, and the closing newline; a fragment byte cannot stand
+  in a genuine row. Three mutants of the cut (no cut, one byte long, one
+  byte short) each fail it. After the fix, under the same three loads: 0 of
+  3000, 0 of 1500 and 0 of 2000 (15 of 6500 before). In the same gates,
+  `anti_tamper::successor::tests::no_other_writer_is_the_kernel_s_count_of_writable_files`
+  failed 3 of 3 full runs (400 of 400 alone): another test's fork or
+  spawn, made while the test's writer or shared mapping was open, held the
+  writable file in the child until its exec or exit, and the read lease saw
+  a writer (shown on the host: a forked child holding a closed writer makes
+  `F_SETLEASE` fail with `EAGAIN` until it exits). It runs alone now
+  (`fuse_testing::alone()`); the gates then passed.
 - Lot 2.6 (S2 lane U, the integrity round's host signals and the agent's
   CPUs; no level change). The integrity round signs, without refusing,
   what the host does around the agent: a directory of the agent's that no

@@ -346,6 +346,55 @@ how.
   ([EVIDENCE_CHAINS.md](EVIDENCE_CHAINS.md)). *Evidence:*
   `a_rotation_during_the_verify_is_not_a_shorter_chain` (the same race, on
   the verifier).
+- **Under a flood, a refused operation can reach the chain as part of a
+  summary (lot M15).** When the event bus's tamper queue cannot take a
+  refusal, the refusal is named in a signed `event_bus_refusals` row per
+  actor, object and hook, with its count and first and last time — not
+  judged on its own, and not an `NN-L-AT-001` record. A row keeps its keys
+  first come, for its interval (about a second while refusals are dropped,
+  else 10 s): at most 128 (actor, object, hook) keys, 8 per actor group
+  (uid and `comm`, which root changes freely: 16 groups fill them); then
+  128 (object, hook) keys with only the first and last actor (root fills
+  them too, for instance with signals: the "object" is the signal and the
+  protected process); past those, per hook only, where another actor's
+  refusal on another object is counted but its actor and object are named
+  only if it was the hook's first or last of the row. *For you:*
+  `event_bus_drop` and `TelemetryLoss` still say that a flood was on; read
+  the `event_bus_refusals` rows for who tried what. *Evidence:*
+  `every_refusal_not_queued_is_signed_by_actor_object_and_hook`,
+  `past_every_bound_the_summary_is_bounded_and_counts_all`.
+- **A refusal the kernel did not record is only counted (lot M15).** The
+  kernel records at most 50 refused attempts a second per CPU, a budget
+  shared by every process on that CPU, in a ring of bounded size. A root
+  flood of refusals on every CPU spends that budget (it costs little and
+  needs no stall), and another process's refusal on any CPU is then not
+  recorded at all: the deny holds, but only its count is signed
+  (`ringbuf_drop`, stage 1 or 2 of the loss stages, past the threshold
+  `TelemetryLoss`), never who or what. What lot M15 guarantees starts at
+  user space: a refusal the bus receives is never lost silently. *For
+  you:* a `TelemetryLoss` with the attempt budget's or the ring's drops
+  during a tamper attempt means attempts may be missing from the chain.
+  *Evidence:* `attempt_denials_over_budget_are_a_security_loss`,
+  `the_stages_split_the_kernel_s_drops_and_name_the_rest`.
+- **A refusal held past the record budget can be counted, not named.**
+  Past NN-L-AT-001's record budget of a uid, a held refusal is a sample of
+  the signed `detections_held` row, by its hook and object, with at most 8
+  samples per (rule, uid) in a row; past them, the refusals of that uid are
+  counted only. *Evidence:* `a_held_refusal_is_named_by_its_hook_and_object`.
+- **An actor in the refusals' row has no start time.** It is its uid,
+  `comm` and pid: two processes with the same pid (reused by chance, or
+  chosen by root with `clone3` and `set_tid`), uid, `comm`, hook and object
+  within one row are one key — the count is right, the two identities are
+  not separable. *Evidence:*
+  `a_refusal_not_queued_is_named_by_actor_object_and_hook` (the key).
+- **A few refusals are counted, not named, at the edges.** Those a pump
+  had read when the bus closed at the stop are counted in the signed stop
+  row, not named. An agent that crashes loses at most about a second of
+  the names of the refusals dropped (the capped ones: up to the 10 s
+  sample); the drops themselves are signed within a second. A row whose
+  append fails is lost, its refusals still counted in the drop rows.
+  *Evidence:* `the_stop_counts_and_signs_what_is_still_queued`,
+  `the_refusals_dropped_are_named_with_p0_s_drop_row`.
 
 ## Self-protection against root
 
@@ -1121,6 +1170,20 @@ reads `would have: <action>` when `enforcing` would have acted. The
 [rule catalogue](https://github.com/northnarrow/northnarrow-new/blob/main/docs/detection/RULE_CATALOGUE.md)
 lists the known false positives of each rule.
 
+- **Do not switch a host that matters to `enforcing` yet.** The
+  benign-workload harness (lot 2.8a; results in
+  `docs/validation/results/benign-2026-11-30-*.md`) ran ordinary
+  administration under `enforcing` on Ubuntu 24.04 and AlmaLinux 9. A
+  backup of `/etc` with an rsync mirror, followed by a cron drop-in
+  install, took the posture to COMBAT, and NEUTRALIZE signed attempted
+  kills and quarantines of benign processes (the targets had already
+  exited). The `utempter` helper of `script -qec` (the terminal
+  `install.sh` needs) was a kill target too (`NN-L-FIM-019`). The
+  `alpha` profile records instead of acting, by design
+  ([`ALPHA_PROFILE.md`](ALPHA_PROFILE.md)); the harness itself ran only
+  `enforcing`. The noise and
+  COMBAT-safety work that fixes them is planned right after
+  `v0.1.2-alpha`. *Evidence:* lot 2.8a.
 - **Expected on a quiet host, at Low:** one `NN-L-BPF-002` at each start
   of the agent or the watchdog; records at boot for systemd's own BPF
   programs; logrotate's daily run; on Debian 13 and Ubuntu 26.04 cloud
