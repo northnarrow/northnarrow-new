@@ -317,6 +317,34 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   restored agent adopt its own set again
   (`a_refused_handover_s_rollback_waits_for_the_new_agent_s_exit`).
 
+- Lot M15: in the event bus, a flood no longer drowns the refusal it
+  hides — a refusal that reaches user space is never lost silently (it is
+  judged, or named in a signed row). Under a sustained `bpf()` flood
+  (root's `bpftool` loops), the `bpf()` records took every flood slot of
+  the event bus's tamper queue, and each refused operation waited 50 ms and
+  was dropped — the real attack's among them, signed only as a count. The
+  queue's flood slots are now two lanes, the refusals' and the `bpf()`
+  records', each leaving the other at least a quarter of them; on a
+  saturated lane, a uid that holds an eighth of the refusals' lane is not
+  made to wait, and the lane's waits come from a budget of 100 ms a second,
+  past which every refusal that finds no room at once is not made to wait
+  whatever its uid or program name — so a flood holds the refusals' pump
+  at most that long a second however it names itself, and another uid's
+  refusal takes the next free slot; and every refusal the queue does not
+  take, a capped one included, is named in a signed `event_bus_refusals`
+  row within a second of a drop and at each sample — per (actor, object,
+  hook) with its count and its first and last time, then per (object,
+  hook) and per hook with their first and last actor, at a bounded size.
+  The drops stay counted in `event_bus_drop` and raise `TelemetryLoss` as
+  before (`docs/architecture/EVENT_BUS.md` §2c-2). And when a root flood of
+  refusals spends uid 0's NN-L-AT-001 record budget, a held refusal's
+  sample in `detections_held` is now its hook and object (with the `comm`
+  and pid that tried), not its `comm` alone — in the agent's held records
+  and the bus's held repeats and capped refusals alike: another program's
+  refusal of another operation or object keeps a sample of its own. Not
+  covered: a refusal flood on every CPU can still spend the kernel's
+  per-CPU budget of attempt records, or fill its ring, before user space —
+  those refusals are counted drops, not named (KNOWN_LIMITATIONS).
 - Lot M13: four tests that failed now and then, each traced to its cause.
   `nn-admin chain verify` (and every full check of a rotating log) could
   report a set `OK` with rows missing, or a false break, when the agent
