@@ -530,13 +530,21 @@ pub(crate) fn ladder(
         exempt.clone(),
         cli.resolved_watchdog_exe(),
     );
-    match ladder_slot.set(Arc::clone(&ladder), |ladder, entry| {
-        ladder.engage(&entry, Instant::now())
-    }) {
+    // The review of #668 (P3-7): the entry that waited engages the ladder
+    // only if the posture is still COMBAT — one that ended meanwhile (its
+    // decay hook was not armed yet) is dropped, never engaged late.
+    match ladder_slot.set(
+        Arc::clone(&ladder),
+        || posture.current_kind() == PostureKind::Combat,
+        |ladder, entry| ladder.engage(&entry, Instant::now()),
+    ) {
         Set::Already => warn!("COMBAT ladder slot already set — unexpected double-init"),
         Set::Drained => {
             warn!("a COMBAT entered before the ladder was armed: its entry engages the ladder now")
         }
+        Set::Stale => warn!(
+            "a COMBAT entered before the ladder was armed and ended before it: its entry is dropped"
+        ),
         Set::Empty => {}
     }
     info!(
@@ -648,6 +656,8 @@ pub(crate) enum Set {
     Empty,
     /// Set, and the entry that waited was handed to it.
     Drained,
+    /// Set; an entry waited, no longer current: dropped, not handed.
+    Stale,
     /// It was set already: left as it was.
     Already,
 }
@@ -697,9 +707,16 @@ impl<T: Clone, E: Clone> HookSlot<T, E> {
     }
 
     /// Set the value — once — and hand it the entry that waited, if one
-    /// did (`drain`, under the slot's lock: a hook that fires meanwhile
-    /// waits, then finds the value).
-    pub(crate) fn set(&self, value: T, drain: impl FnOnce(&T, E)) -> Set {
+    /// did and it is `still` current (`drain`, under the slot's lock: a
+    /// hook that fires meanwhile waits, then finds the value). The review
+    /// of #668 (P3-7): an entry no longer current (its COMBAT ended before
+    /// the set) is dropped.
+    pub(crate) fn set(
+        &self,
+        value: T,
+        still: impl FnOnce() -> bool,
+        drain: impl FnOnce(&T, E),
+    ) -> Set {
         let mut s = self.state.lock();
         if s.0.is_some() {
             return Set::Already;
@@ -707,12 +724,13 @@ impl<T: Clone, E: Clone> HookSlot<T, E> {
         let waited = s.1.take();
         s.0 = Some(value);
         match waited {
-            Some(e) => {
+            Some(e) if still() => {
                 if let Some(v) = &s.0 {
                     drain(v, e);
                 }
                 Set::Drained
             }
+            Some(_) => Set::Stale,
             None => Set::Empty,
         }
     }
@@ -728,11 +746,17 @@ mod hook_slot_tests {
         assert_eq!(slot.get_or_keep(&"first"), None);
         assert_eq!(slot.get_or_keep(&"latest"), None);
         let mut handed = Vec::new();
-        assert_eq!(slot.set(7, |v, e| handed.push((*v, e))), Set::Drained);
+        assert_eq!(
+            slot.set(7, || true, |v, e| handed.push((*v, e))),
+            Set::Drained
+        );
         assert_eq!(handed, vec![(7, "latest")]);
         // once set, the hooks find it and nothing waits any more
         assert_eq!(slot.get_or_keep(&"after"), Some(7));
-        assert_eq!(slot.set(8, |_, _| panic!("handed twice")), Set::Already);
+        assert_eq!(
+            slot.set(8, || true, |_, _| panic!("handed twice")),
+            Set::Already
+        );
         assert_eq!(slot.get_or_drop(), Some(7));
     }
 
@@ -742,15 +766,39 @@ mod hook_slot_tests {
         assert_eq!(slot.get_or_keep(&"entry"), None);
         assert_eq!(slot.get_or_drop(), None);
         assert_eq!(
-            slot.set(1, |_, _| panic!("a released entry engaged")),
+            slot.set(1, || true, |_, _| panic!("a released entry engaged")),
             Set::Empty
+        );
+    }
+
+    /// The review of #668 (P3-7): an entry whose COMBAT ended before the
+    /// set (the posture no longer COMBAT) is dropped at the set, never
+    /// engaged late; the start's set asks the posture.
+    #[test]
+    fn an_entry_whose_combat_ended_before_the_set_is_dropped() {
+        let slot: HookSlot<u32, &str> = HookSlot::new();
+        assert_eq!(slot.get_or_keep(&"entry"), None);
+        assert_eq!(
+            slot.set(1, || false, |_, _| panic!("a stale entry engaged")),
+            Set::Stale
+        );
+        assert_eq!(slot.get_or_keep(&"after"), Some(1));
+        let code = include_str!("posture.rs");
+        let at = code.find("match ladder_slot.set(").unwrap();
+        assert!(
+            code[at..at + 200].contains("|| posture.current_kind() == PostureKind::Combat,"),
+            "{}",
+            &code[at..at + 200]
         );
     }
 
     #[test]
     fn a_slot_set_with_no_entry_hands_nothing() {
         let slot: HookSlot<u32, &str> = HookSlot::new();
-        assert_eq!(slot.set(3, |_, _| panic!("nothing waited")), Set::Empty);
+        assert_eq!(
+            slot.set(3, || true, |_, _| panic!("nothing waited")),
+            Set::Empty
+        );
         assert_eq!(slot.get_or_keep(&"x"), Some(3));
     }
 
@@ -771,9 +819,13 @@ mod hook_slot_tests {
                 })
             };
             let at_set = Arc::clone(&engaged);
-            slot.set(9, |_, _| {
-                at_set.fetch_add(1, Ordering::SeqCst);
-            });
+            slot.set(
+                9,
+                || true,
+                |_, _| {
+                    at_set.fetch_add(1, Ordering::SeqCst);
+                },
+            );
             hook.join().unwrap();
             assert_eq!(engaged.load(Ordering::SeqCst), 1);
         }

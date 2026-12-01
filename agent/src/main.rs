@@ -76,15 +76,49 @@ mod tests {
     /// Lot 2.6 (the CI's privileged worker suites): a thread started here
     /// made every worker (this binary, `--worker`) refuse its sandbox — a
     /// worker must be its process's only thread — and ran beside the
-    /// start's one-thread steps. `main` starts none before the start.
+    /// start's one-thread steps. `main` hands over to the start, and no
+    /// code of this file starts a thread before it — the review of #668
+    /// (P3-8): `main`'s body alone was read, so a thread started by a
+    /// helper it calls (`bound_arenas`) passed.
     #[test]
     fn main_starts_no_thread_before_the_start() {
         let src = include_str!("main.rs");
         let at = src.find("fn main() -> anyhow::Result<()> {").unwrap();
         let body = &src[at..at + src[at..].find("\n}\n").unwrap()];
         assert!(body.contains("northnarrow_agent::boot::main()"), "{body}");
-        for word in ["spawn", "thread", "Builder"] {
-            assert!(!body.contains(word), "`{word}` in main: {body}");
-        }
+        assert_eq!(thread_words(src), Vec::<String>::new());
+    }
+
+    /// The words of a thread's start in the code of `src` before its tests
+    /// (comments left out).
+    fn thread_words(src: &str) -> Vec<String> {
+        let code = &src[..src.find("#[cfg(test)]\nmod tests").unwrap_or(src.len())];
+        code.lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .flat_map(|l| {
+                ["spawn", "thread", "Builder", "tokio", "rayon", "fork"]
+                    .into_iter()
+                    .filter(move |w| l.contains(w))
+                    .map(move |w| format!("`{w}` in: {}", l.trim()))
+            })
+            .collect()
+    }
+
+    /// The review of #668 (P3-8): the ratchet reads every function of the
+    /// file, not `main` alone — a thread a helper starts is caught.
+    #[test]
+    fn a_thread_started_by_a_helper_of_main_is_caught() {
+        let planted = "fn bound_arenas() -> bool {\n    \
+                       std::thread::Builder::new().spawn(|| {}).is_ok()\n}\n\
+                       fn main() -> anyhow::Result<()> {\n    \
+                       bound_arenas();\n    northnarrow_agent::boot::main()\n}\n";
+        assert_eq!(
+            thread_words(planted).len(),
+            3,
+            "{:?}",
+            thread_words(planted)
+        );
+        let commented = "// a thread here would be refused\nfn main() {}\n";
+        assert!(thread_words(commented).is_empty());
     }
 }
