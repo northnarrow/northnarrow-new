@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thank you for helping! `sudo nn-admin feedback-report` writes a file with numbers about how NorthNarrow behaves on your kind of system: no user names, host names, IP addresses, file paths of yours or command lines (the full list of fields is in `docs/FEEDBACK.md`).
+        Thank you for helping! `sudo nn-admin feedback-report` writes a file with numbers, and words from fixed lists, about how NorthNarrow behaves on your kind of system: no user names, host names, IP addresses, file paths of yours or command lines (the full list of fields is in `docs/FEEDBACK.md`).
 
         **Please read every line of the report before you paste it.** Paste only what you have read. If you paste something personal by mistake, say so here and we will delete it.
   - type: textarea

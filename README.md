@@ -519,9 +519,10 @@ binaries and its eBPF object with the manifest, and refuses to start on a mismat
 
 Tried it? **[Tell us how it went](https://github.com/northnarrow/northnarrow-new/discussions/645)**, even just "it works" or "it won't start". The rest of this section is for precise reports.
 
-- **An anonymous feedback report:** `sudo nn-admin feedback-report` writes a file of numbers about
-  how NorthNarrow behaves on your kind of system, with no personal data; read it, then share it by
-  hand if you wish ([`FEEDBACK.md`](docs/FEEDBACK.md)). Nothing is ever sent automatically.
+- **An anonymous feedback report:** `sudo nn-admin feedback-report` writes a file of numbers, and
+  words from fixed lists, about how NorthNarrow behaves on your kind of system, with no personal
+  data; read it, then share it by hand if you wish ([`FEEDBACK.md`](docs/FEEDBACK.md)). Nothing is
+  ever sent automatically.
 
 - **A bug, a false positive or a detection gap:** open an issue with its template
   ([new issue](https://github.com/northnarrow/northnarrow-new/issues/new/choose)): *Bug report*,
