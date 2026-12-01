@@ -88,6 +88,21 @@ pub trait AdminHost {
 
     /// The fix round of #654 (decision 2): `window-run`'s supervisor.
     fn supervisor(&self) -> Box<dyn Supervisor>;
+
+    /// `feedback-report`'s reads of the host's files: the kernel's views
+    /// beneath the roots the host anchors (the agent's `kernel_roots`).
+    fn host_files(&self) -> Box<dyn HostFiles>;
+}
+
+/// What `feedback-report` reads of the host: read-only, by absolute path
+/// (`/proc/meminfo`, `/sys/kernel/security/lsm`, `/etc/os-release`). Never
+/// a socket.
+pub trait HostFiles {
+    fn read_to_string(&self, path: &Path) -> std::io::Result<String>;
+    fn read_link(&self, path: &Path) -> std::io::Result<PathBuf>;
+    /// The names in a directory (a name that is not UTF-8 left out).
+    fn read_dir(&self, path: &Path) -> std::io::Result<Vec<String>>;
+    fn exists(&self, path: &Path) -> std::io::Result<bool>;
 }
 
 /// The fix round of #654 (decision 2): what `window-run` needs of the
