@@ -232,7 +232,7 @@ fn successor_refused(ov: &TrustedInstallerOverride, why: String) -> WindowReply 
 /// staged successors (`req.agent`, `req.watchdog`). Our installer only:
 /// a member of the window `req.generation` ([`TrustedInstallerOverride::window_member`])
 /// whose parent is the script the window's root runs
-/// ([`successor::installer_line`]). Each file is opened once, judged,
+/// ([`successor::requester_line`]; lot 2.4c: a package flow's scriptlet and script held to our manifest by their content). Each file is opened once, judged,
 /// hashed through that descriptor against the `MANIFEST.sha256` of that
 /// script's tree, and its inode registered with its generation
 /// ([`successor::stage`]); the record naming both is signed.
@@ -263,23 +263,33 @@ pub(in crate::admin) fn dispatch_window_successor(
             proc.exe(p)
                 .map(|(_, exe)| nn_core::anti_tamper::trusted_installer::is_system_shell(&exe))
         };
-        // lot 2.4c: a package's scriptlet (its environment names our package)
-        let ours = |p: u32| {
+        // lot 2.4c: a package's scriptlet — its environment names our
+        // package (never the identity on its own: both scripts of its line
+        // are held to our manifest by their content, `requester_line`)
+        let named = |p: u32| {
             proc.environ(p).map(|env| {
                 nn_core::anti_tamper::trusted_installer::is_our_scriptlet_env(
                     env.iter().map(String::as_str),
                 )
             })
         };
-        let script_pid = successor::installer_line(
+        let manifest = |p: u32| installer_manifest(&proc, p, &kind);
+        let digest = |p: u32| {
+            let argv = proc.cmdline(p)?;
+            successor::file_digest(successor::shell_file(&argv)?)
+        };
+        let (_, manifest) = successor::requester_line(
             requester,
             (root_tgid, root_start),
             &kind,
-            &hop,
-            &shell,
-            &ours,
+            &successor::LineReaders {
+                hop: &hop,
+                shell: &shell,
+                named: &named,
+                manifest: &manifest,
+                digest: &digest,
+            },
         )?;
-        let manifest = installer_manifest(&proc, script_pid, &kind)?;
         // lot 2.4c: the package flow replaced the running image's path
         // (` (deleted)`); the role binaries are named by that path
         let own = successor::image_path(
@@ -391,7 +401,9 @@ fn installer_manifest(
         .and_then(Path::parent)
         .ok_or_else(|| format!("the script {} is in no tree", script.display()))?;
     // lot 2.4c: a package manager's window — our package's own script only
-    if kind == "package-manager" && tree != Path::new(nn_linux::anti_tamper::successor::PACKAGE_TREE) {
+    if kind == "package-manager"
+        && tree != Path::new(nn_linux::anti_tamper::successor::PACKAGE_TREE)
+    {
         return Err(format!(
             "the script {} is not our package's (a package flow's successors are named from {})",
             script.display(),

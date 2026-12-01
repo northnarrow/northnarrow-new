@@ -3728,6 +3728,9 @@ if [[ $MODE == stop ]]; then
     # Written before anything is stopped: if a later step fails, the
     # package's abort hook still knows what to start again.
     rm -f "$PKG_RESTART_FILE"
+    # lot 2.4c: a new package transaction (an upgrade, a reinstall, the
+    # removal) ends the refusal a rolled-back one left (pkg_rolled_back_check)
+    rm -f -- "$PKG_ROLLED_BACK_FILE"
     if (( ${#UNITS_TO_RESTART[@]} )); then
         printf '%s\n' "${UNITS_TO_RESTART[@]}" > "$PKG_RESTART_FILE"
         UPGRADE=1

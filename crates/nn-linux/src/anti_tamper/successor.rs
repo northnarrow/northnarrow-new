@@ -126,6 +126,12 @@ pub static REFUSALS: Mutex<RefusalBudget> = Mutex::new(RefusalBudget {
 /// that name. No line, two lines, or a malformed digest: refused (a tree
 /// whose manifest cannot name the binary cannot vouch for it).
 pub fn manifest_digest(text: &str, name: &str) -> Result<[u8; 32], String> {
+    manifest_line(text, name)?.ok_or_else(|| format!("MANIFEST.sha256 names no {name}"))
+}
+
+/// [`manifest_digest`], `None` when no line names `name` (lot 2.4c: the
+/// configure hook has one name per package format).
+fn manifest_line(text: &str, name: &str) -> Result<Option<[u8; 32]>, String> {
     let mut found: Option<[u8; 32]> = None;
     for line in text.lines() {
         let Some((hexd, path)) = line.split_once(char::is_whitespace) else {
@@ -142,7 +148,7 @@ pub fn manifest_digest(text: &str, name: &str) -> Result<[u8; 32], String> {
             return Err(format!("MANIFEST.sha256 names {name} twice"));
         }
     }
-    found.ok_or_else(|| format!("MANIFEST.sha256 names no {name}"))
+    Ok(found)
 }
 
 /// Lot 2.4b: the offset of `inode.i_generation` that the hooks read on
@@ -536,12 +542,13 @@ fn role_name(role: u8) -> &'static str {
 /// shell, its direct child). Lot 2.4c (the package flow): for a
 /// `package-manager` root, the script our package's scriptlet runs (the
 /// deb postinst, the rpm `%post`: a system shell, the root's direct child)
-/// — that scriptlet or the script marked as our package's (`ours`, its
-/// environment: `DPKG_MAINTSCRIPT_PACKAGE`, or the `RPM_PACKAGE_NAME` our
-/// rpm hooks export), the script's tree checked by the caller
-/// ([`PACKAGE_TREE`]). `hop` gives a process's parent and start, `shell`
-/// whether it runs a system shell. `Ok` the script's shell (its pid);
-/// `Err` why.
+/// — that scriptlet or the script naming our package in its environment
+/// (`ours`: `DPKG_MAINTSCRIPT_PACKAGE`, or the `RPM_PACKAGE_NAME` our rpm
+/// hooks export). A name any process can give itself is never the
+/// identity on its own: [`requester_line`] then holds both scripts of the
+/// line to our package's manifest by their content. `hop` gives a
+/// process's parent and start, `shell` whether it runs a system shell.
+/// `Ok` the script's shell (its pid); `Err` why.
 pub fn installer_line(
     requester: u32,
     (root_tgid, root_start): (u32, u64),
@@ -595,6 +602,135 @@ pub fn installer_line(
         ));
     }
     Ok(script)
+}
+
+/// Lot 2.4c: the names our package's `MANIFEST.sha256` gives the hook
+/// that names a package flow's successors (the configure step): the
+/// deb's `postinst` as dpkg runs it, the rpm's `%post` as rpm writes it
+/// for its shell (`deploy/release/mk-packages.sh`). The pre-unpack hook
+/// names none.
+pub const CONFIGURE_HOOKS: [&str; 2] = ["deb-postinst", "rpm-post"];
+
+/// Lot 2.4c: the script our configure hook runs, by its manifest name.
+pub const PACKAGE_SCRIPT: &str = "install.sh";
+
+/// Lot 2.4c: the file a shell of our package's line runs — its command
+/// line's first argument, an absolute path: dpkg runs a maintainer script
+/// by its path (the kernel gives its `#!` shell that path), rpm its
+/// scriptlet's copy (`/bin/sh <file> <n>`), our hook `bash <install.sh>`.
+/// A shell given an option first (`-c` its code, `-s` its input, `-e`)
+/// runs nothing that is held to the manifest here: refused.
+pub fn shell_file(argv: &[String]) -> Result<&Path, String> {
+    match argv.get(1) {
+        Some(a) if a.starts_with('/') => Ok(Path::new(a)),
+        Some(a) => Err(format!(
+            "the shell runs {a:?} first, not a script file by its absolute path"
+        )),
+        None => Err("the shell runs no script file".to_string()),
+    }
+}
+
+/// Lot 2.4c: the SHA-256 of the file `path` — one descriptor, opened
+/// without following a symbolic link and never blocking: root's regular
+/// file that others may not write, at most 4 MiB.
+pub fn file_digest(path: &Path) -> Result<[u8; 32], String> {
+    let mut file = antitamper_bpf::kernel_roots::open(
+        path,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+    )
+    .map_err(|e| format!("{}: {e}", path.display()))?;
+    let m = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if !m.file_type().is_file() || m.uid() != 0 || m.mode() & 0o022 != 0 || m.len() > 4 << 20 {
+        return Err(format!(
+            "{} is not root's regular file of at most 4 MiB that others may not write",
+            path.display()
+        ));
+    }
+    digest_of(&mut file).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Lot 2.4c: both scripts of a package flow's line are our package's, by
+/// their content — the scriptlet runs our configure hook (`scriptlet`, the
+/// digest of the file its shell runs, is the manifest's for one of
+/// [`CONFIGURE_HOOKS`]) and the script it started is our `install.sh`
+/// (`script`, the manifest's [`PACKAGE_SCRIPT`]). Another package's
+/// scriptlet in the same transaction runs its own hook: refused, whatever
+/// its environment names.
+pub fn package_scripts_ours(
+    manifest: &str,
+    scriptlet: [u8; 32],
+    script: [u8; 32],
+) -> Result<(), String> {
+    let mut hooks = 0;
+    let mut matched = false;
+    for hook in CONFIGURE_HOOKS {
+        if let Some(d) = manifest_line(manifest, hook)? {
+            hooks += 1;
+            matched |= d == scriptlet;
+        }
+    }
+    if hooks == 0 {
+        return Err(format!(
+            "MANIFEST.sha256 names no configure hook ({}): the package names no successors",
+            CONFIGURE_HOOKS.join(", ")
+        ));
+    }
+    if !matched {
+        return Err(format!(
+            "the scriptlet runs no configure hook of our package (its file's SHA-256 is not \
+             MANIFEST.sha256's {}): another package's scriptlet names no successors",
+            CONFIGURE_HOOKS.join(" or ")
+        ));
+    }
+    if manifest_digest(manifest, PACKAGE_SCRIPT)? != script {
+        return Err(format!(
+            "the scriptlet's script is not our package's {PACKAGE_SCRIPT} (its SHA-256 is not \
+             MANIFEST.sha256's)"
+        ));
+    }
+    Ok(())
+}
+
+/// Lot 2.4c: what [`requester_line`] reads of the processes: a process's
+/// parent and start (`hop`), whether it runs a system shell (`shell`),
+/// whether its environment names our package (`named`), the manifest of
+/// the tree whose script a shell runs (`manifest`), and the SHA-256 of the
+/// file a shell runs (`digest`: [`shell_file`], [`file_digest`]).
+pub struct LineReaders<'a> {
+    pub hop: &'a dyn Fn(u32) -> Result<(u32, u64), String>,
+    pub shell: &'a dyn Fn(u32) -> Result<bool, String>,
+    pub named: &'a dyn Fn(u32) -> Result<bool, String>,
+    pub manifest: &'a dyn Fn(u32) -> Result<String, String>,
+    pub digest: &'a dyn Fn(u32) -> Result<[u8; 32], String>,
+}
+
+/// Lot 2.4c: whether `requester` names successors in a window of
+/// `root_kind` rooted at `root`, and the manifest they are held to. The
+/// line of [`installer_line`]; for a package manager's window, both
+/// scripts of that line held to the manifest by their content
+/// ([`package_scripts_ours`]): only our package's configure hook, in the
+/// transaction the window was opened for, names its unpack's successors.
+/// `Ok` (the script's pid, its tree's manifest); `Err` why.
+pub fn requester_line(
+    requester: u32,
+    root: (u32, u64),
+    root_kind: &str,
+    r: &LineReaders<'_>,
+) -> Result<(u32, String), String> {
+    let script = installer_line(requester, root, root_kind, r.hop, r.shell, r.named)?;
+    let manifest = (r.manifest)(script)?;
+    if root_kind == "package-manager" {
+        let (scriptlet, _) = (r.hop)(script)?;
+        let scriptlet_digest = (r.digest)(scriptlet)
+            .map_err(|e| format!("the requester's scriptlet {scriptlet}: {e}"))?;
+        let script_digest =
+            (r.digest)(script).map_err(|e| format!("the requester's script {script}: {e}"))?;
+        package_scripts_ours(&manifest, scriptlet_digest, script_digest)
+            .map_err(|e| format!("the requester's scriptlet {scriptlet}: {e}"))?;
+    }
+    Ok((script, manifest))
 }
 
 /// What a file looks like to the checks: owner, mode, device, inode,
@@ -1426,28 +1562,291 @@ mod tests {
         );
         for (req, root, shell, ours, why) in [
             // no process of the line is our package's
-            (900, root, &shell as &dyn Fn(u32) -> Result<bool, String>, &none as &dyn Fn(u32) -> Result<bool, String>, "neither 750 nor 800"),
+            (
+                900,
+                root,
+                &shell as &dyn Fn(u32) -> Result<bool, String>,
+                &none as &dyn Fn(u32) -> Result<bool, String>,
+                "neither 750 nor 800",
+            ),
             // another start of the root's pid
-            (900, (700, 71), &shell, &scriptlet, "not run by a scriptlet the root 700 started"),
+            (
+                900,
+                (700, 71),
+                &shell,
+                &scriptlet,
+                "not run by a scriptlet the root 700 started",
+            ),
             // the requester one process deeper: its script is not the scriptlet's
-            (950, root, &shell, &scriptlet, "not run by a scriptlet the root 700 started"),
+            (
+                950,
+                root,
+                &shell,
+                &scriptlet,
+                "not run by a scriptlet the root 700 started",
+            ),
             // the requester the scriptlet's own child: no script between
-            (960, root, &shell, &scriptlet, "not run by a scriptlet the root 700 started"),
+            (
+                960,
+                root,
+                &shell,
+                &scriptlet,
+                "not run by a scriptlet the root 700 started",
+            ),
             // the window's root one hop higher (the front end)
-            (900, (600, 60), &shell, &scriptlet, "not run by a scriptlet the root 600 started"),
+            (
+                900,
+                (600, 60),
+                &shell,
+                &scriptlet,
+                "not run by a scriptlet the root 600 started",
+            ),
         ] {
             let e = installer_line(req, root, "package-manager", &hop, shell, ours).unwrap_err();
             assert!(e.contains(why), "{req} {root:?}: {e}");
             assert!(e.contains("names no upgrade's successors"), "{e}");
         }
         let no_scriptlet_shell = |p: u32| Ok(p == 800);
-        let e = installer_line(900, root, "package-manager", &hop, &no_scriptlet_shell, &scriptlet)
-            .unwrap_err();
+        let e = installer_line(
+            900,
+            root,
+            "package-manager",
+            &hop,
+            &no_scriptlet_shell,
+            &scriptlet,
+        )
+        .unwrap_err();
         assert!(e.contains("scriptlet 750 runs no system shell"), "{e}");
         let no_script_shell = |p: u32| Ok(p == 750);
-        let e = installer_line(900, root, "package-manager", &hop, &no_script_shell, &scriptlet)
-            .unwrap_err();
+        let e = installer_line(
+            900,
+            root,
+            "package-manager",
+            &hop,
+            &no_script_shell,
+            &scriptlet,
+        )
+        .unwrap_err();
         assert!(e.contains("parent 800 runs no system shell"), "{e}");
+    }
+
+    /// Named test (lot 2.4c, the coordinator's strict delegation): in our
+    /// package's transaction (the package manager's window, opened for our
+    /// scriptlet), another package's scriptlet cannot register a successor
+    /// — not by naming our package in its environment, not by running our
+    /// `install.sh`: the file its shell runs is its own hook, not ours by
+    /// the manifest's digest. Only our configure hook (deb or rpm), running
+    /// our `install.sh`, names them; the manifest is the one the script's
+    /// tree gives, and every refusal says why.
+    #[test]
+    fn another_package_s_scriptlet_in_the_same_transaction_names_no_successor() {
+        use sha2::Digest;
+        let d = |b: &[u8]| -> [u8; 32] { sha2::Sha256::digest(b).into() };
+        let (deb_hook, rpm_hook, script, agent) = (
+            b"our postinst".as_slice(),
+            b"our %post".as_slice(),
+            b"our install.sh".as_slice(),
+            b"agent".as_slice(),
+        );
+        let manifest = format!(
+            "{}  ./usr/bin/northnarrow-agent\n{}  ./usr/share/northnarrow/deploy/install.sh\n\
+             {}  ./scriptlets/deb-postinst\n{}  ./scriptlets/rpm-post\n",
+            hex::encode(d(agent)),
+            hex::encode(d(script)),
+            hex::encode(d(deb_hook)),
+            hex::encode(d(rpm_hook)),
+        );
+        // 900 nn-admin -> 800 bash install.sh -> 750 sh <hook> -> 700 dpkg
+        let procs: std::collections::HashMap<u32, (u32, u64)> = [
+            (900, (800, 90)),
+            (800, (750, 80)),
+            (750, (700, 75)),
+            (700, (600, 70)),
+        ]
+        .into_iter()
+        .collect();
+        let hop = |p: u32| procs.get(&p).copied().ok_or_else(|| format!("{p} gone"));
+        let shell = |p: u32| Ok(p == 800 || p == 750);
+        // the foreign scriptlet names our package itself (self-declared)
+        let named = |_: u32| Ok(true);
+        let man = manifest.clone();
+        let read_manifest = move |p: u32| {
+            assert_eq!(p, 800, "the manifest of the script's tree");
+            Ok(man.clone())
+        };
+        let run = |hook: &[u8], scr: &[u8]| {
+            let (hook, scr) = (hook.to_vec(), scr.to_vec());
+            let digest = move |p: u32| match p {
+                750 => Ok(d(&hook)),
+                800 => Ok(d(&scr)),
+                other => Err(format!("{other} read")),
+            };
+            requester_line(
+                900,
+                (700, 70),
+                "package-manager",
+                &LineReaders {
+                    hop: &hop,
+                    shell: &shell,
+                    named: &named,
+                    manifest: &read_manifest,
+                    digest: &digest,
+                },
+            )
+        };
+        for hook in [deb_hook, rpm_hook] {
+            let (pid, m) = run(hook, script).unwrap();
+            assert_eq!((pid, m.as_str()), (800, manifest.as_str()));
+        }
+        // another package's hook, its environment naming ours, running our install.sh
+        let e = run(
+            b"#!/bin/sh\nexec bash /usr/share/northnarrow/deploy/install.sh",
+            script,
+        )
+        .unwrap_err();
+        assert!(e.contains("the requester's scriptlet 750"), "{e}");
+        assert!(
+            e.contains("another package's scriptlet names no successors"),
+            "{e}"
+        );
+        // our hook, but its script is not our install.sh
+        let e = run(deb_hook, b"another script").unwrap_err();
+        assert!(
+            e.contains(&format!("not our package's {PACKAGE_SCRIPT}")),
+            "{e}"
+        );
+        // the binary's digest is no hook's
+        let e = run(agent, script).unwrap_err();
+        assert!(e.contains("names no successors"), "{e}");
+        // a manifest that names no configure hook: no package flow's successor
+        assert!(
+            package_scripts_ours("", d(deb_hook), d(script))
+                .unwrap_err()
+                .contains("names no configure hook")
+        );
+        let only_deb = format!(
+            "{}  ./scriptlets/deb-postinst\n{}  ./usr/share/northnarrow/deploy/install.sh\n",
+            hex::encode(d(deb_hook)),
+            hex::encode(d(script))
+        );
+        assert!(package_scripts_ours(&only_deb, d(deb_hook), d(script)).is_ok());
+        assert!(package_scripts_ours(&only_deb, d(rpm_hook), d(script)).is_err());
+        // a hook named twice, or with no digest: refused, never guessed
+        let twice = format!("{only_deb}{}  ./x/deb-postinst\n", hex::encode(d(deb_hook)));
+        assert!(
+            package_scripts_ours(&twice, d(deb_hook), d(script))
+                .unwrap_err()
+                .contains("twice")
+        );
+        // any other window kind reads no script's content
+        let (pid, _) = requester_line(
+            900,
+            (800, 80),
+            "install-script",
+            &LineReaders {
+                hop: &hop,
+                shell: &shell,
+                named: &|_| Ok(false),
+                manifest: &|_| Ok(String::new()),
+                digest: &|p| Err(format!("{p} read")),
+            },
+        )
+        .unwrap();
+        assert_eq!(pid, 800);
+        // the line itself first: a requester the scriptlet's own child
+        let e = requester_line(
+            800,
+            (700, 70),
+            "package-manager",
+            &LineReaders {
+                hop: &hop,
+                shell: &shell,
+                named: &named,
+                manifest: &|p| Err(format!("{p} manifest read")),
+                digest: &|p| Err(format!("{p} read")),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            e.contains("not run by a scriptlet the root 700 started"),
+            "{e}"
+        );
+    }
+
+    /// Named test (lot 2.4c): a package line's script is hashed only as
+    /// root's regular file others may not write, through one descriptor
+    /// that follows no symbolic link.
+    #[test]
+    fn a_package_line_s_script_is_hashed_only_as_root_s_file() {
+        use sha2::Digest;
+        let want: [u8; 32] = sha2::Sha256::digest(std::fs::read("/etc/passwd").unwrap()).into();
+        assert_eq!(file_digest(Path::new("/etc/passwd")).unwrap(), want);
+        let dir = tempfile::tempdir().unwrap();
+        let mine = dir.path().join("hook");
+        std::fs::write(&mine, b"x").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink("/etc/passwd", &link).unwrap();
+        let e = file_digest(&link).unwrap_err();
+        assert!(e.contains("link"), "{e}");
+        // SAFETY: geteuid reads the caller's id, nothing else
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let e = file_digest(&mine).unwrap_err();
+        assert!(e.contains("not root's regular file"), "{e}");
+        assert!(
+            file_digest(Path::new("/etc"))
+                .unwrap_err()
+                .contains("not root's regular file")
+        );
+    }
+
+    /// Named test (lot 2.4c): the file a shell of the package line runs is
+    /// its first argument, an absolute path — never code or input it is
+    /// given, never a path relative to a directory it chose.
+    #[test]
+    fn a_package_line_s_script_is_the_shell_s_first_argument_by_its_path() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for (argv, want) in [
+            (
+                a(&[
+                    "/bin/sh",
+                    "/var/lib/dpkg/info/northnarrow.postinst",
+                    "configure",
+                    "0.2",
+                ]),
+                "/var/lib/dpkg/info/northnarrow.postinst",
+            ),
+            (
+                a(&["/bin/sh", "/var/tmp/rpm-tmp.Ab12", "2"]),
+                "/var/tmp/rpm-tmp.Ab12",
+            ),
+            (
+                a(&[
+                    "bash",
+                    "/usr/share/northnarrow/deploy/install.sh",
+                    "--package-configure",
+                ]),
+                "/usr/share/northnarrow/deploy/install.sh",
+            ),
+        ] {
+            assert_eq!(shell_file(&argv).unwrap(), Path::new(want));
+        }
+        for argv in [
+            a(&[
+                "/bin/sh",
+                "-c",
+                "code",
+                "/var/lib/dpkg/info/northnarrow.postinst",
+            ]),
+            a(&["/bin/sh", "-s"]),
+            a(&["/bin/sh", "-e", "/var/lib/dpkg/info/northnarrow.postinst"]),
+            a(&["bash", "deploy/install.sh"]),
+            a(&["/bin/sh"]),
+            a(&[]),
+        ] {
+            assert!(shell_file(&argv).is_err(), "{argv:?}");
+        }
     }
 
     /// Named test (lot 2.4c, the package flow): a package manager's window
@@ -1480,15 +1879,55 @@ mod tests {
         .unwrap();
         assert_eq!(ok.role, ROLE_WATCHDOG);
         for (path, f, placement, why) in [
-            (installed, facts(0, 0o100755, 2049, 10, true), pkg, "the image this role runs now"),
-            (staged, facts(0, 0o100755, 2049, 77, true), pkg, "a package's successor is the file its unpack installed"),
-            (Path::new("usr/bin/northnarrow-agent"), facts(0, 0o100755, 2049, 77, true), pkg, "not an absolute path"),
-            (installed, facts(1000, 0o100755, 2049, 77, true), pkg, "not root's"),
-            (installed, facts(0, 0o100775, 2049, 77, true), pkg, "not root's"),
-            (installed, facts(0, 0o100755, 2049, 77, false), pkg, "not a regular file"),
-            (installed, facts(0, 0o100755, 2050, 77, true), pkg, "another file system"),
+            (
+                installed,
+                facts(0, 0o100755, 2049, 10, true),
+                pkg,
+                "the image this role runs now",
+            ),
+            (
+                staged,
+                facts(0, 0o100755, 2049, 77, true),
+                pkg,
+                "a package's successor is the file its unpack installed",
+            ),
+            (
+                Path::new("usr/bin/northnarrow-agent"),
+                facts(0, 0o100755, 2049, 77, true),
+                pkg,
+                "not an absolute path",
+            ),
+            (
+                installed,
+                facts(1000, 0o100755, 2049, 77, true),
+                pkg,
+                "not root's",
+            ),
+            (
+                installed,
+                facts(0, 0o100775, 2049, 77, true),
+                pkg,
+                "not root's",
+            ),
+            (
+                installed,
+                facts(0, 0o100755, 2049, 77, false),
+                pkg,
+                "not a regular file",
+            ),
+            (
+                installed,
+                facts(0, 0o100755, 2050, 77, true),
+                pkg,
+                "another file system",
+            ),
             // our installer's window: the installed binary is never a successor
-            (installed, facts(0, 0o100755, 2049, 77, true), Placement::Staged, "the installed binary itself"),
+            (
+                installed,
+                facts(0, 0o100755, 2049, 77, true),
+                Placement::Staged,
+                "the installed binary itself",
+            ),
         ] {
             let e = judge_placed(ROLE_AGENT, path, installed, f, i, placement).unwrap_err();
             assert!(e.contains(why), "{path:?} {placement:?}: {e}");
@@ -1512,10 +1951,17 @@ mod tests {
             }
         );
         for kind in ["window-run", "install-script", "host-wide", ""] {
-            assert_eq!(placement_for(kind, Some((1, 2))), Placement::Staged, "{kind}");
+            assert_eq!(
+                placement_for(kind, Some((1, 2))),
+                Placement::Staged,
+                "{kind}"
+            );
         }
         for (link, want) in [
-            ("/usr/bin/northnarrow-agent (deleted)", "/usr/bin/northnarrow-agent"),
+            (
+                "/usr/bin/northnarrow-agent (deleted)",
+                "/usr/bin/northnarrow-agent",
+            ),
             ("/usr/bin/northnarrow-agent", "/usr/bin/northnarrow-agent"),
             ("/usr/bin/a (deleted) b", "/usr/bin/a (deleted) b"),
             ("/usr/bin/a (deleted) (deleted)", "/usr/bin/a (deleted)"),
