@@ -279,6 +279,9 @@ pub(in crate::admin) fn dispatch_window_successor(
             let (_, exe) = proc.exe(p)?;
             successor::file_digest(&successor::shell_file(&exe, &argv)?)
         };
+        // the fix round of #674 (P2-C): what the shell holds open, its
+        // script's descriptor among them (the content that runs)
+        let open = |p: u32| proc.open_file_digests(p);
         let (_, manifest) = successor::requester_line(
             requester,
             (root_tgid, root_start),
@@ -289,6 +292,7 @@ pub(in crate::admin) fn dispatch_window_successor(
                 named: &named,
                 manifest: &manifest,
                 digest: &digest,
+                open: &open,
             },
         )?;
         // lot 2.4c: the package flow replaced the running image's path

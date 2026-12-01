@@ -692,14 +692,34 @@ pub fn package_scripts_ours(
 /// Lot 2.4c: what [`requester_line`] reads of the processes: a process's
 /// parent and start (`hop`), whether it runs a system shell (`shell`),
 /// whether its environment names our package (`named`), the manifest of
-/// the tree whose script a shell runs (`manifest`), and the SHA-256 of the
-/// file a shell runs (`digest`: [`shell_file`], [`file_digest`]).
+/// the tree whose script a shell runs (`manifest`), the SHA-256 of the
+/// file a shell runs (`digest`: [`shell_file`], [`file_digest`]), and the
+/// SHA-256s of the regular files a process holds open (`open`: the
+/// shell's own descriptor of its script — dash keeps it on fd 10, bash on
+/// 255 —, read through `/proc/<pid>/fd`).
 pub struct LineReaders<'a> {
     pub hop: &'a dyn Fn(u32) -> Result<(u32, u64), String>,
     pub shell: &'a dyn Fn(u32) -> Result<bool, String>,
     pub named: &'a dyn Fn(u32) -> Result<bool, String>,
     pub manifest: &'a dyn Fn(u32) -> Result<String, String>,
     pub digest: &'a dyn Fn(u32) -> Result<[u8; 32], String>,
+    pub open: &'a dyn Fn(u32) -> Result<Vec<[u8; 32]>, String>,
+}
+
+/// The fix round of #674 (P2-C): the file at a shell's script path is
+/// what it runs only if the shell holds that content open too — a file
+/// rewritten after the shell read it, then put back, would otherwise be
+/// judged in place of the code that runs (as the 2.3b script root is held
+/// by its descriptor).
+fn held_open(what: &str, pid: u32, digest: [u8; 32], open: &[[u8; 32]]) -> Result<(), String> {
+    if open.contains(&digest) {
+        Ok(())
+    } else {
+        Err(format!(
+            "the requester's {what} {pid}: its shell does not hold the file at its path open \
+             (the content judged is not the one it runs)"
+        ))
+    }
 }
 
 /// Lot 2.4c: whether `requester` names successors in a window of
@@ -725,6 +745,13 @@ pub fn requester_line(
             (r.digest)(script).map_err(|e| format!("the requester's script {script}: {e}"))?;
         package_scripts_ours(&manifest, scriptlet_digest, script_digest)
             .map_err(|e| format!("the requester's scriptlet {scriptlet}: {e}"))?;
+        held_open(
+            "scriptlet",
+            scriptlet,
+            scriptlet_digest,
+            &(r.open)(scriptlet)?,
+        )?;
+        held_open("script", script, script_digest, &(r.open)(script)?)?;
     }
     Ok((script, manifest))
 }
@@ -1683,6 +1710,8 @@ mod tests {
                 800 => Ok(d(&scr)),
                 other => Err(format!("{other} read")),
             };
+            // an honest shell holds the file at its path open
+            let open = |p: u32| digest(p).map(|d| vec![[0; 32], d]);
             requester_line(
                 900,
                 (700, 70),
@@ -1693,6 +1722,7 @@ mod tests {
                     named: &named,
                     manifest: &read_manifest,
                     digest: &digest,
+                    open: &open,
                 },
             )
         };
@@ -1751,6 +1781,7 @@ mod tests {
                 named: &|_| Ok(false),
                 manifest: &|_| Ok(String::new()),
                 digest: &|p| Err(format!("{p} read")),
+                open: &|p| Err(format!("{p} descriptors read")),
             },
         )
         .unwrap();
@@ -1766,6 +1797,7 @@ mod tests {
                 named: &named,
                 manifest: &|p| Err(format!("{p} manifest read")),
                 digest: &|p| Err(format!("{p} read")),
+                open: &|p| Err(format!("{p} descriptors read")),
             },
         )
         .unwrap_err();
@@ -1773,6 +1805,86 @@ mod tests {
             e.contains("not run by a scriptlet the root 700 started"),
             "{e}"
         );
+    }
+
+    /// Named test (the fix round of #674, P2-C): a package line's scripts
+    /// are judged by what their shells run — the file at the path must also
+    /// be held open by the shell. A scriptlet whose file was rewritten,
+    /// read by its shell, then put back has our hook's digest at its path
+    /// and other code open: refused; so is our install.sh's shell holding
+    /// another file. An honest line (each shell holding its file) passes.
+    #[test]
+    fn a_package_line_s_scripts_are_judged_by_the_shell_s_descriptor() {
+        use sha2::Digest;
+        let d = |b: &[u8]| -> [u8; 32] { sha2::Sha256::digest(b).into() };
+        let (hook, script) = (b"our postinst".as_slice(), b"our install.sh".as_slice());
+        let manifest = format!(
+            "{}  ./usr/share/northnarrow/deploy/install.sh\n{}  ./scriptlets/deb-postinst\n",
+            hex::encode(d(script)),
+            hex::encode(d(hook)),
+        );
+        let procs: std::collections::HashMap<u32, (u32, u64)> = [
+            (900, (800, 90)),
+            (800, (750, 80)),
+            (750, (700, 75)),
+            (700, (600, 70)),
+        ]
+        .into_iter()
+        .collect();
+        let hop = |p: u32| procs.get(&p).copied().ok_or_else(|| format!("{p} gone"));
+        let shell = |p: u32| Ok(p == 800 || p == 750);
+        let named = |_: u32| Ok(true);
+        let man = |_: u32| Ok(manifest.clone());
+        let at_path = |p: u32| match p {
+            750 => Ok(d(hook)),
+            800 => Ok(d(script)),
+            other => Err(format!("{other} read")),
+        };
+        let line = |open: &dyn Fn(u32) -> Result<Vec<[u8; 32]>, String>| {
+            requester_line(
+                900,
+                (700, 70),
+                "package-manager",
+                &LineReaders {
+                    hop: &hop,
+                    shell: &shell,
+                    named: &named,
+                    manifest: &man,
+                    digest: &at_path,
+                    open,
+                },
+            )
+        };
+        let other = d(b"other code");
+        // each shell holds its file: ours
+        assert_eq!(line(&|p| at_path(p).map(|x| vec![x])).unwrap().0, 800);
+        // the scriptlet's shell runs other code than the file now at its path
+        let e = line(&|p| match p {
+            750 => Ok(vec![other]),
+            p => at_path(p).map(|x| vec![x]),
+        })
+        .unwrap_err();
+        assert!(
+            e.contains("the requester's scriptlet 750: its shell does not hold"),
+            "{e}"
+        );
+        // install.sh's shell holds another file
+        let e = line(&|p| match p {
+            800 => Ok(vec![other, d(hook)]),
+            p => at_path(p).map(|x| vec![x]),
+        })
+        .unwrap_err();
+        assert!(
+            e.contains("the requester's script 800: its shell does not hold"),
+            "{e}"
+        );
+        // descriptors that cannot be read: refused, never assumed
+        let e = line(&|p| match p {
+            800 => Err("800 descriptors gone".to_string()),
+            p => at_path(p).map(|x| vec![x]),
+        })
+        .unwrap_err();
+        assert!(e.contains("800 descriptors gone"), "{e}");
     }
 
     /// Named test (lot 2.4c): a package line's script is hashed only as
@@ -1951,7 +2063,10 @@ mod tests {
             ),
         ] {
             let e = judge_placed(ROLE_AGENT, path, installed, f, i, placement).unwrap_err();
-            assert!(e.contains(why), "{path:?} {placement:?}: {e}");
+            assert!(
+                e.contains(why),
+                "{path:?} {placement:?}: the refusal does not say {why:?}"
+            );
         }
         // the same device, another inode: only the inode tells them apart
         let e = judge_placed(

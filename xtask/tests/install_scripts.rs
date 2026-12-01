@@ -10428,7 +10428,13 @@ fn the_configure_step_hands_the_hooks_over_or_purges_or_changes_nothing() {
         calls.contains("purge_pin_root") && !calls.contains("handover_move_root"),
         "{calls}"
     );
-    assert!(!refused.join("bin/.northnarrow-agent.nn-prev").exists());
+    // the fix round of #674 (P2-A): the purge path keeps the role links
+    // until the commit too (a refused stop retries with them; a rollback
+    // puts the role binaries back by their own inodes)
+    assert!(
+        refused.join("bin/.northnarrow-agent.nn-prev").exists(),
+        "kept until the commit"
+    );
 
     // apt: the configure step under another dpkg
     let apt = prepared("pkg-configure-apt");
@@ -10516,6 +10522,12 @@ fn a_configure_step_killed_after_the_stop_keeps_the_inodes_until_the_previous_se
     );
     assert!(out.contains("rc=0"), "{out}{err}");
     let (admin0, agent0) = (ino(&keep), ino(&prev));
+    // the unpack replaced the files (new inodes; a link whose path still
+    // holds its inode frees no number when it goes — the fix round of #674)
+    for f in ["bin/northnarrow-agent", "bin/nn-admin"] {
+        fs::remove_file(dir.join(f)).unwrap();
+        fs::write(dir.join(f), "new").unwrap();
+    }
 
     // killed after the stop: no agent runs, its set is in the handover directory
     fs::write(dir.join("agent-down"), "").unwrap();
@@ -10590,6 +10602,351 @@ fn a_configure_step_killed_after_the_stop_keeps_the_inodes_until_the_previous_se
     assert!(!keep.exists() && !deferred.exists());
     assert!(dir.join("bin/nn-admin").exists(), "not one of our links");
     assert!(dir.join("bin/.x.nn-keep").exists(), "a path with `..`");
+}
+
+/// Named test (the fix round of #674, P1): a real package upgrade
+/// interrupted before its configure step rewrote the install manifest (a
+/// power loss, a crash, a reboot after the unpack or after the stop): the
+/// boot refuses the new agent, whose binaries the manifest does not name.
+/// The configure step run after that boot finds no transaction of this
+/// boot, no restart list, the agent not running and its units enabled: it
+/// starts them once it rewrote the manifest and checks their health — never
+/// "installed" with no agent and no word. One that does not come up fails
+/// the step, saying what to do, the other boot's copies kept until a step
+/// passes; units not enabled (a first install) are not started; the rpm's
+/// %posttrans checks what its %post started.
+#[test]
+fn a_configure_step_after_a_boot_that_refused_the_new_agent_starts_it_or_fails() {
+    let other_boot = |lab: &Lab| -> PathBuf {
+        let txn = lab.root.join("txn/20261201T000000Z-1");
+        fs::create_dir_all(txn.join("backup")).unwrap();
+        fs::write(txn.join("targets"), "/usr/bin/northnarrow-agent\n").unwrap();
+        fs::write(
+            lab.root.join("txn/package-handover"),
+            format!(
+                "txn={}\nold_ver=agent 0.0.1\nunits=northnarrow-watchdog northnarrow-agent\nwindow=5\nroot=700 7000\nboot=a-boot-before\nat=x\n",
+                txn.display()
+            ),
+        )
+        .unwrap();
+        txn
+    };
+    let boot = |lab: &Lab, enabled: bool| {
+        let r = lab.install("new", &["--source-tree"]);
+        assert_eq!(r.status, 0, "{r:#?}");
+        if enabled {
+            assert!(lab.systemctl(&[
+                "enable",
+                "northnarrow-agent.service",
+                "northnarrow-watchdog.service"
+            ]));
+        }
+        // the boot refused the installed agent
+        fs::write(lab.root.join("state.northnarrow-agent"), "failed\n").unwrap();
+    };
+    let started = |r: &Run| {
+        r.calls
+            .iter()
+            .any(|c| c.starts_with("started northnarrow-agent"))
+    };
+
+    let lab = Lab::new("pkg-resume");
+    boot(&lab, true);
+    let txn = other_boot(&lab);
+    let r = lab.package(&["--package-configure"]);
+    assert_eq!(r.status, 0, "{r:#?}");
+    assert!(r.stdout.contains("this configure step starts northnarrow-agent northnarrow-watchdog once it rewrote the install manifest"), "{r:#?}");
+    assert!(started(&r), "{r:#?}");
+    assert!(r.stdout.contains("health check passed"), "{r:#?}");
+    assert_eq!(lab.state("northnarrow-agent"), "active");
+    assert!(
+        !txn.exists() && !lab.root.join("txn/package-handover").exists(),
+        "the copies go once it passed"
+    );
+    assert!(!lab.root.join("pkg-restart").exists());
+
+    // an agent that does not come up: the step fails, saying so; the copies stay
+    let lab = Lab::new("pkg-resume-unhealthy");
+    lab.binaries(
+        "new",
+        Build {
+            agent_fail: "health",
+            ..NEW
+        },
+    );
+    boot(&lab, true);
+    let txn = other_boot(&lab);
+    let r = lab.package(&["--package-configure"]);
+    assert_eq!(r.status, 1, "{r:#?}");
+    assert!(r.stderr.contains("did not pass its health check"), "{r:#?}");
+    assert!(
+        r.stderr.contains("stay in") && r.stderr.contains("until a configure step passes"),
+        "{r:#?}"
+    );
+    assert!(
+        txn.join("backup").is_dir(),
+        "kept: the previous version's files"
+    );
+    assert!(
+        lab.root.join("pkg-restart").exists(),
+        "kept for the configure step run again"
+    );
+
+    // the rpm: %post starts, %posttrans checks
+    let lab = Lab::new("pkg-resume-rpm");
+    boot(&lab, true);
+    other_boot(&lab);
+    let r = lab.package(&["--package-configure", "--defer-health-check"]);
+    assert_eq!(r.status, 0, "{r:#?}");
+    assert!(started(&r) && r.stdout.contains("%posttrans"), "{r:#?}");
+    let r = lab.package(&["--package-verify"]);
+    assert_eq!(r.status, 0, "{r:#?}");
+    assert!(r.stdout.contains("health check passed"), "{r:#?}");
+
+    // no state at all (a boot after a kill past the stop): the same start
+    let lab = Lab::new("pkg-resume-no-state");
+    boot(&lab, true);
+    let r = lab.package(&["--package-configure"]);
+    assert_eq!(r.status, 0, "{r:#?}");
+    assert!(
+        started(&r) && r.stdout.contains("health check passed"),
+        "{r:#?}"
+    );
+
+    // units not enabled (a first install): nothing started, as before
+    let lab = Lab::new("pkg-resume-not-enabled");
+    boot(&lab, false);
+    let r = lab.package(&["--package-configure"]);
+    assert_eq!(r.status, 0, "{r:#?}");
+    assert!(
+        !started(&r) && !lab.root.join("pkg-restart").exists(),
+        "{r:#?}"
+    );
+}
+
+/// Named test (the fix round of #674, P2-A): no step lets a kept link go
+/// while a set of ours that names its inode may still enforce — ext4
+/// hands a freed number to the next file, which that set refuses, and a
+/// freed previous-agent number would carry the agent's role in it. Four
+/// sites, one helper (`pkg_links_let_go`):
+/// 1. the previous agent died before the configure step, its set pinned
+///    at the canonical root: the step keeps the links and fails (rc 3,
+///    reboot, then the configure step), never "a plain start";
+/// 2. a new pre-unpack hook in the same boot finds an earlier state whose
+///    unpack completed (the agent still runs the previous image): its
+///    links stay, no handover (the agent is stopped for the unpack);
+///    an earlier state whose unpack did not complete, or of another boot,
+///    is dropped and the handover goes on;
+/// 3. a refused stop on the purge path keeps the role links for the retry;
+/// 4. the commit with a leftover handover directory keeps them, and so
+///    does the 2.4b commit (`handover_commit`).
+#[test]
+fn the_kept_inodes_stay_while_any_set_of_ours_still_names_them() {
+    use std::os::unix::fs::MetadataExt;
+    let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+    let replace = |dir: &Path, what: &str| {
+        for f in ["bin/northnarrow-agent", "bin/nn-admin"] {
+            fs::remove_file(dir.join(f)).unwrap();
+            fs::write(dir.join(f), what).unwrap();
+        }
+    };
+    let setup = |name: &str| {
+        let dir = pkg_case(name);
+        fs::write(dir.join("bin/nn-admin"), "v1 admin").unwrap();
+        fs::write(dir.join("boot_id"), "boot-1\n").unwrap();
+        let t = dir.display().to_string();
+        let prelude = format!(
+            "pkg_keep_list() {{ echo {t}/bin/nn-admin; }}\neval \"$(declare -f pkg_keep_files | sed 's#\\$f == /usr/\\*#$f == $T/*#')\""
+        );
+        let (_, out, err) = pkg_run(
+            &dir,
+            &prelude,
+            "pkg_handover_prepare >/dev/null; echo rc=$?",
+        );
+        assert!(out.contains("rc=0"), "{name}: {out}{err}");
+        (dir, prelude)
+    };
+    let links = |dir: &Path| {
+        (
+            dir.join("bin/.nn-admin.nn-keep"),
+            dir.join("bin/.northnarrow-agent.nn-prev"),
+        )
+    };
+    let record =
+        |dir: &Path| fs::read_to_string(dir.join("txn/package-handover.keep-deferred")).unwrap();
+
+    // 1. the agent died before the configure step, its set at the canonical root
+    let (dir, prelude) = setup("pkg-keep-died");
+    let (keep, prev) = links(&dir);
+    let (admin1, agent1) = (ino(&keep), ino(&prev));
+    replace(&dir, "v2");
+    fs::write(dir.join("bpf/northnarrow/link_file_open_deny"), "").unwrap();
+    fs::write(dir.join("agent-down"), "").unwrap();
+    // a record of this boot already there is added to, never replaced
+    let earlier = dir.join("bin/.earlier.nn-keep");
+    fs::write(&earlier, "e").unwrap();
+    fs::write(
+        dir.join("txn/package-handover.keep-deferred"),
+        format!("boot=boot-1\nset=handover\nlink={}\n", earlier.display()),
+    )
+    .unwrap();
+    let (_, out, err) = pkg_run(
+        &dir,
+        &prelude,
+        "pkg_handover_load && pkg_handover_stop; echo \"rc=$? H=$HANDOVER\"",
+    );
+    assert!(out.contains("rc=3 H=0"), "{out}{err}");
+    assert!(
+        record(&dir).contains(&format!("link={}\n", earlier.display())),
+        "the earlier record's link is still named"
+    );
+    assert!(
+        err.contains(&format!(
+            "its set still enforces from {}",
+            dir.join("bpf/northnarrow").display()
+        )),
+        "{err}"
+    );
+    assert!(
+        err.contains("no agent can start in this boot") && !err.contains("a plain start"),
+        "{err}"
+    );
+    // the boot refuses a real upgrade's agent until the step rewrote the manifest (P1)
+    assert!(
+        err.contains("It rewrites the install manifest, starts the agent"),
+        "{err}"
+    );
+    assert_eq!(
+        (ino(&keep), ino(&prev)),
+        (admin1, agent1),
+        "the protected inodes stay kept"
+    );
+    let rec = record(&dir);
+    assert!(
+        rec.starts_with("boot=boot-1\n") && rec.contains("set=root\n"),
+        "{rec}"
+    );
+    assert!(rec.contains(&format!("link={}\n", keep.display())), "{rec}");
+    assert!(rec.contains(&format!("link={}\n", prev.display())), "{rec}");
+    let (_, out, err) = pkg_run(&dir, &prelude, "pkg_keep_deferred_drop; echo rc=$?");
+    assert!(
+        out.contains("rc=1") && keep.exists() && prev.exists(),
+        "{out}{err}"
+    );
+    // its pins gone: let go
+    fs::remove_file(dir.join("bpf/northnarrow/link_file_open_deny")).unwrap();
+    let (_, out, err) = pkg_run(&dir, &prelude, "pkg_keep_deferred_drop; echo rc=$?");
+    assert!(out.contains("rc=0") && out.contains("let go"), "{out}{err}");
+    assert!(!keep.exists() && !prev.exists() && !earlier.exists());
+
+    // 2. a new pre-unpack hook after an unpack that completed, the agent on the previous image
+    let (dir, prelude) = setup("pkg-keep-stale");
+    let (keep, prev) = links(&dir);
+    let (admin1, agent1) = (ino(&keep), ino(&prev));
+    replace(&dir, "v2");
+    fs::write(dir.join("bpf/northnarrow/link_file_open_deny"), "").unwrap();
+    let (_, out, err) = pkg_run(&dir, &prelude, "pkg_handover_prepare; echo rc=$?");
+    assert!(out.contains("rc=1"), "{out}{err}");
+    assert!(
+        err.contains("no handover — the agent is stopped for the unpack"),
+        "{err}"
+    );
+    assert_eq!(
+        (ino(&keep), ino(&prev)),
+        (admin1, agent1),
+        "never re-based on the files in place"
+    );
+    assert!(!dir.join("txn/package-handover").exists());
+    let rec = record(&dir);
+    assert!(
+        rec.contains("set=root\n") && rec.contains(&format!("link={}\n", prev.display())),
+        "{rec}"
+    );
+    // the agent stopped and its set purged (the stop path): they go at the configure step
+    fs::remove_file(dir.join("bpf/northnarrow/link_file_open_deny")).unwrap();
+    let (_, out, err) = pkg_run(&dir, &prelude, "pkg_keep_deferred_drop; echo rc=$?");
+    assert!(
+        out.contains("rc=0") && !keep.exists() && !prev.exists(),
+        "{out}{err}"
+    );
+    // an earlier state whose unpack did not complete: dropped, the handover goes on
+    let (dir, prelude) = setup("pkg-keep-stale-not-unpacked");
+    fs::write(dir.join("bpf/northnarrow/link_file_open_deny"), "").unwrap();
+    let (_, out, err) = pkg_run(
+        &dir,
+        &prelude,
+        "pkg_handover_prepare >/dev/null; echo rc=$?",
+    );
+    assert!(out.contains("rc=0"), "{out}{err}");
+    assert!(!dir.join("txn/package-handover.keep-deferred").exists());
+    // another boot's state: no set of that boot is left, dropped
+    let (dir, prelude) = setup("pkg-keep-stale-other-boot");
+    replace(&dir, "v2");
+    fs::write(dir.join("bpf/northnarrow/link_file_open_deny"), "").unwrap();
+    fs::write(dir.join("boot_id"), "boot-2\n").unwrap();
+    let (_, out, err) = pkg_run(
+        &dir,
+        &prelude,
+        "pkg_handover_prepare >/dev/null; echo rc=$?",
+    );
+    assert!(out.contains("rc=0"), "{out}{err}");
+    let (_, prev) = links(&dir);
+    assert_eq!(
+        ino(&prev),
+        ino(&dir.join("bin/northnarrow-agent")),
+        "the new transaction's own link"
+    );
+
+    // 3. the purge path, its stop refused: the role links stay for the retry
+    let (dir, prelude) = setup("pkg-keep-stop-refused");
+    let (_, prev) = links(&dir);
+    let agent1 = ino(&prev);
+    replace(&dir, "v2");
+    fs::write(dir.join("admin-rc"), "1").unwrap();
+    fs::write(dir.join("stop-refused"), "").unwrap();
+    let (st, out, err) = pkg_run(
+        &dir,
+        &prelude,
+        "pkg_handover_load && pkg_handover_stop; echo rc=$?",
+    );
+    assert_eq!(st, 1, "{out}{err}");
+    assert!(err.contains("refused its controlled stop"), "{err}");
+    assert_eq!(ino(&prev), agent1, "kept for the retry");
+    assert!(
+        dir.join("txn/package-handover").exists(),
+        "the state kept for the retry"
+    );
+
+    // 4. the commit with a leftover handover directory: kept, recorded
+    let (dir, prelude) = setup("pkg-keep-leftover");
+    let (keep, prev) = links(&dir);
+    replace(&dir, "v2");
+    fs::create_dir_all(dir.join("bpf/northnarrow-handover")).unwrap();
+    // the 2.4b commit alone keeps the role links too
+    let (_, out, err) = pkg_run(&dir, &prelude, "handover_commit");
+    assert!(
+        prev.exists() && out.contains("stay kept by their inodes"),
+        "{out}{err}"
+    );
+    let (_, out, err) = pkg_run(
+        &dir,
+        &prelude,
+        "pkg_handover_load; pkg_links_let_go handover; echo kept=$PKG_KEPT; handover_commit",
+    );
+    assert!(out.contains("kept=1"), "{out}{err}");
+    assert!(keep.exists() && prev.exists(), "{out}{err}");
+    assert!(record(&dir).contains("set=handover\n"));
+    // that directory gone: the commit lets them go
+    fs::remove_dir(dir.join("bpf/northnarrow-handover")).unwrap();
+    let (_, out, err) = pkg_run(
+        &dir,
+        &prelude,
+        "pkg_handover_load; pkg_links_let_go handover; echo kept=$PKG_KEPT; handover_commit",
+    );
+    assert!(
+        out.contains("kept=0") && !keep.exists() && !prev.exists(),
+        "{out}{err}"
+    );
 }
 
 /// Named test (lot 2.4c, lab r7): a configure step with no transaction of
@@ -10847,21 +11204,28 @@ fn the_package_s_files_are_kept_by_their_inodes_until_the_previous_set_is_gone()
     let (_, out, err) = pkg_run(
         &dir,
         &prelude,
-        "pkg_handover_prepare >/dev/null && pkg_keep_drop; echo rc=$?",
+        "pkg_handover_prepare >/dev/null && pkg_links_let_go handover; echo rc=$?",
     );
     assert!(
         out.contains("rc=0") && !dir.join("bin/.nn-admin.nn-keep").exists(),
         "{out}{err}"
     );
-    // the source: the commit drops them before the copies go; the rollback
+    // the source: the commit lets them go (through the one helper of every
+    // drop site, the fix round of #674) before the copies go; the rollback
     // puts them back before; a failed link refuses the handover
     let install = read("deploy/install.sh");
-    assert!(
-        install.contains("        pkg_keep_drop\n        txn_commit\n        pkg_handover_done")
-    );
+    assert!(install.contains(
+        "        pkg_links_let_go handover\n        txn_commit\n        pkg_handover_done"
+    ));
     assert!(install.contains("    if (( ${PKG_HANDOVER:-0} )); then pkg_handover_rolled_back \"$stage\" \"$reason\"; fi\n    rm -rf \"$TXN_DIR\""));
     assert!(install.contains(
         "        if (( ${PKG_HANDOVER:-0} )) && pkg_keep_restore \"$p\"; then continue; fi"
+    ));
+    // the fix round of #674 (P2-A): the package flow's purge path puts the
+    // role binaries back by their own inodes too (their links stay until
+    // the commit)
+    assert!(install.contains(
+        "        if (( ${HANDOVER:-0} || ${PKG_HANDOVER:-0} )) && handover_restore_role \"$p\"; then continue; fi"
     ));
     assert!(read("deploy/release/pkg/postrm.sh").contains("rm -f \"${f%/*}/.${f##*/}.nn-keep\""));
 }
