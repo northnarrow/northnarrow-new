@@ -335,6 +335,20 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   longer waits forever on a lock another test held at the fork (the CI test
   job held for hours twice), every such child is bounded, and the CI test
   job has a 45-minute bound.
+- Lot M16: in the tests, a namespace test's child no longer dies of
+  SIGSEGV now and then (`open_sensor::a_fuse_over_proc_does_not_hold_the_rule_refresh`,
+  seen twice in full runs). A child forked from the parallel test harness
+  kept the other tests' waiters parked on parking_lot locks and condvars
+  (tokio's runtimes park there) in that library's process-wide queues,
+  their records in the stacks of threads the child does not have. glibc
+  recycles those stacks in the child, and unmaps them past its 40 MiB cache,
+  once the child makes and ends a thread; the child's next park in such a
+  queue wrote into an unmapped stack. Each namespace test now runs in a
+  test process of its own (the test binary run again for that test alone)
+  and forks its child there; the namespace helpers refuse to fork from the
+  harness, and an xtask rule keeps every namespace test so. The agent's own
+  forks are not affected: their children make only system calls before
+  `exec` or `_exit`.
 - Lot M11: the closed row of an outbound TLS flow carries its ClientHello
   fingerprint even when the TLS pump read the hello before the connect
   reached the flow tracker. The connect's pump feeds the tracker after it

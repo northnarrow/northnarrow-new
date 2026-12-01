@@ -15748,3 +15748,26 @@ no level changed.
   deadline's note names each stage and when it began. The posture image
   test's `None`: not reproduced (240 of 240 under 24 parallel copies); its
   failure now says the child's status, state and link.
+- Lot M16 (lane M, a flaky test root-caused; no level change, host only,
+  no lab round: no product path changed). The forked child of
+  `open_sensor::a_fuse_over_proc_does_not_hold_the_rule_refresh` died of
+  SIGSEGV now and then in the parallel test harness. Cause: a child forked
+  from the harness keeps the other tests' waiters parked on parking_lot
+  locks and condvars (the idle workers of their tokio runtimes) queued in
+  that library's process-wide table, their records in the stacks of threads
+  the child does not have; glibc recycles those stacks in the child, and
+  unmaps them past its 40 MiB cache, once the child makes and ends a thread.
+  Reproduced beside four idle runtimes: 3 of 10 children died, each core at
+  the same write (`parking_lot_core` `park`, appending through the stale
+  queue tail) into an unmapped stack. Fix: each namespace test runs in a
+  test process of its own (`fuse_testing::alone()`: the test binary run
+  again for that test alone, its failure, hang or empty run the caller's
+  failure), the namespace helpers refuse to fork from the harness, and an
+  xtask rule keeps every namespace test so (the four namespace forks of
+  `antitamper-bpf`'s `kernel_roots` tests are pinned in the rule until the
+  PR that holds that file merges). Under load (four CPU spinners, two
+  memory churners, two of four workers on one CPU), beside the same
+  runtimes: 8 of 40 children died before the fix, 0 of 220 after; the named
+  test (48 waiters parked in the harness) failed 10 of 10 the old way and
+  passed 220 of 220. The agent's own forks and `pre_exec` hooks make only
+  system calls before `exec` or `_exit`: not affected.

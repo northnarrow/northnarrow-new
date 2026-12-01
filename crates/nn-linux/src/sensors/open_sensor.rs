@@ -4190,6 +4190,10 @@ mod tests {
     /// answering.
     #[test]
     fn a_fuse_over_proc_does_not_hold_the_rule_refresh() {
+        // lot M16: its namespace child forks in a test process of its own
+        if !crate::fuse_testing::alone() {
+            return;
+        }
         let _ = antitamper_bpf::kernel_roots::init();
         let want = |p: &str| antitamper_bpf::kernel_roots::symlink_metadata(p).map(|m| key_of(&m));
         let (Ok(proc_key), Ok(sys_key)) = (want("/proc"), want("/sys")) else {
