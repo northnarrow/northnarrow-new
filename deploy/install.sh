@@ -3440,6 +3440,16 @@ pkg_line_root() {
 # (`.<name>.nn-keep`, the role binaries by their `.nn-prev`) until the
 # previous set is gone: dropped at the commit (released or purged), put
 # back by its own inode at a rollback (the restored agent's set knows it).
+# Lot 2.4c (resume after an interrupted upgrade): the boot a package
+# transaction was prepared in — a state from another boot is not resumed
+# (the reboot emptied the pin roots; the agent running now started from the
+# files in place)
+pkg_boot_id() {
+    local f=/proc/sys/kernel/random/boot_id
+    # test knob: honoured only off root, never on a real host
+    [[ $EUID == 0 ]] || f=${NN_TEST_BOOT_ID_FILE:-$f}
+    cat -- "$f" 2>/dev/null
+}
 pkg_keep_of() { echo "${1%/*}/.${1##*/}.nn-keep"; }
 pkg_keep_list() {   # the installed package's files, by its package manager
     if command -v dpkg-query >/dev/null 2>&1 && dpkg-query -W northnarrow >/dev/null 2>&1; then
@@ -3521,8 +3531,8 @@ pkg_handover_prepare() {
         rm -rf -- "$TXN_DIR"
         return 1
     fi
-    if ! { printf 'txn=%s\nold_ver=%s\nunits=%s\nwindow=%s\nroot=%s\nat=%s\n' "$TXN_DIR" "$old_ver" \
-             "${UNITS_TO_RESTART[*]}" "${NN_WINDOW_GENERATION:-}" "$root" "$(date -u +%FT%TZ)" \
+    if ! { printf 'txn=%s\nold_ver=%s\nunits=%s\nwindow=%s\nroot=%s\nboot=%s\nat=%s\n' "$TXN_DIR" "$old_ver" \
+             "${UNITS_TO_RESTART[*]}" "${NN_WINDOW_GENERATION:-}" "$root" "$(pkg_boot_id)" "$(date -u +%FT%TZ)" \
              > "$PKG_HANDOVER_FILE.nn-new" && chmod 0600 "$PKG_HANDOVER_FILE.nn-new" \
            && mv -fT -- "$PKG_HANDOVER_FILE.nn-new" "$PKG_HANDOVER_FILE"; }; then
         echo "$NN_SELF: $PKG_HANDOVER_FILE could not be written: no handover — the agent is stopped for the unpack" >&2
@@ -3552,8 +3562,10 @@ pkg_handover_load() {
         return 1
     fi
     PKG_OLD_VER="" PKG_WINDOW="" PKG_ROOT=""
+    local boot=""
     while IFS='=' read -r k v; do
         case $k in
+            boot) boot=$v ;;
             txn) txn=$v ;;
             old_ver) PKG_OLD_VER=$v ;;
             units) units=$v ;;
@@ -3576,6 +3588,14 @@ pkg_handover_load() {
         echo "$NN_SELF: $PKG_HANDOVER_FILE is malformed: ignored" >&2
         return 1
     }
+    if [[ $boot != "$(pkg_boot_id)" ]]; then
+        echo "$NN_SELF: $PKG_HANDOVER_FILE was prepared in another boot (the host restarted during the package transaction): its agent and pin roots are gone, the agent running now started from the installed files — dropped, the configure step goes on as a plain one"
+        TXN_DIR=$txn pkg_keep_drop
+        handover_forget
+        rm -rf -- "$txn"
+        rm -f -- "$PKG_HANDOVER_FILE"
+        return 1
+    fi
     TXN_DIR=$txn
     old_ver=${PKG_OLD_VER:-unknown}
     PKG_HANDOVER=1

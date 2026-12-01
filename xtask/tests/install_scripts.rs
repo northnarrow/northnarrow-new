@@ -10029,7 +10029,7 @@ fn pkg_run(dir: &Path, prelude: &str, cmd: &str) -> (i32, String, String) {
         "set -uo pipefail\nNN_SELF=install.sh\nT=$1\nexport T\nBIN_DIR=$T/bin\nBPFFS_ROOT=$T/bpf/northnarrow\n\
          UPGRADE_TXN_ROOT=$T/txn\nPKG_HANDOVER_FILE=$T/txn/package-handover\n\
          PKG_ROLLED_BACK_FILE=$T/txn/package-rolled-back\nPKG_RESTART_FILE=$T/pkg-restart\n\
-         NN_TEST_PROC=$T/proc\nNN_TEST_PPID=800\nGRANT_KEY=\nold_ver='agent 0.1'\nUNITS_TO_RESTART=(northnarrow-watchdog northnarrow-agent)\n\
+         NN_TEST_PROC=$T/proc\nNN_TEST_PPID=800\nNN_TEST_BOOT_ID_FILE=$T/boot_id\nGRANT_KEY=\nold_ver='agent 0.1'\nUNITS_TO_RESTART=(northnarrow-watchdog northnarrow-agent)\n\
          TXN_DIR=\nTXN=0\nWINDOW_OPENED=0\nNN_WINDOW_INHERITED=0\nNN_PKG_WINDOW=1\nNN_WINDOW_GENERATION=5\n\
          c() {{ echo \"$*\" >> \"$T/calls\"; }}\n\
          install() {{ [ \"$1\" = -d ] && mkdir -p -- \"${{@: -1}}\"; }}\n\
@@ -10228,6 +10228,22 @@ fn the_package_state_is_read_field_by_field_or_ignored() {
         assert!(err.contains(why), "{bad}: {err}");
     }
     assert!(!dir.join("pwned").exists(), "never sourced");
+    // lot 2.4c (item 2): a state prepared in another boot is not resumed —
+    // dropped (its copies and kept links too), said, a plain configure
+    fs::write(dir.join("boot_id"), "boot-2\n").unwrap();
+    fs::write(dir.join("txn/package-handover"), format!("{ok}boot=boot-1\n")).unwrap();
+    fs::write(dir.join("bin/.northnarrow-agent.nn-prev"), "old").unwrap();
+    let (_, out, err) = pkg_run(&dir, "", load);
+    assert!(out.contains("rc=1 H=0"), "{out}{err}");
+    assert!(out.contains("prepared in another boot"), "{out}");
+    assert!(!dir.join("txn/t1").exists() && !dir.join("txn/package-handover").exists());
+    assert!(!dir.join("bin/.northnarrow-agent.nn-prev").exists());
+    fs::create_dir_all(dir.join("txn/t1")).unwrap();
+    fs::write(dir.join("txn/t1/targets"), "x\n").unwrap();
+    fs::write(dir.join("txn/package-handover"), format!("{ok}boot=boot-2\n")).unwrap();
+    let (_, out, err) = pkg_run(&dir, "", load);
+    assert!(out.contains("rc=0 H=1"), "the same boot: {out}{err}");
+    fs::remove_file(dir.join("boot_id")).unwrap();
     fs::remove_file(dir.join("txn/package-handover")).unwrap();
     fs::write(dir.join("elsewhere"), &ok).unwrap();
     std::os::unix::fs::symlink(dir.join("elsewhere"), dir.join("txn/package-handover")).unwrap();
