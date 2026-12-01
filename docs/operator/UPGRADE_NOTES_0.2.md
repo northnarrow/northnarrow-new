@@ -532,7 +532,9 @@ third party's.
   `rpm -U --replacepkgs --oldpackage` of the newer package (with
   `NN_GRANT_KEY` when an agent runs) completes it: it rewrites the
   manifest, starts the enabled units and checks their health, or fails
-  saying so, keeping the previous version's copies (KNOWN_LIMITATIONS, "A
+  saying so, keeping the previous version's copies after a power loss or
+  a crash (a configure step killed after the stop and run again in that
+  boot removed them: the way back is the previous package) (KNOWN_LIMITATIONS, "A
   package upgrade interrupted after the agent's stop"). Root cannot end
   the configure step from outside its window (`kill -9`, `cgroup.kill`,
   SysRq refused).

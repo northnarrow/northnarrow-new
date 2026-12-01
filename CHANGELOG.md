@@ -71,7 +71,8 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   configure step run after it ended "installed" starting nothing. That
   step now starts the enabled units once it rewrote the manifest and runs
   the health check, or fails saying what is missing, keeping the previous
-  version's copies until a step passes; the guide, KNOWN_LIMITATIONS and
+  version's copies of a transaction a power loss or a crash interrupted
+  until a step passes; the guide, KNOWN_LIMITATIONS and
   UPGRADE_NOTES no longer say the agent starts by itself at that boot. The
   original inodes of the package's files stay linked while any set of ours
   may still name them — an agent that died before the configure step, an

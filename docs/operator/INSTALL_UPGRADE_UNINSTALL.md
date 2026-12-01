@@ -2279,8 +2279,9 @@ unpack:
    manager runs and `install.sh` through one descriptor each, compares
    their SHA-256 with the package's manifest (it lists the `.deb`'s
    `postinst` and the `.rpm`'s `%post` as rpm stores it), and requires
-   each shell to hold that same content open (the code that runs, not
-   only the file now at its path); the environment the hook sets is
+   each shell to hold that same content open (the file it reads from:
+   another file put at the path is refused; a rewrite of that same file
+   in place is not told apart); the environment the hook sets is
    necessary, never enough. The manifest itself is the package's file on
    disk, root's, and signed by nothing the agent checks (the `.rpm`'s
    signature covers the package file): a root that rewrites it together
@@ -2354,10 +2355,13 @@ newer of the two packages (it removes both records). The key is needed
 only when an agent runs after the boot. The step drops the links of the
 other boot's transaction; it rewrites the install manifest; when no agent
 runs and the units are enabled, it starts them and runs the health check
-— it fails, naming what is missing, if the agent does not come up, and
-keeps the previous version's copies (in
-`/var/lib/northnarrow-upgrade/<transaction>/backup`) until a configure
-step passes; with an agent running it goes on as a plain configure step in
+— it fails, naming what is missing, if the agent does not come up. After
+a power loss, a crash or a reboot it keeps that transaction's copies of
+the previous version (in `/var/lib/northnarrow-upgrade/<transaction>/backup`)
+until a configure step passes; a configure step that ended after the stop
+and was run again in the same boot (`no agent can start in this boot`)
+has removed them already, and the way back is then the previous package
+(§6.2). With an agent running it goes on as a plain configure step in
 its window (a controlled restart of the agent). A later release lets the watchdog
 restart the agent on its own after a configure step ended after the stop.
 

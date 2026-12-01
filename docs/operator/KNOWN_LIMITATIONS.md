@@ -123,7 +123,10 @@ how.
   upgrade's boot refuses the new agent (its binaries are not the ones the
   manifest names): **no agent runs until the configure step runs again**,
   which rewrites the manifest, starts the enabled units and checks their
-  health, or fails saying so, the previous version's copies kept. A boot
+  health, or fails saying so — after a power loss or a crash with the
+  previous version's copies kept until a step passes; the configure step
+  run again in the boot of a kill after the stop (rc 3) removed them, and
+  the way back is then the previous package. A boot
   that starts protected there (a pending manifest of the transaction) is
   the next lot's. Either way the package stays unconfigured (the `.rpm`
   recorded in both versions) until the configure step runs again.
@@ -163,7 +166,14 @@ how.
   regression: before lot 2.4c the agent was stopped through the whole
   package upgrade. The fix (the running agent checks the manifest against
   a release signature, or keeps the freeze on our package's paths until
-  the configure step's commit) is a later lot's. *For you:* check the
+  the configure step's commit) is a later lot's. The previous set's
+  entries are keyed by device and inode, not by the inode's generation
+  (binding them is lot 2.4d's): our scripts keep every role binary's and
+  package file's original inode linked while that set lives, but a number
+  freed in the window — by a member, or by the configure step's own
+  rewrites under `/etc/northnarrow` — can be handed to a new file, which
+  that set then refuses or, for a role binary, takes as ours, until it
+  goes (its release, or the next boot). *For you:* check the
   package's origin before installing (§6.1 of the guide), and never leave
   our package unpacked and unconfigured (`dpkg --unpack` alone, an apt run
   stopped by another package's failure): complete it with

@@ -15940,7 +15940,9 @@ no level changed.
     of this boot, no restart list, the agent not running, its units
     enabled) starts the enabled units once it rewrote the manifest and
     runs the health check, or fails saying so, the previous version's
-    copies kept until a step passes; the texts say what holds. The kept
+    copies kept until a step passes (after a power loss or a crash; the
+    rc-3 path of a kill after the stop removes them); the texts say what
+    holds. The kept
     links (`.nn-keep`, `.nn-prev`) now stay on every path while a set of
     ours may still name their inodes (one helper: an agent that died
     before the configure step, an earlier transaction unpacked but never
