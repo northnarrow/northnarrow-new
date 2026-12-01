@@ -10211,7 +10211,10 @@ fn the_package_state_is_read_field_by_field_or_ignored() {
         "{out}{err}"
     );
     for (bad, why) in [
-        (format!("txn=/var/lib/elsewhere\n"), "names no transaction"),
+        (
+            "txn=/var/lib/elsewhere\n".to_string(),
+            "names no transaction",
+        ),
         (format!("txn={t}/txn/t1/../t1\n"), "names no transaction"),
         (format!("txn={t}/txn/t2\n"), "names no transaction"),
         (
@@ -10231,7 +10234,11 @@ fn the_package_state_is_read_field_by_field_or_ignored() {
     // lot 2.4c (item 2): a state prepared in another boot is not resumed —
     // dropped (its copies and kept links too), said, a plain configure
     fs::write(dir.join("boot_id"), "boot-2\n").unwrap();
-    fs::write(dir.join("txn/package-handover"), format!("{ok}boot=boot-1\n")).unwrap();
+    fs::write(
+        dir.join("txn/package-handover"),
+        format!("{ok}boot=boot-1\n"),
+    )
+    .unwrap();
     fs::write(dir.join("bin/.northnarrow-agent.nn-prev"), "old").unwrap();
     let (_, out, err) = pkg_run(&dir, "", load);
     assert!(out.contains("rc=1 H=0"), "{out}{err}");
@@ -10240,7 +10247,11 @@ fn the_package_state_is_read_field_by_field_or_ignored() {
     assert!(!dir.join("bin/.northnarrow-agent.nn-prev").exists());
     fs::create_dir_all(dir.join("txn/t1")).unwrap();
     fs::write(dir.join("txn/t1/targets"), "x\n").unwrap();
-    fs::write(dir.join("txn/package-handover"), format!("{ok}boot=boot-2\n")).unwrap();
+    fs::write(
+        dir.join("txn/package-handover"),
+        format!("{ok}boot=boot-2\n"),
+    )
+    .unwrap();
     let (_, out, err) = pkg_run(&dir, "", load);
     assert!(out.contains("rc=0 H=1"), "the same boot: {out}{err}");
     fs::remove_file(dir.join("boot_id")).unwrap();
@@ -10373,6 +10384,104 @@ fn the_configure_step_hands_the_hooks_over_or_purges_or_changes_nothing() {
     assert!(err.contains("a plain start"), "{err}");
     assert!(!gone.join("txn/package-handover").exists());
     assert!(!gone.join("bin/.northnarrow-agent.nn-prev").exists());
+}
+
+/// Named test (lot 2.4c, item 2): a configure step killed after the agent's
+/// stop leaves the previous set enforcing from the handover directory until
+/// the boot ends; the next configure finds the agent not running and starts
+/// the units as a plain start — but the original inodes that set protects
+/// stay kept (`.nn-keep`, `.nn-prev`: ext4 hands a freed number to the next
+/// file, which the set would refuse), named with the boot, until that set
+/// is gone (the directory removed, or another boot). Meanwhile a new
+/// pre-unpack hook takes no handover (its links would replace them). Only
+/// our links' names are ever removed.
+#[test]
+fn a_configure_step_killed_after_the_stop_keeps_the_inodes_until_the_previous_set_goes() {
+    use std::os::unix::fs::MetadataExt;
+    let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+    let dir = pkg_case("pkg-keep-deferred");
+    fs::write(dir.join("bin/nn-admin"), "old admin").unwrap();
+    fs::write(dir.join("boot_id"), "boot-1\n").unwrap();
+    let t = dir.display().to_string();
+    let prelude = format!(
+        "pkg_keep_list() {{ echo {t}/bin/nn-admin; }}\neval \"$(declare -f pkg_keep_files | sed 's#\\$f == /usr/\\*#$f == $T/*#')\""
+    );
+    let keep = dir.join("bin/.nn-admin.nn-keep");
+    let prev = dir.join("bin/.northnarrow-agent.nn-prev");
+    let deferred = dir.join("txn/package-handover.keep-deferred");
+    let (_, out, err) = pkg_run(
+        &dir,
+        &prelude,
+        "pkg_handover_prepare >/dev/null; echo rc=$?",
+    );
+    assert!(out.contains("rc=0"), "{out}{err}");
+    let (admin0, agent0) = (ino(&keep), ino(&prev));
+
+    // killed after the stop: no agent runs, its set is in the handover directory
+    fs::write(dir.join("agent-down"), "").unwrap();
+    fs::create_dir_all(dir.join("bpf/northnarrow-handover")).unwrap();
+    let (_, out, err) = pkg_run(
+        &dir,
+        &prelude,
+        "pkg_handover_load && pkg_handover_stop; echo \"rc=$? H=$HANDOVER\"",
+    );
+    assert!(out.contains("rc=0 H=0"), "{out}{err}");
+    assert!(err.contains("a plain start"), "{err}");
+    assert!(out.contains("stay kept until it goes"), "{out}");
+    assert_eq!(ino(&keep), admin0, "the protected inode stays kept");
+    assert_eq!(ino(&prev), agent0, "the previous agent's inode stays kept");
+    assert!(!dir.join("txn/package-handover").exists());
+    let rec = fs::read_to_string(&deferred).unwrap();
+    assert!(rec.starts_with("boot=boot-1\n"), "{rec}");
+    assert!(rec.contains(&format!("link={}", keep.display())), "{rec}");
+    assert!(rec.contains(&format!("link={}", prev.display())), "{rec}");
+
+    // the same boot, that set still there: kept; a new pre-unpack hook stops the agent instead
+    let (_, out, err) = pkg_run(&dir, &prelude, "pkg_keep_deferred_drop; echo rc=$?");
+    assert!(out.contains("rc=1"), "{out}{err}");
+    assert!(keep.exists() && prev.exists() && deferred.exists());
+    fs::remove_file(dir.join("agent-down")).unwrap();
+    let (_, out, err) = pkg_run(
+        &dir,
+        &prelude,
+        "pkg_handover_prepare >/dev/null; echo rc=$?",
+    );
+    assert!(out.contains("rc=1"), "{out}{err}");
+    assert!(
+        err.contains("no handover — the agent is stopped for the unpack"),
+        "{err}"
+    );
+    assert_eq!(
+        ino(&keep),
+        admin0,
+        "not replaced by the new transaction's link"
+    );
+    assert!(!dir.join("txn/package-handover").exists());
+
+    // that set gone: the links go, the files stay
+    fs::remove_dir(dir.join("bpf/northnarrow-handover")).unwrap();
+    let (_, out, err) = pkg_run(&dir, &prelude, "pkg_keep_deferred_drop; echo rc=$?");
+    assert!(out.contains("rc=0") && out.contains("let go"), "{out}{err}");
+    assert!(!keep.exists() && !prev.exists() && !deferred.exists());
+    assert!(dir.join("bin/nn-admin").exists() && dir.join("bin/northnarrow-agent").exists());
+
+    // another boot: let go even with a directory of that name; only our links' names
+    fs::create_dir_all(dir.join("bpf/northnarrow-handover")).unwrap();
+    fs::write(&keep, "x").unwrap();
+    fs::write(dir.join("bin/.x.nn-keep"), "y").unwrap();
+    fs::write(
+        &deferred,
+        format!(
+            "boot=boot-0\nlink={k}\nlink={t}/bin/nn-admin\nlink={t}/bin/../bin/.x.nn-keep\n",
+            k = keep.display()
+        ),
+    )
+    .unwrap();
+    let (_, out, err) = pkg_run(&dir, &prelude, "pkg_keep_deferred_drop; echo rc=$?");
+    assert!(out.contains("rc=0"), "{out}{err}");
+    assert!(!keep.exists() && !deferred.exists());
+    assert!(dir.join("bin/nn-admin").exists(), "not one of our links");
+    assert!(dir.join("bin/.x.nn-keep").exists(), "a path with `..`");
 }
 
 /// Named test (lot 2.4c): a rolled-back package transaction is recorded

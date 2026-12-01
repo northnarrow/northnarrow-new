@@ -3481,6 +3481,57 @@ pkg_keep_drop() {
         [[ -n $f ]] && rm -f -- "$(pkg_keep_of "$f")"
     done < "$TXN_DIR/keep"
 }
+# A previous set left enforcing from the handover directory (the configure
+# step killed after the agent's stop) protects the original inodes of the
+# package's files until it goes — at the next boot, or removed in a window:
+# their links (.nn-keep, .nn-prev) are kept until then, named in
+# <state>.keep-deferred with the boot. A freed number would be handed to
+# the next file created (ext4) and that file refused.
+pkg_keep_deferred_file() { echo "$PKG_HANDOVER_FILE.keep-deferred"; }
+pkg_keep_link_ok() {   # <link>: one of our kept links, by its name
+    case $1 in */../*|*/..|*/./*) return 1 ;; esac
+    case ${1##*/} in .*.nn-keep|.*.nn-prev) ;; *) return 1 ;; esac
+    # test knob: honoured only off root, never on a real host
+    [[ $1 == /usr/* || $EUID != 0 ]]
+}
+pkg_keep_defer() {
+    local f r out
+    out=$(pkg_keep_deferred_file)
+    {
+        echo "boot=$(pkg_boot_id)"
+        if [[ -n ${TXN_DIR:-} && -f $TXN_DIR/keep ]]; then
+            while IFS= read -r f; do
+                [[ -n $f ]] && echo "link=$(pkg_keep_of "$f")"
+            done < "$TXN_DIR/keep"
+        fi
+        for r in "${HANDOVER_ROLES[@]}"; do
+            echo "link=$(handover_prev_of "$BIN_DIR/$r")"
+            rm -f -- "$BIN_DIR/$r.nn-new"
+        done
+    } > "$out" && chmod 0600 "$out"
+    HANDOVER=0
+    echo "install.sh: the previous set still enforces from $(handover_dir) until the next boot: the original inodes it protects stay kept until it goes"
+}
+# 1 while that set still enforces in this boot (the links kept)
+pkg_keep_deferred_drop() {
+    local f k v boot="" links=()
+    f=$(pkg_keep_deferred_file)
+    [[ -f $f && ! -L $f ]] || return 0
+    while IFS='=' read -r k v; do
+        case $k in
+            boot) boot=$v ;;
+            link) links+=("$v") ;;
+        esac
+    done < "$f"
+    if [[ $boot == "$(pkg_boot_id)" ]] && [[ -e "$(handover_dir)" || -L "$(handover_dir)" ]]; then
+        return 1
+    fi
+    for v in ${links[@]+"${links[@]}"}; do
+        pkg_keep_link_ok "$v" && rm -f -- "$v"
+    done
+    rm -f -- "$f"
+    echo "$NN_SELF: the previous set is gone: the original inodes kept for it are let go"
+}
 # A state an earlier pre-unpack hook left (its unpack failed, and rpm runs
 # no abort hook): its role links and copies dropped — the agent it kept
 # running still runs on the files in place.
@@ -3498,6 +3549,11 @@ pkg_handover_drop_stale() {
 }
 pkg_handover_prepare() {
     local r u root
+    if ! pkg_keep_deferred_drop; then
+        # its links must not be replaced by this transaction's
+        echo "$NN_SELF: a previous set still enforces from $(handover_dir) (an earlier upgrade killed after its stop): no handover — the agent is stopped for the unpack" >&2
+        return 1
+    fi
     pkg_handover_drop_stale
     rm -f -- "$PKG_ROLLED_BACK_FILE"
     if ! root=$(pkg_line_root); then
@@ -3617,8 +3673,14 @@ pkg_handover_stop() {
     echo "install.sh: PACKAGE UPGRADE — running: $old_ver → installed by the package: $new_ver"
     if (( ! ${#UNITS_TO_RESTART[@]} )) || ! systemctl is-active --quiet northnarrow-agent.service; then
         echo "install.sh: the agent the pre-unpack hook kept running is not running now: no handover — the package's units start as a plain start" >&2
-        pkg_keep_drop
-        handover_forget
+        if [[ -e "$(handover_dir)" || -L "$(handover_dir)" ]]; then
+            # its set still enforces from the handover directory (a run
+            # killed after the stop): the inodes it protects stay kept
+            pkg_keep_defer
+        else
+            pkg_keep_drop
+            handover_forget
+        fi
         rm -rf -- "$TXN_DIR"
         rm -f -- "$PKG_HANDOVER_FILE"
         PKG_HANDOVER=0
@@ -3794,6 +3856,7 @@ if [[ $MODE == configure ]]; then
     # agent ran on through the unpack): its hooks handed over here. A
     # configure step of a transaction this host rolled back refuses.
     pkg_rolled_back_check || exit 1
+    pkg_keep_deferred_drop || true
     if pkg_handover_load; then
         pkg_handover_stop
     # The package's pre-unpack hook already stopped the units and dropped

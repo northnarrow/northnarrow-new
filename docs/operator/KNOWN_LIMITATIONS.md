@@ -53,9 +53,13 @@ how.
   - **from a release before the handover** (v0.1.1-alpha and older): the
     old agent does not know the request (its package's `prerm` or the
     script's purge path stops it first);
-  - **a package upgrade** (`apt`, `dnf`, `rpm -U`): the package's hooks
-    stop the agent before the unpack (the handover in the package flow is
-    the next lot);
+  - **a package upgrade** (`apt`, `dnf`, `rpm -U`) **whose running agent
+    cannot hand over** (lot 2.4c hands the others over, §6 of the guide):
+    the first package upgrade from v0.1.0-alpha or v0.1.1-alpha — the new
+    package's pre-unpack hook finds an agent without the handover and stops
+    it before the unpack, as before; the next upgrade hands over —, and a
+    configure step the agent does not take as our package's own (another
+    package's scriptlet, our hook under `rpm -vv`): the purge path, signed;
   - **a tree without `MANIFEST.sha256`** (a build from source), a tree not
     root's (unpacked by another user, then run with `sudo`) or one the
     running agent refuses (signed): the purge path, said on one line.
