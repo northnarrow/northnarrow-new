@@ -15,3 +15,12 @@ RefuseManualStop=yes
 IgnoreOnIsolate=yes
 
 [Slice]
+# Lot 2.7 (R12c-3, open since lab PR 271): a CPU flood of the host's
+# other services no longer takes the agent's share. The weight is the
+# slice's against its siblings (system.slice, user.slice: 100 each) and only
+# under contention: under a full flood of both siblings our units together
+# get up to one half of the CPU if they ask for it (two thirds against one
+# sibling), and never more than that — the host's own maintenance keeps at
+# least a third whatever the agent does.
+# Above the slices' floor (`cpu.weight` 100): registered as it is.
+CPUWeight=200

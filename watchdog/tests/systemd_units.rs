@@ -466,7 +466,10 @@ fn the_memory_limits_are_sized_from_the_measured_peaks() {
     use antitamper_bpf::cgroup_floors::{FloorRole, floor_of};
     const MIB: u64 = 1 << 20;
     // the measures (docs/operator/KNOWN_LIMITATIONS.md quotes them): Phase
-    // 6b's cold start and storms, lot 381's lab
+    // 6b's cold start and storms, lot 381's lab. Lot 2.7's lab, the agent's
+    // cgroup sampled each second under the ci and containers corpus on 6.8:
+    // p99 221 MiB, below the highest below, and no memory.high or
+    // memory.max event
     const AGENT_COLD_START_PEAK: u64 = 316 * MIB;
     const AGENT_STORM_PEAK: u64 = 264 * MIB;
     const AGENT_HIGHEST_PEAK: u64 = 344 * MIB;
@@ -1034,5 +1037,35 @@ fn a_rollback_that_brings_the_units_back_succeeds() {
         let none = rollback(hook, arg, None, &["northnarrow-agent"]);
         assert_eq!(none.status, Some(0), "{hook} {arg}");
         assert!(none.calls.is_empty(), "{hook} {arg}: {:?}", none.calls);
+    }
+}
+
+/// Lot 2.7 (named; R12c-3): the units' slice weighs more than a
+/// default slice against an external CPU flood, and not so much that a
+/// runaway agent could take the host — at most one half of a host flooded
+/// by system.slice and user.slice (100 each), two thirds against one of
+/// them — and never below the slices'
+/// floor, which a lower value would not be registered at. On main it set
+/// no weight (100: a flood of the host's services took its share).
+#[test]
+fn the_units_slice_weighs_more_than_a_flood_and_never_takes_the_host() {
+    use antitamper_bpf::cgroup_floors::{FloorRole, floor_of};
+    let d = directives(&unit("northnarrow.slice"));
+    let w: u64 = value(&d, "CPUWeight")
+        .expect("the slice's CPUWeight=")
+        .parse()
+        .expect("a number");
+    let floor: u64 = floor_of(FloorRole::Slice, "cpu.weight")
+        .and_then(|f| f.parse().ok())
+        .expect("a weight floor");
+    assert!(w > 100 && w >= floor, "more than a default slice: {w}");
+    assert!(w <= 200, "at most one half against two default slices: {w}");
+    for name in ["northnarrow-agent.service", "northnarrow-watchdog.service"] {
+        let u = directives(&unit(name));
+        assert_eq!(
+            value(&u, "CPUWeight"),
+            None,
+            "{name}: the slice's weight decides"
+        );
     }
 }

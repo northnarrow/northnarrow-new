@@ -16070,3 +16070,25 @@ no level changed.
   `/etc/xdg/nn-admin/nn-admin.conf`, outside the trees self-protection and
   the file-integrity monitor guard (an agent test); `Built`'s field is
   private to its constructors' module.
+- **Lot 2.7 — drop-ins, the loader's files and the units (stage S2, lane U;
+  no level change).** The preload judges (`nn-admin host-check`, the
+  watchdog's respawn gate) resolve a bare name as the loader does:
+  `ld.so.cache`, the default directories, and every directory
+  `ld.so.conf.d` names; every path is walked one name at a time and
+  nothing is asked of a FUSE, network or automounted file system (a name
+  there is not judged, never waited on). The agent compares what its next
+  start would load with what it runs (a library replaced at its path, the
+  cache resolving a release library elsewhere, an `ld.so.conf.d` directory
+  holding one): the `loader_next_start` degradation, a record only. PID 1's
+  `system.conf(.d)` is judged like a type-wide drop-in (`Default…=` that
+  reaches our units, `CPUAffinity=`, `CapabilityBoundingSet=`). Our units
+  declare no setting that makes PID 1 attach a cgroup BPF program to them
+  (ratchet), for lot 2.2. The drop-in judge can recognise a drop-in the
+  agent signed, switched off until a later stage. `northnarrow.slice` sets
+  `CPUWeight=200` (R12c-3). The re-check of #666: the judge of our own
+  units' drop-in directories (integrity round, window close, installer
+  check) reads through the same judged walk; a directory of ours on a FUSE
+  that never answers is recorded `unverifiable` at once (measured on the
+  development host with a real FUSE daemon that answers only INIT: 0.03 s
+  for the round's, the close's and the installer's passes), never waited
+  on, never moved.

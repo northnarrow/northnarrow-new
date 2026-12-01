@@ -981,6 +981,40 @@ not cause as an incident.
   `/etc/ld.so.preload` outside a window is not refused yet (a later lot of
   stage S2). *Evidence:* `a_preloaded_library_is_found_among_the_role_s_mappings`;
   `an_untrusted_mapping_takes_the_role_away_by_its_first_reason`.
+- **The loader's files are recorded, not refused (lot 2.7).** What the
+  agent's next start would load before its `main` is compared with what the
+  agent runs, at its start and every minute: a library replaced at its
+  path, `ld.so.cache` resolving a release library to another file, an
+  `ld.so.conf.d` directory holding a 64-bit library of such a name. Each is
+  the `loader_next_start` degradation while it holds; no write of these
+  files is refused and no start is stopped. Excused (no line raised): a
+  file replaced before the last write of a package database or journal
+  (dpkg's `status` and `updates/`, the rpm database and its journal, dnf's
+  history) made after the agent's start, or while one was written in the
+  last two minutes — so a replacement followed within the minute by such a
+  write (a `touch` of dpkg's status) is taken for a package's; its
+  content is not compared with the package's digest. A line once raised
+  stays until what it says no longer holds, whatever is written since.
+  What the judge cannot read — the cache past 16 MiB or not of glibc's
+  format, a configuration file or directory on a file system not asked
+  (FUSE, network, automount) — is a `loader_next_start` line saying it was
+  not judged (unverifiable). A library of the
+  release's names is told by its name or its versioned file's
+  (`libgcc_s-<gcc>.so.1`); the loader's `glibc-hwcaps` choice follows the
+  CPU's x86-64 level as `/proc/cpuinfo` shows it, and a `GLIBC_TUNABLES`
+  mask of a level is not read. The watchdog's respawn gate resolves the
+  preload list's bare names through the cache and `ld.so.conf.d`, but it
+  does not yet compare the release's own libraries. PID 1's `system.conf`
+  and `system.conf.d` are judged like a type-wide drop-in, a name in
+  `/etc` masking the same name in `/run` and `/usr/lib`; `ManagerEnvironment=`
+  is not passed to services and is not judged. A drop-in the agent signs
+  is judged as any other until a later stage switches its recognition on.
+  *Evidence:* `what_the_next_start_would_load_is_compared_with_what_runs`;
+  `what_the_agent_s_next_start_would_load_is_a_degradation_while_it_differs`;
+  `a_bare_preload_name_resolves_through_the_cache_and_ld_so_conf_d`;
+  `a_name_on_a_file_system_that_may_not_answer_is_not_asked`;
+  `a_manager_default_that_reaches_our_units_is_judged_like_a_drop_in`;
+  `a_drop_in_the_agent_signed_is_recognised_only_once_switched_on`.
 - **A guarded sysctl's value can be set past the hook.** The seven sysctls
   judged by value are refused on the bytes the write carries. A second
   thread that changes the bytes after the hook read them is not refused

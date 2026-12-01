@@ -638,3 +638,45 @@ uninstall without `--purge` leaves it with the state (remove it by hand).
 An NTP step of more than 2 s at boot is one `clock_jump` record. A host
 that lowers `fs.file-max` or `fs.nr_open` on purpose keeps the High while
 the value holds.
+## 15. The loader's files, PID 1's defaults and the units' slice (lot 2.7)
+
+- **`nn-admin host-check`, preload row.** A bare name in
+  `/etc/ld.so.preload` is now resolved through `ld.so.cache` and the
+  directories `ld.so.conf.d` names. A list that was `ok` because its library
+  sat in `/usr/local/lib` or a vendor's directory is now `fail`, named. A
+  name on a FUSE, network or automounted file system is now "not judged"
+  instead of a stat that could hang.
+- **A new degradation, `loader_next_start`.** It names a library our
+  binaries load that was replaced at its path, or that the loader now
+  resolves to another file, or an `ld.so.conf.d` directory holding a
+  64-bit library of such a name, unless a package transaction accounts for
+  it (a package database or journal written after the file changed); or
+  that what the loader reads could not be judged (a cache past 16 MiB, a
+  configuration directory on a FUSE or network file system: "unverifiable").
+  *For you:* if you did not change it, treat it as
+  tampering; if you did (a library installed by hand, a custom
+  `ld.so.conf.d` entry), restart the agent inside a trusted-installer
+  window: the new start runs what is there, and the degradation is gone.
+  It never stops a start.
+- **PID 1's configuration.** A `system.conf` or `system.conf.d` setting
+  that reaches our units harmfully (for example `DefaultLimitNOFILE=64`, a
+  `DefaultEnvironment=` with an `NN_`, `NORTHNARROW_` or loader variable)
+  is now `unit_dropin_harmful`, and the agent withholds its own reloads
+  while it is there, as for a drop-in. PID 1's narrowed `CPUAffinity=` or
+  NUMA policy (tuned's `cpu-partitioning` writes one) is
+  `unit_dropin_breaks_agent`, a record only: it never withholds a reload. Defaults that both units
+  set themselves (`DefaultTimeoutStopSec=`, `DefaultTasksMax=`,
+  `DefaultOOMPolicy=`…) are not judged.
+- **`northnarrow.slice` sets `CPUWeight=200`.** Under a full CPU flood of
+  `system.slice` and `user.slice` our units get up to one half of the CPU
+  if they ask for it (two thirds against one of them); without contention nothing changes.
+- **Our units' own drop-in directories on a FUSE, network or automounted
+  file system.** The integrity round, a window's close and
+  `northnarrow-agent --own-dropins check` no longer read them there: each
+  such directory (or drop-in) is an `own_dropin_not_moved` record that says
+  `unverifiable`, and the installer's check prints `cannot judge <path>`
+  and exits 3 (an upgrade stops there, as for a drop-in it would move).
+  *For you:* our units' drop-in directories belong on the root file system;
+  move them back. A drop-in of ours larger than 1 MiB is now quarantined as
+  one that cannot be judged whole.
+
