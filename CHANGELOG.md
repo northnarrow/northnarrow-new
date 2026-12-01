@@ -377,6 +377,17 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   harness, and an xtask rule keeps every namespace test so. The agent's own
   forks are not affected: their children make only system calls before
   `exec` or `_exit`.
+- Lot M17: in the tests, `chainlog::tests::a_torn_manifest_tail_is_attested_even_if_the_first_attestation_fails`
+  no longer fails now and then with "cut after its row" (seen once in CI).
+  The manifest's torn-tail repair was right in every failing run: the
+  check looked for the long fragment's `xxx` in the whole manifest, where
+  the base64 signature of a genuine row holds it too (each run has a fresh
+  key and time: about one run in 350). The test now checks the rows before
+  the fragment unchanged, every line after them a genuine signed row, the
+  repair's attestation first, and the newline that ends the file. Also in
+  the tests, `anti_tamper::successor::tests::no_other_writer_is_the_kernel_s_count_of_writable_files`
+  runs in a test process of its own: another test's fork, made while its
+  writer was open, kept the file writable in the child until its exec.
 - Lot M11: the closed row of an outbound TLS flow carries its ClientHello
   fingerprint even when the TLS pump read the hello before the connect
   reached the flow tracker. The connect's pump feeds the tracker after it
