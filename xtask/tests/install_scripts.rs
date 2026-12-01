@@ -10722,6 +10722,21 @@ fn a_configure_step_after_a_boot_that_refused_the_new_agent_starts_it_or_fails()
         !started(&r) && !lab.root.join("pkg-restart").exists(),
         "{r:#?}"
     );
+
+    // an agent that runs: nothing to start (the step runs in its window)
+    let dir = pkg_case("pkg-resume-running");
+    let probe = "UPGRADE=0; pkg_resume_units; echo \"rc=$? UP=$UPGRADE\"; [ -e \"$PKG_RESTART_FILE\" ] && echo listed";
+    let (_, out, err) = pkg_run(&dir, "", probe);
+    assert!(
+        out.contains("rc=0 UP=0") && !out.contains("listed"),
+        "{out}{err}"
+    );
+    fs::write(dir.join("agent-down"), "").unwrap();
+    let (_, out, err) = pkg_run(&dir, "", probe);
+    assert!(
+        out.contains("rc=0 UP=1") && out.contains("listed"),
+        "{out}{err}"
+    );
 }
 
 /// Named test (the fix round of #674, P2-A): no step lets a kept link go

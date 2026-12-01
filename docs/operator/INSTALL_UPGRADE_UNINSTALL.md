@@ -1743,8 +1743,14 @@ supported.
   for that boot only. Neither unit starts, so no hook is pinned (bpffs does
   not survive a reboot); run what the script named (`uninstall.sh`, the
   upgrade's `rollback.sh`, `install.sh --no-enable`), then reboot normally:
-  the masks end with that boot. It needs the console or the boot menu,
-  which is the point: a remote root cannot take it. `install.sh`,
+  the masks end with that boot. It needs a change of the boot command
+  line: at the console or the boot menu, or — by any root, remotely —
+  through the boot loader's configuration (`grubby --args`,
+  `/etc/default/grub` and `update-grub`, `grub-reboot`, `bootctl
+  set-oneshot`), which the agent does not watch: a root with no key can
+  take this exit too (KNOWN_LIMITATIONS, "Root can keep the agent from
+  starting at boot"). That boot is told: the off-host heartbeat verifier
+  says `NOT_BACK`, and the next start signs `boots_without_agent`. `install.sh`,
   `uninstall.sh` and `rollback.sh` print this exit (lot 2.4c; they named
   `systemctl disable` before). A way out that needs no boot menu, for a
   host whose agent and watchdog are both gone for long, is planned.
@@ -2167,7 +2173,11 @@ the pre-unpack hook of an upgrade that hands over (§6, "A package upgrade
 with no gap") leaves its window open through the unpack, until the
 configure step's controlled stop or the package manager's exit — the
 scriptlets of other packages in the same run are members until then; they
-can name no successor. `RPM_PACKAGE_NAME`, which
+can name no successor while the package's manifest is the unpack's (a
+member — or, under apt, any root between its two `dpkg` runs — that
+rewrites the manifest together with the files it names is not told apart:
+KNOWN_LIMITATIONS, "The package flow trusts the package's files on
+disk"). `RPM_PACKAGE_NAME`, which
 the `.rpm` hooks export for the `install.sh` they run (rpm 4.16 sets no
 `RPM_*` variable), is a hint for the script's choice of window only; the
 agent admits the window by the signed grant, the package manager's
@@ -2264,12 +2274,18 @@ unpack:
    agent, which attaches its own set beside the old one, verifies it and
    only then releases the old one. Then the health check, and the
    transaction is committed: the copies and the links go.
-3. Only our package's configure hook may name the successors. The agent
-   reads the scriptlet the package manager runs and `install.sh` through
-   one descriptor each and compares their SHA-256 with the package's
-   manifest (it lists the `.deb`'s `postinst` and the `.rpm`'s `%post` as
-   rpm stores it); the environment the hook sets is necessary, never
-   enough. Another package's scriptlet in the same transaction, or our
+3. Only our package's configure hook, as the package's manifest names
+   it, may name the successors. The agent reads the scriptlet the package
+   manager runs and `install.sh` through one descriptor each, compares
+   their SHA-256 with the package's manifest (it lists the `.deb`'s
+   `postinst` and the `.rpm`'s `%post` as rpm stores it), and requires
+   each shell to hold that same content open (the code that runs, not
+   only the file now at its path); the environment the hook sets is
+   necessary, never enough. The manifest itself is the package's file on
+   disk, root's, and signed by nothing the agent checks (the `.rpm`'s
+   signature covers the package file): a root that rewrites it together
+   with the scripts and the binaries between the unpack and the configure
+   step is not told apart (KNOWN_LIMITATIONS). Another package's scriptlet in the same transaction, or our
    hook as `rpm -vv` runs it (rpm writes `set -x` before it), names no
    successor: refused and signed (`trusted_installer_tree_member_refused`),
    and the upgrade takes the purge path (said; the gap of the purge path).
@@ -2302,7 +2318,9 @@ manager's run: they never outlive it.
   dpkg run (KNOWN_LIMITATIONS).
 - Ended **before the stop**, in the same boot (the unpack, or the
   configure step before the agent's controlled stop): the previous agent
-  runs on, enforcing. The package is unconfigured;
+  runs on, enforcing (if it died meanwhile, its set stays pinned at the
+  canonical root and the configure step treats it as the case below). The
+  package is unconfigured;
   `NN_GRANT_KEY=… dpkg --configure -a` (rpm: install the package again
   with the key, below) hands the hooks over.
 - Ended **after the stop**, in the same boot: the previous agent's set
@@ -2313,21 +2331,34 @@ manager's run: they never outlive it.
   agent can start beside that set without a window, and no window opens
   without an agent. The configure step run again says so (`no agent can
   start in this boot`), keeps the original inodes that set protects, and
-  fails. **Reboot**: the units are enabled, and the agent starts at the
-  boot from the installed files. Then run the configure step with the key
-  (below).
-- **The power lost** at any stage: at the next boot the agent starts by
-  itself from the installed files (lab: active within a second, its set
-  complete, at each stage). The package stays unconfigured — the `.deb`
-  half-configured, the `.rpm` recorded twice (`rpm -q northnarrow` lists
-  both versions) — until your action with the key.
+  fails. **Reboot**, then run the configure step (below): a boot starts
+  the installed agent only when its binaries are the ones the install
+  manifest names, and the configure step rewrites that manifest.
+- **The power lost** (or a crash, or a reboot): what the next boot starts
+  depends on the install manifest. Lost once the configure step rewrote
+  it (while the new agent starts, during its health check), the boot
+  starts the new agent by itself. Lost before (after the unpack — under
+  apt the whole gap between its two `dpkg` runs —, after the stop and the
+  move), a real upgrade's boot **refuses the new agent** (its binaries are
+  not the ones the manifest names): no agent runs until the configure
+  step runs again. (The lab of lot 2.4c first packed one build three
+  times: the binaries did not change, and its boots started the agent at
+  each stage; a later lot lets the boot start protected.) The package
+  stays unconfigured — the `.deb` half-configured, the `.rpm` recorded
+  twice (`rpm -q northnarrow` lists both versions) — until then.
 
 The action with the key, after the boot: `sudo NN_GRANT_KEY=/path/to/admin.key
 dpkg --configure -a`, or on the `.rpm` `sudo NN_GRANT_KEY=/path/to/admin.key
 rpm -U --replacepkgs --oldpackage northnarrow-<ver>.x86_64.rpm` with the
-newer of the two packages (it removes both records). It drops the state
-of the other boot and goes on as a plain configure step in its own window
-(a controlled restart of the agent). A later release lets the watchdog
+newer of the two packages (it removes both records). The key is needed
+only when an agent runs after the boot. The step drops the links of the
+other boot's transaction; it rewrites the install manifest; when no agent
+runs and the units are enabled, it starts them and runs the health check
+— it fails, naming what is missing, if the agent does not come up, and
+keeps the previous version's copies (in
+`/var/lib/northnarrow-upgrade/<transaction>/backup`) until a configure
+step passes; with an agent running it goes on as a plain configure step in
+its window (a controlled restart of the agent). A later release lets the watchdog
 restart the agent on its own after a configure step ended after the stop.
 
 ### 6.1 Verify a package before installing it

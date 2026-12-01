@@ -112,20 +112,62 @@ how.
   fails). Root cannot end the step from outside its window (`kill -9`,
   its scope's `cgroup.kill` and SysRq are refused); under apt or
   `dpkg -i`, another package's scriptlet in the same dpkg run can, being
-  inside the window's tree. A power loss at any stage is not this case:
-  the agent starts at the next boot by itself. Either way the package
-  stays unconfigured (the `.rpm` recorded in both versions) until the
-  configure step runs again with the key after the boot. The watchdog
-  restarting the agent on its own needs its stand-down semantics first:
-  the next lot.
+  inside the window's tree. The watchdog restarting the agent on its own
+  needs its stand-down semantics first: the next lot.
+  **A power loss, a crash or a reboot** during a package upgrade: the
+  next boot starts the new agent only if the configure step already
+  rewrote the install manifest (it was interrupted while the new agent
+  started or during its health check). Interrupted before — after the
+  unpack (under apt: the whole gap between its two `dpkg` runs), after
+  the stop and the move, or the case above followed by a reboot —, a real
+  upgrade's boot refuses the new agent (its binaries are not the ones the
+  manifest names): **no agent runs until the configure step runs again**,
+  which rewrites the manifest, starts the enabled units and checks their
+  health, or fails saying so, the previous version's copies kept. A boot
+  that starts protected there (a pending manifest of the transaction) is
+  the next lot's. Either way the package stays unconfigured (the `.rpm`
+  recorded in both versions) until the configure step runs again.
   *For you:* after a failed or interrupted package upgrade, check
-  `systemctl is-active northnarrow-agent`; if it is inactive, reboot,
-  then `NN_GRANT_KEY=… dpkg --configure -a` (rpm: `rpm -U --replacepkgs
-  --oldpackage` of the newer package, with the key) — §6 of the guide.
+  `systemctl is-active northnarrow-agent`; if it is inactive in the boot
+  of a configure step killed after the stop, reboot; then run
+  `sudo NN_GRANT_KEY=… dpkg --configure -a` (rpm: `rpm -U --replacepkgs
+  --oldpackage` of the newer package; the key is needed only when an
+  agent runs) and check that it ends with the health check passed — §6 of
+  the guide.
   *Evidence:* lot 2.4c lab rounds (Ubuntu 24.04, AlmaLinux 9: a kill
   from another package's scriptlet after the stop, the power lost at four
-  stages); `a_configure_step_killed_after_the_stop_keeps_the_inodes_until_the_previous_set_goes`,
+  stages — one build packed three times, so those boots found the
+  manifest still matching; the fix round's two-build round, CAPABILITY_PROGRAM);
+  `a_configure_step_killed_after_the_stop_keeps_the_inodes_until_the_previous_set_goes`,
+  `a_configure_step_after_a_boot_that_refused_the_new_agent_starts_it_or_fails`,
   `an_rpm_reinstall_after_a_power_loss_still_runs_our_hooks`.
+- **The package flow trusts the package's files on disk between the
+  unpack and the configure step** (lot 2.4c). The configure step names the
+  installed binaries as the running agent's successors by the digests of
+  `/usr/share/northnarrow/MANIFEST.sha256` — root's file in the package's
+  payload, signed by nothing the agent checks (the `.rpm`'s signature
+  covers the package file, the `.deb`'s attestation the download) — and
+  holds our scriptlet and `install.sh` to that manifest. The running set
+  protects the inodes it registered at its start, not the unpacked files:
+  under apt, between its two `dpkg` runs (no window is open), any root can
+  rewrite the unpacked binaries, `install.sh`, our `postinst` and the
+  manifest consistently, and the configure step run with the key then
+  trusts them; under `rpm`, `dnf` and `dpkg -i` the code paths are frozen
+  while the window is open, but the manifest is data, not frozen: a
+  member of the window can rewrite it. The data files the configure step
+  installs that the new agent has no built-in copy to judge (the journald
+  namespace configuration, the baits, the canary templates) are not
+  frozen even in the window (the `.v1` lists and the Debian drop-in are
+  judged against built-in copies). A rewritten manifest that names
+  nothing of ours, or a failed prepare, takes the purge path (said). Not a
+  regression: before lot 2.4c the agent was stopped through the whole
+  package upgrade. The fix (the running agent checks the manifest against
+  a release signature, or keeps the freeze on our package's paths until
+  the configure step's commit) is a later lot's. *For you:* check the
+  package's origin before installing (§6.1 of the guide), and never leave
+  our package unpacked and unconfigured (`dpkg --unpack` alone, an apt run
+  stopped by another package's failure): complete it with
+  `dpkg --configure -a` at once.
 - **A host with a library preload list.** When `/etc/ld.so.preload` names
   a library that exists (a command logger, another vendor's agent), every
   program on the host loads it, and the agent and the watchdog refuse to

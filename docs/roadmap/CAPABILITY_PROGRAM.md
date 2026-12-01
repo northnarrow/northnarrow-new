@@ -15881,9 +15881,11 @@ no level changed.
   A package upgrade (`apt`, `dnf`, `rpm -U`, `dpkg -i`) from a release
   with the handover keeps the old agent running and enforcing through the
   unpack. The configure step names the INSTALLED binaries as the running
-  agent's successors — by the digest the package's signed
-  `MANIFEST.sha256` gives, read through one descriptor, and only from our
-  own configure hook's line, its scripts identified by their content —
+  agent's successors — by the digest the package's `MANIFEST.sha256`
+  gives (root's file in the payload; nothing the agent checks signs it,
+  KNOWN_LIMITATIONS), read through one descriptor, and only from our own
+  configure hook's line, its scripts identified by their content and by
+  the descriptor each shell runs from —
   then runs the 2.4b handover. A new agent that fails rolls back by itself
   from a root-owned copy and signs `upgrade_rolled_back`; the original
   inodes of the role binaries (`.nn-prev`) and of every installed package
@@ -15893,8 +15895,11 @@ no level changed.
   configure step that ends after the stop: the successor entries never
   outlive the window; the previous set enforces from `-handover` until the
   next boot, with no agent; the key cannot help in that boot (the
-  configure step says to reboot), the agent starts by itself at the next
-  boot, and the key then completes the package (the watchdog's own
+  configure step says to reboot); the next boot starts the new agent only
+  if the configure step had rewritten the install manifest — for a real
+  upgrade interrupted before (a power loss after the unpack, after the
+  stop), the boot refuses it and the configure step run again starts the
+  enabled units and checks them (the fix round of #674) (the watchdog's own
   restart waits for its stand-down semantics, #669: the next lot). Root
   cannot end the step from outside its window. The `.rpm` hooks take any
   count of 2 or more as an upgrade (after a power loss rpm records both
@@ -15902,7 +15907,9 @@ no level changed.
   the `systemd.mask=` boot (the enablement links are protected since 2.3a).
   - Lab, as measured (2026-12-01, our own guests: Ubuntu 24.04 / 6.8 and
     AlmaLinux 9 / 5.14; the branch packed on the guest as three releases
-    of the same version; a sampler judging each sample from one
+    of the same build — identical binaries, so every boot below found the
+    install manifest still matching: a real upgrade's boot refuses there,
+    the fix round's two-build round below; a sampler judging each sample from one
     `bpftool link show` snapshot, every 100–270 ms; "missing" is a
     production program of our set absent from a sample):
 

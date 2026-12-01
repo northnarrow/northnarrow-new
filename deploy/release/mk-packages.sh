@@ -156,8 +156,10 @@ done
 # units the package installs, in the data tree the packaged install.sh runs
 # from. The running agent holds each successor its unpack installed to this
 # file's line for it (one line per name, `./`-relative, as a release tree's
-# MANIFEST.sha256): root's, in the package's payload (the .rpm's is signed
-# with the package). The configure hook and the install.sh it runs are
+# MANIFEST.sha256): root's, in the package's payload — the .rpm's
+# signature covers the package file, and nothing the agent checks signs
+# this file once it is unpacked (KNOWN_LIMITATIONS, "The package flow
+# trusts the package's files on disk"). The configure hook and the install.sh it runs are
 # listed too: only that hook's line names successors — another package's
 # scriptlet runs its own file, whose digest is not here. The deb's
 # postinst is the rendered file as dpkg runs it; the rpm's %post is the

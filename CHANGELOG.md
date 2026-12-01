@@ -52,8 +52,7 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   the original inodes of the package's files: a new agent that fails rolls
   the files back by itself, the previous agent protected again and
   `upgrade_rolled_back` signed, and the configure step refuses until the
-  package is installed again. A transaction prepared in another boot is
-  dropped and the configure step goes on as a plain one. Published
+  package is installed again. Published
   versions up to v0.1.1-alpha keep one gap on their first package upgrade
   (KNOWN_LIMITATIONS).
 - Lot 2.4c: a package upgrade interrupted. A configure step ended after the
@@ -65,6 +64,24 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   `.rpm` hooks take any count of 2 or more as an upgrade: after a power
   loss rpm records both versions and the reinstall passes 3, which the
   hooks ignored (the unpack was then refused by the running agent).
+- Lot 2.4c (fix round): a package upgrade interrupted before its configure
+  step rewrote the install manifest (a power loss, a crash, a reboot after
+  the unpack or after the stop) left a real upgrade's next boot without an
+  agent — it refuses binaries the manifest does not name — and the
+  configure step run after it ended "installed" starting nothing. That
+  step now starts the enabled units once it rewrote the manifest and runs
+  the health check, or fails saying what is missing, keeping the previous
+  version's copies until a step passes; the guide, KNOWN_LIMITATIONS and
+  UPGRADE_NOTES no longer say the agent starts by itself at that boot. The
+  original inodes of the package's files stay linked while any set of ours
+  may still name them — an agent that died before the configure step, an
+  earlier transaction unpacked but never configured, a refused stop, a
+  leftover handover directory at the commit (they were let go there, and
+  ext4 could hand a protected number to a new file). The package line's
+  scriptlet and `install.sh` are judged by the content their shells hold
+  open as well as by the file at their path. The manifest's limits are
+  said: nothing the agent checks signs it, and between the unpack and the
+  configure step a root can rewrite it with the files (KNOWN_LIMITATIONS).
 - Lot 2.4c: `install.sh`, `uninstall.sh`, `rollback.sh` and the guide no
   longer tell you to `systemctl disable` the units and reboot while the
   hooks are pinned (the enablement links are protected since lot 2.3a):

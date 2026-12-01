@@ -498,7 +498,9 @@ third party's.
   new agent beside its set (INSTALL_UPGRADE_UNINSTALL.md §6, "A package
   upgrade with no gap"). From v0.1.1-alpha or older the first package
   upgrade keeps its gap; the next one hands over.
-- **The packages ship `/usr/share/northnarrow/MANIFEST.sha256`**: the
+- **The packages ship `/usr/share/northnarrow/MANIFEST.sha256`** (root's,
+  in the payload; nothing the agent checks signs it — KNOWN_LIMITATIONS,
+  "The package flow trusts the package's files on disk"): the
   installed binaries and units, our `postinst` / `%post` hook as the
   package manager runs it, and `install.sh`. The agent names a package's
   successors only for our configure hook, identified by those digests:
@@ -509,8 +511,10 @@ third party's.
   state, with the boot's id), the transaction's copies beside it,
   hard links to the original inodes — `<bin>/.<name>.nn-prev` beside the
   role binaries, `.<name>.nn-keep` beside every regular file of the
-  installed package under `/usr` — until the previous set is gone, and
-  after a rollback
+  installed package under `/usr` — until no set of ours that names those
+  inodes lives (the handover directory, or the canonical pin root of a
+  previous agent that runs or died: kept then until that set goes, named
+  in `package-handover.keep-deferred` with the boot), and after a rollback
   `/var/lib/northnarrow-upgrade/package-rolled-back` (the configure step
   and the `.rpm`'s `%posttrans` refuse until the package is installed
   again). All are removed at the commit, the rollback or the package
@@ -520,13 +524,22 @@ third party's.
   half-configured, `.rpm` with a failed `%post` / `%posttrans`).
 - **An interrupted package upgrade**: before the agent's stop, the previous
   agent runs on; after it, no agent runs until the next boot (the key
-  cannot help in that boot: the configure step says to reboot), and a
-  power loss at any stage starts the agent at the next boot. After the
-  boot, `NN_GRANT_KEY=… dpkg --configure -a` / `rpm -U --replacepkgs
-  --oldpackage` of the newer package completes it (KNOWN_LIMITATIONS, "A
+  cannot help in that boot: the configure step says to reboot). A power
+  loss, a crash or a reboot before the configure step rewrote the install
+  manifest leaves a real upgrade's next boot **without an agent** (it
+  refuses binaries the manifest does not name); once the step wrote it,
+  the boot starts the new agent. After the boot, `dpkg --configure -a` /
+  `rpm -U --replacepkgs --oldpackage` of the newer package (with
+  `NN_GRANT_KEY` when an agent runs) completes it: it rewrites the
+  manifest, starts the enabled units and checks their health, or fails
+  saying so, keeping the previous version's copies (KNOWN_LIMITATIONS, "A
   package upgrade interrupted after the agent's stop"). Root cannot end
   the configure step from outside its window (`kill -9`, `cgroup.kill`,
   SysRq refused).
+- **A configure step that finds the agent stopped and its units enabled**
+  (no transaction of this boot, no restart list) starts them and checks
+  their health; before, it configured and started nothing. Units that are
+  not enabled are not started (a first install, as before).
 - **The way out with the hooks pinned**: the scripts and the guide now
   name a boot with `systemd.mask=northnarrow-agent.service
   systemd.mask=northnarrow-watchdog.service` on the kernel command line,
