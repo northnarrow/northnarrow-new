@@ -504,6 +504,10 @@ mod tests {
     /// skipped where the host refuses one.
     #[test]
     fn a_mount_over_proc_or_the_directory_does_not_reach_an_anchored_name() {
+        // lot M16: its namespace child forks in a test process of its own
+        if !crate::fuse_testing::alone() {
+            return;
+        }
         use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("log.jsonl");
@@ -590,6 +594,10 @@ mod tests {
     /// child anchors and opens, and the test ends.
     #[test]
     fn a_namespace_child_never_inherits_the_anchor_lock_held() {
+        // lot M16: its namespace child forks in a test process of its own
+        if !crate::fuse_testing::alone() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("log.jsonl");
         std::fs::write(&p, "a\n").unwrap();
@@ -718,8 +726,11 @@ pub(crate) mod testing {
     /// forever, and so did the unbounded `waitpid`. The fork is made with
     /// that lock held by the forking thread itself, released on both sides;
     /// and the child is bounded (`alarm`): a lock still missed ends it, its
-    /// test failing on its status, never holding the run.
+    /// test failing on its status, never holding the run. Lot M16: forked
+    /// only in a test process of its own ([`crate::fuse_testing::alone`]),
+    /// where no other test's thread is.
     pub(crate) fn in_userns(body: impl FnOnce() -> i32) -> Option<i32> {
+        crate::fuse_testing::assert_alone();
         let held = super::dirs();
         // SAFETY: fork; the child unshares, runs `body` and `_exit`s.
         let pid = unsafe { libc::fork() };

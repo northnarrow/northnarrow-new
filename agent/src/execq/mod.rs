@@ -193,7 +193,7 @@ pub fn install(
     let failed = antitamper_bpf::kernel_roots::vmlinux_btf()
         .map_err(anyhow::Error::from)
         .and_then(|btf| {
-            antitamper_bpf::attach_transient(ebpf, FAILED_EXEC_PROGRAM, "file_free_security", &btf)
+            antitamper_bpf::attach_set_lsm(ebpf, FAILED_EXEC_PROGRAM, "file_free_security", &btf)
         });
     if let Err(e) = failed {
         tracing::error!(

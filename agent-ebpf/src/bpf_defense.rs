@@ -121,7 +121,7 @@ use crate::btf_offsets::{
     INODE_I_PRIVATE_OFFSET,
     TASK_STRUCT_CGROUPS_OFFSET,
 };
-use northnarrow_common::wire::{InodeKey, PIN_NAME_HASH_PRIME, PIN_NAME_HASH_SEED};
+use northnarrow_common::wire::{InodeKey, SuccessorEntry, PIN_NAME_HASH_PRIME, PIN_NAME_HASH_SEED};
 
 const EPERM: c_int = 1;
 /// `FMODE_WRITE` (include/linux/fs.h).
@@ -276,6 +276,122 @@ const PROG_CONTENT_HELD_MAX: u32 = 1024;
 /// registered: it talks to the agent through its socket.
 #[map]
 pub static OWN_EXE_INODES: HashMap<InodeKey, u8> = HashMap::with_max_entries(8, 0);
+
+/// Lot 2.4b: the role binaries an upgrade staged for its successor, by
+/// `(dev, ino)`, valued by role like [`OWN_EXE_INODES`] (which is frozen at
+/// the registration), with the inode's `i_generation` and the window's
+/// generation they were named in (`SuccessorEntry`). Written by the agent
+/// only (one of its own maps: a foreign write handle is refused), at its
+/// installer's request inside the signed trusted-installer window, just
+/// before the controlled stop: the new binaries are other inodes, and these
+/// hooks — kept pinned through the upgrade — must take the new agent and
+/// watchdog for the roles' successors (a fresh instance: its early
+/// registration, its loads), never for strangers. One per role. Not
+/// pinned: a restart of this build loads it empty.
+#[map]
+pub static SUCCESSOR_EXE_INODES: HashMap<InodeKey, SuccessorEntry> = HashMap::with_max_entries(2, 0);
+
+/// Lot 2.4b: the role of the executable `k` that `task` runs —
+/// [`OWN_EXE_INODES`]', else [`SUCCESSOR_EXE_INODES`]' (an upgrade's staged
+/// binaries: only for the inode generation it was named with, and only
+/// while the window slot still holds the window it was named in); 0 for
+/// none.
+#[inline(always)]
+pub(crate) fn exe_role(k: &InodeKey, task: *const u8) -> u8 {
+    // SAFETY: lookups of this program's maps, the values copied out at once;
+    // the task's fields read through `bpf_probe_read_kernel`.
+    unsafe {
+        if let Some(r) = OWN_EXE_INODES.get(k) {
+            return *r;
+        }
+        let Some(e) = SUCCESSOR_EXE_INODES.get(k).copied() else {
+            return 0;
+        };
+        e.role_for(task_exe_generation(task), crate::window_tree::slot_generation())
+    }
+}
+
+/// Lot 2.4b: `task`'s executable's `inode.i_generation` (`None`: unread, or
+/// the field's offset not resolved on this kernel).
+#[inline(always)]
+unsafe fn task_exe_generation(task: *const u8) -> Option<u32> {
+    // SAFETY: the body's 2021 unsafe context, made explicit (main.rs, "Unsafe code").
+    unsafe {
+        if task.is_null() {
+            return None;
+        }
+        let mm = bpf_probe_read_kernel::<*const u8>(task.add(off!(TASK_STRUCT_MM_OFFSET)) as *const *const u8).ok()?;
+        if mm.is_null() {
+            return None;
+        }
+        let file = bpf_probe_read_kernel::<*const u8>(mm.add(off!(MM_STRUCT_EXE_FILE_OFFSET)) as *const *const u8).ok()?;
+        if file.is_null() {
+            return None;
+        }
+        let inode = bpf_probe_read_kernel::<*const u8>(file.add(off!(FILE_F_INODE_OFFSET)) as *const *const u8).ok()?;
+        inode_generation(inode)
+    }
+}
+
+/// Lot 2.4b (the fix round's lab, HPR): `inode`'s `i_generation` (`None`:
+/// unread, or the field's offset not resolved on this kernel).
+#[inline(always)]
+unsafe fn inode_generation(inode: *const u8) -> Option<u32> {
+    // SAFETY: the inode is read through the helper only.
+    unsafe {
+        let off = crate::btf_offsets::rt_armed(crate::btf_offsets::slot::INODE_I_GENERATION_OFFSET)?;
+        if inode.is_null() {
+            return None;
+        }
+        bpf_probe_read_kernel::<u32>(inode.add(off) as *const u32).ok()
+    }
+}
+
+/// Lot 2.4b (the fix round's lab, HPR): whether `inode` (its key `k`) is
+/// an upgrade's staged successor the F2 refusals hold for — its
+/// [`SUCCESSOR_EXE_INODES`] entry, for the inode generation it was named
+/// with (`SuccessorEntry::holds`: a number the successor's removal freed
+/// and the file system handed to a new file is another file). The one
+/// test of every F2 refusal (a ratchet in `xtask/tests` keeps it so).
+#[inline(always)]
+pub(crate) unsafe fn successor_holds(k: &InodeKey, inode: *const u8) -> bool {
+    // SAFETY: a lookup of this program's map, the value copied out at once;
+    // the inode read through the helper only.
+    unsafe {
+        match SUCCESSOR_EXE_INODES.get(k).copied() {
+            Some(e) => e.holds(inode_generation(inode)),
+            None => false,
+        }
+    }
+}
+
+/// [`successor_live`]'s step, called by the kernel for an entry of
+/// [`SUCCESSOR_EXE_INODES`] (`bpf_for_each_map_elem`): 1, stop at the
+/// first — one is enough.
+#[inline(never)]
+extern "C" fn any_successor(_map: *mut c_void, _key: *const InodeKey, _value: *const SuccessorEntry, _ctx: *mut c_void) -> u64 {
+    1
+}
+
+/// Lot 2.4b (fix round 2 of #662, N1): whether any upgrade's staged
+/// successor is registered now (an entry in [`SUCCESSOR_EXE_INODES`],
+/// walked with `bpf_for_each_map_elem`, 5.13+: the count of entries it
+/// visited) — the ioctls whose changed file is named inside their argument
+/// (`wire::CONTENT_IOCTL_ANY_FILE`) are refused while it is so.
+#[inline(always)]
+pub(crate) fn successor_live() -> bool {
+    // SAFETY: the kernel walks this program's own map; the callback reads
+    // nothing.
+    let visited = unsafe {
+        aya_ebpf::helpers::generated::bpf_for_each_map_elem(
+            &SUCCESSOR_EXE_INODES as *const HashMap<InodeKey, SuccessorEntry> as *mut c_void,
+            any_successor as *const () as *mut c_void,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    visited > 0
+}
 
 /// Roles in [`OWN_EXE_INODES`] and slots of [`ROLE_TGIDS`] (slot = role - 1).
 pub const ROLE_WATCHDOG: u8 = 1;
@@ -1125,7 +1241,7 @@ pub(crate) unsafe fn task_runs_own_binary(task: *const u8) -> bool {
     // SAFETY: the body's 2021 unsafe context, made explicit (main.rs, "Unsafe code").
     unsafe {
         match task_exe_key(task) {
-            Some(k) => OWN_EXE_INODES.get(&k).is_some(),
+            Some(k) => exe_role(&k, task) != 0,
             None => false,
         }
     }
@@ -1170,7 +1286,7 @@ pub(crate) unsafe fn task_exe_key(task: *const u8) -> Option<InodeKey> {
 #[inline(always)]
 pub(crate) fn caller_role() -> u8 {
     match unsafe { caller_exe_key() } {
-        Some(k) => unsafe { OWN_EXE_INODES.get(&k).copied().unwrap_or(0) },
+        Some(k) => exe_role(&k, unsafe { bpf_get_current_task() } as *const u8),
         None => 0,
     }
 }

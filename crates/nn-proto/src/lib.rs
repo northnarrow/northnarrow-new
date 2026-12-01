@@ -29,6 +29,10 @@ pub mod shutdown_marker;
 
 pub mod watchdog_hold;
 
+/// Lot 2.4b (the fix round of #662, F4): the new agent's signed word to the
+/// installer during an upgrade's handover, bound to its window and boot.
+pub mod handover_state;
+
 /// Lot 374: the watchdog's witness chain — the surviving role's signed
 /// record of the other role's vacancy and successor.
 pub mod witness;

@@ -543,6 +543,141 @@ The window ends with the agent that granted it: the new agent of an upgrade
 starts with none (it zeroes the grants at every start), and opens it again
 only for a rollback; nothing after the restart executes from the tree.
 
+#### The handover: no instant without the LSM programs (lot 2.4b)
+
+An `install.sh --upgrade` of a release tree (one that carries its
+`MANIFEST.sha256`) inside the window per process tree hands the running
+agent's BPF-LSM set over to the new agent instead of removing it first.
+Both sets are attached for a few seconds; there is no instant with
+neither.
+
+1. Before the stop, the script stages the new agent and watchdog beside
+   the installed ones (`<name>.nn-new`), keeps the installed ones by
+   their own inodes (`.<name>.nn-prev`, for a rollback) and names the
+   staged files to the running agent (`nn-admin window-successor`, run by
+   the script's own shell). The agent opens each one (never blocking: a
+   FIFO there is refused) and, in this order: writes its inode (device,
+   inode number and `i_generation`, resolved from the kernel's BTF) into
+   the running set with no role yet — from then on that set refuses to
+   every caller, root, the window's members and the agent included, a
+   write-open of it, each write to it (a descriptor opened before
+   included), its truncation, a new mode or owner, and a shared mapping
+   of it, an ioctl that changes its content or its generation (while any
+   successor is registered, an extent swap or move naming a file in its
+   argument is refused whatever descriptor it runs on), and to every
+   caller outside the window its rename, removal and a new link to it;
+   refuses the registration when a process already maps it shared, or
+   when any writable descriptor of it exists (one opened before the
+   registration: an extent swap through it would rewrite the file after
+   its hash — the upgrade then takes the purge path, said and signed);
+   hashes it through the same descriptor against the line of
+   the tree's `MANIFEST.sha256` (the manifest of the tree whose script
+   runs the window: root's and not writable by others, not signed); and
+   only then registers it for its role — one per role, bound to the
+   window, dropped when the window closes. A mismatch drops the entry.
+   The refusals hold for that inode only (its number and its
+   `i_generation`): once the staged binary is removed (a rollback removes
+   it), the file system may hand its number to a new file, and that file
+   is not refused (the fix round's lab: the rollback's copy of `nn-admin`
+   was, and the rollback ended incomplete).
+   Only the window root's script may ask; each refusal is signed
+   (rate-limited).
+2. The controlled stop: the old agent pins its event rings, makes its
+   successor's pin root itself (`/sys/fs/bpf/northnarrow-next`, created
+   exclusively and kept by its own set: outside the window only the
+   agent's family may make entries there, nobody may rename or remove it;
+   found empty once protected, else the stop is refused and the agent runs
+   on — a populated one is set aside at the next stop, never reused)
+   and writes a signed handover manifest
+   (`/var/lib/northnarrow/handover.manifest`: its pins by kind and id, the
+   boot, the next root's device and inode), then stops. Its links stay. The state directory
+   is `chattr +i` while an agent runs: the manifest is written, and later
+   removed, with that flag lifted for the moment it takes, as the rotating
+   logs are (any other writer is still refused by the deny hooks).
+3. The pin root is moved aside to `/sys/fs/bpf/northnarrow-handover` (its
+   lock unmounted first): the old set keeps enforcing. The next root takes
+   the name at once. The name is free for an instant between the two
+   renames: a directory another root made there is set aside
+   (`/sys/fs/bpf/northnarrow-planted-<n>`, kept whole, never reused nor
+   removed; the new agent signs its entries as foreign pins) and the rename
+   tried again, 3 times at most. When it still cannot take the name the
+   upgrade fails at its stop and rolls back: the next root is given the
+   name back the same way, and the restored agent adopts its own set again
+   by its manifest (its links never left: no gap), then signs
+   `upgrade_rolled_back`.
+4. The new agent starts on that next root and only on it: it verifies the
+   manifest with the agent key (another boot's is none) and requires the
+   pin root to be the directory the manifest names, by device and inode.
+   Another directory at that name (made while the root was moved aside,
+   empty or holding maps) is never reused: it is set aside
+   (`northnarrow-taken-<n>`, its entries kept and each signed as a foreign
+   pin), the name is made again — protected in the old set and found
+   empty before anything is pinned there — and the start goes on alone
+   (the `upgrade_handover_leftover` finding says so). When the manifest
+   verified, a root so proven is as fresh as the old agent's: the old set
+   is adopted and released on the proof as in a normal handover (an
+   upgrade's rollback whose give-back lost the name; signed High,
+   `upgrade_handover_root_taken`). A start that cannot make such a root
+   (another root keeps filling it, 3 tries) is never refused for it: it
+   sets aside what the last try found at the name too (never loaded on),
+   loads at the name as a plain start does, signs High
+   `upgrade_handover_root_unproven`, and never releases the old set; a map
+   pinned at the name in the seconds of that load could still be reused
+   (a unique root swapped into the name is lot 2.4c's). A later
+   restart keeps the root the earlier start made (a protected directory of
+   the old set). While a set of the handover stays attached beside the
+   agent's own, the watchdog the agent's set admits is made family there
+   too, and evicted there once it no longer holds its role (signed,
+   `upgrade_handover_family`: `admitted`, `refused`, `evicted`): such a set
+   never locks out the agent's watchdog. It adopts only the pins
+   the manifest names (anything else there is foreign, and reported), renews the old window's heartbeat while it
+   loads (never its 600 s deadline), attaches its own set and runs its
+   deny self-test. The proof is every program attached and the self-test's
+   signal refused **and read from the new set's own ring**: with both sets
+   attached the newest program runs first and a refusal stops the rest,
+   so a refusal only the old set recorded means the new set did not
+   refuse. The refusal is read where the new agent's own denials' ring is
+   pumped, before its event bus (a flood of tamper events cannot drop it
+   there); the new agent waits up to 30 s for it, and while it is unread
+   makes the self-test again every 5 s (at most 4 more times, every
+   attempt must be refused). A late or missing proof says in the journal
+   (and in the refusal's record) what the tamper queue and the denials'
+   kernel ring dropped meanwhile.
+5. With the proof it releases the old set (links first), drains and signs
+   the old set's ring records up to the release — the first 256 of each
+   ring one by one, the rest coalesced in one signed
+   `upgrade_handover_predecessor_summary` record per (actor, object,
+   hook), up to 64 keys per ring, then per hook, then one count: a flood of
+   one trivial refusal, or of one ring's records, cannot hide another —
+   and signs one `upgrade_handover` record: the span (old stop → new
+   attach → release), the time both sets were attached, what was
+   released, how many of the old set's records were drained. Its word
+   `released <window>` goes into `/run/northnarrow/handover.state`, and
+   the script goes on (the watchdog, the health check).
+
+The new agent's word (`attached`, `releasing`, `released`, `kept <why>`,
+`alone <why>`) is signed with the agent key and names the window and the
+boot. The script reads it only through `nn-admin handover-state`, which
+prints it only when the signature verifies with `agent.sig.pub` and it is
+this window's and this boot's; anything else is `unknown <why>` (exit 3).
+On `unknown` the script removes nothing and commits nothing: it waits,
+says so, and at the end of the wait rolls back with the old set kept — or,
+when the old set is gone (only the new agent's release removes it) and the
+new agent runs, goes on.
+
+When it cannot hand over:
+
+| Case | What happens |
+|---|---|
+| the installed `nn-admin` predates the handover (v0.1.1-alpha and older), a tree without `MANIFEST.sha256` (a source tree), the agent refuses the successors (signed), a `-handover` directory already there | the purge path, as before: the old set is removed before the new agent loads — a gap until it attaches, said on one line (KNOWN_LIMITATIONS) |
+| no proof (a self-test refused, inconclusive or timed out) | the new agent keeps the old set enforcing, signs why (`upgrade_handover`, result `refused`), drops its own pins and exits (78); the script rolls back — the role binaries come back by their own inodes, and the old agent adopts its own set again |
+| the new agent dies after its attach, before the release | the script starts it once more; it adopts the old set again per the manifest |
+| a state file that is not the new agent's signed word of this window and boot (written by another root, another upgrade's, another boot's) | `unknown`: never acted on — no leftover removed, no commit; the old set stays until the new agent's own word, or the rollback |
+| a leftover `-handover` (an earlier upgrade's, a manifest that does not verify) | it never blocks a start: the agent runs alone on its own set and signs a High `upgrade_handover_leftover`; its pins are foreign; `install.sh`'s purge path and `uninstall.sh` remove it inside their window |
+
+A package upgrade (`apt`, `dnf`) still stops the agent before the unpack:
+it keeps the gap (KNOWN_LIMITATIONS, "Install and upgrade").
+
 ### 2.2 From `v0.1.0-alpha` to `v0.1.1-alpha`
 
 Nothing to prepare beyond a key with the `trusted-installer` role: the

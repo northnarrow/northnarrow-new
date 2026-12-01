@@ -531,6 +531,10 @@ mod tests {
     /// skipped where the host refuses one.
     #[test]
     fn a_root_key_is_not_read_through_a_mount_laid_over_it() {
+        // lot M16: its namespace child forks in a test process of its own
+        if !crate::fuse_testing::alone() {
+            return;
+        }
         let _ = antitamper_bpf::kernel_roots::init();
         let table = read(Path::new("/proc/self/mountinfo")).unwrap();
         let Some(cg) = table

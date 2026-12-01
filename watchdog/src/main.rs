@@ -1793,7 +1793,7 @@ fn open_witness(
     note: &str,
 ) -> Option<northnarrow_watchdog::witness::Witness> {
     let holds = hold_record_path(&cli.shutdown_marker);
-    match northnarrow_watchdog::witness::Witness::open_noting(&cli.witness_dir, own_pid, note) {
+    match open_noting_patient(cli, own_pid, note) {
         Ok(mut w) => {
             info!(target: "watchdog.witness", key = %w.key_hex(), dir = %cli.witness_dir.display(), "witness opened");
             // The review of #582 (F2 c): the chain this life writes is the
@@ -1843,6 +1843,37 @@ fn open_witness(
             None
         }
     }
+}
+
+/// Lot 2.4b (fix round 3 of #662, HGB): how long the witness's open is
+/// tried again while an upgrade's handover directory holds a set beside the
+/// agent's own.
+const WITNESS_HANDOVER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The witness opened ([`northnarrow_watchdog::witness::Witness::open_noting`]);
+/// with a set of an upgrade's handover attached beside the agent's own (its
+/// directory beside the bpffs root), a refusal is tried again for
+/// [`WITNESS_HANDOVER_PATIENCE`]: that set refuses the chain to a watchdog
+/// it does not know until the agent makes it family there (fix round 3 of
+/// #662: the restored watchdog's chain refused, EPERM, for good).
+fn open_noting_patient(
+    cli: &Cli,
+    own_pid: u32,
+    note: &str,
+) -> anyhow::Result<northnarrow_watchdog::witness::Witness> {
+    let open =
+        || northnarrow_watchdog::witness::Witness::open_noting(&cli.witness_dir, own_pid, note);
+    let mut last = open();
+    let handover = antitamper_bpf::handover_dir(&cli.bpffs_root).is_some_and(|d| d.is_dir());
+    if last.is_ok() || !handover {
+        return last;
+    }
+    let until = std::time::Instant::now() + WITNESS_HANDOVER_PATIENCE;
+    while last.is_err() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        last = open();
+    }
+    last
 }
 
 /// Why the watchdog holds ([`hold`]).
