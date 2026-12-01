@@ -15931,3 +15931,41 @@ no level changed.
     apart: 0 missing in every run above. The rounds that tried to end the
     configure step with root's `kill -9` and with SysRq measured nothing
     (both refused, the upgrade completed) and are not counted.
+  - Fix round (the review of #674). The power-loss rows above packed one
+    build three times: the binaries never changed, so each boot found the
+    install manifest still matching. A real upgrade interrupted before the
+    configure step rewrote that manifest boots an agent that refuses its
+    binaries (fatal in a release build), and the configure step run after
+    that boot ended `ii` starting nothing. Now that step (no transaction
+    of this boot, no restart list, the agent not running, its units
+    enabled) starts the enabled units once it rewrote the manifest and
+    runs the health check, or fails saying so, the previous version's
+    copies kept until a step passes; the texts say what holds. The kept
+    links (`.nn-keep`, `.nn-prev`) now stay on every path while a set of
+    ours may still name their inodes (one helper: an agent that died
+    before the configure step, an earlier transaction unpacked but never
+    configured, a refused stop, a leftover handover directory at the
+    commit, a new pre-unpack hook beside such a leftover). With that,
+    a number in `OWN_EXE_INODES` (keyed by device and inode, no
+    generation) is freed only by a member of a window — the window's
+    documented residual; binding it to `i_generation` is the next lot's.
+    The package line's scripts are also held to the content their shells
+    hold open. No level change.
+    - Lab, as measured (2026-12-01, Ubuntu 24.04 / 6.8, our own guest,
+      the fix round's head d0f89e0f): TWO builds — release 2 the branch,
+      release 3 the branch plus one `#[used]` static in the agent and the
+      watchdog (agent and watchdog digests differ). The power lost when
+      dpkg printed `Setting up northnarrow` (B → A, its configure run
+      starting): the boot refused the installed agent (`refusing to start:
+      install-manifest check`, 4 times; the unit failed, no pin, no LSM
+      program of ours; the package `iF`), then `dpkg --configure -a` with
+      the key started both units after rewriting the manifest, the health
+      check passed, the copies went (184 pins, 73 of our LSM programs,
+      `ii`, no link left, the audit chain verified). The power lost on the
+      log line of the stop and the move (A → B) came after the manifest
+      rewrite (the terminal log lags): that boot started the new agent by
+      itself (active after 1 s), as the corrected texts say; the
+      configure step after it completed the package (`ii`). A cold boot
+      after both: the agent active after 1 s, 184 pins and 73 of our LSM
+      programs, the same 30 s later; the package removed under a tty, the
+      guest left clean.

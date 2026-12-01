@@ -168,6 +168,10 @@ how.
   our package unpacked and unconfigured (`dpkg --unpack` alone, an apt run
   stopped by another package's failure): complete it with
   `dpkg --configure -a` at once.
+  *Evidence:* lot 2.4c (its fix round: code reading of the review of #674);
+  `another_package_s_scriptlet_in_the_same_transaction_names_no_successor`,
+  `a_package_line_s_scripts_are_judged_by_the_shell_s_descriptor`,
+  `deploy/release/mk-packages.sh`.
 - **A host with a library preload list.** When `/etc/ld.so.preload` names
   a library that exists (a command logger, another vendor's agent), every
   program on the host loads it, and the agent and the watchdog refuse to
