@@ -15660,8 +15660,12 @@ no level changed.
   now: the blocks ext4 keeps for root count); an unreadable kernel record
   silenced every later boot (now signed as unverifiable); a switch from a
   cloud kernel flavour to the generic one was a High downgrade (flavours
-  now compare their upstream version only). 23 of 23 mutants of the fix
-  round caught.
+  now compare their upstream version only). Its mini-hunt: the lot's other
+  degradations held while found (`file_max_low`, `nr_open_low`,
+  `protected_path_moved`) are never held back either, a cgroup floor's
+  restore waits like the events, and a refused shutdown marker's file is
+  removed only once its row is signed. 25 of 25 mutants of the fix round
+  caught (one survivor killed by a test added for it).
   - Lab, as measured (2026-11-30, our own guests, one at a time; the
     branch built on the guest and installed as an operator; Ubuntu
     22.04's first round (the clock, the file limits, the storage, the

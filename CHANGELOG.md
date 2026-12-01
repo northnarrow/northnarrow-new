@@ -95,7 +95,7 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   own room (on ext2/3/4 the blocks kept for root count: a user who fills
   the file system raises nothing), the released reserve counted as used
   until it is made again, and a refill signed at the next round (never
-  held back); `fs.file-max` below
+  held back, like the lot's other degradations); `fs.file-max` below
   the handles in use is `file_max_low` and `fs.nr_open` below the agent's
   own file limit `nr_open_low` (both High); a boot on an older kernel than
   the last one (its numbers before the first letter: an Enterprise Linux
@@ -107,8 +107,9 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   cgroup tree `cgroup_not_unified`. A drift whose row could not be written
   (a read-only or full file system) is signed by the next round that can,
   with when it was found (`found_at`, `signed_late`), even when it ended
-  meanwhile, and so is a one-shot event (an older kernel, a clock step:
-  at most 64 wait, the rest counted in a signed row); a read-only state directory is also a line of `nn-admin
+  meanwhile, and so is a one-shot event (an older kernel, a clock step, a
+  cgroup floor's restore: at most 64 wait, the rest counted in a signed
+  row; a refused shutdown marker's file is removed only once signed); a read-only state directory is also a line of `nn-admin
   status` at once. The round notes `kernel.ftrace_enabled` = 0 as its
   degradation before it puts the value back. The CPU watch also judges the
   watchdog's CPUs (the `watchdog_cpus` degradation), signs CPUs taken

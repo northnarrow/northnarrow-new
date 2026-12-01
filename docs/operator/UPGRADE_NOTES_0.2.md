@@ -412,7 +412,8 @@ third party's.
     reserve is not in place its 8 MiB count as used, so `storage_full`
     holds until the file system has room beyond it (releasing it is no
     room), and a refill after it cleared is signed at the next round:
-    `storage_full` is never held back by the drifts' ten-minute back-off.
+    `storage_full` is never held back by the drifts' ten-minute back-off,
+    nor are `file_max_low`, `nr_open_low` and `protected_path_moved`.
   - `file_max_low` (High): `fs.file-max` below the file handles in use plus
     a quarter (and never below 8,192): new files and sockets of a process
     without `CAP_SYS_ADMIN`, the agent's, fail. `nr_open_low` (High):
@@ -434,9 +435,10 @@ third party's.
   the audit log could not be written (a read-only or full file system) is
   signed by the next round that can, with `found_at` and `signed_late`,
   even when it ended meanwhile (then its end is signed right after). A
-  one-shot event (`kernel_older_than_last_boot`, `clock_jump`) waits the
-  same way: at most 64, and the events past them are counted in one row of
-  their kind once those are signed. A
+  one-shot event (`kernel_older_than_last_boot`, `clock_jump`, a cgroup
+  floor's restore) waits the same way: at most 64, and the events past
+  them are counted in one row of their kind once those are signed; a
+  refused shutdown marker's file is removed only once its row is signed. A
   read-only state, run or config directory is also a line of `nn-admin
   status` (`state_fs_read_only`) at once, while it holds.
 - **`kernel.ftrace_enabled`**: the round notes a 0 as its degradation
