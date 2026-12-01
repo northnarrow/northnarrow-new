@@ -2529,6 +2529,19 @@ removed_advisor_preflight() {
     echo "install.sh: (docs/operator/UPGRADE_NOTES_WAVE4.md). Nothing was changed." >&2
     return 1
 }
+# The lines of the agent's `--own-dropins check` behind its exit 3, on
+# stderr: each drop-in it would move, and (the handed line of #666) each
+# one it cannot judge (`cannot judge <path>: <why>`) — the reason of a
+# refusal is never only the exit status.
+own_dropins_show() {   # <the check's output>
+    local l
+    while IFS= read -r l; do
+        case $l in
+            "would move "*) echo "install.sh:   ${l#would move }" >&2 ;;
+            "cannot judge "*) echo "install.sh:   $l" >&2 ;;
+        esac
+    done <<< "$1"
+}
 own_dropins_preflight() {
     (( ${DROPINS_CHECKED:-0} )) && return 0
     DROPINS_CHECKED=1
@@ -2544,9 +2557,7 @@ own_dropins_preflight() {
             return 0 ;;
     esac
     echo "install.sh: the drop-in directories of the agent's own units hold drop-ins this release's agent quarantines:" >&2
-    while IFS= read -r l; do
-        [[ $l == "would move "* ]] && echo "install.sh:   ${l#would move }" >&2
-    done <<< "$DROPINS_FOUND"
+    own_dropins_show "$DROPINS_FOUND"
     if (( ! ${ACCEPT_DROPIN_QUARANTINE:-0} )); then
         echo "install.sh: REFUSED — remove them (or move them out of those directories), or re-run with" >&2
         echo "install.sh: --accept-dropin-quarantine to have them moved to /var/lib/northnarrow/quarantine/dropins" >&2
@@ -2595,9 +2606,7 @@ own_dropins_warn() {
     own_dropins_kept "$found"
     (( rc == 3 )) || return 0
     echo "install.sh: WARNING: the drop-in directories of the agent's own units hold drop-ins this release's agent judges harmful — left in place:" >&2
-    while IFS= read -r l; do
-        [[ $l == "would move "* ]] && echo "install.sh:   ${l#would move }" >&2
-    done <<< "$found"
+    own_dropins_show "$found"
     echo "install.sh: remove them, or move them out inside a trusted-installer window (docs/operator/UPGRADE_NOTES_WAVE4.md section 9)." >&2
     return 0
 }
