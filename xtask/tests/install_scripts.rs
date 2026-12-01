@@ -10502,3 +10502,102 @@ fn the_feedback_line_is_said_on_a_terminal_by_an_nn_admin_that_knows_it() {
         "the definition and five endings"
     );
 }
+
+/// Named test (lot 2.4c, lab round r1 on ext4): the previous set protects
+/// the inodes of the files the unpack replaces, and ext4 gives their
+/// numbers to the next new files (apt's second dpkg could not write its
+/// database). The pre-unpack hook keeps every regular file of the
+/// installed package by its inode (`.<name>.nn-keep`; the role binaries
+/// by `.nn-prev`) — under /usr only, never through `..`; the commit drops
+/// them, a rollback puts each back by its own inode (the restored set's),
+/// an abort hook drops them.
+#[test]
+fn the_package_s_files_are_kept_by_their_inodes_until_the_previous_set_is_gone() {
+    use std::os::unix::fs::MetadataExt;
+    let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+    let dir = pkg_case("pkg-keep");
+    // the package's files: under $T (standing for /usr) by the list knob
+    fs::write(dir.join("bin/nn-admin"), "old admin").unwrap();
+    fs::create_dir_all(dir.join("share")).unwrap();
+    fs::write(dir.join("share/install.sh"), "old script").unwrap();
+    let t = dir.display().to_string();
+    let list = format!(
+        "pkg_keep_list() {{ printf '%s\\n' {t}/bin/nn-admin {t}/share/install.sh {t}/bin/northnarrow-agent {t}/share/../etc /etc/passwd {t}/share; }}\n\
+         pkg_keep_files_usr() {{ :; }}"
+    );
+    // the knob: $T stands for /usr in the case's paths
+    let prelude = format!(
+        "{list}\neval \"$(declare -f pkg_keep_files | sed 's#\\$f == /usr/\\*#$f == $T/*#')\""
+    );
+    let admin0 = ino(&dir.join("bin/nn-admin"));
+    let script0 = ino(&dir.join("share/install.sh"));
+    let (_, out, err) = pkg_run(
+        &dir,
+        &prelude,
+        "pkg_handover_prepare >/dev/null; echo rc=$?; cat \"$TXN_DIR/keep\"",
+    );
+    assert!(
+        out.contains(&format!("rc=0\n{t}/bin/nn-admin\n{t}/share/install.sh\n")),
+        "{out}{err}"
+    );
+    assert_eq!(ino(&dir.join("bin/.nn-admin.nn-keep")), admin0);
+    assert_eq!(ino(&dir.join("share/.install.sh.nn-keep")), script0);
+    assert!(
+        !dir.join("bin/.northnarrow-agent.nn-keep").exists(),
+        "the role binary is its .nn-prev"
+    );
+    assert!(!dir.join(".etc.nn-keep").exists() && !dir.join("share/.passwd.nn-keep").exists());
+    // the unpack replaces them (new inodes); a rollback puts the kept ones back
+    for f in ["bin/nn-admin", "share/install.sh"] {
+        fs::remove_file(dir.join(f)).unwrap();
+        fs::write(dir.join(f), "new").unwrap();
+    }
+    let txn = fs::read_to_string(dir.join("txn/package-handover")).unwrap();
+    let txn = txn
+        .lines()
+        .find_map(|l| l.strip_prefix("txn="))
+        .unwrap()
+        .to_string();
+    let (_, out, err) = pkg_run(
+        &dir,
+        &prelude,
+        &format!(
+            "TXN_DIR={txn}; PKG_HANDOVER=1; new_ver=n; pkg_handover_rolled_back start x 2>/dev/null; echo rc=$?"
+        ),
+    );
+    assert!(out.contains("rc=0"), "{out}{err}");
+    assert_eq!(
+        ino(&dir.join("bin/nn-admin")),
+        admin0,
+        "back by its own inode"
+    );
+    assert_eq!(ino(&dir.join("share/install.sh")), script0);
+    assert!(!dir.join("bin/.nn-admin.nn-keep").exists());
+    // the commit drops them
+    let dir = pkg_case("pkg-keep-commit");
+    fs::write(dir.join("bin/nn-admin"), "old admin").unwrap();
+    let t = dir.display().to_string();
+    let prelude = format!(
+        "pkg_keep_list() {{ echo {t}/bin/nn-admin; }}\neval \"$(declare -f pkg_keep_files | sed 's#\\$f == /usr/\\*#$f == $T/*#')\""
+    );
+    let (_, out, err) = pkg_run(
+        &dir,
+        &prelude,
+        "pkg_handover_prepare >/dev/null && pkg_keep_drop; echo rc=$?",
+    );
+    assert!(
+        out.contains("rc=0") && !dir.join("bin/.nn-admin.nn-keep").exists(),
+        "{out}{err}"
+    );
+    // the source: the commit drops them before the copies go; the rollback
+    // puts them back before; a failed link refuses the handover
+    let install = read("deploy/install.sh");
+    assert!(
+        install.contains("        pkg_keep_drop\n        txn_commit\n        pkg_handover_done")
+    );
+    assert!(install.contains("    if (( ${PKG_HANDOVER:-0} )); then pkg_handover_rolled_back \"$stage\" \"$reason\"; fi\n    rm -rf \"$TXN_DIR\""));
+    assert!(install.contains(
+        "        if (( ${PKG_HANDOVER:-0} )) && pkg_keep_restore \"$p\"; then continue; fi"
+    ));
+    assert!(read("deploy/release/pkg/postrm.sh").contains("rm -f \"${f%/*}/.${f##*/}.nn-keep\""));
+}

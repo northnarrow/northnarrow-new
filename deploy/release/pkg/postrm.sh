@@ -62,7 +62,14 @@ drop_prepared() {
     rm -f "$bindir/.northnarrow-agent.nn-prev" "$bindir/.northnarrow-watchdog.nn-prev"
     case "$txn" in
         *..*) ;;
-        "${state%/*}"/*) rm -rf "$txn" ;;
+        "${state%/*}"/*)
+            # the files dpkg put back are the kept inodes: their links go
+            if [ -f "$txn/keep" ]; then
+                while IFS= read -r f; do
+                    case "$f" in /usr/*) rm -f "${f%/*}/.${f##*/}.nn-keep" ;; esac
+                done < "$txn/keep"
+            fi
+            rm -rf "$txn" ;;
     esac
     rm -f "$state"
     echo "northnarrow: the prepared handover was dropped (the unpack failed); the running agent is unchanged" >&2

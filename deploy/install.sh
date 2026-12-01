@@ -1360,6 +1360,8 @@ txn_restore() {
         # lot 2.4b: a role binary back by its own inode (`.nn-prev`), the
         # one the old set knows
         if (( ${HANDOVER:-0} )) && handover_restore_role "$p"; then continue; fi
+        # lot 2.4c: the package flow's files back by their own inodes too
+        if (( ${PKG_HANDOVER:-0} )) && pkg_keep_restore "$p"; then continue; fi
         [[ -e "$TXN_DIR/backup$p" || -L "$TXN_DIR/backup$p" ]] || continue
         rm -f "$p.nn-rollback"
         if ! { mkdir -p "$(dirname "$p")" && cp -a "$TXN_DIR/backup$p" "$p.nn-rollback" && mv -fT "$p.nn-rollback" "$p"; }; then
@@ -1680,8 +1682,9 @@ txn_rollback() {   # <exit status of the failure>
             record="none: the restored agent does not read $ROLLBACK_MARKER (older than lab PR 220); this message and the system log line are the record"
         fi
     fi
-    rm -rf "$TXN_DIR"
+    # lot 2.4c: before the copies go (its kept files are listed there)
     if (( ${PKG_HANDOVER:-0} )); then pkg_handover_rolled_back "$stage" "$reason"; fi
+    rm -rf "$TXN_DIR"
     echo "" >&2
     echo "install.sh: UPGRADE ROLLED BACK — $new_ver failed ($stage: $reason)." >&2
     if (( ${#UNITS_TO_RESTART[@]} )); then
@@ -3427,6 +3430,47 @@ pkg_line_root() {
     [[ -n $st ]] || return 1
     echo "$pm $st"
 }
+# Lab round r1 on Ubuntu 24.04 (ext4): with the previous agent running
+# through the unpack, its set still protects the inodes of the files the
+# unpack replaced; ext4 gives their numbers to the next new files, and the
+# set refused their write-open — apt's second dpkg (the configure run,
+# outside any window) could not write its own database ("unable to create
+# /var/lib/dpkg/updates/tmp.i: Operation not permitted"). Every regular
+# file of the installed package is kept by its inode beside itself
+# (`.<name>.nn-keep`, the role binaries by their `.nn-prev`) until the
+# previous set is gone: dropped at the commit (released or purged), put
+# back by its own inode at a rollback (the restored agent's set knows it).
+pkg_keep_of() { echo "${1%/*}/.${1##*/}.nn-keep"; }
+pkg_keep_list() {   # the installed package's files, by its package manager
+    if command -v dpkg-query >/dev/null 2>&1 && dpkg-query -W northnarrow >/dev/null 2>&1; then
+        dpkg-query -L northnarrow 2>/dev/null
+    elif command -v rpm >/dev/null 2>&1 && rpm -q northnarrow >/dev/null 2>&1; then
+        rpm -ql northnarrow 2>/dev/null
+    fi
+}
+pkg_keep_files() {
+    local f
+    : > "$TXN_DIR/keep" || return 1
+    while IFS= read -r f; do
+        [[ $f == /usr/* && $f != *..* && -f $f && ! -L $f ]] || continue
+        case $f in "$BIN_DIR/northnarrow-agent"|"$BIN_DIR/northnarrow-watchdog") continue ;; esac
+        rm -f -- "$(pkg_keep_of "$f")"
+        ln -f -- "$f" "$(pkg_keep_of "$f")" 2>/dev/null || return 1
+        echo "$f" >> "$TXN_DIR/keep"
+    done < <(pkg_keep_list)
+}
+pkg_keep_restore() {   # <path>: back by its own inode
+    local k
+    k=$(pkg_keep_of "$1")
+    [[ -f $k && ! -L $k ]] && mv -fT -- "$k" "$1"
+}
+pkg_keep_drop() {
+    local f
+    [[ -n ${TXN_DIR:-} && -f $TXN_DIR/keep ]] || return 0
+    while IFS= read -r f; do
+        [[ -n $f ]] && rm -f -- "$(pkg_keep_of "$f")"
+    done < "$TXN_DIR/keep"
+}
 # A state an earlier pre-unpack hook left (its unpack failed, and rpm runs
 # no abort hook): its role links and copies dropped — the agent it kept
 # running still runs on the files in place.
@@ -3436,7 +3480,10 @@ pkg_handover_drop_stale() {
     txn=$(sed -n 's/^txn=//p' "$PKG_HANDOVER_FILE" | head -1)
     echo "$NN_SELF: an earlier package transaction's state ($PKG_HANDOVER_FILE) is dropped: its unpack did not complete"
     handover_forget
-    [[ $txn == "$UPGRADE_TXN_ROOT"/* && $txn != *..* ]] && rm -rf -- "$txn"
+    if [[ $txn == "$UPGRADE_TXN_ROOT"/* && $txn != *..* ]]; then
+        TXN_DIR=$txn pkg_keep_drop
+        rm -rf -- "$txn"
+    fi
     rm -f -- "$PKG_HANDOVER_FILE"
 }
 pkg_handover_prepare() {
@@ -3467,12 +3514,20 @@ pkg_handover_prepare() {
             return 1
         fi
     done
+    if ! pkg_keep_files; then
+        echo "$NN_SELF: the installed package's files could not be kept by their inodes: no handover — the agent is stopped for the unpack" >&2
+        pkg_keep_drop
+        handover_forget
+        rm -rf -- "$TXN_DIR"
+        return 1
+    fi
     if ! { printf 'txn=%s\nold_ver=%s\nunits=%s\nwindow=%s\nroot=%s\nat=%s\n' "$TXN_DIR" "$old_ver" \
              "${UNITS_TO_RESTART[*]}" "${NN_WINDOW_GENERATION:-}" "$root" "$(date -u +%FT%TZ)" \
              > "$PKG_HANDOVER_FILE.nn-new" && chmod 0600 "$PKG_HANDOVER_FILE.nn-new" \
            && mv -fT -- "$PKG_HANDOVER_FILE.nn-new" "$PKG_HANDOVER_FILE"; }; then
         echo "$NN_SELF: $PKG_HANDOVER_FILE could not be written: no handover — the agent is stopped for the unpack" >&2
         rm -f -- "$PKG_HANDOVER_FILE.nn-new"
+        pkg_keep_drop
         handover_forget
         rm -rf -- "$TXN_DIR"
         return 1
@@ -3542,6 +3597,7 @@ pkg_handover_stop() {
     echo "install.sh: PACKAGE UPGRADE — running: $old_ver → installed by the package: $new_ver"
     if (( ! ${#UNITS_TO_RESTART[@]} )) || ! systemctl is-active --quiet northnarrow-agent.service; then
         echo "install.sh: the agent the pre-unpack hook kept running is not running now: no handover — the package's units start as a plain start" >&2
+        pkg_keep_drop
         handover_forget
         rm -rf -- "$TXN_DIR"
         rm -f -- "$PKG_HANDOVER_FILE"
@@ -3634,6 +3690,14 @@ pkg_handover_done() {
 # manager records the new one — said where the package manager's next run
 # reads it.
 pkg_handover_rolled_back() {   # <stage> <reason>
+    local f
+    # the package's other files back by their own inodes too (the data
+    # tree): the restored set protects those, never a reused number
+    if [[ -n ${TXN_DIR:-} && -f $TXN_DIR/keep ]]; then
+        while IFS= read -r f; do
+            [[ -n $f ]] && { pkg_keep_restore "$f" || true; }
+        done < "$TXN_DIR/keep"
+    fi
     rm -f -- "$PKG_HANDOVER_FILE"
     { printf 'failed=%s\nrestored=%s\nstage=%s\nat=%s\n' "$new_ver" "$old_ver" "$1" "$(date -u +%FT%TZ)"; } \
         > "$PKG_ROLLED_BACK_FILE" 2>/dev/null && chmod 0600 "$PKG_ROLLED_BACK_FILE"
@@ -4593,6 +4657,8 @@ if (( UPGRADE )) && (( ${#UNITS_TO_RESTART[@]} )); then
             exit 1
         fi
         if [[ -n "$HEALTH_NOTE" ]]; then echo "install.sh: WARNING: $HEALTH_NOTE" >&2; fi
+        # the previous set is gone (released, or purged): its inodes may go
+        pkg_keep_drop
         txn_commit
         pkg_handover_done
         # the rpm's %posttrans checks the restart list's units once more
