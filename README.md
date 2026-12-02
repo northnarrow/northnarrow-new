@@ -92,7 +92,11 @@ Refreshed as work lands. Stages are in the [roadmap after the alpha](ROADMAP.md#
   - done along the way: a full check of a rotating evidence log can no longer say `OK` with rows missing ([#659](https://github.com/northnarrow/northnarrow-new/pull/659)); the TLS fingerprint is kept when the hello is read before its connect ([#656](https://github.com/northnarrow/northnarrow-new/pull/656)); the signing library is updated for RUSTSEC-2026-0620, which NorthNarrow's builds were not exposed to ([#660](https://github.com/northnarrow/northnarrow-new/pull/660));
   - done: an upgrade by `install.sh` with no instant without the kernel protections: the old agent hands its protections to the new one, signed, and lets go only after the new one has proven itself; and the 16 kernel hooks that vanished for several seconds at every agent restart are now pinned ([#662](https://github.com/northnarrow/northnarrow-new/pull/662));
   - done: a flood can no longer drown the signed refusal it hides ([#667](https://github.com/northnarrow/northnarrow-new/pull/667)); a benign-workload and fault-injection harness, whose first results say plainly: do not switch a host that matters to `enforcing` yet ([#671](https://github.com/northnarrow/northnarrow-new/pull/671));
-  - in progress: the same handover for `apt` and `dnf` upgrades; the watchdog, integrity and systemd lots (in review); then the stage's lab round.
+  - done: the same handover for `apt` and `dnf` upgrades: the old agent keeps protecting through the unpack and hands over in the package's configure step ([#674](https://github.com/northnarrow/northnarrow-new/pull/674));
+  - done: the watchdog and systemd round ([#669](https://github.com/northnarrow/northnarrow-new/pull/669)), integrity signals ([#668](https://github.com/northnarrow/northnarrow-new/pull/668)), and the judgment of loader preloads, systemd drop-ins and units ([#666](https://github.com/northnarrow/northnarrow-new/pull/666));
+  - done: an anonymous feedback report that the operator reads in full and sends by hand, never by itself ([#672](https://github.com/northnarrow/northnarrow-new/pull/672));
+  - done along the way: the flaky tests and lab hangs root-caused, and every wait in the privileged tests bounded ([#676](https://github.com/northnarrow/northnarrow-new/pull/676));
+  - in progress: the handover's leftovers (an interrupted upgrade, the restart order of the BPF guard) and the agent's robustness after a power loss, both in review; then the stage's lab round.
 <!-- working-on:end -->
 
 ---

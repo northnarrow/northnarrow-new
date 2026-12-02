@@ -391,6 +391,12 @@ const KNOWN: &[(&str, usize, &str)] = &[
          Environment --value`, the agent's own question to systemd",
     ),
     (
+        "crates/nn-linux/src/combat/protected.rs",
+        1,
+        "lot M19 (the re-check of #678): `systemctl show --property=MainPID --value <unit>`, \
+         the agent's own question to systemd for the SSH listener's MainPID — no interpreter's",
+    ),
+    (
         "crates/nn-linux/src/boot/boots_since.rs",
         13,
         "lot 387: the options the agent passes (never reads) to `journalctl` for the boot list \

@@ -824,3 +824,56 @@ the value holds.
   values carry the generation (`FS_IOC_GETVERSION`) read at the start; the
   wire type of the map changed (an agent and its eBPF object come from one
   build).
+
+## 20. After a power loss: no system daemon contained, no install without its admin key (lot M19)
+
+- **The system daemons the host depends on are never killed or contained.**
+  `systemd-journald`, `systemd-udevd` and a package manager proper while it
+  runs (`dpkg`, `apt-get`, `rpm`, … as root) join PID 1, the agent, its
+  watchdog and the SSH service: no response kills, soft-egress-blocks,
+  throttles or quarantines them, and unlike the SSH service they never make
+  the COMBAT ladder isolate the host. What they attempt against the agent is
+  still refused by the kernel and signed (`COMBAT_RECOVERY.md` §3.6).
+  *For you:* nothing to do. A signed NEUTRALIZE outcome may now name a
+  spared `system-daemon(…)`, and a COMBAT whose only offenders are such
+  processes kills nothing, does not isolate, and goes back to INVESTIGATE
+  for any other offender (a signed row NEUTRALIZE → INVESTIGATE). Only the
+  host's own binaries count (the file at the path, root's, not a
+  container's: a package manager in a container is judged as any process).
+  A COMBAT you force (`nn-admin force-posture`), or one with no attributed
+  offender, keeps the full ladder: it reaches ISOLATE at the window's end
+  as before, and a system daemon attributed to it is spared the kill but
+  escalates.
+- **Of SSH, only the listener is spared — never a session.** The SSH
+  service is now the host's own sshd image, in the host's namespaces, the
+  MainPID systemd records for `ssh.service` or `sshd.service`. Another
+  root sshd in that unit and a socket-activated `sshd@…` connection were
+  spared before and are not now. *For you:* a COMBAT can kill or contain
+  the SSH session you are logged in with (its shell, its tunnels, its
+  `sshd`): the way back in is the console and break-glass
+  (`COMBAT_RECOVERY.md` §3.6) — keep console access (hypervisor, BMC) and
+  the offline admin key at hand, and put your admin network in the
+  management carve-out (§2).
+- **An install never ends without `admin.pub`.** With a key file already at
+  `/root/northnarrow-admin.key` and no `admin.pub`, `install.sh` used to
+  warn and leave the agent with no admin socket; it now writes the new key
+  to `/root/northnarrow-admin.key.<n>` (named in its output) and leaves the
+  old file alone; when it cannot make an `admin.pub` at all it stops (exit
+  1) before starting anything. *For you:* take the key from the path the
+  install names; remove the old file if it is not needed (`nn-admin
+  host-check` and the signed `admin_key_on_host` advisory name both, and
+  `uninstall.sh --purge` removes both). An `admin.pub` with no key line the
+  agent parses is refused like a missing one. An agent that
+  finds no valid `admin.pub` at start says so in `systemctl status
+  northnarrow-agent` (`DEGRADED: no admin socket …`): `COMBAT_RECOVERY.md`
+  §1.2 is the recovery.
+- **The installer syncs before it starts the agent** (and `nn-admin init`
+  syncs what it writes): a power loss right after an install no longer
+  brings `admin.pub` or the install manifest back empty. *For you:* an
+  install takes the time of one `sync` longer (bounded at 120 s,
+  `NN_SYNC_TIMEOUT`; a slower one is said, not fatal), and an upgrade
+  fsyncs each new binary and unit before the rename that puts it in place.
+- **No COMBAT ruleset is said like no admin.pub.** An agent whose
+  `combat-rules.v4` is missing or invalid (no admin socket either) now
+  signs it and shows `DEGRADED: no admin socket — the COMBAT ruleset …` in
+  `systemctl status`; `COMBAT_RECOVERY.md` §1.2 is the recovery.

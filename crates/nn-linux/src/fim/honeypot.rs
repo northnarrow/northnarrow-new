@@ -269,22 +269,15 @@ pub fn last_boot_id(state_dir: &Path) -> Option<String> {
 
 /// Record `now` in `state_dir`: a temporary created exclusively, then
 /// renamed over — a link planted at either name is replaced, never written
-/// through. The caller lifts the directory's immutability around it.
+/// through. The caller lifts the directory's immutability around it. Lot
+/// M19: synced (the file, then the directory) — it was neither, and a power
+/// loss could bring it back empty: the previous boot unknown.
 pub fn write_boot_id(state_dir: &Path, now: &str) -> io::Result<()> {
-    let file = state_dir.join(BOOT_ID_FILE);
-    let tmp = state_dir.join(format!("{BOOT_ID_FILE}.tmp"));
-    let _ = fs::remove_file(&tmp);
-    let written = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(format!("{now}\n").as_bytes()))
-        .and_then(|()| fs::rename(&tmp, &file));
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    written
+    crate::atomic_file::replace(
+        &state_dir.join(BOOT_ID_FILE),
+        format!("{now}\n").as_bytes(),
+        0o600,
+    )
 }
 
 #[cfg(test)]

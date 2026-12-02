@@ -1440,6 +1440,62 @@ reads `would have: <action>` when `enforcing` would have acted. The
 [rule catalogue](https://github.com/northnarrow/northnarrow-new/blob/main/docs/detection/RULE_CATALOGUE.md)
 lists the known false positives of each rule.
 
+- **The system daemons are spared, by their executable (lot M19).**
+  `systemd-journald`, `systemd-udevd` and a package manager proper are
+  never killed or contained, and never make the ladder isolate the host
+  (COMBAT_RECOVERY.md §3.6); what they attempt is still refused and signed.
+  The package managers written in Python (`dnf`, `yum`,
+  `unattended-upgrade`) run the interpreter's binary and are not
+  recognised: the `dpkg` that `apt` and `unattended-upgrade` start is, and
+  so is an `rpm` started on its own — on EL8/EL9 `dnf` starts none (it
+  runs the transaction in-process through librpm). A power loss *during* an
+  install or upgrade, before its sync, can still leave a half-installed
+  tree (the transaction's rollback or a re-run repairs it); one after the
+  sync no longer loses `admin.pub` or the install manifest. What made the
+  agent contain `systemd-journald` once in the lab — on the boot after the
+  whole development machine lost power during an install — was not found
+  again: 14 power-offs of a guest (Ubuntu 24.04 on ext4, AlmaLinux 9
+  on xfs, Debian 13), during an upgrade and right after a fresh install,
+  each followed by journald replacing its uncleanly closed files, raised no
+  COMBAT and no response. Should it recur, journald stays out of reach
+  where the agent can read its image (it holds `CAP_SYS_PTRACE`, as
+  shipped; without it journald can be contained again), and the signed
+  record names the trigger.
+  *Evidence:* `the_host_s_system_daemons_are_never_contained_or_killed`,
+  `a_system_daemon_offender_is_never_contained_and_never_isolates`,
+  `every_agent_start_of_the_installer_follows_a_durable_sync`; lot M19.
+  No response state survives a reboot to be applied to the process that
+  holds a PID next: the containment record is on tmpfs and only reported at
+  start, the actions journal's unanswered intents are answered "not known",
+  the exec quarantine's held processes and every BPF map die with the boot,
+  and the state files that outlive it are bound to their boot's id.
+- **What a spared system daemon runs in-process is spared with it** (lot
+  M19). The guard spares the process — an RPM `<lua>`
+  scriptlet inside `rpm` or `dnf5`, a `dnf5` plugin, a library root
+  preloads into `dpkg` are that process. What they attempt against the
+  agent is still refused by the kernel and signed; they are not killed. On
+  EL8/EL9 `dnf` (Python, librpm
+  in-process) is not recognised as a package manager at all, nor is one run
+  from a service with a mount namespace of its own; without
+  `CAP_SYS_PTRACE` no system daemon is spared (its image cannot be read).
+  *Evidence:* `the_host_s_system_daemons_are_never_contained_or_killed`,
+  `a_spared_daemon_does_not_use_up_the_episode_s_neutralize`,
+  `a_spared_daemon_s_connects_drive_no_neutralize`; lot M19.
+- **An SSH session is never spared, an administrator's included** (lot
+  M19). The agent spares the SSH service's listener only — the host's sshd
+  image, the MainPID of `ssh.service`/`sshd.service` — and judges every
+  session's processes like any other: the connection's `sshd`/
+  `sshd-session`, the shell, what it runs and its tunnels. A session cannot
+  be told an administrator's from an intruder's (logind's record is a file
+  root writes; before OpenSSH 9.8 a root login's shell is the session
+  leader's own child). An operator whose session the ladder contains loses
+  it: the way back in is the console and break-glass (COMBAT_RECOVERY.md
+  §3.6). The listener's MainPID is asked of systemd (`systemctl show`, at
+  most 2 s); if it cannot be asked, the listener is not spared either.
+  *Evidence:* `the_ssh_listener_is_the_main_pid_of_the_ssh_unit`,
+  `an_ssh_session_s_shell_is_not_spared`,
+  `an_ssh_tunnel_child_is_not_spared`,
+  `a_copied_sshd_binary_is_not_spared`; lot M19.
 - **Do not switch a host that matters to `enforcing` yet.** The
   benign-workload harness (lot 2.8a; results in
   `docs/validation/results/benign-2026-11-30-*.md`) ran ordinary
