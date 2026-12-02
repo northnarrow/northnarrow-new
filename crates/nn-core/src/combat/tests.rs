@@ -942,9 +942,10 @@ fn neutralize_all_offenders_protected_isolates_without_killing() {
 }
 
 // ── Lot M19 (the one comma rule): a system daemon the host depends on
-//    (journald, udevd, a package manager) is spared the soft egress block
-//    and the kill, and NEVER pushes the ladder to ISOLATE — a dirty boot had
-//    the agent net-cut the host's journald ──
+//    (journald, udevd, a package manager) or an administrator's SSH session
+//    is spared the soft egress block and the kill, and NEVER pushes the
+//    ladder to ISOLATE — a dirty boot had the agent net-cut the host's
+//    journald ──
 #[test]
 fn a_system_daemon_offender_is_never_contained_and_never_isolates() {
     let win = Duration::from_secs(30);
@@ -952,6 +953,7 @@ fn a_system_daemon_offender_is_never_contained_and_never_isolates() {
         ProtectedReason::Journald,
         ProtectedReason::Udevd,
         ProtectedReason::PackageManager,
+        ProtectedReason::AdminSsh,
     ] {
         // the daemon alone: no soft block, no kill, no ISOLATE
         let mut prot = HashMap::new();

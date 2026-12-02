@@ -78,6 +78,24 @@
 //! kernel's deny hooks and signed; only the kill and the containment are
 //! not theirs.
 //!
+//! ### An administrator's SSH session (lot M19)
+//!
+//! The SSH service above is its listener. The session an administrator is
+//! logged in with runs elsewhere: `pam_systemd` moves the connection's
+//! privileged `sshd` (its monitor) into the session's scope
+//! (`/user.slice/user-<uid>.slice/session-<id>.scope`), where it forks the
+//! unprivileged child that carries the session's traffic — on OpenSSH 9.8
+//! and later both run `sshd-session` ([`SSHD_SESSION_EXES`]; Debian 13's
+//! lab guest shows them so). Killed or net-cut, either one ends the
+//! operator's session. They are spared ([`ProtectedReason::AdminSsh`],
+//! never pushing the ladder to ISOLATE) on anchors only root can set:
+//! logind's record of the session (`/run/systemd/sessions/<id>`, written
+//! by logind) names it an `sshd` session and its leader; the leader is an
+//! sshd binary run as root in that scope, and the child is the leader's
+//! own child, an sshd binary run as the session's user in the same scope.
+//! A root `sshd` started by hand in a session, the user's shell and
+//! everything it runs are judged as before (external audit CMB-003).
+//!
 //! The guard is injected into nn-core's `CombatLadder` as a trait object
 //! (like the actuator/evidence) so the ladder stays a pure, deterministic
 //! state machine in unit tests while production reads the live `/proc`.
@@ -100,6 +118,21 @@ use nn_core::response::cgroup::components;
 /// [`crate::posture::lineage::AUTH_BINARY_EXES`], kept local so this guard
 /// names only the SSH service, not the wider PAM-auth set.
 pub const SSHD_EXES: &[&str] = &["/usr/sbin/sshd", "/usr/libexec/openssh/sshd"];
+
+/// Lot M19: OpenSSH's per-connection binary since 9.8 (`sshd-session`) —
+/// Debian/Ubuntu's, RHEL/Fedora's, SUSE's and Arch's paths. With
+/// [`SSHD_EXES`], what an administrator's session may run
+/// ([`ProtectedReason::AdminSsh`]).
+pub const SSHD_SESSION_EXES: &[&str] = &[
+    "/usr/lib/openssh/sshd-session",
+    "/usr/libexec/openssh/sshd-session",
+    "/usr/libexec/ssh/sshd-session",
+    "/usr/lib/ssh/sshd-session",
+];
+
+/// Lot M19: where logind records its sessions (`<id>`: `SERVICE=`,
+/// `LEADER=`, `UID=`, `SCOPE=` lines), a directory only logind writes.
+pub const LOGIND_SESSIONS: &str = "/run/systemd/sessions";
 
 /// Lot M19: a system daemon the agent never kills or contains — its
 /// executables (kernel-resolved `/proc/<pid>/exe`) and the units of the
@@ -167,7 +200,8 @@ fn unit_in(unit: &str, units: &[&str]) -> bool {
 
 /// Production guard: PID 1 + the agent + the watchdog (reused
 /// `ExemptPids` slot, re-verified inline by exe) + sshd, both identified
-/// by kernel-resolved `/proc/<pid>/exe`.
+/// by kernel-resolved `/proc/<pid>/exe`; lot M19: + the system daemons and
+/// an administrator's SSH session.
 pub struct SystemProtectedProcs {
     /// The agent's own PID. Held directly (rather than via `ExemptPids`,
     /// which exposes no agent-PID getter) so the reason is precise.
@@ -180,6 +214,8 @@ pub struct SystemProtectedProcs {
     watchdog_exe: PathBuf,
     /// sshd binary paths to match `/proc/<pid>/exe` against.
     sshd_exes: Vec<PathBuf>,
+    /// Lot M19: logind's session records ([`LOGIND_SESSIONS`]).
+    sessions_root: PathBuf,
     /// `/proc` root — `"/proc"` in production, a fixture tree in tests.
     proc_root: PathBuf,
     /// `readlink(2)` — `fs::read_link` in production; tests make it fail
@@ -241,6 +277,7 @@ impl SystemProtectedProcs {
             stack,
             watchdog_exe,
             sshd_exes: SSHD_EXES.iter().map(PathBuf::from).collect(),
+            sessions_root: PathBuf::from(LOGIND_SESSIONS),
             proc_root: PathBuf::from("/proc"),
             read_link: |p| antitamper_bpf::kernel_roots::read_link(p),
             unreadable_warn: WarnEvery::new(UNREADABLE_WARN_EVERY),
@@ -258,15 +295,25 @@ impl SystemProtectedProcs {
         watchdog_exe: impl Into<PathBuf>,
         sshd_exes: Vec<PathBuf>,
     ) -> Self {
+        let proc_root = proc_root.into();
         Self {
             agent_pid,
             stack,
             watchdog_exe: watchdog_exe.into(),
             sshd_exes,
-            proc_root: proc_root.into(),
+            // a fixture host has no logind session unless its test says so
+            sessions_root: proc_root.join("no-logind-sessions"),
+            proc_root,
             read_link: |p| antitamper_bpf::kernel_roots::read_link(p),
             unreadable_warn: WarnEvery::new(UNREADABLE_WARN_EVERY),
         }
+    }
+
+    /// Test seam: logind's session records of the fixture host.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_sessions_root(mut self, sessions_root: impl Into<PathBuf>) -> Self {
+        self.sessions_root = sessions_root.into();
+        self
     }
 
     /// Test seam: the `readlink(2)` the guard calls.
@@ -347,6 +394,62 @@ impl SystemProtectedProcs {
         in_unit.then_some(daemon.reason)
     }
 
+    /// Lot M19: `pid` carries an administrator's SSH session — logind's
+    /// leader of an `sshd` session (real uid 0), or the leader's own child
+    /// (the session's user), each an sshd binary in the session's scope.
+    /// `exe`: its kernel-resolved executable, `None` when the kernel
+    /// refused it (external audit CMB-022: then logind's record, the uid,
+    /// the scope and the parent are the anchors, none of which a user can
+    /// set).
+    fn admin_ssh(&self, pid: u32, exe: Option<&Path>) -> bool {
+        if exe.is_some_and(|e| !self.runs_sshd(e)) {
+            return false;
+        }
+        let Some(scope) = self.cgroup_path(pid) else {
+            return false;
+        };
+        let Some(session) = self.ssh_session(&scope) else {
+            return false;
+        };
+        if pid == session.leader {
+            return self.real_uid(pid) == Some(0);
+        }
+        // the privilege-separated child: forked by the leader itself
+        self.status_field(pid, "PPid:") == Some(session.leader)
+            && self.real_uid(pid) == Some(session.uid)
+            && self.real_uid(session.leader) == Some(0)
+            && self.cgroup_path(session.leader).as_deref() == Some(scope.as_str())
+            && match self.resolve_exe(session.leader) {
+                Ok(Some(e)) => self.runs_sshd(&e),
+                Ok(None) => false,
+                Err(_) => true,
+            }
+    }
+
+    /// An sshd binary: the SSH service's or OpenSSH's per-connection one.
+    fn runs_sshd(&self, exe: &Path) -> bool {
+        self.sshd_exes.iter().any(|p| p.as_path() == exe)
+            || SSHD_SESSION_EXES.iter().any(|p| Path::new(p) == exe)
+    }
+
+    /// Lot M19: logind's record of the `sshd` session whose scope is
+    /// `scope` (the cgroup path): its leader and user. A record that does
+    /// not name the same scope and user, or another service, is none.
+    fn ssh_session(&self, scope: &str) -> Option<SshSession> {
+        let (uid, id) = session_scope_of(scope)?;
+        let text = crate::state_read::read_state(self.sessions_root.join(id)).ok()?;
+        let field = |key: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+        };
+        let named = field("SCOPE")? == format!("session-{id}.scope");
+        let session = SshSession {
+            leader: field("LEADER")?.parse().ok()?,
+            uid: field("UID")?.parse().ok()?,
+        };
+        (named && field("SERVICE")? == "sshd" && session.uid == uid).then_some(session)
+    }
+
     /// Lot 312 (N5): PID 1 runs in systemd's `/init.scope` — a host whose
     /// processes the system manager places in units.
     fn host_runs_systemd(&self) -> bool {
@@ -365,6 +468,11 @@ impl SystemProtectedProcs {
                 (
                     Some(ProtectedReason::Watchdog),
                     "the verified watchdog (pid and start time)",
+                )
+            } else if self.admin_ssh(pid, None) {
+                (
+                    Some(ProtectedReason::AdminSsh),
+                    "logind's sshd session: its leader or the leader's child",
                 )
             } else if self.real_uid(pid) == Some(0) {
                 // lot M19: a system daemon's unit (journald's, udevd's, with
@@ -405,7 +513,8 @@ impl SystemProtectedProcs {
                 anchor,
                 held_back,
                 "COMBAT guard: /proc/<pid>/exe unreadable (CAP_SYS_PTRACE missing?) — spared \
-                 only on its uid-0 unit or the verified watchdog, otherwise not"
+                 only on its uid-0 unit, logind's sshd session or the verified watchdog, \
+                 otherwise not"
             );
         }
         reason
@@ -413,12 +522,17 @@ impl SystemProtectedProcs {
 
     /// The real uid of `pid` (`Uid:` in `/proc/<pid>/status`).
     fn real_uid(&self, pid: u32) -> Option<u32> {
+        self.status_field(pid, "Uid:")
+    }
+
+    /// The first number of the `key` line of `/proc/<pid>/status`.
+    fn status_field(&self, pid: u32, key: &str) -> Option<u32> {
         let status =
             crate::state_read::read_state(self.proc_root.join(pid.to_string()).join("status"))
                 .ok()?;
         status
             .lines()
-            .find_map(|l| l.strip_prefix("Uid:"))?
+            .find_map(|l| l.strip_prefix(key))?
             .split_whitespace()
             .next()?
             .parse()
@@ -440,6 +554,31 @@ impl SystemProtectedProcs {
     fn system_unit(&self, pid: u32) -> Option<String> {
         system_unit_of(&self.cgroup_path(pid)?).map(str::to_string)
     }
+}
+
+/// Lot M19: logind's record of an `sshd` session.
+struct SshSession {
+    leader: u32,
+    uid: u32,
+}
+
+/// Lot M19: the user and session id of a logind session scope, as the
+/// system manager places it: exactly `/user.slice/user-<uid>.slice/
+/// session-<id>.scope` (a user manager's units, below `user@<uid>.service`,
+/// are not one; the id names a file: letters and digits only).
+fn session_scope_of(path: &str) -> Option<(u32, &str)> {
+    let parts = components(path)?;
+    let [user, slice, scope] = parts.as_slice() else {
+        return None;
+    };
+    let uid = slice
+        .strip_prefix("user-")?
+        .strip_suffix(".slice")?
+        .parse()
+        .ok()?;
+    let id = scope.strip_prefix("session-")?.strip_suffix(".scope")?;
+    (*user == "user.slice" && !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then_some((uid, id))
 }
 
 /// The slices the system manager's units of interest live in, from the
@@ -512,7 +651,8 @@ pub fn spare_of(reason: ProtectedReason) -> crate::response::kill::Spare {
         ProtectedReason::SshService
         | ProtectedReason::Journald
         | ProtectedReason::Udevd
-        | ProtectedReason::PackageManager => Spare::process(reason.as_str()),
+        | ProtectedReason::PackageManager
+        | ProtectedReason::AdminSsh => Spare::process(reason.as_str()),
     }
 }
 
@@ -548,6 +688,9 @@ impl ProtectedProcs for SystemProtectedProcs {
         }
         if self.is_ssh_service(pid, &exe) {
             return Some(ProtectedReason::SshService);
+        }
+        if self.admin_ssh(pid, Some(&exe)) {
+            return Some(ProtectedReason::AdminSsh);
         }
         self.system_daemon(pid, &exe)
     }
@@ -699,6 +842,169 @@ mod tests {
                 protected,
                 "case {pid} (its real id in the table above) in {cgroup}"
             );
+        }
+    }
+
+    /// Lot M19 (the brief's "the admin's sshd"): the SSH session an
+    /// administrator is logged in with — logind's leader of an `sshd`
+    /// session and the leader's own child, `sshd-session` on OpenSSH 9.8+
+    /// (the layout Debian 13's lab guest shows) or `sshd` before — is
+    /// spared, also when the kernel refuses its executable. A root sshd
+    /// started by hand in a session, the session's shell, a user's copy of
+    /// the binary, another service's session and every record that does
+    /// not match (another scope, user, leader binary or place) are not.
+    #[test]
+    fn an_administrator_s_ssh_session_is_never_contained_or_killed() {
+        use ProtectedReason::{AdminSsh, SshService};
+        const SESSION_EXE: &str = "/usr/lib/openssh/sshd-session";
+        const S10: &str = "/user.slice/user-1000.slice/session-10.scope";
+        let tmp = TempDir::new().unwrap();
+        let sessions = tmp.path().join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        // logind's records: (id, UID, SCOPE's id, SERVICE, LEADER)
+        for (id, uid, scope, service, leader) in [
+            ("10", 1000, "10", "sshd", 1376),
+            ("11", 1000, "11", "login", 1600),
+            ("12", 1000, "12", "sshd", 1700),
+            ("13", 0, "13", "sshd", 1800),
+            ("14", 1000, "15", "sshd", 1900),
+            ("16", 1000, "16", "sshd", 2000),
+            ("17", 1000, "17", "sshd", 2100),
+            ("18", 1000, "18", "sshd", 2200),
+            ("20", 1000, "20", "sshd", 2300),
+            ("21", 1000, "21", "sshd", 2400),
+            ("22", 1000, "22", "sshd", 2500),
+            ("x.y", 1000, "x.y", "sshd", 2600),
+        ] {
+            fs::write(
+                sessions.join(id),
+                format!(
+                    "UID={uid}\nUSER=nn\nSTATE=active\nREMOTE=1\nTYPE=tty\nCLASS=user\n\
+                     SCOPE=session-{scope}.scope\nSERVICE={service}\nLEADER={leader}\n"
+                ),
+            )
+            .unwrap();
+        }
+        let s = |id: &str| format!("/user.slice/user-1000.slice/session-{id}.scope");
+        let cases: Vec<(u32, u32, u32, &str, String, Option<ProtectedReason>)> = vec![
+            // the listener: the SSH service
+            (729, 1, 0, SSHD_EXE, "/system.slice/ssh.service".into(), Some(SshService)),
+            // session 10: the monitor (leader), its child as the user
+            (1376, 729, 0, SESSION_EXE, S10.into(), Some(AdminSsh)),
+            (1384, 1376, 1000, SESSION_EXE, S10.into(), Some(AdminSsh)),
+            // the shell, a user's copy of the binary, a root sshd by hand
+            (1385, 1384, 1000, "/usr/bin/bash", S10.into(), None),
+            (1386, 1385, 1000, SESSION_EXE, S10.into(), None),
+            (1387, 1385, 0, SSHD_EXE, S10.into(), None),
+            // the leader's child as another user, or another binary
+            (1388, 1376, 0, SESSION_EXE, S10.into(), None),
+            (1389, 1376, 1000, "/usr/bin/python3", S10.into(), None),
+            // a console login's leader running sshd
+            (1600, 1, 0, SSHD_EXE, s("11"), None),
+            // a leader that runs another binary, and its child
+            (1700, 1, 0, "/usr/bin/python3", s("12"), None),
+            (1701, 1700, 1000, SESSION_EXE, s("12"), None),
+            // root's own session, OpenSSH before 9.8
+            (
+                1800,
+                729,
+                0,
+                SSHD_EXE,
+                "/user.slice/user-0.slice/session-13.scope".into(),
+                Some(AdminSsh),
+            ),
+            (
+                1801,
+                1800,
+                0,
+                SSHD_EXE,
+                "/user.slice/user-0.slice/session-13.scope".into(),
+                Some(AdminSsh),
+            ),
+            // a record naming another scope
+            (1900, 1, 0, SSHD_EXE, s("14"), None),
+            // another user's slice than the record's
+            (
+                2000,
+                1,
+                0,
+                SSHD_EXE,
+                "/user.slice/user-1001.slice/session-16.scope".into(),
+                None,
+            ),
+            // a user manager's unit named like a session
+            (
+                2100,
+                1,
+                0,
+                SSHD_EXE,
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/session-17.scope".into(),
+                None,
+            ),
+            // the leader outside its scope: its child is not the session's
+            (2200, 1, 0, SSHD_EXE, "/system.slice/ssh.service".into(), Some(SshService)),
+            (2201, 2200, 1000, SESSION_EXE, s("18"), None),
+            // a leader whose binary was unlinked while it ran, and its child
+            (2300, 1, 0, "/usr/lib/openssh/sshd-session (deleted)", s("20"), None),
+            (2301, 2300, 1000, SESSION_EXE, s("20"), None),
+            // a leader that is not root, and its child
+            (2400, 1, 1000, SESSION_EXE, s("21"), None),
+            (2401, 2400, 1000, SESSION_EXE, s("21"), None),
+            // a scope outside the users' slice, an id that is no plain name
+            (
+                2500,
+                1,
+                0,
+                SSHD_EXE,
+                "/machine.slice/user-1000.slice/session-22.scope".into(),
+                None,
+            ),
+            (2600, 1, 0, SSHD_EXE, s("x.y"), None),
+        ];
+        for (pid, ppid, uid, exe, cgroup, _) in &cases {
+            link_exe(tmp.path(), *pid, exe);
+            let dir = tmp.path().join(pid.to_string());
+            fs::write(
+                dir.join("status"),
+                format!("Name:\tsshd-session\nPPid:\t{ppid}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+            )
+            .unwrap();
+            fs::write(dir.join("cgroup"), format!("0::{cgroup}\n")).unwrap();
+        }
+        let g = guard(tmp.path(), 10, ExemptPids::with_agent(10)).with_sessions_root(&sessions);
+        for (pid, _, _, _, cgroup, want) in &cases {
+            assert_eq!(
+                g.protected_reason(*pid),
+                *want,
+                "case {pid} (its row in the table above) in {cgroup}"
+            );
+        }
+        assert!(!AdminSsh.escalates(), "an operator's session never isolates the host");
+        assert!(
+            !spare_of(AdminSsh).tree,
+            "only the session's sshd is spared: the shell and what it runs are judged"
+        );
+        // without the records (no logind), nothing in a session is spared
+        let none = guard(tmp.path(), 10, ExemptPids::with_agent(10));
+        assert_eq!(none.protected_reason(1376), None);
+        assert_eq!(none.protected_reason(1384), None);
+
+        // external audit CMB-022: the kernel refuses every executable — the
+        // session's leader and its child stay spared on logind's record, the
+        // uid, the scope and the parent; the others do not
+        let blind = guard(tmp.path(), 10, ExemptPids::with_agent(10))
+            .with_sessions_root(&sessions)
+            .with_read_link(|_| Err(io::Error::from_raw_os_error(libc::EACCES)));
+        for (pid, want) in [
+            (1376, Some(AdminSsh)),
+            (1384, Some(AdminSsh)),
+            (1385, None),
+            (1386, None),
+            (1387, None),
+            (1388, None),
+            (2201, None),
+        ] {
+            assert_eq!(blind.protected_reason(pid), want, "unreadable case {pid}");
         }
     }
 
