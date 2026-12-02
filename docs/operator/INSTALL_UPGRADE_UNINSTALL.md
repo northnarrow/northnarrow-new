@@ -618,7 +618,11 @@ neither.
    exclusively and kept by its own set: outside the window only the
    agent's family may make entries there, nobody may rename or remove it;
    found empty once protected, else the stop is refused and the agent runs
-   on — a populated one is set aside at the next stop, never reused)
+   on — a populated one is set aside at the next stop, never reused; lot
+   2.4e: registered in its own mount guard as the place of its successor's
+   pin lock, so the new agent's unit step makes the lock there while this
+   set still judges it — the step's two operations only, by the agent's
+   binary as the unit's step; anyone else's mount there stays refused)
    and writes a signed handover manifest
    (`/var/lib/northnarrow/handover.manifest`: its pins by kind and id, the
    boot, the next root's device and inode), then stops. Its links stay. The state directory
@@ -643,7 +647,8 @@ neither.
    empty or holding maps) is never reused: it is set aside
    (`northnarrow-taken-<n>`, its entries kept and each signed as a foreign
    pin), the name is made again — protected in the old set and found
-   empty before anything is pinned there — and the start goes on alone
+   empty before anything is pinned there, and the place of its lock in
+   that set (lot 2.4e) — and the start goes on alone
    (the `upgrade_handover_leftover` finding says so). When the manifest
    verified, a root so proven is as fresh as the old agent's: the old set
    is adopted and released on the proof as in a normal handover (an

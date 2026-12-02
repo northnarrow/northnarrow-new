@@ -880,3 +880,22 @@ the value holds.
   `combat-rules.v4` is missing or invalid (no admin socket either) now
   signs it and shows `DEGRADED: no admin socket — the COMBAT ruleset …` in
   `systemctl status`; `COMBAT_RECOVERY.md` §1.2 is the recovery.
+
+## 21. The pin directory's lock at an upgrade, and its re-creation on AlmaLinux 9 (lot 2.4e)
+
+- **An upgrade that hands over no longer signs `pin_lock_missing`.** The
+  new agent's unit step makes the pin directory's lock while the old
+  agent's set is still attached; that set now lets the step through at the
+  root it made for its successor (only the lock's maker, only its two
+  steps). *For you:* the first upgrade from a published alpha
+  (v0.1.1-alpha and older) has no handover — it takes the purge path — and
+  may sign this High once; the upgrades after it hand over and do not. A
+  `pin_lock_missing` at any later upgrade is unexpected: treat it as one
+  you did not cause (KNOWN_LIMITATIONS, the pin directory's lock).
+- **On AlmaLinux 9 a lock lost outside an upgrade is made again** by the
+  integrity round, as on the other distributions (it never was: SELinux
+  refused PID 1 the pipes the request handed it). The finding of a
+  re-creation that fails now says why: `systemd-run`'s exit status and
+  what it wrote; the step's own line is in `journalctl -u
+  northnarrow-pin-lock`. *For you:* nothing to do; the finding is still
+  High and signed while the lock is missing.

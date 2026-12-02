@@ -2156,13 +2156,25 @@ fn the_successor_pins_only_into_the_root_its_predecessor_made() {
         ],
     )
     .unwrap();
+    // lot 2.4e: the registration in the running set through the one helper
+    // (the agent's directory, then the place of its successor's lock)
     let make = body(&h, "make_next_root");
     in_order(
         make,
         &[
+            "protect_root_in(root, key)",
+            "release_root_in(root, key)",
+            "make_next_root_with(root, &protect, &release)",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&h, "protect_root_in"),
+        &[
             "super::filesystem::register_runtime_inodes(",
             "super::filesystem::PROTECTED_DIR_FLAGS",
-            "make_next_root_with(root, &protect, &release)",
+            ".map_err(|e| format!(\"{e:#}\"))?;",
+            "super::mount_guard::successor_root(set, key, true)",
         ],
     )
     .unwrap();

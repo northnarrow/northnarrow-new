@@ -245,11 +245,11 @@ const KNOWN: &[(&str, usize, &str)] = &[
     ),
     (
         "crates/nn-linux/src/anti_tamper/pin_lock.rs",
-        5,
+        3,
         "lot 359: the options the agent passes (never reads): `systemd-run`'s own (`--wait`, \
-         `--collect`, `--quiet`, `--pipe`) for the transient unit that makes the pin \
-         directory's lock again, and its own binary's step argument (`--pin-lock`) — no \
-         interpreter's command line read",
+         `--collect`; lot 2.4e dropped `--quiet` and `--pipe`) for the transient unit that \
+         makes the pin directory's lock again, and its own binary's step argument \
+         (`--pin-lock`) — no interpreter's command line read",
     ),
     (
         "crates/nn-core/src/impair/mod.rs",

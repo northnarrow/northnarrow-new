@@ -129,6 +129,17 @@ pub const MG_SB: u8 = 16;
 /// directory, private and unbindable, as the bpffs's child in PID 1's
 /// namespace.
 pub const MG_LOCK: u8 = 32;
+/// Lot 2.4e: the kind a running set gives a pin root made for a successor
+/// it still judges — the next root an upgrade's old agent makes before its
+/// controlled stop, or the root a start makes in its predecessor's set: the
+/// place of the successor's lock. The successor's unit step binds that
+/// root onto itself while the predecessor's set is still attached (the
+/// handover), and that set judges the self-bind as the lock's only at an
+/// [`MG_LOCK`] point ([`lock_bind`]'s `target_lock`); anywhere else it is a
+/// mount below the bpffs view, refused. Only [`MG_LOCK`]: the rest of what
+/// the successor's root is to the old set it already is (an agent's
+/// directory in its `PROTECTED_INODES`, below its bpffs view).
+pub const MG_SUCCESSOR_ROOT: u8 = MG_LOCK;
 /// Lot 359: a directory above the pin directory (`/`, `/sys`, `/sys/fs`,
 /// `/sys/fs/bpf`): a recursive `MS_SHARED` made on a mount rooted there,
 /// or a recursive `MS_PRIVATE` in PID 1's namespace (the review of #569),
@@ -3741,6 +3752,74 @@ mod tests {
             ..host(MG_OP_PROPAGATE, pin_dir(), "")
         };
         assert_eq!(decide(&copy), Verdict::Refuse(MG_WHY_LOCK));
+    }
+
+    /// Named test (lot 2.4e: a High `pin_lock_missing` at every benign
+    /// upgrade). The successor's unit step binds its pin root onto itself
+    /// while the predecessor's set still judges it: the hook asks the
+    /// lock's checks only at an [`MG_LOCK`] point (`move_mount`'s
+    /// `target_lock`), so at a root the old set did not register as one the
+    /// self-bind was a mount below the bpffs view — refused (the lab's
+    /// `FsProtectDenial`, `why` 3). Registered as [`MG_SUCCESSOR_ROOT`],
+    /// both of the maker's steps pass; anyone else's stay refused.
+    #[test]
+    fn the_successors_lock_passes_the_predecessors_set_only_at_the_root_it_registered() {
+        // the successor's root as the old set's hook reads it: below the
+        // bpffs view (`/sys/fs/bpf`), its own flags what the set registered
+        let next_root = |flags: u8| Point {
+            flags,
+            below: MG_VIEW,
+            magic: BPF_FS_MAGIC,
+            depth: 1,
+            ..Point::EMPTY
+        };
+        // `agent-ebpf`'s `move_mount`: the shape (and then the maker) asked
+        // only at an MG_LOCK point
+        let self_bind = |flags: u8, maker: bool| {
+            let at_lock = flags & MG_LOCK != 0;
+            let step = at_lock
+                && lock_bind(&BindShape {
+                    target_lock: at_lock,
+                    ..the_bind()
+                });
+            Query {
+                lock_step: step,
+                lock_maker: step && maker,
+                ..host(MG_OP_MOVE_MOUNT, next_root(flags), "bpf")
+            }
+        };
+        // before the fix: the old set knew no lock point there
+        assert_eq!(
+            decide(&self_bind(0, true)),
+            Verdict::Refuse(MG_WHY_BELOW_VIEW)
+        );
+        // the fix: the old set registered it as the successor's root
+        assert_eq!(decide(&self_bind(MG_SUCCESSOR_ROOT, true)), Verdict::Allow);
+        assert_eq!(
+            decide(&self_bind(MG_SUCCESSOR_ROOT, false)),
+            Verdict::Refuse(MG_WHY_BELOW_VIEW),
+            "not the maker: the mount below the view it always was"
+        );
+        // its second step, MS_UNBINDABLE on the fresh self-bind (whose root
+        // is the registered point: `on_lock`)
+        let unbindable = |maker: bool| Query {
+            lock_maker: maker,
+            lock_step: lock_step_at(MS_UNBINDABLE, true, GUARD_HOST),
+            ..host(MG_OP_PROPAGATE, next_root(MG_SUCCESSOR_ROOT), "")
+        };
+        assert_eq!(decide(&unbindable(true)), Verdict::Allow);
+        assert_eq!(
+            decide(&unbindable(false)),
+            Verdict::Refuse(MG_WHY_LOCK),
+            "anyone else's change of the fresh lock's propagation"
+        );
+        // inside a window, anyone else's is let through and recorded, as
+        // at every lock
+        let window = Query {
+            window: true,
+            ..unbindable(false)
+        };
+        assert_eq!(decide(&window), Verdict::Window(MG_WHY_LOCK));
     }
 
     /// Named test (the review of #569, F1a): a plain `MS_SHARED` of the
