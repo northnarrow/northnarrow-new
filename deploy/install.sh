@@ -1258,6 +1258,19 @@ durable_sync() {
     fi
 }
 # <<< durable_sync
+# >>> fsync_paths
+# Lot M19 (the review of #678, P2-3): the files and directories named,
+# fsync'd one by one (`sync FILE…`, coreutils 8.24+): a staged file's data
+# before the rename that publishes it — on XFS a rename is journaled before
+# the data of a file written just before it, and a power loss then brings
+# the new name back empty — and the directories after the renames. Bounded
+# as durable_sync; a failure is said, not fatal.
+fsync_paths() {
+    if ! timeout "${NN_SYNC_TIMEOUT:-120}" sync -- "$@"; then
+        echo "install.sh: WARNING — fsync of $* did not complete within ${NN_SYNC_TIMEOUT:-120}s; a power loss now could leave an empty or missing file" >&2
+    fi
+}
+# <<< fsync_paths
 
 # ── upgrade transaction (rollback.sh carries a copy: txn_write_resume) ──
 # Lab PR 220 (static review of baf4c25 P0 C-45 / G-07 / TD-09): `--upgrade`
@@ -4303,11 +4316,19 @@ for staged in "$AGENT_BIN:northnarrow-agent" "$WATCHDOG_BIN:northnarrow-watchdog
     fi
 done
 echo "install.sh: switching binaries and units (rename)"
+switched=()
 for f in "$BIN_DIR/northnarrow-agent" "$BIN_DIR/northnarrow-watchdog" "$BIN_DIR/nn-admin" \
          "$BIN_DIR/northnarrow-scan" "$UNIT_DIR/northnarrow-agent.service" "$UNIT_DIR/northnarrow-watchdog.service" \
          "$UNIT_DIR/northnarrow-watchdog-failed.service" "$UNIT_DIR/northnarrow.slice"; do
+    switched+=("$f")
+done
+# Lot M19 (the review of #678, P2-3): each staged file on disk before its
+# rename, the directories after them.
+fsync_paths "${switched[@]/%/.nn-new}"
+for f in "${switched[@]}"; do
     mv -fT "$f.nn-new" "$f"
 done
+fsync_paths "$BIN_DIR" "$UNIT_DIR"
 fi
 
 # The agent's unprivileged accounts — system users, each with its own group,

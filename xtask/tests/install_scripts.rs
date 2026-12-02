@@ -1721,6 +1721,97 @@ fn kept_report(case: &str, etc_key: bool, root_key: bool) -> String {
     String::from_utf8_lossy(&out.stdout).to_string()
 }
 
+/// Lot M19 (the review of #678, P2-3): the upgrade's switch renames each
+/// staged binary and unit over the installed one. On XFS the rename is
+/// journaled before the data written just before it: a power loss in the
+/// next seconds brought the new name back empty, the units already
+/// enabled. Each staged file is fsync'd before the renames and the
+/// directories after them; `fsync_paths` itself syncs what it is given and
+/// never stops the install.
+#[test]
+fn the_upgrade_switch_fsyncs_each_staged_file_before_its_rename() {
+    let src = read("deploy/install.sh");
+    let at = src
+        .find("echo \"install.sh: switching binaries and units (rename)\"")
+        .expect("the switch");
+    let switch = &src[at..at + src[at..].find("\nfi\n").expect("end of the switch")];
+    let before = switch.find("fsync_paths \"${switched[@]/%/.nn-new}\"").expect("fsync of the staged files");
+    let rename = switch.find("mv -fT \"$f.nn-new\" \"$f\"").expect("the rename");
+    let after = switch.find("fsync_paths \"$BIN_DIR\" \"$UNIT_DIR\"").expect("fsync of the directories");
+    assert!(before < rename && rename < after, "{switch}");
+    assert_eq!(switch.matches("mv -fT").count(), 1, "one rename site: {switch}");
+    let defined = src.find("# >>> fsync_paths").expect("fsync_paths block");
+    assert!(defined < at, "fsync_paths is defined before the switch");
+
+    let dir = case_dir("fsync-paths");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("a.nn-new"), "x").unwrap();
+    let run = |args: &str| {
+        Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                "set -euo pipefail\n{}\nfsync_paths {args}\necho done\n",
+                block("deploy/install.sh", "fsync_paths")
+            ))
+            .current_dir(&dir)
+            .output()
+            .expect("bash runs")
+    };
+    let ok = run("a.nn-new .");
+    assert!(ok.status.success() && String::from_utf8_lossy(&ok.stdout).contains("done"), "{ok:?}");
+    assert!(ok.stderr.is_empty(), "{ok:?}");
+    let missing = run("gone.nn-new");
+    assert!(missing.status.success(), "a failed fsync is said, never fatal: {missing:?}");
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("WARNING — fsync of gone.nn-new"), "{missing:?}");
+}
+
+/// Lot M19 (the review of #678, P2-2): a fresh install that found a stale
+/// bootstrap key wrote its new key beside it (`<path>.<n>`). The uninstall
+/// names it among the private keys it leaves, and `--purge` removes it —
+/// numbered siblings only, never another file that shares the prefix.
+#[test]
+fn the_admin_key_written_beside_a_stale_one_is_named_and_purged() {
+    let dir = case_dir("kept-numbered");
+    fs::create_dir_all(dir.join("etc")).unwrap();
+    fs::create_dir_all(dir.join("state")).unwrap();
+    for f in ["root-key", "root-key.1", "root-key.12", "root-key.bak", "root-key.1x"] {
+        fs::write(dir.join(f), "k").unwrap();
+    }
+    let run = |blocks: &str| {
+        let script = format!(
+            "set -euo pipefail\nETC_DIR=$1/etc; STATE_DIR=$1/state; BOOTSTRAP_KEY=$1/root-key\n\
+             log() {{ echo \"$*\"; }}\n{}\n{blocks}\n",
+            block("deploy/uninstall.sh", "kept_report")
+        );
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(script)
+            .arg("bash")
+            .arg(&dir)
+            .output()
+            .expect("bash runs");
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    let out = run("kept_report");
+    for k in ["root-key ", "root-key.1 ", "root-key.12 "] {
+        assert!(out.contains(&format!("/{k} (admin PRIVATE key")), "{k}: {out}");
+    }
+    assert_eq!(out.matches("PRIVATE key").count(), 3, "{out}");
+    let purge = block("deploy/uninstall.sh", "purge_admin_keys");
+    let out = run(&purge);
+    assert_eq!(out.matches("PURGE: removing").count(), 3, "{out}");
+    for (f, kept) in [
+        ("root-key", false),
+        ("root-key.1", false),
+        ("root-key.12", false),
+        ("root-key.bak", true),
+        ("root-key.1x", true),
+    ] {
+        assert_eq!(dir.join(f).exists(), kept, "{f}");
+    }
+}
+
 /// External audit DEP-012 (NN-AUD-384): an install older than lab PR 96
 /// left its bootstrap private key in /etc/northnarrow, which an uninstall
 /// without --purge keeps; the summary named only /root/northnarrow-admin.key.

@@ -620,8 +620,40 @@ pub fn admin_key_probe(root: &Path) -> (Vec<String>, Vec<Unread>) {
                 u => unread.push(u),
             },
         }
+        found.extend(numbered_keys(root, rel));
     }
     (found, unread)
+}
+
+/// Lot M19 (the review of #678, P2-2): a fresh install that found a stale
+/// key at `rel` writes the new one beside it, at `<rel>.<n>` (`install.sh`'s
+/// `admin_key_free_name`) — the non-empty regular files of that name under
+/// `root`, sorted. A directory that cannot be listed is the base path's
+/// `Unread` already.
+fn numbered_keys(root: &Path, rel: &str) -> Vec<String> {
+    let rel = Path::new(rel);
+    let (Some(dir), Some(name)) = (rel.parent(), rel.file_name().and_then(|n| n.to_str())) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(root.join(dir)) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| {
+            n.strip_prefix(name)
+                .and_then(|s| s.strip_prefix('.'))
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .filter(|n| {
+            antitamper_bpf::kernel_roots::metadata(root.join(dir).join(n))
+                .is_ok_and(|m| m.is_file() && m.len() > 0)
+        })
+        .map(|n| format!("/{}/{n}", dir.display()))
+        .collect();
+    out.sort();
+    out
 }
 
 /// Number of `Warn` checks in `checks`.
@@ -2069,6 +2101,35 @@ mod tests {
         assert_eq!(
             c.value,
             "/etc/northnarrow/admin.key, /root/northnarrow-admin.key"
+        );
+    }
+
+    /// Lot M19 (the review of #678, P2-2): the key a fresh install wrote
+    /// beside a stale one (`<path>.<n>`) is found and reported — its
+    /// numbered siblings only, never another file sharing the prefix.
+    #[test]
+    fn an_admin_key_written_beside_a_stale_one_is_reported() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        w(r, "root/northnarrow-admin.key.1", b"k\n");
+        w(r, "root/northnarrow-admin.key.12", b"k\n");
+        w(r, "root/northnarrow-admin.key.bak", b"k\n");
+        w(r, "root/northnarrow-admin.key.2", b"");
+        w(r, "root/northnarrow-admin.key.", b"k\n");
+        assert_eq!(
+            admin_keys_on_host(r),
+            vec![
+                "/root/northnarrow-admin.key.1",
+                "/root/northnarrow-admin.key.12"
+            ]
+        );
+        w(r, "root/northnarrow-admin.key", b"k\n");
+        let c = admin_key(r);
+        assert_eq!(c.status, Status::Warn);
+        assert_eq!(
+            c.value,
+            "/root/northnarrow-admin.key, /root/northnarrow-admin.key.1, \
+             /root/northnarrow-admin.key.12"
         );
     }
 }
