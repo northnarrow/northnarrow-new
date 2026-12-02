@@ -255,8 +255,14 @@ mod tests {
             .find("\"admin socket NOT started: no NetworkIsolator")
             .expect("the no-isolator ERROR line");
         let branch = &src[none..none + src[none..].find("\n    }\n}").expect("the branch's end")];
-        assert!(branch.contains("attest_degraded("), "the signed record: {branch}");
-        assert!(branch.contains("admin_socket_status("), "the status line: {branch}");
+        assert!(
+            branch.contains("attest_degraded("),
+            "the signed record: {branch}"
+        );
+        assert!(
+            branch.contains("admin_socket_status("),
+            "the status line: {branch}"
+        );
         let text = &src[src.find("fn admin_socket_status(").expect("the status")..];
         assert!(text.contains("DEGRADED: no admin socket") && text.contains("§1.2"));
     }

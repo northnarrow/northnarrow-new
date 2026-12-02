@@ -547,7 +547,9 @@ impl SystemProtectedProcs {
     /// not the host's either.
     fn in_host_namespaces(&self, pid: u32) -> bool {
         ["mnt", "pid", "cgroup"].iter().all(|ns| {
-            let of = |p: u32| (self.read_link)(&self.proc_root.join(p.to_string()).join("ns").join(ns)).ok();
+            let of = |p: u32| {
+                (self.read_link)(&self.proc_root.join(p.to_string()).join("ns").join(ns)).ok()
+            };
             matches!((of(pid), of(1)), (Some(a), Some(b)) if a == b)
         })
     }
@@ -978,7 +980,14 @@ mod tests {
         let s = |id: &str| format!("/user.slice/user-1000.slice/session-{id}.scope");
         let cases: Vec<(u32, u32, u32, &str, String, Option<ProtectedReason>)> = vec![
             // the listener: the SSH service
-            (729, 1, 0, SSHD_EXE, "/system.slice/ssh.service".into(), Some(SshService)),
+            (
+                729,
+                1,
+                0,
+                SSHD_EXE,
+                "/system.slice/ssh.service".into(),
+                Some(SshService),
+            ),
             // session 10: the monitor (leader), its child as the user
             (1376, 729, 0, SESSION_EXE, S10.into(), Some(AdminSsh)),
             (1384, 1376, 1000, SESSION_EXE, S10.into(), Some(AdminSsh)),
@@ -1032,10 +1041,24 @@ mod tests {
                 None,
             ),
             // the leader outside its scope: its child is not the session's
-            (2200, 1, 0, SSHD_EXE, "/system.slice/ssh.service".into(), Some(SshService)),
+            (
+                2200,
+                1,
+                0,
+                SSHD_EXE,
+                "/system.slice/ssh.service".into(),
+                Some(SshService),
+            ),
             (2201, 2200, 1000, SESSION_EXE, s("18"), None),
             // a leader whose binary was unlinked while it ran, and its child
-            (2300, 1, 0, "/usr/lib/openssh/sshd-session (deleted)", s("20"), None),
+            (
+                2300,
+                1,
+                0,
+                "/usr/lib/openssh/sshd-session (deleted)",
+                s("20"),
+                None,
+            ),
             (2301, 2300, 1000, SESSION_EXE, s("20"), None),
             // a leader that is not root, and its child
             (2400, 1, 1000, SESSION_EXE, s("21"), None),
@@ -1069,7 +1092,10 @@ mod tests {
                 "case {pid} (its row in the table above) in {cgroup}"
             );
         }
-        assert!(!AdminSsh.escalates(), "an operator's session never isolates the host");
+        assert!(
+            !AdminSsh.escalates(),
+            "an operator's session never isolates the host"
+        );
         assert!(
             !spare_of(AdminSsh).tree,
             "only the session's sshd is spared: the shell and what it runs are judged"
@@ -1205,8 +1231,7 @@ mod tests {
         let apk = host_files(tmp.path(), &["/sbin/apk"]).join("sbin/apk");
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(apk.parent().unwrap(), fs::Permissions::from_mode(0o775))
-                .unwrap();
+            fs::set_permissions(apk.parent().unwrap(), fs::Permissions::from_mode(0o775)).unwrap();
         }
         // a binary another user may write, and one the database disowns
         let zypper = host_files(tmp.path(), &["/usr/bin/zypper"]).join("usr/bin/zypper");
@@ -1347,7 +1372,13 @@ mod tests {
                 None,
             ),
             // the review of #678: a container's root running its own apt
-            (700, "/usr/bin/apt", 0, "/system.slice/docker-1a2b.scope", None),
+            (
+                700,
+                "/usr/bin/apt",
+                0,
+                "/system.slice/docker-1a2b.scope",
+                None,
+            ),
             // a container sharing the host's /usr (the same file), in its
             // own mount namespace
             (

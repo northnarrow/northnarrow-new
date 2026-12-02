@@ -974,7 +974,10 @@ fn a_spared_daemon_does_not_use_up_the_episode_s_neutralize() {
     let log = rec.log();
     assert!(log.iter().any(|e| e == "neutralize:[5000]"), "{log:?}");
     assert_eq!(l.current_stage(), Some(CombatStage::Neutralize));
-    assert!(!log.iter().any(|e| e == "isolate"), "contained, no ISOLATE: {log:?}");
+    assert!(
+        !log.iter().any(|e| e == "isolate"),
+        "contained, no ISOLATE: {log:?}"
+    );
     let (n, r) = neutralizes();
     assert_eq!(n, 2, "{r:?}");
 }
@@ -1002,7 +1005,11 @@ fn a_system_daemon_offender_is_never_contained_and_never_isolates() {
         l.tick(t0 + win + Duration::from_secs(1));
         // the review of #678 (P1-1): sparing only the daemon is not the
         // episode's NEUTRALIZE — it goes back to INVESTIGATE
-        assert_eq!(l.current_stage(), Some(CombatStage::Investigate), "{daemon}");
+        assert_eq!(
+            l.current_stage(),
+            Some(CombatStage::Investigate),
+            "{daemon}"
+        );
         let log = rec.log();
         assert!(
             !log.iter()

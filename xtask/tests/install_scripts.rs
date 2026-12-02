@@ -1735,11 +1735,21 @@ fn the_upgrade_switch_fsyncs_each_staged_file_before_its_rename() {
         .find("echo \"install.sh: switching binaries and units (rename)\"")
         .expect("the switch");
     let switch = &src[at..at + src[at..].find("\nfi\n").expect("end of the switch")];
-    let before = switch.find("fsync_paths \"${switched[@]/%/.nn-new}\"").expect("fsync of the staged files");
-    let rename = switch.find("mv -fT \"$f.nn-new\" \"$f\"").expect("the rename");
-    let after = switch.find("fsync_paths \"$BIN_DIR\" \"$UNIT_DIR\"").expect("fsync of the directories");
+    let before = switch
+        .find("fsync_paths \"${switched[@]/%/.nn-new}\"")
+        .expect("fsync of the staged files");
+    let rename = switch
+        .find("mv -fT \"$f.nn-new\" \"$f\"")
+        .expect("the rename");
+    let after = switch
+        .find("fsync_paths \"$BIN_DIR\" \"$UNIT_DIR\"")
+        .expect("fsync of the directories");
     assert!(before < rename && rename < after, "{switch}");
-    assert_eq!(switch.matches("mv -fT").count(), 1, "one rename site: {switch}");
+    assert_eq!(
+        switch.matches("mv -fT").count(),
+        1,
+        "one rename site: {switch}"
+    );
     let defined = src.find("# >>> fsync_paths").expect("fsync_paths block");
     assert!(defined < at, "fsync_paths is defined before the switch");
 
@@ -1758,11 +1768,20 @@ fn the_upgrade_switch_fsyncs_each_staged_file_before_its_rename() {
             .expect("bash runs")
     };
     let ok = run("a.nn-new .");
-    assert!(ok.status.success() && String::from_utf8_lossy(&ok.stdout).contains("done"), "{ok:?}");
+    assert!(
+        ok.status.success() && String::from_utf8_lossy(&ok.stdout).contains("done"),
+        "{ok:?}"
+    );
     assert!(ok.stderr.is_empty(), "{ok:?}");
     let missing = run("gone.nn-new");
-    assert!(missing.status.success(), "a failed fsync is said, never fatal: {missing:?}");
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("WARNING — fsync of gone.nn-new"), "{missing:?}");
+    assert!(
+        missing.status.success(),
+        "a failed fsync is said, never fatal: {missing:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("WARNING — fsync of gone.nn-new"),
+        "{missing:?}"
+    );
 }
 
 /// Lot M19 (the review of #678, P2-2): a fresh install that found a stale
@@ -1774,7 +1793,13 @@ fn the_admin_key_written_beside_a_stale_one_is_named_and_purged() {
     let dir = case_dir("kept-numbered");
     fs::create_dir_all(dir.join("etc")).unwrap();
     fs::create_dir_all(dir.join("state")).unwrap();
-    for f in ["root-key", "root-key.1", "root-key.12", "root-key.bak", "root-key.1x"] {
+    for f in [
+        "root-key",
+        "root-key.1",
+        "root-key.12",
+        "root-key.bak",
+        "root-key.1x",
+    ] {
         fs::write(dir.join(f), "k").unwrap();
     }
     let run = |blocks: &str| {
@@ -1795,7 +1820,10 @@ fn the_admin_key_written_beside_a_stale_one_is_named_and_purged() {
     };
     let out = run("kept_report");
     for k in ["root-key ", "root-key.1 ", "root-key.12 "] {
-        assert!(out.contains(&format!("/{k} (admin PRIVATE key")), "{k}: {out}");
+        assert!(
+            out.contains(&format!("/{k} (admin PRIVATE key")),
+            "{k}: {out}"
+        );
     }
     assert_eq!(out.matches("PRIVATE key").count(), 3, "{out}");
     let purge = block("deploy/uninstall.sh", "purge_admin_keys");
@@ -11432,7 +11460,8 @@ fn a_fresh_install_never_ends_without_an_admin_pub() {
     const KEPT: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 unlock\n";
     let key = |n: &str, body: &str| (n.to_string(), body.to_string());
     // a stale key at the name: a new key beside it, admin.pub made
-    let (ok, err, admin_pub, root) = bootstrap_admin_pub("admin-pub-stale", None, &[KEY], false, None);
+    let (ok, err, admin_pub, root) =
+        bootstrap_admin_pub("admin-pub-stale", None, &[KEY], false, None);
     assert!(ok, "{err}");
     let admin_pub = admin_pub.expect("admin.pub made");
     assert!(
@@ -11452,8 +11481,13 @@ fn a_fresh_install_never_ends_without_an_admin_pub() {
         "{err}"
     );
     // `.1` taken too: `.2`
-    let (ok, err, _, root) =
-        bootstrap_admin_pub("admin-pub-stale2", None, &[KEY, &format!("{KEY}.1")], false, None);
+    let (ok, err, _, root) = bootstrap_admin_pub(
+        "admin-pub-stale2",
+        None,
+        &[KEY, &format!("{KEY}.1")],
+        false,
+        None,
+    );
     assert!(ok, "{err}");
     assert!(
         root.contains(&key(&format!("{KEY}.2"), "new-key\n")),
@@ -11464,7 +11498,8 @@ fn a_fresh_install_never_ends_without_an_admin_pub() {
     assert!(ok && admin_pub.is_some(), "{err}");
     assert_eq!(root, vec![key(KEY, "new-key\n")]);
     // nn-admin init failing: refused, nothing to run with
-    let (ok, err, admin_pub, _) = bootstrap_admin_pub("admin-pub-init-fails", None, &[], true, None);
+    let (ok, err, admin_pub, _) =
+        bootstrap_admin_pub("admin-pub-init-fails", None, &[], true, None);
     assert!(!ok, "an install with no admin.pub must stop: {err}");
     assert!(admin_pub.is_none());
     assert!(
