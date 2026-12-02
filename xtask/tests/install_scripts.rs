@@ -11248,6 +11248,7 @@ fn a_rolled_back_package_transaction_is_said_until_the_next_one() {
         .arg("abort-upgrade")
         .env("PKG_HANDOVER_FILE", dir.join("txn/package-handover"))
         .env("BIN_DIR", dir.join("bin"))
+        .env("ETC_DIR", dir.join("etc"))
         .env("PKG_RESTART_FILE", dir.join("pkg-restart"))
         .output()
         .unwrap();
@@ -11569,6 +11570,150 @@ fn the_pre_unpack_hook_records_the_package_s_binaries_as_pending() {
     );
 }
 
+/// Named test (lot 2.4d, the review of #677, F1): while the previous agent
+/// runs on through the unpack (the prepared handover), the pre-unpack hook
+/// only STAGES the pending manifest and hands it to the running agent
+/// (`nn-admin window-pending`, with the SHA-256 of the bytes the hook
+/// wrote); the agent puts its own protected copy in place. Bytes changed
+/// before the agent read them, an agent that refuses, or an nn-admin that
+/// cannot ask (an older release) leave NO pending manifest — that boot
+/// refuses the new binaries, as before 2.4d — said, and never a failure.
+#[test]
+fn the_running_agent_adopts_the_pending_manifest_the_hook_stages() {
+    let dir = pkg_case("pkg-pending-adopt");
+    let etc = dir.join("etc");
+    fs::create_dir_all(&etc).unwrap();
+    fs::write(etc.join("install-manifest.json"), "{\"version\":\"0.1\"}\n").unwrap();
+    let pending = etc.join("install-manifest.pending.json");
+    let staged = etc.join("install-manifest.pending.json.nn-new");
+    // the running agent, as the test sees it: the staged bytes' digest must
+    // be the one asked, then its copy goes in place ($T/racer: another
+    // process rewrites the staged file first)
+    write_exec(
+        &dir.join("bin/nn-admin"),
+        "echo \"nn-admin $*\" >> \"$T/calls\"\n\
+         [ \"$1\" = window-pending ] || exit 0\n\
+         s=$T/etc/install-manifest.pending.json.nn-new\n\
+         [ ! -e \"$T/racer\" ] || echo forged >> \"$s\"\n\
+         [ ! -e \"$T/refuse\" ] || { echo 'refused: no pin root' >&2; exit 9; }\n\
+         d=$(sha256sum < \"$s\" | cut -d' ' -f1)\n\
+         [ \"$3\" = \"$d\" ] || { echo \"refused: $s is not what the installer wrote\" >&2; exit 9; }\n\
+         cp \"$s\" \"$s.copy\" && mv -f \"$s.copy\" \"$T/etc/install-manifest.pending.json\" && rm -f \"$s\"",
+    );
+    let prelude = format!("NN_PKG_PENDING='{}'", pkg_pending_value());
+    let run = |what: &str| {
+        let _ = fs::remove_file(dir.join("calls"));
+        let (rc, out, err) = pkg_run(&dir, &prelude, "pkg_pending_manifest adopt; echo rc=$?");
+        assert!(rc == 0 && out.contains("rc=0"), "{what}: {out}{err}");
+        let calls = fs::read_to_string(dir.join("calls")).unwrap_or_default();
+        (out, err, calls)
+    };
+    // adopted: in place, nothing staged left, the digest of the bytes written
+    let (out, err, calls) = run("adopted");
+    assert!(out.contains("protected by the running agent"), "{out}{err}");
+    assert!(pending.exists() && !staged.exists(), "{out}{err}");
+    let text = fs::read(&pending).unwrap();
+    let digest = Command::new("sh")
+        .arg("-c")
+        .arg("sha256sum < \"$1\" | cut -d' ' -f1")
+        .arg("sh")
+        .arg(&pending)
+        .output()
+        .unwrap();
+    let digest = String::from_utf8_lossy(&digest.stdout).trim().to_string();
+    assert_eq!(digest.len(), 64, "{digest}");
+    assert!(
+        calls.contains(&format!("nn-admin window-pending --sha256 {digest}")),
+        "{calls}"
+    );
+    let v: serde_json::Value = serde_json::from_slice(&text).unwrap();
+    assert_eq!(v["version"], "0.2.0~alpha");
+    // refused, or written by another process first: none left, said
+    for (knob, why) in [
+        ("refuse", "the agent refuses"),
+        ("racer", "another writer first"),
+    ] {
+        fs::write(dir.join(knob), "").unwrap();
+        let (out, err, _) = run(why);
+        fs::remove_file(dir.join(knob)).unwrap();
+        assert!(
+            err.contains("the running agent did not take the pending install manifest")
+                && err.contains("refused"),
+            "{why}: {out}{err}"
+        );
+        assert!(!pending.exists() && !staged.exists(), "{why}: {out}{err}");
+    }
+    // written by another process between the hook's write and its digest
+    // (its chmod, here): the digest is the bytes the hook wrote, never the
+    // file read back — the agent refuses, none left
+    let early = format!(
+        "{prelude}\nchmod() {{ command chmod \"$@\"; echo forged >> \"$T/etc/install-manifest.pending.json.nn-new\"; }}"
+    );
+    let (rc, out, err) = pkg_run(&dir, &early, "pkg_pending_manifest adopt; echo rc=$?");
+    assert!(rc == 0 && out.contains("rc=0"), "{out}{err}");
+    assert!(
+        err.contains("the running agent did not take the pending install manifest"),
+        "an early writer: {out}{err}"
+    );
+    assert!(!pending.exists() && !staged.exists(), "{out}{err}");
+    // an nn-admin that cannot ask: none, said, nothing asked
+    fs::write(dir.join("old-admin"), "").unwrap();
+    let (out, err, calls) = run("an older nn-admin");
+    assert!(
+        err.contains("cannot hand the pending install manifest"),
+        "{out}{err}"
+    );
+    assert!(!pending.exists() && !staged.exists() && !calls.contains("window-pending"));
+    // the prepared handover adopts; the stop path (nothing runs) writes it
+    let blk = block("deploy/install.sh", "package_handover");
+    let prep = &blk[blk.find("pkg_handover_prepare() {").unwrap()..];
+    let prep = &prep[..prep.find("\n}\n").unwrap()];
+    assert!(prep.contains("    pkg_pending_manifest adopt\n"), "{prep}");
+    let install = read("deploy/install.sh");
+    let stop = &install[install
+        .find("    # Lot 2.4d: what the unpack brings")
+        .unwrap()..];
+    assert!(stop.contains("    pkg_pending_manifest\n"));
+}
+
+/// Named test (lot 2.4d, the review of #677, F1): an unpack that failed
+/// (postrm `abort-upgrade`) leaves no pending install manifest, nor a
+/// staged one: dpkg put the previous files back, it binds nothing.
+#[test]
+fn an_aborted_upgrade_leaves_no_pending_manifest() {
+    let dir = pkg_case("pkg-abort-pending");
+    let etc = dir.join("etc");
+    fs::create_dir_all(&etc).unwrap();
+    for f in [
+        "install-manifest.pending.json",
+        "install-manifest.pending.json.nn-new",
+    ] {
+        fs::write(etc.join(f), "{}").unwrap();
+    }
+    fs::write(etc.join("install-manifest.json"), "{}").unwrap();
+    let out = Command::new("sh")
+        .arg(repo_root().join("deploy/release/pkg/postrm.sh"))
+        .arg("abort-upgrade")
+        .env("PKG_HANDOVER_FILE", dir.join("txn/package-handover"))
+        .env("BIN_DIR", dir.join("bin"))
+        .env("ETC_DIR", &etc)
+        .env("PKG_RESTART_FILE", dir.join("pkg-restart"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        !etc.join("install-manifest.pending.json").exists(),
+        "{out:?}"
+    );
+    assert!(!etc.join("install-manifest.pending.json.nn-new").exists());
+    assert!(
+        etc.join("install-manifest.json").exists(),
+        "the manifest untouched"
+    );
+    let postrm = read("deploy/release/pkg/postrm.sh");
+    assert!(postrm.contains("        drop_pending\n        drop_prepared || true\n"));
+}
+
 /// Named test (lot 2.4d, the pending manifest of the script flow): an
 /// `install.sh --upgrade` killed or powered off between its switch and the
 /// manifest's rewrite had the same hole as the package flow — the boot
@@ -11870,6 +12015,60 @@ fn the_removal_drops_the_links_an_upgrade_kept_once_no_set_is_left() {
     assert!(
         at("\ndrop_kept_links\n")
             < at("for d in \"$ETC_DIR\" \"$STATE_DIR\" \"$UPGRADE_TXN_ROOT\"")
+    );
+    // the review of #677 (F3): after the late pin sweep
+    assert!(at("\nlate_pin_sweep\n") < at("\ndrop_kept_links\n"));
+    assert_eq!(un.matches("\ndrop_kept_links\n").count(), 1);
+}
+
+/// Named test (lot 2.4d, the review of #677, F3): a pin root a unit
+/// restarted after the stop made again (lot 377) is removed by the late
+/// sweep, and the links an upgrade kept go after it — the uninstall's order:
+/// before, the kept links were judged first, kept for that root, and never
+/// removed.
+#[test]
+fn the_kept_links_go_after_the_late_pin_sweep() {
+    let dir = case_dir("kept-links-late");
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(dir.join("txn")).unwrap();
+    let prev = bin.join(".northnarrow-agent.nn-prev");
+    fs::write(&prev, "x").unwrap();
+    let bpf = dir.join("bpf/northnarrow");
+    fs::create_dir_all(&bpf).unwrap();
+    let un = read("deploy/uninstall.sh");
+    let (sweep, kept) = (
+        un.find("\nlate_pin_sweep\n").unwrap(),
+        un.find("\ndrop_kept_links\n").unwrap(),
+    );
+    // the two calls in the uninstall's own order
+    let calls = if sweep < kept {
+        "late_pin_sweep\ndrop_kept_links"
+    } else {
+        "drop_kept_links\nlate_pin_sweep"
+    };
+    let script = format!(
+        "set -uo pipefail\nBIN_DIR=$1/bin\nUPGRADE_TXN_ROOT=$1/txn\nBPFFS_ROOT=$1/bpf/northnarrow\n\
+         log() {{ echo \"uninstall.sh: $*\"; }}\npins_present() {{ [ -e \"$BPFFS_ROOT\" ]; }}\n\
+         nn_unit_has_procs() {{ return 1; }}\nremove_pins() {{ rm -rf -- \"$BPFFS_ROOT\"; }}\n\
+         {}\n{}\n{calls}\necho rc=$?\n",
+        block("deploy/uninstall.sh", "kept_links"),
+        block("deploy/uninstall.sh", "late_pin_sweep"),
+    );
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .arg("bash")
+        .arg(&dir)
+        .output()
+        .unwrap();
+    let out =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(out.contains("rc=0"), "{out}");
+    assert!(!bpf.exists(), "the late sweep removed the root: {out}");
+    assert!(
+        !prev.exists(),
+        "the kept link outlived the uninstall: {out}"
     );
 }
 

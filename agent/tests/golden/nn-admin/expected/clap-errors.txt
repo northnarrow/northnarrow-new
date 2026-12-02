@@ -3140,6 +3140,73 @@ exit: 2
 |
 | For more information, try '--help'.
 
+### clap.window-pending.unknown-flag
+$ nn-admin window-pending --no-such-flag
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: unexpected argument '--no-such-flag' found
+|
+| Usage: nn-admin window-pending [OPTIONS] --sha256 <HEX>
+|
+| For more information, try '--help'.
+
+### clap.window-pending.missing-required
+$ nn-admin window-pending
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: the following required arguments were not provided:
+|   --sha256 <HEX>
+|
+| Usage: nn-admin window-pending --sha256 <HEX>
+|
+| For more information, try '--help'.
+
+### clap.window-pending.stray-positional
+$ nn-admin window-pending stray-argument
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: unexpected argument 'stray-argument' found
+|
+| Usage: nn-admin window-pending [OPTIONS] --sha256 <HEX>
+|
+| For more information, try '--help'.
+
+### clap.window-pending.sha256.missing-value
+$ nn-admin window-pending --sha256
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: a value is required for '--sha256 <HEX>' but none was supplied
+|
+| For more information, try '--help'.
+
+### clap.window-pending.generation.missing-value
+$ nn-admin window-pending --generation
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: a value is required for '--generation <GENERATION>' but none was supplied
+|
+| For more information, try '--help'.
+
+### clap.window-pending.socket.missing-value
+$ nn-admin window-pending --socket
+exit: 2
+--- stdout
+(empty)
+--- stderr
+| error: a value is required for '--socket <SOCKET>' but none was supplied
+|
+| For more information, try '--help'.
+
 ### clap.handover-state.unknown-flag
 $ nn-admin handover-state --no-such-flag
 exit: 2

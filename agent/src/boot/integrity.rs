@@ -207,17 +207,25 @@ pub(crate) fn check(
                 checked,
                 version,
                 superseded,
-            } => warn!(
-                provenance,
-                checked,
-                version,
-                superseded = superseded.len(),
-                manifest = %cli.install_manifest.display(),
-                "binary integrity verified against the PENDING install manifest of an upgrade \
-                 interrupted before it rewrote the manifest — run its last step again with the \
-                 trusted-installer key (a package: dpkg --configure -a, rpm: install it again; \
-                 install.sh --upgrade: run it again)"
-            ),
+            } => {
+                warn!(
+                    provenance,
+                    checked,
+                    version,
+                    superseded = superseded.len(),
+                    manifest = %cli.install_manifest.display(),
+                    "binary integrity verified against the PENDING install manifest of an upgrade \
+                     interrupted before it rewrote the manifest — run its last step again with the \
+                     trusted-installer key (a package: dpkg --configure -a, rpm: install it again; \
+                     install.sh --upgrade: run it again)"
+                );
+                // Lot 2.4d (the review of #677, F4): a degradation of this run
+                // until that step — signed, and in `nn-admin status`
+                nn_linux::boot::degradation::report(
+                    nn_linux::install_manifest::PENDING_DEGRADATION,
+                    &nn_linux::install_manifest::pending_degradation_detail(version),
+                );
+            }
             IntegrityOutcome::NoManifest { path } if history == BootHistory::NeverVerified => {
                 info!(
                     path = %path.display(),
@@ -244,6 +252,7 @@ pub(crate) fn check(
             IntegrityOutcome::Mismatch {
                 provenance,
                 mismatches,
+                pending_refused,
             } => {
                 for m in mismatches {
                     error!(
@@ -253,6 +262,15 @@ pub(crate) fn check(
                         provenance,
                         "binary integrity MISMATCH — the running file is not the one install.sh \
                          verified and recorded"
+                    );
+                }
+                // Lot 2.4d (the review of #677, F1): a pending manifest there
+                // and refused — said, and named in the signed refusal
+                if let Some(why) = pending_refused {
+                    error!(
+                        reason = %why,
+                        "the PENDING install manifest beside it is refused — the binaries in \
+                         place are not the ones an interrupted upgrade recorded"
                     );
                 }
             }
@@ -276,11 +294,7 @@ pub(crate) fn check(
             }
             // Leave the refusal in the signed audit chain before exiting.
             let detail = match &outcome {
-                IntegrityOutcome::Mismatch { mismatches, .. } => mismatches
-                    .iter()
-                    .map(|m| format!("{}: expected {} got {}", m.name, m.expected, m.actual))
-                    .collect::<Vec<_>>()
-                    .join("; "),
+                IntegrityOutcome::Mismatch { .. } => outcome.mismatch_detail(),
                 IntegrityOutcome::Unreadable { reason, .. } => reason.clone(),
                 IntegrityOutcome::NoManifest { path } => format!(
                     "{} missing ({}) — re-run install.sh",

@@ -756,6 +756,18 @@ the value holds.
   run with the key. Before, that boot refused the new agent until the
   step ran. An upgrade from a release older than this one wrote none:
   its first interrupted upgrade still boots without an agent.
+  The pending manifest is protected like the manifest it supersedes
+  (both `/etc` lists). While the previous agent runs on through a
+  package's unpack, the pre-unpack hook stages it and hands it to that
+  agent (`nn-admin window-pending`, a new admin request); the agent puts
+  its own protected copy in place and signs it
+  (`trusted_installer_tree_pending_manifest`). An agent that refuses it,
+  or an `nn-admin` that does not know the request, leaves none (the hook
+  says so). An unpack that fails (`abort-upgrade`) removes it. A start
+  verified against it shows a `binary_integrity` degradation in
+  `nn-admin status` (and a trust level below L3) until the configure step
+  runs; a pending manifest the boot refuses is named in the signed
+  refusal.
 - **A package's configure step killed after the agent's stop**: run again
   in the same boot (`dpkg --configure -a`), it starts the installed agent
   first — no key needed for that start — then the watchdog; without the key it then stops before its own

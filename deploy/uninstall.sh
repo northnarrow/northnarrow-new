@@ -1148,7 +1148,6 @@ drop_kept_links() {
     fi
 }
 # <<< kept_links
-drop_kept_links
 # The agent's accounts (they own no file): lab PR 223's exec quarantine
 # scanner, R14a's workers. Their processes ended with the agent (a worker
 # dies with its core). userdel removes each one's own group too.
@@ -1256,6 +1255,10 @@ late_pin_sweep() {
 }
 # <<< late_pin_sweep
 late_pin_sweep
+# Lot 2.4d (the review of #677, F3): the kept links once the late sweep ran —
+# a pin root a restarted unit made again after the stop (lot 377) is gone
+# by now, and kept them for ever before (its record purged below)
+drop_kept_links
 # >>> stop_slice (run by xtask/tests/install_scripts.rs)
 # Lot 350 (F2-5): the units' slice outlived its file until the next boot —
 # loaded, active, its cgroup there. Its file is gone at the reload above, and

@@ -315,7 +315,21 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   protected. The configure step's manifest voids it and removes it.
   `install.sh --upgrade` writes one too, just before its switch: killed
   or powered off between the switch and the manifest's rewrite, it boots
-  protected the same way.
+  protected the same way. The review of #677: the pending manifest is
+  protected like the manifest it supersedes. While the previous agent runs
+  on through the unpack, the hook only stages it and hands it to that
+  agent (`nn-admin window-pending`, new admin request
+  `WindowPendingRequest`, with the digest of the bytes written), which
+  puts its own copy in place, its inode protected before it has a name;
+  every start registers it like the manifest (both `/etc` lists). No
+  process outside a window can write, replace or remove it while an agent
+  runs. An agent that refuses it, or an `nn-admin` of an older release,
+  leaves none (said; that boot refuses the new binaries, as before).
+  A pending manifest the boot refuses (it binds to another manifest, a
+  binary differs) is named in the signed refusal; a start verified
+  against it records a `binary_integrity` degradation, shown by
+  `nn-admin status`, until the configure step runs. An unpack that fails
+  (`postrm abort-upgrade`) removes it.
 - Lot 2.4d: **a package's configure step killed after the agent's stop,
   run again in the same boot (`dpkg --configure -a`), brings the agent
   back** instead of failing

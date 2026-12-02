@@ -16226,3 +16226,23 @@ no level changed.
     counted; the counts of LSM programs read with `bpftool` while the
     guard enforces are 0 (the guard refuses it) and are not counted
     either.
+  - The fix round of the review (the pending manifest protected; no level
+    change): the pending manifest in both `/etc` lists, adopted by the
+    running agent from the pre-unpack hook (`nn-admin window-pending`: a
+    copy whose inode is protected before it has a name), removed by
+    `abort-upgrade`; a refused one named in the signed refusal; a start on
+    it a signed `binary_integrity` degradation. Lab, as measured
+    (2026-12-02, Ubuntu 24.04 / 6.8, the same two builds, `.deb`): release
+    2 installed and enabled, then `dpkg --unpack` of release 3 alone (apt's
+    gap: the old agent running, the package `iU`): the pending manifest in
+    place, nothing staged left, the adoption signed
+    (`trusted_installer_tree_pending_manifest`); root outside any window —
+    an append, a truncate, an unlink, a move over it, a rename, a chmod —
+    each refused (`EPERM`), its digest unchanged, the denial signed (a
+    `combat_stage` record, `FsProtectDenial`). Then the power cut (no
+    configure step): the boot's agent active 1 s after the boot,
+    `binary_integrity` `verified-pending`, 73 of our LSM programs, the
+    pending manifest refused to an append again, the degradation signed
+    (`subsystem_degraded`, `verified-pending: …`); the configure step with
+    the key: `ii`, `verified`, the pending manifest gone; the removal
+    clean.

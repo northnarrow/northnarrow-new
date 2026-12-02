@@ -3160,6 +3160,21 @@ pub fn run_window_successor(
     )
 }
 
+/// Lot 2.4d (the review of #677, F1): `nn-admin window-pending` — the
+/// pending install manifest a package upgrade's pre-unpack hook staged,
+/// handed to the running agent with the SHA-256 of the bytes it wrote,
+/// inside the window `generation`.
+pub fn run_window_pending(socket: &Path, generation: u64, sha256: &str) -> Result<WindowReply> {
+    use nn_proto::admin_protocol::WindowPendingRequest;
+    member_request(
+        socket,
+        AdminMessage::WindowPendingRequest(WindowPendingRequest {
+            generation,
+            sha256: sha256.to_string(),
+        }),
+    )
+}
+
 /// Lot 2.4b (the fix round of #662, F4): `nn-admin handover-state` — the
 /// new agent's word during an upgrade's handover, as the installer may act
 /// on it: the state at `path` (a regular file, opened without following a

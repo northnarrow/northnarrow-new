@@ -59,6 +59,167 @@ pub fn pending_path(manifest: &Path) -> PathBuf {
     manifest.with_file_name(PENDING_FILE_NAME)
 }
 
+/// Lot 2.4d (the review of #677, F1): the name an installer stages the
+/// pending manifest under, beside it, for the running agent to adopt
+/// ([`adopt_pending`]).
+pub const PENDING_STAGED_NAME: &str = "install-manifest.pending.json.nn-new";
+/// Lot 2.4d (the review of #677, F1): the name the adopted copy is linked
+/// at, protected, before it replaces the pending manifest.
+pub const PENDING_ADOPT_NAME: &str = "install-manifest.pending.json.nn-adopt";
+/// Lot 2.4d (the review of #677, F1): the most bytes a pending manifest
+/// has (five digests and a few fields).
+pub const PENDING_MAX_BYTES: u64 = 16 * 1024;
+/// Lot 2.4d (the review of #677, F4): the degradation a start verified
+/// against the pending manifest records (signed, in `nn-admin status`).
+pub const PENDING_DEGRADATION: &str = "binary_integrity";
+
+/// Lot 2.4d (the review of #677, F4): [`PENDING_DEGRADATION`]'s detail.
+pub fn pending_degradation_detail(version: &str) -> String {
+    format!(
+        "verified-pending: the binaries in place are an interrupted upgrade's ({version}), \
+         verified against its pending install manifest — run its last step again with the \
+         trusted-installer key (a package: dpkg --configure -a)"
+    )
+}
+
+/// Lot 2.4d (the review of #677, F1): what [`adopt_pending`] put in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptedPending {
+    /// The kernel's device number and the inode of the pending manifest,
+    /// protected before it had a name.
+    pub key: (u64, u64),
+    pub sha256: String,
+    pub version: String,
+    /// The staged copy could not be removed (why): it binds nothing, the
+    /// next install removes it.
+    pub staged_left: Option<String>,
+}
+
+/// Lot 2.4d (the review of #677, F1): the running agent adopts the pending
+/// manifest an installer staged in `etc_dir` ([`PENDING_STAGED_NAME`]),
+/// asked by a member of the open window with the SHA-256 of the bytes it
+/// wrote (`want_sha256`). The staged file is read once (no link followed,
+/// at most [`PENDING_MAX_BYTES`]); its digest must be the one asked — bytes
+/// another process wrote before anything protected it are refused — and
+/// it must bind to the manifest in place ([`pending_binding`]). The bytes
+/// are then copied into a file of the agent's own with no name
+/// (`O_TMPFILE`): `protect` registers its inode before anything is written
+/// or any name points at it, so no process outside a window ever holds it
+/// open; it is linked, compared with the copy, and renamed over the
+/// pending manifest. `unprotect` drops the copy's registration when a
+/// later step fails, and the replaced pending manifest's. `Err(why)`
+/// leaves the pending manifest as it was, the staged copy in place for the
+/// installer to remove.
+pub fn adopt_pending(
+    etc_dir: &Path,
+    want_sha256: &str,
+    protect: &mut dyn FnMut((u64, u64)) -> Result<(), String>,
+    unprotect: &mut dyn FnMut((u64, u64)),
+) -> Result<AdoptedPending, String> {
+    use antitamper_bpf::kernel_roots;
+    use std::ffi::CString;
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let want = want_sha256.trim().to_ascii_lowercase();
+    if want.len() != 64 || !want.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("the digest asked is not a SHA-256".to_string());
+    }
+    let staged_path = etc_dir.join(PENDING_STAGED_NAME);
+    let staged = kernel_roots::open(
+        &staged_path,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    )
+    .map_err(|e| format!("{}: {e}", staged_path.display()))?;
+    let raw = kernel_roots::read_file_bounded(&staged, PENDING_MAX_BYTES)
+        .map_err(|e| format!("{}: {e}", staged_path.display()))?;
+    let got = hex::encode(Sha256::digest(&raw));
+    if got != want {
+        return Err(format!(
+            "{} is not what the installer wrote (SHA-256 {:.16}…, asked {:.16}…): another \
+             process wrote it before it was protected",
+            staged_path.display(),
+            got,
+            want
+        ));
+    }
+    let text = std::str::from_utf8(&raw).map_err(|_| "the staged pending manifest is not text")?;
+    let pending = parse_manifest(text)?;
+    let main_path = etc_dir.join("install-manifest.json");
+    let main_text = kernel_roots::read_to_string(&main_path)
+        .map_err(|e| format!("{}: {e}", main_path.display()))?;
+    let main = parse_manifest(&main_text)?;
+    pending_binding(&pending, &main, &main_text)?;
+    let dir = kernel_roots::open(
+        etc_dir,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+    )
+    .map_err(|e| format!("{}: {e}", etc_dir.display()))?;
+    // a file with no name: no process but this one holds it
+    let copy = kernel_roots::tmpfile_in(&dir, 0o644)
+        .map_err(|e| format!("a file of the agent's own in {}: {e}", etc_dir.display()))?;
+    let m = copy.metadata().map_err(|e| format!("the copy: {e}"))?;
+    let key = (
+        crate::anti_tamper::filesystem::stat_dev_to_kernel_dev(m.dev()),
+        m.ino(),
+    );
+    protect(key)?;
+    let named = |n: &str| CString::new(n).map_err(|_| format!("{n}: not a name"));
+    let placed = (|| -> Result<Option<(u64, u64)>, String> {
+        (&copy)
+            .write_all(&raw)
+            .and_then(|()| copy.set_permissions(std::fs::Permissions::from_mode(0o644)))
+            .and_then(|()| copy.sync_all())
+            .map_err(|e| format!("writing the copy: {e}"))?;
+        let adopt = named(PENDING_ADOPT_NAME)?;
+        // a name left by an earlier adoption that failed goes first
+        let _ = kernel_roots::unlink_at(&dir, &adopt);
+        kernel_roots::link_fd(&copy, &dir, &adopt)
+            .map_err(|e| format!("linking the copy at {PENDING_ADOPT_NAME}: {e}"))?;
+        let linked = kernel_roots::stat_at(&dir, &adopt)
+            .map_err(|e| format!("{PENDING_ADOPT_NAME}: {e}"))?;
+        if (linked.dev(), linked.ino()) != (m.dev(), m.ino()) {
+            let _ = kernel_roots::unlink_at(&dir, &adopt);
+            return Err(format!(
+                "{PENDING_ADOPT_NAME} is not the copy once linked: not put in place"
+            ));
+        }
+        let target = named(PENDING_FILE_NAME)?;
+        let old = kernel_roots::stat_at(&dir, &target).ok().map(|o| {
+            (
+                crate::anti_tamper::filesystem::stat_dev_to_kernel_dev(o.dev()),
+                o.ino(),
+            )
+        });
+        kernel_roots::rename_at(&dir, &adopt, &target).map_err(|e| {
+            let _ = kernel_roots::unlink_at(&dir, &adopt);
+            format!("renaming the copy over {PENDING_FILE_NAME}: {e}")
+        })?;
+        let _ = dir.sync_all();
+        Ok(old)
+    })();
+    let old = match placed {
+        Ok(old) => old,
+        Err(why) => {
+            unprotect(key);
+            return Err(why);
+        }
+    };
+    if let Some(old) = old.filter(|o| *o != key) {
+        unprotect(old);
+    }
+    let staged_left = named(PENDING_STAGED_NAME)
+        .and_then(|n| {
+            kernel_roots::unlink_at(&dir, &n).map_err(|e| format!("{}: {e}", staged_path.display()))
+        })
+        .err();
+    Ok(AdoptedPending {
+        key,
+        sha256: got,
+        version: pending.version,
+        staged_left,
+    })
+}
+
 /// `install-manifest.json` as written by `install.sh`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct InstallManifest {
@@ -140,6 +301,13 @@ pub enum IntegrityOutcome {
     Mismatch {
         provenance: String,
         mismatches: Vec<Mismatch>,
+        /// Lot 2.4d (the review of #677, F1): a pending manifest beside the
+        /// manifest, refused, and why (it supersedes another manifest,
+        /// names another `bin_dir`, lacks a name the manifest records, a
+        /// file it records differs, it is unreadable) — named in the
+        /// signed refusal ([`IntegrityOutcome::mismatch_detail`]). `None`:
+        /// there is none.
+        pending_refused: Option<String>,
     },
 }
 
@@ -154,6 +322,31 @@ impl IntegrityOutcome {
             IntegrityOutcome::VerifiedPending { .. } => "verified-pending",
             IntegrityOutcome::Mismatch { .. } => "mismatch",
         }
+    }
+
+    /// Lot 2.4d (the review of #677, F1): a mismatch's detail for the
+    /// signed refusal — each file that differs, then a pending manifest
+    /// refused beside it and why. Empty for any other outcome.
+    pub fn mismatch_detail(&self) -> String {
+        let IntegrityOutcome::Mismatch {
+            mismatches,
+            pending_refused,
+            ..
+        } = self
+        else {
+            return String::new();
+        };
+        let mut d = mismatches
+            .iter()
+            .map(|m| format!("{}: expected {} got {}", m.name, m.expected, m.actual))
+            .collect::<Vec<_>>()
+            .join("; ");
+        if let Some(why) = pending_refused {
+            d.push_str(&format!(
+                "; the pending manifest {PENDING_FILE_NAME} refused: {why}"
+            ));
+        }
+        d
     }
 
     /// Provenance level recorded by the installer (`none` when unknown).
@@ -248,6 +441,7 @@ pub fn check(manifest_path: &Path, own_exe: &Path, ebpf_object_sha: &str) -> Int
         IntegrityOutcome::Mismatch {
             provenance,
             mismatches,
+            ..
         } => match check_pending(
             &pending_path(manifest_path),
             &manifest,
@@ -255,15 +449,16 @@ pub fn check(manifest_path: &Path, own_exe: &Path, ebpf_object_sha: &str) -> Int
             own_exe,
             ebpf_object_sha,
         ) {
-            Some((pending, checked)) => IntegrityOutcome::VerifiedPending {
+            Some(Ok((pending, checked))) => IntegrityOutcome::VerifiedPending {
                 provenance: pending.provenance,
                 checked,
                 version: pending.version,
                 superseded: mismatches,
             },
-            None => IntegrityOutcome::Mismatch {
+            refused => IntegrityOutcome::Mismatch {
                 provenance,
                 mismatches,
+                pending_refused: refused.and_then(Result::err),
             },
         },
         other => other,
@@ -271,35 +466,78 @@ pub fn check(manifest_path: &Path, own_exe: &Path, ebpf_object_sha: &str) -> Int
 }
 
 /// Lot 2.4d: the pending manifest at `pending`, when it supersedes the
-/// manifest `manifest` (read as `text`) — its `supersedes` that text's
-/// SHA-256, the same `bin_dir` — and every file it records matches what
-/// is in place: it and the count of files checked. Anything else (none
-/// there, unreadable, another manifest's, a file that differs) is `None`:
-/// the manifest's own verdict stands.
+/// manifest `manifest` (read as `text`) — [`pending_binding`] — and every
+/// file it records matches what is in place: it and the count of files
+/// checked. `None` when there is none; `Err(why)` when one is there and
+/// is refused (unreadable, another manifest's, a file that differs): the
+/// manifest's own verdict stands, and the refusal names it (the review of
+/// #677, F1).
 fn check_pending(
     pending: &Path,
     manifest: &InstallManifest,
     text: &str,
     own_exe: &Path,
     ebpf_object_sha: &str,
-) -> Option<(InstallManifest, usize)> {
-    let p = parse_manifest(&antitamper_bpf::kernel_roots::read_to_string(pending).ok()?).ok()?;
-    let want = hex::encode(Sha256::digest(text.as_bytes()));
-    let binds = p
-        .supersedes
-        .as_deref()
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case(&want));
-    // every name the manifest records, the pending one records too
-    let covers = manifest.files.keys().all(|k| p.files.contains_key(k));
-    if !binds || !covers || p.bin_dir != manifest.bin_dir {
-        return None;
-    }
-    match check_with(&p, own_exe, ebpf_object_sha) {
-        IntegrityOutcome::Verified { checked, .. } if checked == p.files.len() => {
-            Some((p, checked))
+) -> Option<Result<(InstallManifest, usize), String>> {
+    let raw = match antitamper_bpf::kernel_roots::read_to_string(pending) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(Err(format!("unreadable: {e}"))),
+    };
+    Some((|| {
+        let p = parse_manifest(&raw)?;
+        pending_binding(&p, manifest, text)?;
+        match check_with(&p, own_exe, ebpf_object_sha) {
+            IntegrityOutcome::Verified { checked, .. } if checked == p.files.len() => {
+                Ok((p, checked))
+            }
+            IntegrityOutcome::Mismatch { mismatches, .. } => Err(format!(
+                "what is in place differs from it: {}",
+                mismatches
+                    .iter()
+                    .map(|m| m.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+            other => Err(format!("it verifies nothing ({})", other.label())),
         }
-        _ => None,
+    })())
+}
+
+/// Lot 2.4d (the review of #677, F1): whether the pending manifest `p`
+/// binds to the manifest `manifest` (read as `text`): its `supersedes` is
+/// that text's SHA-256 (which includes `installed_at`: never another
+/// install's), it names the same `bin_dir`, and it records every name the
+/// manifest records. The boot's check and the running agent's adoption of
+/// a staged one ([`adopt_pending`]) share it. `Err(why)` otherwise.
+pub fn pending_binding(
+    p: &InstallManifest,
+    manifest: &InstallManifest,
+    text: &str,
+) -> Result<(), String> {
+    let want = hex::encode(Sha256::digest(text.as_bytes()));
+    match p.supersedes.as_deref().map(str::trim) {
+        None => return Err("it names no manifest it supersedes".to_string()),
+        Some(s) if !s.eq_ignore_ascii_case(&want) => {
+            return Err(format!(
+                "it supersedes another manifest ({:.16}…, the one in place is {:.16}…)",
+                s, want
+            ));
+        }
+        Some(_) => {}
     }
+    if p.bin_dir != manifest.bin_dir {
+        return Err(format!(
+            "it names another bin_dir ({}, the manifest's is {})",
+            p.bin_dir, manifest.bin_dir
+        ));
+    }
+    if let Some(k) = manifest.files.keys().find(|k| !p.files.contains_key(*k)) {
+        return Err(format!(
+            "it does not record {k}, which the manifest records"
+        ));
+    }
+    Ok(())
 }
 
 /// Parse a manifest's text, as [`check`] does (the reason of an
@@ -372,6 +610,7 @@ pub fn check_with(
         IntegrityOutcome::Mismatch {
             provenance: manifest.provenance.clone(),
             mismatches,
+            pending_refused: None,
         }
     }
 }
@@ -653,6 +892,258 @@ mod tests {
         write(dir.path(), "nn-admin", b"tampered");
         let out = check(&mp, &agent, "newebpf");
         assert!(matches!(out, IntegrityOutcome::Mismatch { .. }), "{out:?}");
+    }
+
+    /// Named test (lot 2.4d, the review of #677, F1): a pending manifest
+    /// beside a manifest that does not match, and refused (a mismatched
+    /// binding, a file that differs, unreadable), is named with why in the
+    /// mismatch — and in the detail the signed refusal carries; with none
+    /// there, nothing is said of it.
+    #[test]
+    fn a_refused_pending_manifest_is_named_in_the_signed_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mp, agent, pending) = interrupted_upgrade(dir.path());
+        let refused = |text: Option<&str>| {
+            let p = dir.path().join(PENDING_FILE_NAME);
+            match text {
+                Some(t) => {
+                    write(dir.path(), PENDING_FILE_NAME, t.as_bytes());
+                }
+                None => {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+            let out = check(&mp, &agent, "newebpf");
+            match &out {
+                IntegrityOutcome::Mismatch {
+                    pending_refused, ..
+                } => (pending_refused.clone(), out.mismatch_detail()),
+                other => panic!("expected Mismatch, got {other:?}"),
+            }
+        };
+        let (none, detail) = refused(None);
+        assert_eq!(none, None);
+        assert!(
+            detail.contains("northnarrow-agent: expected 0a got "),
+            "{detail}"
+        );
+        assert!(!detail.contains("pending"), "{detail}");
+        let main_sha = hex::encode(Sha256::digest(fs_text(&mp).as_bytes()));
+        for (text, why) in [
+            (
+                pending.replace(&main_sha, &"0".repeat(64)),
+                "it supersedes another manifest",
+            ),
+            (
+                pending.replace("\"supersedes\"", "\"x\""),
+                "it names no manifest it supersedes",
+            ),
+            (
+                pending.replace(
+                    &format!("\"bin_dir\":\"{}\"", dir.path().display()),
+                    "\"bin_dir\":\"/elsewhere\"",
+                ),
+                "it names another bin_dir (/elsewhere",
+            ),
+            (
+                pending.replace("newebpf", "otherebpf"),
+                "what is in place differs from it: ebpf_object",
+            ),
+            ("{not json".to_string(), "parse: "),
+        ] {
+            let (r, detail) = refused(Some(&text));
+            let r = r.unwrap_or_else(|| panic!("{why}: not named"));
+            assert!(r.contains(why), "{why}: {r}");
+            assert!(
+                detail.contains(&format!(
+                    "; the pending manifest {PENDING_FILE_NAME} refused: {r}"
+                )),
+                "{why}: {detail}"
+            );
+        }
+        // the other outcomes carry no mismatch detail
+        let ok = IntegrityOutcome::Verified {
+            provenance: "attested".into(),
+            checked: 4,
+        };
+        assert_eq!(ok.mismatch_detail(), "");
+    }
+
+    /// Lot 2.4d (the review of #677, F1): `etc` with a manifest, and a
+    /// pending manifest bound to it staged beside it; its digest.
+    fn staged_pending(etc: &Path) -> String {
+        let main = "{\"version\":\"0.1\",\"provenance\":\"package\",\"bin_dir\":\"/usr/bin\",\
+                    \"files\":{\"nn-admin\":\"aa\"}}\n";
+        write(etc, "install-manifest.json", main.as_bytes());
+        let pending = format!(
+            "{{\"version\":\"0.2\",\"provenance\":\"package\",\"bin_dir\":\"/usr/bin\",\
+             \"supersedes\":\"{}\",\"files\":{{\"nn-admin\":\"bb\"}}}}\n",
+            hex::encode(Sha256::digest(main.as_bytes()))
+        );
+        write(etc, PENDING_STAGED_NAME, pending.as_bytes());
+        hex::encode(Sha256::digest(pending.as_bytes()))
+    }
+
+    fn key_of(p: &Path) -> Option<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(p).ok().map(|m| {
+            (
+                crate::anti_tamper::filesystem::stat_dev_to_kernel_dev(m.dev()),
+                m.ino(),
+            )
+        })
+    }
+
+    /// Named test (lot 2.4d, the review of #677, F1): the running agent
+    /// adopts the pending manifest a window's hook staged — the bytes it
+    /// wrote (their digest), bound to the manifest in place — as a copy of
+    /// its own whose inode is protected BEFORE any name points at it (no
+    /// process outside a window ever held it open), then put in place over
+    /// an earlier one (whose protection is dropped); the staged file goes.
+    #[test]
+    fn the_running_agent_adopts_a_staged_pending_manifest_protected_before_it_has_a_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let etc = dir.path();
+        let want = staged_pending(etc);
+        let staged_bytes = std::fs::read(etc.join(PENDING_STAGED_NAME)).unwrap();
+        write(etc, PENDING_FILE_NAME, b"an earlier one");
+        let earlier = key_of(&etc.join(PENDING_FILE_NAME)).unwrap();
+        let mut protected = Vec::new();
+        let mut dropped = Vec::new();
+        let a = adopt_pending(
+            etc,
+            &want.to_ascii_uppercase(),
+            &mut |k| {
+                // no name in the directory points at the copy yet
+                for n in [PENDING_FILE_NAME, PENDING_ADOPT_NAME, PENDING_STAGED_NAME] {
+                    assert_ne!(key_of(&etc.join(n)), Some(k), "{n}");
+                }
+                protected.push(k);
+                Ok(())
+            },
+            &mut |k| dropped.push(k),
+        )
+        .unwrap();
+        assert_eq!(protected, vec![a.key]);
+        assert_eq!(key_of(&etc.join(PENDING_FILE_NAME)), Some(a.key));
+        assert_eq!(
+            std::fs::read(etc.join(PENDING_FILE_NAME)).unwrap(),
+            staged_bytes
+        );
+        assert_eq!(
+            dropped,
+            vec![earlier],
+            "the replaced one's protection dropped"
+        );
+        assert!(!etc.join(PENDING_STAGED_NAME).exists());
+        assert!(!etc.join(PENDING_ADOPT_NAME).exists());
+        assert_eq!(
+            (a.sha256.as_str(), a.version.as_str()),
+            (want.as_str(), "0.2")
+        );
+        assert_eq!(a.staged_left, None);
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(etc.join(PENDING_FILE_NAME))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o644);
+    }
+
+    /// Named test (lot 2.4d, the review of #677, F1): the adoption refuses
+    /// bytes that are not the ones the hook wrote (another process wrote
+    /// the staged file before anything protected it), a pending manifest
+    /// that does not bind to the manifest in place, a link where the staged
+    /// file should be, a digest that is not one — protecting nothing and
+    /// changing nothing; a protection that fails, and the copy is never
+    /// put in place.
+    #[test]
+    fn the_adoption_refuses_what_the_hook_did_not_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let etc = dir.path();
+        let refuse = |want: &str, why: &str| {
+            write(etc, PENDING_FILE_NAME, b"the one in place");
+            let before = key_of(&etc.join(PENDING_FILE_NAME));
+            let mut protected = 0;
+            let r = adopt_pending(
+                etc,
+                want,
+                &mut |_| {
+                    protected += 1;
+                    Ok(())
+                },
+                &mut |_| panic!("{why}: nothing to drop"),
+            );
+            let e = r.expect_err(why);
+            assert_eq!(protected, 0, "{why}");
+            assert_eq!(key_of(&etc.join(PENDING_FILE_NAME)), before, "{why}");
+            assert!(!etc.join(PENDING_ADOPT_NAME).exists(), "{why}");
+            e
+        };
+        let want = staged_pending(etc);
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(etc.join(PENDING_STAGED_NAME))
+            .unwrap();
+        std::io::Write::write_all(&mut f, b" ").unwrap();
+        let e = refuse(&want, "another writer");
+        assert!(e.contains("is not what the installer wrote"), "{e}");
+        assert!(refuse("zz", "not a digest").contains("not a SHA-256"));
+        // bound to another manifest
+        let want = staged_pending(etc);
+        write(
+            etc,
+            "install-manifest.json",
+            b"{\"version\":\"0.1\",\"provenance\":\"x\",\"bin_dir\":\"/usr/bin\",\"files\":{}}",
+        );
+        let e = refuse(&want, "another manifest's");
+        assert!(e.contains("it supersedes another manifest"), "{e}");
+        // a link where the staged file should be
+        let want = staged_pending(etc);
+        std::fs::rename(etc.join(PENDING_STAGED_NAME), etc.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(etc.join("elsewhere"), etc.join(PENDING_STAGED_NAME)).unwrap();
+        refuse(&want, "a link");
+        std::fs::remove_file(etc.join(PENDING_STAGED_NAME)).unwrap();
+        // the protection fails: the copy is never put in place
+        let want = staged_pending(etc);
+        let before = key_of(&etc.join(PENDING_FILE_NAME));
+        let mut dropped = 0;
+        let e = adopt_pending(
+            etc,
+            &want,
+            &mut |_| Err("the map is full".to_string()),
+            &mut |_| dropped += 1,
+        )
+        .unwrap_err();
+        assert_eq!(e, "the map is full");
+        assert_eq!(dropped, 0);
+        assert_eq!(key_of(&etc.join(PENDING_FILE_NAME)), before);
+        assert!(
+            etc.join(PENDING_STAGED_NAME).exists(),
+            "left for the installer"
+        );
+        // a step after the protection fails (a directory where the pending
+        // manifest goes): the copy's protection is dropped, no name left
+        std::fs::remove_file(etc.join(PENDING_FILE_NAME)).unwrap();
+        std::fs::create_dir(etc.join(PENDING_FILE_NAME)).unwrap();
+        std::fs::write(etc.join(PENDING_FILE_NAME).join("x"), b"x").unwrap();
+        let mut protected = Vec::new();
+        let mut dropped = Vec::new();
+        let e = adopt_pending(
+            etc,
+            &want,
+            &mut |k| {
+                protected.push(k);
+                Ok(())
+            },
+            &mut |k| dropped.push(k),
+        )
+        .unwrap_err();
+        assert!(e.contains("renaming the copy over"), "{e}");
+        assert_eq!(protected.len(), 1);
+        assert_eq!(dropped, protected, "the copy's protection dropped");
+        assert!(!etc.join(PENDING_ADOPT_NAME).exists());
+        assert!(etc.join(PENDING_STAGED_NAME).exists());
     }
 
     fn fs_text(p: &Path) -> String {

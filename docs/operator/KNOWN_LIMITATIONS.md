@@ -132,8 +132,14 @@ how.
   (after the unpack — under apt the whole gap between its two `dpkg`
   runs —, after the stop and the move) by the **pending install manifest**
   the pre-unpack hook wrote (lot 2.4d; `binary_integrity:
-  verified-pending` in its `agent_boot` entry). A pre-unpack hook of an
-  older release wrote none: interrupted before the manifest's rewrite,
+  verified-pending` in its `agent_boot` entry, and a degradation in
+  `nn-admin status` until the configure step runs) — while that pending
+  manifest is the one the hook wrote: the running agent puts it in place
+  protected, and every later start protects it like the manifest (the next
+  bullet); one that does not bind to the manifest in place, or whose
+  binaries differ, is refused, named in the signed refusal. A pre-unpack
+  hook of an older release, or one whose running agent did not take it
+  (`nn-admin window-pending` refused or unknown: said), wrote none: interrupted before the manifest's rewrite,
   that upgrade's boot refuses the new agent (its binaries are not the ones
   the manifest names), and **no agent runs until the configure step runs
   again**, which rewrites the manifest, starts the enabled units and
@@ -144,7 +150,9 @@ how.
   the package stays unconfigured (the `.rpm` recorded in both versions)
   until the configure step runs again. `install.sh --upgrade` killed or
   powered off between its switch and the manifest's rewrite boots the same
-  way (its pending manifest, written before the switch).
+  way (its pending manifest, written before the switch, after the agent's
+  stop: no running agent takes it, so it is protected only from the next
+  agent's start on, like a fresh install's files).
   *For you:* after a failed or interrupted package upgrade, check
   `systemctl is-active northnarrow-agent`; if it is inactive, run
   `sudo NN_GRANT_KEY=… dpkg --configure -a` (rpm: `rpm -U --replacepkgs
@@ -160,6 +168,7 @@ how.
   `a_configure_step_killed_after_the_stop_starts_the_successor_first_when_run_again`,
   `an_upgrade_interrupted_before_its_configure_step_verifies_against_the_pending_manifest`,
   `an_upgrade_by_the_script_records_its_staged_binaries_as_pending_before_its_switch`,
+  `a_refused_pending_manifest_is_named_in_the_signed_refusal`,
   `a_configure_step_after_a_boot_that_refused_the_new_agent_starts_it_or_fails`,
   `an_rpm_reinstall_after_a_power_loss_still_runs_our_hooks`.
 - **The package flow trusts the package's files on disk between the
@@ -188,8 +197,10 @@ how.
   binary's entry carries its inode's generation (`FS_IOC_GETVERSION`): a
   new file handed a freed number never takes the agent's or the
   watchdog's role (a kernel whose `inode.i_generation` offset is not
-  resolved, or a file system with no generation, keeps the device and
-  inode alone, said at the start). The protected files' entries are still
+  resolved keeps the device and inode alone — not said at the start; an
+  upgrade's handover then refuses its successors, signed, and takes the
+  purge path —, and so does a file system with no generation, said in the
+  journal at the start, not signed). The protected files' entries are still
   keyed by device and inode alone (binding them is the trust sprint's,
   T.1): our scripts keep every role binary's and package file's original
   inode linked while that set lives, but a number freed in the window —
@@ -200,11 +211,50 @@ how.
   our package unpacked and unconfigured (`dpkg --unpack` alone, an apt run
   stopped by another package's failure): complete it with
   `dpkg --configure -a` at once.
+  The **pending install manifest** (lot 2.4d) is what the next boot trusts
+  in that gap, and it is not among the files any root can rewrite there:
+  the pre-unpack hook hands it to the running agent (`nn-admin
+  window-pending`, with the digest of the bytes it wrote), which puts its
+  own copy in place, its inode protected before it has a name, and every
+  later start registers it like the manifest — outside a window no
+  process can write, replace or remove it while an agent runs, so a
+  rewrite of the unpacked binaries in that gap makes the next boot refuse
+  them (said, signed), not trust them. A member of the window can rewrite
+  it, as it can the manifest. An agent or an `nn-admin` of an older
+  release cannot take it: the hook then leaves none, and that boot
+  refuses the new binaries, as before lot 2.4d. An unpack that fails
+  (`abort-upgrade`) removes it.
   *Evidence:* lot 2.4c (its fix round: code reading of the review of #674);
   `another_package_s_scriptlet_in_the_same_transaction_names_no_successor`,
   `a_reused_inode_number_never_takes_a_role`,
   `a_package_line_s_scripts_are_judged_by_the_shell_s_descriptor`,
-  `deploy/release/mk-packages.sh`.
+  `deploy/release/mk-packages.sh`; for the pending manifest, the
+  fix round of lot 2.4d (the review of #677) and its lab round (CAPABILITY_PROGRAM),
+  `the_pending_install_manifest_is_protected_like_the_manifest`,
+  `the_running_agent_adopts_a_staged_pending_manifest_protected_before_it_has_a_name`,
+  `the_adoption_refuses_what_the_hook_did_not_write`,
+  `the_running_agent_adopts_the_pending_manifest_the_hook_stages`,
+  `an_aborted_upgrade_leaves_no_pending_manifest`.
+- **A handle by id on a starting agent's own new BPF objects** (lot 2.4d,
+  the review of #677). At every start the agent loads its new maps and
+  programs before its census registers their ids and arms its BPF guard.
+  The previous start's guard stays pinned and enforcing until then, but it
+  knows only the previous start's ids; at the first start of a boot there
+  is none. A handle by id (`BPF_MAP_GET_FD_BY_ID`,
+  `BPF_PROG_GET_FD_BY_ID`) taken on THIS start's new objects between the
+  load and the census survives: writes through a handle already held are
+  not judged, and nothing looks for foreign holders of the agent's ids, so
+  it is neither refused nor signed (an entry put into its map of the
+  agent's own binaries before that map is frozen stays there). The
+  previous start's pinned objects, and every open of a pin, stay guarded
+  with no gap (measured: lot 2.4d's restart case, 20 of 20). The fix —
+  register the ids and arm the guard right after the load, check that map
+  holds only the census's entries before it is frozen, and look once after
+  the census for foreign holders of the agent's ids — is the trust
+  sprint's (T.1). *For you:* nothing to do; it needs root at the instant of
+  a start.
+  *Evidence:* code reading (the review of #677, F2); the S7 case of the
+  lab rounds of lot 2.4d (CAPABILITY_PROGRAM).
 - **A host with a library preload list.** When `/etc/ld.so.preload` names
   a library that exists (a command logger, another vendor's agent), every
   program on the host loads it, and the agent and the watchdog refuse to

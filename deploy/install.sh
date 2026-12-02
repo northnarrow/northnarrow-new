@@ -3665,13 +3665,20 @@ pkg_handover_drop_stale() {
 # switch, from the digests of the files it stages (NN_PENDING_PROVENANCE:
 # its provenance): a kill or a power loss between the switch and the
 # manifest's rewrite boots verified (pending_switch).
+# The review of #677 (F1): with `adopt` (the prepared handover: the agent
+# runs on through the unpack) the hook only stages it, and the running
+# agent puts its own copy in place, protected before it has a name
+# (`nn-admin window-pending`, with the SHA-256 of the bytes written here):
+# no process outside a window can change what the next boot trusts. An
+# agent that refuses it, or an nn-admin that cannot ask (an older
+# release), leaves none: that boot refuses the new binaries, as before.
 pkg_pending_file() { echo "$ETC_DIR/install-manifest.pending.json"; }
-pkg_pending_manifest() {
-    local manifest="$ETC_DIR/install-manifest.json" out w k v ver="" files="" n=0 sup prov
+pkg_pending_manifest() {   # [adopt]
+    local manifest="$ETC_DIR/install-manifest.json" out w k v ver="" files="" n=0 sup prov text sha r
     prov=${NN_PENDING_PROVENANCE:-package}
     [[ $prov =~ ^[a-z-]{1,32}$ ]] || prov=package
     out=$(pkg_pending_file)
-    rm -f -- "$out" "$out.nn-new"
+    rm -f -- "$out" "$out.nn-new" "$out.nn-adopt"
     [[ -n ${NN_PKG_PENDING:-} ]] || return 0
     [[ -f $manifest && ! -L $manifest ]] || return 0
     for w in $NN_PKG_PENDING; do
@@ -3690,11 +3697,28 @@ pkg_pending_manifest() {
         return 0
     fi
     sup=$(sha256sum < "$manifest" 2>/dev/null) && sup=${sup%% *}
-    if ! { [[ $sup =~ ^[0-9a-f]{64}$ ]] && printf '{\n  "version": "%s",\n  "installed_at": "%s",\n  "provenance": "%s",\n  "bin_dir": "%s",\n  "supersedes": "%s",\n  "files": {%s\n  }\n}\n' \
-             "$ver" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$prov" "$BIN_DIR" "$sup" "$files" > "$out.nn-new" \
-           && chmod 0644 "$out.nn-new" && mv -fT -- "$out.nn-new" "$out"; }; then
+    text=$(printf '{\n  "version": "%s",\n  "installed_at": "%s",\n  "provenance": "%s",\n  "bin_dir": "%s",\n  "supersedes": "%s",\n  "files": {%s\n  }\n}' \
+             "$ver" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$prov" "$BIN_DIR" "$sup" "$files")
+    if ! { [[ $sup =~ ^[0-9a-f]{64}$ ]] && printf '%s\n' "$text" > "$out.nn-new" && chmod 0644 "$out.nn-new" \
+           && { [[ ${1:-} == adopt ]] || mv -fT -- "$out.nn-new" "$out"; }; }; then
         rm -f -- "$out.nn-new"
         echo "$NN_SELF: WARNING: $out could not be written: a boot before the upgrade completes refuses the new binaries" >&2
+        return 0
+    fi
+    if [[ ${1:-} == adopt ]]; then
+        # the digest of the bytes written here, never of the file read back
+        sha=$(printf '%s\n' "$text" | sha256sum) && sha=${sha%% *}
+        if ! nn_admin_knows window-pending; then
+            rm -f -- "$out.nn-new"
+            echo "$NN_SELF: WARNING: the installed nn-admin cannot hand the pending install manifest to the running agent (an older release): none is left — a boot before the upgrade completes refuses the new binaries" >&2
+            return 0
+        fi
+        if ! r=$("$BIN_DIR/nn-admin" window-pending --sha256 "$sha" 2>&1); then
+            rm -f -- "$out.nn-new"
+            echo "$NN_SELF: WARNING: the running agent did not take the pending install manifest (signed by it): ${r//$'\n'/ } — none is left: a boot before the upgrade completes refuses the new binaries" >&2
+            return 0
+        fi
+        echo "$NN_SELF: the new binaries ($ver) recorded as pending in $out, protected by the running agent: a boot before the upgrade completes verifies them there"
         return 0
     fi
     echo "$NN_SELF: the new binaries ($ver) recorded as pending in $out: a boot before the upgrade completes verifies them there"
@@ -3772,7 +3796,8 @@ pkg_handover_prepare() {
         return 1
     fi
     # lot 2.4d: what the unpack brings, for a boot before the configure step
-    pkg_pending_manifest
+    # — the running agent puts it in place, protected (the review of #677)
+    pkg_pending_manifest adopt
     # the units run on: nothing for an abort hook to start again
     rm -f -- "$PKG_RESTART_FILE"
     # the window stays open for the unpack (the configure step's stop ends it)
@@ -3992,10 +4017,13 @@ pkg_handover_stop() {
                 for u in northnarrow-agent northnarrow-watchdog; do
                     if systemctl is-enabled --quiet "$u.service" 2>/dev/null; then UNITS_TO_RESTART+=("$u"); fi
                 done
-                # no restart list (lab r1, KK2R): the end of this step
-                # writes the rpm's %posttrans its own; a list left here
-                # would send a run again with the key down the branch of
-                # units the pre-unpack hook stopped — the agent runs
+                # no restart list (lab r1, KK2R): a list left here would
+                # send a run again with the key down the branch of units
+                # the pre-unpack hook stopped — the agent runs. Only the
+                # end of a handover (PKG_HANDOVER, cleared here) writes the
+                # rpm's %posttrans list; the plain configure ending this
+                # resume takes writes none (an rpm never resumes here: it
+                # has no configure step of its own to run again)
                 rm -f -- "$PKG_RESTART_FILE"
                 UPGRADE=1
                 return 0
