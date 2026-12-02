@@ -793,6 +793,12 @@ const STATICS: &[Kept] = &[
         "lot 2.4d (S7): the guard hooks the one eBPF object's start attached beside the previous start's pinned ones, retired once by that start after its census armed it",
     ),
     kept(
+        "crates/nn-linux/src/install_manifest.rs",
+        "ONE_AT_A_TIME",
+        Process,
+        "lot 2.4d (the fix round 2 of #677, N3): one adoption of the pending install manifest at a time — two share the `.nn-adopt` name of the host's one /etc/northnarrow, and one's failure would drop the other's entry",
+    ),
+    kept(
         "crates/nn-linux/src/anti_tamper/bpf_defense.rs",
         "KERNEL_READ_GUARDS",
         Kernel,

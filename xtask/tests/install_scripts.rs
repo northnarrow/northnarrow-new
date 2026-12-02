@@ -11689,7 +11689,11 @@ fn a_pending_name_the_removal_cannot_take_is_said_and_never_stops_the_step() {
     let dir = pkg_case("pkg-pending-name-left");
     let etc = dir.join("etc");
     fs::create_dir_all(&etc).unwrap();
-    fs::write(etc.join("install-manifest.pending.json"), "a key file's bytes").unwrap();
+    fs::write(
+        etc.join("install-manifest.pending.json"),
+        "a key file's bytes",
+    )
+    .unwrap();
     // the removal refused, as the kernel refuses it (nothing removed)
     let prelude = "set -e\nrm() { return 1; }";
     let (rc, out, err) = pkg_run(&dir, prelude, "pkg_pending_manifest adopt; echo rc=$?");
@@ -11702,7 +11706,10 @@ fn a_pending_name_the_removal_cannot_take_is_said_and_never_stops_the_step() {
     // gone: nothing said
     fs::remove_file(etc.join("install-manifest.pending.json")).unwrap();
     let (rc, out, err) = pkg_run(&dir, "set -e", "pkg_pending_manifest adopt; echo rc=$?");
-    assert!(rc == 0 && out.contains("rc=0") && !err.contains("could not be removed"), "{out}{err}");
+    assert!(
+        rc == 0 && out.contains("rc=0") && !err.contains("could not be removed"),
+        "{out}{err}"
+    );
     // every site of the removal says it and goes on
     let install = read("deploy/install.sh");
     for site in [
@@ -11715,9 +11722,14 @@ fn a_pending_name_the_removal_cannot_take_is_said_and_never_stops_the_step() {
     }
     let bare = install
         .lines()
-        .filter(|l| l.contains("rm -f") && l.contains("pending") && !l.contains("pending_name_left"))
+        .filter(|l| {
+            l.contains("rm -f") && l.contains("pending") && !l.contains("pending_name_left")
+        })
         .collect::<Vec<_>>();
-    assert!(bare.is_empty(), "a removal of the pending name that can stop the step: {bare:?}");
+    assert!(
+        bare.is_empty(),
+        "a removal of the pending name that can stop the step: {bare:?}"
+    );
 }
 
 /// Named test (lot 2.4d, the review of #677, F1): an unpack that failed
