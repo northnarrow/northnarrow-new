@@ -701,9 +701,9 @@ pub fn spare_of(reason: ProtectedReason) -> crate::response::kill::Spare {
     }
 }
 
-/// An SSH unit ([`SSH_UNITS`]).
+/// An SSH unit ([`SSH_UNITS`]), by its exact name.
 fn is_ssh_unit(unit: &str) -> bool {
-    SSH_UNITS.iter().any(|u| *u == unit)
+    unit_in(unit, SSH_UNITS)
 }
 
 /// External audit CMB-003: the systemd units the SSH service runs in —
