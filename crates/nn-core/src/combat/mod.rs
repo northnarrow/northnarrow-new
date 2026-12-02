@@ -72,7 +72,7 @@
 //! production actuator, the production guard (`/proc`) and the stale
 //! chain's compatibility line stay in the agent for nn-linux (R09).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -219,6 +219,14 @@ struct LadderState<H: CombatHost> {
     /// not re-kill (the decision to escalate to ISOLATE is taken from
     /// that one attempt's outcome).
     neutralize_attempted: bool,
+    /// Lot M19 (the review of #678, P1-1): the offenders a NEUTRALIZE
+    /// spared as processes that never escalate (the system daemons, an
+    /// administrator's SSH session). Sparing only them does not use up the
+    /// episode's NEUTRALIZE: the episode goes back to INVESTIGATE, and the
+    /// tick drives a NEUTRALIZE again only for an offender outside them —
+    /// opened as `dpkg`, an episode still kills the ordinary process that
+    /// acts next.
+    daemons_spared: BTreeSet<u32>,
     /// External audit POS-001: why the ladder wanted to isolate when the
     /// isolation gate was closed. The tick retries once the gate opens
     /// (the posture locked COMBAT on later evidence).
@@ -240,6 +248,7 @@ impl<H: CombatHost> LadderState<H> {
             cause: None,
             isolation: Isolation::Idle,
             neutralize_attempted: false,
+            daemons_spared: BTreeSet::new(),
             isolation_deferred: None,
         }
     }
@@ -902,6 +911,7 @@ impl<H: CombatHost> CombatLadder<H> {
                 && s.stage == CombatStage::Investigate
                 && now.saturating_duration_since(s.stage_since)
                     >= s.investigate_window(&self.inner.cfg)
+                && s.offenders.keys().any(|p| !s.daemons_spared.contains(p))
             {
                 let reason = if s.block_failed {
                     "INVESTIGATE deadline elapsed (shortened: a soft egress block did not take effect) — proceed to NEUTRALIZE"
@@ -1722,13 +1732,24 @@ impl<H: CombatHost> Inner<H> {
                             target: "combat.ladder",
                             spared = %fmt_protected(&spared),
                             "COMBAT: every attributed offender is a system daemon the agent never \
-                             kills or contains — nothing killed, no ISOLATE; the denies stand"
+                             kills or contains — nothing killed, no ISOLATE; the denies stand, and \
+                             the episode goes back to INVESTIGATE for any other offender"
                         );
                         self.record_outcome(neutralize_outcome(
                             trigger,
                             &NeutralizeReport::default(),
                             &spared,
                         ));
+                        // the review of #678 (P1-1): not the episode's
+                        // NEUTRALIZE — the next offender gets the ladder
+                        let mut s = self.state.lock();
+                        if s.engaged && s.neutralize_attempted && s.stage == CombatStage::Neutralize
+                        {
+                            s.neutralize_attempted = false;
+                            s.stage = from;
+                            s.stage_since = now;
+                            s.daemons_spared.extend(spared.iter().map(|(pid, _)| *pid));
+                        }
                         return;
                     }
                     if actionable.is_empty() && !spared.is_empty() {

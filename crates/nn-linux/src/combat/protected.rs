@@ -224,6 +224,28 @@ pub struct SystemProtectedProcs {
     /// External audit CMB-022: the WARN for an unreadable executable,
     /// at most once per [`UNREADABLE_WARN_EVERY`].
     unreadable_warn: WarnEvery,
+    /// Lot M19 (the review of #678, P1-1 / P2-1): the host's root, where a
+    /// system daemon's binary must be the very file the process runs
+    /// (`/`; a test's tree) …
+    host_root: PathBuf,
+    /// … owned by this user (root), written by no one else …
+    owner: u32,
+    /// … and not disowned by the package database (`None`: no database).
+    owned: Box<dyn Fn(&Path) -> Option<bool> + Send + Sync>,
+    /// The `(dev, ino)` of the file a `/proc/<pid>/exe` link names, the
+    /// kernel's encoding (`mm->exe_file`).
+    exe_id: fn(&Path) -> io::Result<(u64, u64)>,
+}
+
+/// The `(dev, ino)` of the file the link at `link` names, as the kernel
+/// encodes the device (`trusted_file_id`'s, the BPF maps').
+fn exe_id_of(link: &Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = antitamper_bpf::kernel_roots::metadata(link)?;
+    Ok((
+        crate::anti_tamper::filesystem::stat_dev_to_kernel_dev(m.dev()),
+        m.ino(),
+    ))
 }
 
 /// External audit CMB-022: how often the guard says that it judged a PID
@@ -281,6 +303,15 @@ impl SystemProtectedProcs {
             proc_root: PathBuf::from("/proc"),
             read_link: |p| antitamper_bpf::kernel_roots::read_link(p),
             unreadable_warn: WarnEvery::new(UNREADABLE_WARN_EVERY),
+            host_root: PathBuf::from("/"),
+            owner: 0,
+            owned: {
+                let owners = nn_core::impact::trust::ProgramOwners::<
+                    crate::chain_host_linux::LinuxHost,
+                >::new("/");
+                Box::new(move |p| owners.owned(p))
+            },
+            exe_id: exe_id_of,
         }
     }
 
@@ -306,7 +337,31 @@ impl SystemProtectedProcs {
             proc_root,
             read_link: |p| antitamper_bpf::kernel_roots::read_link(p),
             unreadable_warn: WarnEvery::new(UNREADABLE_WARN_EVERY),
+            // a fixture host has no system daemon's binary unless its test
+            // installs one (`with_host`)
+            host_root: PathBuf::from("/nonexistent-nn-host-root"),
+            owner: 0,
+            owned: Box::new(|_| None),
+            exe_id: exe_id_of,
         }
+    }
+
+    /// Test seam: the fixture host's root and its files' owner, the package
+    /// database's answers, and how a process's `exe` link gives the file's
+    /// `(dev, ino)`.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_host(
+        mut self,
+        host_root: impl Into<PathBuf>,
+        owner: u32,
+        owned: Box<dyn Fn(&Path) -> Option<bool> + Send + Sync>,
+        exe_id: fn(&Path) -> io::Result<(u64, u64)>,
+    ) -> Self {
+        self.host_root = host_root.into();
+        self.owner = owner;
+        self.owned = owned;
+        self.exe_id = exe_id;
+        self
     }
 
     /// Test seam: logind's session records of the fixture host.
@@ -382,8 +437,15 @@ impl SystemProtectedProcs {
         if self.real_uid(pid) != Some(0) {
             return None;
         }
+        // the review of #678 (P1-1, P2-1): the very file the host installed
+        // at that path, not a container's file or a copy at the same name
+        if !self.runs_host_image(pid, exe) {
+            return None;
+        }
         if daemon.units.is_empty() {
-            return Some(daemon.reason);
+            // the package manager has no unit to anchor it: the host's own,
+            // in the host's namespaces — never a container's root
+            return self.in_host_namespaces(pid).then_some(daemon.reason);
         }
         let in_unit = match self.cgroup_path(pid) {
             Some(path) if has_unit(&path) => {
@@ -450,6 +512,46 @@ impl SystemProtectedProcs {
         (named && field("SERVICE")? == "sshd" && session.uid == uid).then_some(session)
     }
 
+    /// Lot M19 (the review of #678, P1-1 / P2-1, as `journald_identity`):
+    /// the file `pid` runs is the host's file at `exe` — its `(dev, ino)`
+    /// the one of the file at that path under the host's root, a file root
+    /// owns and no one else may write, in a directory root owns and no one
+    /// else may write, that the package database does not disown. A
+    /// container's own `/usr/bin/apt`, a copy, or a file replaced since is
+    /// another inode.
+    fn runs_host_image(&self, pid: u32, exe: &Path) -> bool {
+        let Ok(id) = (self.exe_id)(&self.proc_root.join(pid.to_string()).join("exe")) else {
+            return false;
+        };
+        let Some(path) = exe.to_str() else {
+            return false;
+        };
+        let dir_ok = exe.parent().is_some_and(|d| {
+            antitamper_bpf::kernel_roots::metadata(
+                self.host_root.join(d.strip_prefix("/").unwrap_or(d)),
+            )
+            .is_ok_and(|m| {
+                use std::os::unix::fs::MetadataExt;
+                m.is_dir() && m.uid() == self.owner && m.mode() & 0o022 == 0
+            })
+        });
+        dir_ok
+            && crate::systemd_executor::packaged(&[path], &self.host_root, self.owner, &*self.owned)
+                .contains(&id)
+    }
+
+    /// Lot M19 (the review of #678, P1-1): `pid` shares PID 1's mount, PID
+    /// and cgroup namespaces (`/proc/<pid>/ns/*`, read as the kernel names
+    /// them: `mnt:[<inode>]`). A container's root — its own mount namespace
+    /// at least — is not the host's package manager; an unreadable link is
+    /// not the host's either.
+    fn in_host_namespaces(&self, pid: u32) -> bool {
+        ["mnt", "pid", "cgroup"].iter().all(|ns| {
+            let of = |p: u32| (self.read_link)(&self.proc_root.join(p.to_string()).join("ns").join(ns)).ok();
+            matches!((of(pid), of(1)), (Some(a), Some(b)) if a == b)
+        })
+    }
+
     /// Lot 312 (N5): PID 1 runs in systemd's `/init.scope` — a host whose
     /// processes the system manager places in units.
     fn host_runs_systemd(&self) -> bool {
@@ -475,16 +577,10 @@ impl SystemProtectedProcs {
                     "logind's sshd session: its leader or the leader's child",
                 )
             } else if self.real_uid(pid) == Some(0) {
-                // lot M19: a system daemon's unit (journald's, udevd's, with
-                // the subtree it delegates)
-                let daemon = self.cgroup_path(pid).and_then(|p| {
-                    daemon_unit_of(&p).and_then(|u| {
-                        SYSTEM_DAEMONS
-                            .iter()
-                            .find(|d| !d.units.is_empty() && unit_in(u, d.units))
-                            .map(|d| d.reason)
-                    })
-                });
+                // lot M19, the review of #678 (P2-1, P3-5): a system daemon is
+                // spared on its image's `(dev, ino)` only, which the kernel
+                // refuses with the link — not on its unit alone (a udev
+                // `RUN+=` program runs as root in udevd's subtree)
                 match self.system_unit(pid) {
                     Some(unit) if is_ssh_unit(&unit) => {
                         (Some(ProtectedReason::SshService), "uid 0 in an SSH unit")
@@ -493,13 +589,7 @@ impl SystemProtectedProcs {
                         Some(ProtectedReason::Watchdog),
                         "uid 0 in northnarrow-watchdog.service",
                     ),
-                    _ => match daemon {
-                        Some(reason) => (Some(reason), "uid 0 in a system daemon's unit"),
-                        None => (
-                            None,
-                            "uid 0 outside the SSH, watchdog and system daemons' units",
-                        ),
-                    },
+                    _ => (None, "uid 0 outside the SSH and watchdog units"),
                 }
             } else {
                 (None, "not uid 0")
@@ -1008,20 +1098,125 @@ mod tests {
         }
     }
 
+    /// A fixture host under `<root>/host`: the binaries at `paths`, owned
+    /// by the test's user (root's stand-in), in directories no one else may
+    /// write. Returns the host's root.
+    fn host_files(root: &Path, paths: &[&str]) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let host = root.join("host");
+        for p in paths {
+            let f = host.join(p.trim_start_matches('/'));
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            let mut d = f.parent().unwrap();
+            while d.starts_with(&host) {
+                fs::set_permissions(d, fs::Permissions::from_mode(0o755)).unwrap();
+                d = d.parent().unwrap();
+            }
+            fs::write(&f, p.as_bytes()).unwrap();
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        host
+    }
+
+    /// The `(dev, ino)` of `path`, the kernel's encoding.
+    fn file_id(path: &Path) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::metadata(path).unwrap();
+        (
+            crate::anti_tamper::filesystem::stat_dev_to_kernel_dev(m.dev()),
+            m.ino(),
+        )
+    }
+
+    /// The fixture's stand-in for the file a process's `exe` link names:
+    /// `<proc>/<pid>/exe.id` (`dev ino`).
+    fn exe_id_fixture(link: &Path) -> io::Result<(u64, u64)> {
+        let t = fs::read_to_string(link.with_file_name("exe.id"))?;
+        let mut n = t.split_whitespace().map(|x| x.parse::<u64>().ok());
+        match (n.next().flatten(), n.next().flatten()) {
+            (Some(dev), Some(ino)) => Ok((dev, ino)),
+            _ => Err(io::Error::from(io::ErrorKind::NotFound)),
+        }
+    }
+
+    /// Process `pid` runs the file whose identity is `id`, in the mount,
+    /// PID and cgroup namespaces numbered `ns`.
+    fn runs(proc_root: &Path, pid: u32, id: (u64, u64), ns: [u64; 3]) {
+        let dir = proc_root.join(pid.to_string());
+        fs::create_dir_all(dir.join("ns")).unwrap();
+        fs::write(dir.join("exe.id"), format!("{} {}", id.0, id.1)).unwrap();
+        for (kind, n) in ["mnt", "pid", "cgroup"].iter().zip(ns) {
+            symlink(format!("{kind}:[{n}]"), dir.join("ns").join(kind)).unwrap();
+        }
+    }
+
+    /// The host's namespaces (PID 1's).
+    const HOST_NS: [u64; 3] = [4026531841, 4026531836, 4026531835];
+
+    /// The guard of a fixture host whose binaries are under `host`.
+    fn host_guard(
+        proc_root: &Path,
+        host: &Path,
+        owned: Box<dyn Fn(&Path) -> Option<bool> + Send + Sync>,
+    ) -> SystemProtectedProcs {
+        use std::os::unix::fs::MetadataExt;
+        let owner = fs::metadata(host).unwrap().uid();
+        guard(proc_root, 10, ExemptPids::with_agent(10)).with_host(
+            host,
+            owner,
+            owned,
+            exe_id_fixture,
+        )
+    }
+
     /// Lot M19 (the one comma rule): a dirty boot had the agent net-cut
     /// the host's journald. journald, udevd and a package manager running as
     /// root in their units are spared — the process alone, never pushing
     /// the ladder to ISOLATE; the same binaries elsewhere, as another user,
-    /// deleted, or another binary in their units, are not.
+    /// deleted, or another binary in their units, are not. The review of
+    /// #678 (P1-1, P2-1): only the host's own binary — the very file at
+    /// that path on the host (`(dev, ino)`), root's, written by no one else
+    /// and not disowned by the package database — and, for a package
+    /// manager, which has no unit, only in the host's mount, PID and cgroup
+    /// namespaces: a container's root with its own `/usr/bin/apt`, a copy
+    /// shown at the same path, or a binary another user may write is not.
     #[test]
     fn the_host_s_system_daemons_are_never_contained_or_killed() {
         use ProtectedReason::{Journald, PackageManager, Udevd};
         const JOURNALD: &str = "/usr/lib/systemd/systemd-journald";
         const SESSION: &str = "/user.slice/user-1000.slice/session-3.scope";
         let tmp = TempDir::new().unwrap();
+        let host = host_files(
+            tmp.path(),
+            &[
+                JOURNALD,
+                "/lib/systemd/systemd-journald",
+                "/usr/bin/udevadm",
+                "/usr/lib/systemd/systemd-udevd",
+                "/usr/bin/dpkg",
+                "/usr/bin/rpm",
+                "/usr/bin/apt-get",
+                "/usr/bin/apt",
+                "/usr/bin/pacman",
+            ],
+        );
+        // a binary another user may write, and one the database disowns
+        let zypper = host_files(tmp.path(), &["/usr/bin/zypper"]).join("usr/bin/zypper");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&zypper, fs::Permissions::from_mode(0o775)).unwrap();
+        }
+        // a container's own tree, and a copy of dpkg
+        let container = tmp.path().join("container/usr/bin/apt");
+        fs::create_dir_all(container.parent().unwrap()).unwrap();
+        fs::write(&container, b"payload").unwrap();
+        let copy = tmp.path().join("copy-of-dpkg");
+        fs::copy(host.join("usr/bin/dpkg"), &copy).unwrap();
+        let id = |p: &str| file_id(&host.join(p.trim_start_matches('/')));
         // a host whose PID 1 is systemd
         link_exe(tmp.path(), 1, "/usr/lib/systemd/systemd");
         proc_identity(tmp.path(), 1, 0, "/init.scope");
+        runs(tmp.path(), 1, (0, 1), HOST_NS);
         let cases: &[(u32, &str, u32, &str, Option<ProtectedReason>)] = &[
             (
                 354,
@@ -1143,15 +1338,58 @@ mod tests {
                 "/user.slice/user-1000.slice/user@1000.service/app.slice/systemd-journald.service",
                 None,
             ),
+            // the review of #678: a container's root running its own apt
+            (700, "/usr/bin/apt", 0, "/system.slice/docker-1a2b.scope", None),
+            // a container sharing the host's /usr (the same file), in its
+            // own mount namespace
+            (
+                701,
+                "/usr/bin/apt",
+                0,
+                "/kubepods.slice/kubepods-pod1.slice/cri-containerd-3c4d.scope",
+                None,
+            ),
+            // a copy shown at dpkg's path (a bind mount, the host's
+            // namespaces)
+            (702, "/usr/bin/dpkg", 0, SESSION, None),
+            // the host's dpkg in a PID namespace of its own
+            (703, "/usr/bin/dpkg", 0, SESSION, None),
+            // a binary another user may write, one the package database
+            // disowns
+            (704, "/usr/bin/zypper", 0, SESSION, None),
+            (705, "/usr/bin/pacman", 0, SESSION, None),
+            // journald's path, another file (a private mount over it)
+            (
+                706,
+                JOURNALD,
+                0,
+                "/system.slice/systemd-journald.service",
+                None,
+            ),
         ];
         for &(pid, exe, uid, cgroup, _) in cases {
             link_exe(tmp.path(), pid, exe);
             proc_identity(tmp.path(), pid, uid, cgroup);
+            let path = exe.trim_end_matches(" (deleted)");
+            let (file, ns) = match pid {
+                700 => (file_id(&container), [1, 2, 3]),
+                701 => (id("/usr/bin/apt"), [1, HOST_NS[1], HOST_NS[2]]),
+                702 | 706 => (file_id(&copy), HOST_NS),
+                703 => (id(path), [HOST_NS[0], 2, HOST_NS[2]]),
+                704 => (file_id(&zypper), HOST_NS),
+                605 => ((0, 605), HOST_NS),
+                _ => (id(path), HOST_NS),
+            };
+            runs(tmp.path(), pid, file, ns);
         }
-        let g = guard(tmp.path(), 10, ExemptPids::with_agent(10));
-        for &(pid, exe, uid, cgroup, want) in cases {
+        let g = host_guard(
+            tmp.path(),
+            &host,
+            Box::new(|p| (p == Path::new("/usr/bin/pacman")).then_some(false)),
+        );
+        for &(pid, exe, _, cgroup, want) in cases {
             let got = g.protected_reason(pid);
-            assert_eq!(got, want, "case {pid}: {exe} uid {uid} in {cgroup}");
+            assert_eq!(got, want, "case {pid}: {exe} in {cgroup}");
             if let Some(reason) = got {
                 assert!(
                     !reason.escalates(),
@@ -1163,13 +1401,18 @@ mod tests {
                 );
             }
         }
+        // a fixture host with no binaries of its own: nothing is spared
+        let bare = guard(tmp.path(), 10, ExemptPids::with_agent(10));
+        assert_eq!(bare.protected_reason(354), None);
+        assert_eq!(bare.protected_reason(500), None);
         // a host whose PID 1 is not systemd: the executable and uid 0 decide
         let other = TempDir::new().unwrap();
         link_exe(other.path(), 1, "/sbin/init");
         proc_identity(other.path(), 1, 0, "/");
         link_exe(other.path(), 354, JOURNALD);
         proc_identity(other.path(), 354, 0, "/");
-        let g = guard(other.path(), 10, ExemptPids::with_agent(10));
+        runs(other.path(), 354, id(JOURNALD), HOST_NS);
+        let g = host_guard(other.path(), &host, Box::new(|_| None));
         assert_eq!(g.protected_reason(354), Some(Journald));
         // the agent's stack, init and the SSH service still escalate
         for reason in [
@@ -1182,47 +1425,30 @@ mod tests {
         }
     }
 
-    /// Lot M19: without `CAP_SYS_PTRACE` journald's and udevd's executables
-    /// cannot be read; root in their units is the anchor left (as the SSH
-    /// service's). A package manager has no unit of its own: not spared.
+    /// Lot M19, the review of #678 (P2-1, P3-5): without `CAP_SYS_PTRACE`
+    /// the kernel refuses journald's and udevd's `exe` link, and their
+    /// image's `(dev, ino)` with it. The unit alone is no anchor (a udev
+    /// `RUN+=` program runs as root in udevd's subtree): not spared, as a
+    /// package manager is not (the boot declares the missing capability).
     #[test]
-    fn an_unreadable_system_daemon_is_spared_on_its_uid_0_unit_only() {
+    fn an_unreadable_system_daemon_is_not_spared_on_its_unit_alone() {
         let tmp = TempDir::new().unwrap();
         link_exe(tmp.path(), 1, "/usr/lib/systemd/systemd");
         proc_identity(tmp.path(), 1, 0, "/init.scope");
-        let cases: &[(u32, u32, &str, Option<ProtectedReason>)] = &[
-            (
-                354,
-                0,
-                "/system.slice/systemd-journald.service",
-                Some(ProtectedReason::Journald),
-            ),
-            (
-                400,
-                0,
-                "/system.slice/systemd-udevd.service",
-                Some(ProtectedReason::Udevd),
-            ),
-            (
-                401,
-                0,
-                "/system.slice/systemd-udevd.service/udev",
-                Some(ProtectedReason::Udevd),
-            ),
-            (601, 1000, "/system.slice/systemd-journald.service", None),
-            (500, 0, "/user.slice/user-1000.slice/session-3.scope", None),
+        let cases: &[(u32, u32, &str)] = &[
+            (354, 0, "/system.slice/systemd-journald.service"),
+            (400, 0, "/system.slice/systemd-udevd.service"),
+            (401, 0, "/system.slice/systemd-udevd.service/udev"),
+            (601, 1000, "/system.slice/systemd-journald.service"),
+            (500, 0, "/user.slice/user-1000.slice/session-3.scope"),
         ];
-        for &(pid, uid, cgroup, _) in cases {
+        for &(pid, uid, cgroup) in cases {
             link_exe(tmp.path(), pid, DENIED);
             proc_identity(tmp.path(), pid, uid, cgroup);
         }
         let g = guard(tmp.path(), 10, ExemptPids::with_agent(10)).with_read_link(read_link_denying);
-        for &(pid, uid, cgroup, want) in cases {
-            assert_eq!(
-                g.protected_reason(pid),
-                want,
-                "case {pid}: uid {uid} in {cgroup}"
-            );
+        for &(pid, _, cgroup) in cases {
+            assert_eq!(g.protected_reason(pid), None, "case {pid} in {cgroup}");
         }
     }
 

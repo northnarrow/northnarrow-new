@@ -941,6 +941,38 @@ fn neutralize_all_offenders_protected_isolates_without_killing() {
     );
 }
 
+// ── Lot M19 (the review of #678, P1-1): an episode opened by a process
+//    that is spared without escalating (a package manager, journald, an
+//    administrator's SSH session) keeps its NEUTRALIZE for the next
+//    offender — on the first version, opening the episode as `dpkg` left a
+//    later ordinary offender with a soft block only, never killed and the
+//    host never isolated ──
+#[test]
+fn a_spared_daemon_does_not_use_up_the_episode_s_neutralize() {
+    let win = Duration::from_secs(30);
+    let mut prot = HashMap::new();
+    prot.insert(354, ProtectedReason::PackageManager);
+    let (l, rec, reasons) = ladder_protected(NeutralizeOutcome::Contained, win, prot);
+    let t0 = Instant::now();
+    l.engage(&entry(Some(354), Some(TriggerType::AntiTamperDenial)), t0);
+    l.tick(t0 + win + Duration::from_secs(1));
+    // no NEUTRALIZE again for the daemon alone, window after window
+    l.tick(t0 + 2 * win + Duration::from_secs(2));
+    l.tick(t0 + 3 * win + Duration::from_secs(3));
+    let neutralizes = |r: &[(String, String)]| r.iter().filter(|(to, _)| to == "NEUTRALIZE").count();
+    assert_eq!(neutralizes(&reasons.lock()), 1, "{:?}", reasons.lock());
+    assert_eq!(l.current_stage(), Some(CombatStage::Investigate));
+    // an ordinary process acts next: the full ladder for it
+    let t1 = t0 + 3 * win + Duration::from_secs(4);
+    l.engage(&entry(Some(5000), Some(TriggerType::AntiTamperDenial)), t1);
+    l.tick(t1 + win + Duration::from_secs(1));
+    let log = rec.log();
+    assert!(log.iter().any(|e| e == "neutralize:[5000]"), "{log:?}");
+    assert_eq!(l.current_stage(), Some(CombatStage::Neutralize));
+    assert!(!log.iter().any(|e| e == "isolate"), "contained, no ISOLATE: {log:?}");
+    assert_eq!(neutralizes(&reasons.lock()), 2, "{:?}", reasons.lock());
+}
+
 // ── Lot M19 (the one comma rule): a system daemon the host depends on
 //    (journald, udevd, a package manager) or an administrator's SSH session
 //    is spared the soft egress block and the kill, and NEVER pushes the
@@ -962,7 +994,9 @@ fn a_system_daemon_offender_is_never_contained_and_never_isolates() {
         let t0 = Instant::now();
         l.engage(&entry(Some(354), Some(TriggerType::AntiTamperDenial)), t0);
         l.tick(t0 + win + Duration::from_secs(1));
-        assert_eq!(l.current_stage(), Some(CombatStage::Neutralize), "{daemon}");
+        // the review of #678 (P1-1): sparing only the daemon is not the
+        // episode's NEUTRALIZE — it goes back to INVESTIGATE
+        assert_eq!(l.current_stage(), Some(CombatStage::Investigate), "{daemon}");
         let log = rec.log();
         assert!(
             !log.iter()
