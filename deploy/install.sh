@@ -848,6 +848,9 @@ EOT
     # Lab PR 220: next to the old one, then rename(2) over it — the agent
     # reads the old manifest or the new one, never half of it.
     install -m 0644 -o root -g root "$tmp" "$manifest.nn-new"
+    # the merge of #678 (lot M19's rule): on disk before the rename, and
+    # before the pending manifest it voids goes
+    fsync_paths "$manifest.nn-new"
     mv -fT "$manifest.nn-new" "$manifest"
     rm -f "$tmp"
     # lot 2.4d: a package's pending manifest binds to the manifest it
@@ -3745,8 +3748,13 @@ pkg_pending_manifest() {   # [adopt]
     sup=$(sha256sum < "$manifest" 2>/dev/null) && sup=${sup%% *}
     text=$(printf '{\n  "version": "%s",\n  "installed_at": "%s",\n  "provenance": "%s",\n  "bin_dir": "%s",\n  "supersedes": "%s",\n  "files": {%s\n  }\n}' \
              "$ver" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$prov" "$BIN_DIR" "$sup" "$files")
+    # the merge of #678 (lot M19's rule): its data on disk before the rename
+    # that publishes it, the directory after — the switch's renames (or the
+    # unpack's) that follow are never durable while this file is not (on
+    # XFS the name came back empty). The adopted copy: the agent syncs it.
     if ! { [[ $sup =~ ^[0-9a-f]{64}$ ]] && printf '%s\n' "$text" > "$out.nn-new" && chmod 0644 "$out.nn-new" \
-           && { [[ ${1:-} == adopt ]] || mv -fT -- "$out.nn-new" "$out"; }; }; then
+           && { [[ ${1:-} == adopt ]] \
+                || { fsync_paths "$out.nn-new" && mv -fT -- "$out.nn-new" "$out" && fsync_paths "$ETC_DIR"; }; }; }; then
         rm -f -- "$out.nn-new"
         echo "$NN_SELF: WARNING: $out could not be written: a boot before the upgrade completes refuses the new binaries" >&2
         return 0

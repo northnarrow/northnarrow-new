@@ -430,6 +430,12 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   files (`.nn-prev`, `.nn-keep`) and a transaction that never ended, once
   no pin root of ours is left; the configure step needs no window in a
   chroot (image builds) and asks for it beside an agent that is starting.
+- Lot 2.4d (the merge of #678, lot M19): the pending install manifest the
+  hook or `install.sh --upgrade` writes is on disk before its rename and
+  before the switch (or the unpack) it vouches for, and the rewritten
+  install manifest before the pending one goes — lot M19's rule for the
+  switch's files: a power loss no longer brings the new binaries back with
+  their pending manifest empty.
 - Lot M18 (lane M): **flakes and lab hangs, root-caused.**
   - A privileged test's wait on a child is bounded: the lab-vm job on
     Ubuntu 22.04 waited 3 h on a `cat` — most likely moved into its kill

@@ -779,7 +779,10 @@ the value holds.
   manifest, starts the agent protected: its `agent_boot` entry says
   `binary_integrity: verified-pending`, and its journal names the step to
   run with the key. Before, that boot refused the new agent until the
-  step ran. An upgrade from a release older than this one wrote none:
+  step ran. The file is synced to disk before its rename and before the
+  binaries' switch, as the switch's own files are (§20); the rewritten
+  manifest is synced before the pending one goes. An upgrade from a
+  release older than this one wrote none:
   its first interrupted upgrade still boots without an agent.
   The pending manifest is protected like the manifest it supersedes
   (both `/etc` lists). While the previous agent runs on through a

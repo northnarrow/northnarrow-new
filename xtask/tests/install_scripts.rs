@@ -10262,8 +10262,9 @@ fn pkg_run(dir: &Path, prelude: &str, cmd: &str) -> (i32, String, String) {
          nn_unit_has_procs() {{ return 1; }}\nread_own_prog_ids() {{ echo 17; }}\n\
          purge_pin_root() {{ c purge_pin_root; }}\nwait_own_programs_unloaded() {{ c wait_unloaded; }}\n\
          txn_on_exit() {{ c txn_on_exit \"$TXN_PHASE\"; }}\n\
-         {}\n{}\nhandover_move_root() {{ c handover_move_root; }}\nhandover_drop_leftover() {{ c drop_leftover; }}\n\
+         {}\n{}\n{}\nhandover_move_root() {{ c handover_move_root; }}\nhandover_drop_leftover() {{ c drop_leftover; }}\n\
          HANDOVER_STATE=$T/handover.state\n{prelude}\n{cmd}\n",
+        block("deploy/install.sh", "fsync_paths"),
         block("deploy/install.sh", "upgrade_handover"),
         block("deploy/install.sh", "package_handover"),
     );
@@ -12484,4 +12485,93 @@ fn every_agent_start_of_the_installer_follows_a_durable_sync() {
         .expect("the rollback restarts the units");
     let synced = rollback.find("durable_sync").expect("the rollback syncs");
     assert!(synced < restart, "the rollback syncs before its restart");
+}
+
+/// Named test (the merge of #678 into #677): lot M19 fsyncs each file the
+/// upgrade's switch renames before its rename (on XFS a rename is
+/// journaled before the data written just before it, and a power loss
+/// brings the new name back empty). Lot 2.4d's pending manifest, written
+/// just before that switch (and before a package's unpack), was renamed
+/// with no fsync: the new binaries could come back in place and the
+/// pending manifest that vouches for them empty. Its data is on disk
+/// before its rename, its directory after (a failed fsync said, never
+/// fatal, as M19's); the install manifest that voids it too, before the
+/// pending one goes.
+#[test]
+fn the_pending_manifest_is_on_disk_before_the_binaries_it_vouches_for() {
+    let dir = pkg_case("pending-fsync");
+    let etc = dir.join("etc");
+    fs::create_dir_all(&etc).unwrap();
+    fs::write(etc.join("install-manifest.json"), "{\"version\":\"0.1\"}\n").unwrap();
+    let pending = etc.join("install-manifest.pending.json");
+    // `sync` through fsync_paths' bound, each call with the pending
+    // manifest's state at that moment (in place, or not yet)
+    let stubs = |sync_rc: u8| {
+        format!(
+            "ETC_DIR=$T/etc\nNN_PKG_PENDING='{}'\ntimeout() {{ shift; \"$@\"; }}\n\
+             sync() {{ c \"sync $* final=$([ -s \"$ETC_DIR/install-manifest.pending.json\" ] && echo y || echo n)\"; return {sync_rc}; }}",
+            pkg_pending_value()
+        )
+    };
+    let (rc, out, err) = pkg_run(&dir, &stubs(0), "pkg_pending_manifest; echo rc=$?");
+    assert!(
+        rc == 0 && out.contains("recorded as pending") && out.contains("rc=0"),
+        "{out}{err}"
+    );
+    assert!(
+        fs::metadata(&pending).map(|m| m.len() > 0).unwrap_or(false),
+        "{out}{err}"
+    );
+    let calls = fs::read_to_string(dir.join("calls")).unwrap_or_default();
+    let t = dir.to_string_lossy();
+    let data = calls.find(&format!(
+        "sync -- {t}/etc/install-manifest.pending.json.nn-new final=n\n"
+    ));
+    let entry = calls.find(&format!("sync -- {t}/etc final=y\n"));
+    assert!(
+        matches!((data, entry), (Some(a), Some(b)) if a < b),
+        "the data before the rename, the directory after: {calls}"
+    );
+    // a failed fsync is said; the pending manifest is still written
+    fs::remove_file(dir.join("calls")).unwrap();
+    let (rc, out, err) = pkg_run(&dir, &stubs(1), "pkg_pending_manifest; echo rc=$?");
+    assert!(rc == 0 && out.contains("recorded as pending"), "{out}{err}");
+    assert!(err.contains("WARNING — fsync of"), "{err}");
+    assert!(fs::metadata(&pending).map(|m| m.len() > 0).unwrap_or(false));
+    // the adopted copy: the running agent syncs its own (install_manifest.rs)
+    fs::remove_file(dir.join("calls")).unwrap();
+    let (rc, out, err) = pkg_run(&dir, &stubs(0), "pkg_pending_manifest adopt; echo rc=$?");
+    assert!(rc == 0 && out.contains("rc=0"), "{out}{err}");
+    let calls = fs::read_to_string(dir.join("calls")).unwrap_or_default();
+    assert!(!calls.contains("sync -- "), "{calls}");
+
+    // the install manifest's rewrite: on disk before its rename, which
+    // precedes the pending manifest's removal
+    let install = read("deploy/install.sh");
+    let wim = &install[install.find("write_install_manifest() {").unwrap()..];
+    let wim = &wim[..wim.find("install manifest written to").unwrap()];
+    let at = |w: &str| wim.find(w).unwrap_or_else(|| panic!("no `{w}`: {wim}"));
+    assert!(
+        at("fsync_paths \"$manifest.nn-new\"") < at("mv -fT \"$manifest.nn-new\" \"$manifest\"")
+    );
+    assert!(
+        at("mv -fT \"$manifest.nn-new\" \"$manifest\"")
+            < at("rm -f -- \"$ETC_DIR/install-manifest.pending.json\"")
+    );
+    // fsync_paths is defined before any top-level call of either
+    let defined = install
+        .find("# >>> fsync_paths")
+        .expect("fsync_paths block");
+    assert!(
+        defined
+            < install
+                .find("\nwrite_install_manifest\n")
+                .expect("the rewrite's call")
+    );
+    assert!(
+        defined
+            < install
+                .find("# >>> package_handover")
+                .expect("package_handover block")
+    );
 }
