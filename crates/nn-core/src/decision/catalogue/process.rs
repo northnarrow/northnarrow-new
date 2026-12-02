@@ -376,7 +376,8 @@ pub(super) const DOCS: &[RuleDoc] = &[
                    when run by root but exited before its environment could be read (lot \
                    340: a module already loaded or built in; Medium from lot 340 to lot M18, \
                    which made it Low: whether the read came in time is a race, not a fact \
-                   about the exec — the record says its environment was not verified), Low \
+                   about the exec — the signed record says its environment was not \
+                   verified: `unverified: environment`), Low \
                    too when run by a process \
                    that cannot load a module (lot 369: no uid 0 among its ids and no \
                    `CAP_SYS_MODULE` in its permitted, effective or ambient set in PID 1's user \

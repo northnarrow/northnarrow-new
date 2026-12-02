@@ -47,7 +47,8 @@ pub trait BoundedCommand {
     /// [`Command::output`] within [`CHILD_WAIT`].
     fn output_bounded(&mut self) -> std::io::Result<Output>;
     /// [`Command::output`] within `limit`: stdin `/dev/null`, stdout and
-    /// stderr captured — whatever the command set for them.
+    /// stderr captured — whatever the command set for them; the captured
+    /// stderr is also written to the test's own stderr.
     fn output_within(&mut self, limit: Duration) -> std::io::Result<Output>;
 }
 
@@ -65,11 +66,23 @@ impl BoundedCommand for Command {
     }
 
     fn output_within(&mut self, limit: Duration) -> std::io::Result<Output> {
-        self.stdin(Stdio::null())
+        let out = self
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?
-            .wait_with_output_within(limit)
+            .wait_with_output_within(limit)?;
+        // The review of #676 (F4): what the child said on stderr is the
+        // test's too — a command that inherited it (`nn-admin`'s refusal
+        // reason) would otherwise lose it to the pipe; the test's output
+        // shows it when the test fails.
+        if !out.stderr.is_empty() {
+            eprintln!(
+                "[child stderr] {}",
+                String::from_utf8_lossy(&out.stderr).trim_end()
+            );
+        }
+        Ok(out)
     }
 }
 

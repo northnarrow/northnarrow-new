@@ -56,7 +56,7 @@
 //! | a `kmod` command other than `help`, `list`, `static-nodes`, the version | kill |
 //! | not the system's tool: its path outside `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin` or another name, its device and inode not those of the file `/usr/bin/kmod` resolves to (as the exec pump stats it), `/usr/bin/kmod` and `/bin/kmod` two different files, a filesystem of another mount namespace | kill |
 //! | `MODPROBE_OPTIONS`, `LD_PRELOAD`, `LD_AUDIT` or `LD_LIBRARY_PATH` in its environment (read, it is evidence: killed even if the process has since exited); a running process whose environment the exec pump could not read at the exec; an environment over 1 MiB; an unknown start | kill |
-//! | a process that had exited before the exec pump could read its environment (no process with its pid, its pid another's, a zombie, its memory gone), the rest of it recorded — not a leader that exited while another thread runs on: that thread's environment is read and judged, refused when not read whole or when no thread is seen while the kernel counts more than one | record, its environment not verified |
+//! | a process that had exited before the exec pump could read its environment (no process with its pid, its pid another's, a zombie, its memory gone), the rest of it recorded — not a leader that exited while another thread runs on: that thread's environment is read and judged, refused when not read whole or when no thread is seen while the kernel counts more than one | record, its environment not verified (the signed record's `unverified: environment`, lot M18) |
 //! | an argv the kernel did not read whole | kill |
 //! | in an initramfs build (lot 287: the packaged `update-initramfs`, `mkinitramfs` or `dracut`, run and still running as root, which the exec pump found from the exec's parent up at the exec), a root exec — the environment not refused — of a `#!` script of a system tree outside the tools' places (the hook `kmod`) or of the system's `modprobe` asked to load nothing (`--show-depends`, `--dry-run`, whatever else: `-S`, an argv cut after the flag) | record |
 //! | lot 347: forked by the installed `containerd` or `dockerd` (the kernel's fork record, the image's identity), root, the system's tool, a container runtime's modules by name ([`RUNTIME_MODULES`], [`RUNTIME_MODULE_FAMILIES`]) and no parameter, its environment clean, exited, or refused only for containerd's `opt` plugin's `LD_LIBRARY_PATH` | record, Low |
@@ -479,8 +479,10 @@ fn is_module_tool_image(exe: &str) -> bool {
 /// dummy`, its environment clean, recorded Medium once — it exited before
 /// the exec pump read it): the severity no longer depends on whether that
 /// read came in time. A root exec whose process had gone is Low, as the same
-/// exec read clean: "gone" is unverifiable, said so in the record
-/// ([`EXITED_NOTE`]), never a higher severity than the facts the pump did
+/// exec read clean: "gone" is unverifiable, said so in the signed record
+/// (its `unverified` field, [`kmod_exec_facts::unverified`]: the review of
+/// #676) and in the reasoning ([`EXITED_NOTE`]), never a higher severity
+/// than the facts the pump did
 /// check. A variable that WAS read stays a kill; a non-root exec, High
 /// unless it cannot load a module.
 pub fn plain_root_record_severity(
@@ -2577,7 +2579,7 @@ mod tests {
                 "kmod: the version printed",
             ),
         ] {
-            // lot 340: a non-root exec (a root one is Medium)
+            // lot 340: a non-root exec (a root one is Low since lot M18)
             // (no record text in the messages: it names the exec's user)
             let v = r
                 .evaluate(&read_as(as_uid(e, 1000), exited()))

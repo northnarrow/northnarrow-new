@@ -760,14 +760,20 @@ sudo -E env "PATH=$PATH" \
 
 No wait of these suites on a child process is unbounded (lot M18): they
 go through `agent/tests/common/child_wait.rs` (`status_bounded`,
-`output_bounded`, `wait_bounded`, or the `*_within(limit)` forms; 5 min by
-default). A child still running at the bound — frozen in a kill cgroup,
-stopped, a daemon that never exits — is killed, and the test fails with
-its state, kernel wait channel, cgroup and whether that cgroup is frozen,
-instead of holding the run until the CI step's timeout.
-`xtask/tests/bounded_test_waits.rs` refuses a bare `Command::status`/
-`output` or `Child::wait`/`wait_with_output` in the privileged test files
-and their helpers.
+`output_bounded`, `wait_bounded`, `waitpid_bounded` for a child forked by
+hand, or the `*_within(limit)` forms; 5 min by default, 30 min at most).
+A child still running at the bound — frozen in a kill cgroup, stopped, a
+daemon that never exits — is killed, and the test fails with its state,
+kernel wait channel, cgroup and whether that cgroup is frozen, instead of
+holding the run until the CI step's timeout.
+`xtask/tests/bounded_test_waits.rs` refuses, in every file this step runs
+(a `test-privileged` cfg in any form, the agent tests' helpers, any file
+with an `#[ignore]` test), a bare `Command::status`/`output` or
+`Child::wait`/`wait_with_output`, a `waitpid`/`wait4`/`waitid` without
+`WNOHANG`, `libc::wait`, an alias of those types or waits, and a literal
+bound over 30 min. The source trees' `#[ignore]` unit tests (nn-linux,
+nn-core, nn-export, one agent test) keep 74 unbounded waits, counted per
+file: the count may only go down.
 
 Flags:
 - `--features test-privileged,debug-trigger` — BOTH, same as the build

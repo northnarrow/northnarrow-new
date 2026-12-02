@@ -15998,8 +15998,9 @@ no level changed.
   `F_SETLEASE` fail with `EAGAIN` until it exits). It runs alone now
   (`fuse_testing::alone()`); the gates then passed.
 - Lot M18 (lane M, flakes and lab hangs root-caused; no level change; one
-  product change, R011's severity). The lab-vm hang on Ubuntu 22.04 (3 h):
-  the canary test's failpoint stopped the agent after the trip's response
+  product change, R011's severity). The lab-vm hang on Ubuntu 22.04 (3 h),
+  its most likely cause read from the code (not caught in the lab): the
+  canary test's failpoint stopped the agent after the trip's response
   had moved the reader into its kill cgroup and frozen it, before the kill,
   which only the next start finishes; the test waited for the reader
   before the restart, and now waits after it. Every wait of the privileged

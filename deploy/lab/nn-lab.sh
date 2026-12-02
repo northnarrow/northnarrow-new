@@ -700,10 +700,12 @@ vcargo() {
 # facts and they are judged here:
 #   0  ready: provisioned on an earlier boot, bpf among the active LSMs,
 #      and the lockdown mode of a lockdown guest;
-#   1  not yet: no answer, or no marker (cloud-init still provisioning);
+#   1  not yet: no answer;
 #   3  still on the provisioning boot (cloud-init's reboot to come);
 #   4  rebooted, but bpf is not among the active LSMs;
-#   5  rebooted, but not in lockdown mode $LOCKDOWN.
+#   5  rebooted, but not in lockdown mode $LOCKDOWN;
+#   6  it answers, but no marker yet (cloud-init still provisioning; lot
+#      M18, below).
 # A marker without a boot id comes from a template before lab PR 274
 # (`touch`): runcmd runs once per instance, so that guest rebooted long ago.
 LAB_MARKER=/var/lib/nn-lab-provisioned
