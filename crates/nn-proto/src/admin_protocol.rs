@@ -2789,13 +2789,14 @@ mod tests {
         #[cfg(feature = "debug-trigger")]
         {
             // lot 2.3b: after the window's three appended variants; lot
-            // 2.4b: and after the successors' request (65) — the debug
+            // 2.4b: and after the successors' request (65); lot 2.4d: and
+            // after the pending manifest's request (66) — the debug
             // variants stay LAST, so the production ones never move
             assert_eq!(
                 first(&AdminMessage::DebugForcePosture(DebugForcePosture::Combat)),
-                66
+                67
             );
-            assert_eq!(first(&AdminMessage::DebugForcePostureAck), 67);
+            assert_eq!(first(&AdminMessage::DebugForcePostureAck), 68);
         }
     }
 
