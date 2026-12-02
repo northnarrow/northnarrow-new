@@ -50,6 +50,18 @@ pub fn ready() -> Result<()> {
     Ok(())
 }
 
+/// Lot M19: the unit's status line (`STATUS=`, the `Status:` line of
+/// `systemctl status northnarrow-agent`) — what a degraded start must say
+/// where an operator looks first. A newline in `text` would end the field:
+/// it becomes a space. Off systemd (no `NOTIFY_SOCKET`) a no-op, as
+/// [`ready`].
+pub fn status(text: &str) -> Result<()> {
+    let line = format!("STATUS={}\n", text.replace(['\n', '\r'], " "));
+    antitamper_bpf::sd_notify::notify(line.as_bytes())
+        .map(|_| ())
+        .context("sending STATUS= to NOTIFY_SOCKET")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,5 +112,36 @@ mod tests {
         sent.expect("READY=1 sent");
         assert_eq!(got.expect("a datagram"), b"READY=1\n");
         assert!(refused.is_err(), "nobody listens any more");
+    }
+
+    /// Lot M19 (named): the degraded start's status line reaches systemd,
+    /// one line whatever the text holds; off systemd it is a no-op.
+    #[test]
+    fn a_status_line_reaches_systemd_as_one_line() {
+        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: as above (ENV held).
+        unsafe { std::env::remove_var("NOTIFY_SOCKET") };
+        status("off systemd").expect("a no-op without NOTIFY_SOCKET");
+        let name = format!("nn-agent-status-{}", std::process::id());
+        let addr = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+        let listener = UnixDatagram::bind_addr(&addr).unwrap();
+        listener
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        // SAFETY: as above (ENV held).
+        unsafe { std::env::set_var("NOTIFY_SOCKET", format!("@{name}")) };
+        let sent = status("DEGRADED: no admin socket\nREADY=1");
+        let mut buf = [0u8; 128];
+        let got = listener.recv(&mut buf).map(|n| buf[..n].to_vec());
+        listener.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(listener);
+        // SAFETY: as above (ENV held).
+        unsafe { std::env::remove_var("NOTIFY_SOCKET") };
+        sent.expect("STATUS= sent");
+        assert_eq!(
+            got.expect("a datagram"),
+            b"STATUS=DEGRADED: no admin socket READY=1\n",
+            "a newline in the text must not start a second field"
+        );
     }
 }

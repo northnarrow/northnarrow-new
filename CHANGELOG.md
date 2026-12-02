@@ -53,6 +53,65 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   "Feedback report" issue template.
 
 #### Changed
+- Lot M19 (the one comma rule): **the system daemons the host depends on are
+  never killed or contained.** Besides PID 1, the agent, its watchdog and
+  the SSH service, no response — a rule's verdict or the COMBAT ladder —
+  kills, soft-egress-blocks, throttles or quarantines `systemd-journald`
+  (its units, the namespace instances included), `systemd-udevd` (its unit)
+  or a package manager proper while it runs (`dpkg`, `apt-get`, `rpm`, …
+  as root), recognised by the kernel-resolved executable, uid 0 and the
+  system manager's unit. Unlike the SSH service they never push the ladder
+  to ISOLATE: what they attempt is still refused by the kernel's hooks and
+  signed, and that is the whole response to them. Found after a dirty boot
+  in the lab, where the agent cut the host journal's network; the trigger
+  did not recur in 14 power-offs of a guest since (`KNOWN_LIMITATIONS.md`).
+  `COMBAT_RECOVERY.md` §3.6 lists them (ratchet
+  `the_never_contained_system_daemons_are_the_documented_ones`); tests
+  `the_host_s_system_daemons_are_never_contained_or_killed`,
+  `a_system_daemon_offender_is_never_contained_and_never_isolates`.
+  After the review: only the **host's own** binary is spared — the very
+  file at that path on the host (its `(dev, ino)`: root's, written by no
+  one else, not disowned by the package database) — and a package manager,
+  which has no unit, only in PID 1's mount, PID and cgroup namespaces: a
+  container's root running its own `/usr/bin/apt`, a copy shown at the path
+  in a mount namespace of its own or a binary another user may write is
+  not. A NEUTRALIZE that spared only
+  such processes no longer uses up the episode: it goes back to INVESTIGATE
+  and the next offender gets the full ladder (test
+  `a_spared_daemon_does_not_use_up_the_episode_s_neutralize`). Without
+  `CAP_SYS_PTRACE` (no readable image) none is spared on its unit alone.
+- Lot M19: **only the SSH service's listener is spared, never a session.**
+  The listener — the daemon that keeps the host reachable — is now
+  identified by the host's own sshd image (its `(dev, ino)`), the host's
+  namespaces and the MainPID systemd records for `ssh.service` or
+  `sshd.service` (on a host without systemd: the daemon init adopted), never
+  by its path or `comm` alone. Any other root sshd in the unit (a
+  connection before authentication) and a socket-activated `sshd@…`
+  instance (one connection) are no longer spared. A session's processes —
+  its `sshd`/`sshd-session`, its shell, what it runs, its `ssh -N` tunnels
+  — get the full ladder, an administrator's included: a session cannot be
+  told from an intruder's. The way back in for an operator whose session
+  is contained is the console and break-glass (`COMBAT_RECOVERY.md`
+  §3.6). Tests `the_ssh_listener_is_the_main_pid_of_the_ssh_unit`,
+  `an_ssh_session_s_shell_is_not_spared`,
+  `an_ssh_tunnel_child_is_not_spared`, `a_copied_sshd_binary_is_not_spared`.
+- Lot M19: a system daemon the ladder spared no longer drives a NEUTRALIZE
+  on each of its outbound connects (50 connects by a spared `apt` gave 51
+  signed NEUTRALIZE rows): its connects and spawns drive no jump-ahead, and
+  the way back to INVESTIGATE is signed (tests
+  `a_spared_daemon_s_connects_drive_no_neutralize`,
+  `a_spared_daemon_s_child_gets_no_jump_ahead`,
+  `a_spared_daemon_s_pid_taken_by_another_process_drives_the_tick`).
+- Lot M19 (the lab VM gate of #678): an episode with no attributed
+  offender — a forced COMBAT, or a trigger whose event named no process —
+  reaches ISOLATE again. The INVESTIGATE deadline asked "any offender
+  outside the spared daemons", false on an empty set, so such an episode
+  stood at INVESTIGATE for good (the privileged e2e
+  `e2e_force_combat_then_unlock_via_cli`, `e2e_unlock_with_wrong_key`). The
+  rule holds only for a non-empty offender set that is all spared daemons;
+  in a COMBAT an operator forced, a spared daemon escalates as before the
+  lot (tests `an_episode_with_no_offender_still_escalates_to_isolate`,
+  `a_forced_combat_with_only_a_spared_daemon_still_isolates`).
 - Lot 2.4c: a package upgrade (`apt`, `dnf`, `rpm -U`, `dpkg -i`) hands the
   running agent's BPF-LSM set over to the package's agent when the running
   agent knows the handover: the agent runs on through the unpack, the
@@ -349,6 +408,40 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     that answers ssh while cloud-init still provisions is reported as such,
     with cloud-init's status and its output's last line (it read "did not
     become reachable").
+- Lot M19: **an install could end with no `admin.pub`, and the agent ran
+  with no admin socket — no unlock, no upgrade, no removal.** When a key
+  file was already at `/root/northnarrow-admin.key` (an earlier install's:
+  a package removal leaves `/root` alone) `install.sh` only warned and went
+  on; found in the lab on AlmaLinux 9, where the agent then could not be
+  removed short of a boot with its units masked. The old file is now left
+  untouched and not trusted, the new key goes to the first free
+  `<path>.<n>`, and an install that cannot make an `admin.pub` (`nn-admin
+  init` failing, an empty one) stops before starting anything. The agent
+  that still finds none says it in its unit's status line (`systemctl
+  status`: `DEGRADED: no admin socket …`) besides its ERROR line and signed
+  record; `COMBAT_RECOVERY.md` §1.2 gives the recovery. After the review:
+  an `admin.pub` with no key line the agent parses (a torn line, comments
+  only) is refused too; the key written beside a stale one is reported by
+  `nn-admin host-check` and the signed `admin_key_on_host` advisory, named
+  by the uninstall and removed by `--purge`; and an agent with no COMBAT
+  ruleset (no admin socket either) signs it and says it in the same status
+  line. Tests
+  `a_fresh_install_never_ends_without_an_admin_pub`,
+  `an_agent_without_its_admin_pub_says_it_in_its_status_line`.
+- Lot M19: **a power loss right after an install could bring back the files
+  the agent needs at start empty or missing.** `install.sh` synced nothing
+  (`admin.pub`, the configs, the units, the install manifest, the overlays'
+  signatures): it now syncs every filesystem before any unit starts, and
+  before a rollback restarts the previous version (ratchet
+  `every_agent_start_of_the_installer_follows_a_durable_sync`), and an
+  upgrade fsyncs each staged binary and unit before the rename that
+  publishes it (XFS journals the rename first; ratchet
+  `the_upgrade_switch_fsyncs_each_staged_file_before_its_rename`). `nn-admin
+  init` syncs the key and `admin.pub` and their directory; the agent syncs
+  the directory after it mints its signing key, publishes its public half
+  or creates the vault's master key (the name could be lost, not the
+  bytes), and writes the previous boot's id through the atomic writer
+  (synced: it was neither).
 - Lot 2.4b: **about twenty of the agent's BPF-LSM links were not pinned
   and dropped at every restart or crash.** The FIM observers and the
   file-open sensor's programs (ten), the exploit guard's three LSM

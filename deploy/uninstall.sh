@@ -1342,6 +1342,17 @@ BOOTSTRAP_KEY=/root/northnarrow-admin.key
 # it names every private admin key it leaves (host-check, which knows both,
 # is gone with nn-admin).
 LEGACY_KEY=$ETC_DIR/admin.key
+# Lot M19 (the review of #678, P2-2): a fresh install that found a stale key
+# at the bootstrap path wrote its new key beside it, at <path>.<n>: named and
+# purged as well.
+admin_private_keys() {
+    local k
+    for k in "$BOOTSTRAP_KEY" "$BOOTSTRAP_KEY".[0-9]* "$LEGACY_KEY"; do
+        [[ -f "$k" ]] || continue
+        [[ "$k" == "$BOOTSTRAP_KEY" || "$k" == "$LEGACY_KEY" || "${k#"$BOOTSTRAP_KEY".}" =~ ^[0-9]+$ ]] || continue
+        printf '%s\n' "$k"
+    done
+}
 kept_report() {
     echo ""
     echo "Kept (evidence + identity — remove with --purge if this host is being retired):"
@@ -1352,11 +1363,9 @@ kept_report() {
         echo "  $STATE_DIR  (FIM / canary / netflow / detections chain logs)"
     fi
     local k
-    for k in "$BOOTSTRAP_KEY" "$LEGACY_KEY"; do
-        if [[ -f "$k" ]]; then
-            echo "  $k  (admin PRIVATE key still on this host — move it offline)"
-        fi
-    done
+    while IFS= read -r k; do
+        echo "  $k  (admin PRIVATE key still on this host — move it offline)"
+    done < <(admin_private_keys)
     return 0
 }
 # <<< kept_report
@@ -1401,7 +1410,14 @@ if (( PURGE )); then
     # <<< export_parent
     # Its admin.pub line went with $ETC_DIR: the key opens nothing here any
     # more, and a reinstall bootstraps a new one at the same path.
-    [[ -f "$BOOTSTRAP_KEY" ]] && { log "PURGE: removing the bootstrap admin private key $BOOTSTRAP_KEY"; rm -f "$BOOTSTRAP_KEY"; }
+    # >>> purge_admin_keys (run by xtask/tests/install_scripts.rs)
+    # Lot M19 (the review of #678, P2-2): and a key an install wrote beside
+    # a stale one (<path>.<n>).
+    while IFS= read -r k; do
+        [[ "$k" == "$LEGACY_KEY" ]] && continue
+        log "PURGE: removing the bootstrap admin private key $k"; rm -f "$k"
+    done < <(admin_private_keys)
+    # <<< purge_admin_keys
     for j in /var/log/journal/*.northnarrow /run/log/journal/*.northnarrow; do
         [[ -e "$j" ]] && { log "PURGE: removing namespace journal $j"; rm_tree "$j"; }
     done

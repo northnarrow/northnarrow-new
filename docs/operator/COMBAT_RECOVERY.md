@@ -128,6 +128,64 @@ does not need `canary-manage`, and a canary operator does not need
 needs explicitly, which is why `canary deploy` works there and not
 with an untouched install key.
 
+### 1.2 No admin socket (admin.pub or the COMBAT ruleset missing, empty or invalid)
+
+An agent whose `/etc/northnarrow/admin.pub` is missing, empty or holds no
+valid key — or whose COMBAT ruleset (`/etc/northnarrow/combat-rules.v4`)
+is missing or does not parse — runs on, protecting the host, but opens
+**no admin socket**: no
+`unlock`, no trusted-installer window, so no upgrade and no `uninstall.sh`
+(the units refuse a manual stop, and with the hooks pinned their
+enablement links are protected). Since lot M19 it is never silent:
+
+- `systemctl status northnarrow-agent` shows
+  `Status: "DEGRADED: no admin socket — /etc/northnarrow/admin.pub missing, empty or invalid; …"`;
+- the agent's journal has the ERROR line `admin pub key file missing or
+  invalid; admin socket disabled`, and the signed audit log the
+  `integrity_drift` row of kind `subsystem_degraded`, detail `admin socket
+  disabled: …`;
+- for the ruleset: `Status: "DEGRADED: no admin socket — the COMBAT ruleset
+  /etc/northnarrow/combat-rules.v4 missing or invalid; …"`, the ERROR line
+  `admin socket NOT started: no NetworkIsolator …` and the same signed row
+  (`admin socket disabled: the COMBAT ruleset … is missing or invalid`).
+  The recovery below applies, with step 2 replaced by copying
+  `configs/combat-rules.v4` (and `.v6`) of the release you installed to
+  `/etc/northnarrow/` (mode 0644, root's).
+
+`install.sh` no longer ends an install that way (lot M19): when a key file
+is already at the bootstrap key's name (`/root/northnarrow-admin.key`, an
+earlier install's: a package removal leaves `/root` alone) it leaves that
+file untouched, does not trust it, and writes the new
+key to the first free `/root/northnarrow-admin.key.<n>`; when no admin.pub
+can be made at all it stops (`REFUSED … admin.pub is missing or empty`)
+before starting anything. It also syncs every file the agent needs at start
+to disk before starting it: a power loss right after an install no longer
+brings `admin.pub` (or the install manifest) back empty.
+
+**Recovery** — one boot with both units masked, in which no hook is pinned
+(the same exit as `INSTALL_UPGRADE_UNINSTALL.md` §2 and §3):
+
+```sh
+# 1. reboot; at the boot menu add to the kernel command line (that boot only):
+#      systemd.mask=northnarrow-agent.service systemd.mask=northnarrow-watchdog.service
+#    (or, before the reboot: grubby --update-kernel=ALL --args="…" on RHEL-likes;
+#     then run grubby --update-kernel=ALL --remove-args="…" in that boot,
+#     BEFORE the reboot of step 3, or step 3 boots masked again)
+# 2. in that boot, a new admin key — the private half offline, as in §1:
+sudo nn-admin init --priv-out /root/northnarrow-admin.key.new \
+    --pub-append /etc/northnarrow/admin.pub
+sudo sed -i '$ s/[[:space:]]*$/ unlock,audit-read,telemetry-read,trusted-installer,config-manage/' \
+    /etc/northnarrow/admin.pub
+sync
+# 3. a normal reboot: the agent starts with its admin socket
+sudo reboot
+```
+
+Or remove the agent in that masked boot: `sudo ./deploy/uninstall.sh
+--purge` needs no key there. A signed chain that already holds a second
+admin key (`rotate-keys add`) keeps the one-key bootstrap closed: re-create
+the line of a key you still hold rather than a new one when you can.
+
 ---
 
 ## 2. Avoiding lockout: the management carve-out
@@ -438,6 +496,86 @@ success. Not read back yet: the nft ruleset once applied in an episode
   below a protected pid), next to each killed one.
 - **NEUTRALIZE with every offender host-critical** says so, not "no
   offending process attributed".
+
+### 3.6 What the agent never kills or contains (lot M19)
+
+The one comma rule: the product must never break the host it protects. A
+dirty boot once had the agent cut the network of the host's own journal
+daemon. Besides PID 1, the agent, its watchdog and the SSH service's
+listener, these processes are never killed, soft-egress-blocked, throttled or quarantined
+by any response — a rule's verdict or the COMBAT ladder:
+
+| Process | Recognised by (`/proc/<pid>/exe` — the host's own file at that path, its `(dev, ino)`: root's, written by no one else, not disowned by the package database — real uid 0, unit of the system manager) |
+|---|---|
+| `systemd-journald` | `/usr/lib/systemd/systemd-journald`, `/lib/systemd/systemd-journald`; `systemd-journald.service`, `systemd-journald@<namespace>.service` |
+| `systemd-udevd` | `/usr/lib/systemd/systemd-udevd`, `/lib/systemd/systemd-udevd`, `/usr/bin/udevadm`, `/bin/udevadm`, `/usr/sbin/udevadm`, `/sbin/udevadm`; `systemd-udevd.service` (and the subtree it delegates) |
+| a package manager while it runs | `/usr/bin/dpkg`, `/usr/bin/apt`, `/usr/bin/apt-get`, `/usr/bin/aptitude`, `/usr/bin/rpm`, `/usr/bin/dnf5`, `/usr/bin/zypper`, `/usr/bin/pacman`, `/sbin/apk`; any unit (an administrator's session runs it), in PID 1's mount, PID and cgroup namespaces — never a container's |
+| the SSH service's listener (never a session) | `/usr/sbin/sshd`, `/usr/libexec/openssh/sshd`; in PID 1's mount, PID and cgroup namespaces, the **MainPID** systemd records for `ssh.service` or `sshd.service` (on a host without systemd: the daemon init adopted, parent PID 1) |
+
+- **An SSH session is not spared.** Only the listener — the daemon that
+  keeps the host reachable — is. A connection's `sshd` or `sshd-session`
+  processes (before authentication in the unit, after it in the session's
+  scope, a socket-activated `sshd@…` instance), the session's shell, what
+  it runs and its tunnels (`ssh -N -D/-L/-R`) get the full ladder: the agent
+  cannot tell an administrator's session from an intruder's with a stolen
+  key, and logind's record of a session is a file root can write. If the
+  ladder kills or contains the session you are logged in with, **the way
+  back in is the console and break-glass**: log in on the host's console
+  (the hypervisor's or the BMC's for a remote machine) and release COMBAT
+  with the offline admin key (§3; with no admin socket, §1.2). A new SSH
+  connection reaches the listener too, unless ISOLATE cut the host off
+  outside the management carve-out (§2).
+
+- **The response stays at the deny and its record.** What such a process
+  attempts against the agent is still refused by the kernel's hooks and
+  signed (`NN-L-AT-001`, the posture's triggers); only the kill and the
+  containment are not applied. The spared process is in the signed outcome
+  with its reason (`system-daemon(systemd-journald)`, …).
+- **No ISOLATE for them.** Unlike the SSH service, a spared system daemon
+  does not make the ladder isolate the host: a NEUTRALIZE whose offenders
+  are all system daemons kills nothing; one beside other offenders kills
+  those and stops there.
+- **They do not use up the episode.** A NEUTRALIZE that spared only them
+  goes back to INVESTIGATE, signed (a `combat_stage` row NEUTRALIZE →
+  INVESTIGATE): the next process attributed to the episode gets the full
+  ladder (an episode opened as `dpkg` still kills the ordinary process that
+  acts next). Their own outbound connects and spawns drive no jump-ahead:
+  a spared daemon gets INVESTIGATE at most.
+- **Only an episode a trigger opened, and only when every offender is one
+  of them.** An episode with no attributed offender — a forced COMBAT, or
+  a trigger whose event named no process — keeps the full ladder: at the
+  window's end a NEUTRALIZE finds no one to contain and the host is
+  isolated. In a COMBAT an operator forced (`nn-admin force-posture`), a
+  system daemon attributed later is still never killed, but it escalates
+  as any host-critical process does: the operator's order is not held at
+  INVESTIGATE by the daemon it happened to name.
+- **Only the process itself — and the code it runs in-process.** A
+  maintainer script, a udev `RUN+=` program or anything else below them
+  is judged as before: attributed to the episode, soft-blocked during
+  INVESTIGATE and killed by the NEUTRALIZE at the window's end if it still
+  runs — never at once on its lineage alone. Code loaded into the spared process is spared with
+  it: an RPM `<lua>` scriptlet runs inside `rpm` (and inside `dnf5`
+  through librpm), `dnf5` loads its plugins into itself, and root can
+  preload a library into any of them. What that code attempts against the
+  agent is still refused by the kernel and signed; it is not killed.
+- A copy of the binary run from a shell or shown at the path by a bind
+  mount in a mount namespace of its own, as another user, in a container (its own mount namespace, its
+  own files), or another binary in their unit is not spared. Python front
+  ends (`dnf`, `yum`, `unattended-upgrade`) run the interpreter's binary
+  and are not recognised by it; the `dpkg` that `apt` and
+  `unattended-upgrade` start is. On EL8/EL9 `dnf` runs the transaction
+  in-process through librpm's Python bindings and starts no `/usr/bin/rpm`:
+  an ordinary `dnf upgrade` is not spared there. A package manager run
+  from a service with its own mount namespace (`PrivateTmp=`, …) is not
+  the host's either. A bind or a replacement by root in the host's own
+  mount namespace *is* the host's file at that path (root's power, see
+  KNOWN_LIMITATIONS).
+- Without `CAP_SYS_PTRACE` the kernel refuses the `exe` link and the
+  image's `(dev, ino)` with it: no system daemon is spared then on its unit
+  alone. The SSH listener still is, as uid 0 and the MainPID of its unit.
+- On a host without systemd the host's image and uid 0 decide (and the
+  host's namespaces for a package manager); the SSH listener must also be
+  the daemon init adopted.
 
 ---
 

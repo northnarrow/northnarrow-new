@@ -1240,6 +1240,38 @@ rollback_signed() {   # <txn> <audit log>
 }
 # <<< rollback_marker
 
+# Lot M19: every file the agent needs at its start is on disk before any
+# unit starts (the upgrade's or the fresh install's start, and a rollback's
+# restart of the previous version) — the binaries, the units, admin.pub and the keys, the
+# configs, the signed overlays, the install manifest. None of them was
+# synced: a power loss in the next half minute (ext4's delayed allocation,
+# XFS) could bring one back empty or missing — the agent then refuses its
+# start (an empty manifest) or runs with no admin socket (admin.pub). Every
+# filesystem (/etc, the binaries and the state directory may be on
+# different ones). A sync that fails or hangs past its bound is said, not
+# fatal: the files are written, only their durability is not proven.
+# >>> durable_sync
+durable_sync() {
+    echo "install.sh: syncing the installed files to disk before the agent starts"
+    if ! timeout "${NN_SYNC_TIMEOUT:-120}" sync; then
+        echo "install.sh: WARNING — sync did not complete within ${NN_SYNC_TIMEOUT:-120}s; a power loss now could lose files the agent needs at start" >&2
+    fi
+}
+# <<< durable_sync
+# >>> fsync_paths
+# Lot M19 (the review of #678, P2-3): the files and directories named,
+# fsync'd one by one (`sync FILE…`, coreutils 8.24+): a staged file's data
+# before the rename that publishes it — on XFS a rename is journaled before
+# the data of a file written just before it, and a power loss then brings
+# the new name back empty — and the directories after the renames. Bounded
+# as durable_sync; a failure is said, not fatal.
+fsync_paths() {
+    if ! timeout "${NN_SYNC_TIMEOUT:-120}" sync -- "$@"; then
+        echo "install.sh: WARNING — fsync of $* did not complete within ${NN_SYNC_TIMEOUT:-120}s; a power loss now could leave an empty or missing file" >&2
+    fi
+}
+# <<< fsync_paths
+
 # ── upgrade transaction (rollback.sh carries a copy: txn_write_resume) ──
 # Lab PR 220 (static review of baf4c25 P0 C-45 / G-07 / TD-09): `--upgrade`
 # stopped the units, dropped the pins and overwrote binaries, units and
@@ -1663,6 +1695,7 @@ txn_rollback() {   # <exit status of the failure>
             write_rollback_marker "$stage" "$reason" "$new_ver" "$old_ver" "$(basename "$TXN_DIR")" ||
                 echo "install.sh: WARNING: $ROLLBACK_MARKER not written: the restored agent has nothing to sign" >&2
         fi
+        durable_sync
         start_units "${UNITS_TO_RESTART[@]}"
         if ! upgrade_health_check "${UNITS_TO_RESTART[@]}"; then
             echo "" >&2
@@ -4283,11 +4316,19 @@ for staged in "$AGENT_BIN:northnarrow-agent" "$WATCHDOG_BIN:northnarrow-watchdog
     fi
 done
 echo "install.sh: switching binaries and units (rename)"
+switched=()
 for f in "$BIN_DIR/northnarrow-agent" "$BIN_DIR/northnarrow-watchdog" "$BIN_DIR/nn-admin" \
          "$BIN_DIR/northnarrow-scan" "$UNIT_DIR/northnarrow-agent.service" "$UNIT_DIR/northnarrow-watchdog.service" \
          "$UNIT_DIR/northnarrow-watchdog-failed.service" "$UNIT_DIR/northnarrow.slice"; do
+    switched+=("$f")
+done
+# Lot M19 (the review of #678, P2-3): each staged file on disk before its
+# rename, the directories after them.
+fsync_paths "${switched[@]/%/.nn-new}"
+for f in "${switched[@]}"; do
     mv -fT "$f.nn-new" "$f"
 done
+fsync_paths "$BIN_DIR" "$UNIT_DIR"
 fi
 
 # The agent's unprivileged accounts — system users, each with its own group,
@@ -4553,56 +4594,105 @@ else
 fi
 
 # Beta Step 4c (issue #124): bootstrap an admin keypair on a FRESH
-# install so COMBAT is recoverable. Without admin.pub the agent still
-# runs and still enters COMBAT on intrusion, but there is NO way to
-# release it short of a reboot. Generate one ONLY when admin.pub is
+# install so COMBAT is recoverable. Generate one ONLY when admin.pub is
 # absent (never overwrite operator-managed keys). The private half is
 # written to $ADMIN_KEY_OUT (external audit DEP-001: not under
 # /etc/northnarrow) and MUST be moved offline — see the warning; the agent
 # and `nn-admin host-check` report it while it stays on the host.
-if [[ -f "$ETC_DIR/admin.pub" ]]; then
-    echo "install.sh: $ETC_DIR/admin.pub already present — leaving admin keys untouched"
-elif [[ -e "$ADMIN_KEY_OUT" ]]; then
-    echo "install.sh: WARNING — $ADMIN_KEY_OUT already exists; not overwriting it, admin.pub was NOT created." >&2
-    echo "install.sh: COMBAT will be UNRECOVERABLE without an admin key. Pick another --admin-key-out, or:" >&2
-    echo "install.sh:   nn-admin init --priv-out <offline-path> --pub-append $ETC_DIR/admin.pub" >&2
-else
-    echo "install.sh: no admin.pub found — bootstrapping an Ed25519 admin keypair (nn-admin init)"
-    mkdir -p "$(dirname "$ADMIN_KEY_OUT")"
-    if (umask 077 && "$BIN_DIR/nn-admin" init --priv-out "$ADMIN_KEY_OUT" --pub-append "$ETC_DIR/admin.pub"); then
-        chmod 0600 "$ADMIN_KEY_OUT" 2>/dev/null || true
-        # Explicit role list: the defaults (unlock, audit-read) plus
-        # trusted-installer, which `install.sh --upgrade --grant-key` and
-        # `uninstall.sh --grant-key` need to purge the protected pin root.
-        # Lot 341: and telemetry-read, the read of the records
-        # (`nn-admin detections`) the summary below points a tester to.
-        sed -i '$ s/[[:space:]]*$/ unlock,audit-read,telemetry-read,trusted-installer,config-manage/' "$ETC_DIR/admin.pub"
-        echo ""
-        echo "  ##########################################################################"
-        echo "  #  SECURITY — an admin PRIVATE key was just written to this host:         #"
-        echo "  #      $ADMIN_KEY_OUT  (mode 0600)"
-        echo "  #                                                                        #"
-        echo "  #  This key RELEASES COMBAT isolation. Anyone holding it — or with root   #"
-        echo "  #  on THIS host — can unlock the host. MOVE IT OFF THIS HOST NOW and      #"
-        echo "  #  store it offline, e.g.:                                                #"
-        echo "  #      mv $ADMIN_KEY_OUT  <secure-offline-location>"
-        echo "  #  Keep ONLY the public half ($ETC_DIR/admin.pub) on the host.            #"
-        echo "  #  Roles: unlock, audit-read, telemetry-read (nn-admin detections),      #"
-        echo "  #  trusted-installer (what --upgrade and uninstall.sh --grant-key use to  #"
-        echo "  #  purge the protected pin root) and config-manage (signs *.local        #"
-        echo "  #  overlays, the profile's too). canary-manage / fim-manage /            #"
-        echo "  #  force-posture need a role list on its admin.pub line.                  #"
-        echo "  #  Until it is gone the agent records it (integrity_drift, signed) and    #"
-        echo "  #  nn-admin host-check reports WARN admin_key.                            #"
-        echo "  #  Recovery procedure: docs/operator/COMBAT_RECOVERY.md (section 1.1)    #"
-        echo "  ##########################################################################"
-        echo ""
+# Lot M19: an install never ends with no admin.pub. A key file already at
+# $ADMIN_KEY_OUT (an earlier install's, kept by a package removal, which
+# leaves /root alone, or put back by hand) used to leave this one with none — only a
+# WARNING, and the agent ran with no admin socket: no unlock, no upgrade,
+# no removal (a silent operator lockout, found in the lab). That file is
+# left untouched and NOT trusted (no one can tell who wrote it); the new
+# key goes to the first free `<path>.<n>`. If no admin.pub can be made,
+# the install stops before any unit starts.
+# >>> admin_pub_bootstrap
+# The first name free of `$1`, `$1.1`, `$1.2`, … (`nn-admin init` never
+# overwrites a key).
+admin_key_free_name() {
+    local base=$1 path=$1 n=1
+    while [[ -e $path || -L $path ]]; do
+        path=$base.$n
+        n=$((n + 1))
+    done
+    printf '%s\n' "$path"
+}
+bootstrap_admin_pub() {
+    local made=0
+    if [[ -f "$ETC_DIR/admin.pub" ]]; then
+        echo "install.sh: $ETC_DIR/admin.pub already present — leaving admin keys untouched"
     else
-        echo "install.sh: WARNING — nn-admin init failed; admin.pub was NOT created." >&2
-        echo "install.sh: COMBAT will be UNRECOVERABLE without an admin key. Generate one manually:" >&2
-        echo "install.sh:   nn-admin init --priv-out <offline-path> --pub-append $ETC_DIR/admin.pub" >&2
+        if [[ -e "$ADMIN_KEY_OUT" || -L "$ADMIN_KEY_OUT" ]]; then
+            local stale=$ADMIN_KEY_OUT
+            ADMIN_KEY_OUT=$(admin_key_free_name "$ADMIN_KEY_OUT")
+            echo "install.sh: WARNING — $stale already exists and there is no admin.pub (an earlier install's key?)." >&2
+            echo "install.sh:   It is left untouched and NOT trusted; the new admin key goes to $ADMIN_KEY_OUT." >&2
+            echo "install.sh:   Remove $stale if it is no longer needed." >&2
+        fi
+        echo "install.sh: no admin.pub found — bootstrapping an Ed25519 admin keypair (nn-admin init)"
+        mkdir -p "$(dirname "$ADMIN_KEY_OUT")"
+        if (umask 077 && "$BIN_DIR/nn-admin" init --priv-out "$ADMIN_KEY_OUT" --pub-append "$ETC_DIR/admin.pub"); then
+            made=1
+            chmod 0600 "$ADMIN_KEY_OUT" 2>/dev/null || true
+            # Explicit role list: the defaults (unlock, audit-read) plus
+            # trusted-installer, which `install.sh --upgrade --grant-key` and
+            # `uninstall.sh --grant-key` need to purge the protected pin root.
+            # Lot 341: and telemetry-read, the read of the records
+            # (`nn-admin detections`) the summary below points a tester to.
+            # the review of #678 (P3-1): set -e is off in a function called
+            # under `||` — every step says its failure
+            if ! sed -i '$ s/[[:space:]]*$/ unlock,audit-read,telemetry-read,trusted-installer,config-manage/' "$ETC_DIR/admin.pub" \
+                || ! tail -n 1 "$ETC_DIR/admin.pub" \
+                    | grep -Eq '^[0-9a-fA-F]{64} unlock,audit-read,telemetry-read,trusted-installer,config-manage$'; then
+                echo "install.sh: ERROR — the new key's line in $ETC_DIR/admin.pub is not a key with its roles." >&2
+            fi
+            echo ""
+            echo "  ##########################################################################"
+            echo "  #  SECURITY — an admin PRIVATE key was just written to this host:         #"
+            echo "  #      $ADMIN_KEY_OUT  (mode 0600)"
+            echo "  #                                                                        #"
+            echo "  #  This key RELEASES COMBAT isolation. Anyone holding it — or with root   #"
+            echo "  #  on THIS host — can unlock the host. MOVE IT OFF THIS HOST NOW and      #"
+            echo "  #  store it offline, e.g.:                                                #"
+            echo "  #      mv $ADMIN_KEY_OUT  <secure-offline-location>"
+            echo "  #  Keep ONLY the public half ($ETC_DIR/admin.pub) on the host.            #"
+            echo "  #  Roles: unlock, audit-read, telemetry-read (nn-admin detections),      #"
+            echo "  #  trusted-installer (what --upgrade and uninstall.sh --grant-key use to  #"
+            echo "  #  purge the protected pin root) and config-manage (signs *.local        #"
+            echo "  #  overlays, the profile's too). canary-manage / fim-manage /            #"
+            echo "  #  force-posture need a role list on its admin.pub line.                  #"
+            echo "  #  Until it is gone the agent records it (integrity_drift, signed) and    #"
+            echo "  #  nn-admin host-check reports WARN admin_key.                            #"
+            echo "  #  Recovery procedure: docs/operator/COMBAT_RECOVERY.md (section 1.1)    #"
+            echo "  ##########################################################################"
+            echo ""
+        else
+            echo "install.sh: ERROR — nn-admin init failed; admin.pub was NOT created." >&2
+        fi
     fi
-fi
+    # the review of #678 (P3-1): a key the agent parses (64 hex characters,
+    # an optional role list), not just a non-empty file — a torn line or a
+    # file of comments opens no socket either
+    if [[ ! -s "$ETC_DIR/admin.pub" ]] \
+        || ! grep -Eq '^[[:space:]]*[0-9a-fA-F]{64}([[:space:]]+[a-z,-]+)?[[:space:]]*$' "$ETC_DIR/admin.pub" \
+        || { [[ $made == 1 ]] && ! tail -n 1 "$ETC_DIR/admin.pub" \
+                | grep -Eq '^[0-9a-fA-F]{64} unlock,audit-read,telemetry-read,trusted-installer,config-manage$'; }; then
+        # the re-check of #678 (P3): the admin.pub this run made goes — a
+        # re-run found it "already present" and went on with a key whose
+        # roles were never written (no trusted-installer)
+        if [[ $made == 1 ]]; then
+            rm -f -- "$ETC_DIR/admin.pub"
+        fi
+        echo "install.sh: REFUSED — $ETC_DIR/admin.pub is missing, empty or holds no valid key: the agent would run with no admin" >&2
+        echo "install.sh:   socket (no unlock, no upgrade, no removal). The install stops here. Create one, then run" >&2
+        echo "install.sh:   install.sh again: nn-admin init --priv-out <offline-path> --pub-append $ETC_DIR/admin.pub" >&2
+        echo "install.sh:   (docs/operator/COMBAT_RECOVERY.md, \"No admin socket\")." >&2
+        return 1
+    fi
+}
+# <<< admin_pub_bootstrap
+bootstrap_admin_pub || exit 1
 
 # Tappa 9 C7: ensure /var/lib/northnarrow/ exists at mode 0700
 # (matches STATE_DIR_MODE in crates/nn-linux/src/anti_tamper/filesystem.rs)
@@ -4876,6 +4966,8 @@ if (( UPGRADE )) && [[ -s "$ETC_DIR/agent_id" ]]; then
         esac
     done < <(ovl_status || true)
 fi
+
+durable_sync
 
 if (( UPGRADE )) && (( ${#UNITS_TO_RESTART[@]} )); then
     TXN_PHASE=start
