@@ -3607,8 +3607,25 @@ fn agent_without_admin_pub_starts_degraded_and_says_so() {
     let log_err = log.try_clone().expect("clone the log handle");
 
     common::require_bpftool();
+    // Lot M19: the unit's status line says it too (`systemctl status`): a
+    // NOTIFY_SOCKET of the test's own, read below.
+    let notify_name = format!("nn-e2e-no-admin-pub-{}", std::process::id());
+    let notify = {
+        use std::os::linux::net::SocketAddrExt;
+        let addr = std::os::unix::net::SocketAddr::from_abstract_name(notify_name.as_bytes())
+            .expect("abstract name");
+        let s = std::os::unix::net::UnixDatagram::bind_addr(&addr).expect("bind NOTIFY_SOCKET");
+        s.set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("read timeout");
+        s
+    };
+    let notify_socket = format!("@{notify_name}");
     let child = installed_agent
-        .command(&state, Launch::Sudo, &[("NO_COLOR", "1")])
+        .command(
+            &state,
+            Launch::Sudo,
+            &[("NO_COLOR", "1"), ("NOTIFY_SOCKET", notify_socket.as_str())],
+        )
         .arg("--combat-rules")
         .arg(&rules)
         .stdin(Stdio::null())
@@ -3639,6 +3656,28 @@ fn agent_without_admin_pub_starts_degraded_and_says_so() {
     });
     assert_eq!(record["extra"]["at_boot"], true, "{record}");
     assert_eq!(record["key_fp"], "agent-self", "{record}");
+    // Lot M19 (named): never a silent lockout — the status line names it.
+    let mut datagrams = Vec::new();
+    let status = common::wait_until(Duration::from_secs(30), || {
+        let mut buf = [0u8; 1024];
+        if let Ok(n) = notify.recv(&mut buf) {
+            datagrams.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+        }
+        datagrams
+            .iter()
+            .find(|d| d.starts_with("STATUS=DEGRADED: no admin socket"))
+            .cloned()
+    })
+    .unwrap_or_else(|| {
+        panic!(
+            "no STATUS=DEGRADED line on NOTIFY_SOCKET within 30s: {datagrams:?}\n--- agent log ---\n{}",
+            agent_log()
+        )
+    });
+    assert!(
+        status.contains("admin.pub") && status.contains("COMBAT_RECOVERY.md"),
+        "{status}"
+    );
 
     let child = guard.0.as_mut().expect("agent child");
     assert!(

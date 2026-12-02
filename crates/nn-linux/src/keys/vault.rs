@@ -195,6 +195,8 @@ pub(crate) fn load_or_init_master_key(path: &Path) -> std::io::Result<Zeroizing<
         .open(path)?;
     f.write_all(&*k)?;
     f.sync_all()?;
+    // lot M19: its name too (a power loss lost the name, not the bytes)
+    super::sync_parent(path)?;
     Ok(k)
 }
 

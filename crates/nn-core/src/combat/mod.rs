@@ -72,7 +72,7 @@
 //! production actuator, the production guard (`/proc`) and the stale
 //! chain's compatibility line stay in the agent for nn-linux (R09).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -219,6 +219,16 @@ struct LadderState<H: CombatHost> {
     /// not re-kill (the decision to escalate to ISOLATE is taken from
     /// that one attempt's outcome).
     neutralize_attempted: bool,
+    /// Lot M19 (the review of #678, P1-1): the offenders a NEUTRALIZE
+    /// spared as processes that never escalate (the system daemons).
+    /// Sparing only them does not use up the episode's NEUTRALIZE: the
+    /// episode goes back to INVESTIGATE, and the tick drives a NEUTRALIZE
+    /// again only for an offender outside them — opened as `dpkg`, an
+    /// episode still kills the ordinary process that acts next. Their own
+    /// connects and spawns drive no jump-ahead either (the re-check of
+    /// #678, NEW-1): a spared daemon gets INVESTIGATE at most. A PID
+    /// attributed afresh (another process) leaves the set.
+    daemons_spared: BTreeSet<u32>,
     /// External audit POS-001: why the ladder wanted to isolate when the
     /// isolation gate was closed. The tick retries once the gate opens
     /// (the posture locked COMBAT on later evidence).
@@ -240,8 +250,24 @@ impl<H: CombatHost> LadderState<H> {
             cause: None,
             isolation: Isolation::Idle,
             neutralize_attempted: false,
+            daemons_spared: BTreeSet::new(),
             isolation_deferred: None,
         }
+    }
+
+    /// Lot M19 (the lab VM gate of #678): the episode's offenders are all
+    /// daemons a NEUTRALIZE spared — the INVESTIGATE deadline drives no
+    /// NEUTRALIZE for them alone. Never an empty offender set: a forced
+    /// COMBAT, or a trigger whose event named no process, keeps the full
+    /// ladder (a NEUTRALIZE with no one to contain, then ISOLATE). The
+    /// first version asked "any offender outside them", false on an empty
+    /// set, and a forced COMBAT stood at INVESTIGATE for good.
+    fn only_spared_daemons(&self) -> bool {
+        !self.offenders.is_empty()
+            && self
+                .offenders
+                .keys()
+                .all(|p| self.daemons_spared.contains(p))
     }
 
     /// The INVESTIGATE window that applies to this episode.
@@ -689,6 +715,9 @@ impl<H: CombatHost> CombatLadder<H> {
         }
         let target = self.capture(pid, start_ns, seen_ns, via);
         s.offenders.insert(pid, target.clone());
+        // lot M19 (the re-check of #678, P3): the PID names another process
+        // now — not the daemon a NEUTRALIZE spared
+        s.daemons_spared.remove(&pid);
         Ok(Some(target))
     }
 
@@ -821,6 +850,9 @@ impl<H: CombatHost> CombatLadder<H> {
             } else {
                 // Lateral spread: an offender spawned a child → attribute it.
                 let mut spread_child: Option<Attributed<H>> = None;
+                // lot M19 (the re-check of #678, P3): a spared daemon's
+                // child is attributed and judged, with no jump-ahead
+                let mut spread_jumps = false;
                 let mut capped = false;
                 if let Event::ProcessSpawn {
                     pid,
@@ -839,14 +871,19 @@ impl<H: CombatHost> CombatLadder<H> {
                     if from_offender {
                         let via = Via::Spread { parent: *ppid };
                         match self.attribute(&mut s, *pid, *start_ns, *timestamp_ns, via) {
-                            Ok(Some(target)) => spread_child = Some(target),
+                            Ok(Some(target)) => {
+                                spread_jumps = !s.daemons_spared.contains(ppid);
+                                spread_child = Some(target);
+                            }
                             Ok(None) | Err(false) => {}
                             Err(true) => capped = true,
                         }
                     }
                 }
                 // Active exfil: an offender opened an outbound connection
-                // to a non-loopback destination.
+                // to a non-loopback destination. Lot M19 (the re-check of
+                // #678, NEW-1): not a daemon a NEUTRALIZE spared — its
+                // connects drove a NEUTRALIZE each, signed, all episode.
                 let exfil = match event {
                     Event::TcpConnect {
                         pid,
@@ -857,13 +894,14 @@ impl<H: CombatHost> CombatLadder<H> {
                         s.offenders
                             .get(pid)
                             .is_some_and(|r| self.inner.actuator.same_process(&r.proc, 0))
+                            && !s.daemons_spared.contains(pid)
                             && !is_loopback(*family, dst_addr)
                     }
                     _ => false,
                 };
                 if capped {
                     self.capped_step(&mut s, now)
-                } else if s.stage == CombatStage::Investigate && (spread_child.is_some() || exfil) {
+                } else if s.stage == CombatStage::Investigate && (spread_jumps || exfil) {
                     let reason = if exfil {
                         "jump-ahead: offender active exfiltration during INVESTIGATE"
                     } else {
@@ -874,7 +912,8 @@ impl<H: CombatHost> CombatLadder<H> {
                     self.queue_drive(&mut s, CombatStage::Neutralize, now, reason)
                 } else {
                     // Spread after INVESTIGATE (already neutralizing /
-                    // isolated): soft-egress the newly-attributed child.
+                    // isolated), or a spared daemon's child during it:
+                    // soft-egress the newly-attributed child.
                     spread_child.map(|target| Job::SoftBlock {
                         episode: s.episode,
                         target,
@@ -902,6 +941,7 @@ impl<H: CombatHost> CombatLadder<H> {
                 && s.stage == CombatStage::Investigate
                 && now.saturating_duration_since(s.stage_since)
                     >= s.investigate_window(&self.inner.cfg)
+                && !s.only_spared_daemons()
             {
                 let reason = if s.block_failed {
                     "INVESTIGATE deadline elapsed (shortened: a soft egress block did not take effect) — proceed to NEUTRALIZE"
@@ -1650,14 +1690,38 @@ impl<H: CombatHost> Inner<H> {
                     // ISOLATE below.
                     let (actionable, spared) = self.split_protected(&refs);
                     let actionable_pids: Vec<u32> = actionable.iter().map(|r| r.pid()).collect();
+                    // Lot M19 (the one comma rule): a spared system daemon
+                    // (journald, udevd, a package manager) is no reason to
+                    // ISOLATE — the kernel refused what it did, the agent
+                    // signed it, and that is the whole response to it.
+                    // Not in a COMBAT an operator forced (the lab VM gate of
+                    // #678): there every spared process escalates, as before
+                    // the lot — the operator's order keeps the full ladder.
+                    let forced = named
+                        .cause
+                        .as_deref()
+                        .is_some_and(CombatCause::operator_forced);
+                    let escalates = |why: &ProtectedReason| forced || why.escalates();
+                    let escalating = spared.iter().any(|(_, why)| escalates(why));
                     for (pid, why) in &spared {
-                        warn!(
-                            target: "combat.ladder",
-                            pid,
-                            protected = %why,
-                            "COMBAT: NEUTRALIZE refusing to kill host-critical offender — \
-                             spared; threat to be contained at the network level (ISOLATE)"
-                        );
+                        if escalates(why) {
+                            warn!(
+                                target: "combat.ladder",
+                                pid,
+                                protected = %why,
+                                "COMBAT: NEUTRALIZE refusing to kill host-critical offender — \
+                                 spared; threat to be contained at the network level (ISOLATE)"
+                            );
+                        } else {
+                            warn!(
+                                target: "combat.ladder",
+                                pid,
+                                protected = %why,
+                                "COMBAT: NEUTRALIZE refusing to kill a system daemon the host \
+                                 depends on — spared; the kernel's deny and its signed record \
+                                 are the response, no escalation for it"
+                            );
+                        }
                     }
                     // Lot 370 (F10-1): under the gate the decision is
                     // logged as one — nothing will be killed.
@@ -1691,7 +1755,7 @@ impl<H: CombatHost> Inner<H> {
                             fmt_protected(&spared)
                         )
                     };
-                    self.record(named.transition(
+                    self.record(named.clone().transition(
                         Some(from),
                         CombatStage::Neutralize,
                         neutralize_reason,
@@ -1701,6 +1765,50 @@ impl<H: CombatHost> Inner<H> {
                     // straight to ISOLATE without troubling the actuator
                     // (calling neutralize(&[]) would mislabel the cause as
                     // "no offender attributed").
+                    if actionable.is_empty() && !spared.is_empty() && !escalating {
+                        warn!(
+                            target: "combat.ladder",
+                            spared = %fmt_protected(&spared),
+                            "COMBAT: every attributed offender is a system daemon the agent never \
+                             kills or contains — nothing killed, no ISOLATE; the denies stand, and \
+                             the episode goes back to INVESTIGATE for any other offender"
+                        );
+                        self.record_outcome(neutralize_outcome(
+                            trigger,
+                            &NeutralizeReport::default(),
+                            &spared,
+                        ));
+                        // the review of #678 (P1-1): not the episode's
+                        // NEUTRALIZE — the next offender gets the ladder
+                        let back = {
+                            let mut s = self.state.lock();
+                            let back = s.engaged
+                                && s.neutralize_attempted
+                                && s.stage == CombatStage::Neutralize;
+                            if back {
+                                s.neutralize_attempted = false;
+                                s.stage = from;
+                                s.stage_since = now;
+                                s.daemons_spared.extend(spared.iter().map(|(pid, _)| *pid));
+                            }
+                            back
+                        };
+                        // the re-check of #678 (NEW-1): the way back signed,
+                        // as every stage — the chain showed NEUTRALIZE
+                        if back {
+                            self.record(named.transition(
+                                Some(CombatStage::Neutralize),
+                                from,
+                                format!(
+                                    "every offender a spared system daemon ({}): nothing \
+                                     killed, not the episode's NEUTRALIZE — back to {from} for \
+                                     any other offender",
+                                    fmt_protected(&spared)
+                                ),
+                            ));
+                        }
+                        return;
+                    }
                     if actionable.is_empty() && !spared.is_empty() {
                         warn!(
                             target: "combat.ladder",
@@ -1734,7 +1842,7 @@ impl<H: CombatHost> Inner<H> {
                         }
                     }
                     match outcome {
-                        NeutralizeOutcome::Contained if spared.is_empty() => {
+                        NeutralizeOutcome::Contained if !escalating => {
                             info!(
                                 target: "combat.ladder",
                                 offenders = ?actionable_pids,
@@ -1745,7 +1853,7 @@ impl<H: CombatHost> Inner<H> {
                         }
                         // Lot 370 (F10-1): decided as a containment would
                         // be (no ISOLATE for it), said as what it is.
-                        NeutralizeOutcome::WouldHaveContained if spared.is_empty() => {
+                        NeutralizeOutcome::WouldHaveContained if !escalating => {
                             warn!(
                                 target: "combat.ladder",
                                 offenders = ?actionable_pids,

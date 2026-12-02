@@ -336,6 +336,18 @@ pub struct InitOutcome {
 
 // ── commands ────────────────────────────────────────────────────────
 
+/// Lot M19: `fsync` of the directory holding `path` (the name a create just
+/// made is durable only once its directory is).
+fn sync_dir_of(path: &Path) -> Result<()> {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    std::fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .with_context(|| format!("syncing the directory {}", dir.display()))
+}
+
 /// Generate a fresh Ed25519 keypair; write the private key to
 /// `priv_out` (mode 0600, fail if it exists unless `force`); append
 /// the public key to `pub_append` with a comment header.
@@ -364,7 +376,13 @@ pub fn run_init(priv_out: &Path, pub_append: &Path, force: bool) -> Result<InitO
         .with_context(|| format!("setting mode 0600 on {}", priv_out.display()))?;
     let priv_hex = zeroize::Zeroizing::new(hex::encode(signing.to_bytes()));
     writeln!(f, "{}", priv_hex.as_str()).context("writing private key bytes")?;
+    // Lot M19: on disk before the install starts the agent — a power loss
+    // right after an install brought admin.pub back empty or missing (no
+    // admin socket) and lost the key.
+    f.sync_all()
+        .with_context(|| format!("syncing {}", priv_out.display()))?;
     drop(f);
+    sync_dir_of(priv_out)?;
 
     // Public key: append-or-create with mode 0644. We do NOT chmod
     // an existing file — preserving the operator's stricter perms
@@ -382,6 +400,10 @@ pub fn run_init(priv_out: &Path, pub_append: &Path, force: bool) -> Result<InitO
         hex::encode(verifying.to_bytes())
     )
     .context("writing pub key bytes")?;
+    p.sync_all()
+        .with_context(|| format!("syncing {}", pub_append.display()))?;
+    drop(p);
+    sync_dir_of(pub_append)?;
 
     Ok(InitOutcome {
         fingerprint: fp,

@@ -170,6 +170,17 @@ impl CombatCause {
         }
     }
 
+    /// An operator forced the COMBAT (a signed force-posture, or the debug
+    /// one): no event's trigger opened it. Lot M19 (the lab VM gate of
+    /// #678): such an episode keeps the full ladder — a system daemon the
+    /// NEUTRALIZE spares escalates as any host-critical process does.
+    pub fn operator_forced(&self) -> bool {
+        match self {
+            CombatCause::Trigger(_) => false,
+            CombatCause::AdminForce { .. } | CombatCause::DebugForce => true,
+        }
+    }
+
     /// One line, for a row's reason and the journal.
     pub fn summary(&self) -> String {
         match self {

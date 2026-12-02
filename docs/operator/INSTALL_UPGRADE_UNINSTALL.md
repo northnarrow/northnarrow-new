@@ -69,8 +69,16 @@ control-surface bait files; bootstraps an admin keypair if
 `/root/northnarrow-admin.key` (`--admin-key-out PATH`; never under
 `/etc/northnarrow` or `/var/lib/northnarrow`): move it off the host, see
 `COMBAT_RECOVERY.md` §1. If a file already exists at the key path
-and `admin.pub` does not, `install.sh` leaves both alone and says so
-(`uninstall.sh --purge` removes the bootstrap key with the rest).
+and `admin.pub` does not (a package removal leaves `/root` alone;
+`uninstall.sh --purge` removes the bootstrap key with the rest), lot M19:
+`install.sh` leaves that file untouched and does not trust it, and writes
+the new key to the first free `<path>.<n>`, which it names. An install
+never ends without an `admin.pub`: when none can be made (`nn-admin init`
+failing, an empty one) it stops before starting anything — an agent with
+no admin socket can be neither unlocked, upgraded nor removed
+(`COMBAT_RECOVERY.md` §1.2). Before any unit starts, `install.sh` syncs
+the installed files to disk: a power loss right after an install no longer
+brings `admin.pub` or the install manifest back empty.
 
 **Lot 341 (alpha 2/4): a fresh install starts the agent.** Before it
 changes anything `install.sh` refuses a host it cannot run on, each reason
