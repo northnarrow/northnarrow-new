@@ -12003,6 +12003,60 @@ fn the_removal_drops_the_links_an_upgrade_kept_once_no_set_is_left() {
         at("\ndrop_kept_links\n")
             < at("for d in \"$ETC_DIR\" \"$STATE_DIR\" \"$UPGRADE_TXN_ROOT\"")
     );
+    // the review of #677 (F3): after the late pin sweep
+    assert!(at("\nlate_pin_sweep\n") < at("\ndrop_kept_links\n"));
+    assert_eq!(un.matches("\ndrop_kept_links\n").count(), 1);
+}
+
+/// Named test (lot 2.4d, the review of #677, F3): a pin root a unit
+/// restarted after the stop made again (lot 377) is removed by the late
+/// sweep, and the links an upgrade kept go after it — the uninstall's order:
+/// before, the kept links were judged first, kept for that root, and never
+/// removed.
+#[test]
+fn the_kept_links_go_after_the_late_pin_sweep() {
+    let dir = case_dir("kept-links-late");
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(dir.join("txn")).unwrap();
+    let prev = bin.join(".northnarrow-agent.nn-prev");
+    fs::write(&prev, "x").unwrap();
+    let bpf = dir.join("bpf/northnarrow");
+    fs::create_dir_all(&bpf).unwrap();
+    let un = read("deploy/uninstall.sh");
+    let (sweep, kept) = (
+        un.find("\nlate_pin_sweep\n").unwrap(),
+        un.find("\ndrop_kept_links\n").unwrap(),
+    );
+    // the two calls in the uninstall's own order
+    let calls = if sweep < kept {
+        "late_pin_sweep\ndrop_kept_links"
+    } else {
+        "drop_kept_links\nlate_pin_sweep"
+    };
+    let script = format!(
+        "set -uo pipefail\nBIN_DIR=$1/bin\nUPGRADE_TXN_ROOT=$1/txn\nBPFFS_ROOT=$1/bpf/northnarrow\n\
+         log() {{ echo \"uninstall.sh: $*\"; }}\npins_present() {{ [ -e \"$BPFFS_ROOT\" ]; }}\n\
+         nn_unit_has_procs() {{ return 1; }}\nremove_pins() {{ rm -rf -- \"$BPFFS_ROOT\"; }}\n\
+         {}\n{}\n{calls}\necho rc=$?\n",
+        block("deploy/uninstall.sh", "kept_links"),
+        block("deploy/uninstall.sh", "late_pin_sweep"),
+    );
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .arg("bash")
+        .arg(&dir)
+        .output()
+        .unwrap();
+    let out =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(out.contains("rc=0"), "{out}");
+    assert!(!bpf.exists(), "the late sweep removed the root: {out}");
+    assert!(
+        !prev.exists(),
+        "the kept link outlived the uninstall: {out}"
+    );
 }
 
 /// Named test (lot 2.4d; the re-check of #674): the configure step with no

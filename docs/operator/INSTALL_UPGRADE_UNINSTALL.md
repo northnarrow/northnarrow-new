@@ -2369,9 +2369,16 @@ manager's run: they never outlive it.
   digests of the binaries the package brings, and binds it to the
   manifest it supersedes. The boot starts the new agent, protected; its
   `agent_boot` entry says `binary_integrity: verified-pending`, and its
-  journal names the step to run. A pending manifest that does not match
-  every binary in place, or that names another manifest, is ignored: the
-  manifest's own verdict stands. A pre-unpack hook of an older release
+  journal names the step to run; `nn-admin status` lists a
+  `binary_integrity` degradation until that step runs. While the
+  previous agent runs on through the unpack, the hook hands the pending
+  manifest to it (`nn-admin window-pending`): the agent puts its own copy
+  in place, protected like the manifest — no process outside a window can
+  write, replace or remove it while an agent runs — and if it refuses,
+  the hook leaves none (said). A pending manifest that does not match
+  every binary in place, or that names another manifest, is refused: the
+  manifest's own verdict stands, and the signed refusal names why. An
+  unpack that fails removes it. A pre-unpack hook of an older release
   writes none: that boot refuses the new agent until the configure step
   runs (no agent runs until then). The package stays unconfigured — the
   `.deb` half-configured, the `.rpm` recorded twice (`rpm -q northnarrow`

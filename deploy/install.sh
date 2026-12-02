@@ -4017,10 +4017,13 @@ pkg_handover_stop() {
                 for u in northnarrow-agent northnarrow-watchdog; do
                     if systemctl is-enabled --quiet "$u.service" 2>/dev/null; then UNITS_TO_RESTART+=("$u"); fi
                 done
-                # no restart list (lab r1, KK2R): the end of this step
-                # writes the rpm's %posttrans its own; a list left here
-                # would send a run again with the key down the branch of
-                # units the pre-unpack hook stopped — the agent runs
+                # no restart list (lab r1, KK2R): a list left here would
+                # send a run again with the key down the branch of units
+                # the pre-unpack hook stopped — the agent runs. Only the
+                # end of a handover (PKG_HANDOVER, cleared here) writes the
+                # rpm's %posttrans list; the plain configure ending this
+                # resume takes writes none (an rpm never resumes here: it
+                # has no configure step of its own to run again)
                 rm -f -- "$PKG_RESTART_FILE"
                 UPGRADE=1
                 return 0
