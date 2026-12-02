@@ -128,6 +128,54 @@ does not need `canary-manage`, and a canary operator does not need
 needs explicitly, which is why `canary deploy` works there and not
 with an untouched install key.
 
+### 1.2 No admin socket (admin.pub missing, empty or invalid)
+
+An agent whose `/etc/northnarrow/admin.pub` is missing, empty or holds no
+valid key runs on, protecting the host, but opens **no admin socket**: no
+`unlock`, no trusted-installer window, so no upgrade and no `uninstall.sh`
+(the units refuse a manual stop, and with the hooks pinned their
+enablement links are protected). Since lot M19 it is never silent:
+
+- `systemctl status northnarrow-agent` shows
+  `Status: "DEGRADED: no admin socket — /etc/northnarrow/admin.pub missing, empty or invalid; …"`;
+- the agent's journal has the ERROR line `admin pub key file missing or
+  invalid; admin socket disabled`, and the signed audit log the
+  `integrity_drift` row of kind `subsystem_degraded`, detail `admin socket
+  disabled: …`.
+
+`install.sh` no longer ends an install that way (lot M19): when a key file
+is already at the bootstrap key's name (`/root/northnarrow-admin.key`, an
+earlier install's: a package removal leaves `/root` alone) it leaves that
+file untouched, does not trust it, and writes the new
+key to the first free `/root/northnarrow-admin.key.<n>`; when no admin.pub
+can be made at all it stops (`REFUSED … admin.pub is missing or empty`)
+before starting anything. It also syncs every file the agent needs at start
+to disk before starting it: a power loss right after an install no longer
+brings `admin.pub` (or the install manifest) back empty.
+
+**Recovery** — one boot with both units masked, in which no hook is pinned
+(the same exit as `INSTALL_UPGRADE_UNINSTALL.md` §2 and §3):
+
+```sh
+# 1. reboot; at the boot menu add to the kernel command line (that boot only):
+#      systemd.mask=northnarrow-agent.service systemd.mask=northnarrow-watchdog.service
+#    (or, before the reboot: grubby --update-kernel=ALL --args="…" on RHEL-likes,
+#     and --remove-args after step 3)
+# 2. in that boot, a new admin key — the private half offline, as in §1:
+sudo nn-admin init --priv-out /root/northnarrow-admin.key.new \
+    --pub-append /etc/northnarrow/admin.pub
+sudo sed -i '$ s/[[:space:]]*$/ unlock,audit-read,telemetry-read,trusted-installer,config-manage/' \
+    /etc/northnarrow/admin.pub
+sync
+# 3. a normal reboot: the agent starts with its admin socket
+sudo reboot
+```
+
+Or remove the agent in that masked boot: `sudo ./deploy/uninstall.sh
+--purge` needs no key there. A signed chain that already holds a second
+admin key (`rotate-keys add`) keeps the one-key bootstrap closed: re-create
+the line of a key you still hold rather than a new one when you can.
+
 ---
 
 ## 2. Avoiding lockout: the management carve-out
@@ -438,6 +486,38 @@ success. Not read back yet: the nft ruleset once applied in an episode
   below a protected pid), next to each killed one.
 - **NEUTRALIZE with every offender host-critical** says so, not "no
   offending process attributed".
+
+### 3.6 What the agent never kills or contains (lot M19)
+
+The one comma rule: the product must never break the host it protects. A
+dirty boot once had the agent cut the network of the host's own journal
+daemon. Besides PID 1, the agent, its watchdog and the SSH service, these
+system daemons are never killed, soft-egress-blocked, throttled or
+quarantined by any response — a rule's verdict or the COMBAT ladder:
+
+| Daemon | Recognised by (`/proc/<pid>/exe`, real uid 0, unit of the system manager) |
+|---|---|
+| `systemd-journald` | `/usr/lib/systemd/systemd-journald`, `/lib/systemd/systemd-journald`; `systemd-journald.service`, `systemd-journald@<namespace>.service` |
+| `systemd-udevd` | `/usr/lib/systemd/systemd-udevd`, `/lib/systemd/systemd-udevd`, `/usr/bin/udevadm`, `/bin/udevadm`, `/usr/sbin/udevadm`, `/sbin/udevadm`; `systemd-udevd.service` (and the subtree it delegates) |
+| a package manager while it runs | `/usr/bin/dpkg`, `/usr/bin/apt`, `/usr/bin/apt-get`, `/usr/bin/aptitude`, `/usr/bin/rpm`, `/usr/bin/dnf5`, `/usr/bin/zypper`, `/usr/bin/pacman`, `/sbin/apk`; any unit (an administrator's session runs it) |
+
+- **The response stays at the deny and its record.** What such a process
+  attempts against the agent is still refused by the kernel's hooks and
+  signed (`NN-L-AT-001`, the posture's triggers); only the kill and the
+  containment are not applied. The spared process is in the signed outcome
+  with its reason (`system-daemon(systemd-journald)`, …).
+- **No ISOLATE for them.** Unlike the SSH service, a spared system daemon
+  does not make the ladder isolate the host: a NEUTRALIZE whose offenders
+  are all system daemons kills nothing and stops there; one beside other
+  offenders kills those and stops there too.
+- **Only the process itself.** A maintainer script, a udev `RUN+=`
+  program or anything else below them is judged as before. A copy of the
+  binary run from a shell, as another user, or another binary in their
+  unit is not spared. Python front ends (`dnf`, `yum`,
+  `unattended-upgrade`) run the interpreter's binary and are not
+  recognised by it (the `rpm`/`dpkg` they start are).
+- On a host without systemd the executable and uid 0 decide, as for the
+  SSH service.
 
 ---
 

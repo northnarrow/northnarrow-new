@@ -271,7 +271,9 @@ impl AgentSigningKey {
                 .open(&tmp)?;
             f.write_all(want.as_bytes())?;
             f.sync_all()?;
-            fs::rename(&tmp, &pub_path)
+            fs::rename(&tmp, &pub_path)?;
+            // lot M19: the rename survives a power loss too
+            sync_parent(&pub_path)
         })();
         match written {
             Ok(()) => info!(
@@ -643,6 +645,17 @@ fn persist_signing_key_exclusively(path: &Path, key: &SigningKey) -> Result<()> 
             "the new signing key is at its name, but its temporary name could not be removed"
         );
     }
+    // Lot M19: the key's name on disk before anything is signed with it —
+    // after a power loss the start found the key's data but not its name,
+    // with chains already signed by it (the start then refuses).
+    if let Err(e) = sync_parent(path) {
+        warn!(
+            target: "audit.signing_key",
+            path = %path.display(),
+            error = %e,
+            "the new signing key's directory could not be synced: a power loss now could lose its name"
+        );
+    }
     Ok(())
 }
 
@@ -851,6 +864,16 @@ impl KeyStore {
             Slot::Decided(_) => Err(NoKey::Failed("not loaded".to_string())),
         }
     }
+}
+
+/// Lot M19: `fsync` of the directory holding `path` — a name a rename or a
+/// link just made is on disk only once its directory is (ext4, XFS).
+pub(crate) fn sync_parent(path: &Path) -> std::io::Result<()> {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    fs::File::open(dir)?.sync_all()
 }
 
 #[cfg(test)]

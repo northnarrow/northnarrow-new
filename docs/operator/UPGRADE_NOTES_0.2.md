@@ -742,3 +742,31 @@ the value holds.
   move them back. A drop-in of ours larger than 1 MiB is now quarantined as
   one that cannot be judged whole.
 
+
+## 20. After a power loss: no system daemon contained, no install without its admin key (lot M19)
+
+- **The system daemons the host depends on are never killed or contained.**
+  `systemd-journald`, `systemd-udevd` and a package manager proper while it
+  runs (`dpkg`, `apt-get`, `rpm`, … as root) join PID 1, the agent, its
+  watchdog and the SSH service: no response kills, soft-egress-blocks,
+  throttles or quarantines them, and unlike the SSH service they never make
+  the COMBAT ladder isolate the host. What they attempt against the agent is
+  still refused by the kernel and signed (`COMBAT_RECOVERY.md` §3.6).
+  *For you:* nothing to do. A signed NEUTRALIZE outcome may now name a
+  spared `system-daemon(…)`, and a COMBAT whose only offenders are such
+  daemons ends at NEUTRALIZE without ISOLATE.
+- **An install never ends without `admin.pub`.** With a key file already at
+  `/root/northnarrow-admin.key` and no `admin.pub`, `install.sh` used to
+  warn and leave the agent with no admin socket; it now writes the new key
+  to `/root/northnarrow-admin.key.<n>` (named in its output) and leaves the
+  old file alone; when it cannot make an `admin.pub` at all it stops (exit
+  1) before starting anything. *For you:* take the key from the path the
+  install names; remove the old file if it is not needed. An agent that
+  finds no valid `admin.pub` at start says so in `systemctl status
+  northnarrow-agent` (`DEGRADED: no admin socket …`): `COMBAT_RECOVERY.md`
+  §1.2 is the recovery.
+- **The installer syncs before it starts the agent** (and `nn-admin init`
+  syncs what it writes): a power loss right after an install no longer
+  brings `admin.pub` or the install manifest back empty. *For you:* an
+  install takes the time of one `sync` longer (bounded at 120 s,
+  `NN_SYNC_TIMEOUT`; a slower one is said, not fatal).

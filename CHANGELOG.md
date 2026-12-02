@@ -53,6 +53,22 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   "Feedback report" issue template.
 
 #### Changed
+- Lot M19 (the one comma rule): **the system daemons the host depends on are
+  never killed or contained.** Besides PID 1, the agent, its watchdog and
+  the SSH service, no response — a rule's verdict or the COMBAT ladder —
+  kills, soft-egress-blocks, throttles or quarantines `systemd-journald`
+  (its units, the namespace instances included), `systemd-udevd` (its unit)
+  or a package manager proper while it runs (`dpkg`, `apt-get`, `rpm`, …
+  as root), recognised by the kernel-resolved executable, uid 0 and the
+  system manager's unit. Unlike the SSH service they never push the ladder
+  to ISOLATE: what they attempt is still refused by the kernel's hooks and
+  signed, and that is the whole response to them. Found after a dirty boot
+  in the lab, where the agent cut the host journal's network; the trigger
+  did not recur in 14 power-offs of a guest since (`KNOWN_LIMITATIONS.md`).
+  `COMBAT_RECOVERY.md` §3.6 lists them (ratchet
+  `the_never_contained_system_daemons_are_the_documented_ones`); tests
+  `the_host_s_system_daemons_are_never_contained_or_killed`,
+  `a_system_daemon_offender_is_never_contained_and_never_isolates`.
 - Lot 2.4c: a package upgrade (`apt`, `dnf`, `rpm -U`, `dpkg -i`) hands the
   running agent's BPF-LSM set over to the package's agent when the running
   agent knows the handover: the agent runs on through the unpack, the
@@ -305,6 +321,31 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     other services no longer takes the units' share (one half at most
     against both default slices, two thirds against one).
 #### Fixed
+- Lot M19: **an install could end with no `admin.pub`, and the agent ran
+  with no admin socket — no unlock, no upgrade, no removal.** When a key
+  file was already at `/root/northnarrow-admin.key` (an earlier install's:
+  a package removal leaves `/root` alone) `install.sh` only warned and went
+  on; found in the lab on AlmaLinux 9, where the agent then could not be
+  removed short of a boot with its units masked. The old file is now left
+  untouched and not trusted, the new key goes to the first free
+  `<path>.<n>`, and an install that cannot make an `admin.pub` (`nn-admin
+  init` failing, an empty one) stops before starting anything. The agent
+  that still finds none says it in its unit's status line (`systemctl
+  status`: `DEGRADED: no admin socket …`) besides its ERROR line and signed
+  record; `COMBAT_RECOVERY.md` §1.2 gives the recovery. Tests
+  `a_fresh_install_never_ends_without_an_admin_pub`,
+  `an_agent_without_its_admin_pub_says_it_in_its_status_line`.
+- Lot M19: **a power loss right after an install could bring back the files
+  the agent needs at start empty or missing.** `install.sh` synced nothing
+  (`admin.pub`, the configs, the units, the install manifest, the overlays'
+  signatures): it now syncs every filesystem before any unit starts, and
+  before a rollback restarts the previous version (ratchet
+  `every_agent_start_of_the_installer_follows_a_durable_sync`). `nn-admin
+  init` syncs the key and `admin.pub` and their directory; the agent syncs
+  the directory after it mints its signing key, publishes its public half
+  or creates the vault's master key (the name could be lost, not the
+  bytes), and writes the previous boot's id through the atomic writer
+  (synced: it was neither).
 - Lot 2.4b: **about twenty of the agent's BPF-LSM links were not pinned
   and dropped at every restart or crash.** The FIM observers and the
   file-open sensor's programs (ten), the exploit guard's three LSM

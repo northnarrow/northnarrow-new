@@ -1344,6 +1344,26 @@ reads `would have: <action>` when `enforcing` would have acted. The
 [rule catalogue](https://github.com/northnarrow/northnarrow-new/blob/main/docs/detection/RULE_CATALOGUE.md)
 lists the known false positives of each rule.
 
+- **The system daemons are spared, by their executable (lot M19).**
+  `systemd-journald`, `systemd-udevd` and a package manager proper are
+  never killed or contained, and never make the ladder isolate the host
+  (COMBAT_RECOVERY.md §3.6); what they attempt is still refused and signed.
+  The package managers written in Python (`dnf`, `yum`,
+  `unattended-upgrade`) run the interpreter's binary and are not
+  recognised: the `rpm` or `dpkg` they start are. A power loss *during* an
+  install or upgrade, before its sync, can still leave a half-installed
+  tree (the transaction's rollback or a re-run repairs it); one after the
+  sync no longer loses `admin.pub` or the install manifest. What made the
+  agent contain `systemd-journald` once in the lab — on the boot after the
+  whole development machine lost power during an install — was not found
+  again: 14 power-offs of a guest (Ubuntu 24.04 on ext4, AlmaLinux 9
+  on xfs, Debian 13), during an upgrade and right after a fresh install,
+  each followed by journald replacing its uncleanly closed files, raised no
+  COMBAT and no response. Should it recur, journald stays out of reach and
+  the signed record names the trigger.
+  *Evidence:* `the_host_s_system_daemons_are_never_contained_or_killed`,
+  `a_system_daemon_offender_is_never_contained_and_never_isolates`,
+  `every_agent_start_of_the_installer_follows_a_durable_sync`; lot M19.
 - **Do not switch a host that matters to `enforcing` yet.** The
   benign-workload harness (lot 2.8a; results in
   `docs/validation/results/benign-2026-11-30-*.md`) ran ordinary

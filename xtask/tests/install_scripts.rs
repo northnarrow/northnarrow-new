@@ -11258,3 +11258,170 @@ fn the_package_s_files_are_kept_by_their_inodes_until_the_previous_set_is_gone()
     ));
     assert!(read("deploy/release/pkg/postrm.sh").contains("rm -f \"${f%/*}/.${f##*/}.nn-keep\""));
 }
+
+/// `bootstrap_admin_pub` of install.sh on the case's directory: `etc/`
+/// (`admin.pub` as `pub_before`, `None`: absent), the key files `keys`
+/// already in `root/`, and a stub `nn-admin` that writes a key and appends
+/// a public line, or fails (`init_fails`). Returns the status, stderr, the
+/// admin.pub after it and the files of `root/` (name and content).
+fn bootstrap_admin_pub(
+    case: &str,
+    pub_before: Option<&str>,
+    keys: &[&str],
+    init_fails: bool,
+) -> (bool, String, Option<String>, Vec<(String, String)>) {
+    let dir = case_dir(case);
+    for d in ["etc", "root", "bin"] {
+        fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    if let Some(p) = pub_before {
+        fs::write(dir.join("etc/admin.pub"), p).unwrap();
+    }
+    for k in keys {
+        fs::write(dir.join("root").join(k), format!("old {k}\n")).unwrap();
+    }
+    let stub = if init_fails {
+        "#!/bin/bash\nexit 3\n".to_string()
+    } else {
+        // `init --priv-out <p> --pub-append <a>`: refuses an existing key
+        "#!/bin/bash\n[[ -e $3 ]] && exit 4\necho new-key > \"$3\"\n\
+         printf '# nn-admin generated\\n%s\\n' abcd >> \"$5\"\n"
+            .to_string()
+    };
+    let nn_admin = dir.join("bin/nn-admin");
+    fs::write(&nn_admin, stub).unwrap();
+    fs::set_permissions(&nn_admin, fs::Permissions::from_mode(0o755)).unwrap();
+    let script = format!(
+        "set -euo pipefail\nETC_DIR=\"$1/etc\"\nBIN_DIR=\"$1/bin\"\n\
+         ADMIN_KEY_OUT=\"$1/root/northnarrow-admin.key\"\n{}\nbootstrap_admin_pub\n",
+        block("deploy/install.sh", "admin_pub_bootstrap")
+    );
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .arg("bash")
+        .arg(&dir)
+        .output()
+        .expect("bash runs");
+    let mut root: Vec<(String, String)> = fs::read_dir(dir.join("root"))
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                fs::read_to_string(e.path()).unwrap(),
+            )
+        })
+        .collect();
+    root.sort();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        fs::read_to_string(dir.join("etc/admin.pub")).ok(),
+        root,
+    )
+}
+
+/// Lot M19 (named): a key file left at the bootstrap key's name by an
+/// earlier install (`uninstall.sh --purge` keeps the operator's private
+/// key) left a fresh install with NO admin.pub — a WARNING only — and the
+/// agent ran with no admin socket: no unlock, no upgrade, no removal (a
+/// silent operator lockout, found in the lab on AlmaLinux 9). Now the old
+/// file is left untouched and not trusted, a new key goes to the first free
+/// `<name>.<n>`, and an install that cannot make an admin.pub (`nn-admin
+/// init` failing, an empty one) stops before any unit starts.
+#[test]
+fn a_fresh_install_never_ends_without_an_admin_pub() {
+    const KEY: &str = "northnarrow-admin.key";
+    let key = |n: &str, body: &str| (n.to_string(), body.to_string());
+    // a stale key at the name: a new key beside it, admin.pub made
+    let (ok, err, admin_pub, root) = bootstrap_admin_pub("admin-pub-stale", None, &[KEY], false);
+    assert!(ok, "{err}");
+    let admin_pub = admin_pub.expect("admin.pub made");
+    assert!(
+        admin_pub.contains("abcd unlock,audit-read,telemetry-read,trusted-installer,config-manage"),
+        "{admin_pub}"
+    );
+    assert_eq!(
+        root,
+        vec![
+            key(KEY, "old northnarrow-admin.key\n"),
+            key(&format!("{KEY}.1"), "new-key\n")
+        ],
+        "the stale key untouched, the new one beside it"
+    );
+    assert!(
+        err.contains("NOT trusted") && err.contains(&format!("{KEY}.1")),
+        "{err}"
+    );
+    // `.1` taken too: `.2`
+    let (ok, err, _, root) =
+        bootstrap_admin_pub("admin-pub-stale2", None, &[KEY, &format!("{KEY}.1")], false);
+    assert!(ok, "{err}");
+    assert!(
+        root.contains(&key(&format!("{KEY}.2"), "new-key\n")),
+        "{root:?}"
+    );
+    // no key yet: at the name, as before
+    let (ok, err, admin_pub, root) = bootstrap_admin_pub("admin-pub-fresh", None, &[], false);
+    assert!(ok && admin_pub.is_some(), "{err}");
+    assert_eq!(root, vec![key(KEY, "new-key\n")]);
+    // nn-admin init failing: refused, nothing to run with
+    let (ok, err, admin_pub, _) = bootstrap_admin_pub("admin-pub-init-fails", None, &[], true);
+    assert!(!ok, "an install with no admin.pub must stop: {err}");
+    assert!(admin_pub.is_none());
+    assert!(
+        err.contains("REFUSED") && err.contains("No admin socket"),
+        "{err}"
+    );
+    // an empty admin.pub: refused too, never "already present"
+    let (ok, err, _, _) = bootstrap_admin_pub("admin-pub-empty", Some(""), &[], false);
+    assert!(!ok, "{err}");
+    assert!(err.contains("REFUSED"), "{err}");
+    // the operator's admin.pub: untouched, no key made
+    let (ok, err, admin_pub, root) =
+        bootstrap_admin_pub("admin-pub-kept", Some("ops-key unlock\n"), &[KEY], false);
+    assert!(ok, "{err}");
+    assert_eq!(admin_pub.as_deref(), Some("ops-key unlock\n"));
+    assert_eq!(root, vec![key(KEY, "old northnarrow-admin.key\n")]);
+}
+
+/// Lot M19 (ratchet): every start of the agent by install.sh follows a
+/// `durable_sync` — the files it needs at start (admin.pub, the keys, the
+/// configs, the units, the manifest, the overlays' signatures) were never
+/// synced, and a power loss right after an install could bring one back
+/// empty or missing. Also: admin.pub is made before that sync.
+#[test]
+fn every_agent_start_of_the_installer_follows_a_durable_sync() {
+    let text = read("deploy/install.sh");
+    let sync_def = text.find("durable_sync() {").expect("durable_sync defined");
+    let body = block("deploy/install.sh", "durable_sync");
+    assert!(body.contains("sync"), "{body}");
+    // the main flow's call, after the definition
+    let main_sync = text
+        .match_indices("\ndurable_sync\n")
+        .map(|(i, _)| i)
+        .find(|i| *i > sync_def)
+        .expect("the main flow calls durable_sync");
+    let bootstrap = text
+        .find("\nbootstrap_admin_pub || exit 1\n")
+        .expect("the main flow makes admin.pub");
+    assert!(bootstrap < main_sync, "admin.pub is made before the sync");
+    for start in [
+        "if (( HANDOVER )) && ! handover_start_agent; then",
+        "    start_units \"${UNITS_TO_RESTART[@]}\"\n    if [[ $MODE == configure ]]",
+        "if ! systemctl enable --now northnarrow-agent.service; then",
+    ] {
+        let at = text
+            .find(start)
+            .unwrap_or_else(|| panic!("install.sh: no `{start}`"));
+        assert!(main_sync < at, "`{start}` before the durable sync");
+    }
+    // the rollback's restart of the previous version too
+    let rollback = section("deploy/install.sh", "txn_rollback() {", "start_units() {");
+    let restart = rollback
+        .find("start_units \"${UNITS_TO_RESTART[@]}\"")
+        .expect("the rollback restarts the units");
+    let synced = rollback.find("durable_sync").expect("the rollback syncs");
+    assert!(synced < restart, "the rollback syncs before its restart");
+}

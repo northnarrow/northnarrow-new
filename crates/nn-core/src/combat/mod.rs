@@ -1650,14 +1650,30 @@ impl<H: CombatHost> Inner<H> {
                     // ISOLATE below.
                     let (actionable, spared) = self.split_protected(&refs);
                     let actionable_pids: Vec<u32> = actionable.iter().map(|r| r.pid()).collect();
+                    // Lot M19 (the one comma rule): a spared system daemon
+                    // (journald, udevd, a package manager) is no reason to
+                    // ISOLATE — the kernel refused what it did, the agent
+                    // signed it, and that is the whole response to it.
+                    let escalating = spared.iter().any(|(_, why)| why.escalates());
                     for (pid, why) in &spared {
-                        warn!(
-                            target: "combat.ladder",
-                            pid,
-                            protected = %why,
-                            "COMBAT: NEUTRALIZE refusing to kill host-critical offender — \
-                             spared; threat to be contained at the network level (ISOLATE)"
-                        );
+                        if why.escalates() {
+                            warn!(
+                                target: "combat.ladder",
+                                pid,
+                                protected = %why,
+                                "COMBAT: NEUTRALIZE refusing to kill host-critical offender — \
+                                 spared; threat to be contained at the network level (ISOLATE)"
+                            );
+                        } else {
+                            warn!(
+                                target: "combat.ladder",
+                                pid,
+                                protected = %why,
+                                "COMBAT: NEUTRALIZE refusing to kill a system daemon the host \
+                                 depends on — spared; the kernel's deny and its signed record \
+                                 are the response, no escalation for it"
+                            );
+                        }
                     }
                     // Lot 370 (F10-1): under the gate the decision is
                     // logged as one — nothing will be killed.
@@ -1701,6 +1717,20 @@ impl<H: CombatHost> Inner<H> {
                     // straight to ISOLATE without troubling the actuator
                     // (calling neutralize(&[]) would mislabel the cause as
                     // "no offender attributed").
+                    if actionable.is_empty() && !spared.is_empty() && !escalating {
+                        warn!(
+                            target: "combat.ladder",
+                            spared = %fmt_protected(&spared),
+                            "COMBAT: every attributed offender is a system daemon the agent never \
+                             kills or contains — nothing killed, no ISOLATE; the denies stand"
+                        );
+                        self.record_outcome(neutralize_outcome(
+                            trigger,
+                            &NeutralizeReport::default(),
+                            &spared,
+                        ));
+                        return;
+                    }
                     if actionable.is_empty() && !spared.is_empty() {
                         warn!(
                             target: "combat.ladder",
@@ -1734,7 +1764,7 @@ impl<H: CombatHost> Inner<H> {
                         }
                     }
                     match outcome {
-                        NeutralizeOutcome::Contained if spared.is_empty() => {
+                        NeutralizeOutcome::Contained if !escalating => {
                             info!(
                                 target: "combat.ladder",
                                 offenders = ?actionable_pids,
@@ -1745,7 +1775,7 @@ impl<H: CombatHost> Inner<H> {
                         }
                         // Lot 370 (F10-1): decided as a containment would
                         // be (no ISOLATE for it), said as what it is.
-                        NeutralizeOutcome::WouldHaveContained if spared.is_empty() => {
+                        NeutralizeOutcome::WouldHaveContained if !escalating => {
                             warn!(
                                 target: "combat.ladder",
                                 offenders = ?actionable_pids,

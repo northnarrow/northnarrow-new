@@ -19,6 +19,13 @@
 //!   so absent this guard the ladder *could* kill it.
 //! - **The SSH service** — killing or net-cutting `sshd` can lock the
 //!   remote operator out of a host that just escalated, with no console.
+//! - **The system daemons** (lot M19) — `systemd-journald`,
+//!   `systemd-udevd` and a package manager while it runs. A dirty boot
+//!   once had the agent net-cut the host's journald: the product must never
+//!   break the host it protects. These are spared too, and unlike the
+//!   others they never push the ladder to ISOLATE
+//!   ([`ProtectedReason::escalates`]): the kernel already refused what they
+//!   did and the agent signed it; the response stays there.
 //!
 //! So this guard names those processes. The ladder consults it before any
 //! per-PID action and, instead of acting on a protected PID, **skips +
@@ -52,6 +59,16 @@ pub enum ProtectedReason {
     /// The SSH service (`sshd`) — killing/cutting it can lock the operator
     /// out of a host that just escalated.
     SshService,
+    /// Lot M19: the host's journal (`systemd-journald`, its units) — every
+    /// service's log, the agent's own included, goes through it.
+    Journald,
+    /// Lot M19: the device manager (`systemd-udevd`, its unit) — the
+    /// host's disks, network links and their names.
+    Udevd,
+    /// Lot M19: a package manager proper while it runs (`dpkg`, `rpm`,
+    /// `apt-get`, …, as root) — killed mid-transaction it leaves the host
+    /// half-upgraded.
+    PackageManager,
 }
 
 impl ProtectedReason {
@@ -61,6 +78,30 @@ impl ProtectedReason {
             ProtectedReason::AgentSelf => "northnarrow-agent(self)",
             ProtectedReason::Watchdog => "northnarrow-watchdog",
             ProtectedReason::SshService => "ssh-service(sshd)",
+            ProtectedReason::Journald => "system-daemon(systemd-journald)",
+            ProtectedReason::Udevd => "system-daemon(systemd-udevd)",
+            ProtectedReason::PackageManager => "system-daemon(package-manager)",
+        }
+    }
+
+    /// Lot M19 (the one comma rule): whether an offender spared for this
+    /// reason makes the process-level containment insufficient, so that a
+    /// locked COMBAT goes on to ISOLATE. The agent's stack, init and the
+    /// SSH service do: a threat hiding as one of them is uncontainable
+    /// below the host. The system daemons the host's own logging, devices
+    /// and maintenance hang on do not: what they did was already refused by
+    /// the kernel's deny and signed, and a false positive on them must not
+    /// cut the host off its network — the response to them stays at the
+    /// deny and its record.
+    pub fn escalates(&self) -> bool {
+        match self {
+            ProtectedReason::Init
+            | ProtectedReason::AgentSelf
+            | ProtectedReason::Watchdog
+            | ProtectedReason::SshService => true,
+            ProtectedReason::Journald
+            | ProtectedReason::Udevd
+            | ProtectedReason::PackageManager => false,
         }
     }
 }

@@ -16187,3 +16187,26 @@ no level changed.
   development host with a real FUSE daemon that answers only INIT: 0.03 s
   for the round's, the close's and the installer's passes), never waited
   on, never moved.
+- **Lot M19 — robustness after an unclean power-off (lane M; no level
+  change).** Two lab findings after a power cut. (1) The agent had moved
+  `systemd-journald` into its blocked scope: `systemd-journald`,
+  `systemd-udevd` and a package manager proper while it runs now join PID 1,
+  the agent, its watchdog and the SSH service among the processes no
+  automatic response touches (executable, uid 0 and unit), and they never
+  push the ladder to ISOLATE; what they attempt is still refused and signed.
+  (2) An install over a key file left in `/root` ended with no `admin.pub`
+  and an agent without its admin socket: the new key now goes beside the old
+  file, an install that cannot make an `admin.pub` stops before starting
+  anything, the agent says a missing one in its status line, and the
+  installer syncs before any unit starts (`nn-admin init` and the agent's
+  key writes sync their directories). Lab, as measured: 14 hard
+  power-offs of a guest (QEMU killed) on Ubuntu 24.04 (ext4), AlmaLinux 9
+  (xfs) and Debian 13 — during an in-place upgrade (the cuts fell after the
+  install manifest was written, before or right after the sync: the
+  installer's output reaches the host in blocks) and right after a fresh
+  install over a stale key; every boot after showed journald replacing its
+  uncleanly closed files, and none raised COMBAT or a response; the agent
+  came back active with its admin socket each time, and the fresh install's
+  `admin.pub` (one key) and manifest survived the cut, the stale key
+  untouched beside the new `.1`. The journald containment itself did not
+  recur.

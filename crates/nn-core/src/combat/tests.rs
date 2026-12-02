@@ -941,6 +941,97 @@ fn neutralize_all_offenders_protected_isolates_without_killing() {
     );
 }
 
+// ── Lot M19 (the one comma rule): a system daemon the host depends on
+//    (journald, udevd, a package manager) is spared the soft egress block
+//    and the kill, and NEVER pushes the ladder to ISOLATE — a dirty boot had
+//    the agent net-cut the host's journald ──
+#[test]
+fn a_system_daemon_offender_is_never_contained_and_never_isolates() {
+    let win = Duration::from_secs(30);
+    for daemon in [
+        ProtectedReason::Journald,
+        ProtectedReason::Udevd,
+        ProtectedReason::PackageManager,
+    ] {
+        // the daemon alone: no soft block, no kill, no ISOLATE
+        let mut prot = HashMap::new();
+        prot.insert(354, daemon);
+        let (l, rec, reasons) = ladder_protected(NeutralizeOutcome::Contained, win, prot);
+        let t0 = Instant::now();
+        l.engage(&entry(Some(354), Some(TriggerType::AntiTamperDenial)), t0);
+        l.tick(t0 + win + Duration::from_secs(1));
+        assert_eq!(l.current_stage(), Some(CombatStage::Neutralize), "{daemon}");
+        let log = rec.log();
+        assert!(
+            !log.iter()
+                .any(|e| e.starts_with("soft_block") || e.starts_with("neutralize")),
+            "{daemon}: a system daemon never reaches the actuator: {log:?}"
+        );
+        assert!(!log.iter().any(|e| e == "isolate"), "{daemon}: {log:?}");
+        assert!(
+            reasons
+                .lock()
+                .iter()
+                .any(|(to, r)| to == "NEUTRALIZE" && r.contains(daemon.as_str())),
+            "{daemon}: the NEUTRALIZE record names the spared daemon: {:?}",
+            reasons.lock()
+        );
+
+        // beside a killable offender: that one is killed, the host stays up
+        let mut prot = HashMap::new();
+        prot.insert(354, daemon);
+        let (l, rec, _) = ladder_protected(NeutralizeOutcome::Contained, win, prot);
+        l.engage(&entry(Some(5000), Some(TriggerType::AntiTamperDenial)), t0);
+        l.engage(&entry(Some(354), None), t0);
+        l.tick(t0 + win + Duration::from_secs(1));
+        assert_eq!(l.current_stage(), Some(CombatStage::Neutralize), "{daemon}");
+        let log = rec.log();
+        assert!(
+            log.iter().any(|e| e == "neutralize:[5000]"),
+            "{daemon}: {log:?}"
+        );
+        assert!(!log.iter().any(|e| e == "isolate"), "{daemon}: {log:?}");
+
+        // detect-only: the killable offender would have been contained — no
+        // ISOLATE for the daemon either
+        let mut prot = HashMap::new();
+        prot.insert(354, daemon);
+        let (l, rec, _) = ladder_protected(NeutralizeOutcome::WouldHaveContained, win, prot);
+        l.engage(&entry(Some(5000), Some(TriggerType::AntiTamperDenial)), t0);
+        l.engage(&entry(Some(354), None), t0);
+        l.tick(t0 + win + Duration::from_secs(1));
+        assert_eq!(l.current_stage(), Some(CombatStage::Neutralize), "{daemon}");
+        assert!(!rec.log().iter().any(|e| e == "isolate"), "{daemon}");
+
+        // its outbound connect during INVESTIGATE (the jump-ahead): no ISOLATE
+        let mut prot = HashMap::new();
+        prot.insert(354, daemon);
+        let (l, rec, _) =
+            ladder_protected(NeutralizeOutcome::Contained, Duration::from_secs(300), prot);
+        l.engage(
+            &entry(Some(354), Some(TriggerType::ExfiltrationPattern)),
+            t0,
+        );
+        l.observe(
+            &tcp_connect(354, [203, 0, 113, 9]),
+            t0 + Duration::from_secs(2),
+        );
+        assert_ne!(l.current_stage(), Some(CombatStage::Isolate), "{daemon}");
+        assert!(!rec.log().iter().any(|e| e == "isolate"), "{daemon}");
+    }
+    // one escalating host-critical offender beside the daemon: ISOLATE as before
+    let mut prot = HashMap::new();
+    prot.insert(354, ProtectedReason::Journald);
+    prot.insert(4242, ProtectedReason::SshService);
+    let (l, rec, _) = ladder_protected(NeutralizeOutcome::Contained, win, prot);
+    let t0 = Instant::now();
+    l.engage(&entry(Some(354), Some(TriggerType::AntiTamperDenial)), t0);
+    l.engage(&entry(Some(4242), None), t0);
+    l.tick(t0 + win + Duration::from_secs(1));
+    assert_eq!(l.current_stage(), Some(CombatStage::Isolate));
+    assert!(rec.log().iter().any(|e| e == "isolate"));
+}
+
 // ── Guard: engage skips soft-egress on a protected offender WITHOUT a
 //    spurious immediate isolation (INVESTIGATE keeps the network up) ──
 #[test]

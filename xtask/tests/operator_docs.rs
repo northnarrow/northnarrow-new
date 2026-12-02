@@ -722,3 +722,48 @@ fn every_daemon_exit_status_is_a_row_of_the_operator_tables() {
         "NN_ADMIN.md points to the watchdog's table"
     );
 }
+
+/// The `"…"` literals of `text`.
+fn quoted(text: &str) -> Vec<String> {
+    text.split('"')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Lot M19 (ratchet): the system daemons the agent never kills or contains
+/// (`SYSTEM_DAEMONS` of crates/nn-linux/src/combat/protected.rs) are the
+/// ones COMBAT_RECOVERY.md §3.6 lists, every executable and unit by name —
+/// an operator reads there which processes no response touches.
+#[test]
+fn the_never_contained_system_daemons_are_the_documented_ones() {
+    let src = read("crates/nn-linux/src/combat/protected.rs");
+    let start = src
+        .find("pub const SYSTEM_DAEMONS: &[SystemDaemon] = &[")
+        .expect("SYSTEM_DAEMONS");
+    let table = &src[start..start + src[start..].find("\n];").expect("end of the table")];
+    let mut names = quoted(table);
+    if table.contains("crate::journald_identity::JOURNALD_PATHS") {
+        let ident = read("crates/nn-linux/src/journald_identity.rs");
+        let s = ident
+            .find("pub const JOURNALD_PATHS")
+            .expect("JOURNALD_PATHS");
+        names.extend(quoted(&ident[s..s + ident[s..].find("];").expect("end")]));
+    }
+    assert!(names.len() > 10, "{names:?}");
+    let doc = read("docs/operator/COMBAT_RECOVERY.md");
+    let s = doc
+        .find("### 3.6 What the agent never kills or contains")
+        .expect("COMBAT_RECOVERY.md §3.6");
+    let section = &doc[s..s + doc[s..].find("\n## ").expect("next section")];
+    for name in &names {
+        let shown = name
+            .strip_suffix('@')
+            .map_or(format!("`{name}`"), |t| format!("`{t}@"));
+        assert!(
+            section.contains(&shown),
+            "COMBAT_RECOVERY.md §3.6 does not name {shown} (SYSTEM_DAEMONS)"
+        );
+    }
+}

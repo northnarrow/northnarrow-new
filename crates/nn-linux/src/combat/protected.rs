@@ -59,6 +59,25 @@
 //! each went. The boot declares the missing capability
 //! ([`crate::response::caps_preflight`]).
 //!
+//! ### The system daemons (lot M19)
+//!
+//! A dirty boot once had the agent net-cut the host's `systemd-journald`.
+//! The one comma rule: the product never breaks the host it protects. A
+//! short list of system daemons ([`SYSTEM_DAEMONS`]) is spared like the
+//! SSH service — by the kernel-resolved executable, real uid 0 and the
+//! system manager's unit — and, unlike it, never pushes the ladder to
+//! ISOLATE ([`ProtectedReason::escalates`]): `systemd-journald` (its
+//! units, the namespace instances included), `systemd-udevd` (its unit;
+//! on current systemd its executable is `udevadm`), and a package manager
+//! proper while it runs (`dpkg`, `rpm`, `apt-get`, … as root, in any
+//! unit: an administrator's session runs it). Only the process itself is
+//! spared: a maintainer script, a udev `RUN+=` program or anything else
+//! below it is judged as before. Python front ends (`dnf`, `yum`,
+//! `unattended-upgrade`) run the interpreter's binary and are not
+//! recognised by it. What these processes do is still refused by the
+//! kernel's deny hooks and signed; only the kill and the containment are
+//! not theirs.
+//!
 //! The guard is injected into nn-core's `CombatLadder` as a trait object
 //! (like the actuator/evidence) so the ladder stays a pure, deterministic
 //! state machine in unit tests while production reads the live `/proc`.
@@ -81,6 +100,70 @@ use nn_core::response::cgroup::components;
 /// [`crate::posture::lineage::AUTH_BINARY_EXES`], kept local so this guard
 /// names only the SSH service, not the wider PAM-auth set.
 pub const SSHD_EXES: &[&str] = &["/usr/sbin/sshd", "/usr/libexec/openssh/sshd"];
+
+/// Lot M19: a system daemon the agent never kills or contains — its
+/// executables (kernel-resolved `/proc/<pid>/exe`) and the units of the
+/// system manager it runs in (unit names or `prefix@` instances; empty:
+/// any unit, or none).
+#[derive(Debug)]
+pub struct SystemDaemon {
+    pub reason: ProtectedReason,
+    pub exes: &'static [&'static str],
+    pub units: &'static [&'static str],
+}
+
+/// Lot M19 (the one comma rule): the system daemons the host's own
+/// logging, devices and maintenance hang on. Documented in
+/// docs/operator/COMBAT_RECOVERY.md ("What the agent never kills or
+/// contains"); xtask's `operator_docs` keeps the two lists equal.
+pub const SYSTEM_DAEMONS: &[SystemDaemon] = &[
+    SystemDaemon {
+        reason: ProtectedReason::Journald,
+        exes: crate::journald_identity::JOURNALD_PATHS,
+        units: &["systemd-journald.service", "systemd-journald@"],
+    },
+    SystemDaemon {
+        reason: ProtectedReason::Udevd,
+        exes: &[
+            "/usr/lib/systemd/systemd-udevd",
+            "/lib/systemd/systemd-udevd",
+            "/usr/bin/udevadm",
+            "/bin/udevadm",
+            "/usr/sbin/udevadm",
+            "/sbin/udevadm",
+        ],
+        units: &["systemd-udevd.service"],
+    },
+    SystemDaemon {
+        reason: ProtectedReason::PackageManager,
+        exes: &[
+            "/usr/bin/dpkg",
+            "/usr/bin/apt",
+            "/usr/bin/apt-get",
+            "/usr/bin/aptitude",
+            "/usr/bin/rpm",
+            "/usr/bin/dnf5",
+            "/usr/bin/zypper",
+            "/usr/bin/pacman",
+            "/sbin/apk",
+        ],
+        units: &[],
+    },
+];
+
+/// Lot M19: `unit` is one of `units` — a name, or an instance of a
+/// `<template>@` entry: `<template>@<instance>.service`, judged by its
+/// components (the template and the type), never by a prefix.
+fn unit_in(unit: &str, units: &[&str]) -> bool {
+    units.iter().any(|u| match u.split_once('@') {
+        Some((template, "")) => unit
+            .rsplit_once('.')
+            .and_then(|(stem, kind)| (kind == "service").then_some(stem))
+            .and_then(|stem| stem.split_once('@'))
+            .is_some_and(|(t, instance)| t == template && !instance.is_empty()),
+        _ => unit == *u,
+    })
+}
 
 /// Production guard: PID 1 + the agent + the watchdog (reused
 /// `ExemptPids` slot, re-verified inline by exe) + sshd, both identified
@@ -241,6 +324,29 @@ impl SystemProtectedProcs {
         }
     }
 
+    /// Lot M19: the system daemon `pid` is ([`SYSTEM_DAEMONS`]): one of its
+    /// executables, run as root, in one of its units of the system manager
+    /// — on a host without systemd, the executable and uid 0 alone (as the
+    /// SSH service).
+    fn system_daemon(&self, pid: u32, exe: &Path) -> Option<ProtectedReason> {
+        let daemon = SYSTEM_DAEMONS
+            .iter()
+            .find(|d| d.exes.iter().any(|e| Path::new(e) == exe))?;
+        if self.real_uid(pid) != Some(0) {
+            return None;
+        }
+        if daemon.units.is_empty() {
+            return Some(daemon.reason);
+        }
+        let in_unit = match self.cgroup_path(pid) {
+            Some(path) if has_unit(&path) => {
+                daemon_unit_of(&path).is_some_and(|u| unit_in(u, daemon.units))
+            }
+            _ => !self.host_runs_systemd(),
+        };
+        in_unit.then_some(daemon.reason)
+    }
+
     /// Lot 312 (N5): PID 1 runs in systemd's `/init.scope` — a host whose
     /// processes the system manager places in units.
     fn host_runs_systemd(&self) -> bool {
@@ -261,6 +367,16 @@ impl SystemProtectedProcs {
                     "the verified watchdog (pid and start time)",
                 )
             } else if self.real_uid(pid) == Some(0) {
+                // lot M19: a system daemon's unit (journald's, udevd's, with
+                // the subtree it delegates)
+                let daemon = self.cgroup_path(pid).and_then(|p| {
+                    daemon_unit_of(&p).and_then(|u| {
+                        SYSTEM_DAEMONS
+                            .iter()
+                            .find(|d| !d.units.is_empty() && unit_in(u, d.units))
+                            .map(|d| d.reason)
+                    })
+                });
                 match self.system_unit(pid) {
                     Some(unit) if is_ssh_unit(&unit) => {
                         (Some(ProtectedReason::SshService), "uid 0 in an SSH unit")
@@ -269,7 +385,13 @@ impl SystemProtectedProcs {
                         Some(ProtectedReason::Watchdog),
                         "uid 0 in northnarrow-watchdog.service",
                     ),
-                    _ => (None, "uid 0 outside the SSH and watchdog units"),
+                    _ => match daemon {
+                        Some(reason) => (Some(reason), "uid 0 in a system daemon's unit"),
+                        None => (
+                            None,
+                            "uid 0 outside the SSH, watchdog and system daemons' units",
+                        ),
+                    },
                 }
             } else {
                 (None, "not uid 0")
@@ -345,6 +467,22 @@ fn system_unit_of(path: &str) -> Option<&str> {
     .then_some(*unit)
 }
 
+/// Lot M19: the unit of the system manager a system daemon runs in — as
+/// [`system_unit_of`], and also when the unit delegates a subtree of its
+/// own below it (current systemd puts udevd in
+/// `systemd-udevd.service/udev`): the first unit after the slices, with
+/// no other unit below it.
+fn daemon_unit_of(path: &str) -> Option<&str> {
+    let parts = components(path)?;
+    let (first, rest) = parts.split_first()?;
+    if !SYSTEM_SLICES.contains(first) {
+        return None;
+    }
+    let at = rest.iter().position(|c| unit_type(c) != Some("slice"))?;
+    let (unit, below) = (rest[at], &rest[at + 1..]);
+    (is_unit(unit) && !below.iter().any(|c| is_unit(c))).then_some(unit)
+}
+
 /// A unit that runs processes: `*.service` or `*.scope`.
 fn is_unit(component: &str) -> bool {
     matches!(unit_type(component), Some("service" | "scope"))
@@ -371,7 +509,10 @@ pub fn spare_of(reason: ProtectedReason) -> crate::response::kill::Spare {
         ProtectedReason::Init | ProtectedReason::AgentSelf | ProtectedReason::Watchdog => {
             Spare::tree(reason.as_str())
         }
-        ProtectedReason::SshService => Spare::process(reason.as_str()),
+        ProtectedReason::SshService
+        | ProtectedReason::Journald
+        | ProtectedReason::Udevd
+        | ProtectedReason::PackageManager => Spare::process(reason.as_str()),
     }
 }
 
@@ -408,7 +549,7 @@ impl ProtectedProcs for SystemProtectedProcs {
         if self.is_ssh_service(pid, &exe) {
             return Some(ProtectedReason::SshService);
         }
-        None
+        self.system_daemon(pid, &exe)
     }
 }
 
@@ -557,6 +698,224 @@ mod tests {
                 g.protected_reason(pid).is_some(),
                 protected,
                 "case {pid} (its real id in the table above) in {cgroup}"
+            );
+        }
+    }
+
+    /// Lot M19 (the one comma rule): a dirty boot had the agent net-cut
+    /// the host's journald. journald, udevd and a package manager running as
+    /// root in their units are spared — the process alone, never pushing
+    /// the ladder to ISOLATE; the same binaries elsewhere, as another user,
+    /// deleted, or another binary in their units, are not.
+    #[test]
+    fn the_host_s_system_daemons_are_never_contained_or_killed() {
+        use ProtectedReason::{Journald, PackageManager, Udevd};
+        const JOURNALD: &str = "/usr/lib/systemd/systemd-journald";
+        const SESSION: &str = "/user.slice/user-1000.slice/session-3.scope";
+        let tmp = TempDir::new().unwrap();
+        // a host whose PID 1 is systemd
+        link_exe(tmp.path(), 1, "/usr/lib/systemd/systemd");
+        proc_identity(tmp.path(), 1, 0, "/init.scope");
+        let cases: &[(u32, &str, u32, &str, Option<ProtectedReason>)] = &[
+            (
+                354,
+                JOURNALD,
+                0,
+                "/system.slice/systemd-journald.service",
+                Some(Journald),
+            ),
+            (
+                355,
+                "/lib/systemd/systemd-journald",
+                0,
+                "/system.slice/system-systemd\\x2djournald.slice/systemd-journald@northnarrow.service",
+                Some(Journald),
+            ),
+            (
+                400,
+                "/usr/bin/udevadm",
+                0,
+                "/system.slice/systemd-udevd.service/udev",
+                Some(Udevd),
+            ),
+            (
+                401,
+                "/usr/lib/systemd/systemd-udevd",
+                0,
+                "/system.slice/systemd-udevd.service",
+                Some(Udevd),
+            ),
+            (500, "/usr/bin/dpkg", 0, SESSION, Some(PackageManager)),
+            (
+                501,
+                "/usr/bin/rpm",
+                0,
+                "/system.slice/packagekit.service",
+                Some(PackageManager),
+            ),
+            (
+                502,
+                "/usr/bin/apt-get",
+                0,
+                "/system.slice/apt-daily-upgrade.service",
+                Some(PackageManager),
+            ),
+            // a copy of journald run from a shell, outside its units
+            (600, JOURNALD, 0, SESSION, None),
+            // journald's binary as another user, in its unit
+            (
+                601,
+                JOURNALD,
+                1000,
+                "/system.slice/systemd-journald.service",
+                None,
+            ),
+            // a unit's own subtree naming udevd's unit
+            (
+                602,
+                "/usr/bin/udevadm",
+                0,
+                "/system.slice/evil.service/systemd-udevd.service",
+                None,
+            ),
+            // a delegated subtree holding another unit
+            (
+                603,
+                "/usr/bin/udevadm",
+                0,
+                "/system.slice/systemd-udevd.service/x.service",
+                None,
+            ),
+            // a user's dpkg (dpkg --root in a home)
+            (604, "/usr/bin/dpkg", 1000, SESSION, None),
+            // another binary in journald's unit
+            (
+                605,
+                "/usr/bin/python3",
+                0,
+                "/system.slice/systemd-journald.service",
+                None,
+            ),
+            // journald's binary swapped while running
+            (
+                606,
+                "/usr/lib/systemd/systemd-journald (deleted)",
+                0,
+                "/system.slice/systemd-journald.service",
+                None,
+            ),
+            // no unit at all on a systemd host (a cgroup it was moved to)
+            (609, JOURNALD, 0, "/", None),
+            // journald's template names, not an instance of it
+            (
+                610,
+                JOURNALD,
+                0,
+                "/system.slice/systemd-journald@.service",
+                None,
+            ),
+            (
+                611,
+                JOURNALD,
+                0,
+                "/system.slice/systemd-journald@northnarrow.socket",
+                None,
+            ),
+            // journald's unit name outside the system manager's slices
+            (
+                608,
+                JOURNALD,
+                0,
+                "/machine.slice/systemd-journald.service",
+                None,
+            ),
+            // another journald namespace instance's binary in a user's unit
+            (
+                607,
+                JOURNALD,
+                0,
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/systemd-journald.service",
+                None,
+            ),
+        ];
+        for &(pid, exe, uid, cgroup, _) in cases {
+            link_exe(tmp.path(), pid, exe);
+            proc_identity(tmp.path(), pid, uid, cgroup);
+        }
+        let g = guard(tmp.path(), 10, ExemptPids::with_agent(10));
+        for &(pid, exe, uid, cgroup, want) in cases {
+            let got = g.protected_reason(pid);
+            assert_eq!(got, want, "case {pid}: {exe} uid {uid} in {cgroup}");
+            if let Some(reason) = got {
+                assert!(
+                    !reason.escalates(),
+                    "case {pid}: a system daemon must never push the ladder to ISOLATE"
+                );
+                assert!(
+                    !spare_of(reason).tree,
+                    "case {pid}: only the daemon itself is spared, not what runs below it"
+                );
+            }
+        }
+        // a host whose PID 1 is not systemd: the executable and uid 0 decide
+        let other = TempDir::new().unwrap();
+        link_exe(other.path(), 1, "/sbin/init");
+        proc_identity(other.path(), 1, 0, "/");
+        link_exe(other.path(), 354, JOURNALD);
+        proc_identity(other.path(), 354, 0, "/");
+        let g = guard(other.path(), 10, ExemptPids::with_agent(10));
+        assert_eq!(g.protected_reason(354), Some(Journald));
+        // the agent's stack, init and the SSH service still escalate
+        for reason in [
+            ProtectedReason::Init,
+            ProtectedReason::AgentSelf,
+            ProtectedReason::Watchdog,
+            ProtectedReason::SshService,
+        ] {
+            assert!(reason.escalates(), "{reason}");
+        }
+    }
+
+    /// Lot M19: without `CAP_SYS_PTRACE` journald's and udevd's executables
+    /// cannot be read; root in their units is the anchor left (as the SSH
+    /// service's). A package manager has no unit of its own: not spared.
+    #[test]
+    fn an_unreadable_system_daemon_is_spared_on_its_uid_0_unit_only() {
+        let tmp = TempDir::new().unwrap();
+        link_exe(tmp.path(), 1, "/usr/lib/systemd/systemd");
+        proc_identity(tmp.path(), 1, 0, "/init.scope");
+        let cases: &[(u32, u32, &str, Option<ProtectedReason>)] = &[
+            (
+                354,
+                0,
+                "/system.slice/systemd-journald.service",
+                Some(ProtectedReason::Journald),
+            ),
+            (
+                400,
+                0,
+                "/system.slice/systemd-udevd.service",
+                Some(ProtectedReason::Udevd),
+            ),
+            (
+                401,
+                0,
+                "/system.slice/systemd-udevd.service/udev",
+                Some(ProtectedReason::Udevd),
+            ),
+            (601, 1000, "/system.slice/systemd-journald.service", None),
+            (500, 0, "/user.slice/user-1000.slice/session-3.scope", None),
+        ];
+        for &(pid, uid, cgroup, _) in cases {
+            link_exe(tmp.path(), pid, DENIED);
+            proc_identity(tmp.path(), pid, uid, cgroup);
+        }
+        let g = guard(tmp.path(), 10, ExemptPids::with_agent(10)).with_read_link(read_link_denying);
+        for &(pid, uid, cgroup, want) in cases {
+            assert_eq!(
+                g.protected_reason(pid),
+                want,
+                "case {pid}: uid {uid} in {cgroup}"
             );
         }
     }
