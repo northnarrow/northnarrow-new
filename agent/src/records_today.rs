@@ -1,7 +1,10 @@
 //! Lot 341 (alpha 2/4): today's detection records, counted as the writer
 //! appends them to the signed chain — the summary at the top of
-//! `nn-admin status --key`: records of the UTC day by severity, and the
-//! responses the no-enforcement gate suppressed (`would have: <action>`).
+//! `nn-admin status --key`: records of the UTC day by severity, the
+//! responses the no-enforcement gate suppressed (`would have: <action>`),
+//! and (lot M18) the records that say what they could not verify
+//! (`unverified`: an R011 record of a module tool whose environment the
+//! exec pump did not read).
 //!
 //! The count starts at the agent's start (or at 00:00 UTC, whichever is
 //! later) and starts again at each UTC midnight; the chain itself
@@ -22,6 +25,7 @@ pub struct TodayCounts {
     since: Timestamp,
     by_severity: [u64; 4],
     would_have: BTreeMap<String, u64>,
+    unverified: BTreeMap<String, u64>,
 }
 
 /// The severities, highest first, with their slot.
@@ -56,6 +60,7 @@ impl TodayCounts {
             since: start,
             by_severity: [0; 4],
             would_have: BTreeMap::new(),
+            unverified: BTreeMap::new(),
         }
     }
 
@@ -67,15 +72,26 @@ impl TodayCounts {
             self.since = from_utc(today.at(0, 0, 0, 0)).unwrap_or(now);
             self.by_severity = [0; 4];
             self.would_have.clear();
+            self.unverified.clear();
         }
     }
 
-    /// One record appended at `now`.
-    pub fn note(&mut self, now: Timestamp, severity: Severity, response: &str) {
+    /// One record appended at `now`; `unverified`: what it says it could
+    /// not verify (lot M18).
+    pub fn note(
+        &mut self,
+        now: Timestamp,
+        severity: Severity,
+        response: &str,
+        unverified: Option<&str>,
+    ) {
         self.roll(now);
         self.by_severity[slot(severity)] += 1;
         if let Some(action) = would_have_action(response) {
             *self.would_have.entry(action.to_string()).or_default() += 1;
+        }
+        if let Some(what) = unverified {
+            *self.unverified.entry(what.to_string()).or_default() += 1;
         }
     }
 
@@ -89,6 +105,11 @@ impl TodayCounts {
             .collect();
         // most first, then by name
         would_have.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let unverified = self
+            .unverified
+            .iter()
+            .map(|(w, n)| (w.clone(), *n))
+            .collect();
         RecordsToday {
             day: format_date(self.day),
             since: format_secs(self.since),
@@ -99,6 +120,7 @@ impl TodayCounts {
                 .map(|((_, name), n)| (name.to_string(), n))
                 .collect(),
             would_have,
+            unverified,
         }
     }
 }
@@ -121,12 +143,27 @@ mod tests {
     #[test]
     fn today_counts_records_by_severity_and_what_would_have_run() {
         let mut c = TodayCounts::new(at(9, 30));
-        c.note(at(9, 31), Severity::Low, "none");
-        c.note(at(9, 32), Severity::High, "would have: KillProcessTree");
-        c.note(at(9, 33), Severity::High, "would have: KillProcess");
-        c.note(at(9, 34), Severity::Critical, "would have: KillProcessTree");
-        c.note(at(9, 35), Severity::Medium, "KillProcess (already gone)");
-        c.note(at(9, 36), Severity::Low, "suppressed (detect-only)");
+        c.note(at(9, 31), Severity::Low, "none", None);
+        c.note(
+            at(9, 32),
+            Severity::High,
+            "would have: KillProcessTree",
+            None,
+        );
+        c.note(at(9, 33), Severity::High, "would have: KillProcess", None);
+        c.note(
+            at(9, 34),
+            Severity::Critical,
+            "would have: KillProcessTree",
+            None,
+        );
+        c.note(
+            at(9, 35),
+            Severity::Medium,
+            "KillProcess (already gone)",
+            None,
+        );
+        c.note(at(9, 36), Severity::Low, "suppressed (detect-only)", None);
         let s = c.snapshot(at(10, 0));
         assert_eq!(s.day, "2026-11-13");
         assert_eq!(s.since, "2026-11-13T09:30:00Z");
@@ -148,18 +185,38 @@ mod tests {
         );
     }
 
+    /// Named (lot M18, the review of #676, F1): today's records that say
+    /// what they could not verify are counted by what — an R011 record of a
+    /// module tool whose environment was not read is not lost among the Low
+    /// ones read clean — and a new day starts that count again too.
+    #[test]
+    fn today_counts_the_records_that_could_not_verify_their_environment() {
+        let mut c = TodayCounts::new(at(9, 30));
+        c.note(at(9, 31), Severity::Low, "none", None);
+        c.note(at(9, 32), Severity::Low, "none", Some("environment"));
+        c.note(at(9, 33), Severity::Low, "none", Some("environment"));
+        c.note(at(9, 34), Severity::High, "would have: KillProcess", None);
+        let s = c.snapshot(at(10, 0));
+        assert_eq!(
+            s.by_severity,
+            vec![("High".to_string(), 1), ("Low".to_string(), 3)]
+        );
+        assert_eq!(s.unverified, vec![("environment".to_string(), 2)]);
+        assert!(c.snapshot(on(14, 0, 1)).unverified.is_empty(), "a new day");
+    }
+
     /// A new UTC day counts from its midnight, from zero.
     #[test]
     fn a_new_day_starts_the_count_again() {
         let mut c = TodayCounts::new(at(23, 0));
-        c.note(at(23, 10), Severity::High, "would have: Quarantine");
+        c.note(at(23, 10), Severity::High, "would have: Quarantine", None);
         let next = on(14, 0, 5);
         let s = c.snapshot(next);
         assert_eq!(s.day, "2026-11-14");
         assert_eq!(s.since, "2026-11-14T00:00:00Z");
         assert!(s.by_severity.is_empty());
         assert!(s.would_have.is_empty());
-        c.note(next, Severity::Low, "none");
+        c.note(next, Severity::Low, "none", None);
         assert_eq!(c.snapshot(next).by_severity, vec![("Low".to_string(), 1)]);
     }
 

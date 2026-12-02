@@ -25,6 +25,7 @@
 // the test sources to this file: an agent is started through
 // [`InstalledAgent::command`] or not at all.
 
+use super::child_wait::BoundedCommand as _;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -479,7 +480,7 @@ pub fn ensure_worker_account() {
             .args(["passwd", USER])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
+            .status_bounded()
             .is_ok_and(|s| s.success())
     };
     if present() {
@@ -505,7 +506,7 @@ pub fn ensure_worker_account() {
             USER,
         ])
         .stdin(Stdio::null())
-        .status()
+        .status_bounded()
         .expect("spawn sudo useradd");
     assert!(
         status.success() || present(),
@@ -523,7 +524,7 @@ fn install_at(path: &Path) {
         .arg(&src)
         .arg(path)
         .stdin(Stdio::null())
-        .status()
+        .status_bounded()
         .expect("spawn sudo install");
     assert!(
         status.success(),
@@ -692,7 +693,7 @@ impl Drop for InstalledAgent {
                 .arg(&self.path)
                 .arg(dir);
         }
-        let out = rm.stdin(Stdio::null()).output();
+        let out = rm.stdin(Stdio::null()).output_bounded();
         let failed = match &out {
             Ok(o) if o.status.success() => None,
             Ok(o) => Some(format!(

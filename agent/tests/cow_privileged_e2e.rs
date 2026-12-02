@@ -20,6 +20,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+// Lot M18: every wait on a child process bounded (the agent tests' helper).
+#[allow(dead_code)]
+#[path = "common/child_wait.rs"]
+mod child_wait;
+use child_wait::{BoundedChild as _, BoundedCommand as _};
+
 use northnarrow_agent::cow::config::CowConfig;
 use northnarrow_agent::cow::guard::Runtime;
 use northnarrow_agent::cow::store::Store;
@@ -30,7 +36,10 @@ struct Mount(PathBuf);
 
 impl Drop for Mount {
     fn drop(&mut self) {
-        let _ = Command::new("umount").arg("-l").arg(&self.0).status();
+        let _ = Command::new("umount")
+            .arg("-l")
+            .arg(&self.0)
+            .status_bounded();
     }
 }
 
@@ -46,7 +55,7 @@ fn a_mount_marked_guard_never_waits_on_its_own_journal() {
     let mounted = Command::new("mount")
         .args(["-t", "tmpfs", "-o", "size=256m", "nn-cow-test"])
         .arg(&scope)
-        .status()
+        .status_bounded()
         .unwrap();
     assert!(mounted.success(), "mount a tmpfs at the scope (root?)");
     let _mount = Mount(scope.clone());
@@ -88,7 +97,7 @@ fn a_mount_marked_guard_never_waits_on_its_own_journal() {
         .map(|_| Command::new("sh").arg("-c").arg(&script).spawn().unwrap())
         .collect();
     for mut w in writers {
-        assert!(w.wait().unwrap().success());
+        assert!(w.wait_bounded().unwrap().success());
     }
     std::thread::sleep(Duration::from_millis(500));
     stop.store(true, Ordering::Relaxed);
@@ -116,7 +125,11 @@ fn write_all_and_wait(store: &Store, scope: &std::path::Path, want: usize) {
         "for f in {}/f*.bin; do printf y >> \"$f\"; done",
         scope.display()
     );
-    let ok = Command::new("sh").arg("-c").arg(&script).status().unwrap();
+    let ok = Command::new("sh")
+        .arg("-c")
+        .arg(&script)
+        .status_bounded()
+        .unwrap();
     assert!(ok.success());
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
@@ -174,7 +187,7 @@ fn a_torn_index_line_keeps_the_guards_copies() {
     let mounted = Command::new("mount")
         .args(["-t", "tmpfs", "-o", "size=64m", "nn-cow-test"])
         .arg(&scope)
-        .status()
+        .status_bounded()
         .unwrap();
     assert!(mounted.success(), "mount a tmpfs at the scope (root?)");
     let _mount = Mount(scope.clone());
@@ -265,7 +278,7 @@ fn two_writers_of_one_tree_are_its_attack() {
     let mounted = Command::new("mount")
         .args(["-t", "tmpfs", "-o", "size=64m", "nn-cow-test"])
         .arg(&scope)
-        .status()
+        .status_bounded()
         .unwrap();
     assert!(mounted.success(), "mount a tmpfs at the scope (root?)");
     let _mount = Mount(scope.clone());
@@ -292,7 +305,7 @@ fn two_writers_of_one_tree_are_its_attack() {
             .arg("-c")
             .arg(script)
             .arg(&file)
-            .status()
+            .status_bounded()
             .unwrap();
         assert!(ok.success());
         let deadline = std::time::Instant::now() + Duration::from_secs(20);

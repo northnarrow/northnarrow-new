@@ -466,6 +466,7 @@ fn our_lsm_names_are_the_ebpf_objects_as_the_kernel_keeps_them() {
 mod iptables {
     use std::process::Command;
 
+    use super::common::child_wait::BoundedCommand as _;
     use super::common::{self, EniIptablesGuard};
 
     /// The guard is exercised on a chain of its own: the production
@@ -496,7 +497,7 @@ mod iptables {
         require_selftest_chain_absent();
         let new_chain = Command::new("iptables")
             .args(["-N", SELFTEST_CHAIN])
-            .status()
+            .status_bounded()
             .expect("spawn iptables -N");
         assert!(
             new_chain.success(),
@@ -504,7 +505,7 @@ mod iptables {
         );
         let jump = Command::new("iptables")
             .args(["-I", "INPUT", "-j", SELFTEST_CHAIN])
-            .status()
+            .status_bounded()
             .expect("spawn iptables -I INPUT");
         assert!(jump.success(), "iptables -I INPUT failed (precondition)");
         assert_eq!(
@@ -530,7 +531,7 @@ mod iptables {
     fn ipt(args: &[&str]) {
         let st = Command::new("iptables")
             .args(args)
-            .status()
+            .status_bounded()
             .expect("spawn iptables");
         assert!(st.success(), "iptables {args:?} failed (test precondition)");
     }
@@ -558,7 +559,7 @@ mod iptables {
         drop(guard);
         let input = Command::new("iptables")
             .args(["-S", "INPUT"])
-            .output()
+            .output_bounded()
             .expect("iptables -S INPUT");
         let input = String::from_utf8_lossy(&input.stdout);
         assert!(

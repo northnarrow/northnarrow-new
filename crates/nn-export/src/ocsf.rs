@@ -618,6 +618,8 @@ fn detection(ctx: &Context, row: &Row<'_>, v: &Value) -> Vec<Value> {
         "posture_at",
         "suppressed_before",
         "operation",
+        // lot M18 (the review of #676, F1): what the rule could not verify
+        "unverified",
     ] {
         if let Some(x) = v.get(k) {
             nn.insert(k.into(), x.clone());

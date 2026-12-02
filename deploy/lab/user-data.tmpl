@@ -80,3 +80,15 @@ power_state:
   mode: reboot
   message: "nn-lab: rebooting with lsm=...,bpf"
   condition: true
+# Lot M18 (PR #674's lab-vm: Ubuntu 22.04's cloud-init still in apt after
+# 1200 s, each fetch from archive.ubuntu.com and security.ubuntu.com stalling
+# for up to a minute before apt gave up on it and tried again): a stalled
+# mirror connection is given up after 20 s and tried again, 5 times. On a CI
+# runner whose resolver names it, nn-lab.sh adds the Azure mirror (in the
+# runners' region; what the runner's own apt uses) below as the primary and
+# security archive (render_user_data, the key's last lines).
+apt:
+  conf: |
+    Acquire::Retries "5";
+    Acquire::http::Timeout "20";
+    Acquire::https::Timeout "20";

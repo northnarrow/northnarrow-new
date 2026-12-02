@@ -61,6 +61,7 @@ use northnarrow_agent::fim::rules::HONEYPOT_PATHS;
 
 mod common;
 use common::agent_state::{AgentState, InstalledAgent, Launch};
+use common::child_wait::{BoundedChild as _, BoundedCommand as _};
 use common::{EniIptablesGuard, InstalledBin, install_to_priv_bin};
 
 const SOCKET_POLL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -220,7 +221,7 @@ fn sudo_rm(path: &str) {
         .arg("rm")
         .arg("-f")
         .arg(path)
-        .status();
+        .status_bounded();
 }
 
 // ── agent fixture ───────────────────────────────────────────────────
@@ -266,7 +267,7 @@ impl Fixture {
             .arg(&tmp_pub)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
+            .status_bounded()
             .expect("spawn nn-admin init");
         assert!(init_status.success(), "nn-admin init failed");
         let tmp_body = std::fs::read_to_string(&tmp_pub).expect("read tmp pubkey");
@@ -594,7 +595,7 @@ fn seed_real_bait(path: &str) {
     // reset it to 0755, which fails on a protected dir).
     let _ = Command::new(REAL_SUDO)
         .args(["mkdir", "-p", parent])
-        .status();
+        .status_bounded();
     let content = northnarrow_agent::fim::honeypot::bait_content(path).expect("bait content");
     // tee as root so the file is root-owned (matches install.sh).
     let mut c = Command::new(REAL_SUDO)
@@ -608,7 +609,10 @@ fn seed_real_bait(path: &str) {
         .unwrap()
         .write_all(content.as_bytes())
         .unwrap();
-    assert!(c.wait().expect("tee wait").success(), "seed {path} failed");
+    assert!(
+        c.wait_bounded().expect("tee wait").success(),
+        "seed {path} failed"
+    );
 }
 
 /// The tamperer's program: start a child (the tree the kill must take
@@ -661,7 +665,7 @@ impl Tamperer {
 impl Drop for Tamperer {
     fn drop(&mut self) {
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self.child.wait_bounded();
     }
 }
 
@@ -763,7 +767,7 @@ fn agent_boot_recreate_does_not_trip_fim024() {
     let parent = Path::new(path).parent().unwrap().to_str().unwrap();
     let _ = Command::new(REAL_SUDO)
         .args(["mkdir", "-p", parent])
-        .status();
+        .status_bounded();
     sudo_rm(path);
     let fx = Fixture::setup(&[path]);
     // Boot integrity recreates the missing bait + logs the Medium event.

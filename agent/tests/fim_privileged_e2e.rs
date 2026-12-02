@@ -42,6 +42,7 @@
 
 mod common;
 use common::agent_state::{AgentState, InstalledAgent, Launch};
+use common::child_wait::{BoundedChild as _, BoundedCommand as _};
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -200,7 +201,7 @@ impl FimFixture {
             .arg(&admin_pub)
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
-            .status()
+            .status_bounded()
             .expect("spawn nn-admin init");
         assert!(init_status.success(), "nn-admin init failed");
 
@@ -505,7 +506,7 @@ fn fim_subprocess_unlink_records_deleted_event() {
     let status = Command::new("sh")
         .arg("-c")
         .arg(format!("rm -f -- '{}'", watched.replace('\'', "'\\''")))
-        .status()
+        .status_bounded()
         .expect("spawn rm subprocess");
     assert!(status.success(), "rm subprocess failed");
 
@@ -602,7 +603,7 @@ fn fim_subprocess_open_aws_creds_records_opened_event() {
         .arg(&admin_priv)
         .arg("--pub-append")
         .arg(&admin_pub)
-        .status()
+        .status_bounded()
         .expect("nn-admin init");
     assert!(init.success(), "nn-admin init failed");
     let combat = dir.join("combat-rules.v4");
@@ -663,7 +664,7 @@ fn fim_subprocess_open_aws_creds_records_opened_event() {
     let _ = Command::new("cat")
         .arg(&watched_file)
         .stdout(Stdio::null())
-        .status()
+        .status_bounded()
         .expect("spawn cat");
     let deadline = Instant::now() + DRIFT_POLL_TIMEOUT;
     let mut hit: Option<serde_json::Value> = None;
@@ -733,7 +734,7 @@ fn fim_cred_read_after_an_exec_gets_its_own_record() {
         .arg(&admin_priv)
         .arg("--pub-append")
         .arg(state.admin_pub())
-        .status()
+        .status_bounded()
         .expect("nn-admin init");
     assert!(init.success(), "nn-admin init failed");
     let combat = dir.join("combat-rules.v4");
@@ -787,7 +788,7 @@ fn fim_cred_read_after_an_exec_gets_its_own_record() {
         .expect("spawn sh");
     let pid = u64::from(reader.id());
     assert!(
-        reader.wait().expect("wait sh").success(),
+        reader.wait_bounded().expect("wait sh").success(),
         "the reader failed"
     );
 
@@ -866,7 +867,7 @@ fn fim_baseline_cache_suppresses_noop_modified() {
             .arg("-t")
             .arg(stamp)
             .arg(&watched)
-            .status()
+            .status_bounded()
             .expect("spawn touch");
         assert!(status.success(), "touch failed for stamp {stamp}");
     }

@@ -62,6 +62,7 @@ use std::time::{Duration, Instant};
 
 mod common;
 use common::agent_state::{AgentState, InstalledAgent, Launch};
+use common::child_wait::{BoundedChild as _, BoundedCommand as _};
 use common::{EniIptablesGuard, InstalledBin, install_to_priv_bin};
 
 const SOCKET_POLL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -198,7 +199,7 @@ impl Fixture {
             .arg(&tmp_pub)
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
-            .status()
+            .status_bounded()
             .expect("spawn nn-admin init");
         assert!(init_status.success(), "nn-admin init failed");
         let tmp_body = std::fs::read_to_string(&tmp_pub).expect("read tmp pubkey");
@@ -355,7 +356,7 @@ impl Fixture {
             .arg("--path")
             .arg(decoy_path)
             .stderr(Stdio::inherit())
-            .output()
+            .output_bounded()
             .expect("spawn nn-admin canary deploy file");
         assert!(
             out.status.success(),
@@ -521,7 +522,7 @@ int main(void) {{
         .arg(&src)
         .arg("-o")
         .arg(&bin)
-        .status()
+        .status_bounded()
         .expect("spawn cc to build chain helper");
     assert!(status.success(), "cc failed to build the chain helper");
     bin
@@ -552,7 +553,7 @@ impl EgressAddr {
     fn add() -> Self {
         let _ = Command::new("ip")
             .args(["addr", "add", Self::CIDR, "dev", "lo"])
-            .status()
+            .status_bounded()
             .expect("spawn ip addr add");
         EgressAddr(Ipv4Addr::new(198, 51, 100, 74))
     }
@@ -562,7 +563,7 @@ impl Drop for EgressAddr {
     fn drop(&mut self) {
         let _ = Command::new("ip")
             .args(["addr", "del", Self::CIDR, "dev", "lo"])
-            .status();
+            .status_bounded();
     }
 }
 
@@ -683,7 +684,7 @@ int main(int argc, char **argv) {{
         .arg(&src)
         .arg("-o")
         .arg(&bin)
-        .status()
+        .status_bounded()
         .expect("spawn cc to build daemon connect helper");
     assert!(
         status.success(),
@@ -734,7 +735,7 @@ int main(int argc, char **argv) {
         .arg(&src)
         .arg("-o")
         .arg(&bin)
-        .status()
+        .status_bounded()
         .expect("spawn cc to build canary ancestor helper");
     assert!(
         status.success(),
@@ -760,7 +761,9 @@ fn process_kernel_module_tooling_trips_r011() {
     // via signal — the verdict is logged regardless of the kill
     // landing, so we don't assert the helper's exit status.
     let helper = install_named_to_priv_bin(Path::new("/bin/true"), "insmod");
-    let _ = Command::new(&helper.path).stdout(Stdio::null()).status();
+    let _ = Command::new(&helper.path)
+        .stdout(Stdio::null())
+        .status_bounded();
 
     fx.wait_for_verdict("R011_KernelModuleTooling");
 }
@@ -772,20 +775,60 @@ impl Drop for Unload {
         let _ = Command::new("rmmod")
             .arg(self.0)
             .stderr(Stdio::null())
-            .status();
+            .status_bounded();
     }
 }
 
-/// The R011 record of `pid`, waited for.
+/// Lot M18 (the review of #676, F3): how much longer a missing R011 record
+/// is looked for once [`VERDICT_POLL_TIMEOUT`] has failed the test — to
+/// tell a late record from one never written.
+const R011_LATE_WAIT: Duration = Duration::from_secs(160);
+
+/// The words of the agent's log lines that report a loss or a backlog (the
+/// ring-drop sampler, the event bus, the record queue, the budgets).
+const LOSS_WORDS: &[&str] = &[
+    "drop", "lost", "held", "CAPPED", "evict", "behind", "overflow", "budget",
+];
+
+/// The R011 record of `pid`, waited for [`VERDICT_POLL_TIMEOUT`]. Lot M18
+/// (the review of #676, F3: under four exec storms the record was missing
+/// at 20 s in 9 of 15 runs): on a failure the test still fails, saying
+/// whether the record came later (within [`R011_LATE_WAIT`] more) or never,
+/// the agent's VERDICT line of the pid, and the agent's loss lines.
 fn r011_record_of(fx: &Fixture, pid: u32) -> serde_json::Value {
-    common::wait_jsonl_row(
-        &fx.detections_log,
-        VERDICT_POLL_TIMEOUT,
-        "R011 record of the module tool",
-        |r| {
-            r["rule_id"] == "R011_KernelModuleTooling"
-                && r["principal"]["pid"].as_u64() == Some(u64::from(pid))
+    let find = || {
+        common::read_jsonl_strict(&fx.detections_log)
+            .into_iter()
+            .find(|r| {
+                r["rule_id"] == "R011_KernelModuleTooling"
+                    && r["principal"]["pid"].as_u64() == Some(u64::from(pid))
+            })
+    };
+    if let Some(r) = common::wait_until(VERDICT_POLL_TIMEOUT, find) {
+        return r;
+    }
+    let missed = Instant::now();
+    let late = common::wait_until(R011_LATE_WAIT, find).map(|_| missed.elapsed());
+    let log = std::fs::read_to_string(&fx.agent_log).unwrap_or_default();
+    let pid_field = format!("target_pid={pid} ");
+    let verdict = log
+        .lines()
+        .find(|l| l.contains("rule=R011_KernelModuleTooling") && l.contains(&pid_field))
+        .unwrap_or("none");
+    let losses: Vec<&str> = log
+        .lines()
+        .filter(|l| LOSS_WORDS.iter().any(|w| l.contains(w)))
+        .collect();
+    let losses = &losses[losses.len().saturating_sub(12)..];
+    panic!(
+        "no R011 record of the module tool {pid} within {VERDICT_POLL_TIMEOUT:?}: {}; its VERDICT \
+         line: {verdict}; the agent's loss lines (last {}):\n{}",
+        match late {
+            Some(after) => format!("LATE, written {after:?} after the deadline"),
+            None => format!("NEVER, none {R011_LATE_WAIT:?} after the deadline either"),
         },
+        losses.len(),
+        losses.join("\n")
     )
 }
 
@@ -802,7 +845,7 @@ fn r011_record_of(fx: &Fixture, pid: u32) -> serde_json::Value {
 fn r011_records_a_packaged_modprobe_and_kills_an_insmod_from_tmp() {
     let ko = Command::new("modinfo")
         .args(["-n", "dummy"])
-        .output()
+        .output_bounded()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -817,7 +860,7 @@ fn r011_records_a_packaged_modprobe_and_kills_an_insmod_from_tmp() {
     let _ = Command::new("rmmod")
         .arg("dummy")
         .stderr(Stdio::null())
-        .status();
+        .status_bounded();
 
     // The system's tool, by the path the container runtimes use — without
     // the test runner's own environment R011 kills on (cargo puts its
@@ -827,7 +870,7 @@ fn r011_records_a_packaged_modprobe_and_kills_an_insmod_from_tmp() {
         .spawn()
         .expect("spawn modprobe dummy");
     let pid = child.id();
-    let status = child.wait().expect("wait modprobe");
+    let status = child.wait_bounded().expect("wait modprobe");
     assert!(status.success(), "modprobe dummy: {status}");
     let rec = r011_record_of(&fx, pid);
     // lot 290 (backlog lot 289): the plain root case is Low
@@ -844,10 +887,21 @@ fn r011_records_a_packaged_modprobe_and_kills_an_insmod_from_tmp() {
         "record: {rec}"
     );
     assert_eq!(rec["response"], "none", "record: {rec}");
+    // Lot M18 (the review of #676, F1): Low whether or not the exec pump
+    // read its environment before it exited — the signed record says which:
+    // `"unverified": "environment"` exactly when the rule's VERDICT line
+    // says its environment was not verified.
+    let line = r011_line_of(&fx, pid);
+    let not_read = line.contains("its environment not verified");
+    assert_eq!(
+        rec.get("unverified").and_then(|u| u.as_str()),
+        not_read.then_some("environment"),
+        "record: {rec}; VERDICT line: {line}"
+    );
     let _ = Command::new("rmmod")
         .arg("dummy")
         .stderr(Stdio::null())
-        .status();
+        .status_bounded();
 
     // A copy of the module image in /tmp, loaded by file.
     let dir = tempfile::Builder::new()
@@ -863,7 +917,7 @@ fn r011_records_a_packaged_modprobe_and_kills_an_insmod_from_tmp() {
         .spawn()
         .expect("spawn insmod");
     let pid = child.id();
-    let _ = child.wait();
+    let _ = child.wait_bounded();
     let rec = r011_record_of(&fx, pid);
     assert_eq!(rec["severity"], "High", "record: {rec}");
     assert_eq!(
@@ -886,7 +940,7 @@ impl Drop for TreeCopy {
         if self.file.exists() {
             let _ = std::fs::remove_file(&self.file);
         }
-        let _ = Command::new("depmod").arg("-a").status();
+        let _ = Command::new("depmod").arg("-a").status_bounded();
     }
 }
 
@@ -946,7 +1000,7 @@ fn file_loadable_image(ko: &str, suffix: &str) -> (Vec<u8>, String) {
         other => panic!("a module image compressed as {other:?}: no tool to stage it as a file"),
     };
     let out = c
-        .output()
+        .output_bounded()
         .unwrap_or_else(|e| panic!("decompressing {ko}: {e}"));
     assert!(
         out.status.success() && out.stdout.starts_with(b"\x7fELF"),
@@ -997,7 +1051,7 @@ fn run_tool(program: &str, args: &[&str], env: &[(&str, &str)]) -> (u32, bool) {
     }
     let mut child = c.spawn().unwrap_or_else(|e| panic!("spawn {program}: {e}"));
     let pid = child.id();
-    let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+    let ok = child.wait_bounded().map(|s| s.success()).unwrap_or(false);
     (pid, ok)
 }
 
@@ -1061,7 +1115,7 @@ fn assert_r011(fx: &Fixture, pid: u32, verdict: &str, why: &str) {
 fn r011_records_a_name_and_kills_a_moved_tree_or_modprobe_options() {
     let ko = Command::new("modinfo")
         .args(["-n", "dummy"])
-        .output()
+        .output_bounded()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -1087,7 +1141,7 @@ fn r011_records_a_name_and_kills_a_moved_tree_or_modprobe_options() {
         let _ = Command::new("rmmod")
             .arg(name)
             .stderr(Stdio::null())
-            .status();
+            .status_bounded();
     };
     unload("dummy");
 
@@ -1101,7 +1155,7 @@ fn r011_records_a_name_and_kills_a_moved_tree_or_modprobe_options() {
     assert!(
         Command::new("depmod")
             .arg("-a")
-            .status()
+            .status_bounded()
             .is_ok_and(|s| s.success()),
         "depmod -a"
     );
@@ -1134,7 +1188,7 @@ fn r011_records_a_name_and_kills_a_moved_tree_or_modprobe_options() {
     assert!(
         Command::new("depmod")
             .args(["-b", &root, &release])
-            .status()
+            .status_bounded()
             .is_ok_and(|s| s.success()),
         "depmod -b"
     );
@@ -1175,7 +1229,7 @@ fn r011_records_a_name_and_kills_a_moved_tree_or_modprobe_options() {
         assert!(
             Command::new("depmod")
                 .args(["-b", &broot, &release])
-                .status()
+                .status_bounded()
                 .is_ok_and(|s| s.success()),
             "depmod -b (the compressed image)"
         );
@@ -1229,7 +1283,9 @@ fn process_shell_from_nonstandard_path_trips_r017() {
 
     // R017 fires KillProcessTree; ignore the helper's exit status.
     let helper = install_named_to_priv_bin(Path::new("/bin/true"), "bash");
-    let _ = Command::new(&helper.path).stdout(Stdio::null()).status();
+    let _ = Command::new(&helper.path)
+        .stdout(Stdio::null())
+        .status_bounded();
 
     fx.wait_for_verdict("R017_ShellFromNonstandardPath");
 }
@@ -1287,7 +1343,7 @@ int main(void) {
         .arg(&src)
         .arg("-o")
         .arg(&bin)
-        .status()
+        .status_bounded()
         .expect("spawn cc to build memfd helper");
     assert!(status.success(), "cc failed to build the memfd helper");
     bin
@@ -1320,7 +1376,7 @@ fn process_systemd_executor_launch_exempt_from_r004() {
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .status_bounded();
     }
 
     // No R004 verdict may appear for any systemd-executor launch before
@@ -1350,7 +1406,7 @@ fn process_user_shell_proc_self_fd_trips_r004() {
         .arg("exec 3< /bin/true; exec -a evilname /proc/self/fd/3")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .status_bounded();
 
     // A payload deleted once open, through its fd: fileless. Root-owned,
     // outside /tmp, so R001..R003 do not match first. R004 fires
@@ -1368,7 +1424,7 @@ fn process_user_shell_proc_self_fd_trips_r004() {
         .spawn()
         .expect("spawn the fileless exec");
     let fileless_pid = u64::from(fileless.id());
-    let _ = fileless.wait();
+    let _ = fileless.wait_bounded();
 
     fx.wait_for_verdict("R004_ExecFromProcSelfFd");
     let positive = common::wait_jsonl_row(
@@ -1404,7 +1460,7 @@ fn process_memfd_fileless_exec_trips_r004() {
     let _ = Command::new(&helper.path)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .status_bounded();
 
     fx.wait_for_verdict("R004_ExecFromProcSelfFd");
 }
@@ -1437,7 +1493,7 @@ fn fim_browser_cred_access_trips_fim_015() {
     let _ = Command::new("cat")
         .arg(&cred)
         .stdout(Stdio::null())
-        .status();
+        .status_bounded();
 
     fx.wait_for_verdict("NN-L-FIM-015_BrowserCredsAccessed");
 }
@@ -1480,7 +1536,7 @@ fn fim_pam_module_modify_trips_fim_021_combat() {
         .arg("-c")
         .arg(&overwrite)
         .stdout(Stdio::null())
-        .status();
+        .status_bounded();
 
     // On-disk wire: a Modified-op drift row for the module + verdict.
     fx.wait_drift_matching(1, |r| {
@@ -1521,7 +1577,7 @@ s.close()
         .arg("-c")
         .arg(&helper)
         .stdout(Stdio::null())
-        .status();
+        .status_bounded();
     let _ = accept.join();
 
     // On-disk wire: the flow row (proven reliable on loopback by the
@@ -1596,7 +1652,7 @@ fn chain_tmp_exec_then_egress_trips_chain_002() {
     );
     let status = Command::new(&helper)
         .stdout(Stdio::null())
-        .status()
+        .status_bounded()
         .expect("exec /tmp chain helper");
     // The helper may be killed by R001 AFTER it connects; either a
     // clean exit or a signal-kill is acceptable — the connect (and
@@ -1628,7 +1684,7 @@ fn chain_tmp_exec_without_egress_does_not_trip_chain_002() {
     use std::os::unix::fs::PermissionsExt;
     perms.set_mode(0o755);
     std::fs::set_permissions(&quiet, perms).unwrap();
-    let _ = Command::new(&quiet).stdout(Stdio::null()).status();
+    let _ = Command::new(&quiet).stdout(Stdio::null()).status_bounded();
 
     // No egress from that PID → CHAIN-002 must stay silent.
     fx.assert_no_verdict_after_barrier("NN-L-CHAIN-002_TmpExecThenEgress");
@@ -1686,7 +1742,7 @@ int main(int argc, char **argv) {
         .arg(&src)
         .arg("-o")
         .arg(&bin)
-        .status()
+        .status_bounded()
         .expect("spawn cc for xpid helper");
     assert!(status.success(), "cc failed to build the xpid helper");
     bin
@@ -1732,7 +1788,7 @@ int main(int argc, char **argv) {{
         .arg(&src)
         .arg("-o")
         .arg(&bin)
-        .status()
+        .status_bounded()
         .expect("spawn cc for seq helper");
     assert!(status.success(), "cc failed to build the seq helper");
     bin
@@ -1767,7 +1823,7 @@ fn chain_privesc_then_descendant_egress_trips_chain_008() {
         .arg(&connect_child.path)
         .arg("-")
         .stdout(Stdio::null())
-        .status();
+        .status_bounded();
     let _ = accept.join();
 
     fx.wait_for_verdict("NN-L-CHAIN-008_CrossPidPrivEscExfil");
@@ -1798,7 +1854,7 @@ fn chain_tmp_parent_then_descendant_egress_trips_chain_005() {
         .arg(&connect_child.path)
         .arg("-")
         .stdout(Stdio::null())
-        .status();
+        .status_bounded();
     let _ = accept.join();
 
     fx.wait_for_verdict("NN-L-CHAIN-005_CrossPidTmpC2");
@@ -1828,7 +1884,7 @@ fn chain_cred_read_parent_then_descendant_egress_trips_chain_004() {
         .arg(&connect_child.path)
         .arg(&cred)
         .stdout(Stdio::null())
-        .status();
+        .status_bounded();
     let _ = accept.join();
 
     fx.wait_for_verdict("NN-L-CHAIN-004_CrossPidCredExfil");
@@ -1857,7 +1913,7 @@ fn chain_cred_read_then_egress_trips_chain_001() {
     let _ = Command::new(&seq.path)
         .arg(&cred)
         .stdout(Stdio::null())
-        .status();
+        .status_bounded();
     let _ = accept.join();
 
     fx.wait_for_verdict("NN-L-CHAIN-001_CredReadThenEgress");
@@ -1903,7 +1959,10 @@ fn chain_tmp_then_cred_then_egress_trips_chain_007() {
         .tempdir_in("/tmp")
         .expect("tempdir under /tmp");
     let seq = compile_seq_helper(tmproot.path(), "nnseq_drop", C2_PORT);
-    let _ = Command::new(&seq).arg(&cred).stdout(Stdio::null()).status();
+    let _ = Command::new(&seq)
+        .arg(&cred)
+        .stdout(Stdio::null())
+        .status_bounded();
     let _ = accept.join();
 
     fx.wait_for_verdict("NN-L-CHAIN-007_TmpCredExfilSequence");
@@ -1958,7 +2017,7 @@ fn chain_canary_trip_parent_then_descendant_egress_trips_chain_006() {
         .arg(&daemon_child.path)
         .arg(&decoy)
         .stdout(Stdio::null())
-        .status();
+        .status_bounded();
     let _ = accept.join();
 
     fx.wait_for_verdict("NN-L-CHAIN-006_CrossPidCanaryExfil");
