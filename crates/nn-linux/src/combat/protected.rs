@@ -667,14 +667,15 @@ fn session_scope_of(path: &str) -> Option<(u32, &str)> {
     let [user, slice, scope] = parts.as_slice() else {
         return None;
     };
-    let uid = slice
-        .strip_prefix("user-")?
-        .strip_suffix(".slice")?
-        .parse()
-        .ok()?;
-    let id = scope.strip_prefix("session-")?.strip_suffix(".scope")?;
-    (*user == "user.slice" && !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
-        .then_some((uid, id))
+    // each a unit's name: `<name>.<type>`, split at its first dot
+    let (uid, slice_type) = slice.strip_prefix("user-")?.split_once('.')?;
+    let (id, scope_type) = scope.strip_prefix("session-")?.split_once('.')?;
+    (*user == "user.slice"
+        && slice_type == "slice"
+        && scope_type == "scope"
+        && !id.is_empty()
+        && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+    .then_some((uid.parse().ok()?, id))
 }
 
 /// The slices the system manager's units of interest live in, from the

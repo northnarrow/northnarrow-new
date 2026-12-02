@@ -81,6 +81,11 @@ const ENTRIES: &[&str] = &[
 const PROC: &str = "a process's own /proc entry, read as bytes: a failed read is the process \
                     gone or unknown, and the caller answers unknown (no identity, start, \
                     exemption or ancestor), never an emptied protection";
+/// Lot M19: the COMBAT guard spares an administrator's SSH session only on
+/// logind's record of it; one it cannot read spares nothing.
+const LOGIND: &str = "logind's record of a session (/run/systemd/sessions/<id>), read for the \
+                      COMBAT guard (lot M19): unreadable, there is no session to spare and the \
+                      sshd process is judged as any other — never a protection emptied";
 /// Lot 355: the exec pump's AppImage tie reads PID 1's mount table; one it
 /// cannot read ties nothing.
 const APPIMG: &str = "PID 1's mount table, read for the AppImage tie (lot 355): unreadable, no \
@@ -541,6 +546,12 @@ const KNOWN: &[(&str, &str, &str)] = &[
         "crates/nn-linux/src/combat/protected.rs",
         "read_state(self.proc_root.join(pid.to_string()).join(\"cgroup\"))",
         PROC,
+    ),
+    // lot M19: logind's record of a session, read for the SSH guard
+    (
+        "crates/nn-linux/src/combat/protected.rs",
+        "read_state(self.sessions_root.join(id))",
+        LOGIND,
     ),
     (
         "crates/nn-linux/src/decision_host_linux.rs",
