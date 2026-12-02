@@ -204,7 +204,15 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
   Each attempt is refused and signed High. Two more are refused to an
   outsider while a window is open: `open_by_handle_at` (x86_64), and a
   write to a file whose place the kernel cannot read (a handle's
-  disconnected entry) when it is code. A mount is judged only in PID 1's
+  disconnected entry) when it is code. A file of the kernel's own file
+  systems of kernel objects is never the system's code and is not judged:
+  a pidfd (pidfs), a namespace file (nsfs), an anonymous inode (an
+  eventfd, a timerfd, an io_uring …), a socket, a pipe, a dma-buf, an aio
+  ring, a secret memory area — told by their file system's magic, which
+  the kernel sets, not by their mode (inside the kernel a pidfd's inode
+  is a root-owned 0700 regular file). So `pidfd_open`, a pidfd's reopen
+  and an `open_by_handle_at` of a pidfd's or a namespace's handle work for
+  every process while a window is open. A mount is judged only in PID 1's
   mount namespace, where the window's processes run (and a mount whose
   propagation reaches it): systemd's sandboxes for its units
   (`ProtectSystem=`, `ProtectKernelModules=`, `PrivateTmp=`) and

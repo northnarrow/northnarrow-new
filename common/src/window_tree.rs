@@ -862,6 +862,47 @@ pub const fn pseudo_file(magic: u64) -> bool {
     matches!(magic, TMPFS_MAGIC | HUGETLBFS_MAGIC | SECRETMEM_MAGIC)
 }
 
+/// `PIDFS_MAGIC`, `NSFS_MAGIC`, `ANON_INODE_FS_MAGIC`, `SOCKFS_MAGIC`,
+/// `PIPEFS_MAGIC`, `DMA_BUF_MAGIC` (include/uapi/linux/magic.h) and the
+/// aio rings' file system's (`AIO_RING_MAGIC`, fs/aio.c).
+pub const PIDFS_MAGIC: u64 = 0x5049_4446;
+pub const NSFS_MAGIC: u64 = 0x6e73_6673;
+pub const ANON_INODE_FS_MAGIC: u64 = 0x0904_1934;
+pub const SOCKFS_MAGIC: u64 = 0x534f_434b;
+pub const PIPEFS_MAGIC: u64 = 0x5049_5045;
+pub const DMA_BUF_MAGIC: u64 = 0x444d_4142;
+pub const AIO_RING_MAGIC: u64 = 0xa10a_10a1;
+
+/// Lot 2.8c: whether a super block of `magic` is one of the kernel's
+/// internal file systems of kernel objects — a process (pidfs: a pidfd), a
+/// namespace (nsfs), an anonymous inode (an eventfd, a timerfd, an
+/// io_uring, a userfaultfd …), a socket, a pipe, a dma-buf, an aio ring, a
+/// secret memory area — mounted by the kernel alone, whose files are
+/// handles to those objects, never the system's code: the freeze (D5)
+/// never judges them. By the super block (the kernel sets its magic), not
+/// by the mode: inside a kernel that types its inodes (upstream 6.15+, and
+/// backports such as AlmaLinux 9's 5.14) a pidfs inode is a root-owned
+/// regular file with mode 0700 (`stat` hides the type), which
+/// [`code_object`] alone calls code, and its dentry is its own parent,
+/// which the walk reads as a disconnected file (fail closed): every pidfd
+/// open (`O_RDWR`) by an outsider was refused while a window was open. A memfd and a SysV segment
+/// (tmpfs, hugetlbfs) are not here: their magic is the one of the file
+/// systems real code lives on ([`pseudo_file`] tells them apart).
+#[inline(always)]
+pub const fn kernel_object_fs(magic: u64) -> bool {
+    matches!(
+        magic,
+        PIDFS_MAGIC
+            | NSFS_MAGIC
+            | ANON_INODE_FS_MAGIC
+            | SOCKFS_MAGIC
+            | PIPEFS_MAGIC
+            | DMA_BUF_MAGIC
+            | AIO_RING_MAGIC
+            | SECRETMEM_MAGIC
+    )
+}
+
 /// The fix round of #654 (P2-2): the freeze's verdict once the walk has
 /// ended — `marked`: a mark of the window froze the object on the way;
 /// `inconclusive`: the walk ended before the file system's root (its bound,
@@ -1911,7 +1952,101 @@ mod tests {
                 && pseudo_file(SECRETMEM_MAGIC)
         );
         assert!(!pseudo_file(0xEF53) && !pseudo_file(BINFMTFS_MAGIC));
+        assert!(
+            !pseudo_file(PIDFS_MAGIC),
+            "a pidfd is no memfd: the freeze leaves it before"
+        );
         assert!(is_handle_open(304) && is_handle_open(342) && is_handle_open(304 | 0x4000_0000));
         assert!(!is_handle_open(257) && !is_handle_open(303) && !is_handle_open(2));
+    }
+
+    /// The kernel's own file systems of kernel objects, by their magic.
+    const KERNEL_OBJECT_FS: [(u64, &str); 8] = [
+        (PIDFS_MAGIC, "pidfs"),
+        (NSFS_MAGIC, "nsfs"),
+        (ANON_INODE_FS_MAGIC, "anon_inodefs"),
+        (SOCKFS_MAGIC, "sockfs"),
+        (PIPEFS_MAGIC, "pipefs"),
+        (DMA_BUF_MAGIC, "dmabuf"),
+        (AIO_RING_MAGIC, "aio"),
+        (SECRETMEM_MAGIC, "secretmem"),
+    ];
+
+    /// File systems real code lives on (or is mounted from), by their
+    /// magic: ext4, xfs, btrfs, tmpfs, overlayfs, squashfs, erofs, fuse,
+    /// nfs, ramfs, hugetlbfs, f2fs, zfs, vfat — and the mounted pseudo
+    /// file systems the freeze judges by their marks (binfmt_misc, proc,
+    /// sysfs, cgroup2, bpf).
+    const REAL_FS: [(u64, &str); 19] = [
+        (0xEF53, "ext4"),
+        (0x5846_5342, "xfs"),
+        (0x9123_683E, "btrfs"),
+        (TMPFS_MAGIC, "tmpfs"),
+        (0x794C_7630, "overlayfs"),
+        (0x7371_7368, "squashfs"),
+        (0xE0F5_E1E2, "erofs"),
+        (0x6573_5546, "fuse"),
+        (0x6969, "nfs"),
+        (0x8584_58f6, "ramfs"),
+        (HUGETLBFS_MAGIC, "hugetlbfs"),
+        (0xF2F5_2010, "f2fs"),
+        (0x2FC1_2FC1, "zfs"),
+        (0x4d44, "vfat"),
+        (BINFMTFS_MAGIC, "binfmt_misc"),
+        (0x9fa0, "proc"),
+        (0x6265_6572, "sysfs"),
+        (0x6367_7270, "cgroup2"),
+        (0xcafe_4a11, "bpf"),
+    ];
+
+    /// Lot 2.8c: a pidfs (or any kernel-object file system's) inode is not
+    /// code, whatever its mode: inside the kernel a pidfs inode is a
+    /// root-owned regular file with mode 0700, which the mode and owner
+    /// alone call code — only its super block tells.
+    #[test]
+    fn a_pidfs_or_pseudo_fs_inode_is_not_code() {
+        // what the kernel holds for a pidfd's inode: the mode alone says code
+        assert!(code_object(0o100700, 0, false), "the mode cannot tell");
+        for (magic, fs) in KERNEL_OBJECT_FS {
+            assert!(
+                kernel_object_fs(magic),
+                "{fs}: a kernel object's file system"
+            );
+        }
+        // a name about to be made (no inode, no super block read) is judged
+        assert!(!kernel_object_fs(0));
+    }
+
+    /// Lot 2.8c: the magics are the kernel's (include/uapi/linux/magic.h,
+    /// fs/aio.c), most of them four ASCII letters.
+    #[test]
+    fn the_kernel_object_fs_magics_are_the_kernel_s() {
+        let ascii = |b: &[u8; 4]| u64::from(u32::from_be_bytes(*b));
+        assert_eq!(PIDFS_MAGIC, ascii(b"PIDF"));
+        assert_eq!(NSFS_MAGIC, ascii(b"nsfs"));
+        assert_eq!(SOCKFS_MAGIC, ascii(b"SOCK"));
+        assert_eq!(PIPEFS_MAGIC, ascii(b"PIPE"));
+        assert_eq!(DMA_BUF_MAGIC, ascii(b"DMAB"));
+        assert_eq!(SECRETMEM_MAGIC, ascii(b"SECM"));
+        assert_eq!(ANON_INODE_FS_MAGIC, 0x0904_1934);
+        assert_eq!(AIO_RING_MAGIC, 0xa10a_10a1);
+    }
+
+    /// Lot 2.8c: a regular root-owned 0700 code file on a real file system
+    /// opened for write by an outsider stays refused — its file system is
+    /// judged, it is code, and an inconclusive walk refuses it.
+    #[test]
+    fn a_root_0700_code_file_on_a_real_fs_is_still_frozen() {
+        for (magic, fs) in REAL_FS {
+            assert!(!kernel_object_fs(magic), "{fs}: real code can live there");
+        }
+        assert!(code_object(0o100700, 0, false));
+        assert!(freeze_refuses(false, true, code_object(0o100700, 0, false)));
+        // its mark refuses it whatever its class
+        assert!(freeze_refuses(
+            true,
+            false,
+            code_object(0o100600, 1000, false)
+        ));
     }
 }

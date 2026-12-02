@@ -16411,3 +16411,43 @@ no level changed.
     (`unconfined_service_t`) logged no denial for its failures (round B).
     Every round ended with the package removed under a tty,
     no unit, pin root or `.local` left, the guests powered off.
+- **Lot 2.8c — a pidfd refused in a window per process tree (stage S2,
+  lane K; no level change).** On a kernel whose pidfds have a file system
+  of their own and type its inodes, every `pidfd_open` (and a pidfd's
+  `open_by_handle_at`) by a process outside an open window's tree was
+  refused and signed High twice (`NN-L-AT-001` `deny=write`,
+  `NN-L-AT-002`): the window's freeze of the system's code (D5) took a
+  pidfs inode — root's, a regular file with mode 0700 inside the kernel —
+  for code, and its anonymous dentry for a disconnected file, which it
+  refuses for code. The freeze's two judges (`nn_tree_frozen`,
+  `nn_tree_frozen_write`) now leave the kernel's file systems of kernel
+  objects (pidfs, nsfs, anonymous inodes, sockfs, pipefs, dma-buf, aio,
+  secretmem: `common::window_tree::kernel_object_fs`, by the super
+  block's magic) before any class or walk, and an outsider's
+  `open_by_handle_at` of such a handle is let through; a ratchet holds
+  that every eBPF function that classes an object as code asks first.
+  - Lab, as measured (2026-12-02, our own guests; a probe from a root
+    shell outside a `nn-admin window-run` window, and the suite's C114
+    group from the branch of #681 — its final cases, C114f–h, on
+    AlmaLinux 9; its first ones, C114f only, on Ubuntu 26.04):
+
+    | case (outsider, window open) | AlmaLinux 9 (5.14.0-741), `main` | AlmaLinux 9, the lot | Ubuntu 26.04 (7.0), `main` | Ubuntu 26.04, the lot |
+    |---|---|---|---|---|
+    | `pidfd_open` of a helper, of PID 1 | `EPERM`, AT-001 `deny=write` on the pidfd's own inode (`0:5`, pidfs) + AT-002, each | let through, nothing signed | `EPERM`, AT-001 `deny=write` on the pidfd's own inode (`0:6`, pidfs) + AT-002, each | let through, nothing signed |
+    | `open_by_handle_at` of a pidfd's handle | not reached (`pidfd_open` refused) | let through, nothing signed | not reached (`pidfd_open` refused) | let through, nothing signed |
+    | `open_by_handle_at` of a namespace's handle | — | N/A (no namespace file handles on this kernel) | `EPERM`, AT-001 `deny=read` + AT-002 | let through, nothing signed |
+    | write-open of a root 0700 regular file below `/opt` | `EPERM`, AT-001 `deny=write` + AT-002 | the same | `EPERM`, AT-001 `deny=write` + AT-002 | the same |
+    | write-open of a root 0600 data file below `/opt` | let through | let through | let through | let through |
+    | C114 group | C114f, C114g (uid 65534), C114h (`CLONE_PIDFD`) DEVIATION, each with its own AT-001 `deny=write` + AT-002; C114a and C114e with an extra `deny=write` | 11 of 11 OK, nothing signed for C114f–h | not run | 9 of 9 OK (C114f without g and h) |
+
+    With the lot, a pidfd's reopen through `/proc/self/fd`, its `fchmod`
+    and `setxattr`, and an `O_RDWR` open of a namespace file get, inside
+    the window, what they get outside any window, nothing signed: the
+    kernel's own answers (`EPERM` on AlmaLinux 9, no SELinux denial; on
+    Ubuntu 26.04 the reopen works, `fchmod` and `setxattr` answer
+    `ENOTSUP`); on `main` under 7.0 each was refused and signed at its
+    `pidfd_open`. The verifier: 5.14, 148 programs, 146 loaded, 2 not
+    counted, 0 failing; 7.0, 143 loaded, 5 not counted, 0 failing; stack
+    chains within 448 bytes on both. Each round ended with the agent
+    uninstalled under a tty, no unit, pin root or `.local` left, the
+    guests powered off.
