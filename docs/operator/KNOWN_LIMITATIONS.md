@@ -792,10 +792,48 @@ not cause as an incident.
 
   Lot 1.1 narrowed the first two, as above. A start that finds
   no lock (a kernel without `open_tree(2)`, an error) signs a degradation
-  and the round makes it. *For you:* if a `protected_mount_gone`,
+  and the round makes it.
+
+  **The lock at an upgrade** (lot 2.4e). An upgrade that hands the old
+  agent's set over (INSTALL_UPGRADE_UNINSTALL.md §2.1, "The handover")
+  makes the lock with no finding: the old set lets the new agent's unit
+  step make it at the root it made for its successor. Before lot 2.4e that
+  set refused the step (`EPERM`), and every such upgrade signed
+  `pin_lock_missing` (High) two or three times. No published release has
+  the handover, so only builds of the development branch signed it. **The
+  first upgrade from a published alpha** (v0.1.1-alpha and older) has no
+  handover: it takes the purge path (the old agent and its set removed
+  first), and the new agent's step makes the lock with no set to judge it.
+  That upgrade may sign this High once; the upgrades after it hand over
+  and do not. A lock lost **outside an upgrade** is still signed High at
+  the next round and made again by a transient unit
+  (`northnarrow-pin-lock`). On AlmaLinux 9 that re-creation failed every
+  time before lot 2.4e, and the finding did not say why: the lock stayed
+  missing until the next start of the agent (a restart, a reboot).
+  The transient unit's request handed PID 1 the agent's own pipes; there
+  SELinux's policy refuses PID 1 (`init_t`) a service's pipe (measured
+  from a service's domain: `write` on its `fifo_file` denied, the same
+  call working in permissive mode or without the pipes), and PID 1
+  dropped the request (`Connection reset by peer`). The request hands PID
+  1 no descriptor now. A re-creation that fails says why in its finding:
+  `systemd-run`'s exit status and what it wrote (the step's own line:
+  `journalctl -u northnarrow-pin-lock`). Measured in the lab (2026-12-02,
+  our own guests, package upgrades; the lock sampled every 0.5 s in PID
+  1's mount table):
+
+  | case | Ubuntu 24.04 / 6.8 (`.deb`) | AlmaLinux 9 / 5.14 (`.rpm`) |
+  |---|---|---|
+  | v0.1.1-alpha → this release (the purge path) | out of the table 8.1–8.6 s, made by the step; no `pin_lock_missing` (2 runs) | 30.8 s; none (2 runs) |
+  | this release → this release (the handover), before lot 2.4e | the step refused; 2 High; made again by a round 43.8 s after the old set's release (56.9 s out of the table) | the step refused; 3 High; never made again (200 s watched) |
+  | the same, lot 2.4e | 0.5–1.0 s (the installer's unmount to the step); none (2 runs) | 0.5 s; none (2 runs) |
+  | an upgrade the new agent refuses (the old agent restored), lot 2.4e | 1.0 s; none | 0.5 s; none |
+  | the lock unmounted outside an upgrade (inside a window) | 1 High; made again by the next round (15 s, 26 s) | before the re-creation's fix: 3 High in 150 s, never made again (`Connection reset by peer`); with it: 1 High, made again in 5 s |
+
+  *For you:* if a `protected_mount_gone`,
   `pin_lock_missing`, `pin_lock_changed` or `bpf_pin_vanished` appears that
   you did not cause, do not restart the agent before a reboot: its
-  descriptors keep its hooks while it runs. A lock left read-only stays so
+  descriptors keep its hooks while it runs. A `pin_lock_missing` during an
+  upgrade other than the first from a published alpha is one of them. A lock left read-only stays so
   across the agent's restarts (a lock in place is reused); remount it
   read-write inside a trusted-installer window, or reboot (the lock is
   made again at the first start). *Evidence:*
@@ -805,8 +843,13 @@ not cause as an incident.
   `a_mount_gone_from_under_the_agents_paths_is_reported`;
   `a_propagation_change_counts_on_a_guarded_or_held_mount_or_the_lock`;
   `a_move_of_a_peer_copy_of_a_held_mount_is_refused_in_any_namespace`;
-  lot 359; lot 1.1; internal check Phase 2c §7; internal check Phase 8b
-  §4.2.
+  `the_successors_lock_passes_the_predecessors_set_only_at_the_root_it_registered`;
+  `every_root_made_for_a_successor_is_the_place_of_its_lock_in_the_set_that_judges_it`;
+  `a_lock_missing_outside_an_upgrade_stays_a_signed_high`;
+  `a_failed_remake_says_why_in_its_finding`;
+  `the_remake_hands_pid_1_no_descriptor_of_the_agent`;
+  lot 359; lot 1.1; lot 2.4e (its lab rounds: CAPABILITY_PROGRAM);
+  internal check Phase 2c §7; internal check Phase 8b §4.2.
 - **On Debian 13 the system's `mount` changes mount flags without a
   refusal.** Its `mount` (util-linux 2.41, built with the new mount API:
   `mount --version` lists `fd-based-mount`) changes a mount's propagation

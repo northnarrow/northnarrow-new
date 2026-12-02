@@ -16362,3 +16362,52 @@ no level changed.
   a forced COMBAT never reached ISOLATE — the spared-daemon rule read an
   empty offender set as "all spared"; it now holds only for a non-empty set
   of spared daemons, and an operator-forced COMBAT keeps the full ladder.
+- **Lot 2.4e — the pin directory's lock at an upgrade (stage S2, lane K;
+  no level change).** Every upgrade that hands the old agent's BPF-LSM set
+  over signed a High `pin_lock_missing` two or three times (on main since
+  lot 2.4b): the new agent's unit step made the lock while the old set was
+  attached, and that set let the lock's maker through only at its own pin
+  root — at the root it had made for its successor the self-bind was a
+  mount below the bpffs view, refused (`EPERM`). The old agent now
+  registers that root as the place of its successor's lock in its own
+  mount guard (`MG_SUCCESSOR_ROOT`, `MG_LOCK` only; a start that makes its
+  root in its predecessor's set does the same, through the one helper a
+  ratchet holds); only the maker's two steps pass there. The detector is
+  untouched: a lock missing outside an upgrade is still the round's signed
+  High. A second, older bug the lab found: on AlmaLinux 9 the round's
+  re-creation of a lost lock never worked, and its finding said nothing
+  of why: its transient unit's request (`systemd-run --pipe`) handed PID 1
+  the agent's own pipes, SELinux's policy refuses PID 1 (`init_t`) a
+  service's pipe, and PID 1 dropped the request (`Connection reset by
+  peer`). The request
+  hands PID 1 no descriptor now, and a failed re-creation's finding carries
+  `systemd-run`'s exit status and what it wrote, and the transient unit is
+  bounded by `TimeoutStartSec=` (`RuntimeMaxSec=` has no effect on a
+  oneshot unit; systemd ignored it, saying so). No published release has
+  the handover: the first upgrade from v0.1.1-alpha takes the purge path
+  and may sign this High once; the later upgrades hand over and do not.
+  - Lab, as measured (2026-12-02, our own guests, Ubuntu 24.04 / 6.8 with
+    `.deb` and AlmaLinux 9 / 5.14 with `.rpm`, SELinux enforcing; release
+    packages 2, 3 and 4 built from the tree, the published v0.1.1-alpha
+    package; the lock sampled every 0.5 s in PID 1's mount table; round A
+    the base, rounds B and C the branch, C after the re-creation's fix):
+
+    | case | Ubuntu 24.04 | AlmaLinux 9 |
+    |---|---|---|
+    | v0.1.1-alpha → release 2 (the purge path), B and C | made by the step, out of the table 8.1 / 8.6 s; 0 `pin_lock_missing` | 30.8 / 30.8 s; 0 |
+    | release 2 → 3 (the handover), A (the base) | the step refused; 2 High; made again by a round 43.8 s after the old set's release (56.9 s out of the table) | the step refused; 3 High; never made again (200 s watched) |
+    | the same, B and C | made by the step under the old set, out of the table 0.5 / 1.0 s; 0 | 0.5 / 0.5 s; 0 |
+    | release 3 → 4 refused by the new agent (the old agent restored), B | 1.0 s; 0 (the restored agent's step made it) | 0.5 s; 0 |
+    | the lock unmounted inside a window, outside an upgrade, B | 1 High, made again by the next round in 15 s | 3 High in 150 s, never made again: `systemd-run exit 1: Failed to start transient service unit: Connection reset by peer` |
+    | the same, C | 1 High, made again in 26 s | 1 High, made again in 5 s (attempt 1) |
+
+    The cause, on AlmaLinux 9 with nothing of ours installed: `systemd-run
+    --wait --pipe` from root's shell works; from a service (its domain
+    `initrc_t`; with or without `NoNewPrivileges=` and the agent's
+    capability bounding set) it fails, `Failed to start transient service
+    unit`, and the audit log shows PID 1 (`init_t`) refused `write` on the
+    service's pipe (`fifo_file`); without `--pipe`, or in permissive mode
+    (restored at once), the same call works. The agent's own domain
+    (`unconfined_service_t`) logged no denial for its failures (round B).
+    Every round ended with the package removed under a tty,
+    no unit, pin root or `.local` left, the guests powered off.

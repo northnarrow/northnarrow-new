@@ -364,6 +364,33 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     other services no longer takes the units' share (one half at most
     against both default slices, two thirds against one).
 #### Fixed
+- Lot 2.4e: **a benign upgrade's handover no longer signs a High
+  `pin_lock_missing`.** The new agent's unit step makes the pin
+  directory's lock while the old agent's BPF-LSM set is still attached,
+  and that set let the lock's maker through only at its own pin root: at
+  the root it had made for its successor the self-bind was a mount below
+  the bpffs view, refused (`EPERM`, signed by the old set), so the new
+  agent started without the lock and its integrity round signed it missing
+  (High) and could not make it again while the old set was attached. The
+  old agent now registers the root it makes for its successor as the place
+  of that successor's lock in its own mount guard (a start that makes its
+  root in its predecessor's set does the same): the step makes the lock
+  under the old set, and the new agent starts with it in place. Only the
+  lock's maker's two steps pass there; anyone else's mount on that root is
+  still refused. A lock missing or changed outside an upgrade is still the
+  integrity round's High. No published release has the handover: the
+  first upgrade from a published alpha (v0.1.1-alpha and older) takes the
+  purge path and may sign this High once; the upgrades after it hand over
+  and do not.
+- Lot 2.4e: **on AlmaLinux 9 a lost pin lock is made again.** The
+  integrity round's re-creation (a transient unit, `systemd-run --pipe`)
+  handed PID 1 the agent's own pipes; SELinux's policy refuses PID 1 a
+  service's pipe, PID 1 dropped the request (`Connection reset by peer`),
+  and the lock stayed missing until the agent's next start, its finding
+  saying nothing of why. The request hands PID 1 no descriptor now, the
+  finding of a failed re-creation carries `systemd-run`'s exit status and
+  what it wrote, and the unit is bounded by `TimeoutStartSec=` (its
+  `RuntimeMaxSec=` had no effect on a oneshot unit).
 - Lot 2.4d: **a package upgrade interrupted between its unpack and its
   configure step (a power loss, a crash) no longer leaves a boot that
   refuses the agent.** The package's pre-unpack hook records the digests

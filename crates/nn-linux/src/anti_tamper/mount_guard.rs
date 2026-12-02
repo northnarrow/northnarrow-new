@@ -44,9 +44,9 @@ use aya::{Btf, Ebpf};
 use common::mount_guard::{
     BPF_FS_MAGIC, CGROUP2_SUPER_MAGIC, CONF_PROPAGATED, GUARD_AGENT, GUARD_HOST, GUARD_WATCHDOG,
     HELD_NS_SHIFT, HELD_REFUSE, MG_HOLD, MG_KEPT, MG_LOCK, MG_LOCK_ABOVE, MG_NOTE, MG_ON, MG_OWN,
-    MG_SB, MG_VIEW, NameKey, PLACE_ANY_GROUP, PROC_SUPER_MAGIC, STAGE_POINT, STAGE_PROPAGATE,
-    SYSFS_MAGIC, TMPFS_MAGIC, guards_own_namespace, held_by_id, held_by_place, held_root,
-    held_under,
+    MG_SB, MG_SUCCESSOR_ROOT, MG_VIEW, NameKey, PLACE_ANY_GROUP, PROC_SUPER_MAGIC, STAGE_POINT,
+    STAGE_PROPAGATE, SYSFS_MAGIC, TMPFS_MAGIC, guards_own_namespace, held_by_id, held_by_place,
+    held_root, held_under,
 };
 use common::wire::InodeKey;
 use tracing::{info, warn};
@@ -1505,6 +1505,48 @@ pub fn refresh(bpffs_root: &Path) -> Result<usize> {
     Ok(n)
 }
 
+/// Lot 2.4e (a High `pin_lock_missing` at every benign upgrade): the flags
+/// of a `MOUNT_PROTECTED` key that had `have` (`None`: no entry) once a pin
+/// root at that key is the place of a successor's lock (`add`,
+/// `MG_SUCCESSOR_ROOT` joined) or no longer is (its bit alone withdrawn);
+/// `None` when nothing is left (the entry removed).
+pub fn successor_root_flags(have: Option<u8>, add: bool) -> Option<u8> {
+    let now = if add {
+        have.unwrap_or(0) | MG_SUCCESSOR_ROOT
+    } else {
+        have.unwrap_or(0) & !MG_SUCCESSOR_ROOT
+    };
+    (now != 0).then_some(now)
+}
+
+/// Lot 2.4e: the pin root at `key`, made for a successor this set still
+/// judges, registered as the place of that successor's lock in the set
+/// pinned at `set` (its `MOUNT_PROTECTED`): its unit step's self-bind and
+/// `MS_UNBINDABLE` pass this set's guard as the lock's maker's own steps
+/// (`common::mount_guard::MG_SUCCESSOR_ROOT`). `add == false` withdraws it.
+pub fn successor_root(set: &Path, key: (u64, u64), add: bool) -> Result<()> {
+    use aya::maps::Map;
+    let path = set.join(PROTECTED_MAP);
+    let md = MapData::from_pin(&path).with_context(|| format!("opening pinned {PROTECTED_MAP}"))?;
+    let mut pm: AyaHashMap<MapData, AyaInodeKey, u8> = AyaHashMap::try_from(Map::HashMap(md))?;
+    let k = AyaInodeKey(InodeKey {
+        dev: key.0,
+        ino: key.1,
+    });
+    let have = pm.get(&k, 0).ok();
+    match successor_root_flags(have, add) {
+        Some(f) if have != Some(f) => pm
+            .insert(&k, &f, 0)
+            .with_context(|| format!("registering {}:{} in {PROTECTED_MAP}", key.0, key.1))?,
+        Some(_) => {}
+        None if have.is_some() => pm
+            .remove(&k)
+            .with_context(|| format!("removing {}:{} from {PROTECTED_MAP}", key.0, key.1))?,
+        None => {}
+    }
+    Ok(())
+}
+
 /// The re-check of #567 (N1): the propagation changes the hooks let through
 /// since the last look — `mount(2)`'s `MS_SHARED`, `MS_PRIVATE`,
 /// `MS_SLAVE`, `MS_UNBINDABLE` on a mount of a guarded namespace or of a
@@ -1684,6 +1726,35 @@ pub fn guard_watchdog(bpffs_root: &Path, pid: u32) -> Result<WatchdogGuard> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Named test (lot 2.4e): the successor's root joins the set's
+    /// `MOUNT_PROTECTED` as the place of its lock without losing what the
+    /// key held, and leaves it with that bit alone (the entry removed once
+    /// nothing is left) — a withdrawal never takes another kind's flag.
+    #[test]
+    fn a_successor_root_is_the_place_of_its_lock_and_only_that_bit_is_withdrawn() {
+        assert_eq!(MG_SUCCESSOR_ROOT & MG_LOCK, MG_LOCK);
+        assert_eq!(successor_root_flags(None, true), Some(MG_SUCCESSOR_ROOT));
+        assert_eq!(
+            successor_root_flags(Some(MG_ON | MG_HOLD), true),
+            Some(MG_ON | MG_HOLD | MG_SUCCESSOR_ROOT)
+        );
+        assert_eq!(
+            successor_root_flags(Some(MG_SUCCESSOR_ROOT), true),
+            Some(MG_SUCCESSOR_ROOT)
+        );
+        assert_eq!(successor_root_flags(Some(MG_SUCCESSOR_ROOT), false), None);
+        assert_eq!(successor_root_flags(None, false), None);
+        assert_eq!(
+            successor_root_flags(Some(MG_OWN | MG_HOLD | MG_SUCCESSOR_ROOT), false),
+            Some(MG_OWN | MG_HOLD)
+        );
+        assert_eq!(
+            successor_root_flags(Some(MG_VIEW), false),
+            Some(MG_VIEW),
+            "another kind's key kept whole"
+        );
+    }
 
     fn flags(points: &[(String, u8)], p: &str) -> u8 {
         points

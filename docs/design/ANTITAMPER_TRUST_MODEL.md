@@ -3345,7 +3345,18 @@ where it starts.
   path; then `MS_UNBINDABLE` on the host's lock itself). Root can forge
   that identity (the binary run under a preload by `systemd-run`); since
   the review of #569 (F1c) it gains nothing by it: each of the two steps
-  only makes the lock. (Lot 359 let a third step through, `MS_PRIVATE`,
+  only makes the lock. Lot 2.4e: an upgrade's handover runs the new
+  agent's step while the old agent's set is still attached, and that set
+  asked the maker's checks only at its own pin root (an `MG_LOCK` point):
+  at the root it had made for its successor the self-bind was a mount
+  below the bpffs view, refused, and every benign upgrade signed a High
+  `pin_lock_missing`. The old agent now registers that root as the place
+  of its successor's lock (`MG_SUCCESSOR_ROOT`, `MG_LOCK` only) when it
+  makes it, and a start that makes its root in its predecessor's set does
+  the same: the successor (the agent's role there by its staged inode)
+  passes the same two steps, and nobody else gains a mount there. A
+  registration that fails never refuses the stop (said); the start then
+  signs the missing lock as before. (Lot 359 let a third step through, `MS_PRIVATE`,
   and in any namespace: it made a lock in place, or a raw namespace's
   copy of it, bindable again — removed.) Every other unmount, move, mount
   over or below, or change of propagation of the lock (or of a copy of it

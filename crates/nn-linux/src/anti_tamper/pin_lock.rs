@@ -662,26 +662,66 @@ impl Keeper {
 }
 
 /// How long the integrity round waits for the transient unit, all its
-/// attempts together (each unit's own `RuntimeMaxSec=` is 20 s): a manager
-/// that does not answer never holds the round.
+/// attempts together (each unit's own start is bounded by
+/// [`REMAKE_UNIT_TIMEOUT`]): a manager that does not answer never holds the
+/// round.
 pub const REMAKE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// `cmd` run, its standard output read once it exited, within `deadline`
-/// (then killed: an error).
+/// The transient unit's own bound (`TimeoutStartSec=`: the unit is a
+/// oneshot, whose run is its start; lot 2.4e: the `RuntimeMaxSec=` it had
+/// has no effect on a oneshot, and systemd ignored it, saying so).
+pub const REMAKE_UNIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// `systemd-run`'s options for the remake's transient unit (lot 2.4e).
+/// None hands PID 1 a descriptor of the agent: no `--pipe` (nor `--pty`).
+/// With `--pipe` PID 1 received the agent's standard input, output and
+/// error with the request, and on AlmaLinux 9 (SELinux enforcing) the
+/// policy refuses PID 1 (`init_t`) a service's pipe as it receives it
+/// (`write` on the service's `fifo_file`): PID 1 dropped the request and
+/// every remake failed with `Connection reset by peer` — the lock lost
+/// outside an upgrade was never made again (measured; in permissive mode,
+/// or without `--pipe`, the same call works). The
+/// step's own line goes to the unit's journal; the remake reads PID 1's
+/// table itself, and keeps `systemd-run`'s summary (no `--quiet`: the
+/// unit's result and exit status) for the finding.
+fn remake_options() -> Vec<String> {
+    vec![
+        "--wait".to_string(),
+        "--collect".to_string(),
+        "--service-type=oneshot".to_string(),
+        format!(
+            "--property=TimeoutStartSec={}",
+            REMAKE_UNIT_TIMEOUT.as_secs()
+        ),
+        // lot 374: the units' UnsetEnvironment= (the loader's variables)
+        antitamper_bpf::start_check::systemd_run_unset(),
+        format!("--unit={REMAKE_UNIT}"),
+        "--description=NorthNarrow pin directory lock".to_string(),
+    ]
+}
+
+/// `cmd` run, its exit status, standard output and standard error read
+/// once it exited, within `deadline` (then killed: an error). Lot 2.4e (its
+/// lab on AlmaLinux 9: every remake failed with nothing said, the transient
+/// unit never started): the status and the error are kept for the record.
 fn run_bounded(
     mut cmd: std::process::Command,
     deadline: std::time::Duration,
-) -> io::Result<String> {
+) -> io::Result<(Option<i32>, String, String)> {
     use std::io::Read;
     let mut child = cmd.spawn()?;
     let start = std::time::Instant::now();
     loop {
-        if child.try_wait()?.is_some() {
+        if let Some(status) = child.try_wait()? {
             let mut out = String::new();
             if let Some(mut o) = child.stdout.take() {
                 let _ = o.by_ref().take(64 << 10).read_to_string(&mut out);
             }
-            return Ok(out);
+            let mut err = String::new();
+            if let Some(mut e) = child.stderr.take() {
+                let _ = e.by_ref().take(64 << 10).read_to_string(&mut err);
+            }
+            return Ok((status.code(), out, err));
         }
         if start.elapsed() >= deadline {
             let _ = child.kill();
@@ -693,6 +733,39 @@ fn run_bounded(
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+}
+
+/// Lot 2.4e: what a remake's `systemd-run` said, for the signed finding —
+/// its output when it exited 0 and wrote one, else its exit status (the
+/// unit's, under `--wait`) and whatever it wrote (its error stream first:
+/// its own failure, or the unit's result and exit status), never an empty
+/// pair of brackets.
+fn said_by(code: Option<i32>, out: &str, err: &str) -> String {
+    let (out, err) = (out.trim(), err.trim());
+    let said = if code == Some(0) && !out.is_empty() {
+        out.to_string()
+    } else {
+        // its first line names the unit, nothing more
+        let err = err
+            .lines()
+            .filter(|l| !l.starts_with("Running as unit"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let what: Vec<&str> = [err.as_str(), out]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        format!(
+            "systemd-run {}: {}",
+            code.map_or("killed by a signal".to_string(), |c| format!("exit {c}")),
+            if what.is_empty() {
+                "nothing said".to_string()
+            } else {
+                what.join("; ").replace('\n', " / ")
+            }
+        )
+    };
+    said.chars().take(300).collect()
 }
 
 /// The step run again from the agent (the integrity round): the agent's
@@ -722,30 +795,22 @@ pub fn remake(pin_root: &Path, until: std::time::Instant) -> Outcome {
         Err(e) => return Outcome::Failed(format!("{e}")),
     };
     let mut cmd = run.command();
-    cmd.args([
-        "--wait",
-        "--collect",
-        "--quiet",
-        "--pipe",
-        "--service-type=oneshot",
-        "--property=RuntimeMaxSec=20",
-        // lot 374: the units' UnsetEnvironment= (the loader's variables)
-        &antitamper_bpf::start_check::systemd_run_unset(),
-        &format!("--unit={REMAKE_UNIT}"),
-        "--description=NorthNarrow pin directory lock",
-    ])
-    .arg(&exe)
-    .arg(STEP_ARG)
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::null());
+    cmd.args(remake_options())
+        .arg(&exe)
+        .arg(STEP_ARG)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     let said = match run_bounded(cmd, left) {
-        Ok(out) => out.trim().chars().take(300).collect::<String>(),
+        Ok((code, out, err)) => said_by(code, &out, &err),
         Err(e) => return Outcome::Failed(format!("systemd-run: {e}")),
     };
     match host_table().map(|t| state_in(&t, pin_root)) {
         Ok(State::InPlace(id)) => Outcome::Made(id),
-        Ok(s) => Outcome::Failed(format!("{} ({said})", s.describe())),
+        Ok(s) => Outcome::Failed(format!(
+            "{} ({said}; the step's own line: `journalctl -u {REMAKE_UNIT}`)",
+            s.describe()
+        )),
         Err(e) => Outcome::Failed(format!("/proc/1/mountinfo: {e}")),
     }
 }
@@ -1192,6 +1257,160 @@ mod tests {
         assert!(k.watches_after(Some(false), false), "watched once made");
     }
 
+    /// Named test (lot 2.4e, its lab on AlmaLinux 9: every remake of the
+    /// round failed and its finding said "()" — the transient unit never
+    /// ran, and why was lost with `systemd-run`'s error and status): the
+    /// finding carries the step's line when it ran, else the exit status and
+    /// what it wrote.
+    #[test]
+    fn a_failed_remake_says_why_in_its_finding() {
+        assert_eq!(
+            said_by(Some(0), "pin lock: made (mount 9)\n", ""),
+            "pin lock: made (mount 9)"
+        );
+        assert_eq!(
+            said_by(
+                Some(1),
+                "",
+                "Failed to start transient service unit: Access denied\n"
+            ),
+            "systemd-run exit 1: Failed to start transient service unit: Access denied"
+        );
+        assert_eq!(said_by(Some(0), "", ""), "systemd-run exit 0: nothing said");
+        assert_eq!(
+            said_by(None, "", ""),
+            "systemd-run killed by a signal: nothing said"
+        );
+        assert_eq!(
+            said_by(
+                Some(3),
+                "pin lock: NOT made: x\n",
+                "Job failed.\nSee the log\n"
+            ),
+            "systemd-run exit 3: Job failed. / See the log; pin lock: NOT made: x"
+        );
+        assert_eq!(said_by(Some(1), "", &"e".repeat(400)).chars().count(), 300);
+        // without `--quiet`: the unit's result, not the line naming it
+        assert_eq!(
+            said_by(
+                Some(1),
+                "",
+                "Running as unit: northnarrow-pin-lock.service\nFinished with result: exit-code\n\
+                 Main processes terminated with: code=exited/status=1\n"
+            ),
+            "systemd-run exit 1: Finished with result: exit-code / Main processes terminated \
+             with: code=exited/status=1"
+        );
+        let (_, detail) = Keeper::default()
+            .round(
+                BASE.as_bytes(),
+                Path::new(ROOT),
+                || {
+                    Outcome::Failed(format!(
+                        "missing ({})",
+                        said_by(Some(1), "", "Access denied")
+                    ))
+                },
+                |_| {},
+            )
+            .unwrap();
+        assert!(
+            detail.contains("systemd-run exit 1: Access denied"),
+            "{detail}"
+        );
+        // the remake reads what `systemd-run` writes on its error stream
+        // (thrown away before: the AlmaLinux 9 round's empty "()")
+        let src = include_str!("pin_lock.rs");
+        let body = &src[src.find("pub fn remake(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(
+            body.contains(".stderr(std::process::Stdio::piped())")
+                && !body.contains(".stderr(std::process::Stdio::null())"),
+            "the remake keeps systemd-run's error"
+        );
+    }
+
+    /// Named test (lot 2.4e, its lab on AlmaLinux 9, SELinux enforcing: a
+    /// lock lost outside an upgrade was never made again — each remake's
+    /// `systemd-run` failed with `Connection reset by peer`, PID 1 dropping
+    /// the request that carried the agent's descriptors, `--pipe`'s): the
+    /// remake hands PID 1 none of the agent's descriptors, keeps
+    /// `systemd-run`'s summary (no `--quiet`), and bounds the oneshot unit
+    /// by its start (`RuntimeMaxSec=` has no effect on a oneshot).
+    #[test]
+    fn the_remake_hands_pid_1_no_descriptor_of_the_agent() {
+        let opts = remake_options();
+        for passes_fds in ["--pipe", "-P", "--pty", "-t", "--pty-late"] {
+            assert!(!opts.iter().any(|o| o == passes_fds), "{passes_fds}");
+        }
+        for quiet in ["--quiet", "-q"] {
+            assert!(!opts.iter().any(|o| o == quiet), "{quiet}");
+        }
+        for needed in ["--wait", "--collect", "--service-type=oneshot"] {
+            assert!(opts.iter().any(|o| o == needed), "{needed}");
+        }
+        assert!(opts.contains(&format!("--unit={REMAKE_UNIT}")));
+        assert!(opts.contains(&"--property=TimeoutStartSec=20".to_string()));
+        assert!(!opts.iter().any(|o| o.contains("RuntimeMaxSec")));
+        assert!(
+            opts.iter()
+                .any(|o| o.starts_with("--property=UnsetEnvironment=LD_PRELOAD"))
+        );
+        assert!(REMAKE_UNIT_TIMEOUT < REMAKE_DEADLINE);
+        // the remake passes these options and no other of its own
+        let src = include_str!("pin_lock.rs");
+        let body = &src[src.find("pub fn remake(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("cmd.args(remake_options())"));
+        assert!(
+            !body.contains("\"--"),
+            "an option of systemd-run's outside remake_options()"
+        );
+    }
+
+    /// Named test (lot 2.4e, its second case): the upgrade's fix is where
+    /// the lock is made (its place registered in the predecessor's set),
+    /// never in the detector. A lock missing outside an upgrade — lost
+    /// after a start that had it, or not made by a start in the agent's
+    /// unit — is still the integrity round's High `pin_lock_missing` (the
+    /// kind `self_integrity` signs High), each failed attempt in its
+    /// detail, signed again while it stays missing; nothing here knows of
+    /// a handover that could hold it back.
+    #[test]
+    fn a_lock_missing_outside_an_upgrade_stays_a_signed_high() {
+        let root = Path::new(ROOT);
+        let failed = || Outcome::Failed("the self-bind of /sys/fs/bpf/northnarrow: EPERM".into());
+        // lost after a start that had it
+        let mut k = Keeper::default();
+        assert!(
+            k.round(&with(&lock_line("unbindable")), root, failed, |_| {})
+                .is_none()
+        );
+        let (kind, detail) = k.round(BASE.as_bytes(), root, failed, |_| {}).unwrap();
+        assert_eq!(kind, MISSING);
+        assert!(
+            detail.contains("missing") && detail.contains("NOT made again after 3 attempts"),
+            "{detail}"
+        );
+        // still missing: the same High at the next round
+        let (again, _) = k.round(BASE.as_bytes(), root, failed, |_| {}).unwrap();
+        assert_eq!(again, MISSING);
+        assert!(matches!(k.status_line(), StatusLine::NotInPlace(_)));
+        // a start in the agent's unit that did not find it: watched, the same High
+        let mut k = Keeper::default();
+        assert!(k.watches_after(Some(false), true));
+        let (kind, _) = k.round(BASE.as_bytes(), root, failed, |_| {}).unwrap();
+        assert_eq!(kind, MISSING);
+        assert!(
+            !include_str!("pin_lock.rs")
+                .split("#[cfg(test)]")
+                .next()
+                .unwrap()
+                .contains("handover"),
+            "the detector knows of no handover"
+        );
+    }
+
     /// Named test (the review of #569, F1c): the step's one change of
     /// propagation is `MS_UNBINDABLE` — the maker's step the guard lets
     /// through — and the step never asks for `MS_PRIVATE`, which made a
@@ -1266,7 +1485,21 @@ mod tests {
             .stdout(std::process::Stdio::piped());
         assert_eq!(
             run_bounded(echo, std::time::Duration::from_secs(10)).unwrap(),
-            "pin lock: made\n"
+            (Some(0), "pin lock: made\n".to_string(), String::new())
+        );
+        // lot 2.4e: a failure's status and error kept
+        let mut fail = std::process::Command::new("/bin/sh");
+        fail.args([
+            "-c",
+            "echo 'Failed to start transient service unit' >&2; exit 1",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+        let (code, out, err) = run_bounded(fail, std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!((code, out.as_str()), (Some(1), ""));
+        assert_eq!(
+            said_by(code, &out, &err),
+            "systemd-run exit 1: Failed to start transient service unit"
         );
         let mut hang = std::process::Command::new("/bin/sh");
         hang.args(["-c", "sleep 30"])

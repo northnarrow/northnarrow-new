@@ -262,19 +262,55 @@ static NEXT_ROOT: std::sync::Mutex<Option<(PathBuf, (u64, u64))>> = std::sync::M
 /// between the `mkdir` and the protection refuses the stop (signed by the
 /// handler; this agent keeps running). The installer renames it to the
 /// root's name after the move; the signed manifest names its `(dev, ino)`,
-/// and the new agent pins only into that directory.
+/// and the new agent pins only into that directory. Lot 2.4e: registered
+/// as the place of the successor's lock too ([`protect_root_in`]), so its
+/// unit step makes the lock while this set still judges it.
 pub fn make_next_root(root: &Path) -> Result<(u64, u64), String> {
-    let protect = |key: (u64, u64)| {
-        super::filesystem::register_runtime_inodes(
-            root,
-            &[(key, super::filesystem::PROTECTED_DIR_FLAGS)],
-        )
-        .map_err(|e| format!("{e:#}"))
-    };
-    let release = |key: (u64, u64)| {
-        let _ = super::filesystem::release_runtime_inodes(root, &[key]);
-    };
+    let protect = |key: (u64, u64)| protect_root_in(root, key);
+    let release = |key: (u64, u64)| release_root_in(root, key);
     make_next_root_with(root, &protect, &release)
+}
+
+/// Lot 2.4e (a High `pin_lock_missing` at every benign upgrade: the
+/// successor's unit step binds its pin root onto itself while the
+/// predecessor's set is still attached, and that set judged the self-bind
+/// as the lock's only at its own pin root — at the successor's it was a
+/// mount below the bpffs view, refused): a pin root made for a start the
+/// set pinned at `set` still judges — the next root the old agent makes
+/// ([`make_next_root`]), or the root a start makes in its predecessor's set
+/// ([`with_handover_set`]) — registered there as the agent's directory
+/// (`PROTECTED_INODES`: an error refuses the root) and as the place of its
+/// lock (`MOUNT_PROTECTED`, `common::mount_guard::MG_SUCCESSOR_ROOT`): the
+/// successor's step makes the lock as its maker's own two steps while that
+/// set judges it. The lock's registration failing never refuses the root
+/// (a handover is worth more than the lock): said here, and the start
+/// without the lock signs it as before — a degradation, then the integrity
+/// round's High `pin_lock_missing`.
+pub fn protect_root_in(set: &Path, key: (u64, u64)) -> Result<(), String> {
+    super::filesystem::register_runtime_inodes(
+        set,
+        &[(key, super::filesystem::PROTECTED_DIR_FLAGS)],
+    )
+    .map_err(|e| format!("{e:#}"))?;
+    if let Err(e) = super::mount_guard::successor_root(set, key, true) {
+        tracing::warn!(
+            set = %set.display(),
+            dev = key.0,
+            ino = key.1,
+            error = %format!("{e:#}"),
+            "anti-tamper handover: the pin root made for the successor is NOT the place of its \
+             lock in this set: its unit step's self-bind will be refused while this set judges it \
+             (the start signs the missing lock)"
+        );
+    }
+    Ok(())
+}
+
+/// Lot 2.4e: what [`protect_root_in`] registered at `key` in the set pinned
+/// at `set`, withdrawn (a root not proven, or one an earlier stop made).
+pub fn release_root_in(set: &Path, key: (u64, u64)) {
+    let _ = super::filesystem::release_runtime_inodes(set, &[key]);
+    let _ = super::mount_guard::successor_root(set, key, false);
 }
 
 /// [`make_next_root`] with its protection (`protect`, `release`: the
@@ -785,7 +821,8 @@ pub struct RootProof<'a> {
 /// Lot 2.4b (fix round 2 of #662, N3 and N4): `f` given the proof of the
 /// handover's set pinned in `dir` (its `PROTECTED_INODES`): a directory of
 /// it is a key there with `FS_PROTECT_NOCREATE`; a fresh root is
-/// registered there with the agent's directory flags.
+/// registered there with the agent's directory flags — and, lot 2.4e, as
+/// the place of this start's lock ([`protect_root_in`]).
 pub fn with_handover_set<R>(dir: &Path, f: impl FnOnce(&RootProof<'_>) -> R) -> R {
     let ours = |(dev, ino): (u64, u64)| {
         super::filesystem::ProtectedInodesHandle::open(dir)
@@ -793,16 +830,9 @@ pub fn with_handover_set<R>(dir: &Path, f: impl FnOnce(&RootProof<'_>) -> R) -> 
             .and_then(|h| h.flags(common::wire::InodeKey { dev, ino }))
             .is_some_and(|f| f & common::wire::FS_PROTECT_NOCREATE != 0)
     };
-    let protect = |key: (u64, u64)| {
-        super::filesystem::register_runtime_inodes(
-            dir,
-            &[(key, super::filesystem::PROTECTED_DIR_FLAGS)],
-        )
-        .map_err(|e| format!("{e:#}"))
-    };
-    let release = |key: (u64, u64)| {
-        let _ = super::filesystem::release_runtime_inodes(dir, &[key]);
-    };
+    // lot 2.4e: and the place of this start's lock in that set
+    let protect = |key: (u64, u64)| protect_root_in(dir, key);
+    let release = |key: (u64, u64)| release_root_in(dir, key);
     f(&RootProof {
         ours: &ours,
         protect: &protect,
@@ -2628,6 +2658,51 @@ mod tests {
             "{v}"
         );
         assert_eq!(v["past_the_hooks"], 100 - DRAIN_SUMMARY_HOOKS as u64);
+    }
+
+    /// Named test (lot 2.4e: a High `pin_lock_missing` at every benign
+    /// upgrade — the predecessor's set refused the successor's self-bind
+    /// because its next root was protected there only as a directory, not
+    /// as the place of a lock): every pin root registered in a set for a
+    /// start that set still judges goes through [`protect_root_in`] — the
+    /// old agent's next root and a start's root in its predecessor's set
+    /// alike — which registers the lock's place beside the directory, and
+    /// its withdrawal through [`release_root_in`], which withdraws both. A
+    /// registration of a root by hand elsewhere in this file fails here.
+    #[test]
+    fn every_root_made_for_a_successor_is_the_place_of_its_lock_in_the_set_that_judges_it() {
+        let src = include_str!("handover.rs");
+        let code = &src[..src.find("#[cfg(test)]\nmod tests {").unwrap()];
+        let fn_body = |name: &str| {
+            let at = code.find(name).unwrap();
+            &code[at..at + code[at..].find("\n}\n").unwrap()]
+        };
+        let protect = fn_body("pub fn protect_root_in(");
+        assert!(protect.contains("PROTECTED_DIR_FLAGS"), "{protect}");
+        assert!(
+            protect.contains("mount_guard::successor_root(set, key, true)"),
+            "{protect}"
+        );
+        let release = fn_body("pub fn release_root_in(");
+        assert!(release.contains("release_runtime_inodes(set, &[key])"));
+        assert!(
+            release.contains("mount_guard::successor_root(set, key, false)"),
+            "{release}"
+        );
+        // the one registration of a directory in a set in this file
+        assert_eq!(code.matches("register_runtime_inodes(").count(), 1);
+        assert_eq!(code.matches("release_runtime_inodes(").count(), 1);
+        for (f, set) in [
+            ("pub fn make_next_root(", "root"),
+            ("pub fn with_handover_set<", "dir"),
+        ] {
+            let body = fn_body(f);
+            assert!(
+                body.contains(&format!("protect_root_in({set}, key)"))
+                    && body.contains(&format!("release_root_in({set}, key)")),
+                "{f}: {body}"
+            );
+        }
     }
 
     /// Fix round of #662 (F3): the next root is made exclusively — an
