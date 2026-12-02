@@ -1163,10 +1163,20 @@ pub fn adopt_pending_manifest(
             let mut h = handle.borrow_mut();
             let have = h.flags(key(k)).unwrap_or(0);
             h.register(key(k), have | flags)
-                .map_err(|e| format!("protecting the copy: {e:#}"))
+                .map_err(|e| format!("protecting the copy: {e:#}"))?;
+            // the fix round 2 of #677 (N8): kept by a later prune of this
+            // process, as the start's own keys are
+            BOOT_KEYS
+                .lock()
+                .get_or_insert_with(Default::default)
+                .insert(k);
+            Ok(())
         },
         &mut |k| {
             let _ = handle.borrow_mut().remove(key(k));
+            if let Some(b) = BOOT_KEYS.lock().as_mut() {
+                b.remove(&k);
+            }
         },
     )
 }
@@ -2861,13 +2871,21 @@ static BOOT_KEYS: parking_lot::Mutex<Option<std::collections::HashSet<(u64, u64)
 /// mask (`FS_PROTECT_MUTATE` and/or `FS_PROTECT_WRITE`). The map value
 /// records which deny classes apply to this inode so the eBPF
 /// `deny_if_protected` can be op-aware (the write-open deny covers only
-/// the `FS_PROTECT_WRITE` subset). An existing entry is overwritten.
+/// the `FS_PROTECT_WRITE` subset). An entry this start already registered
+/// keeps its flags: the union is written ([`merged_flags`], the fix round 2
+/// of #677, N2 — a later name of the same inode never narrows an earlier
+/// one); an earlier start's or boot's entry is overwritten.
 ///
 /// A full map (earlier boots' keys, review 63) is pruned of everything
 /// this boot has not registered yet, then the insert is retried once:
 /// a key the rest of the boot re-registers goes unprotected for a few
 /// milliseconds, instead of the agent refusing to start.
 fn register_inode(ebpf: &mut Ebpf, key: &InodeKey, flags: u8) -> Result<()> {
+    let this_start = BOOT_KEYS
+        .lock()
+        .as_ref()
+        .is_some_and(|b| b.contains(&(key.dev, key.ino)));
+    let flags = merged_flags(this_start.then(|| inode_flags(ebpf, key)).flatten(), flags);
     if insert_inode(ebpf, key, flags).is_err() {
         let pruned = prune_stale_inodes(ebpf)?;
         warn!(
@@ -3071,6 +3089,21 @@ fn register_role_inode(ebpf: &mut Ebpf, key: &InodeKey, role: u8) -> Result<()> 
     }
     map.insert(&AyaInodeKey(*key), &role, 0)?;
     Ok(())
+}
+
+/// The fix round 2 of #677 (N2): the flags a start writes for an inode it
+/// already registered under another name (`this_start`, what it wrote
+/// then) — the union: two names of one inode (a link at a MUTATE-only name
+/// to the signing key) never take a bit from the other.
+fn merged_flags(this_start: Option<u8>, flags: u8) -> u8 {
+    this_start.map_or(flags, |had| had | flags)
+}
+
+/// `key`'s flags in `PROTECTED_INODES` now, when it is there.
+fn inode_flags(ebpf: &mut Ebpf, key: &InodeKey) -> Option<u8> {
+    let map = ebpf.map_mut(PROTECTED_INODES_MAP)?;
+    let map: AyaHashMap<&mut MapData, AyaInodeKey, u8> = AyaHashMap::try_from(map).ok()?;
+    map.get(&AyaInodeKey(*key), 0).ok()
 }
 
 fn insert_inode(ebpf: &mut Ebpf, key: &InodeKey, flags: u8) -> Result<()> {
@@ -3445,6 +3478,22 @@ impl crate::chainlog::ProtectionManager for StateDirProtection {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// Named test (the fix round 2 of #677, N2): two names of one inode at
+    /// a start — the pending manifest's name (WRITE+MUTATE) a link to the
+    /// signing key (READ too) — keep the union: the later name never takes
+    /// the key's READ away. An inode this start did not register yet gets
+    /// the flags asked (an earlier start's value is not kept).
+    #[test]
+    fn two_names_of_one_inode_keep_the_union_of_their_flags() {
+        let key = etc_file_flags("agent.sig.key");
+        let pending = etc_file_flags(crate::install_manifest::PENDING_FILE_NAME);
+        assert_ne!(key & FS_PROTECT_READ, 0);
+        assert_eq!(pending & FS_PROTECT_READ, 0);
+        assert_eq!(merged_flags(Some(key), pending), key | pending);
+        assert_ne!(merged_flags(Some(key), pending) & FS_PROTECT_READ, 0);
+        assert_eq!(merged_flags(None, pending), pending);
+    }
 
     /// Lot 2.3b (the privileged suites of #654): the admin socket is
     /// protected in the agent's runtime directory only — a test's or an

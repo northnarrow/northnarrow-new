@@ -106,10 +106,15 @@ pub struct AdoptedPending {
 /// (`O_TMPFILE`): `protect` registers its inode before anything is written
 /// or any name points at it, so no process outside a window ever holds it
 /// open; it is linked, compared with the copy, and renamed over the
-/// pending manifest. `unprotect` drops the copy's registration when a
-/// later step fails, and the replaced pending manifest's. `Err(why)`
-/// leaves the pending manifest as it was, the staged copy in place for the
-/// installer to remove.
+/// pending manifest's name — which must be free: the installer removed
+/// the pending manifest first, and a name still there (a link to a key
+/// file, which no window removes) is refused, never replaced (the review
+/// of #677, N1: an adoption never drops what a name points at). Both
+/// files are read only when each is one regular file with one name. One
+/// adoption at a time; once renamed, the name must hold the copy (N3).
+/// `unprotect` drops the copy's registration when a later step fails, once
+/// no name points at it. `Err(why)` leaves the pending manifest's name as
+/// it was, the staged copy in place for the installer to remove.
 pub fn adopt_pending(
     etc_dir: &Path,
     want_sha256: &str,
@@ -124,14 +129,14 @@ pub fn adopt_pending(
     if want.len() != 64 || !want.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("the digest asked is not a SHA-256".to_string());
     }
+    // the review of #677 (N3): one adoption at a time — two share the
+    // `.nn-adopt` name, and one's failure would drop the other's entry
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let staged_path = etc_dir.join(PENDING_STAGED_NAME);
-    let staged = kernel_roots::open(
-        &staged_path,
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-    )
-    .map_err(|e| format!("{}: {e}", staged_path.display()))?;
-    let raw = kernel_roots::read_file_bounded(&staged, PENDING_MAX_BYTES)
-        .map_err(|e| format!("{}: {e}", staged_path.display()))?;
+    let raw = read_one_named_file(&staged_path)?;
     let got = hex::encode(Sha256::digest(&raw));
     if got != want {
         return Err(format!(
@@ -145,8 +150,11 @@ pub fn adopt_pending(
     let text = std::str::from_utf8(&raw).map_err(|_| "the staged pending manifest is not text")?;
     let pending = parse_manifest(text)?;
     let main_path = etc_dir.join("install-manifest.json");
-    let main_text = kernel_roots::read_to_string(&main_path)
-        .map_err(|e| format!("{}: {e}", main_path.display()))?;
+    // the review of #677 (N10): read as the staged file is — a regular
+    // file, bounded, never blocking
+    let main_raw = read_one_named_file(&main_path)?;
+    let main_text =
+        String::from_utf8(main_raw).map_err(|_| format!("{}: not text", main_path.display()))?;
     let main = parse_manifest(&main_text)?;
     pending_binding(&pending, &main, &main_text)?;
     let dir = kernel_roots::open(
@@ -154,6 +162,14 @@ pub fn adopt_pending(
         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
     )
     .map_err(|e| format!("{}: {e}", etc_dir.display()))?;
+    let named = |n: &str| CString::new(n).map_err(|_| format!("{n}: not a name"));
+    let target = named(PENDING_FILE_NAME)?;
+    // The review of #677 (N1): the installer removed the pending manifest
+    // before it staged this one, so a name still there is one it could not
+    // remove — a link to another file (a key file's, whose name no window
+    // removes) among them. Nothing is replaced: what a name points at never
+    // loses its protection through an adoption.
+    pending_name_absent(&dir, &target)?;
     // a file with no name: no process but this one holds it
     let copy = kernel_roots::tmpfile_in(&dir, 0o644)
         .map_err(|e| format!("a file of the agent's own in {}: {e}", etc_dir.display()))?;
@@ -163,8 +179,7 @@ pub fn adopt_pending(
         m.ino(),
     );
     protect(key)?;
-    let named = |n: &str| CString::new(n).map_err(|_| format!("{n}: not a name"));
-    let placed = (|| -> Result<Option<(u64, u64)>, String> {
+    let placed = (|| -> Result<(), String> {
         (&copy)
             .write_all(&raw)
             .and_then(|()| copy.set_permissions(std::fs::Permissions::from_mode(0o644)))
@@ -183,29 +198,32 @@ pub fn adopt_pending(
                 "{PENDING_ADOPT_NAME} is not the copy once linked: not put in place"
             ));
         }
-        let target = named(PENDING_FILE_NAME)?;
-        let old = kernel_roots::stat_at(&dir, &target).ok().map(|o| {
-            (
-                crate::anti_tamper::filesystem::stat_dev_to_kernel_dev(o.dev()),
-                o.ino(),
-            )
-        });
+        // again at the last step (N1): a name made since is not replaced
+        if let Err(why) = pending_name_absent(&dir, &target) {
+            let _ = kernel_roots::unlink_at(&dir, &adopt);
+            return Err(why);
+        }
         kernel_roots::rename_at(&dir, &adopt, &target).map_err(|e| {
             let _ = kernel_roots::unlink_at(&dir, &adopt);
             format!("renaming the copy over {PENDING_FILE_NAME}: {e}")
         })?;
         let _ = dir.sync_all();
-        Ok(old)
-    })();
-    let old = match placed {
-        Ok(old) => old,
-        Err(why) => {
-            unprotect(key);
-            return Err(why);
+        // N3: what the name holds once renamed is the copy, or it is said
+        let now = kernel_roots::stat_at(&dir, &target)
+            .map_err(|e| format!("{PENDING_FILE_NAME} once renamed: {e}"))?;
+        if (now.dev(), now.ino()) != (m.dev(), m.ino()) {
+            return Err(format!(
+                "{PENDING_FILE_NAME} is not the agent's copy once renamed (inode {}, the copy's \
+                 {}): another process swapped the names — not adopted",
+                now.ino(),
+                m.ino()
+            ));
         }
-    };
-    if let Some(old) = old.filter(|o| *o != key) {
-        unprotect(old);
+        Ok(())
+    })();
+    if let Err(why) = placed {
+        let fate = drop_if_unnamed(&copy, key, unprotect);
+        return Err(format!("{why} ({fate})"));
     }
     let staged_left = named(PENDING_STAGED_NAME)
         .and_then(|n| {
@@ -218,6 +236,74 @@ pub fn adopt_pending(
         version: pending.version,
         staged_left,
     })
+}
+
+/// The review of #677 (N1, N10): the bytes of the file at `path` — no link
+/// followed, never blocking, at most [`PENDING_MAX_BYTES`] — refused,
+/// unread, unless it is one regular file with one name (a hard link to a
+/// file the caller cannot read, a key file's, is never read nor its digest
+/// echoed).
+fn read_one_named_file(path: &Path) -> Result<Vec<u8>, String> {
+    use antitamper_bpf::kernel_roots;
+    use std::os::unix::fs::MetadataExt;
+    let f = kernel_roots::open(path, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let m = f
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if !m.is_file() || m.nlink() != 1 {
+        return Err(format!(
+            "{} is not one regular file with one name (inode {}, {} names): not read",
+            path.display(),
+            m.ino(),
+            m.nlink()
+        ));
+    }
+    kernel_roots::read_file_bounded(&f, PENDING_MAX_BYTES)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The review of #677 (N1): the pending manifest's `name` in `dir` is gone
+/// (the installer removed it first); a name still there is refused, its
+/// inode and its number of names said.
+fn pending_name_absent(dir: &std::fs::File, name: &std::ffi::CStr) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    match antitamper_bpf::kernel_roots::stat_at(dir, name) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{PENDING_FILE_NAME}: {e}: not replaced")),
+        Ok(m) => Err(format!(
+            "{PENDING_FILE_NAME} is still there (inode {}, {} names), the installer could not \
+             remove it: not replaced, nothing it points at loses its protection",
+            m.ino(),
+            m.nlink()
+        )),
+    }
+}
+
+/// The review of #677 (N1, N3): the copy's entry dropped only once no name
+/// points at it (`held`, its descriptor, has no link left); a copy another
+/// process gave a name keeps its protection. What was done, for the
+/// signed refusal.
+fn drop_if_unnamed(
+    held: &std::fs::File,
+    key: (u64, u64),
+    unprotect: &mut dyn FnMut((u64, u64)),
+) -> String {
+    use std::os::unix::fs::MetadataExt;
+    match held.metadata().map(|m| m.nlink()) {
+        Ok(0) => {
+            unprotect(key);
+            format!(
+                "the copy's entry {}:{} dropped: it has no name",
+                key.0, key.1
+            )
+        }
+        Ok(n) => format!(
+            "the copy's entry {}:{} kept: it has {n} names",
+            key.0, key.1
+        ),
+        Err(e) => format!("the copy's entry {}:{} kept: {e}", key.0, key.1),
+    }
 }
 
 /// `install-manifest.json` as written by `install.sh`.
@@ -525,6 +611,17 @@ pub fn pending_binding(
             ));
         }
         Some(_) => {}
+    }
+    // the review of #677 (N5): the version is echoed into signed records
+    // and `nn-admin status` — the hook's own pattern, `[0-9A-Za-z.~+-]{1,64}`
+    let v = p.version.as_bytes();
+    if v.is_empty()
+        || v.len() > 64
+        || !v
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b".~+-".contains(b))
+    {
+        return Err("its version is not a package version".to_string());
     }
     if p.bin_dir != manifest.bin_dir {
         return Err(format!(
@@ -999,15 +1096,15 @@ mod tests {
     /// wrote (their digest), bound to the manifest in place — as a copy of
     /// its own whose inode is protected BEFORE any name points at it (no
     /// process outside a window ever held it open), then put in place over
-    /// an earlier one (whose protection is dropped); the staged file goes.
+    /// the pending manifest's free name; the staged file goes.
     #[test]
     fn the_running_agent_adopts_a_staged_pending_manifest_protected_before_it_has_a_name() {
         let dir = tempfile::tempdir().unwrap();
         let etc = dir.path();
         let want = staged_pending(etc);
         let staged_bytes = std::fs::read(etc.join(PENDING_STAGED_NAME)).unwrap();
-        write(etc, PENDING_FILE_NAME, b"an earlier one");
-        let earlier = key_of(&etc.join(PENDING_FILE_NAME)).unwrap();
+        // the fix round 2 of #677 (N1): the installer removed the earlier
+        // one first — a name still there is refused (the test below)
         let mut protected = Vec::new();
         let mut dropped = Vec::new();
         let a = adopt_pending(
@@ -1030,11 +1127,7 @@ mod tests {
             std::fs::read(etc.join(PENDING_FILE_NAME)).unwrap(),
             staged_bytes
         );
-        assert_eq!(
-            dropped,
-            vec![earlier],
-            "the replaced one's protection dropped"
-        );
+        assert!(dropped.is_empty(), "nothing dropped: {dropped:?}");
         assert!(!etc.join(PENDING_STAGED_NAME).exists());
         assert!(!etc.join(PENDING_ADOPT_NAME).exists());
         assert_eq!(
@@ -1104,7 +1197,10 @@ mod tests {
         std::os::unix::fs::symlink(etc.join("elsewhere"), etc.join(PENDING_STAGED_NAME)).unwrap();
         refuse(&want, "a link");
         std::fs::remove_file(etc.join(PENDING_STAGED_NAME)).unwrap();
-        // the protection fails: the copy is never put in place
+        // the protection fails: the copy is never put in place (the fix
+        // round 2 of #677: the pending manifest's name free first, as the
+        // installer leaves it — a name there is refused, the test below)
+        std::fs::remove_file(etc.join(PENDING_FILE_NAME)).unwrap();
         let want = staged_pending(etc);
         let before = key_of(&etc.join(PENDING_FILE_NAME));
         let mut dropped = 0;
@@ -1122,11 +1218,12 @@ mod tests {
             etc.join(PENDING_STAGED_NAME).exists(),
             "left for the installer"
         );
-        // a step after the protection fails (a directory where the pending
-        // manifest goes): the copy's protection is dropped, no name left
-        std::fs::remove_file(etc.join(PENDING_FILE_NAME)).unwrap();
-        std::fs::create_dir(etc.join(PENDING_FILE_NAME)).unwrap();
-        std::fs::write(etc.join(PENDING_FILE_NAME).join("x"), b"x").unwrap();
+        // a step after the protection fails (the fix round 2 of #677: a
+        // directory where the copy is linked — a directory at the pending
+        // manifest's name is now refused before anything is protected, the
+        // test below): the copy's protection is dropped, no name left
+        std::fs::create_dir(etc.join(PENDING_ADOPT_NAME)).unwrap();
+        std::fs::write(etc.join(PENDING_ADOPT_NAME).join("x"), b"x").unwrap();
         let mut protected = Vec::new();
         let mut dropped = Vec::new();
         let e = adopt_pending(
@@ -1139,11 +1236,157 @@ mod tests {
             &mut |k| dropped.push(k),
         )
         .unwrap_err();
-        assert!(e.contains("renaming the copy over"), "{e}");
+        assert!(e.contains("linking the copy at"), "{e}");
         assert_eq!(protected.len(), 1);
         assert_eq!(dropped, protected, "the copy's protection dropped");
-        assert!(!etc.join(PENDING_ADOPT_NAME).exists());
+        assert!(e.contains("dropped: it has no name"), "{e}");
+        assert!(!etc.join(PENDING_FILE_NAME).exists());
+        assert!(etc.join(PENDING_ADOPT_NAME).join("x").exists());
         assert!(etc.join(PENDING_STAGED_NAME).exists());
+    }
+
+    /// Named test (the fix round 2 of #677, N1): a name at the pending
+    /// manifest's place that the installer could not remove — a hard link
+    /// to a key file, whose names no window removes — is refused before
+    /// anything is protected or replaced, its inode and its names said:
+    /// the key file keeps its entry (nothing dropped), both names stay.
+    /// On main the adoption renamed its copy over it and dropped the key
+    /// file's entry, unprotecting `admin.pub` for every process.
+    #[test]
+    fn a_pending_name_linked_to_a_key_file_is_refused_and_the_key_keeps_its_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let etc = dir.path();
+        let want = staged_pending(etc);
+        for (key_file, other) in [("admin.pub", "a link"), ("agent.sig.key", "a lone file")] {
+            write(etc, key_file, b"key bytes");
+            let _ = std::fs::remove_file(etc.join(PENDING_FILE_NAME));
+            if other == "a link" {
+                std::fs::hard_link(etc.join(key_file), etc.join(PENDING_FILE_NAME)).unwrap();
+            } else {
+                write(etc, PENDING_FILE_NAME, b"one the hook could not remove");
+            }
+            let at_name = key_of(&etc.join(PENDING_FILE_NAME)).unwrap();
+            let mut protected = Vec::new();
+            let mut dropped = Vec::new();
+            let e = adopt_pending(
+                etc,
+                &want,
+                &mut |k| {
+                    protected.push(k);
+                    Ok(())
+                },
+                &mut |k| dropped.push(k),
+            )
+            .expect_err(other);
+            assert!(e.contains("is still there"), "{other}: {e}");
+            assert!(e.contains(&format!("inode {}", at_name.1)), "{other}: {e}");
+            assert!(dropped.is_empty(), "{other}: nothing dropped, {dropped:?}");
+            assert!(protected.is_empty(), "{other}: nothing protected");
+            assert_eq!(
+                key_of(&etc.join(PENDING_FILE_NAME)),
+                Some(at_name),
+                "{other}"
+            );
+            assert!(etc.join(key_file).exists(), "{other}");
+            assert!(etc.join(PENDING_STAGED_NAME).exists(), "{other}");
+            assert!(!etc.join(PENDING_ADOPT_NAME).exists(), "{other}");
+        }
+        // a directory there too
+        std::fs::remove_file(etc.join(PENDING_FILE_NAME)).unwrap();
+        std::fs::create_dir(etc.join(PENDING_FILE_NAME)).unwrap();
+        let e = adopt_pending(etc, &want, &mut |_| panic!("protected"), &mut |_| {
+            panic!("dropped")
+        })
+        .unwrap_err();
+        assert!(e.contains("is still there"), "{e}");
+    }
+
+    /// Named test (the fix round 2 of #677, N1 and N10): the staged file
+    /// and the manifest are read only when each is one regular file with
+    /// one name — a hard link to the signing key at the staged name is
+    /// never read nor any digest of it echoed; a FIFO at the manifest's
+    /// name never blocks the request.
+    #[test]
+    fn the_adoption_reads_only_lone_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let etc = dir.path();
+        let want = staged_pending(etc);
+        std::fs::remove_file(etc.join(PENDING_STAGED_NAME)).unwrap();
+        write(etc, "agent.sig.key", b"the secret half");
+        std::fs::hard_link(etc.join("agent.sig.key"), etc.join(PENDING_STAGED_NAME)).unwrap();
+        let secret = hex::encode(Sha256::digest(b"the secret half"));
+        let e = adopt_pending(etc, &want, &mut |_| panic!("protected"), &mut |_| {
+            panic!("dropped")
+        })
+        .unwrap_err();
+        assert!(e.contains("not one regular file with one name"), "{e}");
+        assert!(e.contains("2 names"), "{e}");
+        assert!(!e.contains(&secret[..16]), "no digest of the key echoed");
+        // the manifest: a FIFO is refused at once, nothing blocks
+        std::fs::remove_file(etc.join(PENDING_STAGED_NAME)).unwrap();
+        let want = staged_pending(etc);
+        std::fs::remove_file(etc.join("install-manifest.json")).unwrap();
+        let fifo = std::ffi::CString::new(
+            etc.join("install-manifest.json")
+                .as_os_str()
+                .as_encoded_bytes(),
+        )
+        .unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let e = adopt_pending(etc, &want, &mut |_| panic!("protected"), &mut |_| {
+            panic!("dropped")
+        })
+        .unwrap_err();
+        assert!(
+            e.contains("install-manifest.json is not one regular file"),
+            "{e}"
+        );
+    }
+
+    /// Named test (the fix round 2 of #677, N1 and N3): a failed adoption
+    /// drops its copy's entry only once no name points at the copy — a
+    /// copy another process gave a name keeps its protection.
+    #[test]
+    fn the_copy_keeps_its_entry_while_a_name_points_at_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        std::fs::write(&a, b"x").unwrap();
+        let held = std::fs::File::open(&a).unwrap();
+        let mut dropped = Vec::new();
+        let said = drop_if_unnamed(&held, (1, 2), &mut |k| dropped.push(k));
+        assert!(
+            dropped.is_empty() && said.contains("kept: it has 1 names"),
+            "{said}"
+        );
+        std::fs::remove_file(&a).unwrap();
+        let said = drop_if_unnamed(&held, (1, 2), &mut |k| dropped.push(k));
+        assert_eq!(dropped, vec![(1, 2)], "{said}");
+    }
+
+    /// Named test (the fix round 2 of #677, N5): a pending manifest whose
+    /// version is not a package version (it is echoed into signed records
+    /// and `nn-admin status`) does not bind.
+    #[test]
+    fn a_pending_manifest_with_an_odd_version_does_not_bind() {
+        let text =
+            "{\"version\":\"0.1\",\"provenance\":\"p\",\"bin_dir\":\"/usr/bin\",\"files\":{}}";
+        let main = parse_manifest(text).unwrap();
+        let sup = hex::encode(Sha256::digest(text.as_bytes()));
+        let with = |v: &str| {
+            let p = format!(
+                "{{\"version\":{},\"provenance\":\"p\",\"bin_dir\":\"/usr/bin\",\"supersedes\":\"{sup}\",\"files\":{{}}}}",
+                serde_json::to_string(v).unwrap()
+            );
+            pending_binding(&parse_manifest(&p).unwrap(), &main, text)
+        };
+        assert_eq!(with("0.2.0-alpha+1~deb12"), Ok(()));
+        for odd in ["", "0.2\nforged line", "0.2 x", &"9".repeat(65)] {
+            assert!(
+                with(odd).unwrap_err().contains("not a package version"),
+                "{odd:?}"
+            );
+        }
     }
 
     fn fs_text(p: &Path) -> String {
