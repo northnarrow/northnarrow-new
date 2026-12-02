@@ -7,16 +7,19 @@
 // agent stopped (on purpose) before the kill; only the next agent start
 // finishes that kill, and the test waited for the `cat` before it.
 //
-// These waits end at a bound ([`CHILD_WAIT`] unless given): past it the
+// These waits end at a bound ([`CHILD_WAIT`] unless given, never over
+// [`MAX_CHILD_WAIT`]): past it the
 // child is killed (`SIGKILL` ends a frozen or stopped process too) and
 // reaped, and the wait is `Err(TimedOut)` with what the child was doing —
 // its state, kernel wait channel, cgroup and whether that cgroup is
 // frozen, its children's states — so the test fails, names the cause and
 // its fixtures' drops still run. `xtask/tests/bounded_test_waits.rs`
-// refuses the unbounded calls in the privileged test files.
+// refuses the unbounded calls in the files the lab's privileged steps run
+// (`waitpid` without `WNOHANG` included).
 //
-// No `//!` and no `#![…]` here, standard library only: the watchdog's
-// privileged tests `include!` this file (items only), as agent_state.rs.
+// No `//!` and no `#![…]` here, the standard library and `libc` only (both
+// crates depend on it): the watchdog's privileged tests `include!` this
+// file (items only), as agent_state.rs.
 
 use std::io::Read;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -26,6 +29,11 @@ use std::time::{Duration, Instant};
 /// The bound of a child's wait when the test gives none: far above any
 /// command a privileged test runs (seconds), far below a CI step's timeout.
 pub const CHILD_WAIT: Duration = Duration::from_secs(300);
+
+/// The longest bound a test may give (the review of #676, F2: a bound of
+/// days is no bound) — refused past it, by [`BoundedChild::wait_within`] at
+/// run time and by `xtask/tests/bounded_test_waits.rs` as a literal.
+pub const MAX_CHILD_WAIT: Duration = Duration::from_secs(1800);
 
 /// How long a killed child may take to be reaped.
 const REAP_WAIT: Duration = Duration::from_secs(10);
@@ -86,6 +94,10 @@ impl BoundedChild for Child {
     }
 
     fn wait_within(&mut self, limit: Duration) -> std::io::Result<ExitStatus> {
+        assert!(
+            limit <= MAX_CHILD_WAIT,
+            "a child's wait bounded at {limit:?}, over MAX_CHILD_WAIT ({MAX_CHILD_WAIT:?})"
+        );
         let deadline = Instant::now() + limit;
         let mut nap = Duration::from_millis(1);
         loop {
@@ -165,6 +177,62 @@ impl TimedOut for Child {
             format!("child {pid} still running after {limit:?} ({killed}, {reaped}): {what}"),
         )
     }
+}
+
+/// The review of #676 (F2): `libc::waitpid(pid, &mut status, 0)` of a child
+/// forked by hand, bounded — polled with `WNOHANG` up to `limit` (never
+/// over [`MAX_CHILD_WAIT`]); past it the child is described, killed
+/// (`SIGKILL`) and reaped, and the answer is `Err(TimedOut)` saying what it
+/// was doing. `Ok(status)`: the raw wait status (`libc::WIFEXITED`…).
+pub fn waitpid_within(pid: i32, limit: Duration) -> std::io::Result<i32> {
+    assert!(
+        limit <= MAX_CHILD_WAIT,
+        "a child's wait bounded at {limit:?}, over MAX_CHILD_WAIT ({MAX_CHILD_WAIT:?})"
+    );
+    let reap = |status: &mut i32| {
+        // SAFETY: a valid out-pointer; `pid` is the caller's own child.
+        unsafe { libc::waitpid(pid, status, libc::WNOHANG) }
+    };
+    let deadline = Instant::now() + limit;
+    let mut nap = Duration::from_millis(1);
+    let mut status = 0;
+    loop {
+        match reap(&mut status) {
+            r if r == pid => return Ok(status),
+            0 => {}
+            _ => return Err(std::io::Error::last_os_error()),
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        std::thread::sleep(nap.min(deadline - now));
+        nap = (nap * 2).min(Duration::from_millis(50));
+    }
+    let what = describe(pid as u32);
+    // SAFETY: a signal to the caller's own child, not yet reaped.
+    let killed = match unsafe { libc::kill(pid, libc::SIGKILL) } {
+        0 => "killed",
+        _ => "kill refused",
+    };
+    let reap_by = Instant::now() + REAP_WAIT;
+    let reaped = loop {
+        match reap(&mut status) {
+            r if r == pid => break format!("reaped: wait status {status}"),
+            0 if Instant::now() < reap_by => std::thread::sleep(Duration::from_millis(20)),
+            0 => break format!("not reaped within {REAP_WAIT:?}: {}", describe(pid as u32)),
+            _ => break format!("not reaped: {}", std::io::Error::last_os_error()),
+        }
+    };
+    Err(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("child {pid} still running after {limit:?} ({killed}, {reaped}): {what}"),
+    ))
+}
+
+/// [`waitpid_within`] within [`CHILD_WAIT`].
+pub fn waitpid_bounded(pid: i32) -> std::io::Result<i32> {
+    waitpid_within(pid, CHILD_WAIT)
 }
 
 /// A reader thread that reads `pipe` to its end.

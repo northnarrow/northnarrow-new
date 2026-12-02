@@ -779,16 +779,56 @@ impl Drop for Unload {
     }
 }
 
-/// The R011 record of `pid`, waited for.
+/// Lot M18 (the review of #676, F3): how much longer a missing R011 record
+/// is looked for once [`VERDICT_POLL_TIMEOUT`] has failed the test — to
+/// tell a late record from one never written.
+const R011_LATE_WAIT: Duration = Duration::from_secs(160);
+
+/// The words of the agent's log lines that report a loss or a backlog (the
+/// ring-drop sampler, the event bus, the record queue, the budgets).
+const LOSS_WORDS: &[&str] = &[
+    "drop", "lost", "held", "CAPPED", "evict", "behind", "overflow", "budget",
+];
+
+/// The R011 record of `pid`, waited for [`VERDICT_POLL_TIMEOUT`]. Lot M18
+/// (the review of #676, F3: under four exec storms the record was missing
+/// at 20 s in 9 of 15 runs): on a failure the test still fails, saying
+/// whether the record came later (within [`R011_LATE_WAIT`] more) or never,
+/// the agent's VERDICT line of the pid, and the agent's loss lines.
 fn r011_record_of(fx: &Fixture, pid: u32) -> serde_json::Value {
-    common::wait_jsonl_row(
-        &fx.detections_log,
-        VERDICT_POLL_TIMEOUT,
-        "R011 record of the module tool",
-        |r| {
-            r["rule_id"] == "R011_KernelModuleTooling"
-                && r["principal"]["pid"].as_u64() == Some(u64::from(pid))
+    let find = || {
+        common::read_jsonl_strict(&fx.detections_log)
+            .into_iter()
+            .find(|r| {
+                r["rule_id"] == "R011_KernelModuleTooling"
+                    && r["principal"]["pid"].as_u64() == Some(u64::from(pid))
+            })
+    };
+    if let Some(r) = common::wait_until(VERDICT_POLL_TIMEOUT, find) {
+        return r;
+    }
+    let missed = Instant::now();
+    let late = common::wait_until(R011_LATE_WAIT, find).map(|_| missed.elapsed());
+    let log = std::fs::read_to_string(&fx.agent_log).unwrap_or_default();
+    let pid_field = format!("target_pid={pid} ");
+    let verdict = log
+        .lines()
+        .find(|l| l.contains("rule=R011_KernelModuleTooling") && l.contains(&pid_field))
+        .unwrap_or("none");
+    let losses: Vec<&str> = log
+        .lines()
+        .filter(|l| LOSS_WORDS.iter().any(|w| l.contains(w)))
+        .collect();
+    let losses = &losses[losses.len().saturating_sub(12)..];
+    panic!(
+        "no R011 record of the module tool {pid} within {VERDICT_POLL_TIMEOUT:?}: {}; its VERDICT \
+         line: {verdict}; the agent's loss lines (last {}):\n{}",
+        match late {
+            Some(after) => format!("LATE, written {after:?} after the deadline"),
+            None => format!("NEVER, none {R011_LATE_WAIT:?} after the deadline either"),
         },
+        losses.len(),
+        losses.join("\n")
     )
 }
 
@@ -847,6 +887,17 @@ fn r011_records_a_packaged_modprobe_and_kills_an_insmod_from_tmp() {
         "record: {rec}"
     );
     assert_eq!(rec["response"], "none", "record: {rec}");
+    // Lot M18 (the review of #676, F1): Low whether or not the exec pump
+    // read its environment before it exited — the signed record says which:
+    // `"unverified": "environment"` exactly when the rule's VERDICT line
+    // says its environment was not verified.
+    let line = r011_line_of(&fx, pid);
+    let not_read = line.contains("its environment not verified");
+    assert_eq!(
+        rec.get("unverified").and_then(|u| u.as_str()),
+        not_read.then_some("environment"),
+        "record: {rec}; VERDICT line: {line}"
+    );
     let _ = Command::new("rmmod")
         .arg("dummy")
         .stderr(Stdio::null())

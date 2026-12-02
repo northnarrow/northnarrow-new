@@ -234,6 +234,7 @@ impl DetectionRecord {
             sanction: None,
             execpol: None,
             matches: None,
+            unverified: None,
         }
     }
 
@@ -708,6 +709,8 @@ impl DetectionSink {
         if verdict.rule_id.starts_with("NN-L-EVA-") {
             record.sanction = self.sanction_of(event);
         }
+        // Lot M18: what R011 could not verify.
+        record.unverified = unverified_of(event, [verdict.rule_id.as_str()]);
         self.enqueue(record);
     }
 
@@ -770,6 +773,12 @@ impl DetectionSink {
         {
             record.sanction = self.sanction_of(event);
         }
+        // Lot M18: what R011 could not verify, whichever rule is primary.
+        record.unverified = unverified_of(
+            event,
+            std::iter::once(verdict.rule_id.as_str())
+                .chain(decision.matches.iter().map(|m| m.rule_id)),
+        );
         record.matches = RuleMatchRecord::of(decision);
         self.enqueue(record);
     }
@@ -889,6 +898,25 @@ impl SinkInner {
     }
 }
 
+/// R011's id, whose records say what they could not verify.
+const R011: &str = "R011_KernelModuleTooling";
+
+/// Lot M18 (the review of #676, F1): [`DetectionRecord::unverified`] of a
+/// record of `event` by `rules` — what R011 could not verify, when R011 is
+/// among them ([`nn_core::decision::rules::kmod_exec_facts::unverified`]).
+/// Read when the record is made, right after the decision: the exec pump's
+/// facts of the exec are still kept then; facts no longer known read as
+/// not verified, never as read clean.
+pub(crate) fn unverified_of<'a>(
+    event: &Event,
+    rules: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    if !rules.into_iter().any(|r| r == R011) {
+        return None;
+    }
+    nn_core::decision::rules::kmod_exec_facts::unverified(event).map(str::to_string)
+}
+
 /// Wall-clock timestamp string, matching the audit log's format. Used
 /// to stamp [`DetectionRecord`]s (the sink) and [`StatusEvent`]s (the
 /// 9.0.c set-status dispatch).
@@ -988,6 +1016,8 @@ fn spawn_writer(
                 let severity = record.severity;
                 let would_have = crate::records_today::would_have_action(&record.response)
                     .map(nn_core::response::profile::would_have);
+                // lot M18: and what it could not verify
+                let unverified = record.unverified.clone();
                 // R12c (lab PR 270): stage 7's wait, queue to chain
                 inner
                     .wait_max_us
@@ -1006,6 +1036,7 @@ fn spawn_writer(
                         Timestamp::now(),
                         severity,
                         would_have.as_deref().unwrap_or(""),
+                        unverified.as_deref(),
                     );
                 }
             }
@@ -1797,6 +1828,7 @@ mod tests {
             sanction: None,
             execpol: None,
             matches: None,
+            unverified: None,
         };
         assert_roundtrip(&record);
     }
@@ -3043,6 +3075,150 @@ mod tests {
         assert_eq!(t.would_have, vec![("KillProcessTree".to_string(), 2)]);
     }
 
+    /// Named (lot M18, the review of #676, F1): an R011 record of a
+    /// module tool whose environment the exec pump did not read (its process
+    /// gone first) and the same record read clean have the same severity and
+    /// action since lot M18 — the signed record tells them apart:
+    /// `"unverified":"environment"` on the first, nothing on the second,
+    /// and the writer counts it for the status. Another rule's record of
+    /// the same exec says nothing of R011's.
+    #[tokio::test]
+    async fn an_r011_record_says_its_environment_was_not_read_and_a_clean_one_does_not() {
+        use nn_core::decision::rules::kmod_exec_facts::{self, Environment, ExecFacts};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("detections.jsonl");
+        let (sink, _writer) = open(
+            &path,
+            test_key(),
+            RotationConfig::default(),
+            Arc::new(NoProtection),
+            DEFAULT_QUEUE_CAP,
+            None,
+        )
+        .expect("open detection store");
+        let exec = |pid: u32, environment: Environment| {
+            let mut e = sample_event();
+            if let Event::ProcessSpawn {
+                pid: p,
+                comm,
+                filename,
+                timestamp_ns,
+                ..
+            } = &mut e
+            {
+                (*p, *timestamp_ns) = (pid, 676_000 + u64::from(pid));
+                *comm = "modprobe".to_string();
+                *filename = "/usr/sbin/modprobe".to_string();
+            }
+            kmod_exec_facts::keep(
+                &e,
+                ExecFacts {
+                    program: Ok(()),
+                    environment,
+                    package_manager: None,
+                    initramfs_builder: None,
+                    interpreter: None,
+                    library_path: None,
+                    credentials: Default::default(),
+                },
+            );
+            e
+        };
+        let gone = exec(
+            67_601,
+            Environment::Exited("no process had its pid any more".into()),
+        );
+        let clean = exec(67_602, Environment::Clean);
+        let r011 = |pid: u32| Verdict {
+            rule_id: "R011_KernelModuleTooling".to_string(),
+            rule_name: "Kernel-module tooling exec".to_string(),
+            category: "persistence".to_string(),
+            action: ResponseAction::Log,
+            severity: Severity::Low,
+            reasoning: "recorded".to_string(),
+            event_pid: pid,
+            event_filename: "/usr/sbin/modprobe".to_string(),
+            timestamp_ns: 1,
+        };
+        for (event, verdict) in [
+            (&gone, r011(67_601)),
+            (&clean, r011(67_602)),
+            (&gone, sample_verdict()),
+        ] {
+            sink.record_rule(
+                event,
+                &verdict,
+                &[],
+                PostureKind::Observing,
+                "none".to_string(),
+                0,
+            );
+        }
+        // the engine's decision, R011 a match beside another primary rule
+        {
+            use crate::decision::combine::{Applied, Decision, RuleMatch};
+            let m = |rule_id: &'static str, verdict: Verdict| RuleMatch {
+                index: 0,
+                rule_id,
+                attack: &[],
+                builtin_action: verdict.action.clone(),
+                verdict,
+                applied: Applied::Builtin,
+                held: None,
+                held_action: None,
+                switch_held: false,
+                revoked: None,
+            };
+            let decision = Decision {
+                verdict: sample_verdict(),
+                primary: 0,
+                matches: vec![
+                    m("R001_ExecFromTmp", sample_verdict()),
+                    m("R011_KernelModuleTooling", r011(67_601)),
+                ],
+                responses: Vec::new(),
+            };
+            sink.record_decision(
+                &gone,
+                &decision,
+                PostureKind::Observing,
+                "none".to_string(),
+                0,
+            );
+        }
+        for _ in 0..200 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            if count_data_lines(&path) >= 4 {
+                break;
+            }
+        }
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|v| v.get("id").is_some())
+            .collect();
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        let (unread, read, other) = (&lines[0], &lines[1], &lines[2]);
+        assert_eq!(lines[3]["rule_id"], "R001_ExecFromTmp");
+        assert_eq!(lines[3]["unverified"], "environment", "{}", lines[3]);
+        assert_eq!(unread["principal"]["pid"], 67_601);
+        assert_eq!(unread["unverified"], "environment", "{unread}");
+        assert_eq!(read["principal"]["pid"], 67_602);
+        assert!(read.get("unverified").is_none(), "{read}");
+        assert_eq!(
+            (&unread["severity"], &unread["verdict"]),
+            (&read["severity"], &read["verdict"]),
+            "the same severity and action: only the field tells them apart"
+        );
+        assert_eq!(other["rule_id"], "R001_ExecFromTmp");
+        assert!(other.get("unverified").is_none(), "{other}");
+        assert_eq!(
+            sink.records_today().unverified,
+            vec![("environment".to_string(), 2)]
+        );
+    }
+
     #[tokio::test]
     async fn writer_appends_records_with_intact_chain() {
         let dir = tempfile::tempdir().unwrap();
@@ -3152,6 +3328,7 @@ mod tests {
             sanction: None,
             execpol: None,
             matches: None,
+            unverified: None,
         }
     }
 

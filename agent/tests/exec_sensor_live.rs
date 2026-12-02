@@ -29,6 +29,14 @@ use nn_model::Event;
 use northnarrow_agent::boot::IntegrityVerified;
 use northnarrow_agent::sensors::ExecSensor;
 
+// Lot M18 (the review of #676, F2): the lab's privileged step runs this
+// file's `#[ignore]` tests as root — every wait on a child bounded, by the
+// agent tests' helper (`xtask/tests/bounded_test_waits.rs`).
+#[allow(dead_code)]
+#[path = "common/child_wait.rs"]
+mod child_wait;
+use child_wait::{BoundedChild as _, BoundedCommand as _};
+
 /// The argument the canary exec carries.
 const CANARY_ARG: &str = "northnarrow-canary";
 
@@ -53,7 +61,7 @@ async fn the_canary_exec_is_observed_with_its_pid_parent_and_argv() {
         .expect("spawn /bin/echo");
     let pid = child.id();
     let me = std::process::id();
-    let _ = child.wait();
+    let _ = child.wait_bounded();
 
     // Every `echo` exec seen, for the failure message.
     let mut seen: Vec<String> = Vec::new();
@@ -106,7 +114,7 @@ async fn long_argv_and_filename_are_marked_cut() {
             .args(args)
             .spawn()
             .expect("spawn")
-            .wait();
+            .wait_bounded();
     };
     let mut padded: Vec<&str> = filler.clone();
     padded.push("nn-kernfid-tail");
@@ -217,7 +225,7 @@ async fn a_child_of_a_non_leader_thread_names_its_parents_start() {
         .spawn()
         .expect("spawn the helper");
     let a_pid = parent.id();
-    let status = parent.wait().expect("wait for the helper");
+    let status = parent.wait_bounded().expect("wait for the helper");
     assert!(
         status.success(),
         "the helper failed ({status}): its child was not forked by a non-leader thread"
@@ -286,7 +294,7 @@ fn thread_spawn_helper() {
         assert_ne!(tid, pid, "the forking thread is the leader");
         std::process::Command::new("/bin/true")
             .arg(&marker)
-            .status()
+            .status_bounded()
             .expect("spawn /bin/true")
     })
     .join()

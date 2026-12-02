@@ -307,6 +307,35 @@ pub fn of(event: &Event) -> Option<ExecFacts> {
     KEPT.lock().facts.get(&k).cloned()
 }
 
+/// Lot M18 (the review of #676, F1): what a detection record of `event`
+/// says it could not verify ([`unverified`]): the environment of a module
+/// tool's exec.
+pub const UNVERIFIED_ENVIRONMENT: &str = "environment";
+
+/// Lot M18 (the review of #676, F1): what a record of R011 on `event`
+/// cannot vouch for, written into the signed record (the agent's
+/// `DetectionRecord::unverified`) — [`UNVERIFIED_ENVIRONMENT`] for the exec
+/// of a module tool ([`KMOD_TOOLS`]) whose environment the exec pump did not
+/// read from the running process: it had exited first
+/// ([`Environment::Exited`]), or no facts of the exec are kept (the pump
+/// did not read it, or they are no longer kept). Since lot M18 such an exec
+/// by root is recorded Low, as one read clean: this field is what tells the
+/// two apart in the record, the status and the export. An environment the
+/// pump read — clean, or refused (R011's kill) — `None`; not a module
+/// tool's exec, `None`.
+pub fn unverified(event: &Event) -> Option<&'static str> {
+    let Event::ProcessSpawn { comm, .. } = event else {
+        return None;
+    };
+    if !KMOD_TOOLS.contains(&comm.as_str()) {
+        return None;
+    }
+    match of(event).map(|f| f.environment) {
+        Some(Environment::Clean | Environment::Refused(_)) => None,
+        Some(Environment::Exited(_)) | None => Some(UNVERIFIED_ENVIRONMENT),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,6 +413,58 @@ mod tests {
         };
         keep(&other, ok());
         assert_eq!(of(&other), None);
+    }
+
+    /// Named (lot M18, the review of #676, F1): an environment the exec
+    /// pump did not read — the process gone first, or no facts kept — is
+    /// unverified, said so; one it read, clean or refused, is not; an exec
+    /// of another program is not a module tool's.
+    #[test]
+    fn an_environment_not_read_is_unverified_and_a_read_one_is_not() {
+        let e = exec_at(u32::MAX - 3, 676_001);
+        assert_eq!(unverified(&e), Some(UNVERIFIED_ENVIRONMENT), "no facts");
+        keep(&e, ok());
+        assert_eq!(unverified(&e), None, "read clean");
+        let refused = ExecFacts {
+            environment: Environment::Refused("LD_PRELOAD".into()),
+            ..ok()
+        };
+        keep(&e, refused);
+        assert_eq!(unverified(&e), None, "read, refused: R011's kill");
+        let gone = ExecFacts {
+            environment: Environment::Exited("reaped".into()),
+            ..ok()
+        };
+        keep(&e, gone);
+        assert_eq!(unverified(&e), Some(UNVERIFIED_ENVIRONMENT), "exited");
+        // not a module tool's exec: nothing to verify
+        let mut sh = spawn("sh", "/bin/sh");
+        if let Event::ProcessSpawn {
+            pid, timestamp_ns, ..
+        } = &mut sh
+        {
+            (*pid, *timestamp_ns) = (u32::MAX - 3, 676_002);
+        }
+        assert_eq!(unverified(&sh), None);
+        let other = Event::DefenderSignal {
+            pid: u32::MAX - 3,
+            uid: 0,
+            comm: "modprobe".into(),
+            target_pid: 1,
+            signal: 9,
+            timestamp_ns: 676_003,
+        };
+        assert_eq!(unverified(&other), None);
+        for tool in KMOD_TOOLS {
+            let mut t = spawn(tool, "/usr/bin/kmod");
+            if let Event::ProcessSpawn {
+                pid, timestamp_ns, ..
+            } = &mut t
+            {
+                (*pid, *timestamp_ns) = (u32::MAX - 3, 676_004);
+            }
+            assert_eq!(unverified(&t), Some(UNVERIFIED_ENVIRONMENT), "{tool}");
+        }
     }
 
     /// Bounded: past its cap the oldest exec's facts go first, the newest

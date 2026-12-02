@@ -1136,6 +1136,14 @@ pub struct RecordsToday {
     /// `(action, records)` of the responses the no-enforcement gate
     /// suppressed (`would have: <action>`), most first.
     pub would_have: Vec<(String, u64)>,
+    /// Lot M18 (the review of #676, F1): `(what, records)` of the records
+    /// that say what their rule could not verify (the detection record's
+    /// `unverified`: `environment`, an R011 record of a module tool whose
+    /// environment the exec pump did not read), by what. Appended last,
+    /// inside the status's `records_today` (which the pinned status frame
+    /// leaves absent): empty from an agent older than the field.
+    #[serde(default)]
+    pub unverified: Vec<(String, u64)>,
 }
 
 /// Lot 276: the export's state ([`StatusResponse::export`];
@@ -2353,7 +2361,9 @@ pub const MAX_FRAME_BODY: usize = 64 * 1024;
 /// pinned frames leave `runtime_clones` empty). That is harmless, because
 /// the live socket speaks bare frames and the version has no effect on
 /// it: an older `nn-admin` reads the counters it knows, a newer one
-/// refuses an older reply with an error, never a status. 6 (lot 2.1, the S2
+/// refuses an older reply with an error, never a status. Lot M18 grew
+/// `RecordsToday` by `unverified` the same way (the pinned frames leave
+/// `records_today` absent). 6 (lot 2.1, the S2
 /// scaffold — its one bump for the stage): by `installer_window_tree`,
 /// `role_marks` and `kernel_read_refused`, with the tree grant's request
 /// appended to the messages.
@@ -2915,6 +2925,7 @@ mod tests {
                 since: "2026-11-13T00:00:00Z".to_string(),
                 by_severity: vec![("High".to_string(), 2), ("Low".to_string(), 7)],
                 would_have: vec![("KillProcess".to_string(), 2)],
+                unverified: vec![("environment".to_string(), 1)],
             }),
         }));
     }
@@ -4434,6 +4445,7 @@ mod tests {
             since: "2026-11-13T00:00:00Z".to_string(),
             by_severity: vec![("High".to_string(), 2)],
             would_have: vec![],
+            unverified: vec![],
         });
         let with = postcard::to_allocvec(&status).unwrap();
         // lot 313's two counters, the review of #565's field, lot 369's,

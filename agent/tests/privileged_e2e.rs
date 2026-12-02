@@ -2485,10 +2485,9 @@ fn a_bpf_handle_loop_does_not_bury_a_refused_kill() {
         killers.push(id);
     }
     for pid in &flooders {
-        let mut status = 0;
-        // SAFETY: our own child.
-        let r = unsafe { libc::waitpid(*pid, &mut status, 0) };
-        assert_eq!(r, *pid, "waitpid {pid}");
+        // the review of #676 (F2): bounded, as every wait of this suite
+        let status = common::child_wait::waitpid_bounded(*pid)
+            .unwrap_or_else(|e| panic!("waitpid {pid}: {e}"));
         let code = libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status));
         match code {
             Some(0) => {}
@@ -2642,9 +2641,9 @@ fn a_bpf_handle_loop_does_not_hide_a_decisive_refusal() {
     let out = actor
         .wait_with_output_bounded()
         .expect("wait for the actor");
-    let mut status = 0;
-    // SAFETY: our own child.
-    assert_eq!(unsafe { libc::waitpid(flooder, &mut status, 0) }, flooder);
+    // the review of #676 (F2): bounded, as every wait of this suite
+    let status = common::child_wait::waitpid_bounded(flooder)
+        .unwrap_or_else(|e| panic!("waitpid {flooder}: {e}"));
     match libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status)) {
         Some(0) => {}
         Some(1) => panic!("a handle on the agent's map {map_id} was granted in enforce mode"),
@@ -2803,7 +2802,6 @@ fn fork_held_loads(cpu: usize, n: usize) -> (Vec<u32>, Vec<i32>) {
             libc::_exit(if w == bytes as isize { 0 } else { 9 });
         }
         libc::close(fds[1]);
-        let mut status = 0;
         let bytes = std::mem::size_of_val(&out[..]);
         let mut got = 0usize;
         while got < bytes {
@@ -2818,7 +2816,9 @@ fn fork_held_loads(cpu: usize, n: usize) -> (Vec<u32>, Vec<i32>) {
             got += r as usize;
         }
         libc::close(fds[0]);
-        assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+        // the review of #676 (F2): bounded, as every wait of this suite
+        let status = common::child_wait::waitpid_bounded(pid)
+            .unwrap_or_else(|e| panic!("waitpid {pid}: {e}"));
         assert!(
             libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 && got == bytes,
             "the loader child: status {status}, {got} of {bytes} bytes"
@@ -2893,9 +2893,9 @@ fn a_flood_of_minor_refusals_never_hides_a_held_load() {
     until.tv_nsec %= 1_000_000_000;
     let flooder = fork_handle_flooder(0, map_id, until);
     assert!(flooder > 0, "fork failed");
-    let mut status = 0;
-    // SAFETY: our own child.
-    assert_eq!(unsafe { libc::waitpid(flooder, &mut status, 0) }, flooder);
+    // the review of #676 (F2): bounded, as every wait of this suite
+    let status = common::child_wait::waitpid_bounded(flooder)
+        .unwrap_or_else(|e| panic!("waitpid {flooder}: {e}"));
     match libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status)) {
         Some(0) => {}
         Some(1) => panic!("a handle on the agent's map {map_id} was granted in enforce mode"),

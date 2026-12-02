@@ -47,6 +47,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+// Lot M18 (the review of #676, F2): the lab's privileged step runs this
+// file's `#[ignore]` tests as root — every wait on a child bounded, by the
+// agent tests' helper (`xtask/tests/bounded_test_waits.rs`).
+#[allow(dead_code)]
+#[path = "common/child_wait.rs"]
+mod child_wait;
+use child_wait::BoundedChild as _;
+
 use northnarrow_agent::posture::lineage::{ExecIdentity, Runs};
 use northnarrow_agent::posture::script_args::inline_program;
 
@@ -565,7 +573,7 @@ fn run(i: &Interp, dir: &Path, tokens: &[&str]) -> (Vec<String>, Vec<String>) {
         }
         if Instant::now() > deadline {
             let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.wait_bounded();
             break;
         }
         std::thread::sleep(Duration::from_millis(2));

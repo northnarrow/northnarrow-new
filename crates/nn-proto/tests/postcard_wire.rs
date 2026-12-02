@@ -108,6 +108,7 @@ fn records_today() -> RecordsToday {
         since: "2026-11-25T00:00:00Z".into(),
         by_severity: vec![("Critical".into(), 1), ("Low".into(), 129)],
         would_have: vec![("KillProcessTree".into(), 16_384)],
+        unverified: vec![("environment".into(), 128)],
     }
 }
 
@@ -302,11 +303,15 @@ const PINNED: &[(&str, &str)] = &[
         "000000152100010b6578616d706c652e6f72670180f2d6ca06",
     ),
     ("admin net resolve, none", "0000000421000000"),
+    // Lot M18 (the review of #676, F1): `RecordsToday` grew by `unverified`,
+    // appended last — every byte before it is postcard 1.1.3's pin; its
+    // bytes (one entry, a two-byte varint 128) end the frame.
     (
         "records today",
         concat!(
             "0a323032362d31312d323514323032362d31312d32355430303a30303a30305a02084372",
             "69746963616c01034c6f778101010f4b696c6c50726f6365737354726565808001",
+            "010b656e7669726f6e6d656e748001",
         ),
     ),
     (
