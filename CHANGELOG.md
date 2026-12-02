@@ -102,6 +102,16 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   `a_spared_daemon_s_connects_drive_no_neutralize`,
   `a_spared_daemon_s_child_gets_no_jump_ahead`,
   `a_spared_daemon_s_pid_taken_by_another_process_drives_the_tick`).
+- Lot M19 (the lab VM gate of #678): an episode with no attributed
+  offender — a forced COMBAT, or a trigger whose event named no process —
+  reaches ISOLATE again. The INVESTIGATE deadline asked "any offender
+  outside the spared daemons", false on an empty set, so such an episode
+  stood at INVESTIGATE for good (the privileged e2e
+  `e2e_force_combat_then_unlock_via_cli`, `e2e_unlock_with_wrong_key`). The
+  rule holds only for a non-empty offender set that is all spared daemons;
+  in a COMBAT an operator forced, a spared daemon escalates as before the
+  lot (tests `an_episode_with_no_offender_still_escalates_to_isolate`,
+  `a_forced_combat_with_only_a_spared_daemon_still_isolates`).
 - Lot 2.4c: a package upgrade (`apt`, `dnf`, `rpm -U`, `dpkg -i`) hands the
   running agent's BPF-LSM set over to the package's agent when the running
   agent knows the handover: the agent runs on through the unpack, the

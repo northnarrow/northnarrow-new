@@ -16270,4 +16270,7 @@ no level changed.
   console and break-glass), the key written beside a stale one is reported and purged, the upgrade's
   switch fsyncs before its renames, and a missing COMBAT ruleset is a
   signed, stated lockout. Code-only: no response state outlives a reboot to
-  be re-applied by PID.
+  be re-applied by PID. Lab VM gate of #678 (ubuntu2204 and ubuntu2404):
+  a forced COMBAT never reached ISOLATE — the spared-daemon rule read an
+  empty offender set as "all spared"; it now holds only for a non-empty set
+  of spared daemons, and an operator-forced COMBAT keeps the full ladder.

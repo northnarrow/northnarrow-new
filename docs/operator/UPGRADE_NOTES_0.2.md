@@ -784,6 +784,10 @@ the value holds.
   for any other offender (a signed row NEUTRALIZE → INVESTIGATE). Only the
   host's own binaries count (the file at the path, root's, not a
   container's: a package manager in a container is judged as any process).
+  A COMBAT you force (`nn-admin force-posture`), or one with no attributed
+  offender, keeps the full ladder: it reaches ISOLATE at the window's end
+  as before, and a system daemon attributed to it is spared the kill but
+  escalates.
 - **Of SSH, only the listener is spared — never a session.** The SSH
   service is now the host's own sshd image, in the host's namespaces, the
   MainPID systemd records for `ssh.service` or `sshd.service`. Another

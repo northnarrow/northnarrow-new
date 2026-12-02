@@ -541,6 +541,14 @@ by any response — a rule's verdict or the COMBAT ladder:
   ladder (an episode opened as `dpkg` still kills the ordinary process that
   acts next). Their own outbound connects and spawns drive no jump-ahead:
   a spared daemon gets INVESTIGATE at most.
+- **Only an episode a trigger opened, and only when every offender is one
+  of them.** An episode with no attributed offender — a forced COMBAT, or
+  a trigger whose event named no process — keeps the full ladder: at the
+  window's end a NEUTRALIZE finds no one to contain and the host is
+  isolated. In a COMBAT an operator forced (`nn-admin force-posture`), a
+  system daemon attributed later is still never killed, but it escalates
+  as any host-critical process does: the operator's order is not held at
+  INVESTIGATE by the daemon it happened to name.
 - **Only the process itself — and the code it runs in-process.** A
   maintainer script, a udev `RUN+=` program or anything else below them
   is judged as before: attributed to the episode, soft-blocked during
