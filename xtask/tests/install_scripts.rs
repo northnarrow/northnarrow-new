@@ -2627,7 +2627,7 @@ case "${{1:-}}" in
         done
         /bin/rm -f "$T/sock-up" ;;
     status) [ -e "$T/sock-up" ] || exit 1; echo '{{"posture":"Normal"}}' ;;
-    init) echo private > "$3"; echo "ed25519 AAAA" >> "$5" ;;
+    init) echo private > "$3"; echo "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" >> "$5" ;;
     policy) [ "$2" = set ] && [ -e "$T/sock-up" ] && [ ! -e "$T/policy-refuse" ] || exit 1; cp "$4" "$T/policy-set"; echo "$6" > "$T/policy-key" ;;
 esac
 exit 0"#
@@ -11360,6 +11360,7 @@ fn bootstrap_admin_pub(
     pub_before: Option<&str>,
     keys: &[&str],
     init_fails: bool,
+    stub_key: Option<&str>,
 ) -> (bool, String, Option<String>, Vec<(String, String)>) {
     let dir = case_dir(case);
     for d in ["etc", "root", "bin"] {
@@ -11376,7 +11377,7 @@ fn bootstrap_admin_pub(
     } else {
         // `init --priv-out <p> --pub-append <a>`: refuses an existing key
         "#!/bin/bash\n[[ -e $3 ]] && exit 4\necho new-key > \"$3\"\n\
-         printf '# nn-admin generated\\n%s\\n' abcd >> \"$5\"\n"
+         printf '# nn-admin generated\\n%s\\n' \"${NN_STUB_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}\" >> \"$5\"\n"
             .to_string()
     };
     let nn_admin = dir.join("bin/nn-admin");
@@ -11387,7 +11388,11 @@ fn bootstrap_admin_pub(
          ADMIN_KEY_OUT=\"$1/root/northnarrow-admin.key\"\n{}\nbootstrap_admin_pub\n",
         block("deploy/install.sh", "admin_pub_bootstrap")
     );
-    let out = Command::new("bash")
+    let mut cmd = Command::new("bash");
+    if let Some(k) = stub_key {
+        cmd.env("NN_STUB_KEY", k);
+    }
+    let out = cmd
         .arg("-c")
         .arg(script)
         .arg("bash")
@@ -11424,13 +11429,14 @@ fn bootstrap_admin_pub(
 #[test]
 fn a_fresh_install_never_ends_without_an_admin_pub() {
     const KEY: &str = "northnarrow-admin.key";
+    const KEPT: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 unlock\n";
     let key = |n: &str, body: &str| (n.to_string(), body.to_string());
     // a stale key at the name: a new key beside it, admin.pub made
-    let (ok, err, admin_pub, root) = bootstrap_admin_pub("admin-pub-stale", None, &[KEY], false);
+    let (ok, err, admin_pub, root) = bootstrap_admin_pub("admin-pub-stale", None, &[KEY], false, None);
     assert!(ok, "{err}");
     let admin_pub = admin_pub.expect("admin.pub made");
     assert!(
-        admin_pub.contains("abcd unlock,audit-read,telemetry-read,trusted-installer,config-manage"),
+        admin_pub.contains("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef unlock,audit-read,telemetry-read,trusted-installer,config-manage"),
         "{admin_pub}"
     );
     assert_eq!(
@@ -11447,18 +11453,18 @@ fn a_fresh_install_never_ends_without_an_admin_pub() {
     );
     // `.1` taken too: `.2`
     let (ok, err, _, root) =
-        bootstrap_admin_pub("admin-pub-stale2", None, &[KEY, &format!("{KEY}.1")], false);
+        bootstrap_admin_pub("admin-pub-stale2", None, &[KEY, &format!("{KEY}.1")], false, None);
     assert!(ok, "{err}");
     assert!(
         root.contains(&key(&format!("{KEY}.2"), "new-key\n")),
         "{root:?}"
     );
     // no key yet: at the name, as before
-    let (ok, err, admin_pub, root) = bootstrap_admin_pub("admin-pub-fresh", None, &[], false);
+    let (ok, err, admin_pub, root) = bootstrap_admin_pub("admin-pub-fresh", None, &[], false, None);
     assert!(ok && admin_pub.is_some(), "{err}");
     assert_eq!(root, vec![key(KEY, "new-key\n")]);
     // nn-admin init failing: refused, nothing to run with
-    let (ok, err, admin_pub, _) = bootstrap_admin_pub("admin-pub-init-fails", None, &[], true);
+    let (ok, err, admin_pub, _) = bootstrap_admin_pub("admin-pub-init-fails", None, &[], true, None);
     assert!(!ok, "an install with no admin.pub must stop: {err}");
     assert!(admin_pub.is_none());
     assert!(
@@ -11466,15 +11472,23 @@ fn a_fresh_install_never_ends_without_an_admin_pub() {
         "{err}"
     );
     // an empty admin.pub: refused too, never "already present"
-    let (ok, err, _, _) = bootstrap_admin_pub("admin-pub-empty", Some(""), &[], false);
+    let (ok, err, _, _) = bootstrap_admin_pub("admin-pub-empty", Some(""), &[], false, None);
     assert!(!ok, "{err}");
     assert!(err.contains("REFUSED"), "{err}");
     // the operator's admin.pub: untouched, no key made
     let (ok, err, admin_pub, root) =
-        bootstrap_admin_pub("admin-pub-kept", Some("ops-key unlock\n"), &[KEY], false);
+        bootstrap_admin_pub("admin-pub-kept", Some(KEPT), &[KEY], false, None);
     assert!(ok, "{err}");
-    assert_eq!(admin_pub.as_deref(), Some("ops-key unlock\n"));
+    assert_eq!(admin_pub.as_deref(), Some(KEPT));
     assert_eq!(root, vec![key(KEY, "old northnarrow-admin.key\n")]);
+    // the review of #678 (P3-1): a torn key line (nn-admin init stopped
+    // after the write) or an admin.pub of comments only opens no socket:
+    // refused, never "ends with an admin key"
+    let (ok, err, _, _) = bootstrap_admin_pub("admin-pub-torn", None, &[], false, Some("abcd"));
+    assert!(!ok && err.contains("REFUSED"), "{err}");
+    let (ok, err, _, _) =
+        bootstrap_admin_pub("admin-pub-comments", Some("# no key\n\n"), &[], false, None);
+    assert!(!ok && err.contains("REFUSED"), "{err}");
 }
 
 /// Lot M19 (ratchet): every start of the agent by install.sh follows a

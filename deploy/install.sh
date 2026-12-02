@@ -4619,6 +4619,7 @@ admin_key_free_name() {
     printf '%s\n' "$path"
 }
 bootstrap_admin_pub() {
+    local made=0
     if [[ -f "$ETC_DIR/admin.pub" ]]; then
         echo "install.sh: $ETC_DIR/admin.pub already present — leaving admin keys untouched"
     else
@@ -4632,13 +4633,20 @@ bootstrap_admin_pub() {
         echo "install.sh: no admin.pub found — bootstrapping an Ed25519 admin keypair (nn-admin init)"
         mkdir -p "$(dirname "$ADMIN_KEY_OUT")"
         if (umask 077 && "$BIN_DIR/nn-admin" init --priv-out "$ADMIN_KEY_OUT" --pub-append "$ETC_DIR/admin.pub"); then
+            made=1
             chmod 0600 "$ADMIN_KEY_OUT" 2>/dev/null || true
             # Explicit role list: the defaults (unlock, audit-read) plus
             # trusted-installer, which `install.sh --upgrade --grant-key` and
             # `uninstall.sh --grant-key` need to purge the protected pin root.
             # Lot 341: and telemetry-read, the read of the records
             # (`nn-admin detections`) the summary below points a tester to.
-            sed -i '$ s/[[:space:]]*$/ unlock,audit-read,telemetry-read,trusted-installer,config-manage/' "$ETC_DIR/admin.pub"
+            # the review of #678 (P3-1): set -e is off in a function called
+            # under `||` — every step says its failure
+            if ! sed -i '$ s/[[:space:]]*$/ unlock,audit-read,telemetry-read,trusted-installer,config-manage/' "$ETC_DIR/admin.pub" \
+                || ! tail -n 1 "$ETC_DIR/admin.pub" \
+                    | grep -Eq '^[0-9a-fA-F]{64} unlock,audit-read,telemetry-read,trusted-installer,config-manage$'; then
+                echo "install.sh: ERROR — the new key's line in $ETC_DIR/admin.pub is not a key with its roles." >&2
+            fi
             echo ""
             echo "  ##########################################################################"
             echo "  #  SECURITY — an admin PRIVATE key was just written to this host:         #"
@@ -4663,8 +4671,14 @@ bootstrap_admin_pub() {
             echo "install.sh: ERROR — nn-admin init failed; admin.pub was NOT created." >&2
         fi
     fi
-    if [[ ! -s "$ETC_DIR/admin.pub" ]]; then
-        echo "install.sh: REFUSED — $ETC_DIR/admin.pub is missing or empty: the agent would run with no admin" >&2
+    # the review of #678 (P3-1): a key the agent parses (64 hex characters,
+    # an optional role list), not just a non-empty file — a torn line or a
+    # file of comments opens no socket either
+    if [[ ! -s "$ETC_DIR/admin.pub" ]] \
+        || ! grep -Eq '^[[:space:]]*[0-9a-fA-F]{64}([[:space:]]+[a-z,-]+)?[[:space:]]*$' "$ETC_DIR/admin.pub" \
+        || { [[ $made == 1 ]] && ! tail -n 1 "$ETC_DIR/admin.pub" \
+                | grep -Eq '^[0-9a-fA-F]{64} unlock,audit-read,telemetry-read,trusted-installer,config-manage$'; }; then
+        echo "install.sh: REFUSED — $ETC_DIR/admin.pub is missing, empty or holds no valid key: the agent would run with no admin" >&2
         echo "install.sh:   socket (no unlock, no upgrade, no removal). The install stops here. Create one, then run" >&2
         echo "install.sh:   install.sh again: nn-admin init --priv-out <offline-path> --pub-append $ETC_DIR/admin.pub" >&2
         echo "install.sh:   (docs/operator/COMBAT_RECOVERY.md, \"No admin socket\")." >&2

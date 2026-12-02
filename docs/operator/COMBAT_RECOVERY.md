@@ -128,10 +128,12 @@ does not need `canary-manage`, and a canary operator does not need
 needs explicitly, which is why `canary deploy` works there and not
 with an untouched install key.
 
-### 1.2 No admin socket (admin.pub missing, empty or invalid)
+### 1.2 No admin socket (admin.pub or the COMBAT ruleset missing, empty or invalid)
 
 An agent whose `/etc/northnarrow/admin.pub` is missing, empty or holds no
-valid key runs on, protecting the host, but opens **no admin socket**: no
+valid key — or whose COMBAT ruleset (`/etc/northnarrow/combat-rules.v4`)
+is missing or does not parse — runs on, protecting the host, but opens
+**no admin socket**: no
 `unlock`, no trusted-installer window, so no upgrade and no `uninstall.sh`
 (the units refuse a manual stop, and with the hooks pinned their
 enablement links are protected). Since lot M19 it is never silent:
@@ -141,7 +143,14 @@ enablement links are protected). Since lot M19 it is never silent:
 - the agent's journal has the ERROR line `admin pub key file missing or
   invalid; admin socket disabled`, and the signed audit log the
   `integrity_drift` row of kind `subsystem_degraded`, detail `admin socket
-  disabled: …`.
+  disabled: …`;
+- for the ruleset: `Status: "DEGRADED: no admin socket — the COMBAT ruleset
+  /etc/northnarrow/combat-rules.v4 missing or invalid; …"`, the ERROR line
+  `admin socket NOT started: no NetworkIsolator …` and the same signed row
+  (`admin socket disabled: the COMBAT ruleset … is missing or invalid`).
+  The recovery below applies, with step 2 replaced by copying
+  `configs/combat-rules.v4` (and `.v6`) of the release you installed to
+  `/etc/northnarrow/` (mode 0644, root's).
 
 `install.sh` no longer ends an install that way (lot M19): when a key file
 is already at the bootstrap key's name (`/root/northnarrow-admin.key`, an
@@ -159,8 +168,9 @@ brings `admin.pub` (or the install manifest) back empty.
 ```sh
 # 1. reboot; at the boot menu add to the kernel command line (that boot only):
 #      systemd.mask=northnarrow-agent.service systemd.mask=northnarrow-watchdog.service
-#    (or, before the reboot: grubby --update-kernel=ALL --args="…" on RHEL-likes,
-#     and --remove-args after step 3)
+#    (or, before the reboot: grubby --update-kernel=ALL --args="…" on RHEL-likes;
+#     then run grubby --update-kernel=ALL --remove-args="…" in that boot,
+#     BEFORE the reboot of step 3, or step 3 boots masked again)
 # 2. in that boot, a new admin key — the private half offline, as in §1:
 sudo nn-admin init --priv-out /root/northnarrow-admin.key.new \
     --pub-append /etc/northnarrow/admin.pub

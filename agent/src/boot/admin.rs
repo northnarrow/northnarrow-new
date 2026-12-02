@@ -192,7 +192,10 @@ pub(crate) fn start(
                 attest_degraded(audit_log.as_ref(), &format!("admin socket disabled: {e:#}"));
                 // Lot M19: never a silent lockout — the unit's status line
                 // says it where an operator looks first (`systemctl status`).
-                admin_socket_status(&cli.admin_pub.display().to_string());
+                admin_socket_status(&format!(
+                    "{} missing, empty or invalid",
+                    cli.admin_pub.display()
+                ));
             }
         }
     } else {
@@ -201,17 +204,31 @@ pub(crate) fn start(
             "admin socket NOT started: no NetworkIsolator (combat ruleset missing, see above) — \
              the watchdog STATUS ping will fail until the ruleset is installed and the agent restarted"
         );
+        // Lot M19 (the review of #678, P2-4): the same lockout as a missing
+        // admin.pub — signed, and said in the unit's status line.
+        attest_degraded(
+            audit_log.as_ref(),
+            &format!(
+                "admin socket disabled: the COMBAT ruleset {} is missing or invalid",
+                cli.combat_rules.display()
+            ),
+        );
+        admin_socket_status(&format!(
+            "the COMBAT ruleset {} missing or invalid",
+            cli.combat_rules.display()
+        ));
     }
 }
 
-/// Lot M19: the status line of an agent that runs with no admin socket
-/// because its `admin.pub` is missing, empty or unreadable — no unlock, no
-/// upgrade, no removal until it is restored (docs/operator/COMBAT_RECOVERY.md
-/// §1.2). The ERROR line and the signed `subsystem_degraded` say it too.
-pub(crate) fn admin_socket_status(admin_pub: &str) {
+/// Lot M19: the status line of an agent that runs with no admin socket —
+/// its `admin.pub` missing, empty or unreadable, or (the review of #678,
+/// P2-4) its COMBAT ruleset: `cause` — no unlock, no upgrade, no removal
+/// until it is restored (docs/operator/COMBAT_RECOVERY.md §1.2). The ERROR
+/// line and the signed `subsystem_degraded` say it too.
+pub(crate) fn admin_socket_status(cause: &str) {
     let text = format!(
-        "DEGRADED: no admin socket — {admin_pub} missing, empty or invalid; no unlock, \
-         upgrade or removal until it is restored (COMBAT_RECOVERY.md §1.2)"
+        "DEGRADED: no admin socket — {cause}; no unlock, upgrade or removal until it is \
+         restored (COMBAT_RECOVERY.md §1.2)"
     );
     if let Err(e) = northnarrow_agent::sd_notify::status(&text) {
         warn!(error = %e, "the unit's status line could not be set");
@@ -232,6 +249,14 @@ mod tests {
         let branch = &src[err..err + src[err..].find("} else {").expect("the next branch")];
         assert!(branch.contains("attest_degraded("), "the signed record");
         assert!(branch.contains("admin_socket_status("), "the status line");
+        // the review of #678 (P2-4): no ruleset, no isolator, no socket —
+        // the same lockout, said the same way
+        let none = src
+            .find("\"admin socket NOT started: no NetworkIsolator")
+            .expect("the no-isolator ERROR line");
+        let branch = &src[none..none + src[none..].find("\n    }\n}").expect("the branch's end")];
+        assert!(branch.contains("attest_degraded("), "the signed record: {branch}");
+        assert!(branch.contains("admin_socket_status("), "the status line: {branch}");
         let text = &src[src.find("fn admin_socket_status(").expect("the status")..];
         assert!(text.contains("DEGRADED: no admin socket") && text.contains("§1.2"));
     }
