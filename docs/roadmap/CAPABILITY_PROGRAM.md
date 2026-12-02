@@ -16209,4 +16209,12 @@ no level changed.
   came back active with its admin socket each time, and the fresh install's
   `admin.pub` (one key) and manifest survived the cut, the stale key
   untouched beside the new `.1`. The journald containment itself did not
-  recur.
+  recur. Review fix round (no new lab round): the spared daemons are the
+  host's own images (`(dev, ino)`, the host's namespaces for a package
+  manager: never a container's), sparing only them no longer uses up the
+  episode's NEUTRALIZE, an administrator's SSH session joins them (logind's
+  sshd leader and its child — the layout read on the Debian 13 guest), the
+  key written beside a stale one is reported and purged, the upgrade's
+  switch fsyncs before its renames, and a missing COMBAT ruleset is a
+  signed, stated lockout. Code-only: no response state outlives a reboot to
+  be re-applied by PID.

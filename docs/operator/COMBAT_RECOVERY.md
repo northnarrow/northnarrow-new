@@ -502,14 +502,15 @@ success. Not read back yet: the nft ruleset once applied in an episode
 The one comma rule: the product must never break the host it protects. A
 dirty boot once had the agent cut the network of the host's own journal
 daemon. Besides PID 1, the agent, its watchdog and the SSH service, these
-system daemons are never killed, soft-egress-blocked, throttled or
-quarantined by any response — a rule's verdict or the COMBAT ladder:
+processes are never killed, soft-egress-blocked, throttled or quarantined
+by any response — a rule's verdict or the COMBAT ladder:
 
-| Daemon | Recognised by (`/proc/<pid>/exe`, real uid 0, unit of the system manager) |
+| Process | Recognised by (`/proc/<pid>/exe` — the host's own file at that path, its `(dev, ino)`: root's, written by no one else, not disowned by the package database — real uid 0, unit of the system manager) |
 |---|---|
 | `systemd-journald` | `/usr/lib/systemd/systemd-journald`, `/lib/systemd/systemd-journald`; `systemd-journald.service`, `systemd-journald@<namespace>.service` |
 | `systemd-udevd` | `/usr/lib/systemd/systemd-udevd`, `/lib/systemd/systemd-udevd`, `/usr/bin/udevadm`, `/bin/udevadm`, `/usr/sbin/udevadm`, `/sbin/udevadm`; `systemd-udevd.service` (and the subtree it delegates) |
-| a package manager while it runs | `/usr/bin/dpkg`, `/usr/bin/apt`, `/usr/bin/apt-get`, `/usr/bin/aptitude`, `/usr/bin/rpm`, `/usr/bin/dnf5`, `/usr/bin/zypper`, `/usr/bin/pacman`, `/sbin/apk`; any unit (an administrator's session runs it) |
+| a package manager while it runs | `/usr/bin/dpkg`, `/usr/bin/apt`, `/usr/bin/apt-get`, `/usr/bin/aptitude`, `/usr/bin/rpm`, `/usr/bin/dnf5`, `/usr/bin/zypper`, `/usr/bin/pacman`, `/sbin/apk`; any unit (an administrator's session runs it), in PID 1's mount, PID and cgroup namespaces — never a container's |
+| an administrator's SSH session | `/usr/sbin/sshd`, `/usr/libexec/openssh/sshd`, `/usr/lib/openssh/sshd-session`, `/usr/libexec/openssh/sshd-session`, `/usr/libexec/ssh/sshd-session`, `/usr/lib/ssh/sshd-session`; logind's record of an `sshd` session (`/run/systemd/sessions/<id>`) names its leader — run as root in the session's scope — and the leader's own child, run as the session's user (no `(dev, ino)`: logind's record is the anchor) |
 
 - **The response stays at the deny and its record.** What such a process
   attempts against the agent is still refused by the kernel's hooks and
@@ -518,14 +519,32 @@ quarantined by any response — a rule's verdict or the COMBAT ladder:
   with its reason (`system-daemon(systemd-journald)`, …).
 - **No ISOLATE for them.** Unlike the SSH service, a spared system daemon
   does not make the ladder isolate the host: a NEUTRALIZE whose offenders
-  are all system daemons kills nothing and stops there; one beside other
-  offenders kills those and stops there too.
-- **Only the process itself.** A maintainer script, a udev `RUN+=`
-  program or anything else below them is judged as before. A copy of the
-  binary run from a shell, as another user, or another binary in their
-  unit is not spared. Python front ends (`dnf`, `yum`,
-  `unattended-upgrade`) run the interpreter's binary and are not
-  recognised by it (the `rpm`/`dpkg` they start are).
+  are all system daemons kills nothing; one beside other offenders kills
+  those and stops there.
+- **They do not use up the episode.** A NEUTRALIZE that spared only them
+  goes back to INVESTIGATE: the next process attributed to the episode gets
+  the full ladder (an episode opened as `dpkg` still kills the ordinary
+  process that acts next).
+- **Only the process itself — and the code it runs in-process.** A
+  maintainer script, a udev `RUN+=` program or anything else below them
+  is judged as before. Code loaded into the spared process is spared with
+  it: an RPM `<lua>` scriptlet runs inside `rpm` (and inside `dnf5`
+  through librpm), `dnf5` loads its plugins into itself, and root can
+  preload a library into any of them. What that code attempts against the
+  agent is still refused by the kernel and signed; it is not killed.
+- A copy of the binary run from a shell or shown at the path (a bind
+  mount), as another user, in a container (its own mount namespace, its
+  own files), or another binary in their unit is not spared. Python front
+  ends (`dnf`, `yum`, `unattended-upgrade`) run the interpreter's binary
+  and are not recognised by it; the `dpkg` that `apt` and
+  `unattended-upgrade` start is. On EL8/EL9 `dnf` runs the transaction
+  in-process through librpm's Python bindings and starts no `/usr/bin/rpm`:
+  an ordinary `dnf upgrade` is not spared there. A package manager run
+  from a service with its own mount namespace (`PrivateTmp=`, …) is not
+  the host's either.
+- Without `CAP_SYS_PTRACE` the kernel refuses the `exe` link and the
+  image's `(dev, ino)` with it: no system daemon is spared then on its unit
+  alone (an SSH session still is, on logind's record).
 - On a host without systemd the executable and uid 0 decide, as for the
   SSH service.
 

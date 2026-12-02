@@ -69,6 +69,27 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   `the_never_contained_system_daemons_are_the_documented_ones`); tests
   `the_host_s_system_daemons_are_never_contained_or_killed`,
   `a_system_daemon_offender_is_never_contained_and_never_isolates`.
+  After the review: only the **host's own** binary is spared — the very
+  file at that path on the host (its `(dev, ino)`: root's, written by no
+  one else, not disowned by the package database) — and a package manager,
+  which has no unit, only in PID 1's mount, PID and cgroup namespaces: a
+  container's root running its own `/usr/bin/apt`, a copy shown at the path
+  or a binary another user may write is not. A NEUTRALIZE that spared only
+  such processes no longer uses up the episode: it goes back to INVESTIGATE
+  and the next offender gets the full ladder (test
+  `a_spared_daemon_does_not_use_up_the_episode_s_neutralize`). Without
+  `CAP_SYS_PTRACE` (no readable image) none is spared on its unit alone.
+- Lot M19: **an administrator's SSH session is never killed or contained.**
+  The guard spared the SSH service's listener only; the session an
+  administrator is logged in with runs in its logind scope (the
+  connection's privileged `sshd` and its unprivileged child, `sshd-session`
+  on OpenSSH 9.8+, as on Debian 13). They are spared, never pushing the
+  ladder to ISOLATE, on anchors only root can set: logind's record of an
+  `sshd` session names its leader, an sshd binary run as root in that
+  scope, and the child is the leader's own, run as the session's user. A
+  root `sshd` started by hand in a session, the shell and what it runs are
+  judged as before (test
+  `an_administrator_s_ssh_session_is_never_contained_or_killed`).
 - Lot 2.4c: a package upgrade (`apt`, `dnf`, `rpm -U`, `dpkg -i`) hands the
   running agent's BPF-LSM set over to the package's agent when the running
   agent knows the handover: the agent runs on through the unpack, the
@@ -332,7 +353,13 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   init` failing, an empty one) stops before starting anything. The agent
   that still finds none says it in its unit's status line (`systemctl
   status`: `DEGRADED: no admin socket …`) besides its ERROR line and signed
-  record; `COMBAT_RECOVERY.md` §1.2 gives the recovery. Tests
+  record; `COMBAT_RECOVERY.md` §1.2 gives the recovery. After the review:
+  an `admin.pub` with no key line the agent parses (a torn line, comments
+  only) is refused too; the key written beside a stale one is reported by
+  `nn-admin host-check` and the signed `admin_key_on_host` advisory, named
+  by the uninstall and removed by `--purge`; and an agent with no COMBAT
+  ruleset (no admin socket either) signs it and says it in the same status
+  line. Tests
   `a_fresh_install_never_ends_without_an_admin_pub`,
   `an_agent_without_its_admin_pub_says_it_in_its_status_line`.
 - Lot M19: **a power loss right after an install could bring back the files
@@ -340,7 +367,10 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   (`admin.pub`, the configs, the units, the install manifest, the overlays'
   signatures): it now syncs every filesystem before any unit starts, and
   before a rollback restarts the previous version (ratchet
-  `every_agent_start_of_the_installer_follows_a_durable_sync`). `nn-admin
+  `every_agent_start_of_the_installer_follows_a_durable_sync`), and an
+  upgrade fsyncs each staged binary and unit before the rename that
+  publishes it (XFS journals the rename first; ratchet
+  `the_upgrade_switch_fsyncs_each_staged_file_before_its_rename`). `nn-admin
   init` syncs the key and `admin.pub` and their directory; the agent syncs
   the directory after it mints its signing key, publishes its public half
   or creates the vault's master key (the name could be lost, not the

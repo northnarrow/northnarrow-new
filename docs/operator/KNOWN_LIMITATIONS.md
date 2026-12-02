@@ -1364,6 +1364,25 @@ lists the known false positives of each rule.
   *Evidence:* `the_host_s_system_daemons_are_never_contained_or_killed`,
   `a_system_daemon_offender_is_never_contained_and_never_isolates`,
   `every_agent_start_of_the_installer_follows_a_durable_sync`; lot M19.
+  No response state survives a reboot to be applied to the process that
+  holds a PID next: the containment record is on tmpfs and only reported at
+  start, the actions journal's unanswered intents are answered "not known",
+  the exec quarantine's held processes and every BPF map die with the boot,
+  and the state files that outlive it are bound to their boot's id.
+- **What a spared system daemon or SSH session runs in-process is spared
+  with it** (lot M19). The guard spares the process — an RPM `<lua>`
+  scriptlet inside `rpm` or `dnf5`, a `dnf5` plugin, a library root
+  preloads into `dpkg` are that process. What they attempt against the
+  agent is still refused by the kernel and signed; they are not killed. The
+  same holds for an administrator's SSH session: its port forwards are
+  recorded and judged, its `sshd` is never killed or net-cut and never
+  makes the ladder isolate the host. On EL8/EL9 `dnf` (Python, librpm
+  in-process) is not recognised as a package manager at all, nor is one run
+  from a service with a mount namespace of its own; without
+  `CAP_SYS_PTRACE` no system daemon is spared (its image cannot be read).
+  *Evidence:* `the_host_s_system_daemons_are_never_contained_or_killed`,
+  `an_administrator_s_ssh_session_is_never_contained_or_killed`,
+  `a_spared_daemon_does_not_use_up_the_episode_s_neutralize`; lot M19.
 - **Do not switch a host that matters to `enforcing` yet.** The
   benign-workload harness (lot 2.8a; results in
   `docs/validation/results/benign-2026-11-30-*.md`) ran ordinary

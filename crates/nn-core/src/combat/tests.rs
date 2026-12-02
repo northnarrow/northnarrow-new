@@ -959,8 +959,13 @@ fn a_spared_daemon_does_not_use_up_the_episode_s_neutralize() {
     // no NEUTRALIZE again for the daemon alone, window after window
     l.tick(t0 + 2 * win + Duration::from_secs(2));
     l.tick(t0 + 3 * win + Duration::from_secs(3));
-    let neutralizes = |r: &[(String, String)]| r.iter().filter(|(to, _)| to == "NEUTRALIZE").count();
-    assert_eq!(neutralizes(&reasons.lock()), 1, "{:?}", reasons.lock());
+    // one lock per read: a failing assert must not lock it again to print
+    let neutralizes = || {
+        let r = reasons.lock().clone();
+        (r.iter().filter(|(to, _)| to == "NEUTRALIZE").count(), r)
+    };
+    let (n, r) = neutralizes();
+    assert_eq!(n, 1, "{r:?}");
     assert_eq!(l.current_stage(), Some(CombatStage::Investigate));
     // an ordinary process acts next: the full ladder for it
     let t1 = t0 + 3 * win + Duration::from_secs(4);
@@ -970,7 +975,8 @@ fn a_spared_daemon_does_not_use_up_the_episode_s_neutralize() {
     assert!(log.iter().any(|e| e == "neutralize:[5000]"), "{log:?}");
     assert_eq!(l.current_stage(), Some(CombatStage::Neutralize));
     assert!(!log.iter().any(|e| e == "isolate"), "contained, no ISOLATE: {log:?}");
-    assert_eq!(neutralizes(&reasons.lock()), 2, "{:?}", reasons.lock());
+    let (n, r) = neutralizes();
+    assert_eq!(n, 2, "{r:?}");
 }
 
 // ── Lot M19 (the one comma rule): a system daemon the host depends on

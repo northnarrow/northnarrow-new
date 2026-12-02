@@ -1200,6 +1200,14 @@ mod tests {
                 "/usr/bin/pacman",
             ],
         );
+        // a directory another user may write: the file at the path is
+        // whatever was renamed into it
+        let apk = host_files(tmp.path(), &["/sbin/apk"]).join("sbin/apk");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(apk.parent().unwrap(), fs::Permissions::from_mode(0o775))
+                .unwrap();
+        }
         // a binary another user may write, and one the database disowns
         let zypper = host_files(tmp.path(), &["/usr/bin/zypper"]).join("usr/bin/zypper");
         {
@@ -1358,6 +1366,8 @@ mod tests {
             // disowns
             (704, "/usr/bin/zypper", 0, SESSION, None),
             (705, "/usr/bin/pacman", 0, SESSION, None),
+            // the host's file, in a directory another user may write
+            (707, "/sbin/apk", 0, SESSION, None),
             // journald's path, another file (a private mount over it)
             (
                 706,

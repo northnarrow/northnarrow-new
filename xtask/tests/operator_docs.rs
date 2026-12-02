@@ -751,6 +751,21 @@ fn the_never_contained_system_daemons_are_the_documented_ones() {
             .expect("JOURNALD_PATHS");
         names.extend(quoted(&ident[s..s + ident[s..].find("];").expect("end")]));
     }
+    // the review of #678 (P3-4): every `exes:` of the table is a literal
+    // list or the one constant read above — another constant would escape
+    for (i, _) in table.match_indices("exes: ") {
+        let rest = &table[i + "exes: ".len()..];
+        assert!(
+            rest.starts_with("&[") || rest.starts_with("crate::journald_identity::JOURNALD_PATHS"),
+            "SYSTEM_DAEMONS names its executables through a constant this ratchet does not read: {}",
+            &rest[..rest.find(',').unwrap_or(rest.len())]
+        );
+    }
+    // lot M19: an administrator's SSH session, its binaries
+    for constant in ["pub const SSHD_EXES", "pub const SSHD_SESSION_EXES"] {
+        let at = src.find(constant).expect(constant);
+        names.extend(quoted(&src[at..at + src[at..].find("];").expect("end")]));
+    }
     assert!(names.len() > 10, "{names:?}");
     let doc = read("docs/operator/COMBAT_RECOVERY.md");
     let s = doc
