@@ -614,21 +614,24 @@ fn f(mut c: Cmd) {
     let multi = "#![cfg(all(\n    target_os = \"linux\",\n    feature = \"test-privileged\"\n))]\n\
                  fn f(mut c: Command) { let _ = c.status(); }\n";
     assert_eq!(
-        lab_scope("agent/tests/new_e2e.rs", multi),
+        lab_scope("planted/tests/new_e2e.rs", multi),
         Some(Scope::Whole)
     );
     assert_eq!(
-        unbounded_waits("agent/tests/new_e2e.rs", multi, Scope::Whole).len(),
+        unbounded_waits("planted/tests/new_e2e.rs", multi, Scope::Whole).len(),
         1
     );
     let item = "#[cfg(feature = \"test-privileged\")]\nmod m { fn f(mut c: Command) { let _ = c.output(); } }\n";
-    assert_eq!(lab_scope("agent/tests/other.rs", item), Some(Scope::Whole));
+    assert_eq!(
+        lab_scope("planted/tests/other.rs", item),
+        Some(Scope::Whole)
+    );
     // an `#[ignore]` test file the lab step runs, and a source file's
     // ignored unit tests: its test items, not its production code
     let ignored =
         "#[test]\n#[ignore]\nfn t() { let _ = std::process::Command::new(\"x\").status(); }\n";
     assert_eq!(
-        lab_scope("agent/tests/exec_live.rs", ignored),
+        lab_scope("planted/tests/exec_live.rs", ignored),
         Some(Scope::Whole)
     );
     let src = r#"
@@ -640,35 +643,35 @@ mod tests {
     fn t(mut c: Command) { let _ = c.output(); }
 }
 "#;
-    assert_eq!(lab_scope("crates/x/src/y.rs", src), Some(Scope::TestItems));
-    let found = unbounded_waits("crates/x/src/y.rs", src, Scope::TestItems);
+    assert_eq!(lab_scope("planted/src/y.rs", src), Some(Scope::TestItems));
+    let found = unbounded_waits("planted/src/y.rs", src, Scope::TestItems);
     assert_eq!(found.len(), 1, "{found:#?}");
-    assert!(found[0].starts_with("crates/x/src/y.rs:7:"), "{found:#?}");
-    assert_eq!(lab_scope("crates/x/src/z.rs", "pub fn f() {}"), None);
+    assert!(found[0].starts_with("planted/src/y.rs:7:"), "{found:#?}");
+    assert_eq!(lab_scope("planted/src/z.rs", "pub fn f() {}"), None);
     assert_eq!(
-        lab_scope("agent/tests/plain.rs", "#[test]\nfn t() {}\n"),
+        lab_scope("planted/tests/plain.rs", "#[test]\nfn t() {}\n"),
         None,
         "a test the lab step does not run as root"
     );
     // the source trees' baseline: down only, never up, nothing new
     let f = |l: &str| l.to_string();
-    let base = [("crates/x/src/y.rs", 2)];
+    let base = [("planted/src/y.rs", 2)];
     assert!(
         past_the_baseline(
-            &[f("crates/x/src/y.rs:1: a"), f("crates/x/src/y.rs:2: b")],
+            &[f("planted/src/y.rs:1: a"), f("planted/src/y.rs:2: b")],
             &base
         )
         .is_empty()
     );
     assert_eq!(
-        past_the_baseline(&[f("crates/x/src/y.rs:1: a")], &base).len(),
+        past_the_baseline(&[f("planted/src/y.rs:1: a")], &base).len(),
         1,
         "lower the row"
     );
     let three = [
-        f("crates/x/src/y.rs:1: a"),
-        f("crates/x/src/y.rs:2: b"),
-        f("crates/x/src/y.rs:3: c"),
+        f("planted/src/y.rs:1: a"),
+        f("planted/src/y.rs:2: b"),
+        f("planted/src/y.rs:3: c"),
     ];
     assert_eq!(
         past_the_baseline(&three, &base).len(),
@@ -676,12 +679,12 @@ mod tests {
         "one over: the file and its three"
     );
     assert_eq!(
-        past_the_baseline(&[f("crates/x/src/z.rs:1: a")], &[]).len(),
+        past_the_baseline(&[f("planted/src/z.rs:1: a")], &[]).len(),
         2
     );
-    let in_tests = [("agent/tests/x.rs", 1)];
+    let in_tests = [("planted/tests/x.rs", 1)];
     assert_eq!(
-        past_the_baseline(&[f("agent/tests/x.rs:1: a")], &in_tests).len(),
+        past_the_baseline(&[f("planted/tests/x.rs:1: a")], &in_tests).len(),
         2,
         "a test file under tests/ has no baseline"
     );
