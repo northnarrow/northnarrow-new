@@ -3682,7 +3682,7 @@ pending_name_left() {
     local p
     p=$(pkg_pending_file)
     if [[ -e $p || -L $p ]]; then
-        echo "${NN_SELF:-install.sh}: WARNING: $p could not be removed (another name of a protected file?): no pending install manifest can be put in place until it is gone — one boot with both units masked removes it" >&2
+        echo "${NN_SELF:-install.sh}: WARNING: $p could not be removed (another name of a protected file?): no pending install manifest can be put in place until it is gone — remove it yourself in one boot with both units masked" >&2
     fi
     return 0
 }

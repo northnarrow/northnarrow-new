@@ -11700,7 +11700,7 @@ fn a_pending_name_the_removal_cannot_take_is_said_and_never_stops_the_step() {
     assert!(rc == 0 && out.contains("rc=0"), "{out}{err}");
     assert!(
         err.contains("install-manifest.pending.json could not be removed")
-            && err.contains("one boot with both units masked removes it"),
+            && err.contains("remove it yourself in one boot with both units masked"),
         "{out}{err}"
     );
     // gone: nothing said

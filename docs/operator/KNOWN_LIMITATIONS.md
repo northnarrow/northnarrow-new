@@ -229,12 +229,15 @@ how.
   `admin.pub` or `agent.sig.key`, whose names no window removes — is
   refused (said by the hook, signed by the agent), so an adoption never
   drops the protection of what a name points at; such a name stays until
-  one boot with both units masked removes it, and until then no pending
-  manifest is put in place. A key file whose entry is gone anyway stays
+  the operator removes it in one boot with both units masked, and until
+  then no pending manifest is put in place. A key file whose entry is gone anyway stays
   refused to every process outside the agent's family, window or not
   (fail closed, `kept_without_entry`); a start that registers one inode
-  under two names keeps the union of their protections (the key's read
-  refusal is never narrowed by a link at another name). The agent reads
+  under two names keeps the union of their protections, so at a start
+  the key's read refusal is never narrowed by a link at another name.
+  While the agent runs, one registration by path (the copy-on-write
+  journal's) can still narrow a key's flags; that is open, for the trust
+  sprint. The agent reads
   the staged file and the manifest only when each is one regular file
   with one name, and one adoption runs at a time.
   *Evidence:* lot 2.4c (its fix round: code reading of the review of #674);

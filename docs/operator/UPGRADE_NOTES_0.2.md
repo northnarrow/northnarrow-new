@@ -795,8 +795,8 @@ the value holds.
   refusal. The agent never replaces a name it finds at the pending
   manifest's place: a name the hook could not remove (another name of a
   protected file) is refused, said by the hook and signed, and no pending
-  manifest is put in place until one boot with both units masked removes
-  it. A key file (`admin.pub`, `agent.sig.key`) whose protection entry is
+  manifest is put in place until the operator removes it in one boot
+  with both units masked. A key file (`admin.pub`, `agent.sig.key`) whose protection entry is
   gone stays refused to every process outside the agent's family, and a
   start that meets one inode under two names keeps both protections.
 - **A package's configure step killed after the agent's stop**: run again
