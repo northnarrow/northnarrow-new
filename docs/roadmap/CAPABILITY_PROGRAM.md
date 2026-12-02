@@ -16034,6 +16034,18 @@ no level changed.
   makes `/etc/northnarrow` (0700, the five baits) after the anti-tamper
   registration found it missing, so the restart's view check refuses a
   directory the first start never protected; `install.sh` makes it first.
+  Review round: an R011 record whose environment was not read says so in
+  its signed record (`"unverified": "environment"`), counted on `nn-admin
+  status` and kept in the OCSF finding, so an unread environment no longer
+  looks like a clean one. The wait rule also refuses `libc`/`nix`
+  `waitpid`/`wait4`/`waitid` without `WNOHANG`, aliases and renames, bounds
+  over 30 minutes, and reads every file the lab's ignored-test step runs
+  (multi-line and item-level gates, the source trees' `#[ignore]` tests,
+  whose 74 waits are counted in a baseline that only goes down). Measured
+  on the 22.04 guest, the R011 test's miss is a loss, not a delay: 9 of 10
+  runs passed and the failed one had no record 180 s after the exec, while
+  its agent dropped 342 process events at a full queue and lost 859 at the
+  kernel ring at its start; that fix is a later lot.
 - **Lot 2.5 — the watchdog's round: the arm of the agent's role, the
   window's stand-down, systemd (stage S2, lane U; no level change).** The
   watchdog arms the agent's vacated role (R9-1's binding gate, the eBPF
