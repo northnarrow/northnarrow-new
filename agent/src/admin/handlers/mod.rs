@@ -307,6 +307,15 @@ pub(super) fn dispatch(
                 (client.pid, client.peer_pidfd.as_deref()),
             ))
         }
+        // Lot 2.4d (the review of #677, F1): a member hands over the pending
+        // install manifest it staged — authenticated as the member requests
+        AdminMessage::WindowPendingRequest(req) => {
+            AdminMessage::WindowReply(window::dispatch_window_pending(
+                req,
+                installer_override,
+                (client.pid, client.peer_pidfd.as_deref()),
+            ))
+        }
         AdminMessage::ConfigOverlaySetRequest(req) => {
             AdminMessage::ConfigOverlaySetResponse(dispatch_config_overlay_set(
                 req,

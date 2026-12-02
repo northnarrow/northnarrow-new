@@ -1756,6 +1756,17 @@ fn window_run_sanitises_and_the_member_requests_are_authenticated_first() {
         ],
     )
     .unwrap();
+    // lot 2.4d (the review of #677, F1): the pending manifest is adopted
+    // for a member of the window only
+    in_order(
+        body(&win, "dispatch_window_pending"),
+        &[
+            "ov.window_member(requester, peer, req.generation)",
+            "adopt_pending_manifest(root, &req.sha256)",
+            "ov.record_pending_manifest(",
+        ],
+    )
+    .unwrap();
     let ti = code("crates/nn-linux/src/anti_tamper/trusted_installer.rs");
     in_order(
         body(&ti, "window_member_with"),

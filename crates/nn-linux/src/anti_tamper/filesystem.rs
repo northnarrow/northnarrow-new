@@ -257,6 +257,13 @@ pub const ETC_PROTECTED_FILES: &[&str] = &[
     // MUTATE-only like the other overlays (`config overlay set profile`).
     "profile.local",
     "profile.local.sig",
+    // Lot 2.4d (the review of #677, F1): the pending install manifest of an
+    // upgrade between its unpack and its configure step — what the next
+    // boot trusts when the manifest does not match, protected like the
+    // manifest it supersedes. Absent most of the time (quiet when absent);
+    // a running agent protects one a window's hook stages
+    // (`adopt_pending_manifest`).
+    "install-manifest.pending.json",
 ];
 
 /// External audit EVD-001: the subset of [`ETC_WRITE_DENY_FILES`] no
@@ -307,6 +314,10 @@ pub const ETC_WRITE_DENY_FILES: &[&str] = &[
     "security-tools.v1",
     // Lot 283c: the daemons' data directories, on the same reasoning.
     "daemon-data.v1",
+    // Lot 2.4d (the review of #677, F1): the pending install manifest, on
+    // the manifest's reasoning — written only by the installer inside its
+    // window (or adopted by the running agent).
+    "install-manifest.pending.json",
 ];
 
 /// Tappa 9 C7 + Tappa 9.5 K7: the files inside [`STATE_DIR`] that
@@ -1111,6 +1122,55 @@ fn own_entry_meta(path: &Path) -> std::io::Result<std::fs::Metadata> {
     Ok(meta)
 }
 
+/// The protection flags of the `/etc/northnarrow` file `name`: at-authz-1,
+/// the secret/integrity identity files ([`ETC_WRITE_DENY_FILES`]) get
+/// WRITE+MUTATE, the operator-tunable files MUTATE only; the read-denied
+/// ones READ too. One truth for the start's registration and the running
+/// agent's adoption of a pending manifest ([`adopt_pending_manifest`]).
+fn etc_file_flags(name: &str) -> u8 {
+    FS_PROTECT_MUTATE
+        | if ETC_WRITE_DENY_FILES.contains(&name) {
+            FS_PROTECT_WRITE
+        } else {
+            0
+        }
+        | if ETC_READ_DENY_FILES.contains(&name) {
+            FS_PROTECT_READ
+        } else {
+            0
+        }
+}
+
+/// Lot 2.4d (the review of #677, F1): the running agent adopts the pending
+/// install manifest a member of the open window staged in [`CONFIG_DIR`]
+/// (`crate::install_manifest::adopt_pending`): its copy's inode registered
+/// in the pinned `PROTECTED_INODES` with the flags the start gives that
+/// name (WRITE+MUTATE) before the copy has a name; the replaced pending
+/// manifest's entry, and the copy's when a later step fails, dropped.
+pub fn adopt_pending_manifest(
+    bpffs_root: &Path,
+    want_sha256: &str,
+) -> std::result::Result<crate::install_manifest::AdoptedPending, String> {
+    let flags = etc_file_flags(crate::install_manifest::PENDING_FILE_NAME);
+    let handle = std::cell::RefCell::new(
+        ProtectedInodesHandle::open(bpffs_root).map_err(|e| format!("{e:#}"))?,
+    );
+    let key = |(dev, ino): (u64, u64)| InodeKey { dev, ino };
+    crate::install_manifest::adopt_pending(
+        Path::new(CONFIG_DIR),
+        want_sha256,
+        &mut |k| {
+            let mut h = handle.borrow_mut();
+            let have = h.flags(key(k)).unwrap_or(0);
+            h.register(key(k), have | flags)
+                .map_err(|e| format!("protecting the copy: {e:#}"))
+        },
+        &mut |k| {
+            let _ = handle.borrow_mut().remove(key(k));
+        },
+    )
+}
+
 /// Tappa 8 A14 (B4): register each of the four [`ETC_PROTECTED_FILES`]
 /// in `PROTECTED_INODES` so the same LSM hooks that defend
 /// `/var/lib/northnarrow` also defend admin.pub / agent_id /
@@ -1181,6 +1241,15 @@ pub(crate) fn register_etc_files(ebpf: &mut Ebpf, etc_dir: &Path) -> Result<usiz
         let path = etc_dir.join(name);
         let meta = match own_entry_meta(&path) {
             Ok(m) => m,
+            // lot 2.4d: the pending manifest is absent but between an
+            // upgrade's unpack and its configure step — quiet
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && *name == crate::install_manifest::PENDING_FILE_NAME =>
+            {
+                debug!(path = %path.display(), "anti-tamper FS: no pending install manifest");
+                continue;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 warn!(
                     path = %path.display(),
@@ -1202,16 +1271,8 @@ pub(crate) fn register_etc_files(ebpf: &mut Ebpf, etc_dir: &Path) -> Result<usiz
             dev: stat_dev_to_kernel_dev(meta.dev()),
             ino: meta.ino(),
         };
-        // at-authz-1: secret/integrity identity files (ETC_WRITE_DENY_FILES)
-        // get WRITE+MUTATE; operator-tunable files get MUTATE only.
         let read_deny = ETC_READ_DENY_FILES.contains(name);
-        let flags = FS_PROTECT_MUTATE
-            | if ETC_WRITE_DENY_FILES.contains(name) {
-                FS_PROTECT_WRITE
-            } else {
-                0
-            }
-            | if read_deny { FS_PROTECT_READ } else { 0 };
+        let flags = etc_file_flags(name);
         register_inode(ebpf, &key, flags)
             .with_context(|| format!("registering {} in {PROTECTED_INODES_MAP}", path.display()))?;
         crate::fs_type::note_identity(&path);
@@ -3816,6 +3877,8 @@ mod tests {
                 // Lot 341 — APPENDED.
                 "profile.local",
                 "profile.local.sig",
+                // Lot 2.4d (the review of #677, F1) — APPENDED.
+                "install-manifest.pending.json",
             ],
             "design §9 / commit A14 + Tappa 9 C7 + Tappa 10 N8 + \
              Tappa 10.5 D1 specify these files in this order"
@@ -3827,6 +3890,36 @@ mod tests {
             format!("{CONFIG_DIR}/{}", crate::chain_anchor::HEADS_FILE_NAME)
         );
         assert!(ETC_WRITE_DENY_FILES.contains(&crate::chain_anchor::HEADS_FILE_NAME));
+    }
+
+    /// Named test (lot 2.4d, the review of #677, F1): the pending install
+    /// manifest — what the next boot trusts when the manifest does not
+    /// match — is protected like the manifest it supersedes, in both lists:
+    /// an agent that starts with it present refuses its write-open,
+    /// replacement and removal to every process outside a window, and the
+    /// running agent's adoption gives its copy the same flags.
+    #[test]
+    fn the_pending_install_manifest_is_protected_like_the_manifest() {
+        let pending = crate::install_manifest::PENDING_FILE_NAME;
+        assert_eq!(pending, "install-manifest.pending.json");
+        for list in [ETC_PROTECTED_FILES, ETC_WRITE_DENY_FILES] {
+            assert!(list.contains(&pending), "{list:?}");
+            assert!(list.contains(&"install-manifest.json"), "{list:?}");
+        }
+        assert!(!ETC_READ_DENY_FILES.contains(&pending));
+        assert_eq!(
+            etc_file_flags(pending),
+            etc_file_flags("install-manifest.json")
+        );
+        assert_eq!(
+            etc_file_flags(pending),
+            FS_PROTECT_MUTATE | FS_PROTECT_WRITE
+        );
+        assert_eq!(etc_file_flags("fim-paths.local"), FS_PROTECT_MUTATE);
+        assert_eq!(
+            etc_file_flags("agent.sig.key"),
+            FS_PROTECT_MUTATE | FS_PROTECT_WRITE | FS_PROTECT_READ
+        );
     }
 
     /// External audit ATP-008 (with FIMR-001): every shipped `.v1` list is

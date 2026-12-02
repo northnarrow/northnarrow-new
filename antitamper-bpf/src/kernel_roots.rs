@@ -1587,6 +1587,95 @@ pub fn chmod_fd(f: &File, mode: u32) -> io::Result<()> {
     })
 }
 
+/// Lot 2.4d (the review of #677, F1): a regular file with no name in the
+/// directory `dir` (`O_TMPFILE`, write-only, `mode`), for a caller that
+/// protects its inode before any name points at it ([`link_fd`]).
+pub fn tmpfile_in(dir: &File, mode: u32) -> io::Result<File> {
+    // SAFETY: a live directory fd and a NUL-terminated name; the mode is
+    // read with O_TMPFILE.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c".".as_ptr(),
+            libc::O_TMPFILE | libc::O_WRONLY | libc::O_CLOEXEC,
+            mode as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a new descriptor the kernel gave this call alone.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Lot 2.4d (the review of #677, F1): the file `f` refers to (an
+/// `O_TMPFILE` among them) linked at `name` in the directory `dir`, through
+/// its entry in the descriptor directory of this thread under the `/proc`
+/// root the start anchored, as [`chmod_fd`] — never through the `/proc`
+/// mounted now. The caller compares what `name` then holds with `f`.
+pub fn link_fd(f: &File, dir: &File, name: &std::ffi::CStr) -> io::Result<()> {
+    let entry_name = CString::new(f.as_raw_fd().to_string())
+        .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    with_fd_dir(|fds, mount| {
+        let entry = openat(
+            fds,
+            Path::new(&f.as_raw_fd().to_string()),
+            libc::O_PATH | libc::O_NOFOLLOW,
+        )?;
+        if mount_of(&entry)?.mount != mount {
+            return Err(io::Error::from_raw_os_error(libc::EXDEV));
+        }
+        // SAFETY: live directory fds and NUL-terminated names; the magic
+        // link is followed to the file `f` refers to.
+        let rc = unsafe {
+            libc::linkat(
+                fds.as_raw_fd(),
+                entry_name.as_ptr(),
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::AT_SYMLINK_FOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })
+}
+
+/// Lot 2.4d (the review of #677, F1): `name` in the directory `dir`,
+/// without following a link (`fstatat`, `AT_SYMLINK_NOFOLLOW`).
+pub fn stat_at(dir: &File, name: &std::ffi::CStr) -> io::Result<Metadata> {
+    let f = openat(
+        dir,
+        Path::new(std::ffi::OsStr::from_bytes(name.to_bytes())),
+        libc::O_PATH | libc::O_NOFOLLOW,
+    )?;
+    f.metadata()
+}
+
+/// Lot 2.4d (the review of #677, F1): `name` removed from the directory
+/// `dir` (`unlinkat`).
+pub fn unlink_at(dir: &File, name: &std::ffi::CStr) -> io::Result<()> {
+    // SAFETY: a live directory fd and a NUL-terminated name.
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Lot 2.4d (the review of #677, F1): `from` renamed over `to`, both in the
+/// directory `dir` (`renameat`).
+pub fn rename_at(dir: &File, from: &std::ffi::CStr, to: &std::ffi::CStr) -> io::Result<()> {
+    // SAFETY: a live directory fd and NUL-terminated names.
+    let rc =
+        unsafe { libc::renameat(dir.as_raw_fd(), from.as_ptr(), dir.as_raw_fd(), to.as_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Lot 366: [`dir_names`], at most `max` names (the first the directory
 /// gives).
 pub fn dir_names_max(f: File, max: usize) -> io::Result<Vec<OsString>> {
