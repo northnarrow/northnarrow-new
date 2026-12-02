@@ -321,6 +321,24 @@ render_user_data() {   # <out>
     rm -rf "$hk"
     if grep -q '__[A-Z_]*__' "$1"; then die "$1: a template placeholder is left: $(grep -o '__[A-Z_]*__' "$1" | head -1)"; fi
     grep -q -- '-----END OPENSSH PRIVATE KEY-----' "$1" || die "$1: the host key was not written"
+    ci_apt_mirror "$1"
+}
+
+# Lot M18: on a CI runner, an Ubuntu guest installs from the Azure mirror
+# (the runners' region; their own apt's) when the runner's resolver names
+# it — PR #674's 22.04 guest spent its 1200 s in apt against
+# archive.ubuntu.com. Appended under the template's `apt:` key, its last.
+ci_apt_mirror() {   # <rendered user-data>
+    [[ ${CI_MODE:-0} == 1 ]] || return 0
+    [[ $(tail -n 1 "$1") == '    Acquire::https::Timeout "20";' ]] || return 0
+    getent hosts azure.archive.ubuntu.com >/dev/null 2>&1 || {
+        log "apt: azure.archive.ubuntu.com does not resolve here: the guest keeps its image's mirror"
+        return 0
+    }
+    printf '%s\n' \
+        '  primary:' '    - arches: [default]' '      uri: http://azure.archive.ubuntu.com/ubuntu/' \
+        '  security:' '    - arches: [default]' '      uri: http://azure.archive.ubuntu.com/ubuntu/' >>"$1"
+    log "apt: the guest installs from azure.archive.ubuntu.com (CI)"
 }
 # <<< render-user-data
 
@@ -692,7 +710,14 @@ LAB_MARKER=/var/lib/nn-lab-provisioned
 GUEST_BOOT_FACTS="echo \"boot=\$(cat /proc/sys/kernel/random/boot_id)\";
 if [ -e $LAB_MARKER ]; then echo \"provisioned=\$(cat $LAB_MARKER)\"; fi;
 echo \"lsm=\$(cat /sys/kernel/security/lsm 2>/dev/null)\";
-echo \"lockdown=\$(cat /sys/kernel/security/lockdown 2>/dev/null)\""
+echo \"lockdown=\$(cat /sys/kernel/security/lockdown 2>/dev/null)\";
+echo \"cloudinit=\$(cloud-init status 2>/dev/null | tr '\\n' ' ' | cut -c1-80)\";
+echo \"lastout=\$(tail -n 1 /var/log/cloud-init-output.log 2>/dev/null | tr -d '\\r' | cut -c1-200)\""
+# Lot M18: state 6, the guest answers ssh but its provisioning has not
+# finished — what cloud-init said and its output's last line are kept for
+# the error (PR #674's 22.04 guest was up, its cloud-init still in apt, and
+# the error said "did not become reachable").
+GUEST_CLOUD_INIT="" GUEST_LAST_OUT=""
 guest_boot_state() {
     local facts line boot="" prov="" has_prov=0 lsm="" lockdown=""
     facts=$(vssh "$GUEST_BOOT_FACTS" 2>/dev/null </dev/null) || return 1
@@ -702,9 +727,12 @@ guest_boot_state() {
             provisioned=*) prov=${line#provisioned=}; has_prov=1 ;;
             lsm=*) lsm=${line#lsm=} ;;
             lockdown=*) lockdown=${line#lockdown=} ;;
+            cloudinit=*) GUEST_CLOUD_INIT=${line#cloudinit=} ;;
+            lastout=*) GUEST_LAST_OUT=${line#lastout=} ;;
         esac
     done <<<"$facts"
-    if ((!has_prov)) || [[ -z $boot ]]; then return 1; fi
+    if [[ -z $boot ]]; then return 1; fi
+    if ((!has_prov)); then return 6; fi
     if [[ $prov == "$boot" ]]; then return 3; fi
     if [[ ,$lsm, != *,bpf,* ]]; then return 4; fi
     if [[ -n ${LOCKDOWN:-} && $lockdown != *"[$LOCKDOWN]"* ]]; then return 5; fi
@@ -718,6 +746,9 @@ guest_boot_msg() {   # <state of guest_boot_state> <seconds waited>
                " (/sys/kernel/security/lsm) after $2s: the template's lsm= line did not apply" ;;
         5) printf '%s' "guest $GUEST_NAME rebooted after its provisioning, but is not in lockdown mode $LOCKDOWN" \
                " (/sys/kernel/security/lockdown) after $2s" ;;
+        6) printf '%s' "guest $GUEST_NAME answers ssh, but its provisioning did not finish within $2s" \
+               " (cloud-init: ${GUEST_CLOUD_INIT:-not read}; its output's last line: ${GUEST_LAST_OUT:-not read}):" \
+               " cloud-init is still installing (a slow package mirror?)" ;;
         *) printf '%s' "guest did not become reachable within $2s, or cloud-init did not finish provisioning it" ;;
     esac
 }

@@ -758,6 +758,17 @@ sudo -E env "PATH=$PATH" \
     -- --test-threads=1 --nocapture
 ```
 
+No wait of these suites on a child process is unbounded (lot M18): they
+go through `agent/tests/common/child_wait.rs` (`status_bounded`,
+`output_bounded`, `wait_bounded`, or the `*_within(limit)` forms; 5 min by
+default). A child still running at the bound — frozen in a kill cgroup,
+stopped, a daemon that never exits — is killed, and the test fails with
+its state, kernel wait channel, cgroup and whether that cgroup is frozen,
+instead of holding the run until the CI step's timeout.
+`xtask/tests/bounded_test_waits.rs` refuses a bare `Command::status`/
+`output` or `Child::wait`/`wait_with_output` in the privileged test files
+and their helpers.
+
 Flags:
 - `--features test-privileged,debug-trigger` — BOTH, same as the build
   step: cargo rebuilds `nn-admin` with the features of this invocation,

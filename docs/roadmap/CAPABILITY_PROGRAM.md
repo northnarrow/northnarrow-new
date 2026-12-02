@@ -15997,6 +15997,42 @@ no level changed.
   a writer (shown on the host: a forked child holding a closed writer makes
   `F_SETLEASE` fail with `EAGAIN` until it exits). It runs alone now
   (`fuse_testing::alone()`); the gates then passed.
+- Lot M18 (lane M, flakes and lab hangs root-caused; no level change; one
+  product change, R011's severity). The lab-vm hang on Ubuntu 22.04 (3 h):
+  the canary test's failpoint stopped the agent after the trip's response
+  had moved the reader into its kill cgroup and frozen it, before the kill,
+  which only the next start finishes; the test waited for the reader
+  before the restart, and now waits after it. Every wait of the privileged
+  suites on a child is bounded (5 min by default: the child killed, the
+  test failed with its state, wait channel, cgroup and freezer), and an
+  xtask rule refuses an unbounded one. `cgroup_join`'s pid-reuse tests
+  steered `fork` through `ns_last_pid`: that write rewinds the host-wide
+  pid cursor to the reaped pid, so any fork on the host between the write
+  and the test's fork takes it, and keeps it while it lives — one longer
+  process defeats all 50 tries. On the 22.04 guest: 100 of 100 rounds
+  alone, 900 of 900 under fork storms, 800 of 800 beside the fixtures'
+  agents (the agent takes no pid), of which two rounds missed their first
+  tries, the pid held each time (once by a `sudo`, for 45 tries). They now
+  make the process at that pid with `clone3` `set_tid`, which leaves the
+  cursor alone and names the holder if refused: 900 of 900; each test 15
+  of 15 under six fork storms. `package_lock`'s host-probe test runs alone
+  (another test's forked child kept its lock's open file description until
+  its exec): on the development host, the anti-tamper tests at 24 threads,
+  9 of 150 runs failed before, 0 of 300 after. R011: a root `modprobe` by
+  module name gone before its environment was read is Low, as the same exec
+  read clean (it was Medium: the severity depended on a race). The lab's
+  Ubuntu template bounds apt and uses the Azure mirror on a CI runner; a
+  guest answering ssh while cloud-init still provisions is reported as
+  such. Measured on the 22.04 guest (5.15) with the branch: the three
+  targets' tests pass; the canary test 10 of 12 under four CPU spinners on
+  its four vCPUs (two failed the agent start's 15 s socket deadline; the
+  reader was still running at the stop in none, no hang); R011's test 6 of
+  15 under four exec storms and four spinners (eight saw no R011 record
+  within 20 s, one the socket deadline; none Medium). The canary test's
+  refusal at the restart on a guest without an install: the honeypot sweep
+  makes `/etc/northnarrow` (0700, the five baits) after the anti-tamper
+  registration found it missing, so the restart's view check refuses a
+  directory the first start never protected; `install.sh` makes it first.
 - **Lot 2.5 — the watchdog's round: the arm of the agent's role, the
   window's stand-down, systemd (stage S2, lane U; no level change).** The
   watchdog arms the agent's vacated role (R9-1's binding gate, the eBPF

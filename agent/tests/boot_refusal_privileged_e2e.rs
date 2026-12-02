@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 
 mod common;
 use common::agent_state::{AgentState, InstalledAgent, Launch};
+use common::child_wait::BoundedCommand as _;
 
 /// A refusal comes before anything is loaded: seconds. An agent still
 /// running after this did start (the regression this suite is for).
@@ -111,7 +112,7 @@ fn bpftool_objects(kind: &str) -> BTreeMap<u32, Object> {
     let out = Command::new("bpftool")
         .args(["-j", kind, "show"])
         .stdin(Stdio::null())
-        .output()
+        .output_bounded()
         .unwrap_or_else(|e| panic!("bpftool -j {kind} show: {e}"));
     assert!(
         out.status.success(),
@@ -276,7 +277,7 @@ fn signed_refusal(chain: &Path, state: &AgentState, gate: &str) -> serde_json::V
         .arg("--agent-sig-key")
         .arg(state.signing_key())
         .stdin(Stdio::null())
-        .output()
+        .output_bounded()
         .expect("nn-admin audit verify");
     assert!(
         verify.status.success(),
@@ -348,7 +349,7 @@ fn assert_refused_before_the_load(
             .arg("key")
             .args(common::pid_key_bytes(pid))
             .stdin(Stdio::null())
-            .output()
+            .output_bounded()
             .expect("bpftool map lookup");
         assert!(
             !lookup.status.success(),
@@ -386,7 +387,7 @@ fn a_tampered_binary_is_refused_before_the_load() {
     let binary = installed.agent_exe().to_path_buf();
     let sha = Command::new("sha256sum")
         .arg(&binary)
-        .output()
+        .output_bounded()
         .expect("sha256sum");
     let sha = String::from_utf8_lossy(&sha.stdout)
         .split_whitespace()
@@ -410,7 +411,7 @@ fn a_tampered_binary_is_refused_before_the_load() {
         .arg("printf '\\n# lab PR 262: one line more than install.sh recorded\\n' >> \"$1\"")
         .arg("sh")
         .arg(&binary)
-        .status()
+        .status_bounded()
         .expect("append to the copy");
     assert!(tampered.success());
     let rules = combat_rules(dir.path());
@@ -607,7 +608,7 @@ fn names_planted_where_the_fallback_goes_are_never_followed() {
             _ => {
                 let st = Command::new("mkfifo")
                     .arg(&fallback)
-                    .status()
+                    .status_bounded()
                     .expect("mkfifo");
                 assert!(st.success());
             }

@@ -742,3 +742,20 @@ the value holds.
   move them back. A drop-in of ours larger than 1 MiB is now quarantined as
   one that cannot be judged whole.
 
+
+## 18. R011: a `modprobe` gone before its environment was read is Low (lot M18)
+
+- **The record of the system's `modprobe` by module name, run by root, is
+  Low whether or not the exec pump read its environment in time.** A
+  `modprobe` of a module already loaded or built in exits within a
+  millisecond, often before its environment is read: that exec used to be
+  recorded Medium (lot 340), the same exec read clean Low, so the severity
+  of one packaged command depended on a race (seen on Ubuntu 24.04). Now
+  both are Low; the record still says the environment was not verified
+  ("exited before its environment could be read"). A variable that was
+  read (`MODPROBE_OPTIONS`, `LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`)
+  is still a kill, a non-root exec still High unless it cannot load a
+  module, and R018 still judges what is loaded.
+  *For you:* an alert or a report filtered on R011 at Medium no longer
+  sees these records; filter on the reasoning's "not verified" if you
+  track them.

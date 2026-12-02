@@ -305,6 +305,34 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     other services no longer takes the units' share (one half at most
     against both default slices, two thirds against one).
 #### Fixed
+- Lot M18 (lane M): **flakes and lab hangs, root-caused.**
+  - A privileged test's wait on a child is bounded: the lab-vm job on
+    Ubuntu 22.04 waited 3 h on a `cat` the canary response had moved into
+    its kill cgroup and frozen, the agent stopped (on purpose, by the test)
+    before the kill, which only the next start finishes. The test now waits
+    for that reader after the restart. Every `Command::status`/`output` and
+    `Child::wait`/`wait_with_output` of the privileged suites (274 calls)
+    goes through `agent/tests/common/child_wait.rs`: past the bound (5 min
+    by default) the child is killed and the test fails, naming the child's
+    state, kernel wait channel, cgroup and whether it is frozen. An xtask
+    rule (`bounded_test_waits.rs`) refuses an unbounded wait there.
+  - `cgroup_join_privileged_e2e`'s pid-reuse tests create the process at
+    the reaped pid with `clone3(2)`'s `set_tid` instead of steering `fork`
+    with `ns_last_pid` (50 tries, lost to other forks under load).
+  - `package_lock`'s host-probe test runs in a test process of its own: a
+    child another test forked kept its open file description lock until
+    its exec. An xtask rule requires that of any unit test taking a file
+    lock or a lease; a test shows the cause.
+  - R011: a root `modprobe` by module name whose process exited before the
+    exec pump read its environment is Low, as the same exec read clean
+    (Medium since lot 340): the severity no longer depends on that race;
+    the record says the environment was not verified
+    (`UPGRADE_NOTES_0.2.md` §18).
+  - The lab guests: the Ubuntu template bounds apt's connections (20 s, 5
+    retries) and, on a CI runner, installs from the Azure mirror; a guest
+    that answers ssh while cloud-init still provisions is reported as such,
+    with cloud-init's status and its output's last line (it read "did not
+    become reachable").
 - Lot 2.4b: **about twenty of the agent's BPF-LSM links were not pinned
   and dropped at every restart or crash.** The FIM observers and the
   file-open sensor's programs (ten), the exploit guard's three LSM

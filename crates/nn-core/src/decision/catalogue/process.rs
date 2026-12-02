@@ -372,9 +372,12 @@ pub(super) const DOCS: &[RuleDoc] = &[
                    `modprobe.d` or index is read, what the names load is the kernel's to judge \
                    (its signature policy; R018's verdict on the load it reports, after it, \
                    where R018 gives one) — Low when run by root with its environment read \
-                   clean (lot 290; High before: a lab round left 369 such lines), Medium \
+                   clean (lot 290; High before: a lab round left 369 such lines), Low too \
                    when run by root but exited before its environment could be read (lot \
-                   340: a module already loaded or built in), Low too when run by a process \
+                   340: a module already loaded or built in; Medium from lot 340 to lot M18, \
+                   which made it Low: whether the read came in time is a race, not a fact \
+                   about the exec — the record says its environment was not verified), Low \
+                   too when run by a process \
                    that cannot load a module (lot 369: no uid 0 among its ids and no \
                    `CAP_SYS_MODULE` in its permitted, effective or ambient set in PID 1's user \
                    namespace, as the exec pump read its credentials from the running exec — \

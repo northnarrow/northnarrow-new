@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 mod common;
 use common::agent_state::{AgentState, InstalledAgent, Launch};
+use common::child_wait::{BoundedChild as _, BoundedCommand as _};
 use common::{EniIptablesGuard, InstalledBin, install_to_priv_bin};
 #[cfg(feature = "debug-trigger")]
 use northnarrow_agent::anti_tamper::bpf_defense::OWN_IDS_FILE_NAME;
@@ -158,7 +159,7 @@ fn init_admin_keypair_at(nn_admin_path: &Path, tempdir: &Path) -> PathBuf {
         .arg(&pub_path)
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
-        .status()
+        .status_bounded()
         .expect("spawn nn-admin init");
     assert!(status.success(), "nn-admin init failed");
     priv_path
@@ -178,7 +179,7 @@ fn init_admin_keypair(tempdir: &Path) -> PathBuf {
 fn run_nn_admin_at(nn_admin_path: &Path, args: &[&str]) -> std::process::Output {
     Command::new(nn_admin_path)
         .args(args)
-        .output()
+        .output_bounded()
         .expect("spawn nn-admin")
 }
 
@@ -188,7 +189,7 @@ fn run_nn_admin_at(nn_admin_path: &Path, args: &[&str]) -> std::process::Output 
 fn list_combat_chain_rules() -> Vec<String> {
     let out = Command::new("iptables")
         .args(["-S", "NORTHNARROW_COMBAT"])
-        .output()
+        .output_bounded()
         .expect("spawn iptables -S NORTHNARROW_COMBAT");
     if !out.status.success() {
         // Chain doesn't exist — treat as "no rules installed".
@@ -699,7 +700,7 @@ fn init_admin_keypair_with_roles(
         .arg(&tmp_pub)
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
-        .status()
+        .status_bounded()
         .expect("spawn nn-admin init");
     assert!(status.success(), "nn-admin init failed for {label}");
     // `nn-admin init --pub-append` writes TWO lines: a `#`
@@ -740,7 +741,7 @@ fn fingerprint_of_admin_pub(nn_admin_path: &Path, pub_path: &Path) -> String {
         .arg("verify-keys")
         .arg("--path")
         .arg(pub_path)
-        .output()
+        .output_bounded()
         .expect("spawn nn-admin verify-keys");
     assert!(
         out.status.success(),
@@ -836,7 +837,7 @@ fn shutdown_signed_round_trip() {
             "--grace-secs",
             "10",
         ])
-        .output()
+        .output_bounded()
         .expect("spawn nn-admin shutdown");
     assert!(
         out.status.success(),
@@ -1047,7 +1048,7 @@ fn rotate_keys_round_trip() {
             "--socket",
             paths.socket.to_str().unwrap(),
         ])
-        .output()
+        .output_bounded()
         .expect("spawn nn-admin rotate-keys add");
     assert!(
         out.status.success(),
@@ -1080,7 +1081,7 @@ fn rotate_keys_round_trip() {
             "--socket",
             paths.socket.to_str().unwrap(),
         ])
-        .output();
+        .output_bounded();
     let out = Command::new(&paths.nn_admin_path)
         .args([
             "unlock",
@@ -1092,7 +1093,7 @@ fn rotate_keys_round_trip() {
             "--socket",
             paths.socket.to_str().unwrap(),
         ])
-        .output()
+        .output_bounded()
         .expect("spawn nn-admin unlock with new key");
     assert!(
         out.status.success(),
@@ -1141,7 +1142,7 @@ fn rotate_keys_round_trip() {
                 "--socket",
                 paths.socket.to_str().unwrap(),
             ])
-            .output()
+            .output_bounded()
             .expect("spawn nn-admin rotate-keys add");
         assert_eq!(
             out.status.code(),
@@ -1204,7 +1205,7 @@ fn audit_verify_e2e() {
             "--socket",
             paths.socket.to_str().unwrap(),
         ])
-        .output()
+        .output_bounded()
         .expect("spawn nn-admin unlock");
 
     // Op 2: failed unlock (wrong-key — a fresh keypair never
@@ -1228,7 +1229,7 @@ fn audit_verify_e2e() {
             "--socket",
             paths.socket.to_str().unwrap(),
         ])
-        .output()
+        .output_bounded()
         .expect("spawn nn-admin unlock wrong-key");
 
     // Op 3: successful rotate-keys add.
@@ -1257,7 +1258,7 @@ fn audit_verify_e2e() {
             "--socket",
             paths.socket.to_str().unwrap(),
         ])
-        .output()
+        .output_bounded()
         .expect("spawn nn-admin rotate-keys add");
 
     // The audit log holds the boot-time `agent_boot` write probe
@@ -1326,7 +1327,7 @@ fn audit_verify_e2e() {
             "--agent-sig-key",
             paths.signing_key_file.to_str().unwrap(),
         ])
-        .output()
+        .output_bounded()
         .expect("spawn nn-admin audit verify");
     assert!(
         out.status.success(),
@@ -1683,7 +1684,7 @@ impl GuardFixture {
             .arg("--window-secs")
             .arg(secs.to_string())
             .args(state.client_args())
-            .output()
+            .output_bounded()
             .map_err(|e| format!("spawn nn-admin trusted-installer-grant: {e}"))?;
         if out.status.success() {
             Ok(())
@@ -1763,7 +1764,7 @@ left=$(ls -d /sys/fs/bpf/northnarrow /sys/fs/bpf/northnarrow-sysctl /sys/fs/bpf/
     let out = Command::new("sudo")
         .args(["sh", "-c", script, "sh"])
         .stdin(Stdio::null())
-        .output()
+        .output_bounded()
         .map_err(|e| format!("spawn the purge: {e}"))?;
     if !out.status.success() {
         return Err(format!(
@@ -1835,7 +1836,7 @@ fn installed_unit() -> Option<InstalledUnit> {
     let listed = Command::new("systemctl")
         .args(["list-unit-files", AGENT_UNIT, "--no-legend"])
         .stdin(Stdio::null())
-        .output()
+        .output_bounded()
         .ok()?;
     if !String::from_utf8_lossy(&listed.stdout).contains(AGENT_UNIT) {
         return None;
@@ -1859,7 +1860,7 @@ fn unit_property(p: &str) -> String {
     Command::new("systemctl")
         .args(["show", "-p", p, "--value", AGENT_UNIT])
         .stdin(Stdio::null())
-        .output()
+        .output_bounded()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default()
 }
@@ -1881,7 +1882,7 @@ fn systemctl(args: &[&str]) -> std::process::Output {
         .arg("systemctl")
         .args(args)
         .stdin(Stdio::null())
-        .output()
+        .output_bounded()
         .expect("spawn systemctl")
 }
 
@@ -1892,7 +1893,7 @@ fn agent_journal(pid: u32) -> String {
         .args(["--namespace=northnarrow", "-o", "cat", "--no-pager"])
         .arg(format!("_PID={pid}"))
         .stdin(Stdio::null())
-        .output()
+        .output_bounded()
         .map(|o| without_colours(&String::from_utf8_lossy(&o.stdout)))
         .unwrap_or_default()
 }
@@ -1933,7 +1934,7 @@ fn unit_journal_tail() -> String {
             AGENT_UNIT,
         ])
         .stdin(Stdio::null())
-        .output()
+        .output_bounded()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default()
 }
@@ -1948,7 +1949,7 @@ fn grant_installed_window(u: &InstalledUnit, secs: u32) -> Result<(), String> {
         .arg("--window-secs")
         .arg(secs.to_string())
         .stdin(Stdio::null())
-        .output()
+        .output_bounded()
         .map_err(|e| format!("spawn nn-admin: {e}"))?;
     if out.status.success() {
         Ok(())
@@ -2195,7 +2196,7 @@ fn bpf_guard_enforce_refuses_protected_pids_write() {
         .arg(common::protected_pids_pin())
         .arg("key")
         .args(common::pid_key_bytes(pid))
-        .output()
+        .output_bounded()
         .expect("spawn bpftool");
     let del_err = String::from_utf8_lossy(&del.stderr);
     assert!(
@@ -2211,7 +2212,7 @@ fn bpf_guard_enforce_refuses_protected_pids_write() {
     // 3. Still protected: the kill a root shell tries next is refused.
     let kill = Command::new("kill")
         .args(["-9", &pid.to_string()])
-        .output()
+        .output_bounded()
         .expect("spawn kill");
     assert!(
         !kill.status.success()
@@ -2476,7 +2477,7 @@ fn a_bpf_handle_loop_does_not_bury_a_refused_kill() {
             .spawn()
             .expect("spawn kill");
         let id = kill.id();
-        let st = kill.wait().expect("wait kill");
+        let st = kill.wait_bounded().expect("wait kill");
         assert!(
             !st.success(),
             "kill -9 of the agent (pid {agent}) was not refused"
@@ -2638,7 +2639,9 @@ fn a_bpf_handle_loop_does_not_hide_a_decisive_refusal() {
         .spawn()
         .expect("spawn taskset python3");
     let actor_pid = actor.id();
-    let out = actor.wait_with_output().expect("wait for the actor");
+    let out = actor
+        .wait_with_output_bounded()
+        .expect("wait for the actor");
     let mut status = 0;
     // SAFETY: our own child.
     assert_eq!(unsafe { libc::waitpid(flooder, &mut status, 0) }, flooder);
@@ -3082,7 +3085,7 @@ fn a_switch_refusal_loop_does_not_hide_a_decisive_refusal() {
         .arg(&target)
         .stdin(Stdio::null())
         .process_group(0)
-        .output()
+        .output_bounded()
         .expect("run the actor");
     let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let made = target.exists();
@@ -3157,7 +3160,7 @@ fn a_renice_loop_does_not_hide_a_refused_kill() {
         .arg(agent.to_string())
         .stdin(Stdio::null())
         .process_group(0)
-        .output()
+        .output_bounded()
         .expect("run the actor");
     let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let f: Vec<&str> = said.split_whitespace().collect();
@@ -3662,7 +3665,7 @@ fn agent_without_admin_pub_starts_degraded_and_says_so() {
         .arg(&audit_log)
         .arg("--agent-sig-key")
         .arg(&signing_key)
-        .output()
+        .output_bounded()
         .expect("spawn nn-admin audit verify");
     assert!(
         out.status.success(),

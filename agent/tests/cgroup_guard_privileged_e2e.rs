@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 
 mod common;
 use common::agent_state::{AgentState, InstalledAgent, Launch};
+use common::child_wait::BoundedCommand as _;
 use common::{EniIptablesGuard, InstalledBin, install_to_priv_bin};
 
 const SOCKET_POLL_TIMEOUT: Duration = Duration::from_secs(20);
@@ -102,7 +103,7 @@ impl Fixture {
             .arg(&tmp_pub)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
+            .status_bounded()
             .expect("spawn nn-admin init");
         assert!(init.success(), "nn-admin init failed");
         let body = std::fs::read_to_string(&tmp_pub).expect("read tmp pubkey");
@@ -259,7 +260,7 @@ impl Fixture {
             .arg("--window-secs")
             .arg(secs.to_string())
             .args(self.state.client_args())
-            .output()
+            .output_bounded()
             .expect("spawn nn-admin trusted-installer-grant");
         assert!(
             out.status.success(),
@@ -309,7 +310,7 @@ fn py(code: &str, args: &[&str]) -> (i32, String) {
         .arg(code)
         .args(args)
         .process_group(0)
-        .output()
+        .output_bounded()
         .expect("spawn python3");
     (
         out.status.code().unwrap_or(-1),
