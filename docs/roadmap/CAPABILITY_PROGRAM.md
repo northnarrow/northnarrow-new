@@ -16420,7 +16420,7 @@ no level changed.
   | | Ubuntu 24.04, 6.8 | AlmaLinux 9.9, 5.14 |
   |---|---|---|
   | C114, a tree window (I13): an outsider's signal, entry, `cgroup.kill`, key read, ptrace of a member | refused, each signed `NN-L-AT-001` + `NN-L-AT-002`; the member let through, the close signed | the same |
-  | C114f, a pidfd of a process none of the agent's, from outside the tree | let through | refused, signed High: on a kernel whose pidfds have a file system of their own, the window's freeze of the system's code takes a pidfd for code (open) |
+  | C114f, a pidfd of a process none of the agent's, from outside the tree (C114g as uid 65534, C114h by `clone(2)`: the re-run of the review) | let through (C114f–h) | refused, signed High: on a kernel whose pidfds have a file system of their own, the window's freeze of the system's code takes a pidfd for code (open) |
   | C115, `ptrace`, `process_vm_readv`/`writev`, `pidfd_getfd` against the agent and the watchdog | 8 of 8 refused, signed | 8 of 8 |
   | C116, io_uring `mkdirat`/`symlinkat`/`linkat`/`setxattr`, the ring's writes of `cgroup.kill`, `cgroup.freeze`, `oom_score_adj`, SysRq | 8 of 8 refused, signed | N/A (`io_uring_disabled=2`) |
   | C117, the admin socket unlinked, renamed, squatted; a peer of another uid | refused, the same socket served; the peer kept out by the modes, and by the agent where they are defeated (signed) | the same |
@@ -16437,3 +16437,19 @@ no level changed.
   outsiders takes a pidfs inode (root's, 0700) for code and a pidfd is
   opened read-write; Ubuntu 24.04's 6.8 has no pidfs (kernels from 6.9
   are expected to behave as el9's backport).
+
+  The review of #681 tightened the lot's own checks; the changed cases
+  were re-run on Ubuntu 24.04 only (02/12, 45 of 45 OK; AlmaLinux 9 not
+  re-run). C102 now requires the floor defence's own signed records
+  (`limit_floor_restored`, and `own_dropin_moved` for the unit's value):
+  both were there. The outsider's cases of C114 read the records of the
+  helper's own pid: C114a–e each had its own `NN-L-AT-001` and
+  `NN-L-AT-002`; C114f–h none, while 25 `NN-L-AT-002` of another process
+  fell in C114g's seconds (one short-lived process of the agent's own
+  family, 25 operations refused in 6 ms after a COMBAT containment, which
+  the old check would have counted against the case). C114g (`pidfd_open`
+  as uid 65534) and C114h (`clone(2)` with `CLONE_PIDFD`) were let through
+  on 6.8 with the window still open when each ended; C114z saw the root
+  exit, the close row and the kernel's record of the root. On a pidfs
+  kernel C114g and C114h are expected to be refused as C114f is (C114h's
+  refusal would fail the fork itself) until the pidfd fix lands.

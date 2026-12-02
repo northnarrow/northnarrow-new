@@ -26,8 +26,13 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   process outside the tree is refused (a signal, a new entry, `cgroup.kill`,
   the signing key, a ptrace of a member) and each refusal is signed by
   `NN-L-AT-001` and `NN-L-AT-002`; the member is let through, the close is
-  signed; C114f checks that a pidfd of a process that is none of the
-  agent's is let through for an outsider while the window is open. C115: `ptrace(2)`, `process_vm_readv`/`writev` and `pidfd_getfd`
+  signed (the root's exit, the close row, the kernel's record of the
+  root); C114f-h check that a pidfd of a process that is none of the
+  agent's is let through for an outsider while the window is open (by
+  `pidfd_open` as root and as uid 65534, and by `clone(2)` with
+  `CLONE_PIDFD`), the window still open when each ends. The outsider's
+  records are read by its own pid: another process's refusal in the same
+  seconds is not the case's. C115: `ptrace(2)`, `process_vm_readv`/`writev` and `pidfd_getfd`
   against the agent and the watchdog. C116: io_uring `mkdirat`,
   `symlinkat`, `linkat`, `setxattr` and the ring's own open + write of
   `cgroup.kill`, `cgroup.freeze`, `oom_score_adj` and the SysRq trigger.
@@ -38,14 +43,21 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   shares the host's peer group. C119: the watchdog's cases (the signals,
   the memory views, the OOM score, limits and priorities, a child cgroup,
   one stop of both units). Tighter checks: C04b-d require their own signed
-  `ptrace_read`, C21 the exec ring's own loss, C16 and C58 the end state by
-  what the kernel is given (a file: loaded, recorded Low; a buffer, as
-  el9's kmod gives: refused), C102 either end state that holds (the floor,
-  or the unit's own value once the window's drop-in is moved away), C63
+  `ptrace_read`, C21 the exec ring's own loss, C16's expectation and C58's
+  end state by what the kernel is given (a file: loaded, recorded Low; a
+  buffer, as el9's kmod gives: refused), C102 either end state that holds
+  (the floor, or the unit's own value once the window's drop-in is moved
+  away), each with the floor defence's own signed record of the restore
+  (`limit_floor_restored`; `own_dropin_moved` for the unit's value), every
+  `deny=ptrace` exactly (never `deny=ptrace_read`), C63
   and C64 N/A under an enforcing BPF guard (their setup's handle is
   refused too), C90 and C119l `prlimit`'s limit columns, C78c both processes unchanged, C106r a verdict (put back and
-  signed) instead of a measure. The io_uring probe gains the modes. The lab
-  VM workflow runs the suite on Sunday's nightly on one guest
+  signed, or no value let in by either part) instead of a measure. A case
+  that expects "allowed" requires its helper's own success text; an
+  io_uring probe that cannot ask the kernel is a deviation, not N/A; what a
+  let-through case left is undone inside a window of the suite's own. The
+  io_uring probe gains the modes. The lab VM workflow runs the suite on
+  Sunday's nightly on one guest, keyed on that night's own cron entry
   (informational, its non-OK rows in the job summary).
 - Lot 2.8a: the benign-workload and fault-injection harness for the lab
   guests (`deploy/lab/benign/`, driven from the host by `host-run.sh`).

@@ -848,6 +848,86 @@ fn lab_vm_runs_the_gate_in_order_and_keeps_its_evidence() {
 /// (`continue-on-error`), and its outcome reaches the gate summary, which
 /// fails the job on it. The check itself fails above 900,000 processed
 /// instructions or on a program it could not measure.
+/// The days of the week a cron field names (`*`, `n`, `a-b`, comma lists).
+fn cron_days(field: &str) -> Vec<u32> {
+    field
+        .split(',')
+        .flat_map(|part| -> Vec<u32> {
+            if part == "*" {
+                return (0..7).collect();
+            }
+            let (a, b) = part.split_once('-').unwrap_or((part, part));
+            let (a, b): (u32, u32) = (a.parse().expect(part), b.parse().expect(part));
+            (a..=b).collect()
+        })
+        .collect()
+}
+
+/// Lot 2.8b (the review of #681): the weekly anti-tamper step keys on
+/// Sunday's own cron entry (`github.event.schedule`), not on the wall clock
+/// at the step's start — a nightly queued for hours ran past midnight and
+/// the week was skipped with no word. One nightly a day at one time (the
+/// entries split the week, none shared), the step informational (no id,
+/// `continue-on-error`) and on Ubuntu 24.04 only.
+#[test]
+fn lab_vm_runs_the_tamper_suite_on_sundays_own_schedule_entry() {
+    let wf = workflow();
+    let crons: Vec<String> = wf
+        .get("on")
+        .and_then(|o| o.get("schedule"))
+        .and_then(|s| s.as_sequence())
+        .expect("on.schedule")
+        .iter()
+        .filter_map(|e| str_of(e, "cron").map(str::to_string))
+        .collect();
+    let mut days = Vec::new();
+    for c in &crons {
+        let f: Vec<&str> = c.split_whitespace().collect();
+        assert_eq!(f.len(), 5, "{WORKFLOW}: cron `{c}`");
+        assert_eq!(
+            f[..4],
+            ["17", "1", "*", "*"],
+            "{WORKFLOW}: `{c}`: the nightly's time, every day of the month"
+        );
+        days.extend(cron_days(f[4]));
+    }
+    days.sort_unstable();
+    assert_eq!(
+        days,
+        (0..7).collect::<Vec<u32>>(),
+        "{WORKFLOW}: every day of the week once: {crons:?}"
+    );
+    let sunday = crons
+        .iter()
+        .find(|c| cron_days(c.split_whitespace().nth(4).unwrap()) == [0])
+        .expect("an entry of Sunday's own");
+    let steps = steps();
+    let s = &steps[step_running(&steps, "nn-lab.sh tamper-check")];
+    let cond = str_of(s, "if").unwrap_or("");
+    for want in [
+        format!("github.event.schedule == '{sunday}'"),
+        "github.event_name == 'schedule'".to_string(),
+        "matrix.distro == 'ubuntu2404'".to_string(),
+    ] {
+        assert!(
+            cond.contains(&want),
+            "{WORKFLOW}: the tamper step's `if` lacks `{want}`: {cond}"
+        );
+    }
+    assert!(
+        str_of(s, "id").is_none(),
+        "informational: no id, the gate's verdict stays the suites'"
+    );
+    assert_eq!(
+        s.get("continue-on-error").and_then(|c| c.as_bool()),
+        Some(true)
+    );
+    assert!(
+        !run_of(s).contains("date "),
+        "keyed on the trigger, never on the clock"
+    );
+}
+
 #[test]
 fn lab_vm_gates_the_verifier_headroom_of_every_program() {
     let steps = steps();
