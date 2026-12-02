@@ -739,6 +739,22 @@ fn attach_reporting(
             "tree window: not available, tree grants refused ({why})"
         ));
     }
+    // Lot 2.2: the role marks — the marks written, then the mapping hooks
+    // attached. A failure leaves no role judged by its mappings (the arm
+    // flag cleared: the review of #644, F5): signed degraded.
+    // Lot 2.4d: armed BEFORE the census below, their hooks beside the
+    // previous start's like the guard's (retired with them once the census
+    // armed this start). Armed after it, the census found the previous
+    // start's `prog_`/`link_` pins of both hooks with no program of this
+    // start loaded to vouch for them: four `foreign_pin` findings and an
+    // INTEGRITY DRIFT signed at every clean restart. The marks need no
+    // registration of the census: they are written from the binaries'
+    // identities (`own`), into the pinned maps the previous start's hooks
+    // still judge with.
+    if let Err(why) = bpf_defense::arm_role_marks(ebpf, &btf, pin_root, own) {
+        warn!(reason = %why, "role marks NOT armed — a role is not judged by its executable mappings");
+        report.degraded.push(format!("role marks: {why}"));
+    }
     // Every program is loaded now: register the agent's own object ids
     // and arm the mode. A failure leaves the guard with an empty set
     // (nothing denied) and counts as a deny-hook failure.
@@ -777,21 +793,24 @@ fn attach_reporting(
             );
         }
     }
+    // Lot 2.4d (S7 of the independent review): only now — this start's own
+    // objects registered and its mode armed — the previous start's guard
+    // hooks retire and this start's are pinned in their place (attached
+    // beside them since `bpf_defense::attach`; the role marks' since
+    // `arm_role_marks` above)
+    for (program, why) in bpf_defense::retire_previous_guard(ebpf) {
+        if program == bpf_defense::GUARD_PROGRAM {
+            deny.missing_hook(program, why);
+        } else {
+            observe_failures.push((program, why));
+        }
+    }
     // The review of #567 (F2): the agent's role is claimed now — its own
     // mount namespace is judged as PID 1's (the role's liveness watch drops
     // it at the agent's exit).
     if let Some(why) = mount_guard::guard_own_namespace(ebpf) {
         warn!(reason = %why, "anti-tamper mount guard: the agent's namespace not guarded");
         report.degraded.push(why);
-    }
-    // Lot 2.2: the role marks, once the agent's own executables are
-    // registered — the marks written, then the mapping hooks attached
-    // (pinned before the pin root is protected below). A failure leaves no
-    // role judged by its mappings (the arm flag cleared: the review of
-    // #644, F5): signed degraded.
-    if let Err(why) = bpf_defense::arm_role_marks(ebpf, &btf, pin_root, own) {
-        warn!(reason = %why, "role marks NOT armed — a role is not judged by its executable mappings");
-        report.degraded.push(format!("role marks: {why}"));
     }
     // Review entry 39: now that every pin of this boot exists, protect the
     // pin root against unlink/rename by foreign callers.
@@ -1565,6 +1584,26 @@ impl ExeIdentity {
     pub fn of_process(pid: u32) -> Option<Self> {
         Self::of_file(Path::new(&format!("/proc/{pid}/exe")))
     }
+
+    /// Lot 2.4d: the `i_generation` of this file, read through a
+    /// descriptor of `path` that is this identity (its device and inode
+    /// checked on that descriptor) — never blocking, a FIFO put there
+    /// refused. `None` when `path` is another file now, cannot be opened,
+    /// or its file system gives no generation (`OWN_EXE_INODES` then keys
+    /// the binary by device and inode only, as before).
+    pub fn generation_at(&self, path: &Path) -> Option<u32> {
+        use std::os::unix::fs::MetadataExt;
+        let file = antitamper_bpf::kernel_roots::open(
+            path,
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+        .ok()?;
+        let m = file.metadata().ok()?;
+        if !m.file_type().is_file() || m.dev() != self.dev || m.ino() != self.ino {
+            return None;
+        }
+        successor::inode_generation(&file).ok()
+    }
 }
 
 /// The family's two executables, by role: the agent's own and the watchdog
@@ -1578,6 +1617,10 @@ impl ExeIdentity {
 pub struct OwnExes {
     pub agent: Option<ExeIdentity>,
     pub watchdog: Option<ExeIdentity>,
+    /// Lot 2.4d: each one's `i_generation` ([`ExeIdentity::generation_at`]),
+    /// registered with it in `OWN_EXE_INODES`.
+    pub agent_generation: Option<u32>,
+    pub watchdog_generation: Option<u32>,
 }
 
 impl OwnExes {

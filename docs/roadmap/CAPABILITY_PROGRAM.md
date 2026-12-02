@@ -16187,3 +16187,42 @@ no level changed.
   development host with a real FUSE daemon that answers only INIT: 0.03 s
   for the round's, the close's and the installer's passes), never waited
   on, never moved.
+- **Lot 2.4d — the upgrade handover's leftovers (stage S2, lane K; no
+  level change).** An upgrade interrupted between the unpack (or
+  `install.sh --upgrade`'s switch) and the install manifest's rewrite
+  boots protected: a pending manifest, bound to the manifest it
+  supersedes, vouches for the binaries in place (`verified-pending`). A
+  package's configure step killed after the agent's stop and run again in
+  the same boot (`dpkg --configure -a`) starts the installed agent first,
+  with or without the key; an rpm has no configure step of its own (the
+  package installed again with the key; without it the old set enforces
+  alone until the next boot: KNOWN_LIMITATIONS). At a restart the previous
+  start's BPF guard hooks and the role marks' two mapping hooks stay
+  pinned beside this start's until its census registered its objects and
+  armed its mode; the census no longer signs the previous start's
+  role-mark pins as foreign (four `foreign_pin` rows and an INTEGRITY
+  DRIFT at every restart, on main too). `OWN_EXE_INODES` carries the
+  inode generation. The automatic resume by the watchdog,
+  `PROTECTED_INODES`' generation and the A12 residuals are left to the
+  trust sprint.
+  - Lab, as measured (2026-12-01/02, our own guests; TWO builds: release
+    2 the branch, release 3 the branch plus one `#[used]` static in the
+    agent and the watchdog, their digests differ):
+
+    | case | Ubuntu 24.04 / 6.8 (`.deb`) | AlmaLinux 9 / 5.14 (`.rpm`) |
+    |---|---|---|
+    | the power lost as the configure step starts (unpack done) | agent and watchdog active 1 s after the boot, `binary_integrity` `verified-pending`, 73 of our LSM programs; the step with the key then: `ii` | the same (`verified-pending`, 73); the reinstall with the key completed |
+    | our configure step killed after the stop and the move (from inside the window's tree) | run again WITHOUT the key: the installed agent started first, agent and watchdog active, the package `iF` (rc 1); then with the key: `ii` (rc 0) | `rpm -U --replacepkgs` without the key: refused (rc 1), the old set enforcing, no agent (as documented); with the key: complete, both units active (the round before the census fix) |
+    | the power off after the stop and the move (the round before the census fix) | active 1 s after the boot; the step with the key: `ii` | the same |
+    | 20 controlled restarts, a foreign root's `OBJ_GET` on the agent's pins every ~2 ms | 20/20 restarts; 235,597 samples, every one `EPERM`, none given; 0 `foreign_pin` rows (44 before the census fix: 4 per restart) | 20/20; 219,731 samples, all `EPERM`; 0 `foreign_pin` rows (52 before: 4 per restart) |
+    | cold boot, then the removal | active 1 s after the boot and 30 s later, 184 pins, 73 LSM programs; removed clean | the same |
+
+    The verifier check of this eBPF object: 6.8, 148 programs, 0 failing
+    (highest `execmap_check` 29.1% of the 900k gate); 5.14, 0 failing
+    (33.9%); 5.15 (Ubuntu 22.04, the object synced), 0 failing (highest
+    `module_read_file_observe` 51.9%); 6.12 (Debian 13, synced), 0
+    failing (33.9%); stack chains within 448 of 512 bytes on each. The restart rounds before the probe was paced tripped
+    the watchdog's ceiling (5 restarts in 60 s: it holds) and are not
+    counted; the counts of LSM programs read with `bpftool` while the
+    guard enforces are 0 (the guard refuses it) and are not counted
+    either.

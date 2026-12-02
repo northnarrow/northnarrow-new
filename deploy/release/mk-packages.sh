@@ -140,10 +140,19 @@ find "$root/usr/share" -type f -exec chmod go-w {} +
 
 # ── maintainer scripts ────────────────────────────────────────────────
 # Inline install.sh / uninstall.sh where the template says so.
+# Lot 2.4d: and the pre-unpack hook's `@PKG_PENDING@` with the digests of
+# the binaries and the eBPF object packed here (the install manifest's five
+# names), recorded as the pending install manifest before the unpack.
+pending="version=$ver"
+for f in northnarrow-agent northnarrow-watchdog nn-admin northnarrow-scan; do
+    pending+=" $f=$(sha256sum < "target/release/$f" | cut -d' ' -f1)"
+done
+pending+=" ebpf_object=$(sha256sum < "$ebpf" | cut -d' ' -f1)"
 render() {
-    awk -v ins=deploy/install.sh -v unins=deploy/uninstall.sh '
+    awk -v ins=deploy/install.sh -v unins=deploy/uninstall.sh -v pending="$pending" '
         /^@INSTALL_SH@$/   { while ((getline l < ins) > 0) print l; close(ins); next }
         /^@UNINSTALL_SH@$/ { while ((getline l < unins) > 0) print l; close(unins); next }
+        /^pending=.@PKG_PENDING@.$/ { print "pending='"'"'" pending "'"'"'"; next }
         { print }' "$1" > "$2"
     chmod 0755 "$2"
 }

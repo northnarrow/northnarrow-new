@@ -305,6 +305,49 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     other services no longer takes the units' share (one half at most
     against both default slices, two thirds against one).
 #### Fixed
+- Lot 2.4d: **a package upgrade interrupted between its unpack and its
+  configure step (a power loss, a crash) no longer leaves a boot that
+  refuses the agent.** The package's pre-unpack hook records the digests
+  of the binaries it brings beside the install manifest
+  (`/etc/northnarrow/install-manifest.pending.json`, bound to the manifest
+  it supersedes); the boot verifies the binaries in place against it
+  (`binary_integrity` `verified-pending` in `agent_boot`) and starts
+  protected. The configure step's manifest voids it and removes it.
+  `install.sh --upgrade` writes one too, just before its switch: killed
+  or powered off between the switch and the manifest's rewrite, it boots
+  protected the same way.
+- Lot 2.4d: **a package's configure step killed after the agent's stop,
+  run again in the same boot (`dpkg --configure -a`), brings the agent
+  back** instead of failing
+  until a reboot. It starts the installed agent first (the old set named
+  it the successor before the stop; no key is needed for that start),
+  which takes over the old set, then the watchdog; its own writes still
+  need the key.
+- Lot 2.4d: **at a restart, the previous start's BPF guard now retires
+  only after this start's guard is armed.** The guard's hooks attach
+  beside the pinned ones of the previous start, which keep refusing with
+  the agent's objects they know until this start registered its own and
+  armed its mode; retired at the attach (as before), the fresh guard knew
+  no object and only observed until then, and a foreign root's handle on
+  the agent's pins was given in that interval.
+- Lot 2.4d: **a clean restart no longer signs an INTEGRITY DRIFT about
+  the agent's own pins.** The role marks' two mapping hooks are armed
+  before the start's census of its pin directory, beside the previous
+  start's like the guard's: the census found their previous pins
+  (`prog_`/`link_` of `mmap_file` and `file_mprotect`) with no program of
+  this start to vouch for them, and signed four `foreign_pin` entries at
+  every restart (already the case before this lot).
+- Lot 2.4d: the agent's and the watchdog's roles in the BPF guard are
+  bound to their binaries' inode generation as well as device and inode:
+  a number freed by an upgrade and handed to a new file never takes a
+  role.
+- Lot 2.4d (the package flow's leftovers): the rpm's `%posttrans` removes
+  the copies of a transaction resumed from another boot once its check
+  passed; a pin root whose listing fails counts as a live set (the kept
+  links stay); the removal drops the links an upgrade kept beside our
+  files (`.nn-prev`, `.nn-keep`) and a transaction that never ended, once
+  no pin root of ours is left; the configure step needs no window in a
+  chroot (image builds) and asks for it beside an agent that is starting.
 - Lot 2.4b: **about twenty of the agent's BPF-LSM links were not pinned
   and dropped at every restart or crash.** The FIM observers and the
   file-open sensor's programs (ten), the exploit guard's three LSM

@@ -186,7 +186,7 @@ const FS_IOC_GETVERSION: libc::c_ulong = 0x8008_7601;
 
 /// The inode generation of the open `file` (`Err`: its file system does not
 /// give one — no handover then: a reused inode number could not be told).
-fn inode_generation(file: &std::fs::File) -> std::io::Result<u32> {
+pub(crate) fn inode_generation(file: &std::fs::File) -> std::io::Result<u32> {
     use std::os::fd::AsRawFd;
     let mut g: libc::c_int = 0;
     // SAFETY: `FS_IOC_GETVERSION` writes one `int` into `g`, which lives

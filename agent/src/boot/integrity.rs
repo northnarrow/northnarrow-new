@@ -199,6 +199,25 @@ pub(crate) fn check(
                 manifest = %cli.install_manifest.display(),
                 "binary integrity verified against the install manifest"
             ),
+            // Lot 2.4d: an upgrade interrupted between its switch (a
+            // package's unpack) and the manifest's rewrite — the binaries
+            // it brought, as it recorded them beside the manifest
+            IntegrityOutcome::VerifiedPending {
+                provenance,
+                checked,
+                version,
+                superseded,
+            } => warn!(
+                provenance,
+                checked,
+                version,
+                superseded = superseded.len(),
+                manifest = %cli.install_manifest.display(),
+                "binary integrity verified against the PENDING install manifest of an upgrade \
+                 interrupted before it rewrote the manifest — run its last step again with the \
+                 trusted-installer key (a package: dpkg --configure -a, rpm: install it again; \
+                 install.sh --upgrade: run it again)"
+            ),
             IntegrityOutcome::NoManifest { path } if history == BootHistory::NeverVerified => {
                 info!(
                     path = %path.display(),

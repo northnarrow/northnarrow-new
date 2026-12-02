@@ -121,7 +121,7 @@ use crate::btf_offsets::{
     INODE_I_PRIVATE_OFFSET,
     TASK_STRUCT_CGROUPS_OFFSET,
 };
-use northnarrow_common::wire::{InodeKey, SuccessorEntry, PIN_NAME_HASH_PRIME, PIN_NAME_HASH_SEED};
+use northnarrow_common::wire::{InodeKey, OwnExeEntry, SuccessorEntry, PIN_NAME_HASH_PRIME, PIN_NAME_HASH_SEED};
 
 const EPERM: c_int = 1;
 /// `FMODE_WRITE` (include/linux/fs.h).
@@ -273,9 +273,10 @@ const PROG_CONTENT_HELD_MAX: u32 = 1024;
 /// EBPF-002: running one of them is no longer an exemption by itself —
 /// root can start either binary with `LD_PRELOAD` or under `ptrace` and run
 /// its own code inside. See [`fresh_instance_may_load`]. `nn-admin` is not
-/// registered: it talks to the agent through its socket.
+/// registered: it talks to the agent through its socket. Lot 2.4d: with the
+/// inode's `i_generation` (`OwnExeEntry`): a reused number is another file.
 #[map]
-pub static OWN_EXE_INODES: HashMap<InodeKey, u8> = HashMap::with_max_entries(8, 0);
+pub static OWN_EXE_INODES: HashMap<InodeKey, OwnExeEntry> = HashMap::with_max_entries(8, 0);
 
 /// Lot 2.4b: the role binaries an upgrade staged for its successor, by
 /// `(dev, ino)`, valued by role like [`OWN_EXE_INODES`] (which is frozen at
@@ -301,8 +302,14 @@ pub(crate) fn exe_role(k: &InodeKey, task: *const u8) -> u8 {
     // SAFETY: lookups of this program's maps, the values copied out at once;
     // the task's fields read through `bpf_probe_read_kernel`.
     unsafe {
-        if let Some(r) = OWN_EXE_INODES.get(k) {
-            return *r;
+        // lot 2.4d: ours only for the inode generation it was registered
+        // with (a number freed and handed to a new file is another file);
+        // a successor may be named on that number since
+        if let Some(e) = OWN_EXE_INODES.get(k) {
+            let r = e.role_for(task_exe_generation(task));
+            if r != 0 {
+                return r;
+            }
         }
         let Some(e) = SUCCESSOR_EXE_INODES.get(k).copied() else {
             return 0;

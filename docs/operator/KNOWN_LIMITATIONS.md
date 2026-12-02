@@ -105,43 +105,61 @@ how.
   configure step stops the old agent, then starts the new one beside the
   old set (lot 2.4c). If that step ends between the two in the same boot,
   the old set stays attached and enforcing (in
-  `/sys/fs/bpf/northnarrow-handover`) but **no agent runs until the next
-  boot**: no detection, no response, nothing restarts it, and the key
-  cannot help in that boot (no agent starts without a window, no window
-  opens without an agent; the configure step run again says so and
-  fails). Root cannot end the step from outside its window (`kill -9`,
-  its scope's `cgroup.kill` and SysRq are refused); under apt or
-  `dpkg -i`, another package's scriptlet in the same dpkg run can, being
-  inside the window's tree. The watchdog restarting the agent on its own
-  needs its stand-down semantics first: the next lot.
+  `/sys/fs/bpf/northnarrow-handover`) but **no agent runs** — no
+  detection, no response — **until one of two things happens**: the next
+  boot, or the operator runs the configure step again. Nothing restarts
+  the agent on its own in that boot: the watchdog was stopped with it.
+  Since lot 2.4d the configure step run again (`dpkg --configure -a`)
+  starts the installed agent first, with or without the key: the old set
+  named it the agent's successor before the stop. An rpm has no configure
+  step of its own: installing the package again needs the key (it
+  completes then); without it the old set keeps enforcing alone until the
+  next boot. The new agent takes over the old set, and the
+  watchdog starts. Without the key the step then stops before its own
+  writes (the package stays unconfigured); with it, it completes. If that
+  start does not take over, or the step was ended between the stop and the
+  move of the pin root (the set still at the canonical root), it says
+  `no agent can start in this boot` and fails: only the next boot brings
+  an agent back. Root cannot end the step from outside its window
+  (`kill -9`, its scope's `cgroup.kill` and SysRq are refused); a process
+  inside the window's tree can — under apt or `dpkg -i`, another
+  package's scriptlet of the same dpkg run; under dnf, a dnf plugin.
+  The agent resumed by the watchdog with no step run again is planned
+  for the trust sprint.
   **A power loss, a crash or a reboot** during a package upgrade: the
-  next boot starts the new agent only if the configure step already
-  rewrote the install manifest (it was interrupted while the new agent
-  started or during its health check). Interrupted before — after the
-  unpack (under apt: the whole gap between its two `dpkg` runs), after
-  the stop and the move, or the case above followed by a reboot —, a real
-  upgrade's boot refuses the new agent (its binaries are not the ones the
-  manifest names): **no agent runs until the configure step runs again**,
-  which rewrites the manifest, starts the enabled units and checks their
-  health, or fails saying so — after a power loss or a crash with the
-  previous version's copies kept until a step passes; the configure step
-  run again in the boot of a kill after the stop (rc 3) removed them, and
-  the way back is then the previous package. A boot
-  that starts protected there (a pending manifest of the transaction) is
-  the next lot's. Either way the package stays unconfigured (the `.rpm`
-  recorded in both versions) until the configure step runs again.
+  next boot starts the new agent, protected, in every stage — once the
+  configure step rewrote the install manifest by that manifest, before it
+  (after the unpack — under apt the whole gap between its two `dpkg`
+  runs —, after the stop and the move) by the **pending install manifest**
+  the pre-unpack hook wrote (lot 2.4d; `binary_integrity:
+  verified-pending` in its `agent_boot` entry). A pre-unpack hook of an
+  older release wrote none: interrupted before the manifest's rewrite,
+  that upgrade's boot refuses the new agent (its binaries are not the ones
+  the manifest names), and **no agent runs until the configure step runs
+  again**, which rewrites the manifest, starts the enabled units and
+  checks their health, or fails saying so. After a power loss or a crash
+  the previous version's copies are kept until a step passes; a configure
+  step that ended after the stop and was run again in the same boot
+  removed them, and the way back is then the previous package. Either way
+  the package stays unconfigured (the `.rpm` recorded in both versions)
+  until the configure step runs again. `install.sh --upgrade` killed or
+  powered off between its switch and the manifest's rewrite boots the same
+  way (its pending manifest, written before the switch).
   *For you:* after a failed or interrupted package upgrade, check
-  `systemctl is-active northnarrow-agent`; if it is inactive in the boot
-  of a configure step killed after the stop, reboot; then run
+  `systemctl is-active northnarrow-agent`; if it is inactive, run
   `sudo NN_GRANT_KEY=… dpkg --configure -a` (rpm: `rpm -U --replacepkgs
-  --oldpackage` of the newer package; the key is needed only when an
-  agent runs) and check that it ends with the health check passed — §6 of
-  the guide.
+  --oldpackage` of the newer package) — it starts the agent first — and
+  check that it ends with the health check passed; if it says `no agent
+  can start in this boot`, reboot and run it again — §6 of the guide.
   *Evidence:* lot 2.4c lab rounds (Ubuntu 24.04, AlmaLinux 9: a kill
   from another package's scriptlet after the stop, the power lost at four
   stages — one build packed three times, so those boots found the
   manifest still matching; the fix round's two-build round, CAPABILITY_PROGRAM);
+  the two-build rounds of lot 2.4d (CAPABILITY_PROGRAM);
   `a_configure_step_killed_after_the_stop_keeps_the_inodes_until_the_previous_set_goes`,
+  `a_configure_step_killed_after_the_stop_starts_the_successor_first_when_run_again`,
+  `an_upgrade_interrupted_before_its_configure_step_verifies_against_the_pending_manifest`,
+  `an_upgrade_by_the_script_records_its_staged_binaries_as_pending_before_its_switch`,
   `a_configure_step_after_a_boot_that_refused_the_new_agent_starts_it_or_fails`,
   `an_rpm_reinstall_after_a_power_loss_still_runs_our_hooks`.
 - **The package flow trusts the package's files on disk between the
@@ -166,20 +184,25 @@ how.
   regression: before lot 2.4c the agent was stopped through the whole
   package upgrade. The fix (the running agent checks the manifest against
   a release signature, or keeps the freeze on our package's paths until
-  the configure step's commit) is a later lot's. The previous set's
-  entries are keyed by device and inode, not by the inode's generation
-  (binding them is lot 2.4d's): our scripts keep every role binary's and
-  package file's original inode linked while that set lives, but a number
-  freed in the window — by a member, or by the configure step's own
-  rewrites under `/etc/northnarrow` — can be handed to a new file, which
-  that set then refuses or, for a role binary, takes as ours, until it
-  goes (its release, or the next boot). *For you:* check the
+  the configure step's commit) is a later lot's. Since lot 2.4d a role
+  binary's entry carries its inode's generation (`FS_IOC_GETVERSION`): a
+  new file handed a freed number never takes the agent's or the
+  watchdog's role (a kernel whose `inode.i_generation` offset is not
+  resolved, or a file system with no generation, keeps the device and
+  inode alone, said at the start). The protected files' entries are still
+  keyed by device and inode alone (binding them is the trust sprint's,
+  T.1): our scripts keep every role binary's and package file's original
+  inode linked while that set lives, but a number freed in the window —
+  by a member, or by the configure step's own rewrites under
+  `/etc/northnarrow` — can be handed to a new file, which that set then
+  refuses until it goes (its release, or the next boot). *For you:* check the
   package's origin before installing (§6.1 of the guide), and never leave
   our package unpacked and unconfigured (`dpkg --unpack` alone, an apt run
   stopped by another package's failure): complete it with
   `dpkg --configure -a` at once.
   *Evidence:* lot 2.4c (its fix round: code reading of the review of #674);
   `another_package_s_scriptlet_in_the_same_transaction_names_no_successor`,
+  `a_reused_inode_number_never_takes_a_role`,
   `a_package_line_s_scripts_are_judged_by_the_shell_s_descriptor`,
   `deploy/release/mk-packages.sh`.
 - **A host with a library preload list.** When `/etc/ld.so.preload` names

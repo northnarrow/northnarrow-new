@@ -788,6 +788,12 @@ const STATICS: &[Kept] = &[
     ),
     kept(
         "crates/nn-linux/src/anti_tamper/bpf_defense.rs",
+        "GUARD_BESIDE",
+        Kernel,
+        "lot 2.4d (S7): the guard hooks the one eBPF object's start attached beside the previous start's pinned ones, retired once by that start after its census armed it",
+    ),
+    kept(
+        "crates/nn-linux/src/anti_tamper/bpf_defense.rs",
         "KERNEL_READ_GUARDS",
         Kernel,
         "lot 2.2: which kernel-read guards the one eBPF object's start attached, read when a policy is applied",

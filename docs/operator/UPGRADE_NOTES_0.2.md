@@ -742,3 +742,42 @@ the value holds.
   move them back. A drop-in of ours larger than 1 MiB is now quarantined as
   one that cannot be judged whole.
 
+
+## 19. An interrupted upgrade comes back protected (lot 2.4d)
+
+- **A new file while an upgrade runs**:
+  `/etc/northnarrow/install-manifest.pending.json`, the digests of the
+  binaries the upgrade brings, bound to the install manifest it
+  supersedes. A package's pre-unpack hook writes it; `install.sh
+  --upgrade` writes it just before its switch. The manifest's rewrite and
+  a rollback remove it. A boot whose binaries match it, and not the
+  manifest, starts the agent protected: its `agent_boot` entry says
+  `binary_integrity: verified-pending`, and its journal names the step to
+  run with the key. Before, that boot refused the new agent until the
+  step ran. An upgrade from a release older than this one wrote none:
+  its first interrupted upgrade still boots without an agent.
+- **A package's configure step killed after the agent's stop**: run again
+  in the same boot (`dpkg --configure -a`), it starts the installed agent
+  first — no key needed for that start — then the watchdog; without the key it then stops before its own
+  writes, the agent running, the package unconfigured. Before, it failed
+  until a reboot (`no agent can start in this boot`, which it still says
+  when the installed agent does not take over). An rpm has no configure
+  step of its own: install the package again with the key (without it the
+  old set keeps enforcing alone until the next boot).
+- **The BPF guard at a restart**: the previous start's guard hooks stay
+  pinned and enforcing until the new start registered its own objects and
+  armed its mode; their pins are then replaced. A restart's journal says
+  `BPF self-defence: a guard hook attached but NOT pinned after the
+  census` if one of them could not be pinned (attached while the agent
+  runs, a deny-hook failure for the map guard).
+- **No INTEGRITY DRIFT at a clean restart**: the role marks' two mapping
+  hooks are armed before the start's census of its pin directory and
+  retired with the guard's. Before, every restart signed four
+  `foreign_pin` entries (`prog_`/`link_` of `mmap_file` and
+  `file_mprotect`: the previous start's own pins) and logged `INTEGRITY
+  DRIFT … count=4`; a `foreign_pin` at a restart now names an entry that
+  is really not the agent's.
+- **Role binaries keyed by their inode's generation too**: `OWN_EXE_INODES`
+  values carry the generation (`FS_IOC_GETVERSION`) read at the start; the
+  wire type of the map changed (an agent and its eBPF object come from one
+  build).

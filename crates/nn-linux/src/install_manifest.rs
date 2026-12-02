@@ -50,6 +50,14 @@ pub const RECORDED_NAMES: [&str; 5] = [
 /// [`Mismatch::actual`] of a name outside [`RECORDED_NAMES`]: refused, not
 /// hashed.
 pub const UNKNOWN_NAME: &str = "refused: not a recorded binary name";
+/// Lot 2.4d: the pending manifest's file name, beside the manifest
+/// (`install.sh`, `pkg_pending_manifest`).
+pub const PENDING_FILE_NAME: &str = "install-manifest.pending.json";
+
+/// Lot 2.4d: the pending manifest beside the manifest at `manifest`.
+pub fn pending_path(manifest: &Path) -> PathBuf {
+    manifest.with_file_name(PENDING_FILE_NAME)
+}
 
 /// `install-manifest.json` as written by `install.sh`.
 #[derive(Debug, Clone, Deserialize)]
@@ -86,6 +94,11 @@ pub struct InstallManifest {
     /// Absent in manifests written before it (their agents enforce).
     #[serde(default)]
     pub profile: Option<String>,
+    /// Lot 2.4d: in a pending manifest only, the SHA-256 (hex) of the
+    /// manifest it supersedes — the one in place when the package's
+    /// pre-unpack hook wrote it. Absent in a manifest.
+    #[serde(default)]
+    pub supersedes: Option<String>,
 }
 
 /// One file that did not match.
@@ -112,6 +125,17 @@ pub enum IntegrityOutcome {
     Unreadable { path: PathBuf, reason: String },
     /// Every recorded file matches.
     Verified { provenance: String, checked: usize },
+    /// Lot 2.4d: the manifest does not match, and a pending manifest that
+    /// supersedes it does (a package upgrade interrupted between its
+    /// unpack and its configure step): every file it records matches.
+    VerifiedPending {
+        provenance: String,
+        checked: usize,
+        /// The version the pending manifest records.
+        version: String,
+        /// What the manifest itself found (its mismatches).
+        superseded: Vec<Mismatch>,
+    },
     /// At least one recorded file differs from what runs.
     Mismatch {
         provenance: String,
@@ -127,6 +151,7 @@ impl IntegrityOutcome {
             IntegrityOutcome::NotApplicable { .. } => "not-applicable",
             IntegrityOutcome::Unreadable { .. } => "unreadable",
             IntegrityOutcome::Verified { .. } => "verified",
+            IntegrityOutcome::VerifiedPending { .. } => "verified-pending",
             IntegrityOutcome::Mismatch { .. } => "mismatch",
         }
     }
@@ -135,6 +160,7 @@ impl IntegrityOutcome {
     pub fn provenance(&self) -> &str {
         match self {
             IntegrityOutcome::Verified { provenance, .. }
+            | IntegrityOutcome::VerifiedPending { provenance, .. }
             | IntegrityOutcome::Mismatch { provenance, .. } => provenance,
             _ => "none",
         }
@@ -218,7 +244,62 @@ pub fn check(manifest_path: &Path, own_exe: &Path, ebpf_object_sha: &str) -> Int
             };
         }
     };
-    check_with(&manifest, own_exe, ebpf_object_sha)
+    match check_with(&manifest, own_exe, ebpf_object_sha) {
+        IntegrityOutcome::Mismatch {
+            provenance,
+            mismatches,
+        } => match check_pending(
+            &pending_path(manifest_path),
+            &manifest,
+            &text,
+            own_exe,
+            ebpf_object_sha,
+        ) {
+            Some((pending, checked)) => IntegrityOutcome::VerifiedPending {
+                provenance: pending.provenance,
+                checked,
+                version: pending.version,
+                superseded: mismatches,
+            },
+            None => IntegrityOutcome::Mismatch {
+                provenance,
+                mismatches,
+            },
+        },
+        other => other,
+    }
+}
+
+/// Lot 2.4d: the pending manifest at `pending`, when it supersedes the
+/// manifest `manifest` (read as `text`) — its `supersedes` that text's
+/// SHA-256, the same `bin_dir` — and every file it records matches what
+/// is in place: it and the count of files checked. Anything else (none
+/// there, unreadable, another manifest's, a file that differs) is `None`:
+/// the manifest's own verdict stands.
+fn check_pending(
+    pending: &Path,
+    manifest: &InstallManifest,
+    text: &str,
+    own_exe: &Path,
+    ebpf_object_sha: &str,
+) -> Option<(InstallManifest, usize)> {
+    let p = parse_manifest(&antitamper_bpf::kernel_roots::read_to_string(pending).ok()?).ok()?;
+    let want = hex::encode(Sha256::digest(text.as_bytes()));
+    let binds = p
+        .supersedes
+        .as_deref()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case(&want));
+    // every name the manifest records, the pending one records too
+    let covers = manifest.files.keys().all(|k| p.files.contains_key(k));
+    if !binds || !covers || p.bin_dir != manifest.bin_dir {
+        return None;
+    }
+    match check_with(&p, own_exe, ebpf_object_sha) {
+        IntegrityOutcome::Verified { checked, .. } if checked == p.files.len() => {
+            Some((p, checked))
+        }
+        _ => None,
+    }
 }
 
 /// Parse a manifest's text, as [`check`] does (the reason of an
@@ -428,6 +509,154 @@ mod tests {
         assert!(out.is_fatal(Some("0"), BootHistory::NeverVerified));
         assert!(!out.is_fatal(Some("1"), BootHistory::NeverVerified));
         assert_eq!(out.label(), "mismatch");
+    }
+
+    /// Lot 2.4d: a manifest (old digests) and the new binaries in place,
+    /// with a pending manifest naming them and superseding that manifest.
+    fn interrupted_upgrade(dir: &Path) -> (PathBuf, PathBuf, String) {
+        let agent = write(dir, "northnarrow-agent", b"new-agent");
+        write(dir, "northnarrow-watchdog", b"new-wd");
+        write(dir, "nn-admin", b"new-admin");
+        let main = manifest_json(dir, "0a", "0b", "0c", "oldebpf");
+        let mp = write(dir, "install-manifest.json", main.as_bytes());
+        let sha = |n: &str| sha256_file(&dir.join(n)).unwrap();
+        let pending = manifest_json(
+            dir,
+            &sha("northnarrow-agent"),
+            &sha("northnarrow-watchdog"),
+            &sha("nn-admin"),
+            "newebpf",
+        )
+        .replacen(
+            "{",
+            &format!(
+                "{{\"supersedes\":\"{}\",",
+                hex::encode(Sha256::digest(main.as_bytes()))
+            ),
+            1,
+        );
+        (mp, agent, pending)
+    }
+
+    /// Named test (lot 2.4d): a package upgrade interrupted between its
+    /// unpack and its configure step — the new binaries in place, the
+    /// manifest still the previous one's — starts verified against the
+    /// pending manifest the pre-unpack hook wrote, which supersedes that
+    /// manifest; the manifest's own mismatches are kept for the record.
+    #[test]
+    fn an_upgrade_interrupted_before_its_configure_step_verifies_against_the_pending_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mp, agent, pending) = interrupted_upgrade(dir.path());
+        assert!(matches!(
+            check(&mp, &agent, "newebpf"),
+            IntegrityOutcome::Mismatch { .. }
+        ));
+        write(dir.path(), PENDING_FILE_NAME, pending.as_bytes());
+        assert_eq!(pending_path(&mp), dir.path().join(PENDING_FILE_NAME));
+        let out = check(&mp, &agent, "NEWEBPF");
+        match &out {
+            IntegrityOutcome::VerifiedPending {
+                provenance,
+                checked,
+                version,
+                superseded,
+            } => {
+                assert_eq!(provenance, "attested");
+                assert_eq!(*checked, 4);
+                assert_eq!(version, "0.0.1");
+                assert_eq!(superseded.len(), 4, "{superseded:?}");
+            }
+            other => panic!("expected VerifiedPending, got {other:?}"),
+        }
+        assert_eq!(out.label(), "verified-pending");
+        assert_eq!(out.provenance(), "attested");
+        assert!(!out.is_fatal(None, BootHistory::VerifiedBefore));
+    }
+
+    /// Named test (lot 2.4d): the pending manifest binds to the manifest it
+    /// supersedes and to nothing else — once the configure step rewrote
+    /// the manifest, a pending one left behind verifies nothing; another
+    /// `bin_dir`, a name the manifest records and it does not, or one file
+    /// that differs, and the manifest's mismatch stands. While the
+    /// manifest itself verifies, the pending one is not read.
+    #[test]
+    fn a_pending_manifest_binds_only_to_the_manifest_it_supersedes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mp, agent, pending) = interrupted_upgrade(dir.path());
+        let mismatch = |text: &str, why: &str| {
+            write(dir.path(), PENDING_FILE_NAME, text.as_bytes());
+            let out = check(&mp, &agent, "newebpf");
+            assert!(
+                matches!(out, IntegrityOutcome::Mismatch { .. }),
+                "{why}: {out:?}"
+            );
+        };
+        let main_sha = hex::encode(Sha256::digest(fs_text(&mp).as_bytes()));
+        mismatch(
+            &pending.replace(&main_sha, &"0".repeat(64)),
+            "another manifest's",
+        );
+        mismatch(&pending.replace("\"supersedes\"", "\"x\""), "no supersedes");
+        mismatch(
+            &pending.replace(
+                &format!("\"bin_dir\":\"{}\"", dir.path().display()),
+                "\"bin_dir\":\"/elsewhere\"",
+            ),
+            "another bin_dir",
+        );
+        // the same directory by another name (a merged /usr's `/bin`): the
+        // pending manifest names the manifest's bin_dir, as written
+        let alias = dir.path().with_extension("alias");
+        let _ = std::fs::remove_file(&alias);
+        std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+        mismatch(
+            &pending.replace(
+                &format!("\"bin_dir\":\"{}\"", dir.path().display()),
+                &format!("\"bin_dir\":\"{}\"", alias.display()),
+            ),
+            "the bin_dir by another name",
+        );
+        let _ = std::fs::remove_file(&alias);
+        let wd = sha256_file(&dir.path().join("northnarrow-watchdog")).unwrap();
+        mismatch(
+            &pending.replace(&format!("\"northnarrow-watchdog\":\"{wd}\","), ""),
+            "a recorded name missing",
+        );
+        mismatch(
+            &pending.replace(&wd, &"1".repeat(64)),
+            "a file that differs",
+        );
+        mismatch(
+            &pending.replace("newebpf", "otherebpf"),
+            "another eBPF object",
+        );
+        mismatch("{not json", "unparseable");
+        // the manifest verifies: the pending one is not consulted
+        write(dir.path(), PENDING_FILE_NAME, pending.as_bytes());
+        let out = check(&mp, &agent, "newebpf");
+        assert!(
+            matches!(out, IntegrityOutcome::VerifiedPending { .. }),
+            "{out:?}"
+        );
+        let sha = |n: &str| sha256_file(&dir.path().join(n)).unwrap();
+        let now = manifest_json(
+            dir.path(),
+            &sha("northnarrow-agent"),
+            &sha("northnarrow-watchdog"),
+            &sha("nn-admin"),
+            "newebpf",
+        );
+        write(dir.path(), "install-manifest.json", now.as_bytes());
+        let out = check(&mp, &agent, "newebpf");
+        assert!(matches!(out, IntegrityOutcome::Verified { .. }), "{out:?}");
+        // and the rewritten manifest's mismatch is no longer superseded
+        write(dir.path(), "nn-admin", b"tampered");
+        let out = check(&mp, &agent, "newebpf");
+        assert!(matches!(out, IntegrityOutcome::Mismatch { .. }), "{out:?}");
+    }
+
+    fn fs_text(p: &Path) -> String {
+        std::fs::read_to_string(p).unwrap()
     }
 
     #[test]
