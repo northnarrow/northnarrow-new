@@ -93,6 +93,7 @@ use northnarrow_agent::anti_tamper::{
 
 mod common;
 use common::agent_state::{AgentState, InstalledAgent, Launch};
+use common::child_wait::BoundedCommand as _;
 
 const PIN_APPEAR_TIMEOUT: Duration = Duration::from_secs(20);
 /// Aya's `Ebpf::load_from_bytes` only *creates* maps (which is when
@@ -182,7 +183,7 @@ fn init_admin_pub(state: &AgentState) {
         .arg("--pub-append")
         .arg(state.admin_pub())
         .stdin(Stdio::null())
-        .status()
+        .status_bounded()
         .expect("spawn nn-admin init");
     assert!(status.success(), "nn-admin init failed");
 }
@@ -245,7 +246,7 @@ fn pinned_map_id(pin: &Path) -> u64 {
     let out = Command::new("bpftool")
         .args(["map", "show", "pinned"])
         .arg(pin)
-        .output()
+        .output_bounded()
         .expect("spawn `bpftool map show pinned` — is bpftool on PATH?");
     assert!(
         out.status.success(),
@@ -279,7 +280,7 @@ fn show_pinned(kind: &str, pin: &Path) -> Result<String, String> {
     let out = Command::new("bpftool")
         .args([kind, "show", "pinned"])
         .arg(pin)
-        .output()
+        .output_bounded()
         .map_err(|e| format!("spawn `bpftool {kind} show`: {e} — is bpftool on PATH?"))?;
     if !out.status.success() {
         return Err(format!(

@@ -363,6 +363,19 @@ pub struct DetectionRecord {
     /// like [`Self::file`], so those lines keep their bytes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matches: Option<Vec<RuleMatchRecord>>,
+    /// Lot M18 (the review of #676, F1): what the rule could not verify,
+    /// on a record whose rule says so — `environment` on an R011 record of
+    /// a module tool's exec whose environment the exec pump did not read
+    /// from the running process (it had exited first, or its facts are not
+    /// known: [`nn_core::decision::rules::kmod_exec_facts::unverified`]).
+    /// Since lot M18 a root `modprobe` that exited before that read is
+    /// recorded Low, as one read clean; this signed field is what tells the
+    /// two apart, in `nn-admin detections`, the export and the status's
+    /// count of today's records. Absent when everything the rule judges
+    /// was read (absent-on-`None`, like [`Self::file`], so the lines
+    /// written before it keep their bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unverified: Option<String>,
 }
 
 /// Lab PR 236: one matched rule of a multi-match record

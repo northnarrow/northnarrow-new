@@ -53,6 +53,7 @@ use std::time::{Duration, Instant};
 mod common;
 use common::EniIptablesGuard;
 use common::agent_state::{AgentState, InstalledAgent, Launch};
+use common::child_wait::{BoundedChild as _, BoundedCommand as _};
 
 const SOCKET_POLL_TIMEOUT: Duration = Duration::from_secs(15);
 const RECORD_POLL_TIMEOUT: Duration = Duration::from_secs(20);
@@ -81,7 +82,7 @@ struct Spawned(Child);
 impl Drop for Spawned {
     fn drop(&mut self) {
         let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.0.wait_bounded();
     }
 }
 
@@ -190,7 +191,7 @@ impl Fixture {
             .arg(state.admin_pub())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
-            .status()
+            .status_bounded()
             .expect("spawn nn-admin init");
         assert!(status.success(), "nn-admin init failed");
         // lot 278: a second key holding `config-manage`, for the policy
@@ -205,7 +206,7 @@ impl Fixture {
                 .arg(&pub_tmp)
                 .stdout(Stdio::null())
                 .stderr(Stdio::inherit())
-                .status()
+                .status_bounded()
                 .expect("spawn nn-admin init (policy key)");
             assert!(status.success(), "nn-admin init (policy key) failed");
             let hex = std::fs::read_to_string(&pub_tmp)
@@ -322,7 +323,7 @@ impl Fixture {
                 .arg("--socket")
                 .arg(&socket)
                 .stdin(Stdio::null())
-                .output()
+                .output_bounded()
                 .expect("spawn nn-admin policy set");
             assert!(
                 out.status.success(),
@@ -527,7 +528,7 @@ int main(void) {
         .arg(&src)
         .arg("-o")
         .arg(&bin)
-        .status()
+        .status_bounded()
         .expect("spawn cc to build the dropper");
     assert!(status.success(), "cc failed to build the dropper");
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
@@ -730,7 +731,7 @@ fn compile_marker_preload(dir: &Path) -> PathBuf {
         .args(["-shared", "-fPIC", "-O2", "-o"])
         .arg(&lib)
         .arg(&src)
-        .status()
+        .status_bounded()
         .expect("spawn cc");
     assert!(st.success(), "cc failed");
     std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o755)).expect("chmod lib");
@@ -803,7 +804,7 @@ int main(int argc, char **argv) {
         .args(["-O2", "-o"])
         .arg(&bin)
         .arg(&src)
-        .status()
+        .status_bounded()
         .expect("spawn cc");
     assert!(st.success(), "cc failed");
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
@@ -858,12 +859,14 @@ fn a_staging_preload_is_refused_at_every_exec_on_every_cpu() {
     // the controls (the review of #546, F8): the same exec without the
     // preload runs as root, as `nobody` and from a service, so a refusal
     // below is the preload's
-    let st = Command::new("/usr/bin/true").status().expect("spawn true");
+    let st = Command::new("/usr/bin/true")
+        .status_bounded()
+        .expect("spawn true");
     assert!(st.success(), "/usr/bin/true without a preload: {st}");
     let st = Command::new("/usr/bin/true")
         .uid(65534)
         .gid(65534)
-        .status()
+        .status_bounded()
         .expect("spawn true as nobody");
     assert!(
         st.success(),
@@ -880,7 +883,7 @@ fn a_staging_preload_is_refused_at_every_exec_on_every_cpu() {
             "/usr/bin/true",
         ])
         .stdin(Stdio::null())
-        .output()
+        .output_bounded()
         .expect("spawn systemd-run");
     assert!(
         out.status.success(),
@@ -936,7 +939,7 @@ fn a_staging_preload_is_refused_at_every_exec_on_every_cpu() {
                                 Err(e) if e.raw_os_error() == Some(13) => Ok(()),
                                 Err(e) => Err(format!("spawn failed otherwise: {e}")),
                                 Ok(mut child) => {
-                                    let st = child.wait();
+                                    let st = child.wait_bounded();
                                     Err(format!("the exec ran ({st:?})"))
                                 }
                             };
@@ -976,7 +979,7 @@ fn a_staging_preload_is_refused_at_every_exec_on_every_cpu() {
                 .arg(&lib)
                 .arg(mark(who, i))
                 .stdin(Stdio::null())
-                .status()
+                .status_bounded()
                 .expect("spawn compat_exec");
             match st.code() {
                 Some(77) => {}
@@ -1021,7 +1024,7 @@ fn a_staging_preload_is_refused_at_every_exec_on_every_cpu() {
             ))
             .arg("/usr/bin/true")
             .stdin(Stdio::null())
-            .output()
+            .output_bounded()
             .expect("spawn systemd-run");
         if out.status.success() {
             ran.entry(("service", i))
@@ -1108,7 +1111,7 @@ int main(int argc, char **argv) {
         .args(["-O2", "-o"])
         .arg(&bin)
         .arg(&src)
-        .status()
+        .status_bounded()
         .expect("spawn cc");
     assert!(st.success(), "cc failed");
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
@@ -1185,7 +1188,7 @@ fn a_staging_preload_behind_many_variables_is_refused() {
         if let Some(u) = uid {
             c.uid(u).gid(u);
         }
-        match c.status() {
+        match c.status_bounded() {
             Ok(st) => Ok(st.code().unwrap_or_else(|| 128 + st.signal().unwrap_or(0))),
             Err(e) => Err(e.raw_os_error().unwrap_or(-1)),
         }
@@ -1371,7 +1374,7 @@ fn a_staging_preload_behind_many_variables_is_refused() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
+        .status_bounded()
         .expect("spawn env_exec");
     if st.code() != Some(77) {
         failures.push(format!(
@@ -1391,7 +1394,7 @@ fn a_staging_preload_behind_many_variables_is_refused() {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
+            .status_bounded()
             .expect("spawn env_exec");
         if st.code() != Some(77) || mark("hi").exists() {
             failures.push(format!(
@@ -1488,7 +1491,7 @@ fn the_exec_guards_past_their_capacity_keep_protected_targets_closed() {
         }
         match c.spawn() {
             Ok(mut ch) => {
-                let _ = ch.wait();
+                let _ = ch.wait_bounded();
                 0
             }
             Err(e) => e.raw_os_error().unwrap_or(-1),
@@ -1505,7 +1508,7 @@ fn the_exec_guards_past_their_capacity_keep_protected_targets_closed() {
                  try:\n    os.execve(fd,['true'],{})\nexcept PermissionError:\n    sys.exit(77)\n",
             ])
             .stdin(Stdio::null())
-            .status()
+            .status_bounded()
             .expect("spawn python3");
         out.code().unwrap_or(-1)
     };
@@ -1615,7 +1618,7 @@ fn the_exec_guards_past_their_capacity_keep_protected_targets_closed() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .status_bounded();
     match st {
         Ok(st) if st.signal() == Some(9) && !killed_mark.exists() => {}
         other => fails.push(format!(
@@ -1702,7 +1705,7 @@ fn a_preload_written_after_the_kernel_s_copy_never_runs() {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
+            .status_bounded()
             .expect("spawn flip_exec");
         match (st.code(), st.signal()) {
             (Some(77), _) => refused += 1,
@@ -1770,7 +1773,7 @@ int main(int argc, char **argv) {
         .args(["-O2", "-pthread", "-o"])
         .arg(&bin)
         .arg(&src)
-        .status()
+        .status_bounded()
         .expect("spawn cc");
     assert!(st.success(), "cc failed");
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");

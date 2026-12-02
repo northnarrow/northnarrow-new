@@ -40,6 +40,7 @@ use std::time::{Duration, Instant};
 
 mod common;
 use common::agent_state::{AgentState, InstalledAgent, Launch};
+use common::child_wait::{BoundedChild as _, BoundedCommand as _};
 use common::{InstalledBin, install_bin_at, install_to_priv_bin};
 
 /// The guard's budget: a held exec waits this long for a verdict that never
@@ -121,7 +122,9 @@ fn burst_binaries(dir: &Path, n: usize) -> Vec<PathBuf> {
         body.extend_from_slice(format!("\nnn-execq-stop {} {i}\n", std::process::id()).as_bytes());
         std::fs::write(&exe, &body).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let st = Command::new(&exe).status().expect("run a copy of true");
+        let st = Command::new(&exe)
+            .status_bounded()
+            .expect("run a copy of true");
         assert!(
             st.success(),
             "the copy {} does not run as true: {st}",
@@ -143,7 +146,7 @@ fn admin_key(nn_admin: &Path, dir: &Path, admin_pub: &Path, label: &str, roles: 
         .arg("--pub-append")
         .arg(&tmp_pub)
         .stdout(Stdio::null())
-        .status()
+        .status_bounded()
         .expect("spawn nn-admin init");
     assert!(status.success(), "nn-admin init failed for {label}");
     let body = std::fs::read_to_string(&tmp_pub).unwrap();
@@ -215,7 +218,7 @@ impl Drop for Burst {
                 unsafe { libc::kill(c.id() as i32, libc::SIGCONT) };
                 let _ = c.kill();
             }
-            let _ = c.wait();
+            let _ = c.wait_bounded();
         }
     }
 }

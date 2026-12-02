@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 
 mod common;
 use common::agent_state::{AgentState, InstalledAgent, Launch};
+use common::child_wait::BoundedCommand as _;
 use common::{EniIptablesGuard, InstalledBin, install_to_priv_bin};
 
 const SOCKET_POLL_TIMEOUT: Duration = Duration::from_secs(20);
@@ -98,7 +99,7 @@ impl Fixture {
         // installed agent's directory itself.
         let _ = Command::new(REAL_SUDO)
             .args(["mkdir", "-p", ETC, DETECTIONS])
-            .status();
+            .status_bounded();
         let tempdir = tempfile::tempdir().expect("tempdir");
         let dir = tempdir.path().to_path_buf();
         let state = AgentState::new(&dir);
@@ -115,7 +116,7 @@ impl Fixture {
             .arg(&tmp_pub)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
+            .status_bounded()
             .expect("spawn nn-admin init");
         assert!(init.success(), "nn-admin init failed");
         let body = std::fs::read_to_string(&tmp_pub).expect("read tmp pubkey");
@@ -272,7 +273,7 @@ impl Fixture {
             .arg("--window-secs")
             .arg(secs.to_string())
             .args(self.state.client_args())
-            .output()
+            .output_bounded()
             .expect("spawn nn-admin trusted-installer-grant");
         assert!(
             out.status.success(),
@@ -334,7 +335,7 @@ fn run(argv: &[String]) -> (bool, String) {
     let out = Command::new(&argv[0])
         .args(&argv[1..])
         .process_group(0)
-        .output()
+        .output_bounded()
         .unwrap_or_else(|e| panic!("spawn {argv:?}: {e}"));
     let text = format!(
         "{}{}",
@@ -359,7 +360,7 @@ fn cleanup(link_src: &Path) {
             &format!("import os; os.removexattr('{ETC}', '{XATTR}')"),
         ])
         .stderr(Stdio::null())
-        .status();
+        .status_bounded();
     let _ = std::fs::remove_file(link_src);
 }
 

@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 
 mod common;
 use common::agent_state::{AgentState, InstalledAgent, Launch};
+use common::child_wait::BoundedCommand as _;
 use common::{InstalledBin, install_to_priv_bin};
 
 const SOCKET_POLL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -121,7 +122,7 @@ impl Fixture {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
+            .status_bounded()
             .expect("spawn nn-admin init");
         assert!(init.success(), "nn-admin init failed");
         let body = std::fs::read_to_string(&tmp_pub).expect("read tmp pubkey");
@@ -257,7 +258,7 @@ impl Fixture {
             .arg(&self.admin_priv)
             .args(self.state.client_args())
             .stdin(Stdio::null())
-            .output()
+            .output_bounded()
             .unwrap_or_else(|e| panic!("spawn nn-admin {args:?}: {e}"))
     }
 
@@ -282,7 +283,7 @@ impl Fixture {
             .arg("--agent-sig-key")
             .arg(self.state.signing_key())
             .stdin(Stdio::null())
-            .output()
+            .output_bounded()
             .expect("nn-admin audit verify");
         assert!(
             verify.status.success(),

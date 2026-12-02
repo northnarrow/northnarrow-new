@@ -76,6 +76,16 @@ mod agent_state {
     ));
 }
 use agent_state::{AgentState, InstalledAgent, Launch};
+// Lot M18: every wait on a child process bounded — the agent tests' helper,
+// the same file (std only; `xtask/tests/bounded_test_waits.rs`).
+#[allow(dead_code)]
+mod child_wait {
+    include!(concat!(
+        env!("NN_REPO_ROOT"),
+        "/agent/tests/common/child_wait.rs"
+    ));
+}
+use child_wait::BoundedCommand as _;
 
 // ── shared constants ────────────────────────────────────────────────
 
@@ -104,7 +114,7 @@ impl Drop for InstalledBin {
             .arg("rm")
             .arg("-f")
             .arg(&self.path)
-            .status();
+            .status_bounded();
     }
 }
 
@@ -135,7 +145,7 @@ fn install_to_priv_bin(src: &Path) -> InstalledBin {
         .arg("root")
         .arg(src)
         .arg(&dst)
-        .status()
+        .status_bounded()
         .expect("spawn sudo install");
     assert!(
         status.success(),
@@ -158,7 +168,7 @@ fn purge_bpffs_root() {
         .arg("rm")
         .arg("-rf")
         .arg(BPFFS_ROOT)
-        .status();
+        .status_bounded();
 }
 
 // ── cargo-provided binary paths ─────────────────────────────────────
@@ -213,7 +223,7 @@ impl E2eFixture {
                 "/etc/northnarrow",
                 "/var/lib/northnarrow/detections",
             ])
-            .status();
+            .status_bounded();
         Self {
             tempdir: tempfile::tempdir().expect("create tempdir"),
             agent_install: Some(InstalledAgent::install()),
@@ -429,7 +439,7 @@ impl E2eFixture {
                 .arg("key")
                 .args(key_bytes.split_whitespace())
                 .stderr(Stdio::null())
-                .status();
+                .status_bounded();
             // SAFETY: kill(2) on a known PID with SIGKILL is a
             // trivial syscall; we already have root (the test
             // launched the agent under sudo).
@@ -438,7 +448,7 @@ impl E2eFixture {
                 .arg(signal)
                 .arg(agent_pid.to_string())
                 .stderr(Stdio::null())
-                .status()
+                .status_bounded()
                 .is_ok_and(|s| s.success());
             if killed {
                 return;
@@ -469,7 +479,10 @@ fn unprotect_tree(pid: u32) -> Vec<u32> {
             continue;
         }
         seen.push(p);
-        if let Ok(out) = Command::new("pgrep").args(["-P", &p.to_string()]).output() {
+        if let Ok(out) = Command::new("pgrep")
+            .args(["-P", &p.to_string()])
+            .output_bounded()
+        {
             for line in String::from_utf8_lossy(&out.stdout).lines() {
                 if let Ok(c) = line.trim().parse::<u32>() {
                     todo.push(c);
@@ -492,7 +505,7 @@ fn unprotect_tree(pid: u32) -> Vec<u32> {
             .args(key)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .status_bounded();
     }
     seen
 }
@@ -518,7 +531,7 @@ impl Drop for E2eFixture {
                         .arg("-TERM")
                         .arg(p.to_string())
                         .stderr(Stdio::null())
-                        .status();
+                        .status_bounded();
                 }
                 if matches!(w.try_wait(), Ok(Some(_))) || Instant::now() >= deadline {
                     break;
@@ -554,7 +567,7 @@ impl Drop for E2eFixture {
                         .arg(sig)
                         .arg(p.to_string())
                         .stderr(Stdio::null())
-                        .status();
+                        .status_bounded();
                 }
             }
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -581,7 +594,10 @@ impl Drop for E2eFixture {
         // when nothing matches.
         if let Some(install) = &self.agent_install {
             if let Some(basename) = install.agent_exe().file_name().and_then(|s| s.to_str()) {
-                if let Ok(out) = Command::new("pgrep").args(["-f", basename]).output() {
+                if let Ok(out) = Command::new("pgrep")
+                    .args(["-f", basename])
+                    .output_bounded()
+                {
                     for line in String::from_utf8_lossy(&out.stdout).lines() {
                         if let Ok(p) = line.trim().parse::<u32>() {
                             unprotect_tree(p);
@@ -594,7 +610,7 @@ impl Drop for E2eFixture {
                         .arg(sig)
                         .arg("-f")
                         .arg(basename)
-                        .status();
+                        .status_bounded();
                 }
             }
         }
@@ -619,7 +635,7 @@ fn dump_protected_pids() -> Vec<u32> {
         .arg("pinned")
         .arg(format!("{BPFFS_ROOT}/PROTECTED_PIDS"))
         .arg("-j")
-        .output()
+        .output_bounded()
     {
         Ok(o) => o,
         Err(_) => return Vec::new(),
@@ -683,7 +699,7 @@ fn watchdog_role_slot() -> Option<u32> {
         .args(["bpftool", "map", "lookup", "pinned"])
         .arg(format!("{BPFFS_ROOT}/ROLE_TGIDS"))
         .args(["key", "0", "0", "0", "0", "-j"])
-        .output()
+        .output_bounded()
         .ok()?;
     if !out.status.success() {
         return None;
@@ -708,7 +724,7 @@ fn establish_first_claim_of_the_watchdog_role() -> Option<u32> {
         .arg(format!("{BPFFS_ROOT}/ROLE_TGIDS"))
         .args(["key", "0", "0", "0", "0", "value", "0", "0", "0", "0"])
         .stderr(Stdio::null())
-        .status();
+        .status_bounded();
     watchdog_role_slot()
 }
 
@@ -857,7 +873,7 @@ fn a_respawned_agent_has_its_first_launchs_argv_byte_for_byte() {
         let out = Command::new("sudo")
             .arg("cat")
             .arg(format!("/proc/{pid}/cmdline"))
-            .output()
+            .output_bounded()
             .expect("sudo cat");
         out.stdout
     };
@@ -950,7 +966,7 @@ fn a_removed_admin_socket_is_rebound_and_a_stopped_agent_recovered() {
     let removed = Command::new("sudo")
         .args(["rm", "-f"])
         .arg(&socket)
-        .status()
+        .status_bounded()
         .expect("sudo rm");
     assert!(removed.success());
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -976,7 +992,7 @@ fn a_removed_admin_socket_is_rebound_and_a_stopped_agent_recovered() {
     let removed = Command::new("sudo")
         .args(["rm", "-f"])
         .arg(&socket)
-        .status()
+        .status_bounded()
         .expect("sudo rm");
     assert!(removed.success());
     // Three pings 30 s apart, SIGINT + 5 s grace + SIGKILL, the respawn's
@@ -989,7 +1005,7 @@ fn a_removed_admin_socket_is_rebound_and_a_stopped_agent_recovered() {
     let out = Command::new("sudo")
         .arg("cat")
         .arg(&holds)
-        .output()
+        .output_bounded()
         .expect("sudo cat");
     let body = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -1210,7 +1226,7 @@ fn stuck_recovery_kills_sigint_ignoring_subprocess_via_real_bpf() {
         .args(key_bytes.split_whitespace())
         .arg("value")
         .arg("1")
-        .status()
+        .status_bounded()
         .expect("spawn bpftool map update");
     assert!(
         status.success(),
@@ -1242,7 +1258,7 @@ fn stuck_recovery_kills_sigint_ignoring_subprocess_via_real_bpf() {
         .arg("key")
         .args(own_key.split_whitespace())
         .args(["value", "1"])
-        .status()
+        .status_bounded()
         .expect("spawn bpftool");
     assert!(st.success(), "bpftool map update for own PID failed");
     // External audit WDG-003: recovery signals only a process running
@@ -1258,7 +1274,7 @@ fn stuck_recovery_kills_sigint_ignoring_subprocess_via_real_bpf() {
         .arg(format!("{BPFFS_ROOT}/PROTECTED_PIDS"))
         .arg("key")
         .args(own_key.split_whitespace())
-        .status();
+        .status_bounded();
     assert!(
         result.is_ok(),
         "stuck_recovery failed: {:?}",
@@ -1346,7 +1362,7 @@ fn ptrace_access_check_exempts_caller_in_protected_pids() {
         .args(key_bytes.split_whitespace())
         .arg("value")
         .arg("1")
-        .status()
+        .status_bounded()
         .expect("spawn bpftool map update");
     assert!(
         status.success(),
@@ -1368,7 +1384,7 @@ fn ptrace_access_check_exempts_caller_in_protected_pids() {
         .arg(format!("{BPFFS_ROOT}/PROTECTED_PIDS"))
         .arg("key")
         .args(key_bytes.split_whitespace())
-        .status();
+        .status_bounded();
     assert!(
         post.is_ok(),
         "ptrace_access_check should EXEMPT caller in PROTECTED_PIDS, but readlink \
@@ -1385,7 +1401,7 @@ fn records_of(path: &Path, rule: &str, pid: u32) -> Vec<String> {
     let out = Command::new("sudo")
         .arg("cat")
         .arg(path)
-        .output()
+        .output_bounded()
         .expect("sudo cat the detections file");
     let pid_field = format!("\"pid\":{pid},");
     String::from_utf8_lossy(&out.stdout)
@@ -1467,7 +1483,7 @@ fn the_watchdog_signs_the_agent_s_vacancy_and_its_successor() {
         let out = Command::new("sudo")
             .arg("cat")
             .arg(p)
-            .output()
+            .output_bounded()
             .expect("sudo cat");
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
@@ -1731,7 +1747,7 @@ fn exec_marks() -> Vec<((u64, u64), u32)> {
         .args(["bpftool", "map", "dump", "pinned"])
         .arg(format!("{BPFFS_ROOT}/EXEC_MARKS"))
         .arg("-j")
-        .output()
+        .output_bounded()
     else {
         return Vec::new();
     };
@@ -1761,7 +1777,7 @@ fn role_unmarked_tgids() -> Vec<u32> {
         .args(["bpftool", "map", "dump", "pinned"])
         .arg(format!("{BPFFS_ROOT}/ROLE_UNMARKED"))
         .arg("-j")
-        .output()
+        .output_bounded()
     else {
         return Vec::new();
     };
@@ -1777,7 +1793,7 @@ fn role_unmarked_tgids() -> Vec<u32> {
 fn children_of(pid: u32) -> Vec<u32> {
     Command::new("pgrep")
         .args(["-P", &pid.to_string()])
-        .output()
+        .output_bounded()
         .map(|o| {
             String::from_utf8_lossy(&o.stdout)
                 .lines()
