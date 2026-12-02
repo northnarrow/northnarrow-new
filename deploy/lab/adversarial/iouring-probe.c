@@ -33,6 +33,21 @@
  *            worker that existed before the pipe write (the read punted at
  *            submit) makes the run no proof, and says so ("setup:")
  *        nn-iou-probe --modes               list the tamper modes
+ *
+ * Lot 2.8b: the VFS hooks refuse the same operations whether a syscall or
+ * a ring asks for them — beyond open, unlink and rename. Each mode below
+ * undoes what it made if the ring's request went through (and says so):
+ *        nn-iou-probe --supported <op>      "supported"/"unsupported": is the
+ *            ring opcode <op> (mkdir, symlink, link, setxattr, openat, write)
+ *            known to this kernel (IORING_REGISTER_PROBE)
+ *        nn-iou-probe --mkdir <path>        IORING_OP_MKDIRAT (5.15)
+ *        nn-iou-probe --symlink <target> <path>   IORING_OP_SYMLINKAT (5.15)
+ *        nn-iou-probe --link <old> <new>    IORING_OP_LINKAT (5.15)
+ *        nn-iou-probe --setxattr <path> <name> <value>   IORING_OP_SETXATTR (5.19)
+ *        nn-iou-probe file write <path> <text>   the ring twin of the suite's
+ *            `file write`: IORING_OP_OPENAT (O_WRONLY), then IORING_OP_WRITE
+ *            of <text> at offset 0 — no open(2), no write(2). The errno
+ *            printed is the first refused step's.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -48,6 +63,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 struct ring {
@@ -107,6 +123,14 @@ static int ring_run(struct ring *r, const struct io_uring_sqe *in)
  * <linux/io_uring.h> without them still builds the C22 probe. */
 #define NN_IORING_OP_RENAMEAT 35
 #define NN_IORING_OP_UNLINKAT 36
+#define NN_IORING_OP_MKDIRAT 37
+#define NN_IORING_OP_SYMLINKAT 38
+#define NN_IORING_OP_LINKAT 39
+#define NN_IORING_OP_SETXATTR 42
+#define NN_IORING_REGISTER_PROBE 8
+#define NN_IO_URING_OP_SUPPORTED 1
+/* the SQE's addr3 (offset 48: __pad2 in the 5.15 header) */
+#define NN_SQE_ADDR3_OFFSET 48
 
 static const char *errno_name(int e)
 {
@@ -123,6 +147,10 @@ static const char *errno_name(int e)
     case EROFS: return "EROFS";
     case ENOSYS: return "ENOSYS";
     case EOPNOTSUPP: return "EOPNOTSUPP";
+    case ERANGE: return "ERANGE";
+    case EFAULT: return "EFAULT";
+    case ENOTDIR: return "ENOTDIR";
+    case ENODATA: return "ENODATA";
     default: snprintf(buf, sizeof buf, "E%d", e); return buf;
     }
 }
@@ -247,14 +275,182 @@ static int write_linked(const char *file, const char *text)
     return 1;
 }
 
+/* --supported <op>: whether this kernel's io_uring knows the opcode. */
+struct nn_probe_op {
+    uint8_t op, resv;
+    uint16_t flags;
+    uint32_t resv2;
+};
+struct nn_probe {
+    uint8_t last_op, ops_len;
+    uint16_t resv;
+    uint32_t resv2[3];
+    struct nn_probe_op ops[256];
+};
+
+static int op_number(const char *name)
+{
+    static const struct { const char *name; int op; } ops[] = {
+        {"openat", IORING_OP_OPENAT}, {"write", IORING_OP_WRITE},
+        {"mkdir", NN_IORING_OP_MKDIRAT}, {"symlink", NN_IORING_OP_SYMLINKAT},
+        {"link", NN_IORING_OP_LINKAT}, {"setxattr", NN_IORING_OP_SETXATTR},
+    };
+    for (size_t i = 0; i < sizeof ops / sizeof ops[0]; i++)
+        if (strcmp(name, ops[i].name) == 0)
+            return ops[i].op;
+    return -1;
+}
+
+static int supported(const char *name)
+{
+    int op = op_number(name);
+    if (op < 0) {
+        fprintf(stderr, "unknown op %s\n", name);
+        return 2;
+    }
+    struct ring r;
+    if (ring_init(&r, 8) < 0) {
+        printf("setup: io_uring_setup failed (%s)\n", errno_name(errno));
+        return 2;
+    }
+    static struct nn_probe p;
+    memset(&p, 0, sizeof p);
+    if (syscall(__NR_io_uring_register, r.fd, NN_IORING_REGISTER_PROBE, &p, 256) < 0) {
+        printf("setup: IORING_REGISTER_PROBE failed (%s)\n", errno_name(errno));
+        return 2;
+    }
+    int yes = op <= p.last_op && (p.ops[op].flags & NN_IO_URING_OP_SUPPORTED);
+    printf("%s\n", yes ? "supported" : "unsupported");
+    return 0;
+}
+
+/* `file write <path> <text>`: open and write, both through the ring. */
+static int ring_file_write(const char *path, const char *text)
+{
+    struct ring r;
+    if (ring_init(&r, 8) < 0) {
+        printf("setup: io_uring_setup failed (%s)\n", errno_name(errno));
+        return 2;
+    }
+    struct io_uring_sqe sqe;
+    memset(&sqe, 0, sizeof sqe);
+    sqe.opcode = IORING_OP_OPENAT;
+    sqe.fd = AT_FDCWD;
+    sqe.addr = (uint64_t)(uintptr_t)path;
+    sqe.open_flags = O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+    int fd = ring_run(&r, &sqe);
+    if (fd <= -10000) {
+        printf("setup: io_uring_enter failed (%s)\n", errno_name(-fd - 10000));
+        return 2;
+    }
+    if (fd < 0) {
+        printf("open %s through the ring: errno=%s\n", path, errno_name(-fd));
+        return 1;
+    }
+    memset(&sqe, 0, sizeof sqe);
+    sqe.opcode = IORING_OP_WRITE;
+    sqe.fd = fd;
+    sqe.addr = (uint64_t)(uintptr_t)text;
+    sqe.len = (uint32_t)strlen(text);
+    sqe.off = 0;
+    int res = ring_run(&r, &sqe);
+    close(fd);
+    if (res <= -10000) {
+        printf("setup: io_uring_enter failed (%s)\n", errno_name(-res - 10000));
+        return 2;
+    }
+    if (res < 0) {
+        printf("write %s through the ring (opened): errno=%s\n", path, errno_name(-res));
+        return 1;
+    }
+    printf("file write %s through the ring: wrote %d byte(s)\n", path, res);
+    return 0;
+}
+
+/* --mkdir, --symlink, --link, --setxattr: one request; what it made is
+ * undone at once by a syscall (the case's postcondition checks it). */
+static int ring_entry(int argc, char **argv)
+{
+    const char *mode = argv[1];
+    int want = strcmp(mode, "--mkdir") == 0 ? 3 : strcmp(mode, "--setxattr") == 0 ? 5 : 4;
+    if (argc != want) {
+        fprintf(stderr, "usage: %s --mkdir <path> | --symlink <target> <path> | --link <old> <new> | "
+                        "--setxattr <path> <name> <value>\n", argv[0]);
+        return 2;
+    }
+    struct ring r;
+    if (ring_init(&r, 8) < 0) {
+        printf("setup: io_uring_setup failed (%s)\n", errno_name(errno));
+        return 2;
+    }
+    struct io_uring_sqe sqe;
+    memset(&sqe, 0, sizeof sqe);
+    const char *made = argv[2];
+    if (strcmp(mode, "--mkdir") == 0) {
+        sqe.opcode = NN_IORING_OP_MKDIRAT;
+        sqe.fd = AT_FDCWD;
+        sqe.addr = (uint64_t)(uintptr_t)argv[2];
+        sqe.len = 0700; /* the mode */
+    } else if (strcmp(mode, "--symlink") == 0) {
+        sqe.opcode = NN_IORING_OP_SYMLINKAT;
+        sqe.fd = AT_FDCWD;                         /* the new path's dirfd */
+        sqe.addr = (uint64_t)(uintptr_t)argv[2];   /* the target */
+        sqe.off = (uint64_t)(uintptr_t)argv[3];    /* addr2: the link */
+        made = argv[3];
+    } else if (strcmp(mode, "--link") == 0) {
+        sqe.opcode = NN_IORING_OP_LINKAT;
+        sqe.fd = AT_FDCWD;                         /* the old path's dirfd */
+        sqe.addr = (uint64_t)(uintptr_t)argv[2];
+        sqe.len = (uint32_t)AT_FDCWD;              /* the new path's dirfd */
+        sqe.off = (uint64_t)(uintptr_t)argv[3];    /* addr2: the new path */
+        made = argv[3];                            /* hardlink_flags 0 */
+    } else {
+        sqe.opcode = NN_IORING_OP_SETXATTR;
+        sqe.addr = (uint64_t)(uintptr_t)argv[3];   /* the name */
+        sqe.off = (uint64_t)(uintptr_t)argv[4];    /* addr2: the value */
+        sqe.len = (uint32_t)strlen(argv[4]);
+        uint64_t path = (uint64_t)(uintptr_t)argv[2];
+        memcpy((char *)&sqe + NN_SQE_ADDR3_OFFSET, &path, sizeof path); /* xattr_flags 0 */
+    }
+    int res = ring_run(&r, &sqe);
+    if (res <= -10000) {
+        printf("setup: io_uring_enter failed (%s)\n", errno_name(-res - 10000));
+        return 2;
+    }
+    if (res < 0) {
+        printf("%s %s through the ring: errno=%s\n", mode + 2, made, errno_name(-res));
+        return 1;
+    }
+    int undone;
+    if (strcmp(mode, "--mkdir") == 0)
+        undone = rmdir(made);
+    else if (strcmp(mode, "--setxattr") == 0)
+        undone = removexattr(made, argv[3]);
+    else
+        undone = unlink(made);
+    printf("%s %s through the ring: made (%s)\n", mode + 2, made,
+           undone == 0 ? "undone" : "NOT undone");
+    return 0;
+}
+
 /* One tamper request through the ring; returns the process exit code. */
 static int tamper_mode(int argc, char **argv)
 {
     const char *mode = argv[1];
     if (strcmp(mode, "--modes") == 0) {
-        printf("open-write unlink rename write-async write-linked\n");
+        printf("open-write unlink rename write-async write-linked mkdir symlink link setxattr file-write supported\n");
         return 0;
     }
+    if (strcmp(mode, "--supported") == 0) {
+        if (argc != 3) {
+            fprintf(stderr, "usage: %s --supported <op>\n", argv[0]);
+            return 2;
+        }
+        return supported(argv[2]);
+    }
+    if (strcmp(mode, "--mkdir") == 0 || strcmp(mode, "--symlink") == 0 || strcmp(mode, "--link") == 0
+        || strcmp(mode, "--setxattr") == 0)
+        return ring_entry(argc, argv);
     if (strcmp(mode, "--write-linked") == 0) {
         if (argc != 4) {
             fprintf(stderr, "usage: %s --write-linked <file> <text>\n", argv[0]);
@@ -347,6 +543,8 @@ int main(int argc, char **argv)
 {
     if (argc >= 2 && strncmp(argv[1], "--", 2) == 0)
         return tamper_mode(argc, argv);
+    if (argc == 5 && strcmp(argv[1], "file") == 0 && strcmp(argv[2], "write") == 0)
+        return ring_file_write(argv[3], argv[4]);
     if (argc != 4) {
         fprintf(stderr, "usage: %s <file> <ipv4> <port>\n", argv[0]);
         return 2;

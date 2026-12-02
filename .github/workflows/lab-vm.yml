@@ -392,6 +392,33 @@ jobs:
           echo "${PIPESTATUS[0]}" > "$GATE_OUT/gate.rc"
           exit 0
 
+      # Lot 2.8b: the anti-tamper suite (deploy/lab/adversarial/anti-tamper.sh,
+      # the C-cases: a refusal, its signed record and the end state per case)
+      # is no cargo test, so no step above runs it. Once a week, on Sunday's
+      # nightly, on one guest, after the privileged suites: its table goes to
+      # the job summary (every row that is not OK) and its log to the
+      # artefact. Informational (no id: the gate's verdict stays the
+      # suites'); the stage rounds run it on every guest.
+      - name: nn-lab.sh tamper-check (Sunday's nightly, ubuntu2404, informational)
+        if: steps.kvm.outputs.available == 'true' && github.event_name == 'schedule' && matrix.distro == 'ubuntu2404'
+        continue-on-error: true
+        timeout-minutes: 90
+        run: |
+          if [ "$(date -u +%u)" != 7 ]; then
+            echo "the anti-tamper suite runs on Sunday's nightly only"
+            exit 0
+          fi
+          set +e
+          deploy/lab/nn-lab.sh tamper-check 2>&1 | tee "$GATE_OUT/tamper-check.log"
+          rc=${PIPESTATUS[0]}
+          {
+            echo "### Anti-tamper suite on \`$NN_LAB_DISTRO\` (weekly): rc=$rc"
+            echo
+            grep -E '^\| C[0-9]' "$GATE_OUT/tamper-check.log" | grep -vE '\| OK \|$' | head -80
+            grep -E '^anti-tamper check: ' "$GATE_OUT/tamper-check.log" | tail -1
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
       # Whatever happened after the KVM check, unless it found no KVM (that
       # step wrote the summary).
       - name: Gate summary (job summary, gate-summary.json, the verdict)
