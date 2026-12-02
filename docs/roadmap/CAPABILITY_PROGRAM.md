@@ -16295,3 +16295,32 @@ no level changed.
     (`subsystem_degraded`, `verified-pending: …`); the configure step with
     the key: `ii`, `verified`, the pending manifest gone; the removal
     clean.
+  - Fix round 2 (the re-check of the review; no level change): an
+    adoption never drops the protection of what a name points at — a name
+    still at the pending manifest's place is refused, signed; the staged
+    file and the manifest read only as one regular file with one name; one
+    adoption at a time, the name checked once renamed; a key file whose
+    `PROTECTED_INODES` entry is gone stays refused in the eBPF
+    (`kept_without_entry`, fail closed); a start keeps the union of the
+    flags of one inode's names; the hook's and the configure step's
+    removals of the pending name say a name they cannot take and go on.
+    Lab, as measured (2026-12-02, Ubuntu 24.04 / 6.8.0-151, `.deb`, the
+    branch's eBPF object): release 2 installed and enabled; in a window, a
+    member's hard link from the pending manifest's name to
+    `agent.sig.key` (inode 272642, 2 names), a valid staged pending
+    manifest, `window-pending`: refused (`is still there (inode 272642, 2
+    names)`), signed (`trusted_installer_tree_member_refused`); the
+    member's `rm` of that name `EPERM`. Outside the window, root: the
+    key's read, an append to the key and to `admin.pub`, a read and an
+    unlink through the pending name — each `EPERM`, both files' digests
+    unchanged, the audit chain verified. Then, the name left, `apt-get
+    install` of release 3 with the key: `ii`, both units active, 73 of
+    our LSM programs; the hook and the configure step said the name twice
+    (`could not be removed`), the adoption refused and said once; after
+    the new agent's start (which registers that name last, MUTATE and
+    WRITE), the same five operations each `EPERM`, the key's read
+    included, digests unchanged. Seen in that upgrade, not from this
+    round's code (no mount path changed): the configure step's start
+    could not make the pin lock (its self-bind `EPERM`), signed
+    `pin_lock_missing` (two `integrity_drift` rows); evidence kept for its
+    triage. The removal clean.

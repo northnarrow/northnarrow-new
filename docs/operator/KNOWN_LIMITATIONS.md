@@ -223,7 +223,20 @@ how.
   it, as it can the manifest. An agent or an `nn-admin` of an older
   release cannot take it: the hook then leaves none, and that boot
   refuses the new binaries, as before lot 2.4d. An unpack that fails
-  (`abort-upgrade`) removes it.
+  (`abort-upgrade`) removes it. The agent never replaces a name it finds
+  at the pending manifest's place (the hook removed the earlier one
+  first): a name the hook could not remove — a member's hard link to
+  `admin.pub` or `agent.sig.key`, whose names no window removes — is
+  refused (said by the hook, signed by the agent), so an adoption never
+  drops the protection of what a name points at; such a name stays until
+  one boot with both units masked removes it, and until then no pending
+  manifest is put in place. A key file whose entry is gone anyway stays
+  refused to every process outside the agent's family, window or not
+  (fail closed, `kept_without_entry`); a start that registers one inode
+  under two names keeps the union of their protections (the key's read
+  refusal is never narrowed by a link at another name). The agent reads
+  the staged file and the manifest only when each is one regular file
+  with one name, and one adoption runs at a time.
   *Evidence:* lot 2.4c (its fix round: code reading of the review of #674);
   `another_package_s_scriptlet_in_the_same_transaction_names_no_successor`,
   `a_reused_inode_number_never_takes_a_role`,
@@ -232,7 +245,12 @@ how.
   fix round of lot 2.4d (the review of #677) and its lab round (CAPABILITY_PROGRAM),
   `the_pending_install_manifest_is_protected_like_the_manifest`,
   `the_running_agent_adopts_a_staged_pending_manifest_protected_before_it_has_a_name`,
-  `the_adoption_refuses_what_the_hook_did_not_write`,
+  `the_adoption_refuses_what_the_hook_did_not_write`; its fix round 2,
+  `a_pending_name_linked_to_a_key_file_is_refused_and_the_key_keeps_its_entry`,
+  `the_adoption_reads_only_lone_regular_files`,
+  `the_copy_keeps_its_entry_while_a_name_points_at_it`,
+  `two_names_of_one_inode_keep_the_union_of_their_flags`,
+  `a_key_file_without_its_entry_stays_refused`,
   `the_running_agent_adopts_the_pending_manifest_the_hook_stages`,
   `an_aborted_upgrade_leaves_no_pending_manifest`.
 - **A handle by id on a starting agent's own new BPF objects** (lot 2.4d,
@@ -246,8 +264,10 @@ how.
   not judged, and nothing looks for foreign holders of the agent's ids, so
   it is neither refused nor signed (an entry put into its map of the
   agent's own binaries before that map is frozen stays there). The
-  previous start's pinned objects, and every open of a pin, stay guarded
-  with no gap (measured: lot 2.4d's restart case, 20 of 20). The fix —
+  previous start's pinned objects stay guarded with no gap; at a restart,
+  every open of a pin stays guarded with no gap; at the first start of a
+  boot, an open of this start's pins before the census is the same
+  residual (measured: lot 2.4d's restart case, 20 of 20). The fix —
   register the ids and arm the guard right after the load, check that map
   holds only the census's entries before it is frozen, and look once after
   the census for foreign holders of the agent's ids — is the trust

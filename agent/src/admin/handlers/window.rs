@@ -248,6 +248,11 @@ pub(in crate::admin) fn dispatch_window_pending(
             "member_start_ticks": member.1,
             "dev": a.key.0,
             "ino": a.key.1,
+            // the fix round 2 of #677 (N1): every protection change named —
+            // the copy's entry added (above); an adoption drops none (a
+            // name still at the pending manifest's place is refused)
+            "protected": [[a.key.0, a.key.1]],
+            "dropped": [],
             "sha256": a.sha256,
             "version": a.version,
             "staged_left": a.staged_left,

@@ -866,11 +866,17 @@ unsafe fn protected_verdict(operation: u8, target: *const c_void, hook: u32) -> 
         if successor_refuses(operation, &key, target) {
             return Some((operation, key));
         }
+        // The fix round 2 of #677 (N1): a key file whose entry is gone
+        // stays refused (fail closed) — a missing entry never leaves it
+        // open, to any process outside the family, window or not.
         let flags = match PROTECTED_INODES.get(&key) {
             Some(f) => *f,
-            None => {
-                return None;
-            }
+            None => match northnarrow_common::window_tree::kept_without_entry(INODE_EXT.get(&key).copied()) {
+                Some(f) => f,
+                None => {
+                    return None;
+                }
+            },
         };
         let required = fs_protect_required(operation);
         if flags & required == 0 {
