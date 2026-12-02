@@ -198,6 +198,10 @@ fn unit_in(unit: &str, units: &[&str]) -> bool {
     })
 }
 
+/// The package database's answer for a path: `Some(false)` when it
+/// disowns the file, `None` when there is no database to ask (lot M19).
+pub type PackageDb = Box<dyn Fn(&Path) -> Option<bool> + Send + Sync>;
+
 /// Production guard: PID 1 + the agent + the watchdog (reused
 /// `ExemptPids` slot, re-verified inline by exe) + sshd, both identified
 /// by kernel-resolved `/proc/<pid>/exe`; lot M19: + the system daemons and
@@ -231,7 +235,7 @@ pub struct SystemProtectedProcs {
     /// … owned by this user (root), written by no one else …
     owner: u32,
     /// … and not disowned by the package database (`None`: no database).
-    owned: Box<dyn Fn(&Path) -> Option<bool> + Send + Sync>,
+    owned: PackageDb,
     /// The `(dev, ino)` of the file a `/proc/<pid>/exe` link names, the
     /// kernel's encoding (`mm->exe_file`).
     exe_id: fn(&Path) -> io::Result<(u64, u64)>,
@@ -354,7 +358,7 @@ impl SystemProtectedProcs {
         mut self,
         host_root: impl Into<PathBuf>,
         owner: u32,
-        owned: Box<dyn Fn(&Path) -> Option<bool> + Send + Sync>,
+        owned: PackageDb,
         exe_id: fn(&Path) -> io::Result<(u64, u64)>,
     ) -> Self {
         self.host_root = host_root.into();
@@ -978,7 +982,8 @@ mod tests {
             .unwrap();
         }
         let s = |id: &str| format!("/user.slice/user-1000.slice/session-{id}.scope");
-        let cases: Vec<(u32, u32, u32, &str, String, Option<ProtectedReason>)> = vec![
+        type Case<'a> = (u32, u32, u32, &'a str, String, Option<ProtectedReason>);
+        let cases: Vec<Case> = vec![
             // the listener: the SSH service
             (
                 729,
@@ -1180,11 +1185,7 @@ mod tests {
     const HOST_NS: [u64; 3] = [4026531841, 4026531836, 4026531835];
 
     /// The guard of a fixture host whose binaries are under `host`.
-    fn host_guard(
-        proc_root: &Path,
-        host: &Path,
-        owned: Box<dyn Fn(&Path) -> Option<bool> + Send + Sync>,
-    ) -> SystemProtectedProcs {
+    fn host_guard(proc_root: &Path, host: &Path, owned: PackageDb) -> SystemProtectedProcs {
         use std::os::unix::fs::MetadataExt;
         let owner = fs::metadata(host).unwrap().uid();
         guard(proc_root, 10, ExemptPids::with_agent(10)).with_host(
