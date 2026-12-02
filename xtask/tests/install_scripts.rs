@@ -11676,6 +11676,50 @@ fn the_running_agent_adopts_the_pending_manifest_the_hook_stages() {
     assert!(stop.contains("    pkg_pending_manifest\n"));
 }
 
+/// Named test (lot 2.4d, the fix round 2 of #677, N1): a pending
+/// manifest's name the removal cannot take — another name of a protected
+/// file there, such as a member's hard link to `admin.pub`, whose names no
+/// window removes — is said and never stops the step (the hook, the
+/// configure step's manifest, a rollback, `txn_restore`): the running
+/// agent refuses to adopt over it, and a boot refuses it as a pending
+/// manifest. On main the configure step's `rm -f` stopped the step under
+/// `set -e`.
+#[test]
+fn a_pending_name_the_removal_cannot_take_is_said_and_never_stops_the_step() {
+    let dir = pkg_case("pkg-pending-name-left");
+    let etc = dir.join("etc");
+    fs::create_dir_all(&etc).unwrap();
+    fs::write(etc.join("install-manifest.pending.json"), "a key file's bytes").unwrap();
+    // the removal refused, as the kernel refuses it (nothing removed)
+    let prelude = "set -e\nrm() { return 1; }";
+    let (rc, out, err) = pkg_run(&dir, prelude, "pkg_pending_manifest adopt; echo rc=$?");
+    assert!(rc == 0 && out.contains("rc=0"), "{out}{err}");
+    assert!(
+        err.contains("install-manifest.pending.json could not be removed")
+            && err.contains("one boot with both units masked removes it"),
+        "{out}{err}"
+    );
+    // gone: nothing said
+    fs::remove_file(etc.join("install-manifest.pending.json")).unwrap();
+    let (rc, out, err) = pkg_run(&dir, "set -e", "pkg_pending_manifest adopt; echo rc=$?");
+    assert!(rc == 0 && out.contains("rc=0") && !err.contains("could not be removed"), "{out}{err}");
+    // every site of the removal says it and goes on
+    let install = read("deploy/install.sh");
+    for site in [
+        "    rm -f -- \"$ETC_DIR/install-manifest.pending.json\" || pending_name_left\n",
+        "|| rm -f -- \"$ETC_DIR/install-manifest.pending.json\" || pending_name_left\n",
+        "    rm -f -- \"$(pkg_pending_file)\" || pending_name_left\n",
+        "    rm -f -- \"$out\" \"$out.nn-new\" \"$out.nn-adopt\" || pending_name_left\n",
+    ] {
+        assert_eq!(install.matches(site).count(), 1, "{site}");
+    }
+    let bare = install
+        .lines()
+        .filter(|l| l.contains("rm -f") && l.contains("pending") && !l.contains("pending_name_left"))
+        .collect::<Vec<_>>();
+    assert!(bare.is_empty(), "a removal of the pending name that can stop the step: {bare:?}");
+}
+
 /// Named test (lot 2.4d, the review of #677, F1): an unpack that failed
 /// (postrm `abort-upgrade`) leaves no pending install manifest, nor a
 /// staged one: dpkg put the previous files back, it binds nothing.

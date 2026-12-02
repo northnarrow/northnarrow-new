@@ -851,8 +851,8 @@ EOT
     mv -fT "$manifest.nn-new" "$manifest"
     rm -f "$tmp"
     # lot 2.4d: a package's pending manifest binds to the manifest it
-    # superseded — void now; removed
-    rm -f -- "$ETC_DIR/install-manifest.pending.json"
+    # superseded — void now; removed (N1: a name left is said)
+    rm -f -- "$ETC_DIR/install-manifest.pending.json" || pending_name_left
     echo "install.sh: install manifest written to $manifest (provenance: $PROVENANCE)"
 }
 
@@ -1349,7 +1349,7 @@ txn_restore() {
     local p bad=0
     # lot 2.4d: the files are the previous version's again — a pending
     # manifest of the new ones goes
-    [[ -z ${ETC_DIR:-} ]] || rm -f -- "$ETC_DIR/install-manifest.pending.json"
+    [[ -z ${ETC_DIR:-} ]] || rm -f -- "$ETC_DIR/install-manifest.pending.json" || pending_name_left
     # The new agent, when it started, set chattr +i on $STATE_DIR again (as
     # every agent does at boot); stopped, it leaves the flag, and the
     # control-surface files kept there could not be put back (lab, 21/10: a
@@ -3673,12 +3673,25 @@ pkg_handover_drop_stale() {
 # agent that refuses it, or an nn-admin that cannot ask (an older
 # release), leaves none: that boot refuses the new binaries, as before.
 pkg_pending_file() { echo "$ETC_DIR/install-manifest.pending.json"; }
+# the fix round 2 of #677 (N1): after a removal of the pending manifest's
+# name that failed — another name of a protected file there (a member's
+# hard link to admin.pub, whose names no window removes) — said, never a
+# stop of the step: the running agent refuses to adopt over it, and a boot
+# refuses it as a pending manifest (named, signed). Always 0.
+pending_name_left() {
+    local p
+    p=$(pkg_pending_file)
+    if [[ -e $p || -L $p ]]; then
+        echo "${NN_SELF:-install.sh}: WARNING: $p could not be removed (another name of a protected file?): no pending install manifest can be put in place until it is gone — one boot with both units masked removes it" >&2
+    fi
+    return 0
+}
 pkg_pending_manifest() {   # [adopt]
     local manifest="$ETC_DIR/install-manifest.json" out w k v ver="" files="" n=0 sup prov text sha r
     prov=${NN_PENDING_PROVENANCE:-package}
     [[ $prov =~ ^[a-z-]{1,32}$ ]] || prov=package
     out=$(pkg_pending_file)
-    rm -f -- "$out" "$out.nn-new" "$out.nn-adopt"
+    rm -f -- "$out" "$out.nn-new" "$out.nn-adopt" || pending_name_left
     # the fix round 2 of #677 (N1): a name the removal could not take (a
     # link to a key file, whose names no window removes) is said; the
     # running agent refuses to adopt over it, so no pending manifest is put
@@ -4154,7 +4167,7 @@ pkg_handover_rolled_back() {   # <stage> <reason>
     fi
     rm -f -- "$PKG_HANDOVER_FILE"
     # lot 2.4d: the files are the previous version's again
-    rm -f -- "$(pkg_pending_file)"
+    rm -f -- "$(pkg_pending_file)" || pending_name_left
     { printf 'failed=%s\nrestored=%s\nstage=%s\nat=%s\n' "$new_ver" "$old_ver" "$1" "$(date -u +%FT%TZ)"; } \
         > "$PKG_ROLLED_BACK_FILE" 2>/dev/null && chmod 0600 "$PKG_ROLLED_BACK_FILE"
     echo "install.sh: the package manager records $new_ver, but its files were rolled back to $old_ver (running)." >&2
