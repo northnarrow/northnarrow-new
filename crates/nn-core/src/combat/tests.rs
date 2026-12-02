@@ -981,6 +981,103 @@ fn a_spared_daemon_does_not_use_up_the_episode_s_neutralize() {
     assert_eq!(n, 2, "{r:?}");
 }
 
+// ── Lot M19 (the lab VM gate of #678): an episode with NO offender — a
+//    forced COMBAT, or a trigger whose event named no process — keeps the
+//    full ladder: the INVESTIGATE deadline drives the NEUTRALIZE, which
+//    finds no one to contain, and the host is isolated. The first version
+//    of the spared-daemon rule asked "any offender outside the spared
+//    daemons" — false on an empty set — and such an episode stood at
+//    INVESTIGATE for good (privileged e2e: "ladder never reached ISOLATE") ──
+#[test]
+fn an_episode_with_no_offender_still_escalates_to_isolate() {
+    let win = Duration::from_secs(30);
+    for (what, opened) in [
+        ("debug force-posture", entry(None, None)),
+        (
+            "signed force-posture",
+            CombatEntry::forced(CombatCause::AdminForce {
+                signers: vec!["k".to_string()],
+            }),
+        ),
+        (
+            "a trigger with no process",
+            entry(None, Some(TriggerType::AntiTamperDenial)),
+        ),
+    ] {
+        // a guard that spares the daemons: still nothing to wait on
+        let mut prot = HashMap::new();
+        prot.insert(354, ProtectedReason::Journald);
+        let (l, rec, reasons) = ladder_protected(NeutralizeOutcome::Contained, win, prot);
+        let t0 = Instant::now();
+        l.engage(&opened, t0);
+        assert_eq!(l.current_stage(), Some(CombatStage::Investigate), "{what}");
+        l.tick(t0 + win + Duration::from_secs(1));
+        assert_eq!(
+            l.current_stage(),
+            Some(CombatStage::Isolate),
+            "{what}: {:?}",
+            reasons.lock()
+        );
+        let log = rec.log();
+        assert!(log.iter().any(|e| e == "neutralize:[]"), "{what}: {log:?}");
+        assert!(log.iter().any(|e| e == "isolate"), "{what}: {log:?}");
+    }
+}
+
+// ── Lot M19 (the lab VM gate of #678): in a COMBAT an operator forced, a
+//    system daemon attributed later is spared the kill but escalates, as
+//    any host-critical offender did before the lot — the operator's order
+//    is not held back at INVESTIGATE by the daemon it happened to name ──
+#[test]
+fn a_forced_combat_with_only_a_spared_daemon_still_isolates() {
+    let win = Duration::from_secs(30);
+    let admin = || {
+        CombatEntry::forced(CombatCause::AdminForce {
+            signers: vec!["k".to_string()],
+        })
+    };
+    for (daemon, opened) in [
+        (ProtectedReason::Journald, entry(None, None)),
+        (ProtectedReason::Udevd, entry(None, None)),
+        (ProtectedReason::PackageManager, entry(None, None)),
+        (ProtectedReason::Journald, admin()),
+        (ProtectedReason::PackageManager, admin()),
+    ] {
+        let mut prot = HashMap::new();
+        prot.insert(354, daemon);
+        let (l, rec, reasons) = ladder_protected(NeutralizeOutcome::Contained, win, prot);
+        let t0 = Instant::now();
+        l.engage(&opened, t0); // forced: no offender
+        // a later entry names the daemon
+        l.engage(&entry(Some(354), Some(TriggerType::AntiTamperDenial)), t0);
+        l.tick(t0 + win + Duration::from_secs(1));
+        l.tick(t0 + 2 * win + Duration::from_secs(2));
+        assert_eq!(
+            l.current_stage(),
+            Some(CombatStage::Isolate),
+            "{daemon}: {:?}",
+            reasons.lock()
+        );
+        let log = rec.log();
+        assert!(
+            !log.iter().any(|e| e.starts_with("neutralize")),
+            "{daemon}: the daemon is still never killed: {log:?}"
+        );
+        assert!(log.iter().any(|e| e == "isolate"), "{daemon}: {log:?}");
+    }
+    // the control: the same daemon in an episode a trigger opened stays
+    // at INVESTIGATE (the rule of the lot), never isolated
+    let mut prot = HashMap::new();
+    prot.insert(354, ProtectedReason::Journald);
+    let (l, rec, _) = ladder_protected(NeutralizeOutcome::Contained, win, prot);
+    let t0 = Instant::now();
+    l.engage(&entry(Some(354), Some(TriggerType::AntiTamperDenial)), t0);
+    l.tick(t0 + win + Duration::from_secs(1));
+    l.tick(t0 + 2 * win + Duration::from_secs(2));
+    assert_eq!(l.current_stage(), Some(CombatStage::Investigate));
+    assert!(!rec.log().iter().any(|e| e == "isolate"));
+}
+
 // ── Lot M19 (the one comma rule): a system daemon the host depends on
 //    (journald, udevd, a package manager) is spared the soft egress block and the kill, and NEVER pushes the
 //    ladder to ISOLATE — a dirty boot had the agent net-cut the host's

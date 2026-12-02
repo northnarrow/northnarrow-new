@@ -255,6 +255,21 @@ impl<H: CombatHost> LadderState<H> {
         }
     }
 
+    /// Lot M19 (the lab VM gate of #678): the episode's offenders are all
+    /// daemons a NEUTRALIZE spared — the INVESTIGATE deadline drives no
+    /// NEUTRALIZE for them alone. Never an empty offender set: a forced
+    /// COMBAT, or a trigger whose event named no process, keeps the full
+    /// ladder (a NEUTRALIZE with no one to contain, then ISOLATE). The
+    /// first version asked "any offender outside them", false on an empty
+    /// set, and a forced COMBAT stood at INVESTIGATE for good.
+    fn only_spared_daemons(&self) -> bool {
+        !self.offenders.is_empty()
+            && self
+                .offenders
+                .keys()
+                .all(|p| self.daemons_spared.contains(p))
+    }
+
     /// The INVESTIGATE window that applies to this episode.
     fn investigate_window(&self, cfg: &LadderConfig) -> Duration {
         if self.block_failed {
@@ -926,7 +941,7 @@ impl<H: CombatHost> CombatLadder<H> {
                 && s.stage == CombatStage::Investigate
                 && now.saturating_duration_since(s.stage_since)
                     >= s.investigate_window(&self.inner.cfg)
-                && s.offenders.keys().any(|p| !s.daemons_spared.contains(p))
+                && !s.only_spared_daemons()
             {
                 let reason = if s.block_failed {
                     "INVESTIGATE deadline elapsed (shortened: a soft egress block did not take effect) — proceed to NEUTRALIZE"
@@ -1679,9 +1694,17 @@ impl<H: CombatHost> Inner<H> {
                     // (journald, udevd, a package manager) is no reason to
                     // ISOLATE — the kernel refused what it did, the agent
                     // signed it, and that is the whole response to it.
-                    let escalating = spared.iter().any(|(_, why)| why.escalates());
+                    // Not in a COMBAT an operator forced (the lab VM gate of
+                    // #678): there every spared process escalates, as before
+                    // the lot — the operator's order keeps the full ladder.
+                    let forced = named
+                        .cause
+                        .as_deref()
+                        .is_some_and(CombatCause::operator_forced);
+                    let escalates = |why: &ProtectedReason| forced || why.escalates();
+                    let escalating = spared.iter().any(|(_, why)| escalates(why));
                     for (pid, why) in &spared {
-                        if why.escalates() {
+                        if escalates(why) {
                             warn!(
                                 target: "combat.ladder",
                                 pid,
