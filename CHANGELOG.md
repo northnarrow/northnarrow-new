@@ -406,10 +406,11 @@ operator is in `UPGRADE_NOTES_0.2.md`.
 #### Fixed
 - Lot 2.8c: **a pidfd is no longer refused while a window per process
   tree is open.** On kernels whose pidfds have a file system of their own
-  and type its inodes (AlmaLinux 9's 5.14; upstream 6.15 and later, so
-  Ubuntu 26.04's 7.0), every `pidfd_open` — and every reopen or
-  `open_by_handle_at` of a pidfd — by a process outside the window's tree
-  was refused (`EPERM`) and signed High twice (`NN-L-AT-001` `deny=write`
+  and type its inodes (upstream 6.9 and later, so Debian 13's 6.12 and
+  Ubuntu 26.04's 7.0, and backports such as AlmaLinux 9's 5.14; measured
+  on 5.14 and 7.0, 6.12 by the kernel's source), every `pidfd_open` — and
+  every reopen or `open_by_handle_at` of a pidfd — by a process outside
+  the window's tree was refused (`EPERM`) and signed High twice (`NN-L-AT-001` `deny=write`
   and `NN-L-AT-002`), root or not, whatever the target: systemd, container
   runtimes and language runtimes use pidfds. The window's freeze of the
   system's code took a pidfs inode (a root-owned regular file with mode

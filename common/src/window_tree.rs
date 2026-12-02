@@ -880,14 +880,15 @@ pub const AIO_RING_MAGIC: u64 = 0xa10a_10a1;
 /// secret memory area — mounted by the kernel alone, whose files are
 /// handles to those objects, never the system's code: the freeze (D5)
 /// never judges them. By the super block (the kernel sets its magic), not
-/// by the mode: inside a kernel that types its inodes (upstream 6.15+, and
-/// backports such as AlmaLinux 9's 5.14) a pidfs inode is a root-owned
-/// regular file with mode 0700 (`stat` hides the type), which
-/// [`code_object`] alone calls code, and its dentry is its own parent,
-/// which the walk reads as a disconnected file (fail closed): every pidfd
-/// open (`O_RDWR`) by an outsider was refused while a window was open. A memfd and a SysV segment
-/// (tmpfs, hugetlbfs) are not here: their magic is the one of the file
-/// systems real code lives on ([`pseudo_file`] tells them apart).
+/// by the mode: inside a kernel that types its inodes (upstream 6.9+, so
+/// Debian 13's 6.12 and Ubuntu 26.04's 7.0, and backports such as
+/// AlmaLinux 9's 5.14) a pidfs inode is a root-owned regular file with
+/// mode 0700 (`stat` hides the type), which [`code_object`] alone calls
+/// code, and its dentry is its own parent, which the walk reads as a
+/// disconnected file (fail closed): every pidfd open (`O_RDWR`) by an
+/// outsider was refused while a window was open. A memfd and a SysV
+/// segment (tmpfs, hugetlbfs) are not here: their magic is the one of the
+/// file systems real code lives on ([`pseudo_file`] tells them apart).
 #[inline(always)]
 pub const fn kernel_object_fs(magic: u64) -> bool {
     matches!(

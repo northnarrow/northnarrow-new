@@ -16431,12 +16431,17 @@ no level changed.
   | the BPF guard enforcing (C08, C09, C35–C37, C39, C40, C43) | 8 of 8 refused, signed `deny=bpf_handle`/`deny=bpf_link`; C63/C64 N/A (their setup's read-only handle is refused too) | not run |
   | the whole suite (observe) | 201 OK with C102 re-run, 2 known gaps (C27, C57c), 1 N/A, 1 measured; C64 deviates (the agent's own link ids are not all live links; older than this lot) | 187 OK with C16 and C102 re-run, 2 known gaps, 5 N/A (io_uring off); C64 as on Ubuntu; C114f |
 
-  C114f's refusal on AlmaLinux 9 is open: while a tree window is open,
-  every pidfd an outsider asks for is refused (root or not, any target),
-  each signed High, because the freeze of the system's code against
-  outsiders takes a pidfs inode (root's, 0700) for code and a pidfd is
-  opened read-write; Ubuntu 24.04's 6.8 has no pidfs (kernels from 6.9
-  are expected to behave as el9's backport).
+  C114f's refusal on AlmaLinux 9 was open when this lot merged, and lot
+  2.8c (below) closes it: while a tree window was open, every pidfd an
+  outsider asked for was refused (root or not, any target), each signed
+  High, because the freeze of the system's code against outsiders took a
+  pidfs inode (root's, 0700) for code and a pidfd is opened read-write;
+  Ubuntu 24.04's 6.8 has no pidfs (upstream kernels from 6.9 behave as
+  el9's backport: Ubuntu 26.04's 7.0 measured, Debian 13's 6.12 by the
+  kernel's source). With lot 2.8c the freeze leaves pidfs (and the other
+  file systems of kernel objects) by its super block's magic: C114f–h are
+  let through on AlmaLinux 9 with nothing signed (11 of 11 OK, measured
+  02/12), and C114f on Ubuntu 26.04.
 
   The review of #681 tightened the lot's own checks; the changed cases
   were re-run on Ubuntu 24.04 only (02/12, 45 of 45 OK; AlmaLinux 9 not
@@ -16450,12 +16455,16 @@ no level changed.
   the old check would have counted against the case). C114g (`pidfd_open`
   as uid 65534) and C114h (`clone(2)` with `CLONE_PIDFD`) were let through
   on 6.8 with the window still open when each ended; C114z saw the root
-  exit, the close row and the kernel's record of the root. On a pidfs
-  kernel C114g and C114h are expected to be refused as C114f is (C114h's
-  refusal would fail the fork itself) until the pidfd fix lands.
+  exit, the close row and the kernel's record of the root. On AlmaLinux 9
+  without lot 2.8c, C114g and C114h were refused as C114f was, each with
+  its own `NN-L-AT-001` `deny=write` and `NN-L-AT-002` (C114h's refusal
+  fails the fork itself; measured in lot 2.8c's round, 02/12); with it,
+  both are let through.
 - **Lot 2.8c — a pidfd refused in a window per process tree (stage S2,
   lane K; no level change).** On a kernel whose pidfds have a file system
-  of their own and type its inodes, every `pidfd_open` (and a pidfd's
+  of their own and type its inodes (upstream 6.9 and later, so Debian
+  13's 6.12 and Ubuntu 26.04's 7.0, and AlmaLinux 9's 5.14 backport; not
+  Ubuntu 24.04's 6.8), every `pidfd_open` (and a pidfd's
   `open_by_handle_at`) by a process outside an open window's tree was
   refused and signed High twice (`NN-L-AT-001` `deny=write`,
   `NN-L-AT-002`): the window's freeze of the system's code (D5) took a

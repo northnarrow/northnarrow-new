@@ -1614,6 +1614,24 @@ fn a_kernel_object_fs_is_never_frozen_and_every_code_class_asks_it_first() {
         )
         .unwrap_or_else(|e| panic!("{f}: {e}"));
     }
+    // the review of #682 (F1): the early return is only as closed as its
+    // inputs. A name about to be made (a negative dentry: `inode_create`,
+    // `mknod`, `symlink`, `link`, a rename's target) has no inode, and a
+    // super block that cannot be read has no magic: both read 0, which is
+    // judged (`kernel_object_fs(0)` is false), never a kernel object's
+    // magic that would let a frozen name or new code through unsigned
+    in_order(
+        body(&w, "nn_tree_frozen"),
+        &[
+            "let (mode0, uid0, magic0) = match inode0 {",
+            "Some(i) => inode_class(i),",
+            "None => (0, 0, 0),",
+            "};",
+            "magic0 == BINFMTFS_MAGIC",
+            "if kernel_object_fs(magic0) {",
+        ],
+    )
+    .unwrap_or_else(|e| panic!("nn_tree_frozen: the negative dentry's class: {e}"));
     in_order(
         body(&w, "nn_tree_handle_open"),
         &[
@@ -1631,20 +1649,20 @@ fn a_kernel_object_fs_is_never_frozen_and_every_code_class_asks_it_first() {
             "INODE_I_SB_OFFSET",
             "SUPER_BLOCK_S_MAGIC_OFFSET",
             "unwrap_or(0)",
+            "None => 0,",
         ],
     )
-    .unwrap();
+    .unwrap_or_else(|e| panic!("sb_magic: an unread magic is 0: {e}"));
     assert!(body(&w, "inode_class").contains("sb_magic(inode)"));
     // the structural rule, over the whole eBPF crate: a function that
     // classes an object as code (`code_object(`) has asked for its file
-    // system before
+    // system before (every `.rs` file below `agent-ebpf/src`, its
+    // subdirectories included)
     let mut judges = 0;
-    let src = repo_root().join("agent-ebpf/src");
-    for entry in fs::read_dir(&src).expect("agent-ebpf/src") {
-        let path = entry.expect("an entry").path();
-        if path.extension().is_none_or(|e| e != "rs") {
-            continue;
-        }
+    let mut files = Vec::new();
+    support::rs_files(&repo_root().join("agent-ebpf/src"), &mut files);
+    assert!(!files.is_empty(), "agent-ebpf/src has Rust files");
+    for path in files {
         let c = strip_comments(&fs::read_to_string(&path).expect("readable"));
         for (at, _) in c.match_indices("fn ") {
             let rest = &c[at + 3..];

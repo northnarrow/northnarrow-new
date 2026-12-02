@@ -211,8 +211,10 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
   ring, a secret memory area — told by their file system's magic, which
   the kernel sets, not by their mode (inside the kernel a pidfd's inode
   is a root-owned 0700 regular file). So `pidfd_open`, a pidfd's reopen
-  and an `open_by_handle_at` of a pidfd's or a namespace's handle work for
-  every process while a window is open. A mount is judged only in PID 1's
+  and an `open_by_handle_at` of a pidfd's or a namespace's handle are no
+  longer refused by the freeze while a window is open: each gets what it
+  gets outside any window (the kernel's own answer, such as AlmaLinux 9's
+  `EPERM` for a pidfd's read-write reopen). A mount is judged only in PID 1's
   mount namespace, where the window's processes run (and a mount whose
   propagation reaches it): systemd's sandboxes for its units
   (`ProtectSystem=`, `ProtectKernelModules=`, `PrivateTmp=`) and
