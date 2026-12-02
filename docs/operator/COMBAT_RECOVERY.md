@@ -501,8 +501,8 @@ success. Not read back yet: the nft ruleset once applied in an episode
 
 The one comma rule: the product must never break the host it protects. A
 dirty boot once had the agent cut the network of the host's own journal
-daemon. Besides PID 1, the agent, its watchdog and the SSH service, these
-processes are never killed, soft-egress-blocked, throttled or quarantined
+daemon. Besides PID 1, the agent, its watchdog and the SSH service's
+listener, these processes are never killed, soft-egress-blocked, throttled or quarantined
 by any response — a rule's verdict or the COMBAT ladder:
 
 | Process | Recognised by (`/proc/<pid>/exe` — the host's own file at that path, its `(dev, ino)`: root's, written by no one else, not disowned by the package database — real uid 0, unit of the system manager) |
@@ -510,7 +510,21 @@ by any response — a rule's verdict or the COMBAT ladder:
 | `systemd-journald` | `/usr/lib/systemd/systemd-journald`, `/lib/systemd/systemd-journald`; `systemd-journald.service`, `systemd-journald@<namespace>.service` |
 | `systemd-udevd` | `/usr/lib/systemd/systemd-udevd`, `/lib/systemd/systemd-udevd`, `/usr/bin/udevadm`, `/bin/udevadm`, `/usr/sbin/udevadm`, `/sbin/udevadm`; `systemd-udevd.service` (and the subtree it delegates) |
 | a package manager while it runs | `/usr/bin/dpkg`, `/usr/bin/apt`, `/usr/bin/apt-get`, `/usr/bin/aptitude`, `/usr/bin/rpm`, `/usr/bin/dnf5`, `/usr/bin/zypper`, `/usr/bin/pacman`, `/sbin/apk`; any unit (an administrator's session runs it), in PID 1's mount, PID and cgroup namespaces — never a container's |
-| an administrator's SSH session | `/usr/sbin/sshd`, `/usr/libexec/openssh/sshd`, `/usr/lib/openssh/sshd-session`, `/usr/libexec/openssh/sshd-session`, `/usr/libexec/ssh/sshd-session`, `/usr/lib/ssh/sshd-session`; logind's record of an `sshd` session (`/run/systemd/sessions/<id>`) names its leader — run as root in the session's scope — and the leader's own child, run as the session's user (no `(dev, ino)`: logind's record is the anchor) |
+| the SSH service's listener (never a session) | `/usr/sbin/sshd`, `/usr/libexec/openssh/sshd`; in PID 1's mount, PID and cgroup namespaces, the **MainPID** systemd records for `ssh.service` or `sshd.service` (on a host without systemd: the daemon init adopted, parent PID 1) |
+
+- **An SSH session is not spared.** Only the listener — the daemon that
+  keeps the host reachable — is. A connection's `sshd` or `sshd-session`
+  processes (before authentication in the unit, after it in the session's
+  scope, a socket-activated `sshd@…` instance), the session's shell, what
+  it runs and its tunnels (`ssh -N -D/-L/-R`) get the full ladder: the agent
+  cannot tell an administrator's session from an intruder's with a stolen
+  key, and logind's record of a session is a file root can write. If the
+  ladder kills or contains the session you are logged in with, **the way
+  back in is the console and break-glass**: log in on the host's console
+  (the hypervisor's or the BMC's for a remote machine) and release COMBAT
+  with the offline admin key (§3; with no admin socket, §1.2). A new SSH
+  connection reaches the listener too, unless ISOLATE cut the host off
+  outside the management carve-out (§2).
 
 - **The response stays at the deny and its record.** What such a process
   attempts against the agent is still refused by the kernel's hooks and
@@ -522,18 +536,22 @@ by any response — a rule's verdict or the COMBAT ladder:
   are all system daemons kills nothing; one beside other offenders kills
   those and stops there.
 - **They do not use up the episode.** A NEUTRALIZE that spared only them
-  goes back to INVESTIGATE: the next process attributed to the episode gets
-  the full ladder (an episode opened as `dpkg` still kills the ordinary
-  process that acts next).
+  goes back to INVESTIGATE, signed (a `combat_stage` row NEUTRALIZE →
+  INVESTIGATE): the next process attributed to the episode gets the full
+  ladder (an episode opened as `dpkg` still kills the ordinary process that
+  acts next). Their own outbound connects and spawns drive no jump-ahead:
+  a spared daemon gets INVESTIGATE at most.
 - **Only the process itself — and the code it runs in-process.** A
   maintainer script, a udev `RUN+=` program or anything else below them
-  is judged as before. Code loaded into the spared process is spared with
+  is judged as before: attributed to the episode, soft-blocked during
+  INVESTIGATE and killed by the NEUTRALIZE at the window's end if it still
+  runs — never at once on its lineage alone. Code loaded into the spared process is spared with
   it: an RPM `<lua>` scriptlet runs inside `rpm` (and inside `dnf5`
   through librpm), `dnf5` loads its plugins into itself, and root can
   preload a library into any of them. What that code attempts against the
   agent is still refused by the kernel and signed; it is not killed.
-- A copy of the binary run from a shell or shown at the path (a bind
-  mount), as another user, in a container (its own mount namespace, its
+- A copy of the binary run from a shell or shown at the path by a bind
+  mount in a mount namespace of its own, as another user, in a container (its own mount namespace, its
   own files), or another binary in their unit is not spared. Python front
   ends (`dnf`, `yum`, `unattended-upgrade`) run the interpreter's binary
   and are not recognised by it; the `dpkg` that `apt` and
@@ -541,12 +559,15 @@ by any response — a rule's verdict or the COMBAT ladder:
   in-process through librpm's Python bindings and starts no `/usr/bin/rpm`:
   an ordinary `dnf upgrade` is not spared there. A package manager run
   from a service with its own mount namespace (`PrivateTmp=`, …) is not
-  the host's either.
+  the host's either. A bind or a replacement by root in the host's own
+  mount namespace *is* the host's file at that path (root's power, see
+  KNOWN_LIMITATIONS).
 - Without `CAP_SYS_PTRACE` the kernel refuses the `exe` link and the
   image's `(dev, ino)` with it: no system daemon is spared then on its unit
-  alone (an SSH session still is, on logind's record).
-- On a host without systemd the executable and uid 0 decide, as for the
-  SSH service.
+  alone. The SSH listener still is, as uid 0 and the MainPID of its unit.
+- On a host without systemd the host's image and uid 0 decide (and the
+  host's namespaces for a package manager); the SSH listener must also be
+  the daemon init adopted.
 
 ---
 

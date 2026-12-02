@@ -11519,8 +11519,13 @@ fn a_fresh_install_never_ends_without_an_admin_pub() {
     // the review of #678 (P3-1): a torn key line (nn-admin init stopped
     // after the write) or an admin.pub of comments only opens no socket:
     // refused, never "ends with an admin key"
-    let (ok, err, _, _) = bootstrap_admin_pub("admin-pub-torn", None, &[], false, Some("abcd"));
+    let (ok, err, admin_pub, _) =
+        bootstrap_admin_pub("admin-pub-torn", None, &[], false, Some("abcd"));
     assert!(!ok && err.contains("REFUSED"), "{err}");
+    // the re-check of #678 (P3): the admin.pub the refused run made is gone
+    // — a re-run found it "already present" and went on with a key line
+    // whose roles were never written
+    assert_eq!(admin_pub, None, "{err}");
     let (ok, err, _, _) =
         bootstrap_admin_pub("admin-pub-comments", Some("# no key\n\n"), &[], false, None);
     assert!(!ok && err.contains("REFUSED"), "{err}");

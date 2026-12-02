@@ -22,8 +22,7 @@
 //! - **The system daemons** (lot M19) — `systemd-journald`,
 //!   `systemd-udevd` and a package manager while it runs. A dirty boot
 //!   once had the agent net-cut the host's journald: the product must never
-//!   break the host it protects. These are spared too, with an
-//!   administrator's SSH session (its `sshd` processes), and unlike the
+//!   break the host it protects. These are spared too, and unlike the
 //!   others they never push the ladder to ISOLATE
 //!   ([`ProtectedReason::escalates`]): the kernel already refused what they
 //!   did and the agent signed it; the response stays there.
@@ -57,8 +56,10 @@ pub enum ProtectedReason {
     AgentSelf,
     /// The verified watchdog supervising the agent.
     Watchdog,
-    /// The SSH service (`sshd`) — killing/cutting it can lock the operator
-    /// out of a host that just escalated.
+    /// The SSH service's listener (`sshd`, the MainPID of the SSH unit) —
+    /// killing/cutting it can lock the operator out of a host that just
+    /// escalated. Lot M19: never a session's processes, which get the
+    /// ladder like any other.
     SshService,
     /// Lot M19: the host's journal (`systemd-journald`, its units) — every
     /// service's log, the agent's own included, goes through it.
@@ -70,11 +71,6 @@ pub enum ProtectedReason {
     /// `apt-get`, …, as root) — killed mid-transaction it leaves the host
     /// half-upgraded.
     PackageManager,
-    /// Lot M19: an administrator's SSH session — the `sshd` processes that
-    /// carry a logged-in session (logind's leader of an `sshd` session and
-    /// its privilege-separated child): killed or net-cut, the operator
-    /// loses the host mid-incident.
-    AdminSsh,
 }
 
 impl ProtectedReason {
@@ -87,7 +83,6 @@ impl ProtectedReason {
             ProtectedReason::Journald => "system-daemon(systemd-journald)",
             ProtectedReason::Udevd => "system-daemon(systemd-udevd)",
             ProtectedReason::PackageManager => "system-daemon(package-manager)",
-            ProtectedReason::AdminSsh => "admin-ssh-session(sshd)",
         }
     }
 
@@ -96,9 +91,7 @@ impl ProtectedReason {
     /// locked COMBAT goes on to ISOLATE. The agent's stack, init and the
     /// SSH service do: a threat hiding as one of them is uncontainable
     /// below the host. The system daemons the host's own logging, devices
-    /// and maintenance hang on do not, nor an administrator's SSH session
-    /// (an operator's port forward is no reason to cut the host off): what
-    /// they did was already refused by the kernel's deny and signed, and a
+    /// and maintenance hang on do not: what they did was already refused by the kernel's deny and signed, and a
     /// false positive on them must not cut the host off its network — the
     /// response to them stays at the deny and its record.
     pub fn escalates(&self) -> bool {
@@ -109,8 +102,7 @@ impl ProtectedReason {
             | ProtectedReason::SshService => true,
             ProtectedReason::Journald
             | ProtectedReason::Udevd
-            | ProtectedReason::PackageManager
-            | ProtectedReason::AdminSsh => false,
+            | ProtectedReason::PackageManager => false,
         }
     }
 }

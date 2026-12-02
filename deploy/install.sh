@@ -4678,6 +4678,12 @@ bootstrap_admin_pub() {
         || ! grep -Eq '^[[:space:]]*[0-9a-fA-F]{64}([[:space:]]+[a-z,-]+)?[[:space:]]*$' "$ETC_DIR/admin.pub" \
         || { [[ $made == 1 ]] && ! tail -n 1 "$ETC_DIR/admin.pub" \
                 | grep -Eq '^[0-9a-fA-F]{64} unlock,audit-read,telemetry-read,trusted-installer,config-manage$'; }; then
+        # the re-check of #678 (P3): the admin.pub this run made goes — a
+        # re-run found it "already present" and went on with a key whose
+        # roles were never written (no trusted-installer)
+        if [[ $made == 1 ]]; then
+            rm -f -- "$ETC_DIR/admin.pub"
+        fi
         echo "install.sh: REFUSED — $ETC_DIR/admin.pub is missing, empty or holds no valid key: the agent would run with no admin" >&2
         echo "install.sh:   socket (no unlock, no upgrade, no removal). The install stops here. Create one, then run" >&2
         echo "install.sh:   install.sh again: nn-admin init --priv-out <offline-path> --pub-append $ETC_DIR/admin.pub" >&2

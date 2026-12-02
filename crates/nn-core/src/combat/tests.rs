@@ -942,8 +942,7 @@ fn neutralize_all_offenders_protected_isolates_without_killing() {
 }
 
 // ── Lot M19 (the review of #678, P1-1): an episode opened by a process
-//    that is spared without escalating (a package manager, journald, an
-//    administrator's SSH session) keeps its NEUTRALIZE for the next
+//    that is spared without escalating (a package manager, journald) keeps its NEUTRALIZE for the next
 //    offender — on the first version, opening the episode as `dpkg` left a
 //    later ordinary offender with a soft block only, never killed and the
 //    host never isolated ──
@@ -983,8 +982,7 @@ fn a_spared_daemon_does_not_use_up_the_episode_s_neutralize() {
 }
 
 // ── Lot M19 (the one comma rule): a system daemon the host depends on
-//    (journald, udevd, a package manager) or an administrator's SSH session
-//    is spared the soft egress block and the kill, and NEVER pushes the
+//    (journald, udevd, a package manager) is spared the soft egress block and the kill, and NEVER pushes the
 //    ladder to ISOLATE — a dirty boot had the agent net-cut the host's
 //    journald ──
 #[test]
@@ -994,7 +992,6 @@ fn a_system_daemon_offender_is_never_contained_and_never_isolates() {
         ProtectedReason::Journald,
         ProtectedReason::Udevd,
         ProtectedReason::PackageManager,
-        ProtectedReason::AdminSsh,
     ] {
         // the daemon alone: no soft block, no kill, no ISOLATE
         let mut prot = HashMap::new();
@@ -2149,4 +2146,134 @@ fn no_combat_outcome_is_a_success_with_a_held_action() {
         offenders: vec![row(1, Containment::Contained)],
     };
     assert!(super::neutralize_outcome(None, &ok, &[]).success());
+}
+
+// ── Lot M19 (the re-check of #678, NEW-1): a spared daemon's outbound
+//    connects drove the exfil jump-ahead — 50 connects by a wrongly
+//    attributed `apt` after the fallback gave 51 NEUTRALIZE transitions,
+//    each signed with its outcome. Its connects now drive none: the episode
+//    stays at INVESTIGATE, and the way back from its NEUTRALIZE is signed ──
+#[test]
+fn a_spared_daemon_s_connects_drive_no_neutralize() {
+    for daemon in [
+        ProtectedReason::Journald,
+        ProtectedReason::Udevd,
+        ProtectedReason::PackageManager,
+    ] {
+        let win = Duration::from_secs(30);
+        let mut prot = HashMap::new();
+        prot.insert(354, daemon);
+        let (l, rec, reasons) = ladder_protected(NeutralizeOutcome::Contained, win, prot);
+        let t0 = Instant::now();
+        l.engage(&entry(Some(354), Some(TriggerType::AntiTamperDenial)), t0);
+        l.tick(t0 + win + Duration::from_secs(1));
+        let rows = |to: &str| reasons.lock().iter().filter(|(t, _)| t == to).count();
+        // the one NEUTRALIZE that found the daemon, and the signed way back
+        assert_eq!(rows("NEUTRALIZE"), 1, "{daemon}: {:?}", reasons.lock());
+        let back = reasons.lock().last().cloned();
+        assert!(
+            back.as_ref().is_some_and(|(to, r)| to == "INVESTIGATE"
+                && r.contains("back to INVESTIGATE")
+                && r.contains(daemon.as_str())),
+            "{daemon}: the return to INVESTIGATE is signed: {back:?}"
+        );
+        for i in 0..50u64 {
+            l.observe(
+                &tcp_connect(354, [203, 0, 113, 9]),
+                t0 + win + Duration::from_secs(2 + i),
+            );
+        }
+        assert_eq!(
+            rows("NEUTRALIZE"),
+            1,
+            "{daemon}: its connects drive no NEUTRALIZE: {:?}",
+            reasons.lock()
+        );
+        assert_eq!(rows("INVESTIGATE"), 2, "{daemon}: {:?}", reasons.lock());
+        assert_eq!(l.current_stage(), Some(CombatStage::Investigate));
+        let log = rec.log();
+        assert!(
+            !log.iter()
+                .any(|e| e.starts_with("neutralize") || e == "isolate"),
+            "{daemon}: {log:?}"
+        );
+        // an ordinary offender's connect still jumps ahead
+        l.engage(&entry(Some(5000), None), t0 + win + Duration::from_secs(60));
+        l.observe(
+            &tcp_connect(5000, [203, 0, 113, 9]),
+            t0 + win + Duration::from_secs(61),
+        );
+        assert_eq!(rows("NEUTRALIZE"), 2, "{daemon}: {:?}", reasons.lock());
+        assert!(
+            rec.log().iter().any(|e| e == "neutralize:[5000]"),
+            "{daemon}"
+        );
+    }
+}
+
+// ── Lot M19 (the re-check of #678, P3): a spared daemon's child (a
+//    maintainer script, a udev `RUN+=` program) is attributed and judged —
+//    soft-blocked at INVESTIGATE, killed only by the tick's NEUTRALIZE —
+//    with no jump-ahead on its lineage alone ──
+#[test]
+fn a_spared_daemon_s_child_gets_no_jump_ahead() {
+    let win = Duration::from_secs(30);
+    let mut prot = HashMap::new();
+    prot.insert(354, ProtectedReason::PackageManager);
+    let (l, rec, reasons) = ladder_protected(NeutralizeOutcome::Contained, win, prot);
+    let t0 = Instant::now();
+    l.engage(&entry(Some(354), Some(TriggerType::AntiTamperDenial)), t0);
+    l.tick(t0 + win + Duration::from_secs(1));
+    let neutralizes = || {
+        let r = reasons.lock().clone();
+        (r.iter().filter(|(to, _)| to == "NEUTRALIZE").count(), r)
+    };
+    l.observe(&spawn(355, 354), t0 + win + Duration::from_secs(2));
+    let (n, r) = neutralizes();
+    assert_eq!(n, 1, "{r:?}");
+    assert_eq!(l.current_stage(), Some(CombatStage::Investigate));
+    assert_eq!(l.offenders(), vec![354, 355]);
+    let log = rec.log();
+    assert!(log.iter().any(|e| e == "soft_block:355"), "{log:?}");
+    assert!(!log.iter().any(|e| e.starts_with("neutralize")), "{log:?}");
+    // judged at the deadline like any offender
+    l.tick(t0 + 2 * win + Duration::from_secs(3));
+    let log = rec.log();
+    assert!(log.iter().any(|e| e == "neutralize:[355]"), "{log:?}");
+}
+
+// ── Lot M19 (the re-check of #678, P3): the PID of a spared daemon taken
+//    by another process — attributed afresh, it is no longer spared from
+//    the tick (the set was keyed by PID alone) ──
+#[test]
+fn a_spared_daemon_s_pid_taken_by_another_process_drives_the_tick() {
+    let win = Duration::from_secs(30);
+    let mut prot = HashMap::new();
+    prot.insert(354, ProtectedReason::PackageManager);
+    let (l, _, reasons) = ladder_protected(NeutralizeOutcome::Contained, win, prot);
+    let t0 = Instant::now();
+    l.engage(&entry(Some(354), Some(TriggerType::AntiTamperDenial)), t0);
+    l.tick(t0 + win + Duration::from_secs(1));
+    let neutralizes = || {
+        let r = reasons.lock().clone();
+        (r.iter().filter(|(to, _)| to == "NEUTRALIZE").count(), r)
+    };
+    l.tick(t0 + 2 * win + Duration::from_secs(2));
+    assert_eq!(neutralizes().0, 1, "{:?}", neutralizes().1);
+    // the daemon exited; its PID names another process (another start)
+    let t1 = t0 + 2 * win + Duration::from_secs(3);
+    l.engage(
+        &CombatEntry {
+            cause: CombatCause::DebugForce,
+            offender: Some(EntryProcess {
+                pid: 354,
+                start_ns: 99,
+                seen_ns: 0,
+            }),
+        },
+        t1,
+    );
+    l.tick(t1 + win + Duration::from_secs(1));
+    let (n, r) = neutralizes();
+    assert_eq!(n, 2, "{r:?}");
 }

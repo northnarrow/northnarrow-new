@@ -761,8 +761,9 @@ fn the_never_contained_system_daemons_are_the_documented_ones() {
             &rest[..rest.find(',').unwrap_or(rest.len())]
         );
     }
-    // lot M19: an administrator's SSH session, its binaries
-    for constant in ["pub const SSHD_EXES", "pub const SSHD_SESSION_EXES"] {
+    // lot M19 (the re-check of #678): the SSH listener — its binaries and
+    // the units whose MainPID it is; a session is never spared
+    for constant in ["pub const SSHD_EXES", "pub const SSH_UNITS"] {
         let at = src.find(constant).expect(constant);
         names.extend(quoted(&src[at..at + src[at..].find("];").expect("end")]));
     }

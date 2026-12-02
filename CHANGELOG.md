@@ -74,22 +74,34 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   one else, not disowned by the package database) — and a package manager,
   which has no unit, only in PID 1's mount, PID and cgroup namespaces: a
   container's root running its own `/usr/bin/apt`, a copy shown at the path
-  or a binary another user may write is not. A NEUTRALIZE that spared only
+  in a mount namespace of its own or a binary another user may write is
+  not. A NEUTRALIZE that spared only
   such processes no longer uses up the episode: it goes back to INVESTIGATE
   and the next offender gets the full ladder (test
   `a_spared_daemon_does_not_use_up_the_episode_s_neutralize`). Without
   `CAP_SYS_PTRACE` (no readable image) none is spared on its unit alone.
-- Lot M19: **an administrator's SSH session is never killed or contained.**
-  The guard spared the SSH service's listener only; the session an
-  administrator is logged in with runs in its logind scope (the
-  connection's privileged `sshd` and its unprivileged child, `sshd-session`
-  on OpenSSH 9.8+, as on Debian 13). They are spared, never pushing the
-  ladder to ISOLATE, on anchors only root can set: logind's record of an
-  `sshd` session names its leader, an sshd binary run as root in that
-  scope, and the child is the leader's own, run as the session's user. A
-  root `sshd` started by hand in a session, the shell and what it runs are
-  judged as before (test
-  `an_administrator_s_ssh_session_is_never_contained_or_killed`).
+- Lot M19: **only the SSH service's listener is spared, never a session.**
+  The listener — the daemon that keeps the host reachable — is now
+  identified by the host's own sshd image (its `(dev, ino)`), the host's
+  namespaces and the MainPID systemd records for `ssh.service` or
+  `sshd.service` (on a host without systemd: the daemon init adopted), never
+  by its path or `comm` alone. Any other root sshd in the unit (a
+  connection before authentication) and a socket-activated `sshd@…`
+  instance (one connection) are no longer spared. A session's processes —
+  its `sshd`/`sshd-session`, its shell, what it runs, its `ssh -N` tunnels
+  — get the full ladder, an administrator's included: a session cannot be
+  told from an intruder's. The way back in for an operator whose session
+  is contained is the console and break-glass (`COMBAT_RECOVERY.md`
+  §3.6). Tests `the_ssh_listener_is_the_main_pid_of_the_ssh_unit`,
+  `an_ssh_session_s_shell_is_not_spared`,
+  `an_ssh_tunnel_child_is_not_spared`, `a_copied_sshd_binary_is_not_spared`.
+- Lot M19: a system daemon the ladder spared no longer drives a NEUTRALIZE
+  on each of its outbound connects (50 connects by a spared `apt` gave 51
+  signed NEUTRALIZE rows): its connects and spawns drive no jump-ahead, and
+  the way back to INVESTIGATE is signed (tests
+  `a_spared_daemon_s_connects_drive_no_neutralize`,
+  `a_spared_daemon_s_child_gets_no_jump_ahead`,
+  `a_spared_daemon_s_pid_taken_by_another_process_drives_the_tick`).
 - Lot 2.4c: a package upgrade (`apt`, `dnf`, `rpm -U`, `dpkg -i`) hands the
   running agent's BPF-LSM set over to the package's agent when the running
   agent knows the handover: the agent runs on through the unpack, the

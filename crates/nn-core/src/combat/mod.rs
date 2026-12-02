@@ -220,12 +220,14 @@ struct LadderState<H: CombatHost> {
     /// that one attempt's outcome).
     neutralize_attempted: bool,
     /// Lot M19 (the review of #678, P1-1): the offenders a NEUTRALIZE
-    /// spared as processes that never escalate (the system daemons, an
-    /// administrator's SSH session). Sparing only them does not use up the
-    /// episode's NEUTRALIZE: the episode goes back to INVESTIGATE, and the
-    /// tick drives a NEUTRALIZE again only for an offender outside them —
-    /// opened as `dpkg`, an episode still kills the ordinary process that
-    /// acts next.
+    /// spared as processes that never escalate (the system daemons).
+    /// Sparing only them does not use up the episode's NEUTRALIZE: the
+    /// episode goes back to INVESTIGATE, and the tick drives a NEUTRALIZE
+    /// again only for an offender outside them — opened as `dpkg`, an
+    /// episode still kills the ordinary process that acts next. Their own
+    /// connects and spawns drive no jump-ahead either (the re-check of
+    /// #678, NEW-1): a spared daemon gets INVESTIGATE at most. A PID
+    /// attributed afresh (another process) leaves the set.
     daemons_spared: BTreeSet<u32>,
     /// External audit POS-001: why the ladder wanted to isolate when the
     /// isolation gate was closed. The tick retries once the gate opens
@@ -698,6 +700,9 @@ impl<H: CombatHost> CombatLadder<H> {
         }
         let target = self.capture(pid, start_ns, seen_ns, via);
         s.offenders.insert(pid, target.clone());
+        // lot M19 (the re-check of #678, P3): the PID names another process
+        // now — not the daemon a NEUTRALIZE spared
+        s.daemons_spared.remove(&pid);
         Ok(Some(target))
     }
 
@@ -830,6 +835,9 @@ impl<H: CombatHost> CombatLadder<H> {
             } else {
                 // Lateral spread: an offender spawned a child → attribute it.
                 let mut spread_child: Option<Attributed<H>> = None;
+                // lot M19 (the re-check of #678, P3): a spared daemon's
+                // child is attributed and judged, with no jump-ahead
+                let mut spread_jumps = false;
                 let mut capped = false;
                 if let Event::ProcessSpawn {
                     pid,
@@ -848,14 +856,19 @@ impl<H: CombatHost> CombatLadder<H> {
                     if from_offender {
                         let via = Via::Spread { parent: *ppid };
                         match self.attribute(&mut s, *pid, *start_ns, *timestamp_ns, via) {
-                            Ok(Some(target)) => spread_child = Some(target),
+                            Ok(Some(target)) => {
+                                spread_jumps = !s.daemons_spared.contains(ppid);
+                                spread_child = Some(target);
+                            }
                             Ok(None) | Err(false) => {}
                             Err(true) => capped = true,
                         }
                     }
                 }
                 // Active exfil: an offender opened an outbound connection
-                // to a non-loopback destination.
+                // to a non-loopback destination. Lot M19 (the re-check of
+                // #678, NEW-1): not a daemon a NEUTRALIZE spared — its
+                // connects drove a NEUTRALIZE each, signed, all episode.
                 let exfil = match event {
                     Event::TcpConnect {
                         pid,
@@ -866,13 +879,14 @@ impl<H: CombatHost> CombatLadder<H> {
                         s.offenders
                             .get(pid)
                             .is_some_and(|r| self.inner.actuator.same_process(&r.proc, 0))
+                            && !s.daemons_spared.contains(pid)
                             && !is_loopback(*family, dst_addr)
                     }
                     _ => false,
                 };
                 if capped {
                     self.capped_step(&mut s, now)
-                } else if s.stage == CombatStage::Investigate && (spread_child.is_some() || exfil) {
+                } else if s.stage == CombatStage::Investigate && (spread_jumps || exfil) {
                     let reason = if exfil {
                         "jump-ahead: offender active exfiltration during INVESTIGATE"
                     } else {
@@ -883,7 +897,8 @@ impl<H: CombatHost> CombatLadder<H> {
                     self.queue_drive(&mut s, CombatStage::Neutralize, now, reason)
                 } else {
                     // Spread after INVESTIGATE (already neutralizing /
-                    // isolated): soft-egress the newly-attributed child.
+                    // isolated), or a spared daemon's child during it:
+                    // soft-egress the newly-attributed child.
                     spread_child.map(|target| Job::SoftBlock {
                         episode: s.episode,
                         target,
@@ -1717,7 +1732,7 @@ impl<H: CombatHost> Inner<H> {
                             fmt_protected(&spared)
                         )
                     };
-                    self.record(named.transition(
+                    self.record(named.clone().transition(
                         Some(from),
                         CombatStage::Neutralize,
                         neutralize_reason,
@@ -1742,13 +1757,32 @@ impl<H: CombatHost> Inner<H> {
                         ));
                         // the review of #678 (P1-1): not the episode's
                         // NEUTRALIZE — the next offender gets the ladder
-                        let mut s = self.state.lock();
-                        if s.engaged && s.neutralize_attempted && s.stage == CombatStage::Neutralize
-                        {
-                            s.neutralize_attempted = false;
-                            s.stage = from;
-                            s.stage_since = now;
-                            s.daemons_spared.extend(spared.iter().map(|(pid, _)| *pid));
+                        let back = {
+                            let mut s = self.state.lock();
+                            let back = s.engaged
+                                && s.neutralize_attempted
+                                && s.stage == CombatStage::Neutralize;
+                            if back {
+                                s.neutralize_attempted = false;
+                                s.stage = from;
+                                s.stage_since = now;
+                                s.daemons_spared.extend(spared.iter().map(|(pid, _)| *pid));
+                            }
+                            back
+                        };
+                        // the re-check of #678 (NEW-1): the way back signed,
+                        // as every stage — the chain showed NEUTRALIZE
+                        if back {
+                            self.record(named.transition(
+                                Some(CombatStage::Neutralize),
+                                from,
+                                format!(
+                                    "every offender a spared system daemon ({}): nothing \
+                                     killed, not the episode's NEUTRALIZE — back to {from} for \
+                                     any other offender",
+                                    fmt_protected(&spared)
+                                ),
+                            ));
                         }
                         return;
                     }

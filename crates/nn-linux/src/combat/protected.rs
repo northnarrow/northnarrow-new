@@ -1,6 +1,7 @@
 //! The production host-critical process guard of the COMBAT ladder,
 //! [`SystemProtectedProcs`]: which processes are PID 1, the agent, its
-//! watchdog and the SSH service, read from the live `/proc`.
+//! watchdog, the SSH service's listener and the system daemons, read from
+//! the live `/proc`.
 //!
 //! R08c (lab PR 252): why the ladder has a guard, the guard's trait and the
 //! reasons it names are nn-core's (`combat::protected`, the ladder's), here
@@ -39,6 +40,21 @@
 //! the session's scope, not in the unit, and are not spared: when one of
 //! them is the offender, killing it is the containment.
 //!
+//! Lot M19 (the re-check of #678): what is spared is the **listener** — the
+//! daemon that keeps the host reachable — and nothing else of SSH: the
+//! host's own sshd image (its `(dev, ino)`, as the system daemons'), in the
+//! host's mount, PID and cgroup namespaces, run as root and recorded by
+//! systemd as the **MainPID** of the distribution's `ssh.service` or
+//! `sshd.service` ([`SSH_UNITS`]); on a host without systemd, the daemon
+//! init adopted (parent PID 1). A connection's processes — before
+//! authentication in the unit, after it in the session's scope, a
+//! socket-activated `sshd@…` instance — and the session's shell, what it
+//! runs and its tunnels (`ssh -N`) get the full ladder: a session cannot be
+//! told an administrator's from an intruder's, and logind's record of it is
+//! a file root writes. An administrator whose session is contained comes
+//! back in on the console, with the break-glass of
+//! docs/operator/COMBAT_RECOVERY.md.
+//!
 //! ### An executable that cannot be read (external audit CMB-022)
 //!
 //! Without `CAP_SYS_PTRACE` (a unit whose bounding set a drop-in narrowed)
@@ -54,7 +70,8 @@
 //! PID with the start time it was verified with (`ExemptPids`,
 //! POS-009), or real uid 0 inside the SSH units or the watchdog's own
 //! unit of the system manager (`/system.slice/…`; a user's manager can
-//! name a unit of its own anything, never run uid 0 in it). Every other
+//! name a unit of its own anything, never run uid 0 in it) — lot M19: for
+//! SSH, only the unit's MainPID. Every other
 //! unreadable PID is fair game, and a rate-limited WARN says which way
 //! each went. The boot declares the missing capability
 //! ([`crate::response::caps_preflight`]).
@@ -78,24 +95,6 @@
 //! kernel's deny hooks and signed; only the kill and the containment are
 //! not theirs.
 //!
-//! ### An administrator's SSH session (lot M19)
-//!
-//! The SSH service above is its listener. The session an administrator is
-//! logged in with runs elsewhere: `pam_systemd` moves the connection's
-//! privileged `sshd` (its monitor) into the session's scope
-//! (`/user.slice/user-<uid>.slice/session-<id>.scope`), where it forks the
-//! unprivileged child that carries the session's traffic — on OpenSSH 9.8
-//! and later both run `sshd-session` ([`SSHD_SESSION_EXES`]; Debian 13's
-//! lab guest shows them so). Killed or net-cut, either one ends the
-//! operator's session. They are spared ([`ProtectedReason::AdminSsh`],
-//! never pushing the ladder to ISOLATE) on anchors only root can set:
-//! logind's record of the session (`/run/systemd/sessions/<id>`, written
-//! by logind) names it an `sshd` session and its leader; the leader is an
-//! sshd binary run as root in that scope, and the child is the leader's
-//! own child, an sshd binary run as the session's user in the same scope.
-//! A root `sshd` started by hand in a session, the user's shell and
-//! everything it runs are judged as before (external audit CMB-003).
-//!
 //! The guard is injected into nn-core's `CombatLadder` as a trait object
 //! (like the actuator/evidence) so the ladder stays a pure, deterministic
 //! state machine in unit tests while production reads the live `/proc`.
@@ -118,21 +117,6 @@ use nn_core::response::cgroup::components;
 /// [`crate::posture::lineage::AUTH_BINARY_EXES`], kept local so this guard
 /// names only the SSH service, not the wider PAM-auth set.
 pub const SSHD_EXES: &[&str] = &["/usr/sbin/sshd", "/usr/libexec/openssh/sshd"];
-
-/// Lot M19: OpenSSH's per-connection binary since 9.8 (`sshd-session`) —
-/// Debian/Ubuntu's, RHEL/Fedora's, SUSE's and Arch's paths. With
-/// [`SSHD_EXES`], what an administrator's session may run
-/// ([`ProtectedReason::AdminSsh`]).
-pub const SSHD_SESSION_EXES: &[&str] = &[
-    "/usr/lib/openssh/sshd-session",
-    "/usr/libexec/openssh/sshd-session",
-    "/usr/libexec/ssh/sshd-session",
-    "/usr/lib/ssh/sshd-session",
-];
-
-/// Lot M19: where logind records its sessions (`<id>`: `SERVICE=`,
-/// `LEADER=`, `UID=`, `SCOPE=` lines), a directory only logind writes.
-pub const LOGIND_SESSIONS: &str = "/run/systemd/sessions";
 
 /// Lot M19: a system daemon the agent never kills or contains — its
 /// executables (kernel-resolved `/proc/<pid>/exe`) and the units of the
@@ -202,10 +186,38 @@ fn unit_in(unit: &str, units: &[&str]) -> bool {
 /// disowns the file, `None` when there is no database to ask (lot M19).
 pub type PackageDb = Box<dyn Fn(&Path) -> Option<bool> + Send + Sync>;
 
+/// The MainPID the system manager records for a unit, `None` when it has
+/// none or cannot be asked (lot M19).
+pub type UnitMainPid = Box<dyn Fn(&str) -> Option<u32> + Send + Sync>;
+
+/// Lot M19 (the re-check of #678): the MainPID systemd records for `unit`
+/// (`systemctl show`, bounded): `None` when it has none (`0`) or cannot be
+/// asked — then nothing of SSH is spared.
+fn unit_main_pid(unit: &str) -> Option<u32> {
+    let bin = crate::trusted_bin::resolve("systemctl").ok()?;
+    let mut cmd = bin.command();
+    cmd.args(["show", "--property=MainPID", "--value", "--", unit]);
+    let out = crate::bounded_cmd::run_bounded(
+        cmd,
+        None,
+        Duration::from_secs(2),
+        "systemctl (the SSH unit's MainPID)",
+    )
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .ok()
+        .filter(|&pid: &u32| pid != 0)
+}
+
 /// Production guard: PID 1 + the agent + the watchdog (reused
-/// `ExemptPids` slot, re-verified inline by exe) + sshd, both identified
-/// by kernel-resolved `/proc/<pid>/exe`; lot M19: + the system daemons and
-/// an administrator's SSH session.
+/// `ExemptPids` slot, re-verified inline by exe) + sshd's listener, both
+/// identified by kernel-resolved `/proc/<pid>/exe`; lot M19: + the system
+/// daemons.
 pub struct SystemProtectedProcs {
     /// The agent's own PID. Held directly (rather than via `ExemptPids`,
     /// which exposes no agent-PID getter) so the reason is precise.
@@ -218,8 +230,8 @@ pub struct SystemProtectedProcs {
     watchdog_exe: PathBuf,
     /// sshd binary paths to match `/proc/<pid>/exe` against.
     sshd_exes: Vec<PathBuf>,
-    /// Lot M19: logind's session records ([`LOGIND_SESSIONS`]).
-    sessions_root: PathBuf,
+    /// Lot M19 (the re-check of #678): the MainPID of an SSH unit.
+    main_pid: UnitMainPid,
     /// `/proc` root — `"/proc"` in production, a fixture tree in tests.
     proc_root: PathBuf,
     /// `readlink(2)` — `fs::read_link` in production; tests make it fail
@@ -303,7 +315,7 @@ impl SystemProtectedProcs {
             stack,
             watchdog_exe,
             sshd_exes: SSHD_EXES.iter().map(PathBuf::from).collect(),
-            sessions_root: PathBuf::from(LOGIND_SESSIONS),
+            main_pid: Box::new(unit_main_pid),
             proc_root: PathBuf::from("/proc"),
             read_link: |p| antitamper_bpf::kernel_roots::read_link(p),
             unreadable_warn: WarnEvery::new(UNREADABLE_WARN_EVERY),
@@ -336,8 +348,8 @@ impl SystemProtectedProcs {
             stack,
             watchdog_exe: watchdog_exe.into(),
             sshd_exes,
-            // a fixture host has no logind session unless its test says so
-            sessions_root: proc_root.join("no-logind-sessions"),
+            // a fixture host's units have no MainPID unless its test says so
+            main_pid: Box::new(|_| None),
             proc_root,
             read_link: |p| antitamper_bpf::kernel_roots::read_link(p),
             unreadable_warn: WarnEvery::new(UNREADABLE_WARN_EVERY),
@@ -368,10 +380,11 @@ impl SystemProtectedProcs {
         self
     }
 
-    /// Test seam: logind's session records of the fixture host.
+    /// Test seam: the MainPID the fixture host's system manager records
+    /// for a unit.
     #[cfg(any(test, feature = "test-util"))]
-    pub fn with_sessions_root(mut self, sessions_root: impl Into<PathBuf>) -> Self {
-        self.sessions_root = sessions_root.into();
+    pub fn with_main_pid(mut self, main_pid: UnitMainPid) -> Self {
+        self.main_pid = main_pid;
         self
     }
 
@@ -420,14 +433,32 @@ impl SystemProtectedProcs {
     /// the system manager's own SSH unit ([`system_unit_of`]); one without
     /// any, or unreadable, only where PID 1 is not systemd (the decision is
     /// the host's, not the process's).
+    ///
+    /// Lot M19 (the re-check of #678): the listener only — the host's own
+    /// sshd image ([`Self::runs_host_image`]) in the host's namespaces, the
+    /// MainPID systemd records for the SSH unit it runs in ([`SSH_UNITS`]);
+    /// on a host without systemd, the daemon init adopted (a connection's
+    /// process is the listener's child). Never a path or a `comm` alone.
     fn is_ssh_service(&self, pid: u32, exe: &Path) -> bool {
         if !self.sshd_exes.iter().any(|p| p.as_path() == exe) || self.real_uid(pid) != Some(0) {
             return false;
         }
-        match self.cgroup_path(pid) {
-            Some(path) if has_unit(&path) => system_unit_of(&path).is_some_and(is_ssh_unit),
-            _ => !self.host_runs_systemd(),
+        if !self.runs_host_image(pid, exe) || !self.in_host_namespaces(pid) {
+            return false;
         }
+        match self.cgroup_path(pid) {
+            Some(path) if has_unit(&path) => {
+                system_unit_of(&path).is_some_and(|unit| self.is_ssh_listener(unit, pid))
+            }
+            _ => !self.host_runs_systemd() && self.status_field(pid, "PPid:") == Some(1),
+        }
+    }
+
+    /// Lot M19 (the re-check of #678): `pid` is the MainPID of `unit`, the
+    /// distribution's SSH unit — the listener, not a connection's process
+    /// in it (a socket-activated `sshd@…` instance is one connection).
+    fn is_ssh_listener(&self, unit: &str, pid: u32) -> bool {
+        is_ssh_unit(unit) && (self.main_pid)(unit) == Some(pid)
     }
 
     /// Lot M19: the system daemon `pid` is ([`SYSTEM_DAEMONS`]): one of its
@@ -458,62 +489,6 @@ impl SystemProtectedProcs {
             _ => !self.host_runs_systemd(),
         };
         in_unit.then_some(daemon.reason)
-    }
-
-    /// Lot M19: `pid` carries an administrator's SSH session — logind's
-    /// leader of an `sshd` session (real uid 0), or the leader's own child
-    /// (the session's user), each an sshd binary in the session's scope.
-    /// `exe`: its kernel-resolved executable, `None` when the kernel
-    /// refused it (external audit CMB-022: then logind's record, the uid,
-    /// the scope and the parent are the anchors, none of which a user can
-    /// set).
-    fn admin_ssh(&self, pid: u32, exe: Option<&Path>) -> bool {
-        if exe.is_some_and(|e| !self.runs_sshd(e)) {
-            return false;
-        }
-        let Some(scope) = self.cgroup_path(pid) else {
-            return false;
-        };
-        let Some(session) = self.ssh_session(&scope) else {
-            return false;
-        };
-        if pid == session.leader {
-            return self.real_uid(pid) == Some(0);
-        }
-        // the privilege-separated child: forked by the leader itself
-        self.status_field(pid, "PPid:") == Some(session.leader)
-            && self.real_uid(pid) == Some(session.uid)
-            && self.real_uid(session.leader) == Some(0)
-            && self.cgroup_path(session.leader).as_deref() == Some(scope.as_str())
-            && match self.resolve_exe(session.leader) {
-                Ok(Some(e)) => self.runs_sshd(&e),
-                Ok(None) => false,
-                Err(_) => true,
-            }
-    }
-
-    /// An sshd binary: the SSH service's or OpenSSH's per-connection one.
-    fn runs_sshd(&self, exe: &Path) -> bool {
-        self.sshd_exes.iter().any(|p| p.as_path() == exe)
-            || SSHD_SESSION_EXES.iter().any(|p| Path::new(p) == exe)
-    }
-
-    /// Lot M19: logind's record of the `sshd` session whose scope is
-    /// `scope` (the cgroup path): its leader and user. A record that does
-    /// not name the same scope and user, or another service, is none.
-    fn ssh_session(&self, scope: &str) -> Option<SshSession> {
-        let (uid, id) = session_scope_of(scope)?;
-        let text = crate::state_read::read_state(self.sessions_root.join(id)).ok()?;
-        let field = |key: &str| {
-            text.lines()
-                .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
-        };
-        let named = field("SCOPE")? == format!("session-{id}.scope");
-        let session = SshSession {
-            leader: field("LEADER")?.parse().ok()?,
-            uid: field("UID")?.parse().ok()?,
-        };
-        (named && field("SERVICE")? == "sshd" && session.uid == uid).then_some(session)
     }
 
     /// Lot M19 (the review of #678, P1-1 / P2-1, as `journald_identity`):
@@ -568,8 +543,9 @@ impl SystemProtectedProcs {
 
     /// External audit CMB-022: `pid`'s executable could not be read
     /// (`err`). Spared only on an anchor it cannot forge — the verified
-    /// watchdog slot (PID and start time), or real uid 0 in an SSH unit
-    /// or the watchdog's unit of the system manager; otherwise fair game.
+    /// watchdog slot (PID and start time), real uid 0 as the MainPID of an
+    /// SSH unit (lot M19: not any process in it), or real uid 0 in the
+    /// watchdog's unit of the system manager; otherwise fair game.
     fn judge_unreadable(&self, pid: u32, err: &io::Error) -> Option<ProtectedReason> {
         let (reason, anchor) =
             if self.stack.watchdog_pid() == Some(pid) && self.stack.is_exempt(pid) {
@@ -577,25 +553,24 @@ impl SystemProtectedProcs {
                     Some(ProtectedReason::Watchdog),
                     "the verified watchdog (pid and start time)",
                 )
-            } else if self.admin_ssh(pid, None) {
-                (
-                    Some(ProtectedReason::AdminSsh),
-                    "logind's sshd session: its leader or the leader's child",
-                )
             } else if self.real_uid(pid) == Some(0) {
                 // lot M19, the review of #678 (P2-1, P3-5): a system daemon is
                 // spared on its image's `(dev, ino)` only, which the kernel
                 // refuses with the link — not on its unit alone (a udev
                 // `RUN+=` program runs as root in udevd's subtree)
                 match self.system_unit(pid) {
-                    Some(unit) if is_ssh_unit(&unit) => {
-                        (Some(ProtectedReason::SshService), "uid 0 in an SSH unit")
-                    }
+                    Some(unit) if self.is_ssh_listener(&unit, pid) => (
+                        Some(ProtectedReason::SshService),
+                        "uid 0, the MainPID of the SSH unit",
+                    ),
                     Some(unit) if unit == WATCHDOG_UNIT => (
                         Some(ProtectedReason::Watchdog),
                         "uid 0 in northnarrow-watchdog.service",
                     ),
-                    _ => (None, "uid 0 outside the SSH and watchdog units"),
+                    _ => (
+                        None,
+                        "uid 0, neither the SSH unit's MainPID nor in the watchdog's unit",
+                    ),
                 }
             } else {
                 (None, "not uid 0")
@@ -609,8 +584,8 @@ impl SystemProtectedProcs {
                 anchor,
                 held_back,
                 "COMBAT guard: /proc/<pid>/exe unreadable (CAP_SYS_PTRACE missing?) — spared \
-                 only on its uid-0 unit, logind's sshd session or the verified watchdog, \
-                 otherwise not"
+                 only as the SSH unit's MainPID, in the watchdog's uid-0 unit or as the \
+                 verified watchdog, otherwise not"
             );
         }
         reason
@@ -650,32 +625,6 @@ impl SystemProtectedProcs {
     fn system_unit(&self, pid: u32) -> Option<String> {
         system_unit_of(&self.cgroup_path(pid)?).map(str::to_string)
     }
-}
-
-/// Lot M19: logind's record of an `sshd` session.
-struct SshSession {
-    leader: u32,
-    uid: u32,
-}
-
-/// Lot M19: the user and session id of a logind session scope, as the
-/// system manager places it: exactly `/user.slice/user-<uid>.slice/
-/// session-<id>.scope` (a user manager's units, below `user@<uid>.service`,
-/// are not one; the id names a file: letters and digits only).
-fn session_scope_of(path: &str) -> Option<(u32, &str)> {
-    let parts = components(path)?;
-    let [user, slice, scope] = parts.as_slice() else {
-        return None;
-    };
-    // each a unit's name: `<name>.<type>`, split at its first dot
-    let (uid, slice_type) = slice.strip_prefix("user-")?.split_once('.')?;
-    let (id, scope_type) = scope.strip_prefix("session-")?.split_once('.')?;
-    (*user == "user.slice"
-        && slice_type == "slice"
-        && scope_type == "scope"
-        && !id.is_empty()
-        && id.bytes().all(|b| b.is_ascii_alphanumeric()))
-    .then_some((uid.parse().ok()?, id))
 }
 
 /// The slices the system manager's units of interest live in, from the
@@ -748,20 +697,21 @@ pub fn spare_of(reason: ProtectedReason) -> crate::response::kill::Spare {
         ProtectedReason::SshService
         | ProtectedReason::Journald
         | ProtectedReason::Udevd
-        | ProtectedReason::PackageManager
-        | ProtectedReason::AdminSsh => Spare::process(reason.as_str()),
+        | ProtectedReason::PackageManager => Spare::process(reason.as_str()),
     }
 }
 
-/// An SSH unit ([`SSH_UNIT_PREFIXES`]).
+/// An SSH unit ([`SSH_UNITS`]).
 fn is_ssh_unit(unit: &str) -> bool {
-    SSH_UNIT_PREFIXES.iter().any(|p| unit.starts_with(p))
+    SSH_UNITS.iter().any(|u| *u == unit)
 }
 
 /// External audit CMB-003: the systemd units the SSH service runs in —
-/// Debian/Ubuntu's `ssh.service`, everyone else's `sshd.service`, and
-/// their per-connection instances under socket activation.
-const SSH_UNIT_PREFIXES: &[&str] = &["ssh.service", "sshd.service", "ssh@", "sshd@"];
+/// Debian/Ubuntu's `ssh.service`, everyone else's `sshd.service`. Lot M19
+/// (the re-check of #678): no longer their per-connection instances under
+/// socket activation (`sshd@<n>-<addresses>.service`): each is one
+/// connection, a session, and the listener there is PID 1.
+pub const SSH_UNITS: &[&str] = &["ssh.service", "sshd.service"];
 
 impl ProtectedProcs for SystemProtectedProcs {
     fn protected_reason(&self, pid: u32) -> Option<ProtectedReason> {
@@ -785,9 +735,6 @@ impl ProtectedProcs for SystemProtectedProcs {
         }
         if self.is_ssh_service(pid, &exe) {
             return Some(ProtectedReason::SshService);
-        }
-        if self.admin_ssh(pid, Some(&exe)) {
-            return Some(ProtectedReason::AdminSsh);
         }
         self.system_daemon(pid, &exe)
     }
@@ -892,24 +839,52 @@ mod tests {
     #[test]
     fn recognizes_sshd_by_kernel_resolved_exe() {
         let tmp = TempDir::new().unwrap();
-        link_exe(tmp.path(), 800, SSHD_EXE);
-        proc_identity(tmp.path(), 800, 0, "/system.slice/ssh.service");
-        link_exe(tmp.path(), 801, "/usr/bin/python3"); // a non-sshd process
-        proc_identity(tmp.path(), 801, 0, "/system.slice/ssh.service");
-        let g = guard(tmp.path(), 10, ExemptPids::with_agent(10));
+        let p = tmp.path();
+        // lot M19: the listener — the host's sshd, the unit's MainPID
+        let host = ssh_host(p);
+        ssh_proc(
+            p,
+            &host,
+            800,
+            1,
+            0,
+            SSHD_EXE,
+            "/system.slice/ssh.service",
+            HOST_NS,
+        );
+        // a non-sshd process
+        ssh_proc(
+            p,
+            &host,
+            801,
+            1,
+            0,
+            "/usr/bin/python3",
+            "/system.slice/ssh.service",
+            HOST_NS,
+        );
+        let g = host_guard(p, &host, Box::new(|_| None))
+            .with_main_pid(main_pids(&[("ssh.service", 800)]));
         assert_eq!(g.protected_reason(800), Some(ProtectedReason::SshService));
-        assert_eq!(g.protected_reason(801), None);
+        let g801 = host_guard(p, &host, Box::new(|_| None))
+            .with_main_pid(main_pids(&[("ssh.service", 801)]));
+        assert_eq!(g801.protected_reason(801), None);
         // A PID with no /proc entry resolves to None (not a crash).
         assert_eq!(g.protected_reason(999_999), None);
     }
 
     /// External audit CMB-003: the SSH service, not whoever runs its
     /// binary — a user's own sshd, or root's sshd outside the unit, is
-    /// fair game; socket-activated instances and RHEL's unit name are
-    /// the service; with no systemd unit at all, exe and uid 0 decide.
+    /// fair game; RHEL's unit name is the service; with no systemd unit at
+    /// all, the host's sshd as root, adopted by init, is. Lot M19 (the
+    /// re-check of #678): a socket-activated instance (`sshd@…`) is one
+    /// connection, no longer the service — each case is its unit's MainPID,
+    /// the host's image in the host's namespaces, so what decides is the
+    /// uid and the unit.
     #[test]
     fn sshd_exe_outside_the_ssh_unit_is_not_protected() {
         let tmp = TempDir::new().unwrap();
+        let host = ssh_host(tmp.path());
         let cases: &[(u32, u32, &str, bool)] = &[
             (
                 900,
@@ -924,15 +899,18 @@ mod tests {
                 904,
                 0,
                 "/system.slice/system-sshd.slice/sshd@1-10.0.0.1:22-10.0.0.2:51515.service",
-                true,
+                false,
             ),
             (905, 0, "/", true),
         ];
         for &(pid, uid, cgroup, _) in cases {
-            link_exe(tmp.path(), pid, SSHD_EXE);
-            proc_identity(tmp.path(), pid, uid, cgroup);
+            ssh_proc(tmp.path(), &host, pid, 1, uid, SSHD_EXE, cgroup, HOST_NS);
         }
-        let g = guard(tmp.path(), 10, ExemptPids::with_agent(10));
+        let g = host_guard(tmp.path(), &host, Box::new(|_| None)).with_main_pid(main_pids(&[
+            ("ssh.service", 901),
+            ("sshd.service", 903),
+            (INSTANCE, 904),
+        ]));
         for &(pid, _, cgroup, protected) in cases {
             assert_eq!(
                 g.protected_reason(pid).is_some(),
@@ -942,192 +920,253 @@ mod tests {
         }
     }
 
-    /// Lot M19 (the brief's "the admin's sshd"): the SSH session an
-    /// administrator is logged in with — logind's leader of an `sshd`
-    /// session and the leader's own child, `sshd-session` on OpenSSH 9.8+
-    /// (the layout Debian 13's lab guest shows) or `sshd` before — is
-    /// spared, also when the kernel refuses its executable. A root sshd
-    /// started by hand in a session, the session's shell, a user's copy of
-    /// the binary, another service's session and every record that does
-    /// not match (another scope, user, leader binary or place) are not.
+    /// Lot M19 (the re-check of #678): OpenSSH's per-connection binary
+    /// since 9.8, as Debian 13's lab guest runs it.
+    const SESSION_EXE: &str = "/usr/lib/openssh/sshd-session";
+
+    /// A socket-activated SSH connection's unit (`Accept=yes`).
+    const INSTANCE: &str = "sshd@1-10.0.0.1:22-10.0.0.2:51515.service";
+
+    /// Lot M19 (the re-check of #678): a fixture host whose sshd binaries
+    /// are the host's files, PID 1 in the host's namespaces. Returns the
+    /// host's root.
+    fn ssh_host(proc_root: &Path) -> PathBuf {
+        let host = host_files(proc_root, &[SSHD_EXE, SESSION_EXE]);
+        runs(proc_root, 1, (0, 0), HOST_NS);
+        host
+    }
+
+    /// Process `pid`, a child of `ppid` running `exe` (the host's file at
+    /// that path when there is one) as real uid `uid`, in `cgroup` and the
+    /// namespaces `ns`.
+    #[allow(clippy::too_many_arguments)]
+    fn ssh_proc(
+        proc_root: &Path,
+        host: &Path,
+        pid: u32,
+        ppid: u32,
+        uid: u32,
+        exe: &str,
+        cgroup: &str,
+        ns: [u64; 3],
+    ) {
+        link_exe(proc_root, pid, exe);
+        let dir = proc_root.join(pid.to_string());
+        fs::write(
+            dir.join("status"),
+            format!("Name:\tsshd\nPPid:\t{ppid}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+        )
+        .unwrap();
+        fs::write(dir.join("cgroup"), format!("0::{cgroup}\n")).unwrap();
+        let file = host.join(exe.trim_start_matches('/'));
+        let id = if file.is_file() {
+            file_id(&file)
+        } else {
+            (0, 1)
+        };
+        runs(proc_root, pid, id, ns);
+    }
+
+    /// The MainPID the fixture's system manager records for each unit.
+    fn main_pids(units: &'static [(&'static str, u32)]) -> UnitMainPid {
+        Box::new(move |unit| units.iter().find(|(u, _)| *u == unit).map(|(_, p)| *p))
+    }
+
+    /// `readlink(2)` refused for every link: no `CAP_SYS_PTRACE`.
+    fn blind(_: &Path) -> io::Result<PathBuf> {
+        Err(io::Error::from_raw_os_error(libc::EACCES))
+    }
+
+    /// Lot M19 (the re-check of #678, the coordinator's decision): of SSH
+    /// only the listener is spared — the host's sshd image, in the host's
+    /// namespaces, as root, the MainPID systemd records for `ssh.service` or
+    /// `sshd.service`. A connection's sshd in the unit before
+    /// authentication and a socket-activated connection's instance are not,
+    /// whether the kernel shows their executables or not; nor anything when
+    /// systemd cannot be asked.
     #[test]
-    fn an_administrator_s_ssh_session_is_never_contained_or_killed() {
-        use ProtectedReason::{AdminSsh, SshService};
-        const SESSION_EXE: &str = "/usr/lib/openssh/sshd-session";
-        const S10: &str = "/user.slice/user-1000.slice/session-10.scope";
+    fn the_ssh_listener_is_the_main_pid_of_the_ssh_unit() {
         let tmp = TempDir::new().unwrap();
-        let sessions = tmp.path().join("sessions");
-        fs::create_dir_all(&sessions).unwrap();
-        // logind's records: (id, UID, SCOPE's id, SERVICE, LEADER)
-        for (id, uid, scope, service, leader) in [
-            ("10", 1000, "10", "sshd", 1376),
-            ("11", 1000, "11", "login", 1600),
-            ("12", 1000, "12", "sshd", 1700),
-            ("13", 0, "13", "sshd", 1800),
-            ("14", 1000, "15", "sshd", 1900),
-            ("16", 1000, "16", "sshd", 2000),
-            ("17", 1000, "17", "sshd", 2100),
-            ("18", 1000, "18", "sshd", 2200),
-            ("20", 1000, "20", "sshd", 2300),
-            ("21", 1000, "21", "sshd", 2400),
-            ("22", 1000, "22", "sshd", 2500),
-            ("x.y", 1000, "x.y", "sshd", 2600),
-        ] {
-            fs::write(
-                sessions.join(id),
-                format!(
-                    "UID={uid}\nUSER=nn\nSTATE=active\nREMOTE=1\nTYPE=tty\nCLASS=user\n\
-                     SCOPE=session-{scope}.scope\nSERVICE={service}\nLEADER={leader}\n"
-                ),
-            )
-            .unwrap();
-        }
-        let s = |id: &str| format!("/user.slice/user-1000.slice/session-{id}.scope");
-        type Case<'a> = (u32, u32, u32, &'a str, String, Option<ProtectedReason>);
-        let cases: Vec<Case> = vec![
-            // the listener: the SSH service
-            (
-                729,
-                1,
-                0,
-                SSHD_EXE,
-                "/system.slice/ssh.service".into(),
-                Some(SshService),
-            ),
-            // session 10: the monitor (leader), its child as the user
-            (1376, 729, 0, SESSION_EXE, S10.into(), Some(AdminSsh)),
-            (1384, 1376, 1000, SESSION_EXE, S10.into(), Some(AdminSsh)),
-            // the shell, a user's copy of the binary, a root sshd by hand
-            (1385, 1384, 1000, "/usr/bin/bash", S10.into(), None),
-            (1386, 1385, 1000, SESSION_EXE, S10.into(), None),
-            (1387, 1385, 0, SSHD_EXE, S10.into(), None),
-            // the leader's child as another user, or another binary
-            (1388, 1376, 0, SESSION_EXE, S10.into(), None),
-            (1389, 1376, 1000, "/usr/bin/python3", S10.into(), None),
-            // a console login's leader running sshd
-            (1600, 1, 0, SSHD_EXE, s("11"), None),
-            // a leader that runs another binary, and its child
-            (1700, 1, 0, "/usr/bin/python3", s("12"), None),
-            (1701, 1700, 1000, SESSION_EXE, s("12"), None),
-            // root's own session, OpenSSH before 9.8
-            (
-                1800,
-                729,
-                0,
-                SSHD_EXE,
-                "/user.slice/user-0.slice/session-13.scope".into(),
-                Some(AdminSsh),
-            ),
-            (
-                1801,
-                1800,
-                0,
-                SSHD_EXE,
-                "/user.slice/user-0.slice/session-13.scope".into(),
-                Some(AdminSsh),
-            ),
-            // a record naming another scope
-            (1900, 1, 0, SSHD_EXE, s("14"), None),
-            // another user's slice than the record's
-            (
-                2000,
-                1,
-                0,
-                SSHD_EXE,
-                "/user.slice/user-1001.slice/session-16.scope".into(),
-                None,
-            ),
-            // a user manager's unit named like a session
-            (
-                2100,
-                1,
-                0,
-                SSHD_EXE,
-                "/user.slice/user-1000.slice/user@1000.service/app.slice/session-17.scope".into(),
-                None,
-            ),
-            // the leader outside its scope: its child is not the session's
-            (
-                2200,
-                1,
-                0,
-                SSHD_EXE,
-                "/system.slice/ssh.service".into(),
-                Some(SshService),
-            ),
-            (2201, 2200, 1000, SESSION_EXE, s("18"), None),
-            // a leader whose binary was unlinked while it ran, and its child
-            (
-                2300,
-                1,
-                0,
-                "/usr/lib/openssh/sshd-session (deleted)",
-                s("20"),
-                None,
-            ),
-            (2301, 2300, 1000, SESSION_EXE, s("20"), None),
-            // a leader that is not root, and its child
-            (2400, 1, 1000, SESSION_EXE, s("21"), None),
-            (2401, 2400, 1000, SESSION_EXE, s("21"), None),
-            // a scope outside the users' slice, an id that is no plain name
-            (
-                2500,
-                1,
-                0,
-                SSHD_EXE,
-                "/machine.slice/user-1000.slice/session-22.scope".into(),
-                None,
-            ),
-            (2600, 1, 0, SSHD_EXE, s("x.y"), None),
-        ];
-        for (pid, ppid, uid, exe, cgroup, _) in &cases {
-            link_exe(tmp.path(), *pid, exe);
-            let dir = tmp.path().join(pid.to_string());
-            fs::write(
-                dir.join("status"),
-                format!("Name:\tsshd-session\nPPid:\t{ppid}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
-            )
-            .unwrap();
-            fs::write(dir.join("cgroup"), format!("0::{cgroup}\n")).unwrap();
-        }
-        let g = guard(tmp.path(), 10, ExemptPids::with_agent(10)).with_sessions_root(&sessions);
-        for (pid, _, _, _, cgroup, want) in &cases {
+        let p = tmp.path();
+        let host = ssh_host(p);
+        let instance = format!("/system.slice/system-sshd.slice/{INSTANCE}");
+        ssh_proc(
+            p,
+            &host,
+            729,
+            1,
+            0,
+            SSHD_EXE,
+            "/system.slice/ssh.service",
+            HOST_NS,
+        );
+        ssh_proc(
+            p,
+            &host,
+            730,
+            729,
+            0,
+            SSHD_EXE,
+            "/system.slice/ssh.service",
+            HOST_NS,
+        );
+        ssh_proc(p, &host, 740, 1, 0, SSHD_EXE, &instance, HOST_NS);
+        ssh_proc(
+            p,
+            &host,
+            750,
+            1,
+            0,
+            SSHD_EXE,
+            "/system.slice/sshd.service",
+            HOST_NS,
+        );
+        const UNITS: &[(&str, u32)] = &[("ssh.service", 729), (INSTANCE, 740)];
+        let readable = host_guard(p, &host, Box::new(|_| None)).with_main_pid(main_pids(UNITS));
+        let unreadable = host_guard(p, &host, Box::new(|_| None))
+            .with_main_pid(main_pids(UNITS))
+            .with_read_link(blind);
+        for (mode, g) in [("readable", &readable), ("unreadable", &unreadable)] {
+            let got: Vec<_> = [729, 730, 740]
+                .iter()
+                .map(|pid| g.protected_reason(*pid))
+                .collect();
             assert_eq!(
-                g.protected_reason(*pid),
-                *want,
-                "case {pid} (its row in the table above) in {cgroup}"
+                got,
+                vec![Some(ProtectedReason::SshService), None, None],
+                "{mode}: the listener, a connection's sshd in the unit, an sshd@ instance"
             );
         }
-        assert!(
-            !AdminSsh.escalates(),
-            "an operator's session never isolates the host"
+        // RHEL's unit name: its MainPID
+        let rhel = host_guard(p, &host, Box::new(|_| None))
+            .with_main_pid(main_pids(&[("sshd.service", 750)]));
+        assert_eq!(
+            rhel.protected_reason(750),
+            Some(ProtectedReason::SshService)
         );
-        assert!(
-            !spare_of(AdminSsh).tree,
-            "only the session's sshd is spared: the shell and what it runs are judged"
-        );
-        // without the records (no logind), nothing in a session is spared
-        let none = guard(tmp.path(), 10, ExemptPids::with_agent(10));
-        assert_eq!(none.protected_reason(1376), None);
-        assert_eq!(none.protected_reason(1384), None);
+        // systemd not asked, or no MainPID: nothing of SSH is spared
+        let unasked = host_guard(p, &host, Box::new(|_| None));
+        assert_eq!(unasked.protected_reason(729), None);
+        assert_eq!(unasked.with_read_link(blind).protected_reason(729), None);
+    }
 
-        // external audit CMB-022: the kernel refuses every executable — the
-        // session's leader and its child stay spared on logind's record, the
-        // uid, the scope and the parent; the others do not
-        let blind = guard(tmp.path(), 10, ExemptPids::with_agent(10))
-            .with_sessions_root(&sessions)
-            .with_read_link(|_| Err(io::Error::from_raw_os_error(libc::EACCES)));
-        for (pid, want) in [
-            (1376, Some(AdminSsh)),
-            (1384, Some(AdminSsh)),
-            (1385, None),
-            (1386, None),
-            (1387, None),
-            (1388, None),
-            (2201, None),
+    /// The sessions of the re-check of #678: OpenSSH 9.8+ (session 10: the
+    /// monitor and its child run `sshd-session`), a root login before 9.8
+    /// (session 13: no privilege-separated child, the leader forks the
+    /// root shell itself) and a user's `ssh -N` before 9.8 (session 14).
+    /// Returns the host's root; the listener is PID 729.
+    fn ssh_sessions(p: &Path) -> PathBuf {
+        let host = ssh_host(p);
+        let s = |uid: u32, id: u32| format!("/user.slice/user-{uid}.slice/session-{id}.scope");
+        ssh_proc(
+            p,
+            &host,
+            729,
+            1,
+            0,
+            SSHD_EXE,
+            "/system.slice/ssh.service",
+            HOST_NS,
+        );
+        for (pid, ppid, uid, exe, scope) in [
+            (1376, 729, 0, SESSION_EXE, s(1000, 10)),
+            (1384, 1376, 1000, SESSION_EXE, s(1000, 10)),
+            (1385, 1384, 1000, "/usr/bin/bash", s(1000, 10)),
+            (1800, 729, 0, SSHD_EXE, s(0, 13)),
+            (1802, 1800, 0, "/usr/bin/bash", s(0, 13)),
+            (1803, 1800, 0, SSHD_EXE, s(0, 13)),
+            (1804, 1802, 0, "/usr/bin/python3", s(0, 13)),
+            (1900, 729, 0, SSHD_EXE, s(1000, 14)),
+            (1901, 1900, 1000, SSHD_EXE, s(1000, 14)),
         ] {
-            assert_eq!(blind.protected_reason(pid), want, "unreadable case {pid}");
+            ssh_proc(p, &host, pid, ppid, uid, exe, &scope, HOST_NS);
         }
+        host
+    }
+
+    /// Lot M19 (the re-check of #678, NEW-2 / NEW-4): an SSH session's
+    /// shell and what it runs get the full ladder — a root login before
+    /// OpenSSH 9.8 included, whose shell is the session leader's own child.
+    #[test]
+    fn an_ssh_session_s_shell_is_not_spared() {
+        let tmp = TempDir::new().unwrap();
+        let p = tmp.path();
+        let host = ssh_sessions(p);
+        let units = || main_pids(&[("ssh.service", 729)]);
+        let readable = host_guard(p, &host, Box::new(|_| None)).with_main_pid(units());
+        let unreadable = host_guard(p, &host, Box::new(|_| None))
+            .with_main_pid(units())
+            .with_read_link(blind);
+        for (mode, g) in [("readable", &readable), ("unreadable", &unreadable)] {
+            assert_eq!(g.protected_reason(729), Some(ProtectedReason::SshService));
+            for pid in [1385, 1800, 1802, 1803, 1804] {
+                assert_eq!(g.protected_reason(pid), None, "{mode}: {pid}");
+            }
+        }
+    }
+
+    /// Lot M19 (the re-check of #678, NEW-1 / NEW-4): the sshd processes
+    /// that carry a session's forwards (`ssh -N -D/-L/-R`) — the monitor
+    /// and its unprivileged child, `sshd-session` or `sshd` — are judged
+    /// like any process: an intruder's tunnel is never spared.
+    #[test]
+    fn an_ssh_tunnel_child_is_not_spared() {
+        let tmp = TempDir::new().unwrap();
+        let p = tmp.path();
+        let host = ssh_sessions(p);
+        let units = || main_pids(&[("ssh.service", 729)]);
+        let readable = host_guard(p, &host, Box::new(|_| None)).with_main_pid(units());
+        let unreadable = host_guard(p, &host, Box::new(|_| None))
+            .with_main_pid(units())
+            .with_read_link(blind);
+        for (mode, g) in [("readable", &readable), ("unreadable", &unreadable)] {
+            for pid in [1376, 1384, 1900, 1901] {
+                assert_eq!(g.protected_reason(pid), None, "{mode}: {pid}");
+            }
+        }
+    }
+
+    /// Lot M19 (the re-check of #678, NEW-3): the listener's anchors are
+    /// the host's file, not its path — a copy shown at `/usr/sbin/sshd`
+    /// (another inode), a copy run from its own path, the host's binary in
+    /// a mount namespace of its own (a container), a file the package
+    /// database disowns: none is spared, even as the unit's MainPID.
+    #[test]
+    fn a_copied_sshd_binary_is_not_spared() {
+        let tmp = TempDir::new().unwrap();
+        let p = tmp.path();
+        let host = ssh_host(p);
+        let copy = host_files(&p.join("copy"), &["/tmp/sshd"]).join("tmp/sshd");
+        let ssh = "/system.slice/ssh.service";
+        ssh_proc(p, &host, 800, 1, 0, SSHD_EXE, ssh, HOST_NS);
+        ssh_proc(p, &host, 801, 1, 0, SSHD_EXE, ssh, HOST_NS);
+        let c = file_id(&copy);
+        fs::write(p.join("801/exe.id"), format!("{} {}", c.0, c.1)).unwrap();
+        ssh_proc(p, &host, 802, 1, 0, "/tmp/sshd", ssh, HOST_NS);
+        let own_mnt = [4026532999, HOST_NS[1], HOST_NS[2]];
+        ssh_proc(p, &host, 803, 1, 0, SSHD_EXE, ssh, own_mnt);
+        let listener = |pid: u32, owned: PackageDb| {
+            host_guard(p, &host, owned)
+                .with_main_pid(Box::new(move |u| (u == "ssh.service").then_some(pid)))
+        };
+        assert_eq!(
+            listener(800, Box::new(|_| None)).protected_reason(800),
+            Some(ProtectedReason::SshService),
+            "the host's own sshd"
+        );
+        for pid in [801, 802, 803] {
+            assert_eq!(
+                listener(pid, Box::new(|_| None)).protected_reason(pid),
+                None,
+                "{pid}"
+            );
+        }
+        let disowned = listener(800, Box::new(|f| Some(f != Path::new(SSHD_EXE))));
+        assert_eq!(
+            disowned.protected_reason(800),
+            None,
+            "disowned by the package database"
+        );
     }
 
     /// A fixture host under `<root>/host`: the binaries at `paths`, owned
@@ -1390,8 +1429,9 @@ mod tests {
                 "/kubepods.slice/kubepods-pod1.slice/cri-containerd-3c4d.scope",
                 None,
             ),
-            // a copy shown at dpkg's path (a bind mount, the host's
-            // namespaces)
+            // a copy shown at dpkg's path (a bind mount in a mount
+            // namespace of its own: in the host's, the path is the copy,
+            // root's power — the re-check of #678, P3)
             (702, "/usr/bin/dpkg", 0, SESSION, None),
             // the host's dpkg in a PID namespace of its own
             (703, "/usr/bin/dpkg", 0, SESSION, None),
@@ -1417,7 +1457,8 @@ mod tests {
             let (file, ns) = match pid {
                 700 => (file_id(&container), [1, 2, 3]),
                 701 => (id("/usr/bin/apt"), [1, HOST_NS[1], HOST_NS[2]]),
-                702 | 706 => (file_id(&copy), HOST_NS),
+                702 => (file_id(&copy), [4026532999, HOST_NS[1], HOST_NS[2]]),
+                706 => (file_id(&copy), HOST_NS),
                 703 => (id(path), [HOST_NS[0], 2, HOST_NS[2]]),
                 704 => (file_id(&zypper), HOST_NS),
                 605 => ((0, 605), HOST_NS),
@@ -1501,14 +1542,16 @@ mod tests {
     #[test]
     fn sshd_whose_comm_is_not_utf8_is_still_the_ssh_service() {
         let tmp = TempDir::new().unwrap();
-        link_exe(tmp.path(), 806, SSHD_EXE);
-        proc_identity(tmp.path(), 806, 0, "/system.slice/ssh.service");
+        let host = ssh_host(tmp.path());
+        let ssh = "/system.slice/ssh.service";
+        ssh_proc(tmp.path(), &host, 806, 1, 0, SSHD_EXE, ssh, HOST_NS);
         fs::write(
             tmp.path().join("806").join("status"),
             b"Name:\t\xff\xfe\nUid:\t0\t0\t0\t0\n",
         )
         .unwrap();
-        let g = guard(tmp.path(), 10, ExemptPids::with_agent(10));
+        let g = host_guard(tmp.path(), &host, Box::new(|_| None))
+            .with_main_pid(main_pids(&[("ssh.service", 806)]));
         assert_eq!(g.protected_reason(806), Some(ProtectedReason::SshService));
     }
 
@@ -1596,9 +1639,12 @@ mod tests {
 
     /// External audit CMB-022: an SSH daemon whose exe cannot be read
     /// (`sshd` runs with every capability; its privilege-separation
-    /// processes are not dumpable) is spared as uid 0 in an SSH unit of the
-    /// system manager; the watchdog likewise in its own unit (its slot is
-    /// empty when the refresh cannot read its exe either).
+    /// processes are not dumpable) is spared as uid 0, the MainPID of an
+    /// SSH unit of the system manager (lot M19: the listener, not every
+    /// root process in the unit; a socket-activated `sshd@…` connection is
+    /// in `an_unreadable_exe_elsewhere_is_not_spared`); the watchdog
+    /// likewise in its own unit (its slot is empty when the refresh cannot
+    /// read its exe either).
     #[test]
     fn an_unreadable_exe_of_a_root_sshd_unit_is_spared() {
         let tmp = TempDir::new().unwrap();
@@ -1611,11 +1657,6 @@ mod tests {
             (
                 801,
                 "/system.slice/sshd.service",
-                ProtectedReason::SshService,
-            ),
-            (
-                802,
-                "/system.slice/system-sshd.slice/sshd@1-10.0.0.1:22-10.0.0.2:51515.service",
                 ProtectedReason::SshService,
             ),
             (
@@ -1634,7 +1675,8 @@ mod tests {
             link_exe(tmp.path(), pid, DENIED);
             proc_identity(tmp.path(), pid, 0, cgroup);
         }
-        let g = denying_guard(tmp.path(), ExemptPids::with_agent_on(10, tmp.path()));
+        let g = denying_guard(tmp.path(), ExemptPids::with_agent_on(10, tmp.path()))
+            .with_main_pid(main_pids(&[("ssh.service", 800), ("sshd.service", 801)]));
         for &(pid, cgroup, reason) in cases {
             assert_eq!(g.protected_reason(pid), Some(reason), "{cgroup}");
         }
@@ -1665,6 +1707,15 @@ mod tests {
             (906, 0, "/"),
             (907, 0, "/ssh.service"),
             (908, 65534, "/system.slice/northnarrow-watchdog.service"),
+            // lot M19 (the re-check of #678): root in the SSH unit, not its
+            // MainPID (a connection before authentication); a
+            // socket-activated connection, its instance's MainPID
+            (910, 0, "/system.slice/ssh.service"),
+            (
+                911,
+                0,
+                "/system.slice/system-sshd.slice/sshd@1-10.0.0.1:22-10.0.0.2:51515.service",
+            ),
         ];
         for &(pid, uid, cgroup) in cases {
             link_exe(tmp.path(), pid, DENIED);
@@ -1672,7 +1723,8 @@ mod tests {
         }
         // No status or cgroup readable at all.
         link_exe(tmp.path(), 909, DENIED);
-        let g = denying_guard(tmp.path(), ExemptPids::with_agent_on(10, tmp.path()));
+        let g = denying_guard(tmp.path(), ExemptPids::with_agent_on(10, tmp.path()))
+            .with_main_pid(main_pids(&[("ssh.service", 729), (INSTANCE, 911)]));
         for &(pid, uid, cgroup) in cases {
             assert_eq!(g.protected_reason(pid), None, "uid {uid} in {cgroup}");
         }
@@ -1788,24 +1840,32 @@ mod tests {
         }
     }
 
-    /// Guard (must stay): the host's own SSH and watchdog units.
+    /// Guard (must stay): the host's own SSH units' listeners. Lot M19
+    /// (the re-check of #678): the listener is the unit's MainPID (970
+    /// unreadable in `ssh.service`, 972 readable in RHEL's
+    /// `sshd.service`); a socket-activated `sshd@…` connection is no longer
+    /// spared (`an_unreadable_exe_elsewhere_is_not_spared`).
     #[test]
     fn bug114_guard_the_host_units_stay_spared() {
         let tmp = TempDir::new().unwrap();
-        link_exe(tmp.path(), 970, DENIED);
-        proc_identity(tmp.path(), 970, 0, "/system.slice/ssh.service");
-        link_exe(tmp.path(), 971, DENIED);
-        proc_identity(
-            tmp.path(),
-            971,
+        let p = tmp.path();
+        let host = ssh_host(p);
+        link_exe(p, 970, DENIED);
+        proc_identity(p, 970, 0, "/system.slice/ssh.service");
+        ssh_proc(
+            p,
+            &host,
+            972,
+            1,
             0,
-            "/system.slice/system-sshd.slice/sshd@1-10.0.0.1:22-10.0.0.2:51515.service",
+            SSHD_EXE,
+            "/system.slice/sshd.service",
+            HOST_NS,
         );
-        link_exe(tmp.path(), 972, SSHD_EXE);
-        proc_identity(tmp.path(), 972, 0, "/system.slice/ssh.service");
-        let g = denying_guard(tmp.path(), ExemptPids::with_agent_on(10, tmp.path()));
+        let g = host_guard(p, &host, Box::new(|_| None))
+            .with_read_link(read_link_denying)
+            .with_main_pid(main_pids(&[("ssh.service", 970), ("sshd.service", 972)]));
         assert_eq!(g.protected_reason(970), Some(ProtectedReason::SshService));
-        assert_eq!(g.protected_reason(971), Some(ProtectedReason::SshService));
         assert_eq!(g.protected_reason(972), Some(ProtectedReason::SshService));
     }
 
@@ -1818,16 +1878,21 @@ mod tests {
     #[test]
     fn n5_a_unitless_cgroup_spares_sshd_only_on_a_host_without_systemd() {
         let tmp = TempDir::new().unwrap();
+        // lot M19 (the re-check of #678): the host's sshd image, in the
+        // host's namespaces, adopted by init
+        let host = ssh_host(tmp.path());
         for (pid, cgroup) in [(980, "/docker/0123abcd"), (981, "/")] {
-            link_exe(tmp.path(), pid, SSHD_EXE);
-            proc_identity(tmp.path(), pid, 0, cgroup);
+            ssh_proc(tmp.path(), &host, pid, 1, 0, SSHD_EXE, cgroup, HOST_NS);
         }
         // unreadable cgroup
-        link_exe(tmp.path(), 982, SSHD_EXE);
-        proc_identity(tmp.path(), 982, 0, "/");
+        ssh_proc(tmp.path(), &host, 982, 1, 0, SSHD_EXE, "/", HOST_NS);
         fs::remove_file(tmp.path().join("982/cgroup")).unwrap();
-        let g = guard(tmp.path(), 10, ExemptPids::with_agent(10));
-        // PID 1 unknown, or outside a unit: no systemd — exe and uid 0 decide
+        // lot M19: a connection's sshd, the listener's child
+        ssh_proc(tmp.path(), &host, 984, 981, 0, SSHD_EXE, "/", HOST_NS);
+        let g = host_guard(tmp.path(), &host, Box::new(|_| None))
+            .with_main_pid(main_pids(&[("ssh.service", 983)]));
+        // PID 1 unknown, or outside a unit: no systemd — the host's sshd as
+        // root, adopted by init, decides
         for pid in [980, 981, 982] {
             assert_eq!(
                 g.protected_reason(pid),
@@ -1835,6 +1900,7 @@ mod tests {
                 "{pid}"
             );
         }
+        assert_eq!(g.protected_reason(984), None, "a connection's sshd");
         for init in ["/", "/lxc.payload.c1", "/init.scope/x"] {
             proc_identity(tmp.path(), 1, 0, init);
             for pid in [980, 981, 982] {
@@ -1862,8 +1928,7 @@ mod tests {
             v1("/user.slice/user-1000.slice/session-3.scope"),
         )
         .unwrap();
-        link_exe(tmp.path(), 983, SSHD_EXE);
-        proc_identity(tmp.path(), 983, 0, "/");
+        ssh_proc(tmp.path(), &host, 983, 1, 0, SSHD_EXE, "/", HOST_NS);
         fs::write(
             tmp.path().join("983/cgroup"),
             v1("/system.slice/ssh.service"),

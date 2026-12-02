@@ -779,13 +779,21 @@ the value holds.
   the COMBAT ladder isolate the host. What they attempt against the agent is
   still refused by the kernel and signed (`COMBAT_RECOVERY.md` §3.6).
   *For you:* nothing to do. A signed NEUTRALIZE outcome may now name a
-  spared `system-daemon(…)` or `admin-ssh-session(sshd)` (an
-  administrator's logged-in SSH session: logind's leader of an `sshd`
-  session and its child), and a COMBAT whose only offenders are such
+  spared `system-daemon(…)`, and a COMBAT whose only offenders are such
   processes kills nothing, does not isolate, and goes back to INVESTIGATE
-  for any other offender. Only the host's own binaries count (the file at
-  the path, root's, not a container's: a package manager in a container is
-  judged as any process).
+  for any other offender (a signed row NEUTRALIZE → INVESTIGATE). Only the
+  host's own binaries count (the file at the path, root's, not a
+  container's: a package manager in a container is judged as any process).
+- **Of SSH, only the listener is spared — never a session.** The SSH
+  service is now the host's own sshd image, in the host's namespaces, the
+  MainPID systemd records for `ssh.service` or `sshd.service`. Another
+  root sshd in that unit and a socket-activated `sshd@…` connection were
+  spared before and are not now. *For you:* a COMBAT can kill or contain
+  the SSH session you are logged in with (its shell, its tunnels, its
+  `sshd`): the way back in is the console and break-glass
+  (`COMBAT_RECOVERY.md` §3.6) — keep console access (hypervisor, BMC) and
+  the offline admin key at hand, and put your admin network in the
+  management carve-out (§2).
 - **An install never ends without `admin.pub`.** With a key file already at
   `/root/northnarrow-admin.key` and no `admin.pub`, `install.sh` used to
   warn and leave the agent with no admin socket; it now writes the new key
