@@ -792,7 +792,13 @@ the value holds.
   verified against it shows a `binary_integrity` degradation in
   `nn-admin status` (and a trust level below L3) until the configure step
   runs; a pending manifest the boot refuses is named in the signed
-  refusal.
+  refusal. The agent never replaces a name it finds at the pending
+  manifest's place: a name the hook could not remove (another name of a
+  protected file) is refused, said by the hook and signed, and no pending
+  manifest is put in place until one boot with both units masked removes
+  it. A key file (`admin.pub`, `agent.sig.key`) whose protection entry is
+  gone stays refused to every process outside the agent's family, and a
+  start that meets one inode under two names keeps both protections.
 - **A package's configure step killed after the agent's stop**: run again
   in the same boot (`dpkg --configure -a`), it starts the installed agent
   first — no key needed for that start — then the watchdog; without the key it then stops before its own

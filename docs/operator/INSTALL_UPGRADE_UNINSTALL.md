@@ -2375,7 +2375,11 @@ manager's run: they never outlive it.
   manifest to it (`nn-admin window-pending`): the agent puts its own copy
   in place, protected like the manifest — no process outside a window can
   write, replace or remove it while an agent runs — and if it refuses,
-  the hook leaves none (said). A pending manifest that does not match
+  the hook leaves none (said). The agent never replaces a name it finds
+  there: a name the hook could not remove (another name of a protected
+  file, such as a hard link to `admin.pub`) is refused, the hook says so,
+  and no pending manifest is put in place until one boot with both units
+  masked removes that name. A pending manifest that does not match
   every binary in place, or that names another manifest, is refused: the
   manifest's own verdict stands, and the signed refusal names why. An
   unpack that fails removes it. A pre-unpack hook of an older release

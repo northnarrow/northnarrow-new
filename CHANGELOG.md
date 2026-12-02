@@ -329,7 +329,16 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   binary differs) is named in the signed refusal; a start verified
   against it records a `binary_integrity` degradation, shown by
   `nn-admin status`, until the configure step runs. An unpack that fails
-  (`postrm abort-upgrade`) removes it.
+  (`postrm abort-upgrade`) removes it. Its fix round 2: the agent never
+  replaces a name it finds at the pending manifest's place (a name the
+  hook could not remove — a hard link to a key file — is refused, said and
+  signed), so an adoption never drops the protection of what a name points
+  at; it reads the staged file and the manifest only when each is one
+  regular file with one name, one adoption at a time, and checks the name
+  holds its copy once renamed. A key file whose protection entry is gone
+  stays refused to every process outside the agent's family (the eBPF
+  falls back to the key files' second map, fail closed); a start that
+  registers one inode under two names keeps the union of their flags.
 - Lot 2.4d: **a package's configure step killed after the agent's stop,
   run again in the same boot (`dpkg --configure -a`), brings the agent
   back** instead of failing
