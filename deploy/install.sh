@@ -3692,12 +3692,6 @@ pkg_pending_manifest() {   # [adopt]
     [[ $prov =~ ^[a-z-]{1,32}$ ]] || prov=package
     out=$(pkg_pending_file)
     rm -f -- "$out" "$out.nn-new" "$out.nn-adopt" || pending_name_left
-    # the fix round 2 of #677 (N1): a name the removal could not take (a
-    # link to a key file, whose names no window removes) is said; the
-    # running agent refuses to adopt over it, so no pending manifest is put
-    if [[ -e $out || -L $out ]]; then
-        echo "$NN_SELF: WARNING: $out could not be removed (another name of a protected file?): no pending install manifest can be put in place until it is gone — one boot with both units masked removes it" >&2
-    fi
     [[ -n ${NN_PKG_PENDING:-} ]] || return 0
     [[ -f $manifest && ! -L $manifest ]] || return 0
     for w in $NN_PKG_PENDING; do
