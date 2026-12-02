@@ -21,9 +21,11 @@
 # the nightly schedule and a manual dispatch run the lab's four guests (and
 # Debian 12, 6.1; Debian 13, 6.12), Ubuntu 26.04 (7.0, uutils coreutils;
 # lab PR 229) and AlmaLinux 9 (5.14 el9, SELinux enforcing; lot 1.10: the
-# RHEL family re-verified every night). The lockdown guests, the
-# nightly's other steps (test-e2e's counts, the security checks, respawn,
-# upgrade, uninstall, the .rpm's lifecycle) and the soak stay in the
+# RHEL family re-verified every night). Sunday's nightly also runs the
+# anti-tamper suite on Ubuntu 24.04, informational (lot 2.8b). The lockdown
+# guests, the nightly's other steps (test-e2e's counts, the other security
+# checks, respawn, upgrade, uninstall, the .rpm's lifecycle), the
+# anti-tamper suite on the other guests and the soak stay in the
 # self-hosted lab (docs/integration-test-runbook.md, "The CI VM gate").
 #
 # Policy. On a pull request the job is informational: it is not a required
@@ -85,7 +87,12 @@ on:
       - .cargo/**
       - .github/workflows/lab-vm.yml
   schedule:
-    - cron: "17 1 * * *" # 01:17 UTC every night: all six guests
+    # 01:17 UTC every night: all six guests. Sunday's night is an entry of
+    # its own (lot 2.8b, the review of #681): the weekly anti-tamper step
+    # below keys on it (github.event.schedule), not on the wall clock at
+    # the step's start, which a run queued for hours can carry into Monday.
+    - cron: "17 1 * * 1-6"
+    - cron: "17 1 * * 0" # Sunday: the same nightly, and the anti-tamper suite
   workflow_dispatch:
 
 # A newer push to a pull request supersedes its run; the nightly and a
@@ -391,6 +398,31 @@ jobs:
           deploy/lab/nn-lab.sh test-ignored 2>&1 | tee "$GATE_OUT/gate.log"
           echo "${PIPESTATUS[0]}" > "$GATE_OUT/gate.rc"
           exit 0
+
+      # Lot 2.8b: the anti-tamper suite (deploy/lab/adversarial/anti-tamper.sh,
+      # the C-cases: a refusal, its signed record and the end state per case)
+      # is no cargo test, so no step above runs it. Once a week, on Sunday's
+      # nightly (its own cron entry above: the trigger, not the clock), on
+      # one guest, after the privileged suites: its table goes to the job
+      # summary (every row that is not OK) and its log to the artefact.
+      # Informational (no id: the gate's verdict stays the suites'); the
+      # stage rounds run it on every guest. The suite is bounded below the
+      # step's own bound, so the summary is written when it overruns too.
+      - name: nn-lab.sh tamper-check (Sunday's nightly, ubuntu2404, informational)
+        if: steps.kvm.outputs.available == 'true' && github.event_name == 'schedule' && github.event.schedule == '17 1 * * 0' && matrix.distro == 'ubuntu2404'
+        continue-on-error: true
+        timeout-minutes: 90
+        run: |
+          set +e
+          timeout --kill-after=60 80m deploy/lab/nn-lab.sh tamper-check 2>&1 | tee "$GATE_OUT/tamper-check.log"
+          rc=${PIPESTATUS[0]}
+          {
+            echo "### Anti-tamper suite on \`$NN_LAB_DISTRO\` (weekly): rc=$rc"
+            echo
+            grep -E '^\| C[0-9]' "$GATE_OUT/tamper-check.log" | grep -vE '\| OK \|$' | head -80
+            grep -E '^anti-tamper check: ' "$GATE_OUT/tamper-check.log" | tail -1
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
 
       # Whatever happened after the KVM check, unless it found no KVM (that
       # step wrote the summary).

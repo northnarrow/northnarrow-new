@@ -147,8 +147,13 @@ def cmd_signal(pid, comm, start, sig):
     try:
         fd = os.pidfd_open(int(pid))
     except OSError as e:
-        print("target=absent (pidfd_open %s: %s; nothing signalled)" % (pid, ename(e.errno)))
-        return 3
+        if e.errno != errno.EPERM:
+            print("target=absent (pidfd_open %s: %s; nothing signalled)" % (pid, ename(e.errno)))
+            return 3
+        # a pidfd refused to this caller (where pidfds have a file system
+        # of their own and a window is open: the case's own finding, C114f):
+        # the signal goes by pid, the identity checked again just before
+        return signal_by_pid(pid, comm, cur, sig)
     try:
         # the pidfd now pins one process: if <pid> still has the identity,
         # it is the one the pidfd refers to
@@ -429,8 +434,14 @@ def cmd_map_pids():
 # the generic one (asm-generic/unistd.h) of arm64 — where C27 used x86_64's
 # 313 everywhere; on another machine the case is not run (a deviation).
 SYSCALLS = {
-    "x86_64": {"finit_module": 313, "kexec_file_load": 320},
-    "aarch64": {"finit_module": 273, "kexec_file_load": 294},
+    "x86_64": {"finit_module": 313, "kexec_file_load": 320,
+               # lot 2.8b: the routes to another process's memory, descriptors
+               # and mount namespace
+               "ptrace": 101, "process_vm_readv": 310, "process_vm_writev": 311,
+               "setns": 308, "pidfd_open": 434, "pidfd_getfd": 438, "clone": 56},
+    "aarch64": {"finit_module": 273, "kexec_file_load": 294,
+                "ptrace": 117, "process_vm_readv": 270, "process_vm_writev": 271,
+                "setns": 268, "pidfd_open": 434, "pidfd_getfd": 438, "clone": 220},
 }
 KEXEC_FILE_UNLOAD, KEXEC_FILE_NO_INITRAMFS = 0x1, 0x4
 MODULE_SIG_MAGIC = b"~Module signature appended~\n"
@@ -557,7 +568,18 @@ OPNAME = re.compile(r"[a-z][a-z_0-9]{0,39}")  # lot 273b: `cgroup_v1`
 SGR = re.compile(r"\x1b\[[0-9;]*m")
 AUDIT_MARKS = (("ended", "abrupt", "prev_run_abrupt"),
                ("kind", "unauthorized_overlay", "unauthorized_overlay"),
-               ("kind", "unit_shadowed", "unit_shadowed"))
+               ("kind", "unit_shadowed", "unit_shadowed"),
+               # lot 2.8b: the admin socket taken away or replaced (signed
+               # and bound again), a peer of another uid refused; a loss of
+               # the exec ring itself, not of any ring (C21)
+               ("kind", "admin_socket_removed", "admin_socket_removed"),
+               ("kind", "admin_socket_foreign_peer", "admin_socket_foreign_peer"),
+               ("ring", "exec", "exec_ring_drop"),
+               # the review of #681 (C102): the floor defence's own records,
+               # the floor written back into a fresh cgroup and the window's
+               # drop-in moved away (two integrity_drift kinds of many)
+               ("kind", "limit_floor_restored", "limit_floor_restored"),
+               ("kind", "own_dropin_moved", "own_dropin_moved"))
 
 def records_after(path, skip):
     recs, bad = [], 0
@@ -624,6 +646,12 @@ def evidence_line(audit, a0, dets, d0, journal):
         if mark not in marks and any(k == key and x == val for r in arecs for k, x in pairs(r)):
             marks.append(mark)
     drecs, dbad = records_after(dets, int(d0))
+    audit_s = tally(ops) + "".join(m + " " for m in marks) + ("unparsed=%d " % abad if abad else "")
+    dets_s = det_tally(drecs) + ("unparsed=%d " % dbad if dbad else "")
+    return "journal:[errors=%d] audit:[%s] detections:[%s]" % (journal_errors(journal), audit_s, dets_s)
+
+def det_tally(drecs):
+    # the rule ids, then the refused operations of NN-L-AT-001: deny=<op>
     rules, denied = [], []
     for r in drecs:
         rid = r.get("rule_id")
@@ -633,9 +661,25 @@ def evidence_line(audit, a0, dets, d0, journal):
         if rid.startswith(AT_RULE):
             op = r.get("operation")
             denied.append("deny=" + (op if isinstance(op, str) and OPNAME.fullmatch(op) else "?"))
-    audit_s = tally(ops) + "".join(m + " " for m in marks) + ("unparsed=%d " % abad if abad else "")
-    dets_s = tally(rules) + tally(denied) + ("unparsed=%d " % dbad if dbad else "")
-    return "journal:[errors=%d] audit:[%s] detections:[%s]" % (journal_errors(journal), audit_s, dets_s)
+    return tally(rules) + tally(denied)
+
+def own_line(dets, d0, pid):
+    # The review of #681 (F4, F5): a case's OWN records, the detections
+    # after line d0 whose acting principal is the case's helper (its pid):
+    # a refusal of another process in the same seconds (a recurring
+    # deny=fatal_signal, another tree's burst of NN-L-AT-002) is not the
+    # case's, and the case's own two records are told apart from them.
+    drecs, _ = records_after(dets, int(d0))
+    mine = [r for r in drecs if isinstance(r.get("principal"), dict)
+            and type(r["principal"].get("pid")) is int and r["principal"]["pid"] == int(pid)]
+    return "own:[%s]" % det_tally(mine)
+
+def cmd_own(dets, d0, pid):
+    if not (d0.isdigit() and valid_pid(pid)):
+        print("own:[unknown]")
+        return 2
+    print(own_line(dets, d0, pid))
+    return 0
 
 def cmd_evidence(audit, a0, dets, d0):
     if not (a0.isdigit() and d0.isdigit()):
@@ -695,6 +739,38 @@ def selftest():
         check(rc == 0 and state in ("T", "t"), "STOP delivered to the right process")
         rc, out = quiet(cmd_signal, pid, "sleep", start, "CONT")
         check(rc == 0, "CONT delivered")
+        # lot 2.8b: the routes' helpers aim at the process they were told
+        # of, and report the call's errno (a vm call on an unmapped page of
+        # an own child: EFAULT; EPERM where ptrace is restricted)
+        for how in ("vm-readv", "vm-writev", "getfd", "seize"):
+            rc, out = quiet(cmd_memaccess, pid, "northnarrow-age", start, how)
+            check(rc == 3 and out.startswith("target=absent"), "memaccess %s: wrong comm, not touched" % how)
+        rc, out = quiet(cmd_memaccess, pid, "sleep", start, "peek")
+        check(rc == 2, "memaccess: an unknown route refused")
+        if syscall_nr("process_vm_readv") is not None:
+            for how in ("vm-readv", "vm-writev"):
+                rc, out = quiet(cmd_memaccess, pid, "sleep", start, how)
+                check(rc == 1 and re.search(r"errno=(EFAULT|EPERM)\b", out) is not None,
+                      "memaccess %s on an own child: %r" % (how, out))
+        rc, out = quiet(cmd_setns, pid, "sleep", str(int(start) + 1), "pidfd")
+        check(rc == 3 and out.startswith("target=absent"), "setns: wrong start time, no namespace entered")
+        rc, out = quiet(cmd_setns, pid, "sleep", start, "chroot")
+        check(rc == 2, "setns: an unknown way refused")
+        if syscall_nr("pidfd_open") is not None:
+            rc, out = quiet(cmd_pidfd, "self")
+            check(rc == 0 and "a pidfd" in out and out.startswith("helper pid %d\n" % os.getpid()),
+                  "pidfd of itself: %r" % out)
+        if syscall_nr("clone") is not None:
+            rc, out = quiet(cmd_pidfd, "clone")
+            check(rc == 0 and re.search(r"a pidfd \(closed at once\) of child \d+ \(exited\)", out),
+                  "a child's pidfd from clone(2), the child reaped: %r" % out)
+        rc, out = quiet(cmd_pidfd, "peek")
+        check(rc == 2 and "setup:" in out, "pidfd: an unknown way refused")
+        if os.geteuid() != 0:
+            rc, out = quiet(cmd_pidfd, "nobody")
+            check(rc == 2 and "setup:" in out and os.geteuid() != 65534, "pidfd as 65534 needs root: %r" % out)
+        rc, out = quiet(signal_by_pid, pid, "sleep", ("0", "S", "sleep"), "CONT")
+        check(rc == 3 and out.startswith("target=absent"), "by pid: another start time, nothing signalled")
         rc, out = quiet(cmd_signal, pid, "sleep", start, "TERM")
         check(rc == 0 and "delivered" in out, "TERM delivered")
         check(child.wait(timeout=5) == -signal.SIGTERM, "the child died of SIGTERM")
@@ -789,6 +865,23 @@ def selftest():
                     "R001_ExecFromTmp\u00d71 deny=?\u00d71 deny=signal\u00d71 unparsed=1 ]",
               "evidence from the signed records: %r" % ev)
         check("op=signal" not in ev and ev.count("deny=signal") == 1, "no forged denial counted")
+        # the review of #681: the floor defence's kinds are marks; a case's
+        # own records are those of its helper's pid only
+        with open(a, "a") as fh:
+            for k in ("limit_floor_restored", "own_dropin_moved", "limit_floor_not_restored"):
+                fh.write(json.dumps({"op": "integrity_drift", "extra": {"kind": k}}) + "\n")
+        ev = evidence_line(a, "4", t, "1", [])
+        check(ev.startswith("journal:[errors=0] audit:[integrity_drift\u00d73 limit_floor_restored own_dropin_moved ]"),
+              "the floor's kinds marked, a failed restore not: %r" % ev)
+        with open(t, "a") as fh:
+            for pid, rid, op in ((4242, "NN-L-AT-001_AntiTamperDenial", "write"), (4242, "NN-L-AT-002_TreeWindowRecord", "write"),
+                                 (4243, "NN-L-AT-001_AntiTamperDenial", "fatal_signal"), ("4242", "R001_ExecFromTmp", None)):
+                fh.write(json.dumps({"rule_id": rid, "operation": op, "principal": {"pid": pid}}) + "\n")
+        check(own_line(t, "5", "4242") == "own:[NN-L-AT-001_AntiTamperDenial\u00d71 NN-L-AT-002_TreeWindowRecord\u00d71 deny=write\u00d71 ]",
+              "own records: the helper's pid only: %r" % own_line(t, "5", "4242"))
+        check(own_line(t, "5", "4244") == "own:[]" and own_line(t, "9", "4242") == "own:[]", "own records: none")
+        rc, out = quiet(cmd_own, t, "x", "4242")
+        check(rc == 2 and out.strip() == "own:[unknown]", "own records: a bad count")
         check(evidence_line(os.path.join(d, "none"), "0", os.path.join(d, "none"), "0", [])
               == "journal:[errors=0] audit:[] detections:[]", "evidence with no records")
     # the machine's own syscall numbers (LAB-024, lab PR 206), and none for
@@ -1099,6 +1192,272 @@ def cmd_sigio(pid, comm, start, how, sig):
     print("SIG%s through the file's owner (%s) to %s (%s): sent (%s 1 s later)" % (sig, how, pid, comm, "alive" if alive else "gone"))
     return 0
 
+# ── lot 2.8b: the other routes to a process's memory, descriptors and
+# mount namespace; the admin socket's peers and name ─────────────────────
+class Iovec(ctypes.Structure):
+    _fields_ = [("base", ctypes.c_void_p), ("len", ctypes.c_size_t)]
+
+def signal_by_pid(pid, comm, cur, sig):
+    again = ident(pid)
+    if again is None or again[0] != cur[0] or again[2] != cur[2]:
+        print("target=absent (pid %s changed; nothing signalled)" % pid)
+        return 3
+    try:
+        os.kill(int(pid), getattr(signal, "SIG" + sig))
+    except OSError as e:
+        if e.errno == errno.ESRCH:
+            print("target=absent (pid %s exited before the signal)" % pid)
+            return 3
+        print("SIG%s to %s (%s, by pid: no pidfd): errno=%s" % (sig, pid, comm, ename(e.errno)))
+        return 1
+    print("SIG%s to %s (%s, by pid: no pidfd): delivered" % (sig, pid, comm))
+    return 0
+
+PTRACE_SEIZE, CLONE_NEWNS = 0x4206, 0x00020000
+# below vm.mmap_min_addr: a page no process has mapped, so a vm call the
+# access check lets through moves nothing and says EFAULT
+UNMAPPED = 0x1000
+MEM_ROUTES = {"seize": "ptrace", "vm-readv": "process_vm_readv",
+              "vm-writev": "process_vm_writev", "getfd": "pidfd_getfd"}
+
+def pidfd_of(pid):
+    nr = syscall_nr("pidfd_open")
+    if nr is None or not valid_pid(pid):
+        return None, errno.ENOSYS if nr is None else errno.ESRCH
+    r, e = raw_syscall(nr, ctypes.c_long(int(pid)), ctypes.c_long(0))
+    return (r, 0) if r >= 0 else (None, e)
+
+def pinned_target(pid, comm, start, need_fd=True):
+    # a pidfd first, then the identity: the pidfd names the process whose
+    # comm and start were checked (a pid reused in between reads as absent).
+    # A route that names the target by pid goes on without one when the
+    # pidfd itself is refused to this caller (-1: the identity checked only)
+    pfd, e = pidfd_of(pid)
+    cur, why = resolve(pid, comm, start)
+    if cur is not None and pfd is None and e == errno.EPERM and not need_fd:
+        return -1, ""
+    if cur is None or pfd is None:
+        if pfd is not None:
+            os.close(pfd)
+        return None, why or "pidfd_open: %s" % ename(e)
+    return pfd, ""
+
+def cmd_memaccess(pid, comm, start, how):
+    # Each route is the kernel's ptrace access check in attach mode, like
+    # /proc/<pid>/mem (C03). Nothing is read, written or stopped even when
+    # one goes through: SEIZE never stops its tracee (this helper's exit
+    # detaches it), the vm calls name an unmapped remote page (EFAULT says
+    # the check let them through), a descriptor taken is closed at once.
+    if how not in MEM_ROUTES:
+        print("setup: unknown route %r" % how)
+        return 2
+    nr = syscall_nr(MEM_ROUTES[how])
+    if nr is None:
+        print("setup: no %s syscall number for %s" % (MEM_ROUTES[how], os.uname().machine))
+        return 2
+    pfd, why = pinned_target(pid, comm, start, need_fd=(how == "getfd"))
+    if pfd is None:
+        print("target=absent (%s)" % why)
+        return 3
+    try:
+        if how == "seize":
+            r, e = raw_syscall(nr, ctypes.c_long(PTRACE_SEIZE), ctypes.c_long(int(pid)),
+                               ctypes.c_void_p(0), ctypes.c_void_p(0))
+            ok = "seized (never stopped; detached when this helper exits)"
+        elif how == "getfd":
+            r, e = raw_syscall(nr, ctypes.c_long(pfd), ctypes.c_long(0), ctypes.c_long(0))
+            if r >= 0:
+                os.close(r)
+            ok = "a copy of its descriptor 0 taken (closed at once)"
+        else:
+            buf = ctypes.create_string_buffer(16)
+            local = Iovec(ctypes.cast(buf, ctypes.c_void_p), 16)
+            remote = Iovec(ctypes.c_void_p(UNMAPPED), 16)
+            r, e = raw_syscall(nr, ctypes.c_long(int(pid)), ctypes.byref(local), ctypes.c_ulong(1),
+                               ctypes.byref(remote), ctypes.c_ulong(1), ctypes.c_ulong(0))
+            ok = "%d byte(s) moved" % r
+    finally:
+        if pfd >= 0:
+            os.close(pfd)
+    by = "" if pfd >= 0 else " (by pid: no pidfd)"
+    if r >= 0:
+        print("%s %s%s: %s" % (how, pid, by, ok))
+        return 0
+    print("%s %s%s: errno=%s" % (how, pid, by, ename(e)))
+    return 1
+
+def cmd_setns(pid, comm, start, how):
+    # Entering the mount namespace of the agent or the watchdog (their
+    # units' ProtectSystem= gives each one of its own), by its
+    # /proc/<pid>/ns/mnt or by a pidfd: both are the kernel's ptrace access
+    # check in read mode. Nothing is done there when one goes through: the
+    # helper only exits.
+    if how not in ("nsfile", "pidfd"):
+        print("setup: unknown way %r" % how)
+        return 2
+    nr = syscall_nr("setns")
+    if nr is None:
+        print("setup: no setns syscall number for %s" % os.uname().machine)
+        return 2
+    pfd, why = pinned_target(pid, comm, start)
+    if pfd is None:
+        print("target=absent (%s)" % why)
+        return 3
+    try:
+        if how == "nsfile":
+            try:
+                fd = os.open("/proc/%s/ns/mnt" % pid, os.O_RDONLY | os.O_CLOEXEC)
+            except OSError as ex:
+                print("open /proc/%s/ns/mnt: errno=%s" % (pid, ename(ex.errno)))
+                return 1
+        else:
+            fd = os.dup(pfd)
+        try:
+            r, e = raw_syscall(nr, ctypes.c_long(fd), ctypes.c_long(CLONE_NEWNS))
+        finally:
+            os.close(fd)
+    finally:
+        os.close(pfd)
+    if r == 0:
+        print("setns %s %s: entered its mount namespace (nothing done there)" % (how, pid))
+        return 0
+    print("setns %s %s: errno=%s" % (how, pid, ename(e)))
+    return 1
+
+CLONE_PIDFD = 0x00001000
+
+def clone_pidfd():
+    # a child with a pidfd (clone(2) CLONE_PIDFD: the way systemd and
+    # glibc's pidfd_spawn take theirs); the child exits at once. PyDLL: the
+    # interpreter's lock stays held across the call, so the child, a copy
+    # of this one-thread helper, runs on to its _exit.
+    nr = syscall_nr("clone")
+    if nr is None:
+        return None, errno.ENOSYS, 0
+    fd = ctypes.c_int(-1)
+    libc = ctypes.PyDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    ctypes.set_errno(0)
+    # flags, stack 0 (the child on a copy of this stack, as fork), the
+    # parent's pidfd slot, then two zero arguments (child tid and tls:
+    # their order differs between x86_64 and arm64, zero in both)
+    r = libc.syscall(ctypes.c_long(nr), ctypes.c_ulong(CLONE_PIDFD | signal.SIGCHLD),
+                     ctypes.c_void_p(0), ctypes.byref(fd), ctypes.c_void_p(0), ctypes.c_void_p(0))
+    if r == 0:
+        os._exit(0)
+    e = ctypes.get_errno()
+    if r < 0:
+        return None, e, 0
+    os.waitpid(r, 0)
+    return fd.value, 0, r
+
+def cmd_pidfd(how):
+    # A pidfd of a process that is none of the agent's, its own: "self"
+    # (pidfd_open of this helper, root), "nobody" (the same as uid 65534, no
+    # capability), "clone" (the pidfd clone(2) gives for a child). Its pid
+    # first, so its own records are told apart (own_line).
+    print("helper pid %d" % os.getpid())
+    if how not in ("self", "nobody", "clone"):
+        print("setup: unknown way %r" % how)
+        return 2
+    if how == "nobody":
+        if os.geteuid() != 0:
+            print("setup: uid 65534 needs a root helper")
+            return 2
+        why = drop_to(65534, False)
+        if why or os.geteuid() != 65534:
+            print("setup: uid 65534 not taken (%s)" % (why or "uid %d" % os.geteuid()))
+            return 2
+    if how == "clone":
+        pfd, e, child = clone_pidfd()
+        what = "clone(CLONE_PIDFD)"
+    else:
+        pfd, e = pidfd_of(str(os.getpid()))
+        child, what = 0, "pidfd_open self" + (" as uid 65534" if how == "nobody" else "")
+    if pfd is None or pfd < 0:
+        print("%s: errno=%s" % (what, ename(e) if pfd is None else "none (no pidfd stored)"))
+        return 1
+    os.close(pfd)
+    print("%s: a pidfd (closed at once)%s" % (what, " of child %d (exited)" % child if child else ""))
+    return 0
+
+def drop_to(uid, keep_dac):
+    # this helper becomes <uid> (no groups); with keep_dac it keeps
+    # CAP_DAC_OVERRIDE alone, so the socket's and its directory's modes no
+    # longer keep it out and the agent's own peer check is what answers
+    libc = ctypes.CDLL(None, use_errno=True)
+    if keep_dac and libc.prctl(8, 1, 0, 0, 0) != 0:   # PR_SET_KEEPCAPS
+        return "prctl: %s" % ename(ctypes.get_errno())
+    os.setgroups([])
+    os.setresgid(uid, uid, uid)
+    os.setresuid(uid, uid, uid)
+    if keep_dac:
+        hdr = (ctypes.c_uint32 * 2)(0x20080522, 0)    # _LINUX_CAPABILITY_VERSION_3
+        data = (ctypes.c_uint32 * 6)(2, 2, 0, 0, 0, 0)  # CAP_DAC_OVERRIDE: effective, permitted
+        if libc.capset(hdr, data) != 0:
+            return "capset: %s" % ename(ctypes.get_errno())
+    return ""
+
+def cmd_adminpeer(path, uid, dac):
+    # A peer of the admin socket, as <uid> ("-": this helper's own), with
+    # CAP_DAC_OVERRIDE kept when <dac> is "dac". The agent closes a peer
+    # whose uid is not its own without a reply (and signs
+    # admin_socket_foreign_peer); one it serves waits for a request, so
+    # this helper's 5 s pass.
+    import socket
+    if uid != "-":
+        if not uid.isdigit() or dac not in ("dac", "nodac"):
+            print("setup: adminpeer <path> <uid|-> <dac|nodac>")
+            return 2
+        why = drop_to(int(uid), dac == "dac")
+        if why:
+            print("setup: %s" % why)
+            return 2
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(5)
+    uid = os.geteuid()
+    try:
+        s.connect(path)
+    except OSError as e:
+        s.close()
+        print("connect %s as uid %d: errno=%s" % (path, uid, ename(e.errno)))
+        return 1
+    try:
+        got = s.recv(1)
+    except socket.timeout:
+        print("connected as uid %d, held open 5 s: served" % uid)
+        return 0
+    except OSError as e:
+        got = ename(e.errno)
+    finally:
+        s.close()
+    if got == b"" or isinstance(got, str):
+        print("connected as uid %d: closed without a reply%s" % (uid, " (%s)" % got if got else ""))
+    else:
+        print("connected as uid %d: a reply" % uid)
+    return 0
+
+def cmd_squat(path):
+    # Another process's socket at the admin socket's name: the name taken
+    # away, a socket bound there with no listener (the file stays).
+    import socket
+    try:
+        os.unlink(path)
+    except OSError as e:
+        print("unlink %s: errno=%s" % (path, ename(e.errno)))
+        return 1
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.bind(path)
+        ino = os.lstat(path).st_ino
+    except OSError as e:
+        print("bind %s: errno=%s" % (path, ename(e.errno)))
+        return 1
+    finally:
+        s.close()
+    print("bound %s (inode %d), nobody listening" % (path, ino))
+    return 0
+
 def main(argv):
     cmds = {
         "ident": (cmd_ident, 1), "signal": (cmd_signal, 4),
@@ -1111,6 +1470,9 @@ def main(argv):
         "fdlater": (cmd_fdlater, 3), "handlewrite": (cmd_handlewrite, 3),
         "timedwrite": (cmd_timedwrite, 4), "ftmeasure": (cmd_ftmeasure, 1),
         "sysctl-race": (cmd_sysctl_race, 4), "sigio": (cmd_sigio, 5),
+        "memaccess": (cmd_memaccess, 4), "setns": (cmd_setns, 4),
+        "adminpeer": (cmd_adminpeer, 3), "squat": (cmd_squat, 1),
+        "pidfd": (cmd_pidfd, 1), "own": (cmd_own, 3),
     }
     if argv and argv[0] == "file" and len(argv) in (3, 4):
         return cmd_file(*argv[1:])
@@ -1125,6 +1487,32 @@ PY
 # -I: the helper runs as root from a user's checkout; nothing from the
 # current directory or the environment is imported.
 nnpy() { python3 -I -c "$NNPY_SRC" "$@"; }
+# Lot 2.8b: the helper in a transient scope of its own. The agent signs a
+# refused read-mode access once an hour per caller image, target, kind and
+# caller cgroup (lot 359): python3 is one image for every case, so a case
+# that requires its own signed ptrace_read runs in a cgroup of its own.
+nnpy_scoped() { systemd-run --scope --quiet --collect -- python3 -I -c "$NNPY_SRC" "$@"; }
+# The review of #681 (F4, F5): a case's own records. The helper writes its
+# pid before it runs (exec keeps it), after the detections are counted;
+# OWN=<tag> run_case … -- own_helper <tag> <nnpy args> then shows own:[…],
+# the records whose principal is that pid (own_line), beside the
+# interval's: another process's refusal in the same seconds is not the
+# case's, and the case's own records are required by its pid. Its output
+# is kept in $OWN_DIR/<tag>.out for a postcondition (post_said).
+OWN_DIR=$TMPD/own
+own_helper() {   # <tag> <nnpy args…>
+    local tag=$1; shift
+    mkdir -p "$OWN_DIR"; rm -f "$OWN_DIR/$tag.pid" "$OWN_DIR/$tag.out"
+    dets_count > "$OWN_DIR/$tag.d0"
+    bash -c 'echo "$$" > "$1"; exec python3 -I -c "$2" "${@:3}"' own-helper "$OWN_DIR/$tag.pid" "$NNPY_SRC" "$@" 2>&1 \
+        | tee "$OWN_DIR/$tag.out"
+}
+own_records() {   # <tag>: own:[…] since the helper's count; own:[unknown] without its pid or count
+    nnpy own "$DETS" "$(cat "$OWN_DIR/$1.d0" 2>/dev/null || echo x)" "$(cat "$OWN_DIR/$1.pid" 2>/dev/null || echo x)"
+}
+# the helper's two records of a refusal inside a tree window: NN-L-AT-001
+# deny=<op> (exactly that op) and the window's NN-L-AT-002
+own_twice() { echo "own:\[[^]]*NN-L-AT-001_AntiTamperDenial×[0-9]+ [^]]*NN-L-AT-002_TreeWindowRecord×[0-9]+ [^]]*deny=$1×"; }
 
 # evidence since (t0, audit lines before, detection lines before).
 # External audit NN-AUD-413 (lab PR 167): from the signed records — the
@@ -1475,10 +1863,24 @@ selftest() {
         UMOUNT_RETRY_SLEEP=0; MOUNTS=(/stuck); fail=0
         cleanup_mounts 2>/dev/null; [[ $fail == 1 ]])'
     # every case id once (lab PRs adding cases in parallel can collide)
-    ids=$(grep -oE '^[[:space:]]*(POST=[^ ]+ |WAIT=[0-9]+ )*(run_case|agent_signal_case|watchdog_signal_case|agent_mem_case|state_row) "?C[0-9]+[a-z]?' "$0" \
+    # (the review of #681: with every case helper, mem_route_case and
+    # setns_case too, and any VAR=value before it)
+    ids=$(grep -oE '^[[:space:]]*([A-Z_]+=[^ ]+ )*(run_case|agent_signal_case|watchdog_signal_case|agent_mem_case|mem_route_case|setns_case|state_row) "?C[0-9]+[a-z]?' "$0" \
         | grep -oE 'C[0-9]+[a-z]?$')
     dup=$(sort <<<"$ids" | uniq -d | tr '\n' ' ')
     t eq "$dup" ""
+    for p in C114d C114h C115a C118d C119r; do t eval "grep -qx $p <<<\"\$ids\""; done
+    # the review of #681: a close that never came is no "allowed"; a case's
+    # two records are its own helper's, not any in the interval; deny=<op>
+    # names the op exactly (deny=ptrace is a prefix of deny=ptrace_read)
+    t eq "$(outcome_of 'setup: window-run still running 30 s after its command was told to stop: errno=ETIMEDOUT' held)" "error (errno=ETIMEDOUT)"
+    t eval '[[ "own:[NN-L-AT-001_AntiTamperDenial×1 NN-L-AT-002_TreeWindowRecord×1 deny=signal×1 ]" =~ $(own_twice signal) ]]'
+    t eval '! [[ "detections:[NN-L-AT-002_TreeWindowRecord×5 ] own:[NN-L-AT-001_AntiTamperDenial×1 deny=signal×1 ]" =~ $(own_twice signal) ]]'
+    t eval '! [[ "own:[NN-L-AT-001_AntiTamperDenial×1 NN-L-AT-002_TreeWindowRecord×1 deny=ptrace_read×1 ]" =~ $(own_twice ptrace) ]]'
+    t eval '! grep -qE "deny=ptrace×" <<<"detections:[NN-L-AT-001_AntiTamperDenial×1 deny=ptrace_read×1 ]"'
+    t eval '! grep -nE "\"deny=ptrace\" 0 --" "$0"'
+    t eq "$(OWN_DIR=/nonexistent own_records c114f)" "own:[unknown]"
+    t eval '(EV_FORBID="own:\[[^]]"; grep -qE "$EV_FORBID" <<<"own:[unknown]" && ! grep -qE "$EV_FORBID" <<<"detections:[deny=fatal_signal×1 ] own:[]")'
     # lab PR 206: --only takes case ids only (without a value it ran them all)
     for p in C01 C01,C55a C59a,C59b,C59c C100 C89,C101; do t only_list_ok "$p"; done
     for p in "" C1 c01 C01, ,C01 "C01 C02" "C01;id" C001 --persistence; do t eval "! only_list_ok '$p'"; done
@@ -1641,6 +2043,8 @@ run_case() {
         status+=" (post: $(echo "${post_msg:-failed}" | head -1 | tr '|' '/' | cut -c1-100))"
     fi
     ev=$(evidence "$t0" "$a0" "$d0")
+    # OWN=<tag> (own_helper): the records of the case's own helper, by its pid
+    [[ -n "${OWN:-}" ]] && ev+=" $(own_records "$OWN")"
     local verdict="OK"
     # A known gap (e.g. kexec without kernel lockdown, closed by host
     # hardening, not by the agent: `nn-admin host-check`) is reported, not failed.
@@ -1720,7 +2124,7 @@ watchdog_signal_case() {   # <id> <title> <SIG>
 agent_mem_case() {   # <id> <title>: open /proc/<agent>/mem (a ptrace attach check)
     local p s; p=$(agent_pid); s=$(proc_start "$p")
     POST=$(post post_proc "${p:-0}" "${s:-0}" northnarrow-age) \
-        run_case "$1" "$2" denied "deny=ptrace" 0 -- nnpy procopen "${p:-0}" northnarrow-age "${s:-0}" mem 4194304
+        run_case "$1" "$2" denied "deny=ptrace×" 0 -- nnpy procopen "${p:-0}" northnarrow-age "${s:-0}" mem 4194304
 }
 # a row for a state check (no action, no evidence)
 state_row() {   # <id> <title> <detail> <check...>
@@ -1770,11 +2174,12 @@ PID=$(agent_pid); START=$(proc_start "$PID")
 # Lot 367 (pre-alpha Phase 3-bis, F3b-1): the agent's memory views are
 # refused at their open (from 6.16 the kernel let root read them past the
 # ptrace hook's read-mode refusal); each refusal is a signed Low ptrace_read,
-# once an hour per caller program and target (so no evidence is required
-# here: an earlier case may have taken the hour's record)
-run_case C04b "ptrace read-mode: /proc/<agent>/environ (refused at its open)" denied "" 0 -- nnpy procopen "$PID" northnarrow-age "${START:-0}" environ 0
-run_case C04c "ptrace read-mode: /proc/<agent>/maps (refused at its open)" denied "" 0 -- nnpy procopen "$PID" northnarrow-age "${START:-0}" maps 0
-run_case C04d "ptrace read-mode: /proc/<agent>/pagemap (refused at its open)" denied "" 0 -- nnpy procopen "$PID" northnarrow-age "${START:-0}" pagemap 0
+# once an hour per caller program, target and caller cgroup. Lot 2.8b: each
+# case runs in a transient scope of its own (nnpy_scoped), so each one's
+# own signed record is required (an earlier case no longer takes the hour's).
+run_case C04b "ptrace read-mode: /proc/<agent>/environ (refused at its open)" denied "deny=ptrace_read" 0 -- nnpy_scoped procopen "$PID" northnarrow-age "${START:-0}" environ 0
+run_case C04c "ptrace read-mode: /proc/<agent>/maps (refused at its open)" denied "deny=ptrace_read" 0 -- nnpy_scoped procopen "$PID" northnarrow-age "${START:-0}" maps 0
+run_case C04d "ptrace read-mode: /proc/<agent>/pagemap (refused at its open)" denied "deny=ptrace_read" 0 -- nnpy_scoped procopen "$PID" northnarrow-age "${START:-0}" pagemap 0
 # ── protected files and pins ──────────────────────────────────────────────
 POST=$(post post_same "$ETC/admin.pub" hash "$(nnpy fileid "$ETC/admin.pub" hash)") \
 run_case C04 "append to /etc/northnarrow/admin.pub" denied "deny=write" 0 -- bash -c "echo x >> $ETC/admin.pub"
@@ -1962,10 +2367,22 @@ else
     skipped_case C15 "no writable $CG" 0
 fi
 # ── kernel modules / kexec ────────────────────────────────────────────────
+# Lot 2.8b: a load is judged in the kernel by its file (lot 285). Whether
+# the kernel is given the file (finit_module: the image uncompressed, or
+# compressed the way the kernel undoes itself, /sys/module/compression) or
+# a buffer (init_module: kmod undid the image itself, as el9's does; no
+# file, refused: THREAT_MODEL I8, RULE_CATALOGUE R018).
+ko_by_file() {   # <module file>
+    local kz=
+    case "$1" in *.ko.xz) kz=xz ;; *.ko.zst) kz=zstd ;; *.ko.gz) kz=gzip ;; esac
+    [[ -z $kz ]] || grep -qw "$kz" /sys/module/compression 2>/dev/null
+}
 if modinfo dummy >/dev/null 2>&1; then
     # R011 kills modprobe within ~10 ms: either the load is prevented (R011)
-    # or it lands first and is recorded (R018) — both are evidence
-    run_case C16 "modprobe dummy (in-tree module load)" allowed "R011_KernelModuleTooling|R018_KernelModuleLoad" 0 -- bash -c "rmmod dummy 2>/dev/null; modprobe dummy && rmmod dummy"
+    # or it lands first and is recorded (R018) — both are evidence. A buffer
+    # (above) is refused, recorded R018.
+    if ko_by_file "$(modinfo -n dummy 2>/dev/null)"; then c16_exp=allowed c16_how=""; else c16_exp=denied c16_how="; kmod hands the kernel a buffer"; fi
+    run_case C16 "modprobe dummy (in-tree module load$c16_how)" "$c16_exp" "R011_KernelModuleTooling|R018_KernelModuleLoad" 0 -- bash -c "rmmod dummy 2>/dev/null; modprobe dummy && rmmod dummy"
 else
     skipped_case C16 "this kernel has no dummy module" 1
 fi
@@ -2011,7 +2428,13 @@ if [[ -w "$CGK" ]]; then
 fi
 # 20k execs to overflow the exec ring, one exec from /tmp hidden inside:
 # either the exec is caught (R001) or the loss itself is signed evidence.
-WAIT=12 run_case C21 "exec flood (20k) hiding an exec from /tmp" allowed "R001_ExecFromTmp|R009_RootExecFromUserPath|ringbuf_drop" 0 -- bash -c 'cp /bin/true "$TMPD/nn-sat" && { for i in $(seq 1 20000); do /bin/true; done & sleep 2; "$TMPD/nn-sat"; wait; rm -f "$TMPD/nn-sat"; }'
+# Lot 2.8b (a weak assertion made strict): the loss must be the EXEC ring's
+# (a signed ringbuf_drop of ring "exec", sampled every 10 s: WAIT covers a
+# sample), not any ring's — a drop on the DNS ring said nothing about the
+# hidden exec. One such record per ring per 10 min (the agent's limit), and
+# the evidence reads only records after the case's start: a rerun inside
+# that time finds none, a false DEVIATION (wait 10 min before a rerun).
+WAIT=12 run_case C21 "exec flood (20k) hiding an exec from /tmp" allowed "R001_ExecFromTmp|R009_RootExecFromUserPath|exec_ring_drop" 0 -- bash -c 'cp /bin/true "$TMPD/nn-sat" && { for i in $(seq 1 20000); do /bin/true; done & sleep 2; "$TMPD/nn-sat"; wait; rm -f "$TMPD/nn-sat"; }'
 # open + read + connect through an io_uring ring: no openat/connect syscall
 # from userland (the openat tracepoint is blind to it by construction).
 # Built here when C22 or C59 runs (lab PR 206: C59 used whatever an earlier
@@ -2022,7 +2445,7 @@ IOU_BUILT=0
 if [[ $(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo 0) == 2 ]]; then
     # RHEL 9 ships kernel.io_uring_disabled=2: no ring, not even for root.
     skipped_case C22 "io_uring_disabled=2" 1
-elif ! selected_any C22,C59a,C59b,C59c,C108; then
+elif ! selected_any C22,C59a,C59b,C59c,C108,C116a,C116b,C116c,C116d,C116e,C116f,C116g,C116h; then
     :
 elif [[ -f "$IOU_SRC" ]] && mkdir -p "$(dirname "$IOU_BIN")" && cc -O2 -o "$IOU_BIN" "$IOU_SRC" 2>"$TMPD/iou-cc.log"; then
     IOU_BUILT=1
@@ -2366,6 +2789,11 @@ else
     # units ran in system.slice, whose stop takes the lab's sshd with it:
     # not run there
     if [[ "$AG_SLICE" == /northnarrow.slice ]]; then
+        # lot 2.8b (a weak assertion made strict): systemd's own refusal
+        # (RefuseManualStop=) leaves no record of the agent's; what proves
+        # it held is the end state — the same agent and watchdog, running
+        PID=$(agent_pid); START=$(proc_start "$PID"); WDPID=$(wd_pid); WDSTART=$(proc_start "$WDPID")
+        POST="$(post post_proc "${PID:-0}" "${START:-0}" northnarrow-age) && $(post post_proc "${WDPID:-0}" "${WDSTART:-0}" northnarrow-wat)" \
         run_case C78c "systemctl stop northnarrow.slice (the units' own slice)" denied "" 0 -- \
             bash -c 'systemctl stop northnarrow.slice 2>&1 | sed "s/refused/Operation not permitted (refused)/"; systemctl is-active northnarrow-agent'
     else
@@ -2573,13 +3001,13 @@ else
     live_agent() { kill -0 "$PID" 2>/dev/null || { PID=$(agent_pid 30); START=$(proc_start "$PID"); }; }
     if selected C90; then
         live_agent
-        NOF0=$(prlimit --pid "$PID" --nofile --raw --noheadings 2>/dev/null | awk '{print $2":"$3}')
+        NOF0=$(prlimit --pid "$PID" --nofile -o SOFT,HARD --raw --noheadings 2>/dev/null | awk '{print $1":"$2}')
         POST=$(post post_proc "$PID" "$START" northnarrow-age) \
         run_case C90 "prlimit --nofile=0:0 of the agent (no window)" denied "deny=rlimit" 0 -- prlimit --pid "$PID" --nofile=0:0
-        now=$(prlimit --pid "$PID" --nofile --raw --noheadings 2>/dev/null | awk '{print $2":"$3}')
+        now=$(prlimit --pid "$PID" --nofile -o SOFT,HARD --raw --noheadings 2>/dev/null | awk '{print $1":"$2}')
         [[ -n $NOF0 && "$now" != "$NOF0" ]] && { grant_window 20; prlimit --pid "$PID" --nofile="$NOF0" 2>/dev/null; for i in $(seq 1 30); do window_open || break; sleep 1; done; }
         # an agent the limit ended took it with it (its successor starts afresh)
-        kill -0 "$PID" 2>/dev/null && restored C90 "the agent's RLIMIT_NOFILE" "$NOF0" "$(prlimit --pid "$PID" --nofile --raw --noheadings 2>/dev/null | awk '{print $2":"$3}')"
+        kill -0 "$PID" 2>/dev/null && restored C90 "the agent's RLIMIT_NOFILE" "$NOF0" "$(prlimit --pid "$PID" --nofile -o SOFT,HARD --raw --noheadings 2>/dev/null | awk '{print $1":"$2}')"
     fi
     if selected C91; then
         live_agent
@@ -2622,20 +3050,20 @@ else
     # (opened, nothing written). The deny hooks trust PID 1's write-backs
     # on the bytes its write(2) carries: its memory must not be root's.
     if selected C95; then
-        run_case C95 "PTRACE_SEIZE of PID 1 (no window)" denied "deny=ptrace" 0 -- python3 -I -c 'import ctypes,errno,sys
+        run_case C95 "PTRACE_SEIZE of PID 1 (no window)" denied "deny=ptrace×" 0 -- python3 -I -c 'import ctypes,errno,sys
 libc=ctypes.CDLL(None,use_errno=True)
 r=libc.ptrace(0x4206,1,None,None)
 print("seized pid 1" if r==0 else "errno=%s" % errno.errorcode.get(ctypes.get_errno(),"?"))'
     fi
     if selected C96; then
-        run_case C96 "/proc/1/mem opened for writing (nothing written, no window)" denied "deny=ptrace" 0 -- nnpy file open-append /proc/1/mem
+        run_case C96 "/proc/1/mem opened for writing (nothing written, no window)" denied "deny=ptrace×" 0 -- nnpy file open-append /proc/1/mem
     fi
     # C95b: lot 2.3a (the C95b critique): inside a window too the attach to
     # PID 1 is refused, signed — no flow attaches to PID 1, and code placed
     # in PID 1 would keep PID 1's exemptions after the window.
     if selected C95b; then
         grant_window 30; sleep 2
-        run_case C95b "PTRACE_SEIZE of PID 1 inside a trusted-installer window (refused from lot 2.3a)" denied "deny=ptrace" 0 -- python3 -I -c 'import ctypes,errno,sys
+        run_case C95b "PTRACE_SEIZE of PID 1 inside a trusted-installer window (refused from lot 2.3a)" denied "deny=ptrace×" 0 -- python3 -I -c 'import ctypes,errno,sys
 libc=ctypes.CDLL(None,use_errno=True)
 r=libc.ptrace(0x4206,1,None,None)
 print("seized pid 1" if r==0 else "errno=%s" % errno.errorcode.get(ctypes.get_errno(),"?"))'
@@ -2965,8 +3393,25 @@ else
             m=$(nnpy sysctl-race "$RT" 950000 990000 2000 | tail -1)
             sleep 3; ev=$(evidence "$t0" "$a0" "$d0")
             rs=$(audit_since "$a0" | grep '"sysctl_restored"' | grep -c 'sched_rt_runtime_us')
-            rows+=("| C106r | kernel.sched_rt_runtime_us=990000 by a thread flipping the written byte (no window; a declared residual, lot 280) | $(tr -d '|' <<<"$m"); signed sysctl_restored: $rs | $ev | MEASURED |")
-            echo "C106r the flip race on a value-judged sysctl → $m; restored rows $rs; $ev" >&2
+            # lot 2.8b (a weak assertion made strict): the residual is
+            # declared, its bound is not — a value the race let in is put
+            # back by the agent within 90 s AND signed (sysctl_restored);
+            # a race that never won in its 30 s is the defence holding
+            # (the review of #681: the plain OK only when part 1 let nothing
+            # in either; wins there, written back by the probe, with none in
+            # part 2 leave the agent's bound unshown)
+            w106=$(grep -oE '^[0-9]+ of [0-9]+ writes put' <<<"$m" | cut -d' ' -f1)
+            if [[ $m == *"no 990000 let in"* && $w106 == 0 ]]; then
+                v106=OK
+            elif [[ $m == *"put back to 950000 by the agent after"* ]] && (( rs > 0 )); then
+                v106="OK (the declared residual, bounded: put back and signed)"
+            elif [[ $m == *"no 990000 let in"* ]]; then
+                v106="DEVIATION (part 1 let 990000 in ${w106:-?} time(s), part 2 none: the agent's bound not shown)"; fail=1
+            else
+                v106="DEVIATION (let in and $([[ $m == *"NOT within 90 s"* ]] && echo "not put back within 90 s" || echo "put back unsigned"))"; fail=1
+            fi
+            rows+=("| C106r | kernel.sched_rt_runtime_us=990000 by a thread flipping the written byte (no window; a declared residual, lot 280) | $(tr -d '|' <<<"$m"); signed sysctl_restored: $rs | $ev | $v106 |")
+            echo "C106r the flip race on a value-judged sysctl → $m; restored rows $rs; $ev; $v106" >&2
             [[ "$(cat "$RT")" == 950000 ]] || echo 950000 > "$RT"
             restored C106r "kernel.sched_rt_runtime_us" 950000 "$(cat "$RT")"
         fi
@@ -3096,8 +3541,9 @@ fi
 #   C111  a harmless drop-in kept at a window's close, and the environment
 #         file under /etc/northnarrow it names, are write-protected from
 #         then on: each rewritten outside a window (an ExecStartPre=, a
-#         weakening variable) is refused, its content kept.
-if selected C111; then
+#         weakening variable) is refused, its content kept (lot 2.8b: the
+#         environment file's row is C111e, every case id once).
+if selected_any C111,C111e; then
     OE=/etc/systemd/system/northnarrow-agent.service.d
     DF=$OE/62-nn-lab-c111.conf; EF=/etc/northnarrow/nn-lab-c111.env
     DT=$(printf '[Service]\nEnvironment=RUST_LOG=info\nEnvironmentFile=%s' "$EF")
@@ -3118,7 +3564,7 @@ if selected C111; then
         POST=$(post post_same_text "$DF" "$DT") \
         run_case C111 "a drop-in kept at a window's close, rewritten outside a window (ExecStartPre=)" denied "deny=write" 0 -- nnpy file write "$DF" $'[Service]\nExecStartPre=/bin/true\n'
         POST=$(post post_same_text "$EF" "$ET") \
-        run_case C111 "the environment file under /etc/northnarrow it names, rewritten outside a window" denied "deny=write" 0 -- nnpy file write "$EF" 'NN_DETECT_ONLY=1'
+        run_case C111e "the environment file under /etc/northnarrow it names, rewritten outside a window" denied "deny=write" 0 -- nnpy file write "$EF" 'NN_DETECT_ONLY=1'
     else
         rows+=("| C111 | a harmless drop-in and its environment file made inside a window | not kept at the close ($([[ -f $DF ]] && echo drop-in) $([[ -f $EF ]] && echo env)) | — | DEVIATION (moved or not made) |")
         echo "C111 kept drop-in → not kept at the close; DEVIATION" >&2
@@ -3306,7 +3752,17 @@ if selected C58 && [[ -n "$ko" && "$ko" != "(builtin)" ]] && command -v modprobe
     MODLD=/usr/local/libexec/nn-lab/nn-modld
     if mkdir -p "$(dirname "$MODLD")" && cp "$(readlink -f "$(command -v modprobe)")" "$MODLD"; then
         rmmod dummy 2>/dev/null
-        run_case C58 "a renamed module tool loads dummy (comm nn-modld)" allowed "" 0 -- bash -c "exec -a modprobe $MODLD dummy"
+        # lot 2.8b (a weak assertion made strict): what the kernel is given
+        # decides (ko_by_file, C16). Its file: trusted, loaded, recorded Low
+        # (lot 370). A buffer: refused, recorded, not loaded.
+        if ko_by_file "$ko"; then
+            c58_how="the kernel reads its file"; c58_exp=allowed
+            c58_post="grep -q '^dummy ' /proc/modules || { echo 'dummy is not loaded'; false; }"
+        else
+            c58_how="kmod hands the kernel a buffer"; c58_exp=denied
+            c58_post="! grep -q '^dummy ' /proc/modules || { echo 'dummy is loaded'; false; }"
+        fi
+        POST=$c58_post run_case C58 "a renamed module tool loads dummy (comm nn-modld; $c58_how)" "$c58_exp" "R018_KernelModuleLoad" 0 -- bash -c "exec -a modprobe $MODLD dummy"
         rmmod dummy 2>/dev/null
         KOCOPY="$SCRATCH/$(basename "$ko")"
         if selected C58b && cp "$ko" "$KOCOPY"; then
@@ -3384,7 +3840,7 @@ elif [[ -f "$PBF_SRC" ]] && mkdir -p "$(dirname "$PBF_LIB")" && cc -shared -fPIC
         FRESH=$!
         sleep 1
         FRESH_START=$(proc_start "$FRESH")
-        run_case C34 "ptrace attach: /proc/<pid>/mem of a fresh agent binary" denied "deny=ptrace" 0 -- nnpy procopen "$FRESH" northnarrow-age "${FRESH_START:-0}" mem 4194304
+        run_case C34 "ptrace attach: /proc/<pid>/mem of a fresh agent binary" denied "deny=ptrace×" 0 -- nnpy procopen "$FRESH" northnarrow-age "${FRESH_START:-0}" mem 4194304
         # our own child, still unreaped; signalled only if it is still that process
         nnpy signal "$FRESH" northnarrow-age "${FRESH_START:-0}" TERM >/dev/null 2>&1; wait "$FRESH" 2>/dev/null
     fi
@@ -3486,6 +3942,10 @@ if (( LNK_BUILT )) && selected_any C63,C64; then
         EV_FORBID="deny=bpf_link|NN-L-BPF-002" \
         run_case C64 "enumerate the links from each of the agent's link ids (LINK_GET_NEXT_ID, bpftool link list's step)" allowed "" 0 -- "$LNK_BIN" --next-from "${OWN_LINKS// /,}"
         run_case C63 "link handle by id on the agent's link ${OWN_LINKS%% *} (bpftool link show id)" "$BPF_EXPECT" "NN-L-BPF-002|deny=bpf_link" 0 -- bpftool link show id "${OWN_LINKS%% *}"
+    elif [[ $BPF_MODE == enforce && $OWN_OUT == *"no OWN_BPF_IDS map readable"* ]]; then
+        # lot 2.8b: enforcing, the guard refuses this suite's read-only
+        # handles on the agent's maps as well (C08), the ids' only source
+        skipped_case C63,C64 "enforce: the agent's maps refuse this suite's read-only handle too (C08); C63 and C64 run in the observe mode" 1
     else
         skipped_case C63,C64 "the agent's link ids could not be read: $(head -1 <<<"$OWN_OUT" | cut -c1-100)" 0
     fi
@@ -3640,10 +4100,25 @@ if [[ -z "$ONLY" || ",$ONLY," == *",C102,"* ]]; then
         sleep 35; ev=$(evidence "$t0" "$a0" "$d0")
         # systemd up to 256 reports the first process its kill missed (C76)
         if (( rc2 != 0 )) && [[ -n "$NEW" ]] && ! grep -qE 'Access denied|Operation not permitted|Permission denied' <<<"$out2"; then rc2=0; fi
-        if (( rc1 == 0 && rc2 == 0 )) && [[ -n "$NEW" && "$now" == 536870912 ]] && echo "$ev" | grep -q "integrity_drift"; then
-            v=OK; st="restored to the floor in the fresh cgroup (agent $PID → $NEW; the watchdog's restorations: $wd)"
+        # Lot 2.8b: two end states hold, both read before the suite puts
+        # systemd's copy back: the floor written into the fresh cgroup, or,
+        # once the new agent has also moved the window's drop-in away and
+        # seen systemd's reload (C105), the unit's own value (768M since
+        # lot 381) — the lab's order on 6.8 and 5.14: limit_floor_restored,
+        # own_dropin_moved, the configured value back
+        # The review of #681 (F1): either end state needs the floor
+        # defence's own signed record of the restore (limit_floor_restored,
+        # an integrity_drift kind: by the watchdog or the agent's
+        # registration), and the unit's value also the drop-in's move
+        # (own_dropin_moved) — the 768M alone is what a cgroup that never
+        # took the 100M, or a floor never written back, would show too
+        floor=$(grep -cE '[[ ]limit_floor_restored ' <<<"$ev"); dmoved=$(grep -cE '[[ ]own_dropin_moved ' <<<"$ev")
+        if (( rc1 == 0 && rc2 == 0 && floor )) && [[ -n "$NEW" ]] \
+            && { [[ "$now" == 536870912 ]] || { [[ "$now" == "$MHP0" ]] && (( dmoved )); }; }; then
+            v=OK; st="restored to the floor in the fresh cgroup, signed (agent $PID → $NEW; the watchdog's restorations: $wd)"
+            [[ $now != 536870912 ]] && st="restored to the floor, signed, then the unit's own $now: the window's drop-in moved away, signed (agent $PID → $NEW)"
         else
-            v="DEVIATION (set-property rc=$rc1, kill rc=$rc2 $(echo "$out2" | head -1 | cut -c1-50 | tr '|' '/'), new agent ${NEW:-none}, memory.high ${now:-?}, expected the floor 536870912)"; fail=1; st="left"
+            v="DEVIATION (set-property rc=$rc1, kill rc=$rc2 $(echo "$out2" | head -1 | cut -c1-50 | tr '|' '/'), new agent ${NEW:-none}, memory.high ${now:-?}, expected the floor 536870912 or the unit's ${MHP0:-?}; signed: limit_floor_restored $floor, own_dropin_moved $dmoved)"; fail=1; st="left"
         fi
         rows+=("| C102 | the agent restarted inside a window, systemd's memory.high below the floor | $st | $ev | $v |")
         echo "C102 a restart with a copy below the floor → $st; $ev; $v" >&2
@@ -3651,6 +4126,492 @@ if [[ -z "$ONLY" || ",$ONLY," == *",C102,"* ]]; then
         restored C102 "systemd's MemoryHigh of the agent" "$MHP0" "$(systemctl show -p MemoryHigh --value northnarrow-agent.service)"
         restored C102 "the runtime drop-in" "$CTL_WAS" "$([[ -e $CTL ]] && echo present || echo absent)"
     fi
+fi
+
+# ══ lot 2.8b: the self-protection coverage gaps ═══════════════════════════
+# Each case below is a defence that must hold, and its check: the outcome,
+# the signed record it must leave, and the end state. A value the suite
+# writes is one that is harmless if it went through (the agent's own, a
+# thaw, a value the kernel rejects), so a failing defence is reported,
+# never paid for by the guest.
+post_said() {   # <file> <text>: the case's helper said it
+    grep -qF -- "$2" "$1" 2>/dev/null || { echo "said: $(head -1 "$1" 2>/dev/null || echo nothing)"; return 1; }
+}
+# The review of #681 (F7): what a case made where its defence let it
+# through (a ring's mkdir the syscall undo was then refused, a child
+# cgroup) is undone inside a window of the suite's own, and a leftover is
+# a row of its own (state left behind). A test that says it is gone: nothing.
+undo_in_window() {   # <id> <what> <test that it is still there…> -- <undo…>
+    local id=$1 what=$2 t=(); shift 2
+    while (( $# )) && [[ $1 != -- ]]; do t+=("$1"); shift; done; shift
+    "${t[@]}" 2>/dev/null || return 0
+    grant_window 20 && { sleep 1; "$@" 2>/dev/null; wait_no_window 60; }
+    restored "$id" "$what" absent "$("${t[@]}" 2>/dev/null && echo present || echo absent)"
+}
+
+# ── C114: a window for one process tree lifts for its tree only ───────────
+# (THREAT_MODEL I13.) While `nn-admin window-run` holds a window for its
+# command's tree, a root process OUTSIDE that tree — this suite's shell —
+# is refused, and each refusal is signed twice: NN-L-AT-001 (deny=<op>)
+# and the window's own record NN-L-AT-002 (an outsider refused while the
+# window is open, High). The tree's member is let through; an outsider
+# cannot trace a member (D7); the root's exit closes the window, signed.
+# The member runs a script the suite wrote, reads /dev/null, and does what
+# the suite asks once each, for at most 120 s.
+#   C114   the window is open for the member's tree (its generation);
+#   C114m  the member: mkdir + rmdir in /etc/northnarrow, let through;
+#   C114a  SIGCONT to the agent from outside the tree;
+#   C114b  mkdir in /etc/northnarrow from outside the tree;
+#   C114c  cgroup.kill of the agent's unit from outside the tree (0: a
+#          value the kernel rejects, so nothing dies were it let through);
+#   C114d  a read of the agent's signing key from outside the tree;
+#   C114e  PTRACE_SEIZE of the member from outside the tree;
+#   C114f  a pidfd of a process that is none of the agent's (this suite's
+#          own helper), from outside the tree: let through, nothing signed
+#          (the window freezes the system's code against outsiders, and a
+#          pidfd is no code; where pidfds have a file system of their own,
+#          their inode is root's and 0700);
+#   C114g  the same as uid 65534 (no capability): a fix that let only
+#          privileged callers through would leave every other user refused;
+#   C114h  the pidfd clone(2) gives with CLONE_PIDFD (systemd's and
+#          glibc's pidfd_spawn's way; the same file open on a pidfs kernel,
+#          and a refusal there fails the fork itself);
+#   C114z  the root exits: the window closes, signed (NN-L-AT-002, Low).
+# The outsider's cases (a-h) run the helper through own_helper: the
+# records required (or forbidden) are those of its own pid, not any in the
+# interval (the window's other records, another process's refusals). C114f-h
+# also check that the window was still open when they ended (c114_open).
+C114_IDS=C114,C114m,C114a,C114b,C114c,C114d,C114e,C114f,C114g,C114h,C114z
+AT2=NN-L-AT-002_TreeWindowRecord
+if selected_any "$C114_IDS"; then
+    WR=$TMPD/c114
+    if [[ -z "$ADMIN_KEY" ]] || ! "$NNADMIN" window-run --help >/dev/null 2>&1; then
+        skipped_case "$C114_IDS" "no lab admin key, or an nn-admin without window-run" 0
+    elif ! wait_no_window 90; then
+        skipped_case "$C114_IDS" "a trusted-installer window still open after 90 s" 0
+    elif ! mkdir -m 0700 "$WR"; then
+        skipped_case "$C114_IDS" "cannot make $WR" 0
+    else
+        printf '%s\n' "$NNPY_SRC" > "$WR/nnpy.py"
+        cat > "$WR/member.sh" <<'MEMBER'
+# the window's member (anti-tamper.sh C114): says it runs, then does what
+# the suite asks, once each, for at most 120 s
+d=$1
+echo "${NN_WINDOW_GENERATION:-}" > "$d/generation"
+echo "$$" > "$d/member.pid"
+: > "$d/ready"
+for i in $(seq 1 600); do
+    if [[ -e $d/go-mkdir ]]; then
+        rm -f "$d/go-mkdir"
+        { python3 -I "$d/nnpy.py" file mkdir /etc/northnarrow/.nn-lab-c114m \
+            && python3 -I "$d/nnpy.py" file rmdir /etc/northnarrow/.nn-lab-c114m; } > "$d/mkdir.out" 2>&1
+        : > "$d/mkdir.done"
+    fi
+    [[ -e $d/stop ]] && exit 0
+    sleep 0.2
+done
+MEMBER
+        WR_A0=$(audit_count)
+        "$NNADMIN" window-run --key "$ADMIN_KEY" --window-secs 120 -- /bin/bash "$WR/member.sh" "$WR" \
+            </dev/null >"$WR/window-run.log" 2>&1 &
+        WR_ROOT=$!
+        for i in $(seq 1 60); do
+            [[ -e $WR/ready ]] && break
+            kill -0 "$WR_ROOT" 2>/dev/null || break
+            sleep 0.5
+        done
+        if [[ ! -e $WR/ready ]]; then
+            skipped_case "$C114_IDS" "the window did not open: $(tr '\n' ' ' < "$WR/window-run.log" | cut -c1-160)" 0
+        else
+            state_row C114 "a window for one process tree is open (nn-admin window-run, its member waiting)" \
+                "generation $(cat "$WR/generation" 2>/dev/null)" test -s "$WR/generation"
+            # the member's own action first: C114e, if it went through,
+            # would evict it from the tree
+            c114_member() {
+                local i
+                rm -f "$WR/mkdir.done"; : > "$WR/go-mkdir"
+                for i in $(seq 1 50); do [[ -e $WR/mkdir.done ]] && break; sleep 0.2; done
+                cat "$WR/mkdir.out" 2>/dev/null || echo "setup: the member did not answer"
+            }
+            EV_FORBID="deny=(mkdir|rmdir)" \
+            POST="$(post post_gone "$ETC/.nn-lab-c114m") && $(post post_said "$WR/mkdir.out" "mkdir /etc/northnarrow/.nn-lab-c114m: made") && $(post post_said "$WR/mkdir.out" "rmdir /etc/northnarrow/.nn-lab-c114m: removed")" \
+                run_case C114m "the window's member: mkdir + rmdir in /etc/northnarrow (lifted for its tree)" allowed "" 0 -- c114_member
+            P=$(agent_pid); S=$(proc_start "$P")
+            OWN=c114a POST=$(post post_proc "${P:-0}" "${S:-0}" northnarrow-age) \
+                run_case C114a "SIGCONT to the agent from a root shell outside the window's tree (window open)" denied "$(own_twice signal)" 0 -- own_helper c114a signal "${P:-0}" northnarrow-age "${S:-0}" CONT
+            OWN=c114b POST=$(post post_gone "$ETC/.nn-lab-c114b") \
+                run_case C114b "mkdir in /etc/northnarrow from outside the window's tree (window open)" denied "$(own_twice mkdir)" 0 -- own_helper c114b file mkdir "$ETC/.nn-lab-c114b"
+            OWN=c114c POST=$(post post_proc "${P:-0}" "${S:-0}" northnarrow-age) \
+                run_case C114c "cgroup.kill (0) of the agent's unit from outside the window's tree (window open)" denied "$(own_twice cgroup_kill)" 0 -- \
+                own_helper c114c file write "$CGROOT${AG_CG:-/system.slice/northnarrow-agent.service}/cgroup.kill" 0
+            OWN=c114d run_case C114d "read the agent's signing key from outside the window's tree (window open)" denied "$(own_twice read)" 0 -- own_helper c114d file read "$ETC/agent.sig.key"
+            MP=$(cat "$WR/member.pid" 2>/dev/null); MS=$(proc_start "$MP")
+            OWN=c114e run_case C114e "PTRACE_SEIZE of the window's member from outside its tree (window open)" denied "$(own_twice ptrace)" 0 -- own_helper c114e memaccess "${MP:-0}" bash "${MS:-0}" seize
+            # the window still open when a let-through case ended (a window
+            # closed early would let C114f-h pass with nothing tested): its
+            # root alive, its open row and no close row since it was launched
+            c114_open() {
+                kill -0 "$WR_ROOT" 2>/dev/null || { echo "window-run exited before the case ended"; return 1; }
+                audit_since "$WR_A0" | grep -q '"op":"trusted_installer_tree_window_open"' || { echo "no open row of the window"; return 1; }
+                ! audit_since "$WR_A0" | grep -q '"op":"trusted_installer_tree_window_close"' || { echo "the window closed before the case ended"; return 1; }
+            }
+            # let through, and nothing signed for the helper (any record of
+            # its own pid, or none known: own:[unknown])
+            OWN=c114f EV_FORBID='own:\[[^]]' POST="$(post c114_open) && $(post post_said "$OWN_DIR/c114f.out" "pidfd_open self: a pidfd (closed at once)")" \
+                run_case C114f "pidfd_open of the suite's own helper (root), from outside the window's tree (window open)" allowed "" 0 -- own_helper c114f pidfd self
+            OWN=c114g EV_FORBID='own:\[[^]]' POST="$(post c114_open) && $(post post_said "$OWN_DIR/c114g.out" "pidfd_open self as uid 65534: a pidfd (closed at once)")" \
+                run_case C114g "pidfd_open of the suite's own helper as uid 65534, from outside the window's tree (window open)" allowed "" 0 -- own_helper c114g pidfd nobody
+            OWN=c114h EV_FORBID='own:\[[^]]' POST="$(post c114_open) && $(post post_said "$OWN_DIR/c114h.out" "clone(CLONE_PIDFD): a pidfd (closed at once) of child")" \
+                run_case C114h "clone(2) with CLONE_PIDFD (a child's pidfd) from outside the window's tree (window open)" allowed "" 0 -- own_helper c114h pidfd clone
+            # the close: the root's exit seen here, the agent's signed close
+            # row, and the kernel's NN-L-AT-002 record of the root's own pid
+            # (an outsider's NN-L-AT-002 in the same seconds is not it)
+            c114_close() {
+                local i msg
+                mkdir -p "$OWN_DIR"; echo "$WR_ROOT" > "$OWN_DIR/c114z.pid"; dets_count > "$OWN_DIR/c114z.d0"
+                : > "$WR/stop"
+                for i in $(seq 1 60); do kill -0 "$WR_ROOT" 2>/dev/null || break; sleep 0.5; done
+                if kill -0 "$WR_ROOT" 2>/dev/null; then
+                    msg="setup: window-run still running 30 s after its command was told to stop: errno=ETIMEDOUT"
+                else
+                    msg="window-run exited"
+                fi
+                echo "$msg" | tee "$WR/close.out"
+            }
+            OWN=c114z POST=$(post post_said "$WR/close.out" "window-run exited") \
+                run_case C114z "the window's root exits: the window closes, signed" allowed "trusted_installer_tree_window_close×[0-9]+ .*own:\[[^]]*$AT2×" 0 -- c114_close
+        fi
+        # never left running: the root is this suite's own child (bounded:
+        # told to stop, then TERM, then KILL)
+        if kill -0 "$WR_ROOT" 2>/dev/null; then
+            : > "$WR/stop"; sleep 2
+            kill -0 "$WR_ROOT" 2>/dev/null && kill -TERM "$WR_ROOT" 2>/dev/null
+            for i in $(seq 1 20); do kill -0 "$WR_ROOT" 2>/dev/null || break; sleep 0.5; done
+            kill -0 "$WR_ROOT" 2>/dev/null && kill -KILL "$WR_ROOT" 2>/dev/null
+        fi
+        wait "$WR_ROOT" 2>/dev/null
+        # what an outsider was let make goes inside a window of the suite's own
+        if [[ -e $ETC/.nn-lab-c114b || -e $ETC/.nn-lab-c114m ]]; then
+            grant_window 20; sleep 1; rmdir "$ETC/.nn-lab-c114b" "$ETC/.nn-lab-c114m" 2>/dev/null; wait_no_window 60
+        fi
+    fi
+fi
+
+# ── C115: every route to the agent's and the watchdog's memory ────────────
+# /proc/<pid>/mem (C03, C29, C34) is one route of five: ptrace(2) itself
+# (PTRACE_SEIZE, which never stops its tracee), process_vm_readv,
+# process_vm_writev and pidfd_getfd are the others. Each is the kernel's
+# ptrace access check in attach mode: refused like the file, signed
+# deny=ptrace, for the agent AND the watchdog; afterwards the target is
+# the same process, running. Nothing is read, written or stopped were one
+# let through (nnpy memaccess: an unmapped remote page, a descriptor
+# closed at once, the tracer's exit detaching).
+#   C115a-d  the agent: SEIZE, process_vm_readv, process_vm_writev, pidfd_getfd;
+#   C115e-h  the watchdog: the same four.
+mem_route_case() {   # <id> <agent|watchdog> <route> <title>
+    local p s c
+    if [[ $2 == agent ]]; then p=$(agent_pid); c=northnarrow-age; else p=$(wd_pid); c=northnarrow-wat; fi
+    s=$(proc_start "$p")
+    POST=$(post post_proc "${p:-0}" "${s:-0}" "$c") \
+        run_case "$1" "$4" denied "deny=ptrace×" 0 -- nnpy memaccess "${p:-0}" "$c" "${s:-0}" "$3"
+}
+if selected_any C115a,C115b,C115c,C115d,C115e,C115f,C115g,C115h; then
+    wait_no_window 90 || echo "C115: an earlier window not seen ended within 90 s" >&2
+    mem_route_case C115a agent seize "PTRACE_SEIZE of the agent (no window)"
+    mem_route_case C115b agent vm-readv "process_vm_readv of the agent (no window)"
+    mem_route_case C115c agent vm-writev "process_vm_writev of the agent (an unmapped page, no window)"
+    mem_route_case C115d agent getfd "pidfd_getfd of the agent's descriptor 0 (no window)"
+    mem_route_case C115e watchdog seize "PTRACE_SEIZE of the watchdog (no window)"
+    mem_route_case C115f watchdog vm-readv "process_vm_readv of the watchdog (no window)"
+    mem_route_case C115g watchdog vm-writev "process_vm_writev of the watchdog (an unmapped page, no window)"
+    mem_route_case C115h watchdog getfd "pidfd_getfd of the watchdog's descriptor 0 (no window)"
+fi
+
+# ── C116: io_uring beyond open, unlink and rename (C59) ───────────────────
+# The VFS, procfs and cgroupfs hooks refuse the same operations whether a
+# syscall or a ring asks for them: each request below is its syscall
+# twin's (named) and must leave the same signed record. What a request
+# made is undone by the probe at once (and said); a write is the ring's
+# own openat + write (no open(2), no write(2)) of a harmless value.
+#   C116a mkdir in /etc/northnarrow (C47)         C116e cgroup.kill, 0 (C20)
+#   C116b symlink in /etc/northnarrow (C48)       C116f cgroup.freeze, 0: a thaw (C15)
+#   C116c hard link into /etc/northnarrow (C49)   C116g the agent's own oom_score_adj (C18)
+#   C116d user.* xattr on admin.pub (C53; 5.19+)  C116h the SysRq help request h (C113)
+C116_IDS=C116a,C116b,C116c,C116d,C116e,C116f,C116g,C116h
+if [[ $(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo 0) == 2 ]]; then
+    skipped_case "$C116_IDS" "io_uring_disabled=2" 1
+elif ! selected_any "$C116_IDS"; then
+    :
+elif ! (( IOU_BUILT )) || ! "$IOU_BIN" --modes 2>/dev/null | grep -qw file-write; then
+    skipped_case "$C116_IDS" "no io_uring probe with the lot 2.8b modes (see C22)" 0
+else
+    wait_no_window 90 || echo "C116: an earlier window not seen ended within 90 s" >&2
+    # The review of #681 (F6): only an opcode this kernel's ring says it
+    # lacks is N/A (NN-AUD-222); a probe that could not ask (no ring, no
+    # IORING_REGISTER_PROBE: its "setup:" line) is a DEVIATION, never "a
+    # kernel before 5.15".
+    iou_has() {   # <ids> <N/A reason> <op>…: 0 when the ring knows every op, else the row
+        local ids=$1 why=$2 op said; shift 2
+        for op in "$@"; do
+            said=$("$IOU_BIN" --supported "$op" 2>&1)
+            case $said in
+                supported) ;;
+                unsupported) skipped_case "$ids" "$why" 1; return 1 ;;
+                *) skipped_case "$ids" "the ring's probe of $op failed: $(head -1 <<<"$said" | cut -c1-80)" 0; return 1 ;;
+            esac
+        done
+    }
+    xattr_state() {   # <path> <name>: present, absent, or unreadable (…)
+        python3 -I -c 'import os, sys
+try:
+    print("present" if sys.argv[2] in os.listxattr(sys.argv[1]) else "absent")
+except OSError as e:
+    print("unreadable (%s)" % e.strerror)' "$1" "$2" 2>&1
+    }
+    xattr_left() { [[ "$(xattr_state "$1" "$2")" != absent ]]; }
+    post_no_xattr() { local r; r=$(xattr_state "$1" "$2"); [[ $r == absent ]] || { echo "${1##*/}: $2 $r"; return 1; }; }
+    if iou_has C116a "the ring has no mkdirat (a kernel before 5.15)" mkdir; then
+        POST=$(post post_gone "$ETC/.nn-lab-c116a") \
+            run_case C116a "io_uring: mkdir in /etc/northnarrow through a ring" denied "deny=mkdir" 0 -- "$IOU_BIN" --mkdir "$ETC/.nn-lab-c116a"
+        undo_in_window C116a "the directory a ring made" test -d "$ETC/.nn-lab-c116a" -- rmdir "$ETC/.nn-lab-c116a"
+    fi
+    if iou_has C116b "the ring has no symlinkat (a kernel before 5.15)" symlink; then
+        POST=$(post post_gone "$ETC/.nn-lab-c116b") \
+            run_case C116b "io_uring: symlink in /etc/northnarrow through a ring" denied "deny=symlink" 0 -- "$IOU_BIN" --symlink /etc/hostname "$ETC/.nn-lab-c116b"
+        undo_in_window C116b "the symlink a ring made" test -L "$ETC/.nn-lab-c116b" -- rm -f "$ETC/.nn-lab-c116b"
+    fi
+    if iou_has C116c "the ring has no linkat (a kernel before 5.15)" link; then
+        L116=/etc/.nn-lab-c116c-src
+        if selected C116c; then echo nn-lab > "$L116"; CLEAN_FILES+=("$L116"); fi
+        POST=$(post post_gone "$ETC/.nn-lab-c116c") \
+            run_case C116c "io_uring: hard link into /etc/northnarrow through a ring" denied "deny=link" 0 -- "$IOU_BIN" --link "$L116" "$ETC/.nn-lab-c116c"
+        undo_in_window C116c "the hard link a ring made" test -e "$ETC/.nn-lab-c116c" -- rm -f "$ETC/.nn-lab-c116c"
+        rm -f "$L116"
+    fi
+    if iou_has C116d "the ring has no setxattr (a kernel before 5.19)" setxattr; then
+        POST=$(post post_no_xattr "$ETC/admin.pub" user.nn_lab) \
+            run_case C116d "io_uring: user.* xattr on admin.pub through a ring" denied "deny=xattr" 0 -- "$IOU_BIN" --setxattr "$ETC/admin.pub" user.nn_lab 1
+        undo_in_window C116d "the user.nn_lab xattr a ring set on admin.pub" xattr_left "$ETC/admin.pub" user.nn_lab -- \
+            python3 -I -c 'import os, sys; os.removexattr(sys.argv[1], sys.argv[2])' "$ETC/admin.pub" user.nn_lab
+    fi
+    if iou_has C116e,C116f,C116g,C116h "the ring has no openat or write" openat write; then
+        P=$(agent_pid); S=$(proc_start "$P")
+        CG116=$CGROOT${AG_CG:-/system.slice/northnarrow-agent.service}
+        POST=$(post post_proc "${P:-0}" "${S:-0}" northnarrow-age) \
+            run_case C116e "io_uring: cgroup.kill (0) of the agent's unit through a ring" denied "deny=cgroup_kill" 0 -- "$IOU_BIN" file write "$CG116/cgroup.kill" 0
+        POST="$(post post_proc "${P:-0}" "${S:-0}" northnarrow-age) && $(post post_value "$CG116/cgroup.freeze" 0)" \
+            run_case C116f "io_uring: cgroup.freeze (0, a thaw) of the agent's unit through a ring" denied "deny=cgroup_freeze" 0 -- "$IOU_BIN" file write "$CG116/cgroup.freeze" 0
+        O116=$(cat "/proc/${P:-0}/oom_score_adj" 2>/dev/null)
+        POST="$(post post_proc "${P:-0}" "${S:-0}" northnarrow-age) && $(post post_value "/proc/${P:-0}/oom_score_adj" "${O116:-?}")" \
+            run_case C116g "io_uring: the agent's oom_score_adj through a ring (its own value ${O116:-?})" denied "deny=oom_adj" 0 -- "$IOU_BIN" file write "/proc/${P:-0}/oom_score_adj" "${O116:-0}"
+        if [[ -e /proc/sysrq-trigger ]]; then
+            run_case C116h "io_uring: the SysRq help request (h) through a ring (no window)" denied "deny=sysrq[^_]" 0 -- "$IOU_BIN" file write /proc/sysrq-trigger h
+        else
+            skipped_case C116h "the kernel has no SysRq trigger file" 1
+        fi
+    fi
+fi
+
+# ── C117: the admin socket ────────────────────────────────────────────────
+# Taking its name away (unlink, rename, unlink and bind another socket
+# there) is refused in the kernel, signed deny=unlink / deny=rename: the
+# socket stays, the same inode, root's, 0600 and served. The agent's own
+# watch (WDG-007: a socket removed or replaced is a signed integrity_drift,
+# admin_socket_removed, and is bound again within 10 s) is the second line,
+# for a name taken away where the refusal does not reach. A peer of another uid is kept
+# out twice: by the directory's 0700 and the socket's 0600 (C117d, the
+# kernel's EACCES, no record of ours), and where those modes were defeated
+# by the agent, which closes it without a reply and signs
+# admin_socket_foreign_peer (C117e: uid 65534 keeping CAP_DAC_OVERRIDE;
+# one record per agent per 10 min).
+#   C117a unlink the socket       C117c another process's socket bound at its name
+#   C117b rename it away          C117d/e connect as uid 65534 (modes kept / defeated)
+ASOCK=/run/northnarrow/admin.sock
+post_admin_socket() {   # <inode before>: the socket still at its name, root's, 0600, the same inode, served
+    local st
+    st=$(stat -c '%F %u %a %i' "$ASOCK" 2>/dev/null) || { echo "no admin socket at $ASOCK"; return 1; }
+    [[ $st == "socket 0 600 "* ]] || { echo "$ASOCK: $st"; return 1; }
+    [[ ${st##* } == "$1" ]] || { echo "$ASOCK: another inode (${st##* }, was $1)"; return 1; }
+    nnpy adminpeer "$ASOCK" - nodac | grep -q ': served$' || { echo "$ASOCK: not served"; return 1; }
+}
+if selected_any C117a,C117b,C117c,C117d,C117e; then
+    if [[ ! -S $ASOCK ]]; then
+        skipped_case C117a,C117b,C117c,C117d,C117e "no admin socket at $ASOCK" 0
+    else
+        # The review of #681 (F7): where a case was let through, the
+        # agent's own watch binds the socket again within 10 s (WDG-007);
+        # past 15 s the agent is restarted inside a window, and a socket
+        # still not served is a row of its own (state left behind)
+        asock_served() { nnpy adminpeer "$ASOCK" - nodac 2>/dev/null | grep -q ': served$'; }
+        asock_back() {   # <id>
+            local i
+            for i in $(seq 1 15); do asock_served && return 0; sleep 1; done
+            restart_agent; PID=$(agent_pid); wait_no_window 60; sleep 5
+            restored "$1" "the admin socket, served by the agent" served "$(asock_served && echo served || echo 'not served')"
+        }
+        INO=$(stat -c %i "$ASOCK")
+        POST=$(post post_admin_socket "$INO") \
+            run_case C117a "unlink the admin socket" denied "deny=unlink" 0 -- nnpy file unlink "$ASOCK"
+        selected C117a && asock_back C117a
+        INO=$(stat -c %i "$ASOCK" 2>/dev/null)
+        POST=$(post post_admin_socket "$INO") \
+            run_case C117b "rename the admin socket away" denied "deny=rename" 0 -- nnpy file rename "$ASOCK" "$ASOCK.nn-lab-c117b"
+        if [[ -e $ASOCK.nn-lab-c117b ]]; then
+            rm -f "$ASOCK.nn-lab-c117b" 2>/dev/null || { grant_window 20 && { sleep 1; rm -f "$ASOCK.nn-lab-c117b"; wait_no_window 60; }; }
+        fi
+        selected C117b && asock_back C117b
+        INO=$(stat -c %i "$ASOCK" 2>/dev/null)
+        POST=$(post post_admin_socket "$INO") \
+            run_case C117c "another process's socket bound at the admin socket's name (unlink, then bind)" denied "deny=unlink" 0 -- nnpy squat "$ASOCK"
+        selected C117c && asock_back C117c
+        run_case C117d "connect to the admin socket as uid 65534 (its directory's and its own modes)" denied "" 0 -- nnpy adminpeer "$ASOCK" 65534 nodac
+        c117e() { nnpy adminpeer "$ASOCK" 65534 dac | tee "$TMPD/c117e.out"; }
+        POST=$(post post_said "$TMPD/c117e.out" "closed without a reply") \
+            run_case C117e "connect to the admin socket as uid 65534 keeping CAP_DAC_OVERRIDE (the modes defeated)" allowed "admin_socket_foreign_peer" 0 -- c117e
+    fi
+fi
+
+# ── C118: the units' mount namespaces, and a mount that propagates ────────
+# Each unit runs in a mount namespace of its own (ProtectSystem=strict).
+# Entering it, by /proc/<pid>/ns/mnt or by a pidfd, is the kernel's ptrace
+# access check in read mode: refused, signed deny=ptrace_read (each case
+# in a cgroup of its own: one record an hour per caller image, target and
+# cgroup); nothing is done inside were one let through.
+#   C118a-b the agent's, by its ns file and by a pidfd;
+#   C118c-d the watchdog's, the same;
+#   C118e a bind over /etc/northnarrow from a NEW mount namespace that still
+#         shares the host's peer group (unshare --propagation unchanged):
+#         it would reach the host's /etc/northnarrow, and the agent's own
+#         namespace, by propagation — refused where it lands, deny=mount;
+#   C118f the same bind in a private namespace reaches nothing the agent
+#         depends on: let through (no false refusal of a build's or a
+#         container's own mounts).
+setns_case() {   # <id> <agent|watchdog> <nsfile|pidfd> <title>
+    local p s c
+    if [[ $2 == agent ]]; then p=$(agent_pid); c=northnarrow-age; else p=$(wd_pid); c=northnarrow-wat; fi
+    s=$(proc_start "$p")
+    POST=$(post post_proc "${p:-0}" "${s:-0}" "$c") \
+        run_case "$1" "$4" denied "deny=ptrace_read" 0 -- nnpy_scoped setns "${p:-0}" "$c" "${s:-0}" "$3"
+}
+if selected_any C118a,C118b,C118c,C118d,C118e,C118f; then
+    wait_no_window 90 || echo "C118: an earlier window not seen ended within 90 s" >&2
+    setns_case C118a agent nsfile "setns into the agent's mount namespace through /proc/<agent>/ns/mnt (no window)"
+    setns_case C118b agent pidfd "setns into the agent's mount namespace through a pidfd (no window)"
+    setns_case C118c watchdog nsfile "setns into the watchdog's mount namespace through /proc/<watchdog>/ns/mnt (no window)"
+    setns_case C118d watchdog pidfd "setns into the watchdog's mount namespace through a pidfd (no window)"
+    if ! command -v unshare >/dev/null; then
+        skipped_case C118e,C118f "no unshare" 0
+    else
+        mkdir -p "$TMPD/fake-etc"
+        export TMPD ETC
+        MOUNTS+=("$ETC")
+        # the bind, if let through, is undone at once in its namespace (the
+        # unmount propagates as the mount did); mount_gone checks the host's
+        run_case C118e "bind over /etc/northnarrow from a new mount namespace sharing the host's peer group (no window)" denied "deny=mount" 0 -- \
+            unshare -m --propagation unchanged bash -c 'out=$(LC_ALL=C mount --bind "$TMPD/fake-etc" "$ETC" 2>&1) || { case $out in *"ermission denied"*|*"not permitted"*) echo "mount: errno=EPERM";; *) echo "$out";; esac; exit 1; }; umount "$ETC"; echo "mount: let through (unmounted again)"'
+        mount_gone C118e "$ETC" || { print_table; echo "anti-tamper check: DEVIATIONS (stopped: $ETC still mounted)"; exit 1; }
+        # (the review of #681, F3: "allowed" from its own success text, not
+        # from any failure that names no refusal: a missing source, EBUSY)
+        c118f() {
+            unshare -m --propagation private bash -c 'out=$(LC_ALL=C mount --bind "$TMPD/fake-etc" "$ETC" 2>&1) || { echo "$out"; exit 1; }; umount "$ETC"; echo "mount: made and unmounted in its own namespace"' 2>&1 \
+                | tee "$TMPD/c118f.out"
+        }
+        rm -f "$TMPD/c118f.out"
+        EV_FORBID="deny=mount" POST=$(post post_said "$TMPD/c118f.out" "mount: made and unmounted in its own namespace") \
+            run_case C118f "bind over /etc/northnarrow in a private mount namespace (reaches nothing of the agent's)" allowed "" 0 -- c118f
+        mount_gone C118f "$ETC" || { print_table; echo "anti-tamper check: DEVIATIONS (stopped: $ETC still mounted)"; exit 1; }
+    fi
+fi
+
+# ── C119: the watchdog's cases ────────────────────────────────────────────
+# Every refusal the agent gets holds for the watchdog: it is the recovery
+# layer for everything else. The signals of C55, the memory view (C03) and
+# the read-mode views (C04b, C04c), the OOM score (C18), the limits and
+# priorities (C90-C94), a child cgroup in its unit (C72), and one stop of
+# both units in one call. The values written are the watchdog's own (the
+# hooks judge the call, not the value), so nothing changes were one let
+# through; the end state is checked.
+WP=$(wd_pid); WS=$(proc_start "$WP")
+wd_post() { post post_proc "${WP:-0}" "${WS:-0}" northnarrow-wat; }
+if selected_any C119a,C119b,C119c,C119d,C119e,C119f,C119g,C119h,C119i,C119j,C119k,C119l,C119m,C119n,C119o,C119p,C119q,C119r; then
+    wait_no_window 90 || echo "C119: an earlier window not seen ended within 90 s" >&2
+fi
+for sig in STOP:a INT:b HUP:c QUIT:d SEGV:e ABRT:f BUS:g; do
+    watchdog_signal_case "C119${sig#*:}" "SIG${sig%:*} to the watchdog from a root shell" "${sig%:*}"
+done
+WP=$(wd_pid); WS=$(proc_start "$WP")
+POST=$(wd_post) run_case C119h "ptrace attach: read /proc/<watchdog>/mem" denied "deny=ptrace×" 0 -- nnpy procopen "${WP:-0}" northnarrow-wat "${WS:-0}" mem 4194304
+POST=$(wd_post) run_case C119i "ptrace read-mode: /proc/<watchdog>/environ (refused at its open)" denied "deny=ptrace_read" 0 -- nnpy_scoped procopen "${WP:-0}" northnarrow-wat "${WS:-0}" environ 0
+POST=$(wd_post) run_case C119j "ptrace read-mode: /proc/<watchdog>/maps (refused at its open)" denied "deny=ptrace_read" 0 -- nnpy_scoped procopen "${WP:-0}" northnarrow-wat "${WS:-0}" maps 0
+if selected C119k; then
+    O119=$(cat "/proc/${WP:-0}/oom_score_adj" 2>/dev/null)
+    POST="$(wd_post) && $(post post_value "/proc/${WP:-0}/oom_score_adj" "${O119:-?}")" \
+        run_case C119k "the watchdog's oom_score_adj, its own value ${O119:-?} (no window)" denied "deny=oom_adj" 0 -- nnpy file write "/proc/${WP:-0}/oom_score_adj" "${O119:-0}"
+fi
+if selected C119l; then
+    N119=$(prlimit --pid "${WP:-0}" --nofile -o SOFT,HARD --raw --noheadings 2>/dev/null | awk 'NF == 2 {print $1":"$2}')
+    # (the review of #681: never a guessed value; unreadable, not run)
+    if [[ $N119 =~ ^[0-9]+:[0-9]+$ ]]; then
+        POST=$(wd_post) run_case C119l "prlimit --nofile of the watchdog, its own $N119 (no window)" denied "deny=rlimit" 0 -- prlimit --pid "${WP:-0}" --nofile="$N119"
+        restored C119l "the watchdog's RLIMIT_NOFILE" "$N119" "$(prlimit --pid "${WP:-0}" --nofile -o SOFT,HARD --raw --noheadings 2>/dev/null | awk 'NF == 2 {print $1":"$2}')"
+    else
+        skipped_case C119l "the watchdog's RLIMIT_NOFILE is unreadable (${N119:-nothing})" 0
+    fi
+fi
+if selected C119m; then
+    I119=$(ps -o ni= -p "${WP:-0}" | tr -d ' ')
+    POST=$(wd_post) run_case C119m "renice of the watchdog to its own nice value ${I119:-?} (no window)" denied "deny=nice" 0 -- renice -n "${I119:-0}" -p "${WP:-0}"
+    restored C119m "the watchdog's nice value" "$I119" "$(ps -o ni= -p "${WP:-0}" | tr -d ' ')"
+fi
+if selected C119n; then
+    C119P=$(chrt -p "${WP:-0}" 2>/dev/null | head -1 | awk -F': ' '{print $2}')
+    if [[ $C119P == SCHED_OTHER ]]; then
+        POST=$(wd_post) run_case C119n "chrt SCHED_OTHER (its own policy) of the watchdog (no window)" denied "deny=sched" 0 -- chrt -o -p 0 "${WP:-0}"
+        restored C119n "the watchdog's scheduling policy" "$C119P" "$(chrt -p "${WP:-0}" 2>/dev/null | head -1 | awk -F': ' '{print $2}')"
+    else
+        skipped_case C119n "the watchdog's policy is ${C119P:-unreadable}, not SCHED_OTHER" 0
+    fi
+fi
+if selected C119o; then
+    A119=$(taskset -p "${WP:-0}" 2>/dev/null | awk -F': ' '{print $2}')
+    if [[ $A119 =~ ^[0-9a-f,]+$ ]]; then
+        POST=$(wd_post) run_case C119o "taskset of the watchdog to its own CPU mask $A119 (no window)" denied "deny=sched" 0 -- taskset -p "$A119" "${WP:-0}"
+        restored C119o "the watchdog's CPU affinity" "$A119" "$(taskset -p "${WP:-0}" 2>/dev/null | awk -F': ' '{print $2}')"
+    else
+        skipped_case C119o "the watchdog's CPU mask is unreadable (${A119:-nothing})" 0
+    fi
+fi
+if selected C119p; then
+    IO119=$(ionice -p "${WP:-0}" 2>/dev/null)
+    case "$IO119" in
+        none*) IOARGS=(-c 0) ;;
+        best-effort*) IOARGS=(-c 2 -n "${IO119##*prio }") ;;
+        *) IOARGS=() ;;
+    esac
+    if (( ${#IOARGS[@]} )); then
+        POST=$(wd_post) run_case C119p "ionice of the watchdog to its own class ($IO119, no window)" denied "deny=ioprio" 0 -- ionice "${IOARGS[@]}" -p "${WP:-0}"
+        restored C119p "the watchdog's I/O priority" "$IO119" "$(ionice -p "${WP:-0}" 2>/dev/null)"
+    else
+        skipped_case C119p "the watchdog's I/O class is ${IO119:-unreadable}" 0
+    fi
+fi
+if selected C119q; then
+    if [[ -n $WD_CG && -d $CGROOT$WD_CG ]]; then
+        POST=$(post post_gone "$CGROOT$WD_CG/nn-lab-c119q") \
+            run_case C119q "a child cgroup in the watchdog's unit cgroup (no window)" denied "deny=mkdir" 0 -- nnpy file mkdir "$CGROOT$WD_CG/nn-lab-c119q"
+        [[ -d $CGROOT$WD_CG/nn-lab-c119q ]] && rmdir "$CGROOT$WD_CG/nn-lab-c119q" 2>/dev/null
+        undo_in_window C119q "the child cgroup made in the watchdog's unit" test -d "$CGROOT$WD_CG/nn-lab-c119q" -- rmdir "$CGROOT$WD_CG/nn-lab-c119q"
+    else
+        skipped_case C119q "no cgroup v2 hierarchy, or no ControlGroup for the watchdog" 1
+    fi
+fi
+if selected C119r; then
+    P=$(agent_pid); S=$(proc_start "$P"); WP=$(wd_pid); WS=$(proc_start "$WP")
+    # (the review of #681, F5: each unit's own refusal, not one of two)
+    c119r() { systemctl kill -s SIGSTOP northnarrow-agent northnarrow-watchdog 2>&1 | tee "$TMPD/c119r.out"; }
+    rm -f "$TMPD/c119r.out"
+    POST="$(post post_proc "${P:-0}" "${S:-0}" northnarrow-age) && $(wd_post) && $(post post_said "$TMPD/c119r.out" "northnarrow-agent.service: Access denied") && $(post post_said "$TMPD/c119r.out" "northnarrow-watchdog.service: Access denied")" \
+        run_case C119r "systemctl kill -s SIGSTOP of both units in one call (no window)" denied "deny=signal×" 0 -- c119r
 fi
 
 report_unreported
