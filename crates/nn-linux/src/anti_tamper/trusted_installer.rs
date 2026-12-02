@@ -751,6 +751,13 @@ impl TrustedInstallerOverride {
         self.audit_tree("trusted_installer_tree_successor", extra, result);
     }
 
+    /// Lot 2.4d (the review of #677, F1): the pending install manifest a
+    /// member of the window staged, adopted and protected — or refused —
+    /// the signed record (`trusted_installer_tree_pending_manifest`).
+    pub fn record_pending_manifest(&self, extra: serde_json::Value, result: String) {
+        self.audit_tree("trusted_installer_tree_pending_manifest", extra, result);
+    }
+
     /// The agent's own processes, never on a tree's line: this process and
     /// the roles the kernel's `ROLE_TGIDS` names (the agent, the watchdog).
     /// `Err` when the pin root is there and the roles cannot be read: the

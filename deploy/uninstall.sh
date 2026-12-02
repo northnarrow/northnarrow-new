@@ -1097,6 +1097,57 @@ done
 for b in northnarrow-agent northnarrow-watchdog nn-admin northnarrow-scan; do
     [[ -e "$BIN_DIR/$b" ]] && { log "removing $BIN_DIR/$b"; rm -f "$BIN_DIR/$b"; }
 done
+# >>> kept_links (run by xtask/tests/install_scripts.rs)
+# Lot 2.4d (the re-check of #674, N6): the links an upgrade kept beside our
+# files by their inodes (`.<name>.nn-keep`; the role binaries'
+# `.<name>.nn-prev`) while a set of ours may still name those inodes —
+# past the commit (named in the deferred record), or from a package
+# transaction that never ended — go once no pin root of ours is left: the
+# record's links (by their names only), the role binaries', and that
+# transaction's (its keep list), with its state. A pin root still there
+# keeps them all (its set may protect those inodes: a freed number is
+# handed to the next file).
+kept_link_ok() {   # <link>: one of our kept links, by its name
+    case $1 in */../*|*/..|*/./*) return 1 ;; esac
+    case ${1##*/} in .*.nn-keep|.*.nn-prev) ;; *) return 1 ;; esac
+    # test knob: honoured only off root, never on a real host
+    [[ $1 == /usr/* || $EUID != 0 ]]
+}
+drop_kept_links() {
+    local rec=$UPGRADE_TXN_ROOT/package-handover r l f k v txn
+    for r in "${BPFFS_ROOT%/}" "${BPFFS_ROOT%/}-handover" "${BPFFS_ROOT%/}-next"; do
+        if [[ -e $r || -L $r ]]; then
+            log "$r is still there: the links kept for its set's inodes stay ($BIN_DIR/.*.nn-prev, .*.nn-keep)"
+            return 0
+        fi
+    done
+    for l in "$BIN_DIR/.northnarrow-agent.nn-prev" "$BIN_DIR/.northnarrow-watchdog.nn-prev"; do
+        [[ -e $l || -L $l ]] && { log "removing $l (kept by an upgrade)"; rm -f -- "$l"; }
+    done
+    if [[ -f $rec.keep-deferred && ! -L $rec.keep-deferred ]]; then
+        while IFS='=' read -r k v; do
+            [[ $k == link ]] && kept_link_ok "$v" && [[ -e $v || -L $v ]] &&
+                { log "removing $v (kept by an upgrade)"; rm -f -- "$v"; }
+        done < "$rec.keep-deferred"
+        rm -f -- "$rec.keep-deferred"
+    fi
+    if [[ -f $rec && ! -L $rec ]]; then
+        txn=$(sed -n 's/^txn=//p' "$rec" | head -1)
+        if [[ $txn == "$UPGRADE_TXN_ROOT"/?* && $txn != *..* && $txn != */package-* && -d $txn ]]; then
+            if [[ -f $txn/keep && ! -L $txn/keep ]]; then
+                while IFS= read -r f; do
+                    [[ -n $f ]] || continue
+                    l="${f%/*}/.${f##*/}.nn-keep"
+                    kept_link_ok "$l" && [[ -e $l || -L $l ]] && rm -f -- "$l"
+                done < "$txn/keep"
+            fi
+            rm -rf -- "$txn"
+        fi
+        rm -f -- "$rec"
+        log "removed the state of a package transaction that never ended (and the links it kept)"
+    fi
+}
+# <<< kept_links
 # The agent's accounts (they own no file): lab PR 223's exec quarantine
 # scanner, R14a's workers. Their processes ended with the agent (a worker
 # dies with its core). userdel removes each one's own group too.
@@ -1204,6 +1255,10 @@ late_pin_sweep() {
 }
 # <<< late_pin_sweep
 late_pin_sweep
+# Lot 2.4d (the review of #677, F3): the kept links once the late sweep ran —
+# a pin root a restarted unit made again after the stop (lot 377) is gone
+# by now, and kept them for ever before (its record purged below)
+drop_kept_links
 # >>> stop_slice (run by xtask/tests/install_scripts.rs)
 # Lot 350 (F2-5): the units' slice outlived its file until the next boot —
 # loaded, active, its cgroup there. Its file is gone at the reload above, and

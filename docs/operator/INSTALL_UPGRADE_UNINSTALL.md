@@ -370,6 +370,19 @@ stages are `stop` (step 3–4), `switch` (step 5), `start` and `health_check`
 (steps 6–7). The start step does not check what it started: a unit that
 does not start is found, and reported, at `health_check`.
 
+**Killed, or the power lost, between the switch and the manifest's
+rewrite (lot 2.4d).** No trap runs then: the binaries in place are the
+new ones while the install manifest still names the previous ones, and
+the next boot refused the new agent. Just before its switch the upgrade
+now writes a **pending install manifest**
+(`/etc/northnarrow/install-manifest.pending.json`): the digests of the
+very files it staged and of the eBPF object, with its provenance, bound
+to the manifest it supersedes. The next boot verifies the binaries in
+place against it and starts the agent, protected
+(`binary_integrity: verified-pending` in its `agent_boot` entry); run the
+upgrade again with the key to finish it. The manifest's rewrite and a
+rollback remove the pending manifest.
+
 **When the rollback cannot finish: exit 4.** A new agent that pinned its
 hooks and then died (a boot refused after its attach — its deny hooks or
 its deny self-test —, exit 78; a refusal before the load pins nothing since
@@ -2332,29 +2345,56 @@ manager's run: they never outlive it.
   package is unconfigured;
   `NN_GRANT_KEY=… dpkg --configure -a` (rpm: install the package again
   with the key, below) hands the hooks over.
-- Ended **after the stop**, in the same boot: the previous agent's set
-  stays attached and enforcing in `/sys/fs/bpf/northnarrow-handover`, but
-  no agent runs in this boot — no detection, no response — and nothing
-  restarts it by itself: the binaries in place are the new ones, which
-  that set does not know. **The key does not help in this boot**: no
-  agent can start beside that set without a window, and no window opens
-  without an agent. The configure step run again says so (`no agent can
-  start in this boot`), keeps the original inodes that set protects, and
-  fails. **Reboot**, then run the configure step (below): a boot starts
-  the installed agent only when its binaries are the ones the install
-  manifest names, and the configure step rewrites that manifest.
+- Ended **after the stop** and the move of its pin root, in the same
+  boot: the previous agent's set stays attached and enforcing in
+  `/sys/fs/bpf/northnarrow-handover`, but no agent runs — no detection, no
+  response — and nothing restarts it by itself. **Run the configure step
+  again** (`dpkg --configure -a`; rpm: install the package again, with
+  the key — without it the old set keeps enforcing alone until the next
+  boot). Since lot 2.4d the deb's configure step starts the installed
+  agent first: the running set named it
+  the agent's successor before the stop, and its start verifies it against
+  the pending install manifest (below). The new agent adopts the old set
+  and releases it once its own set is attached and proven; then the
+  watchdog starts. No key is needed for those two starts. Without the key
+  the step then stops (`needs its window`): the agent and the watchdog
+  run, the package stays unconfigured. With the key it rewrites the
+  install manifest and checks the units' health. If the installed agent
+  does not take over, the old set stays enforcing. The step then says `no
+  agent can start in this boot`, keeps the original inodes that set
+  protects, and fails: **reboot**, then run the configure step (below).
+  The same holds when the step was ended between the stop and the move
+  (an instant): the set is then still at the canonical root, and nothing
+  is started beside it.
 - **The power lost** (or a crash, or a reboot): what the next boot starts
   depends on the install manifest. Lost once the configure step rewrote
   it (while the new agent starts, during its health check), the boot
   starts the new agent by itself. Lost before (after the unpack — under
   apt the whole gap between its two `dpkg` runs —, after the stop and the
-  move), a real upgrade's boot **refuses the new agent** (its binaries are
-  not the ones the manifest names): no agent runs until the configure
-  step runs again. (The lab of lot 2.4c first packed one build three
-  times: the binaries did not change, and its boots started the agent at
-  each stage; a later lot lets the boot start protected.) The package
-  stays unconfigured — the `.deb` half-configured, the `.rpm` recorded
-  twice (`rpm -q northnarrow` lists both versions) — until then.
+  move), the boot checks the new binaries against the **pending install
+  manifest** (lot 2.4d). The pre-unpack hook writes it beside the
+  manifest (`/etc/northnarrow/install-manifest.pending.json`), with the
+  digests of the binaries the package brings, and binds it to the
+  manifest it supersedes. The boot starts the new agent, protected; its
+  `agent_boot` entry says `binary_integrity: verified-pending`, and its
+  journal names the step to run; `nn-admin status` lists a
+  `binary_integrity` degradation until that step runs. While the
+  previous agent runs on through the unpack, the hook hands the pending
+  manifest to it (`nn-admin window-pending`): the agent puts its own copy
+  in place, protected like the manifest — no process outside a window can
+  write, replace or remove it while an agent runs — and if it refuses,
+  the hook leaves none (said). The agent never replaces a name it finds
+  there: a name the hook could not remove (another name of a protected
+  file, such as a hard link to `admin.pub`) is refused, the hook says so,
+  and no pending manifest is put in place until the operator removes that
+  name in one boot with both units masked. A pending manifest that does not match
+  every binary in place, or that names another manifest, is refused: the
+  manifest's own verdict stands, and the signed refusal names why. An
+  unpack that fails removes it. A pre-unpack hook of an older release
+  writes none: that boot refuses the new agent until the configure step
+  runs (no agent runs until then). The package stays unconfigured — the
+  `.deb` half-configured, the `.rpm` recorded twice (`rpm -q northnarrow`
+  lists both versions) — until the configure step runs.
 
 The action with the key, after the boot: `sudo NN_GRANT_KEY=/path/to/admin.key
 dpkg --configure -a`, or on the `.rpm` `sudo NN_GRANT_KEY=/path/to/admin.key
@@ -2371,7 +2411,8 @@ and was run again in the same boot (`no agent can start in this boot`)
 has removed them already, and the way back is then the previous package
 (§6.2). With an agent running it goes on as a plain configure step in
 its window (a controlled restart of the agent). A later release lets the watchdog
-restart the agent on its own after a configure step ended after the stop.
+restart the agent on its own after a configure step ended after the stop,
+with no step run again.
 
 ### 6.1 Verify a package before installing it
 

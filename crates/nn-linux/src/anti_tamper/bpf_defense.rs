@@ -277,7 +277,11 @@ pub(crate) fn attach(
 ) -> BpfDefenseHealth {
     let mut health = BpfDefenseHealth::default();
     let enforce = enforce_mode();
-    match antitamper_bpf::reattach_fresh(ebpf, GUARD_PROGRAM, GUARD_HOOK, btf, pin_root) {
+    // Lot 2.4d (S7): the guard's hooks attach beside the previous start's,
+    // retired only once this start's census armed its own
+    // ([`retire_previous_guard`])
+    *GUARD_BESIDE.lock() = Some(Vec::new());
+    match attach_map_guard(ebpf, btf, pin_root) {
         Ok(()) => info!(
             program = GUARD_PROGRAM,
             hook = GUARD_HOOK,
@@ -496,9 +500,7 @@ fn attach_guard_hook(
     enforce: bool,
 ) -> Result<()> {
     match pin_root {
-        Some(root) if enforce => {
-            antitamper_bpf::reattach_fresh(ebpf, program, hook, btf, Some(root))
-        }
+        Some(root) if enforce => attach_beside_or_fresh(ebpf, program, hook, btf, root),
         _ => {
             antitamper_bpf::attach_transient(ebpf, program, hook, btf)?;
             if let Some(root) = pin_root {
@@ -509,6 +511,96 @@ fn attach_guard_hook(
             Ok(())
         }
     }
+}
+
+/// Lot 2.4d (S7 of the independent review): the guard's pinned hooks this
+/// start attached beside the previous start's — `Some` from the head of
+/// [`attach`] until [`retire_previous_guard`]. The previous start's guard,
+/// pinned, keeps refusing with the own ids and the mode it knows until
+/// this start's census registered its objects and armed its mode
+/// (`register_own_objects`); retired at its attach (as before), the fresh
+/// guard knew no object and observed (mode 0) until that census: through
+/// a restart a foreign root took a handle on the agent's pinned objects.
+/// The role marks' two hooks too ([`arm_role_marks`], armed before the
+/// census). `None`: a hook attached after the census is re-attached fresh
+/// at once.
+static GUARD_BESIDE: parking_lot::Mutex<Option<Vec<antitamper_bpf::FreshBeside>>> =
+    parking_lot::Mutex::new(None);
+
+/// One pinned guard hook: beside the previous start's while [`attach`]'s
+/// census is pending, else re-attached fresh (attach before purge).
+fn attach_beside_or_fresh(
+    ebpf: &mut Ebpf,
+    program: &str,
+    hook: &str,
+    btf: &Btf,
+    root: &Path,
+) -> Result<()> {
+    let mut beside = GUARD_BESIDE.lock();
+    match beside.as_mut() {
+        Some(pending) => {
+            pending.push(antitamper_bpf::attach_fresh_beside(
+                ebpf, program, hook, btf, root,
+            )?);
+            Ok(())
+        }
+        None => antitamper_bpf::reattach_fresh(ebpf, program, hook, btf, Some(root)),
+    }
+}
+
+/// The map guard (`bpf_map`): pinned under the pin root in every mode —
+/// beside the previous start's until the census ([`attach_beside_or_fresh`]);
+/// no pin root, for this start only.
+fn attach_map_guard(ebpf: &mut Ebpf, btf: &Btf, pin_root: Option<&Path>) -> Result<()> {
+    match pin_root {
+        Some(root) => attach_beside_or_fresh(ebpf, GUARD_PROGRAM, GUARD_HOOK, btf, root),
+        None => antitamper_bpf::reattach_fresh(ebpf, GUARD_PROGRAM, GUARD_HOOK, btf, None),
+    }
+}
+
+/// Lot 2.4d (S7): once this start's census registered its own objects and
+/// armed its mode, the previous start's guard hooks are retired and this
+/// start's pinned (registered before they are named: `held`). What could
+/// not be pinned is returned (program, why): attached while the agent runs,
+/// with no persistence across its next restart — a deny-hook failure for
+/// the map guard, an observe failure for the others. Called once; later
+/// guard hooks attach fresh at once.
+pub(crate) fn retire_previous_guard(ebpf: &mut Ebpf) -> Vec<(&'static str, String)> {
+    let pending = GUARD_BESIDE.lock().take().unwrap_or_default();
+    let mut failed = Vec::new();
+    for beside in pending {
+        let hook = beside.hook().to_string();
+        let program = guard_program_name(beside.program());
+        if let Err(e) = beside.retire_and_pin(ebpf) {
+            warn!(
+                program,
+                hook = %hook,
+                error = format!("{e:#}"),
+                "BPF self-defence: a guard hook attached but NOT pinned after the census — no \
+                 persistence across the next restart"
+            );
+            failed.push((program, format!("{e:#}")));
+        }
+    }
+    failed
+}
+
+/// The `'static` name of one of the guard's programs (as its failures name
+/// it).
+fn guard_program_name(program: &str) -> &'static str {
+    [
+        GUARD_PROGRAM,
+        OBSERVE_PROGRAM,
+        PROG_GUARD_PROGRAM,
+        PROG_LOAD_GUARD_PROGRAM,
+        WRITE_USER_GUARD_PROGRAM,
+        PERF_GUARD_PROGRAM,
+        ROLE_MMAP_PROGRAM,
+        ROLE_MPROTECT_PROGRAM,
+    ]
+    .into_iter()
+    .find(|p| *p == program)
+    .unwrap_or("bpf guard hook")
 }
 
 /// Lot 345: the content judge, as its failures name it.
@@ -1115,6 +1207,9 @@ pub(crate) fn register_own_objects(
     // fix round (F1): this start's tags of the set, read before the guard's
     // maps are borrowed below
     let our_tags = our_set_tags(ebpf);
+    // lot 2.4d (S7): this start's tags of the guard hooks attached beside
+    // the previous start's (still pinned until the census armed this one)
+    let beside_tags = guard_beside_tags(ebpf);
     let mut prog_ids: Vec<u32> = Vec::new();
     for (name, prog) in ebpf.programs() {
         match prog.info() {
@@ -1179,6 +1274,7 @@ pub(crate) fn register_own_objects(
     let vouch = SetVouch {
         root: pin_root,
         ours: our_tags,
+        beside: beside_tags,
         facts: &pin_facts,
     };
     let pins = split_pins(&walk, &own_maps, &own_progs, &vouch);
@@ -1287,11 +1383,28 @@ pub(crate) fn register_own_objects(
         let exe_map = ebpf
             .map_mut(OWN_EXE_MAP)
             .with_context(|| format!("{OWN_EXE_MAP} missing from the eBPF object"))?;
-        let mut exe_map: HashMap<&mut MapData, crate::anti_tamper::filesystem::AyaInodeKey, u8> =
-            HashMap::try_from(exe_map).context("OWN_EXE_INODES is not a HashMap<InodeKey, u8>")?;
-        for (k, role) in &exe_keys {
+        let mut exe_map: HashMap<
+            &mut MapData,
+            crate::anti_tamper::filesystem::AyaInodeKey,
+            PodOwnExe,
+        > = HashMap::try_from(exe_map)
+            .context("OWN_EXE_INODES is not a HashMap<InodeKey, OwnExeEntry>")?;
+        for (k, entry) in &exe_keys {
+            if entry.generation_known == 0 {
+                warn!(
+                    dev = k.dev,
+                    ino = k.ino,
+                    role = entry.role,
+                    "BPF self-defence: no inode generation for this binary (its file system gives \
+                     none, or it could not be read): its role is keyed by device and inode only"
+                );
+            }
             exe_map
-                .insert(&crate::anti_tamper::filesystem::AyaInodeKey(*k), role, 0)
+                .insert(
+                    &crate::anti_tamper::filesystem::AyaInodeKey(*k),
+                    &PodOwnExe(*entry),
+                    0,
+                )
                 .with_context(|| format!("registering own exe inode {}:{}", k.dev, k.ino))?;
         }
     }
@@ -1422,6 +1535,26 @@ fn our_set_tags(ebpf: &Ebpf) -> std::collections::BTreeMap<String, String> {
     out
 }
 
+/// Lot 2.4d (S7): this start's kernel tag of each guard hook's program it
+/// attached beside the previous start's ([`GUARD_BESIDE`]), by hook.
+fn guard_beside_tags(ebpf: &Ebpf) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let beside = GUARD_BESIDE.lock();
+    for b in beside.iter().flatten() {
+        let Some(fd) = ebpf.program(b.program()).and_then(|p| p.fd().ok()) else {
+            continue;
+        };
+        let Some(f) = fd_facts(fd.as_fd().as_raw_fd()) else {
+            continue;
+        };
+        if let (Some(common::bpf_prog_class::PROG_TYPE_LSM), Some(tag)) = (f.prog_type, f.prog_tag)
+        {
+            out.insert(b.hook().to_string(), tag);
+        }
+    }
+    out
+}
+
 /// Lot 2.4b (fix round, F1): each pin of [`PinSplit::misnamed`] renamed
 /// aside in its directory (`foreign-<name>`, `.<n>` when taken) — still
 /// pinned, its program still attached, never unpinned by this start — so
@@ -1520,23 +1653,43 @@ fn register_pins_from_now(guard: &BpfGuard, ebpf: &Ebpf) -> Result<()> {
     Ok(())
 }
 
+/// Lot 2.4d: an `OWN_EXE_INODES` value as the map takes it.
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug)]
+struct PodOwnExe(common::wire::OwnExeEntry);
+// SAFETY: `OwnExeEntry` is `repr(C)`, `bytemuck::Pod` (four `u32`, no
+// padding, every bit pattern valid); this wrapper is transparent over it.
+unsafe impl aya::Pod for PodOwnExe {}
+
 /// `OWN_EXE_INODES`' entries: each executable of `own` under its role (the
-/// device in the kernel's encoding, as the hook reads it). Nothing else: no binary is added by its name or its directory.
-fn own_exe_keys(own: &crate::anti_tamper::OwnExes) -> Vec<(common::wire::InodeKey, u8)> {
-    [(own.agent, ROLE_AGENT), (own.watchdog, ROLE_WATCHDOG)]
-        .into_iter()
-        .filter_map(|(id, role)| {
-            id.map(|id| {
-                (
-                    common::wire::InodeKey {
-                        dev: crate::anti_tamper::filesystem::stat_dev_to_kernel_dev(id.dev),
-                        ino: id.ino,
-                    },
-                    role,
-                )
-            })
+/// device in the kernel's encoding, as the hook reads it), with its inode
+/// generation (lot 2.4d: `generation_known` 0 when none was read). Nothing
+/// else: no binary is added by its name or its directory.
+fn own_exe_keys(
+    own: &crate::anti_tamper::OwnExes,
+) -> Vec<(common::wire::InodeKey, common::wire::OwnExeEntry)> {
+    [
+        (own.agent, own.agent_generation, ROLE_AGENT),
+        (own.watchdog, own.watchdog_generation, ROLE_WATCHDOG),
+    ]
+    .into_iter()
+    .filter_map(|(id, generation, role)| {
+        id.map(|id| {
+            (
+                common::wire::InodeKey {
+                    dev: crate::anti_tamper::filesystem::stat_dev_to_kernel_dev(id.dev),
+                    ino: id.ino,
+                },
+                common::wire::OwnExeEntry {
+                    role: u32::from(role),
+                    i_generation: generation.unwrap_or(0),
+                    generation_known: u32::from(generation.is_some()),
+                    _pad: 0,
+                },
+            )
         })
-        .collect()
+    })
+    .collect()
 }
 
 /// Lot 290 (item 3): the configuration maps this module writes once, at
@@ -2237,6 +2390,13 @@ pub(crate) struct SetVouch<'a> {
     /// kernel tag (`prog_tag`): a restart runs the same build on the same
     /// kernel, its program the same tag.
     pub ours: std::collections::BTreeMap<String, String>,
+    /// Lot 2.4d (S7): this start's program of each guard hook it attached
+    /// beside the previous start's (`prog_<hook>`, `link_<hook>` still that
+    /// start's until this census armed this one: [`retire_previous_guard`]),
+    /// by its kernel tag — that start's pair of the same code is a previous
+    /// start's, registered as the agent's own until it retires, never a
+    /// foreign entry.
+    pub beside: std::collections::BTreeMap<String, String>,
     /// The facts of the object pinned at a path ([`pin_facts`]).
     pub facts: &'a dyn Fn(&Path) -> Option<PinFacts>,
 }
@@ -2248,6 +2408,7 @@ impl SetVouch<'_> {
         SetVouch {
             root: None,
             ours: Default::default(),
+            beside: Default::default(),
             facts: &|_| None,
         }
     }
@@ -2270,10 +2431,20 @@ fn previous_set_pair(walk: &PinWalk, p: &Pinned, set: &SetVouch) -> bool {
     if set.root != Some(dir) {
         return false;
     }
-    let Some(program) = antitamper_bpf::previous_set_pin(name) else {
-        return false;
+    // the set pinned by name, or (lot 2.4d, S7) a guard hook this start
+    // attached beside the previous start's
+    let (program, tag) = match antitamper_bpf::previous_set_pin(name) {
+        Some(program) => (program, set.ours.get(program)),
+        None => match name
+            .strip_prefix("link_")
+            .or_else(|| name.strip_prefix("prog_"))
+            .and_then(|hook| set.beside.get_key_value(hook))
+        {
+            Some((hook, tag)) => (hook.as_str(), Some(tag)),
+            None => return false,
+        },
     };
-    let Some(tag) = set.ours.get(program) else {
+    let Some(tag) = tag else {
         return false;
     };
     let obj_at = |n: &Path| {
@@ -2895,8 +3066,10 @@ pub fn role_marks_status(pin_root: Option<&Path>) -> Option<nn_proto::admin_prot
 /// (only the hooks write it), the marks written ([`role_images`]), the
 /// mapping hooks told they are ([`common::exec_marks::EXEC_MARKS_ARMED_MAP_NAME`]),
 /// then the two programs attached (pinned where the guard enforces: a
-/// restarted role is judged by its predecessor's hooks). Run after the
-/// agent's own executables are registered. The marks written, or why the
+/// restarted role is judged by its predecessor's hooks). Lot 2.4d: run
+/// before the census (`register_own_objects`), so the hooks attach beside
+/// the previous start's and its pins are vouched for, never signed as
+/// foreign at a clean restart. The marks written, or why the
 /// marks are not armed (then no role is judged: a signed degradation). A
 /// write that fails clears the flag (the review of #644, F5: the flag is
 /// pinned, and an earlier start set it).
@@ -3443,6 +3616,7 @@ mod tests {
         let own = OwnExes {
             agent: Some(agent),
             watchdog: Some(watchdog),
+            ..OwnExes::default()
         };
         let k = |id: ExeIdentity| common::wire::InodeKey {
             dev: crate::anti_tamper::filesystem::stat_dev_to_kernel_dev(id.dev),
@@ -3470,6 +3644,7 @@ mod tests {
         let one = OwnExes {
             agent: Some(agent),
             watchdog: Some(agent),
+            ..OwnExes::default()
         };
         assert_eq!(role_images(&one, None).len(), 1);
         assert!(role_images(&OwnExes::default(), None).is_empty());
@@ -4021,6 +4196,7 @@ mod tests {
         let vouch = SetVouch {
             root: Some(&root),
             ours: ours_by_tag(),
+            beside: Default::default(),
             facts: &lsm_facts,
         };
         let pins = split_pins(&walk, &HashSet::new(), &HashSet::new(), &vouch);
@@ -4031,6 +4207,133 @@ mod tests {
             pins.misnamed.is_empty(),
             "not in the root: left where it is"
         );
+    }
+
+    /// Named test (lot 2.4d, S7 of the independent review): at a restart the
+    /// previous start's guard hooks stay pinned beside this start's until
+    /// its census armed it — in the census they are a previous start's pair
+    /// (`prog_<hook>`/`link_<hook>` of this start's code, behind an LSM
+    /// tracing link), their objects registered as the agent's own, never a
+    /// signed `foreign_pin` and never moved aside; the same pair of another
+    /// code, or of a hook not attached beside, stays foreign.
+    #[test]
+    fn a_restart_s_previous_guard_pins_beside_this_one_are_the_agent_s_own() {
+        let bpffs = tempfile::tempdir().unwrap();
+        let root = bpffs.path().join("northnarrow");
+        std::fs::create_dir_all(&root).unwrap();
+        for n in ["link_bpf_map", "prog_bpf_map", "link_bpf", "prog_bpf"] {
+            std::fs::write(root.join(n), "").unwrap();
+        }
+        let open = |p: &Path| {
+            Ok(match p.file_name().unwrap().to_str().unwrap() {
+                "link_bpf_map" => BpfObj::Link(801, 800),
+                "prog_bpf_map" => BpfObj::Prog(800),
+                "link_bpf" => BpfObj::Link(811, 810),
+                _ => BpfObj::Prog(810),
+            })
+        };
+        let walk = walk_pins(&own_pin_dirs(&root), &open);
+        let beside: std::collections::BTreeMap<String, String> =
+            [("bpf_map".to_string(), "00000000000000aa".to_string())].into();
+        let vouch = SetVouch {
+            root: Some(&root),
+            ours: ours_by_tag(),
+            beside: beside.clone(),
+            facts: &lsm_facts,
+        };
+        let pins = split_pins(&walk, &HashSet::new(), &HashSet::new(), &vouch);
+        assert_eq!(pins.previous, 2, "{:?}", pins.foreign);
+        let ids = previous_own_ids(&pins.previous_objs);
+        assert!(
+            ids.contains(&(KIND_PROG, 800)) && ids.contains(&(KIND_LINK, 801)),
+            "{ids:?}"
+        );
+        // `bpf` was not attached beside: its pair is foreign (said), not moved
+        assert_eq!(pins.foreign.len(), 2, "{:?}", pins.foreign);
+        assert!(pins.misnamed.is_empty());
+        // another code (tag) behind the guard's names: foreign
+        let other = [("bpf_map".to_string(), "00000000000000bb".to_string())].into();
+        let vouch = SetVouch {
+            root: Some(&root),
+            ours: ours_by_tag(),
+            beside: other,
+            facts: &lsm_facts,
+        };
+        let pins = split_pins(&walk, &HashSet::new(), &HashSet::new(), &vouch);
+        assert_eq!(pins.previous, 0);
+        assert_eq!(pins.foreign.len(), 4, "{:?}", pins.foreign);
+        // beside the root (another directory): foreign
+        let zz = bpffs.path().join("northnarrow-zz");
+        std::fs::create_dir_all(&zz).unwrap();
+        let vouch = SetVouch {
+            root: Some(&zz),
+            ours: ours_by_tag(),
+            beside,
+            facts: &lsm_facts,
+        };
+        let pins = split_pins(&walk, &HashSet::new(), &HashSet::new(), &vouch);
+        assert_eq!(pins.previous, 0);
+    }
+
+    /// Named test (lot 2.4d): a clean restart's census signs no foreign pin
+    /// of the role marks' hooks. Their previous start's pairs
+    /// (`prog_`/`link_` of `mmap_file` and `file_mprotect`) are vouched for
+    /// by this start's programs attached beside them before the census (the
+    /// start arms the marks first); with no beside tag for them (armed after
+    /// the census, as before) the four pins were foreign at every restart.
+    #[test]
+    fn a_clean_restart_s_role_mark_pins_are_the_previous_start_s_never_foreign() {
+        let bpffs = tempfile::tempdir().unwrap();
+        let root = bpffs.path().join("northnarrow");
+        std::fs::create_dir_all(&root).unwrap();
+        let pairs = [
+            (ROLE_MMAP_HOOK, 900u32),
+            (ROLE_MPROTECT_HOOK, 910),
+            (GUARD_HOOK, 920),
+        ];
+        for (hook, _) in pairs {
+            std::fs::write(root.join(format!("link_{hook}")), "").unwrap();
+            std::fs::write(root.join(format!("prog_{hook}")), "").unwrap();
+        }
+        let open = move |p: &Path| {
+            let name = p.file_name().unwrap().to_str().unwrap();
+            let (_, id) = pairs
+                .iter()
+                .find(|(h, _)| name.ends_with(h))
+                .copied()
+                .unwrap();
+            Ok(if name.starts_with("link_") {
+                BpfObj::Link(id + 1, id)
+            } else {
+                BpfObj::Prog(id)
+            })
+        };
+        let walk = walk_pins(&own_pin_dirs(&root), &open);
+        let tag = "00000000000000aa".to_string();
+        let beside: std::collections::BTreeMap<String, String> = pairs
+            .iter()
+            .map(|(hook, _)| (hook.to_string(), tag.clone()))
+            .collect();
+        let vouch = SetVouch {
+            root: Some(&root),
+            ours: ours_by_tag(),
+            beside,
+            facts: &lsm_facts,
+        };
+        let pins = split_pins(&walk, &HashSet::new(), &HashSet::new(), &vouch);
+        assert!(pins.foreign.is_empty(), "{:?}", pins.foreign);
+        assert_eq!(pins.previous, 6);
+        // the guard's alone beside (the role marks armed after the census):
+        // their four pins foreign — the drift every restart signed
+        let guard_only = [(GUARD_HOOK.to_string(), tag)].into();
+        let vouch = SetVouch {
+            root: Some(&root),
+            ours: ours_by_tag(),
+            beside: guard_only,
+            facts: &lsm_facts,
+        };
+        let pins = split_pins(&walk, &HashSet::new(), &HashSet::new(), &vouch);
+        assert_eq!(pins.foreign.len(), 4, "{:?}", pins.foreign);
     }
 
     /// Named test (lot 2.4b fix round, F1): in the pin root itself, a pair
@@ -4118,6 +4421,7 @@ mod tests {
             let vouch = SetVouch {
                 root: Some(&root),
                 ours: ours_by_tag(),
+                beside: Default::default(),
                 facts: &facts,
             };
             let pins = split_pins(&walk, &HashSet::new(), &HashSet::new(), &vouch);
@@ -4129,6 +4433,7 @@ mod tests {
                 let none = SetVouch {
                     root: Some(&root),
                     ours: Default::default(),
+                    beside: Default::default(),
                     facts: &facts,
                 };
                 let pins = split_pins(&walk, &HashSet::new(), &HashSet::new(), &none);
@@ -4223,6 +4528,7 @@ mod tests {
         let vouch = SetVouch {
             root: Some(&root),
             ours: ours_by_tag(),
+            beside: Default::default(),
             facts: &lsm_facts,
         };
         let pins = split_pins(&walk, &HashSet::new(), &HashSet::new(), &vouch);
@@ -4360,12 +4666,14 @@ mod tests {
             dev: crate::anti_tamper::filesystem::stat_dev_to_kernel_dev(id.dev),
             ino: id.ino,
         };
+        let role = |k: &(common::wire::InodeKey, common::wire::OwnExeEntry)| (k.0, k.1.role as u8);
         let both = own_exe_keys(&OwnExes {
             agent: Some(agent),
             watchdog: Some(watchdog),
+            ..OwnExes::default()
         });
         assert_eq!(
-            both,
+            both.iter().map(role).collect::<Vec<_>>(),
             [(key(agent), ROLE_AGENT), (key(watchdog), ROLE_WATCHDOG)]
         );
         // the device in the kernel's encoding, as the hook reads it
@@ -4373,9 +4681,76 @@ mod tests {
         let wd_only = own_exe_keys(&OwnExes {
             agent: None,
             watchdog: Some(watchdog),
+            ..OwnExes::default()
         });
-        assert_eq!(wd_only, [(key(watchdog), ROLE_WATCHDOG)]);
+        assert_eq!(
+            wd_only.iter().map(role).collect::<Vec<_>>(),
+            [(key(watchdog), ROLE_WATCHDOG)]
+        );
         assert!(own_exe_keys(&OwnExes::default()).is_empty());
+    }
+
+    /// Named test (lot 2.4d; rev674 P2-A, the root cause): each binary's
+    /// role is registered with the inode generation the agent read through
+    /// its descriptor, and the hooks give the role only to that generation
+    /// — a number the binary's removal freed and the file system handed to
+    /// a new file is another file. Where none was read (its file system
+    /// gives none) the entry says so, and is the `(dev, ino)` one it was.
+    #[test]
+    fn a_reused_inode_number_never_takes_a_role() {
+        use crate::anti_tamper::{ExeIdentity, OwnExes};
+        let agent = ExeIdentity {
+            dev: 0x802,
+            ino: 41,
+        };
+        let watchdog = ExeIdentity {
+            dev: 0x802,
+            ino: 42,
+        };
+        let keys = own_exe_keys(&OwnExes {
+            agent: Some(agent),
+            watchdog: Some(watchdog),
+            agent_generation: Some(7),
+            watchdog_generation: None,
+        });
+        let (a, w) = (keys[0].1, keys[1].1);
+        assert_eq!(
+            (a.role, a.i_generation, a.generation_known),
+            (u32::from(ROLE_AGENT), 7, 1)
+        );
+        assert_eq!((w.role, w.generation_known), (u32::from(ROLE_WATCHDOG), 0));
+        // the hooks' decision (common::wire::OwnExeEntry::role_for)
+        assert_eq!(a.role_for(Some(7)), ROLE_AGENT);
+        assert_eq!(a.role_for(Some(8)), 0, "a reused number: another file");
+        assert_eq!(
+            a.role_for(None),
+            ROLE_AGENT,
+            "the offset not resolved: (dev, ino) as before"
+        );
+        assert_eq!(
+            w.role_for(Some(1234)),
+            ROLE_WATCHDOG,
+            "no generation registered"
+        );
+        let bad = common::wire::OwnExeEntry { role: 300, ..a };
+        assert_eq!(bad.role_for(Some(7)), 0);
+        // the generation is read through a descriptor of the same file
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("bin");
+        std::fs::write(&f, b"x").unwrap();
+        let id = ExeIdentity::of_file(&f).unwrap();
+        let other = ExeIdentity {
+            ino: id.ino + 1,
+            ..id
+        };
+        assert_eq!(
+            other.generation_at(&f),
+            None,
+            "another file at the path now"
+        );
+        assert_eq!(id.generation_at(&dir.path().join("gone")), None);
+        // a file system that gives one (ext4, xfs, btrfs): read; tmpfs may not
+        let _ = id.generation_at(&f);
     }
 
     #[test]

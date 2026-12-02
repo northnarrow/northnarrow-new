@@ -1107,6 +1107,49 @@ fn reattach_fresh_as(
     root: &Path,
     pin_name: &str,
 ) -> Result<Option<PinnedLink>> {
+    attach_fresh_beside_as(ebpf, program_name, hook_name, btf, root, pin_name)?.retire_and_pin(ebpf)
+}
+
+/// Lot 2.4d (S7 of the independent review): a fresh LSM attach whose prior
+/// start's pins are NOT retired yet — both programs attached, the previous
+/// one still enforcing with what it knows. The BPF guard's hooks take this
+/// path: the previous start's guard keeps refusing foreign handles on the
+/// agent's objects until this start's census registered them and armed
+/// its mode, and only then retires ([`FreshBeside::retire_and_pin`]).
+/// Retired at once, the fresh guard knew no object and observed (mode 0)
+/// from the retirement to the census: a restart's foreign handle by id or
+/// by pin was given. Dropped without [`FreshBeside::retire_and_pin`], the
+/// fresh link lives as long as the program object (this process); the
+/// previous pins stay.
+#[must_use = "the previous start's pins are retired only by retire_and_pin"]
+pub struct FreshBeside {
+    program_name: String,
+    hook_name: String,
+    link_id: aya::programs::lsm::LsmLinkId,
+    prog_path: PathBuf,
+    link_path: PathBuf,
+}
+
+/// [`FreshBeside`] for the hook `hook_name`, pinned by its name under
+/// `root` (`prog_<hook>`, `link_<hook>`).
+pub fn attach_fresh_beside(
+    ebpf: &mut Ebpf,
+    program_name: &str,
+    hook_name: &str,
+    btf: &Btf,
+    root: &Path,
+) -> Result<FreshBeside> {
+    attach_fresh_beside_as(ebpf, program_name, hook_name, btf, root, hook_name)
+}
+
+fn attach_fresh_beside_as(
+    ebpf: &mut Ebpf,
+    program_name: &str,
+    hook_name: &str,
+    btf: &Btf,
+    root: &Path,
+    pin_name: &str,
+) -> Result<FreshBeside> {
     let (prog_path, link_path) = lsm_pin_paths(root, pin_name);
 
     // Step 1 — load + attach the FRESH program. A prior boot's pinned link
@@ -1123,39 +1166,75 @@ fn reattach_fresh_as(
     let link_id = prog.attach().with_context(|| {
         format!("attaching fresh LSM program `{program_name}` to hook `{hook_name}`")
     })?;
+    Ok(FreshBeside {
+        program_name: program_name.to_string(),
+        hook_name: hook_name.to_string(),
+        link_id,
+        prog_path,
+        link_path,
+    })
+}
 
-    // Step 2 — ONLY NOW retire the prior boot's pins (MUST follow Step 1 —
-    // the zero-window invariant). The new program, held by our fd via
-    // `link_id`, keeps firing while the old one detaches.
-    purge_stale_pin(&link_path);
-    purge_stale_pin(&prog_path);
+impl FreshBeside {
+    /// The hook this attach is for.
+    pub fn hook(&self) -> &str {
+        &self.hook_name
+    }
 
-    // Step 3 — pin the fresh program + link so this boot's hook survives the
-    // next death→respawn gap (split-brain persistence preserved). Fix round
-    // 3 of #567: both through `held`, a descriptor of each kept for the
-    // agent's life — attached while it runs, its pin removed, hidden or its
-    // bpffs unmounted.
-    held::pin_prog(prog.fd()?, &prog_path).with_context(|| {
-        format!(
-            "pinning fresh LSM program `{program_name}` to {}",
-            prog_path.display()
-        )
-    })?;
-    let link = prog
-        .take_link(link_id)
-        .with_context(|| format!("taking ownership of fresh `{hook_name}` LSM link"))?;
-    let fd_link: FdLink = link.into();
-    let pinned = held::pin_link(fd_link, &link_path).with_context(|| {
-        format!(
-            "pinning fresh LSM link `{hook_name}` to {}",
-            link_path.display()
-        )
-    })?;
-    info!(
-        hook = hook_name,
-        "anti-tamper: deny hook re-attached FRESH (attach-before-purge, zero-window) + re-pinned"
-    );
-    Ok(pinned)
+    /// The program this attach is of.
+    pub fn program(&self) -> &str {
+        &self.program_name
+    }
+
+    /// Steps 2 and 3 of [`reattach_fresh`]: the prior start's pins retired,
+    /// then this attach's program and link pinned (through `held`, after
+    /// the census: registered before they are named).
+    pub fn retire_and_pin(self, ebpf: &mut Ebpf) -> Result<Option<PinnedLink>> {
+        let FreshBeside {
+            program_name,
+            hook_name,
+            link_id,
+            prog_path,
+            link_path,
+        } = self;
+        // Step 2 — ONLY NOW retire the prior boot's pins (MUST follow Step 1 —
+        // the zero-window invariant). The new program, held by our fd via
+        // `link_id`, keeps firing while the old one detaches.
+        purge_stale_pin(&link_path);
+        purge_stale_pin(&prog_path);
+
+        // Step 3 — pin the fresh program + link so this boot's hook survives the
+        // next death→respawn gap (split-brain persistence preserved). Fix round
+        // 3 of #567: both through `held`, a descriptor of each kept for the
+        // agent's life — attached while it runs, its pin removed, hidden or its
+        // bpffs unmounted.
+        let prog: &mut Lsm = ebpf
+            .program_mut(&program_name)
+            .ok_or_else(|| anyhow!("program {program_name} missing from eBPF object"))?
+            .try_into()
+            .with_context(|| format!("program {program_name} is not an LSM program"))?;
+        held::pin_prog(prog.fd()?, &prog_path).with_context(|| {
+            format!(
+                "pinning fresh LSM program `{program_name}` to {}",
+                prog_path.display()
+            )
+        })?;
+        let link = prog
+            .take_link(link_id)
+            .with_context(|| format!("taking ownership of fresh `{hook_name}` LSM link"))?;
+        let fd_link: FdLink = link.into();
+        let pinned = held::pin_link(fd_link, &link_path).with_context(|| {
+            format!(
+                "pinning fresh LSM link `{hook_name}` to {}",
+                link_path.display()
+            )
+        })?;
+        info!(
+            hook = %hook_name,
+            "anti-tamper: deny hook re-attached FRESH (attach-before-purge, zero-window) + re-pinned"
+        );
+        Ok(pinned)
+    }
 }
 
 /// Lot 273: [`reattach_fresh`] for an `fexit` program of the deny set (the

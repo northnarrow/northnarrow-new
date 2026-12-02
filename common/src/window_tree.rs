@@ -568,6 +568,28 @@ pub const fn window_lift_kept(ext: Option<u8>) -> bool {
     }
 }
 
+/// The fix round 2 of #677 (N1): the protection of an inode with no
+/// `PROTECTED_INODES` entry, by its `INODE_EXT` word. A key file
+/// ([`INODE_EXT_WINDOW_KEPT`]) whose entry is gone stays refused, fail
+/// closed — every write, change and (the key's: its number is one of the
+/// read-protected ones) read — to all but the agent's family, inside a
+/// window or not: a missing entry never leaves a key file open. Any other
+/// inode with no entry is not protected (an enablement link's entry a
+/// refused start withdrew lets the operator's `systemctl disable`
+/// through; a masked boot has no hook at all).
+#[inline(always)]
+pub const fn kept_without_entry(ext: Option<u8>) -> Option<u8> {
+    if window_lift_kept(ext) {
+        Some(
+            crate::wire::FS_PROTECT_MUTATE
+                | crate::wire::FS_PROTECT_WRITE
+                | crate::wire::FS_PROTECT_READ,
+        )
+    } else {
+        None
+    }
+}
+
 /// Lot 2.3a (the review of #647): the names of our units' enablement
 /// links (`nn_linux`'s `ENABLEMENT_LINK_NAMES`, the same list).
 pub const UNIT_LINK_NAMES: [&[u8]; 2] = [
@@ -972,6 +994,39 @@ pub const fn fatal_or_stop_by_default(sig: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Named test (the fix round 2 of #677, N1): a key file whose
+    /// `PROTECTED_INODES` entry is gone is still refused every write,
+    /// change and read (fail closed); an inode that is no key file and has
+    /// no entry is not protected — an ancestor, the key files' directory,
+    /// an enablement links' directory (whose withdrawn entries are the
+    /// operator's way out after a refused start).
+    #[test]
+    fn a_key_file_without_its_entry_stays_refused() {
+        use crate::wire::{
+            FS_OP_READ, FS_OP_RENAME, FS_OP_SETATTR, FS_OP_UNLINK, FS_OP_WRITE, fs_protect_required,
+        };
+        let flags = kept_without_entry(Some(INODE_EXT_WINDOW_KEPT)).expect("kept");
+        for op in [
+            FS_OP_WRITE,
+            FS_OP_READ,
+            FS_OP_UNLINK,
+            FS_OP_RENAME,
+            FS_OP_SETATTR,
+        ] {
+            assert_ne!(flags & fs_protect_required(op), 0, "op {op}");
+        }
+        assert!(kept_without_entry(Some(INODE_EXT_WINDOW_KEPT | INODE_EXT_NO_RENAME)).is_some());
+        for ext in [
+            None,
+            Some(0),
+            Some(INODE_EXT_NO_RENAME),
+            Some(INODE_EXT_DIR_KEPT | INODE_EXT_NO_RENAME),
+            Some(INODE_EXT_UNIT_LINKS | INODE_EXT_NO_RENAME),
+        ] {
+            assert_eq!(kept_without_entry(ext), None, "{ext:?}");
+        }
+    }
     use crate::exec_marks::{CODE_NOT_ROOT, CODE_WRITABLE, S_IFREG};
     use crate::wire::{TREE_MEMBER_ROOT, WINDOW_AGENT_GRACE_NS};
 

@@ -717,6 +717,26 @@ enum Cmd {
         socket: PathBuf,
     },
 
+    // Lot 2.4d (the review of #677, F1): the pending install manifest.
+    /// Inside a trusted-installer window for a process tree, from a package
+    /// upgrade's pre-unpack hook: hand the running agent the pending install
+    /// manifest the hook staged beside the install manifest
+    /// (install-manifest.pending.json.nn-new), with the SHA-256 of the
+    /// bytes it wrote. The agent checks both, puts its own protected copy in
+    /// place, and signs it: no process outside a window can change it while
+    /// the agent runs. An agent that refuses (or does not know it: an older
+    /// release) leaves the hook to write none.
+    WindowPending {
+        /// The SHA-256 (hex) of the bytes the hook wrote.
+        #[arg(long, value_name = "HEX")]
+        sha256: String,
+        /// The window's number (default: NN_WINDOW_GENERATION).
+        #[arg(long)]
+        generation: Option<u64>,
+        #[arg(long, default_value = DEFAULT_SOCKET)]
+        socket: PathBuf,
+    },
+
     // Lot 2.4b (the fix round of #662, F4).
     /// For the installer's script during an upgrade: the new agent's word on
     /// the handover (`attached`, `releasing`, `released`, `kept <why>`,
@@ -2655,6 +2675,17 @@ pub fn run<H: AdminHost>(host: &H) -> ExitCode {
                     &agent.to_string_lossy(),
                     &watchdog.to_string_lossy(),
                 ),
+            ),
+            Err(code) => code,
+        },
+        Cmd::WindowPending {
+            sha256,
+            generation,
+            socket,
+        } => match window_generation(generation) {
+            Ok(g) => window_member_reply(
+                "window-pending",
+                crate::admin_cli::run_window_pending(&socket, g, &sha256),
             ),
             Err(code) => code,
         },
@@ -8832,6 +8863,9 @@ mod window_verb_tests {
         assert!(parse(&["window-stop", "--restart", "--generation", "3"]).is_ok());
         assert!(parse(&["window-lease", "--link", "/x", "--generation", "3"]).is_ok());
         assert!(parse(&["window-lease"]).is_err(), "no link");
+        // lot 2.4d (the review of #677, F1)
+        assert!(parse(&["window-pending", "--sha256", "ab", "--generation", "3"]).is_ok());
+        assert!(parse(&["window-pending"]).is_err(), "no digest");
         assert!(
             parse(&[
                 "window-successor",

@@ -778,8 +778,10 @@ fn a_restart_attaches_before_it_retires_the_previous_pins() {
             seen.push(format!("{rel}: {f}"));
         }
     }
+    // lot 2.4d (S7): `reattach_fresh_as` is the attach beside
+    // (`attach_fresh_beside_as`, the only maker of a `FreshBeside`) and its
+    // `retire_and_pin` — the order held by the type: checked below
     for must in [
-        "antitamper-bpf/src/lib.rs: reattach_fresh_as",
         "antitamper-bpf/src/lib.rs: reattach_fresh_fexit",
         "antitamper-bpf/src/lib.rs: reattach_fresh_fentry",
     ] {
@@ -790,6 +792,44 @@ fn a_restart_attaches_before_it_retires_the_previous_pins() {
         "a previous start's pins retired before the new program is attached (a gap), or \
          the new one pinned before they go:\n{}",
         bad.join("\n")
+    );
+    // lot 2.4d (S7): the split attach — a `FreshBeside` is made only after
+    // its program is attached, and only its `retire_and_pin` retires the
+    // previous pins, before it pins the new ones through `held`
+    let lib = std::fs::read_to_string(root.join("antitamper-bpf/src/lib.rs")).unwrap();
+    let fn_body = |name: &str| -> String {
+        let a = lib.find(name).unwrap_or_else(|| panic!("{name}"));
+        let open = a + lib[a..].find('{').unwrap();
+        lib[open..open + matching_brace(&lib[open..])].to_string()
+    };
+    let make = fn_body("fn attach_fresh_beside_as(");
+    let (attach, made) = (
+        make.find("prog.attach()").expect("attached"),
+        make.find("Ok(FreshBeside {").expect("made"),
+    );
+    assert!(
+        attach < made && !make.contains("purge_stale_pin("),
+        "{make}"
+    );
+    assert_eq!(lib.matches("impl FreshBeside {\n").count(), 1);
+    assert_eq!(
+        lib.matches("FreshBeside {\n").count(),
+        4,
+        "a FreshBeside is made only by the attach (its definition, its impl, the attach, the retirement's destructuring)"
+    );
+    let retire = fn_body("pub fn retire_and_pin(self");
+    let p = retire
+        .find("purge_stale_pin(&link_path);")
+        .expect("retired");
+    assert!(retire.find("purge_stale_pin(&prog_path);").unwrap() > p);
+    assert!(
+        retire.match_indices("held::pin_").all(|(i, _)| i > p)
+            && retire.contains("held::pin_link("),
+        "{retire}"
+    );
+    assert!(
+        fn_body("fn reattach_fresh_as(")
+            .contains("attach_fresh_beside_as(ebpf, program_name, hook_name, btf, root, pin_name)?.retire_and_pin(ebpf)")
     );
 }
 

@@ -10245,14 +10245,15 @@ fn pkg_case(name: &str) -> PathBuf {
 
 fn pkg_run(dir: &Path, prelude: &str, cmd: &str) -> (i32, String, String) {
     let script = format!(
-        "set -uo pipefail\nNN_SELF=install.sh\nT=$1\nexport T\nBIN_DIR=$T/bin\nBPFFS_ROOT=$T/bpf/northnarrow\n\
+        "set -uo pipefail\nNN_SELF=install.sh\nT=$1\nexport T\nBIN_DIR=$T/bin\nBPFFS_ROOT=$T/bpf/northnarrow\nETC_DIR=$T/etc\n\
          UPGRADE_TXN_ROOT=$T/txn\nPKG_HANDOVER_FILE=$T/txn/package-handover\n\
          PKG_ROLLED_BACK_FILE=$T/txn/package-rolled-back\nPKG_RESTART_FILE=$T/pkg-restart\n\
          NN_TEST_PROC=$T/proc\nNN_TEST_PPID=800\nNN_TEST_BOOT_ID_FILE=$T/boot_id\nGRANT_KEY=\nold_ver='agent 0.1'\nUNITS_TO_RESTART=(northnarrow-watchdog northnarrow-agent)\n\
          TXN_DIR=\nTXN=0\nWINDOW_OPENED=0\nNN_WINDOW_INHERITED=0\nNN_PKG_WINDOW=1\nNN_WINDOW_GENERATION=5\n\
          c() {{ echo \"$*\" >> \"$T/calls\"; }}\n\
          install() {{ [ \"$1\" = -d ] && mkdir -p -- \"${{@: -1}}\"; }}\n\
-         systemctl() {{ c systemctl \"$@\"; case $1 in is-active) [ ! -e \"$T/agent-down\" ];; *) return 0;; esac; }}\n\
+         systemctl() {{ c systemctl \"$@\"; case $1 in is-active) [ ! -e \"$T/agent-down\" ] || {{ cat \"$T/agent-state\" 2>/dev/null; false; }};; *) return 0;; esac; }}\n\
+         systemd-detect-virt() {{ [ -e \"$T/chroot\" ]; }}\n\
          logger() {{ c logger \"$@\"; }}\ntxn_targets() {{ echo \"$BIN_DIR/northnarrow-agent\"; }}\n\
          txn_backup() {{ c txn_backup; [ ! -e \"$T/backup-fails\" ] && : > \"$TXN_DIR/sums\"; }}\n\
          nn_admin_knows() {{ [ ! -e \"$T/old-admin\" ]; }}\n\
@@ -10261,8 +10262,9 @@ fn pkg_run(dir: &Path, prelude: &str, cmd: &str) -> (i32, String, String) {
          nn_unit_has_procs() {{ return 1; }}\nread_own_prog_ids() {{ echo 17; }}\n\
          purge_pin_root() {{ c purge_pin_root; }}\nwait_own_programs_unloaded() {{ c wait_unloaded; }}\n\
          txn_on_exit() {{ c txn_on_exit \"$TXN_PHASE\"; }}\n\
-         {}\n{}\nhandover_move_root() {{ c handover_move_root; }}\nhandover_drop_leftover() {{ c drop_leftover; }}\n\
+         {}\n{}\n{}\nhandover_move_root() {{ c handover_move_root; }}\nhandover_drop_leftover() {{ c drop_leftover; }}\n\
          HANDOVER_STATE=$T/handover.state\n{prelude}\n{cmd}\n",
+        block("deploy/install.sh", "fsync_paths"),
         block("deploy/install.sh", "upgrade_handover"),
         block("deploy/install.sh", "package_handover"),
     );
@@ -10721,6 +10723,178 @@ fn a_configure_step_killed_after_the_stop_keeps_the_inodes_until_the_previous_se
     assert!(!keep.exists() && !deferred.exists());
     assert!(dir.join("bin/nn-admin").exists(), "not one of our links");
     assert!(dir.join("bin/.x.nn-keep").exists(), "a path with `..`");
+}
+
+/// Named test (lot 2.4d, item 2): a configure step killed after the
+/// agent's stop and the move of its pin root, run again: the installed
+/// agent (the running set's named successor) is started FIRST, its signed
+/// word read for the window the stop was asked in, then the watchdog — no
+/// key needed for those starts; the transaction goes once the old set is
+/// released, the units' health is checked at the end, and the step's
+/// writes still need the new agent's window. A start that does not take
+/// over keeps the old set enforcing (the boot's message); a set still at
+/// the canonical root (the move never happened) is never started beside.
+#[test]
+fn a_configure_step_killed_after_the_stop_starts_the_successor_first_when_run_again() {
+    let dir = pkg_case("pkg-resume-successor");
+    fs::write(dir.join("boot_id"), "boot-1\n").unwrap();
+    write_exec(
+        &dir.join("bin/nn-admin"),
+        "echo \"nn-admin $* gen=${NN_WINDOW_GENERATION:-}\" >> \"$T/calls\"\n\
+         case $1 in handover-state) [ -e \"$T/released\" ] && echo \"released ${NN_WINDOW_GENERATION:-}\" ;; esac\nexit 0",
+    );
+    let prelude = "HANDOVER_WAIT=2\nsystemctl() { c systemctl \"$@\"; case $1 in \
+        is-active) [ ! -e \"$T/agent-down\" ]; return ;; \
+        start) if [ \"$2\" = northnarrow-agent.service ] && [ -e \"$T/takes-over\" ]; then \
+               rm -f \"$T/agent-down\"; rm -rf \"$T/bpf/northnarrow-handover\"; : > \"$T/released\"; fi ;; \
+        esac; return 0; }";
+    let (_, out, err) = pkg_run(&dir, prelude, "pkg_handover_prepare >/dev/null; echo rc=$?");
+    assert!(out.contains("rc=0"), "{out}{err}");
+    // the configure step: the stop asked in the pre-unpack hook's window 5,
+    // the root moved — then killed (nothing after the move ran)
+    let (_, out, err) = pkg_run(
+        &dir,
+        prelude,
+        "pkg_handover_load && pkg_handover_stop; echo \"rc=$? H=$HANDOVER\"",
+    );
+    assert!(out.contains("rc=0 H=1"), "{out}{err}");
+    let state = fs::read_to_string(dir.join("txn/package-handover")).unwrap();
+    let txn = PathBuf::from(
+        state
+            .lines()
+            .find_map(|l| l.strip_prefix("txn="))
+            .expect("txn"),
+    );
+    assert_eq!(
+        fs::read_to_string(txn.join("stop-window")).unwrap().trim(),
+        "5"
+    );
+    fs::write(dir.join("agent-down"), "").unwrap();
+    fs::create_dir_all(dir.join("bpf/northnarrow-handover")).unwrap();
+    for f in ["bin/northnarrow-agent", "bin/northnarrow-watchdog"] {
+        fs::remove_file(dir.join(f)).unwrap();
+        fs::write(dir.join(f), "new").unwrap();
+    }
+    let calls = dir.join("calls");
+
+    // 1. a start that does not take over: the old set stays, the boot's word
+    fs::write(&calls, "").unwrap();
+    let (_, out, err) = pkg_run(
+        &dir,
+        prelude,
+        "pkg_handover_load && pkg_handover_stop; echo \"rc=$? R=$PKG_RESUMED\"",
+    );
+    assert!(out.contains("rc=3 R=0"), "{out}{err}");
+    assert!(err.contains("did not take over"), "{err}");
+    assert!(err.contains("no agent can start in this boot"), "{err}");
+    let c = fs::read_to_string(&calls).unwrap();
+    assert!(
+        c.contains("systemctl start northnarrow-agent.service"),
+        "{c}"
+    );
+    assert!(
+        !c.contains("systemctl start northnarrow-watchdog.service"),
+        "{c}"
+    );
+    assert!(dir.join("bpf/northnarrow-handover").exists());
+
+    // 2. that set gone, the same kill again, and the start takes over:
+    // agent first, then the watchdog
+    fs::remove_dir_all(dir.join("bpf/northnarrow-handover")).unwrap();
+    fs::remove_file(dir.join("agent-down")).unwrap();
+    let (_, out, err) = pkg_run(&dir, prelude, "pkg_handover_prepare >/dev/null; echo rc=$?");
+    assert!(out.contains("rc=0"), "{out}{err}");
+    let (_, out, err) = pkg_run(
+        &dir,
+        prelude,
+        "pkg_handover_load && pkg_handover_stop; echo \"rc=$? H=$HANDOVER\"",
+    );
+    assert!(out.contains("rc=0 H=1"), "{out}{err}");
+    let state = fs::read_to_string(dir.join("txn/package-handover")).unwrap();
+    let txn = PathBuf::from(
+        state
+            .lines()
+            .find_map(|l| l.strip_prefix("txn="))
+            .expect("txn"),
+    );
+    fs::write(dir.join("agent-down"), "").unwrap();
+    fs::create_dir_all(dir.join("bpf/northnarrow-handover")).unwrap();
+    fs::write(dir.join("takes-over"), "").unwrap();
+    fs::write(&calls, "").unwrap();
+    // a list an earlier run left goes too
+    fs::write(dir.join("pkg-restart"), "northnarrow-agent\n").unwrap();
+    let (_, out, err) = pkg_run(
+        &dir,
+        prelude,
+        "NN_WINDOW_GENERATION=9; pkg_handover_load && pkg_handover_stop; echo \"rc=$? R=$PKG_RESUMED H=$PKG_HANDOVER U=${UNITS_TO_RESTART[*]} UP=$UPGRADE\"; \
+         pkg_configure_window; echo \"w=$?\"; GRANT_KEY=k pkg_configure_window; echo \"wk=$?\"",
+    );
+    assert!(
+        out.contains("rc=0 R=1 H=0 U=northnarrow-agent northnarrow-watchdog UP=1"),
+        "{out}{err}"
+    );
+    assert!(out.contains("runs again on its own set"), "{out}");
+    let c = fs::read_to_string(&calls).unwrap();
+    let agent = c
+        .find("systemctl start northnarrow-agent.service")
+        .expect("the agent started");
+    let watchdog = c
+        .find("systemctl start northnarrow-watchdog.service")
+        .expect("the watchdog started");
+    assert!(agent < watchdog, "the successor first: {c}");
+    assert!(
+        c.contains("nn-admin handover-state") && c.contains("gen=5"),
+        "the word read for the stop's window: {c}"
+    );
+    assert!(!txn.exists(), "the transaction goes once released");
+    assert!(!dir.join("txn/package-handover").exists());
+    assert!(
+        !dir.join("bin/.northnarrow-agent.nn-prev").exists(),
+        "the old set released: its inodes let go"
+    );
+    // no restart list left (lab r1, KK2R): a run again with the key would
+    // take the branch of units the pre-unpack hook stopped while the
+    // resumed agent runs, open no window and fail on its first write
+    assert!(
+        !dir.join("pkg-restart").exists(),
+        "the resumed agent runs: no restart list"
+    );
+    // the step's writes: the new agent's window, with the key
+    assert!(out.contains("w=1") && out.contains("wk=0"), "{out}{err}");
+    assert!(err.contains("needs its window"), "{err}");
+    assert!(c.contains("open_window k"), "{c}");
+
+    // 3. the set still at the canonical root (killed between the stop and
+    // the move): nothing is started beside it
+    let (_, out, err) = pkg_run(&dir, prelude, "pkg_handover_prepare >/dev/null; echo rc=$?");
+    assert!(out.contains("rc=0"), "{out}{err}");
+    fs::remove_file(dir.join("agent-down")).ok();
+    let (_, out, err) = pkg_run(
+        &dir,
+        prelude,
+        "pkg_handover_load && pkg_handover_stop; echo \"rc=$?\"",
+    );
+    assert!(out.contains("rc=0"), "{out}{err}");
+    fs::write(dir.join("agent-down"), "").unwrap();
+    fs::write(dir.join("bpf/northnarrow/link_file_open_deny"), "").unwrap();
+    fs::write(&calls, "").unwrap();
+    let (_, out, err) = pkg_run(
+        &dir,
+        prelude,
+        "pkg_handover_load && pkg_handover_stop; echo \"rc=$? R=$PKG_RESUMED\"",
+    );
+    assert!(out.contains("rc=3 R=0"), "{out}{err}");
+    let c = fs::read_to_string(&calls).unwrap();
+    assert!(!c.contains("systemctl start"), "{c}");
+    // the main body: a resumed successor's step asks for its window
+    // before any write
+    let install = read("deploy/install.sh");
+    assert!(
+        install.contains(
+            "        pkg_handover_stop || exit 1\n        # lot 2.4d (item 2): the successor resumed — this step's writes\n        # need its window\n        if (( PKG_RESUMED )); then pkg_configure_window || exit 1; fi\n"
+        ),
+        "the configure step's window after a resume"
+    );
 }
 
 /// Named test (the fix round of #674, P1): a real package upgrade
@@ -11194,6 +11368,7 @@ fn a_rolled_back_package_transaction_is_said_until_the_next_one() {
         .arg("abort-upgrade")
         .env("PKG_HANDOVER_FILE", dir.join("txn/package-handover"))
         .env("BIN_DIR", dir.join("bin"))
+        .env("ETC_DIR", dir.join("etc"))
         .env("PKG_RESTART_FILE", dir.join("pkg-restart"))
         .output()
         .unwrap();
@@ -11376,6 +11551,747 @@ fn the_package_s_files_are_kept_by_their_inodes_until_the_previous_set_is_gone()
         "        if (( ${HANDOVER:-0} || ${PKG_HANDOVER:-0} )) && handover_restore_role \"$p\"; then continue; fi"
     ));
     assert!(read("deploy/release/pkg/postrm.sh").contains("rm -f \"${f%/*}/.${f##*/}.nn-keep\""));
+}
+
+/// Lot 2.4d: `NN_PKG_PENDING` as mk-packages renders it into the
+/// pre-unpack hook (each digest a distinct 64-hex value).
+fn pkg_pending_value() -> String {
+    let mut v = String::from("version=0.2.0~alpha");
+    for (i, n) in [
+        "northnarrow-agent",
+        "northnarrow-watchdog",
+        "nn-admin",
+        "northnarrow-scan",
+        "ebpf_object",
+    ]
+    .iter()
+    .enumerate()
+    {
+        v.push_str(&format!(" {n}={}", format!("{i}").repeat(64)));
+    }
+    v
+}
+
+/// Named test (lot 2.4d, the pending manifest): the pre-unpack hook of an
+/// upgrade records the digests of the binaries the package brings beside
+/// the install manifest, bound to it (`supersedes`: its SHA-256), for a
+/// boot before the configure step (the agent verifies the binaries in
+/// place against it while it supersedes the manifest). One already there
+/// goes first; an install (no manifest), digests that are not the five
+/// names' 64-hex values (or the template not rendered) write none and say
+/// so; nothing of it fails the hook. The configure step's manifest removes
+/// it, a rollback too; the prepared handover and the stop path write it.
+#[test]
+fn the_pre_unpack_hook_records_the_package_s_binaries_as_pending() {
+    let dir = pkg_case("pkg-pending");
+    let etc = dir.join("etc");
+    fs::create_dir_all(&etc).unwrap();
+    let pending = etc.join("install-manifest.pending.json");
+    let prelude = format!("ETC_DIR=$T/etc\nNN_PKG_PENDING='{}'", pkg_pending_value());
+    // an install: no manifest, nothing pending (a stale one removed)
+    fs::write(&pending, "stale").unwrap();
+    let (rc, out, err) = pkg_run(&dir, &prelude, "pkg_pending_manifest; echo rc=$?");
+    assert!(out.contains("rc=0") && !pending.exists(), "{out}{err}");
+    // an upgrade: bound to the manifest in place
+    fs::write(etc.join("install-manifest.json"), "{\"version\":\"0.1\"}\n").unwrap();
+    let (rc2, out, err) = pkg_run(&dir, &prelude, "pkg_pending_manifest; echo rc=$?");
+    assert_eq!((rc, rc2), (0, 0));
+    assert!(
+        out.contains("recorded as pending") && out.contains("rc=0"),
+        "{out}{err}"
+    );
+    let want = Command::new("sh")
+        .arg("-c")
+        .arg("sha256sum < \"$1\" | cut -d' ' -f1")
+        .arg("sh")
+        .arg(etc.join("install-manifest.json"))
+        .output()
+        .unwrap();
+    let want = String::from_utf8_lossy(&want.stdout).trim().to_string();
+    let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&pending).unwrap())
+        .unwrap_or_else(|e| panic!("the pending manifest is JSON: {e}"));
+    assert_eq!(v["supersedes"], want.as_str());
+    assert_eq!(v["version"], "0.2.0~alpha");
+    assert_eq!(v["provenance"], "package");
+    assert_eq!(v["bin_dir"], dir.join("bin").display().to_string());
+    let files = v["files"].as_object().unwrap();
+    assert_eq!(files.len(), 5, "{v}");
+    assert_eq!(files["northnarrow-agent"], "0".repeat(64));
+    assert_eq!(files["ebpf_object"], "4".repeat(64));
+    // malformed: none written, said, never a failure
+    for (bad, why) in [
+        ("@PKG_PENDING@".to_string(), "the template not rendered"),
+        (
+            pkg_pending_value().replace(" nn-admin=", " other="),
+            "a name missing",
+        ),
+        (
+            pkg_pending_value().replace(&"1".repeat(64), "XYZ"),
+            "not a digest",
+        ),
+        (
+            pkg_pending_value().replace("version=0.2.0~alpha", "version=a;b"),
+            "a version that is not one",
+        ),
+        (
+            format!(
+                "{} northnarrow-agent={}",
+                pkg_pending_value(),
+                "9".repeat(64)
+            )
+            .replace(" nn-admin=", " other="),
+            "a name twice",
+        ),
+    ] {
+        let p = format!("ETC_DIR=$T/etc\nNN_PKG_PENDING='{bad}'");
+        let (rc, out, err) = pkg_run(&dir, &p, "pkg_pending_manifest; echo rc=$?");
+        assert!(rc == 0 && out.contains("rc=0"), "{why}: {out}{err}");
+        assert!(err.contains("no pending install manifest"), "{why}: {err}");
+        assert!(!pending.exists(), "{why}: a pending manifest was written");
+    }
+    // the hooks' sites
+    let install = read("deploy/install.sh");
+    let wim = &install[install.find("write_install_manifest() {").unwrap()..];
+    let wim = &wim[..wim.find("install manifest written to").unwrap()];
+    assert!(
+        wim.find("mv -fT \"$manifest.nn-new\" \"$manifest\"")
+            .unwrap()
+            < wim
+                .find("rm -f -- \"$ETC_DIR/install-manifest.pending.json\"")
+                .unwrap(),
+        "the configure step's manifest removes the pending one after it is in place"
+    );
+    let blk = block("deploy/install.sh", "package_handover");
+    for f in ["pkg_handover_prepare() {", "pkg_handover_rolled_back() {"] {
+        let body = &blk[blk.find(f).unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(
+            body.contains("pkg_pending_manifest")
+                || body.contains("rm -f -- \"$(pkg_pending_file)\""),
+            "{f}"
+        );
+    }
+    let main = &install[install.find("# <<< package_handover").unwrap()..];
+    let stop = &main[main.find("    # Lot 2.4d: what the unpack brings").unwrap()..];
+    assert!(
+        stop.find("pkg_pending_manifest").unwrap() < stop.find("exit 0").unwrap(),
+        "the stop path records it before it hands over to the unpack"
+    );
+    let preinst = read("deploy/release/pkg/preinst.sh");
+    assert!(preinst.contains("pending='@PKG_PENDING@'"), "{preinst}");
+    assert!(
+        preinst.contains("NN_PKG_PENDING=\"$pending\" BIN_DIR=\"$bindir\""),
+        "{preinst}"
+    );
+    let mk = read("deploy/release/mk-packages.sh");
+    assert!(
+        mk.contains("/^pending=.@PKG_PENDING@.$/"),
+        "mk-packages renders it"
+    );
+}
+
+/// Named test (lot 2.4d, the review of #677, F1): while the previous agent
+/// runs on through the unpack (the prepared handover), the pre-unpack hook
+/// only STAGES the pending manifest and hands it to the running agent
+/// (`nn-admin window-pending`, with the SHA-256 of the bytes the hook
+/// wrote); the agent puts its own protected copy in place. Bytes changed
+/// before the agent read them, an agent that refuses, or an nn-admin that
+/// cannot ask (an older release) leave NO pending manifest — that boot
+/// refuses the new binaries, as before 2.4d — said, and never a failure.
+#[test]
+fn the_running_agent_adopts_the_pending_manifest_the_hook_stages() {
+    let dir = pkg_case("pkg-pending-adopt");
+    let etc = dir.join("etc");
+    fs::create_dir_all(&etc).unwrap();
+    fs::write(etc.join("install-manifest.json"), "{\"version\":\"0.1\"}\n").unwrap();
+    let pending = etc.join("install-manifest.pending.json");
+    let staged = etc.join("install-manifest.pending.json.nn-new");
+    // the running agent, as the test sees it: the staged bytes' digest must
+    // be the one asked, then its copy goes in place ($T/racer: another
+    // process rewrites the staged file first)
+    write_exec(
+        &dir.join("bin/nn-admin"),
+        "echo \"nn-admin $*\" >> \"$T/calls\"\n\
+         [ \"$1\" = window-pending ] || exit 0\n\
+         s=$T/etc/install-manifest.pending.json.nn-new\n\
+         [ ! -e \"$T/racer\" ] || echo forged >> \"$s\"\n\
+         [ ! -e \"$T/refuse\" ] || { echo 'refused: no pin root' >&2; exit 9; }\n\
+         d=$(sha256sum < \"$s\" | cut -d' ' -f1)\n\
+         [ \"$3\" = \"$d\" ] || { echo \"refused: $s is not what the installer wrote\" >&2; exit 9; }\n\
+         cp \"$s\" \"$s.copy\" && mv -f \"$s.copy\" \"$T/etc/install-manifest.pending.json\" && rm -f \"$s\"",
+    );
+    let prelude = format!("NN_PKG_PENDING='{}'", pkg_pending_value());
+    let run = |what: &str| {
+        let _ = fs::remove_file(dir.join("calls"));
+        let (rc, out, err) = pkg_run(&dir, &prelude, "pkg_pending_manifest adopt; echo rc=$?");
+        assert!(rc == 0 && out.contains("rc=0"), "{what}: {out}{err}");
+        let calls = fs::read_to_string(dir.join("calls")).unwrap_or_default();
+        (out, err, calls)
+    };
+    // adopted: in place, nothing staged left, the digest of the bytes written
+    let (out, err, calls) = run("adopted");
+    assert!(out.contains("protected by the running agent"), "{out}{err}");
+    assert!(pending.exists() && !staged.exists(), "{out}{err}");
+    let text = fs::read(&pending).unwrap();
+    let digest = Command::new("sh")
+        .arg("-c")
+        .arg("sha256sum < \"$1\" | cut -d' ' -f1")
+        .arg("sh")
+        .arg(&pending)
+        .output()
+        .unwrap();
+    let digest = String::from_utf8_lossy(&digest.stdout).trim().to_string();
+    assert_eq!(digest.len(), 64, "{digest}");
+    assert!(
+        calls.contains(&format!("nn-admin window-pending --sha256 {digest}")),
+        "{calls}"
+    );
+    let v: serde_json::Value = serde_json::from_slice(&text).unwrap();
+    assert_eq!(v["version"], "0.2.0~alpha");
+    // refused, or written by another process first: none left, said
+    for (knob, why) in [
+        ("refuse", "the agent refuses"),
+        ("racer", "another writer first"),
+    ] {
+        fs::write(dir.join(knob), "").unwrap();
+        let (out, err, _) = run(why);
+        fs::remove_file(dir.join(knob)).unwrap();
+        assert!(
+            err.contains("the running agent did not take the pending install manifest")
+                && err.contains("refused"),
+            "{why}: {out}{err}"
+        );
+        assert!(!pending.exists() && !staged.exists(), "{why}: {out}{err}");
+    }
+    // written by another process between the hook's write and its digest
+    // (its chmod, here): the digest is the bytes the hook wrote, never the
+    // file read back — the agent refuses, none left
+    let early = format!(
+        "{prelude}\nchmod() {{ command chmod \"$@\"; echo forged >> \"$T/etc/install-manifest.pending.json.nn-new\"; }}"
+    );
+    let (rc, out, err) = pkg_run(&dir, &early, "pkg_pending_manifest adopt; echo rc=$?");
+    assert!(rc == 0 && out.contains("rc=0"), "{out}{err}");
+    assert!(
+        err.contains("the running agent did not take the pending install manifest"),
+        "an early writer: {out}{err}"
+    );
+    assert!(!pending.exists() && !staged.exists(), "{out}{err}");
+    // an nn-admin that cannot ask: none, said, nothing asked
+    fs::write(dir.join("old-admin"), "").unwrap();
+    let (out, err, calls) = run("an older nn-admin");
+    assert!(
+        err.contains("cannot hand the pending install manifest"),
+        "{out}{err}"
+    );
+    assert!(!pending.exists() && !staged.exists() && !calls.contains("window-pending"));
+    // the prepared handover adopts; the stop path (nothing runs) writes it
+    let blk = block("deploy/install.sh", "package_handover");
+    let prep = &blk[blk.find("pkg_handover_prepare() {").unwrap()..];
+    let prep = &prep[..prep.find("\n}\n").unwrap()];
+    assert!(prep.contains("    pkg_pending_manifest adopt\n"), "{prep}");
+    let install = read("deploy/install.sh");
+    let stop = &install[install
+        .find("    # Lot 2.4d: what the unpack brings")
+        .unwrap()..];
+    assert!(stop.contains("    pkg_pending_manifest\n"));
+}
+
+/// Named test (lot 2.4d, the fix round 2 of #677, N1): a pending
+/// manifest's name the removal cannot take — another name of a protected
+/// file there, such as a member's hard link to `admin.pub`, whose names no
+/// window removes — is said and never stops the step (the hook, the
+/// configure step's manifest, a rollback, `txn_restore`): the running
+/// agent refuses to adopt over it, and a boot refuses it as a pending
+/// manifest. On main the configure step's `rm -f` stopped the step under
+/// `set -e`.
+#[test]
+fn a_pending_name_the_removal_cannot_take_is_said_and_never_stops_the_step() {
+    let dir = pkg_case("pkg-pending-name-left");
+    let etc = dir.join("etc");
+    fs::create_dir_all(&etc).unwrap();
+    fs::write(
+        etc.join("install-manifest.pending.json"),
+        "a key file's bytes",
+    )
+    .unwrap();
+    // the removal refused, as the kernel refuses it (nothing removed)
+    let prelude = "set -e\nrm() { return 1; }";
+    let (rc, out, err) = pkg_run(&dir, prelude, "pkg_pending_manifest adopt; echo rc=$?");
+    assert!(rc == 0 && out.contains("rc=0"), "{out}{err}");
+    assert!(
+        err.contains("install-manifest.pending.json could not be removed")
+            && err.contains("remove it yourself in one boot with both units masked"),
+        "{out}{err}"
+    );
+    // gone: nothing said
+    fs::remove_file(etc.join("install-manifest.pending.json")).unwrap();
+    let (rc, out, err) = pkg_run(&dir, "set -e", "pkg_pending_manifest adopt; echo rc=$?");
+    assert!(
+        rc == 0 && out.contains("rc=0") && !err.contains("could not be removed"),
+        "{out}{err}"
+    );
+    // every site of the removal says it and goes on
+    let install = read("deploy/install.sh");
+    for site in [
+        "    rm -f -- \"$ETC_DIR/install-manifest.pending.json\" || pending_name_left\n",
+        "|| rm -f -- \"$ETC_DIR/install-manifest.pending.json\" || pending_name_left\n",
+        "    rm -f -- \"$(pkg_pending_file)\" || pending_name_left\n",
+        "    rm -f -- \"$out\" \"$out.nn-new\" \"$out.nn-adopt\" || pending_name_left\n",
+    ] {
+        assert_eq!(install.matches(site).count(), 1, "{site}");
+    }
+    let bare = install
+        .lines()
+        .filter(|l| {
+            l.contains("rm -f") && l.contains("pending") && !l.contains("pending_name_left")
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        bare.is_empty(),
+        "a removal of the pending name that can stop the step: {bare:?}"
+    );
+}
+
+/// Named test (lot 2.4d, the review of #677, F1): an unpack that failed
+/// (postrm `abort-upgrade`) leaves no pending install manifest, nor a
+/// staged one: dpkg put the previous files back, it binds nothing.
+#[test]
+fn an_aborted_upgrade_leaves_no_pending_manifest() {
+    let dir = pkg_case("pkg-abort-pending");
+    let etc = dir.join("etc");
+    fs::create_dir_all(&etc).unwrap();
+    for f in [
+        "install-manifest.pending.json",
+        "install-manifest.pending.json.nn-new",
+    ] {
+        fs::write(etc.join(f), "{}").unwrap();
+    }
+    fs::write(etc.join("install-manifest.json"), "{}").unwrap();
+    let out = Command::new("sh")
+        .arg(repo_root().join("deploy/release/pkg/postrm.sh"))
+        .arg("abort-upgrade")
+        .env("PKG_HANDOVER_FILE", dir.join("txn/package-handover"))
+        .env("BIN_DIR", dir.join("bin"))
+        .env("ETC_DIR", &etc)
+        .env("PKG_RESTART_FILE", dir.join("pkg-restart"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        !etc.join("install-manifest.pending.json").exists(),
+        "{out:?}"
+    );
+    assert!(!etc.join("install-manifest.pending.json.nn-new").exists());
+    assert!(
+        etc.join("install-manifest.json").exists(),
+        "the manifest untouched"
+    );
+    let postrm = read("deploy/release/pkg/postrm.sh");
+    assert!(postrm.contains("        drop_pending\n        drop_prepared || true\n"));
+}
+
+/// Named test (lot 2.4d, the pending manifest of the script flow): an
+/// `install.sh --upgrade` killed or powered off between its switch and the
+/// manifest's rewrite had the same hole as the package flow — the boot
+/// refused the new binaries. Just before the switch it records the digests
+/// of the very files it staged (and of the eBPF object), with its own
+/// provenance, as pending; a rollback (the files the previous version's
+/// again) removes it.
+#[test]
+fn an_upgrade_by_the_script_records_its_staged_binaries_as_pending_before_its_switch() {
+    let sha = |p: &Path| -> String {
+        let o = Command::new("sha256sum").arg(p).output().unwrap();
+        String::from_utf8_lossy(&o.stdout)[..64].to_string()
+    };
+    let dir = pkg_case("script-pending");
+    let etc = dir.join("etc");
+    fs::create_dir_all(&etc).unwrap();
+    fs::write(etc.join("install-manifest.json"), "{\"old\": 1}\n").unwrap();
+    let names = ["agent", "watchdog", "admin", "scan", "ebpf"];
+    for n in names {
+        fs::write(dir.join(format!("stage-{n}")), format!("new build {n}")).unwrap();
+    }
+    let (rc, out, err) = pkg_run(
+        &dir,
+        "PROVENANCE=signed-checksums",
+        "pending_switch 'northnarrow-agent 0.2.1' $T/stage-agent $T/stage-watchdog $T/stage-admin $T/stage-scan $T/stage-ebpf; echo rc=$?",
+    );
+    assert!(rc == 0 && out.contains("rc=0"), "{out}{err}");
+    let v: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(etc.join("install-manifest.pending.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(v["version"], "0.2.1");
+    assert_eq!(v["provenance"], "signed-checksums");
+    let sup = sha(&etc.join("install-manifest.json"));
+    assert_eq!(v["supersedes"], sup.as_str());
+    for (k, n) in [
+        "northnarrow-agent",
+        "northnarrow-watchdog",
+        "nn-admin",
+        "northnarrow-scan",
+        "ebpf_object",
+    ]
+    .into_iter()
+    .zip(names)
+    {
+        let d = sha(&dir.join(format!("stage-{n}")));
+        assert_eq!(v["files"][k], d.as_str(), "{k}");
+    }
+    // a staged file that cannot be read: nothing pending (the boot refuses, as before)
+    let (_, _, err) = pkg_run(
+        &dir,
+        "PROVENANCE=attested",
+        "pending_switch 'northnarrow-agent 0.2.1' $T/none $T/stage-watchdog $T/stage-admin $T/stage-scan $T/stage-ebpf",
+    );
+    assert!(err.contains("no pending install manifest"), "{err}");
+    assert!(!etc.join("install-manifest.pending.json").exists());
+    // the sites: before the switch's renames, only on an upgrade; the rollback removes it
+    let install = read("deploy/install.sh");
+    let call = install
+        .find("    pending_switch \"$new_ver\" \"$BIN_DIR/northnarrow-agent.nn-new\" \"$BIN_DIR/northnarrow-watchdog.nn-new\" \\\n        \"$BIN_DIR/nn-admin.nn-new\" \"$BIN_DIR/northnarrow-scan.nn-new\" \"$EBPF_ARTIFACT\"")
+        .expect("the switch records the pending manifest");
+    let switch = install
+        .find("echo \"install.sh: switching binaries and units (rename)\"")
+        .unwrap();
+    assert!(call < switch);
+    assert!(install[..call].ends_with("if (( UPGRADE )); then\n"));
+    // the staged copies' digests, after they were compared with the tree's
+    let cmp = install[..call]
+        .rfind("for staged in ")
+        .expect("the staged copies compared");
+    assert!(
+        install[cmp..call].contains("cmp -s"),
+        "{}",
+        &install[cmp..call]
+    );
+    let restore = &install[install.find("txn_restore() {").unwrap()..];
+    let restore = &restore[..restore.find("\n}\n").unwrap()];
+    assert!(
+        restore.contains("rm -f -- \"$ETC_DIR/install-manifest.pending.json\""),
+        "{restore}"
+    );
+}
+
+/// Named test (lot 2.4d; the re-check of #674, N2): the rpm resumes a
+/// package transaction interrupted in another boot in its %post, which
+/// leaves the health check to its %posttrans — the other boot's copies
+/// stay until that check passed, then go (they stayed until the next
+/// package event); a check that fails keeps them, and the restart list
+/// that names them, for the next attempt. A line of the list that is
+/// neither one of our units nor a transaction under the upgrade root is
+/// ignored.
+#[test]
+fn an_rpm_resume_drops_the_other_boot_s_transaction_once_its_check_passed() {
+    let setup = |name: &str, build: Build| -> (Lab, PathBuf) {
+        let lab = Lab::new(name);
+        lab.binaries("new", build);
+        let r = lab.install("new", &["--source-tree"]);
+        assert_eq!(r.status, 0, "{r:#?}");
+        assert!(lab.systemctl(&[
+            "enable",
+            "northnarrow-agent.service",
+            "northnarrow-watchdog.service"
+        ]));
+        fs::write(lab.root.join("state.northnarrow-agent"), "failed\n").unwrap();
+        let txn = lab.root.join("txn/20261201T000000Z-1");
+        fs::create_dir_all(txn.join("backup")).unwrap();
+        fs::write(txn.join("targets"), "/usr/bin/northnarrow-agent\n").unwrap();
+        fs::write(
+            lab.root.join("txn/package-handover"),
+            format!(
+                "txn={}\nold_ver=agent 0.0.1\nunits=northnarrow-watchdog northnarrow-agent\nwindow=5\nroot=700 7000\nboot=a-boot-before\nat=x\n",
+                txn.display()
+            ),
+        )
+        .unwrap();
+        (lab, txn)
+    };
+    let (lab, txn) = setup("pkg-resume-rpm-drop", NEW);
+    let r = lab.package(&["--package-configure", "--defer-health-check"]);
+    assert_eq!(r.status, 0, "{r:#?}");
+    assert!(
+        txn.join("backup").is_dir() && lab.root.join("txn/package-handover").exists(),
+        "kept for %posttrans's check"
+    );
+    let list = fs::read_to_string(lab.root.join("pkg-restart")).unwrap();
+    assert!(
+        list.lines()
+            .any(|l| l == format!("resume={}", txn.display())),
+        "{list}"
+    );
+    // a line that is not ours is ignored
+    fs::write(
+        lab.root.join("pkg-restart"),
+        format!("{list}resume=/etc\nsomething-else\n"),
+    )
+    .unwrap();
+    let r = lab.package(&["--package-verify"]);
+    assert_eq!(r.status, 0, "{r:#?}");
+    assert!(r.stdout.contains("health check passed"), "{r:#?}");
+    assert!(
+        r.stdout.contains("its copies") && !txn.exists(),
+        "dropped once the check passed: {r:#?}"
+    );
+    assert!(!lab.root.join("txn/package-handover").exists());
+    assert!(Path::new("/etc").is_dir());
+
+    // a check that fails keeps them
+    let (lab, txn) = setup(
+        "pkg-resume-rpm-unhealthy",
+        Build {
+            agent_fail: "health",
+            ..NEW
+        },
+    );
+    let r = lab.package(&["--package-configure", "--defer-health-check"]);
+    assert_eq!(r.status, 0, "{r:#?}");
+    let r = lab.package(&["--package-verify"]);
+    assert_eq!(r.status, 1, "{r:#?}");
+    assert!(
+        txn.join("backup").is_dir() && lab.root.join("txn/package-handover").exists(),
+        "kept: {r:#?}"
+    );
+    assert!(lab.root.join("pkg-restart").exists());
+}
+
+/// Named test (lot 2.4d; the re-check of #674, N4): whether a previous set
+/// of ours may still name the kept inodes fails closed — a canonical pin
+/// root that is there but whose listing is refused or fails, or that is
+/// not a directory, counts as a live set (its links stay); only one that
+/// is absent, or listed empty, counts as none.
+#[test]
+fn a_pin_root_that_cannot_be_listed_counts_as_a_live_set() {
+    let dir = pkg_case("pkg-root-unlisted");
+    let probe = "pkg_prev_set_lives root; echo rc=$?";
+    let (_, out, err) = pkg_run(&dir, "", probe);
+    assert!(out.contains("rc=1"), "an empty root: none: {out}{err}");
+    let (_, out, err) = pkg_run(&dir, "ls() { return 2; }", probe);
+    assert!(out.contains("rc=0"), "a failed listing: alive: {out}{err}");
+    let (_, out, err) = pkg_run(
+        &dir,
+        "ls() { echo 'ls: Permission denied' >&2; return 2; }",
+        probe,
+    );
+    assert!(out.contains("rc=0"), "a refused listing: alive: {out}{err}");
+    fs::write(dir.join("bpf/northnarrow/x"), "").unwrap();
+    let (_, out, err) = pkg_run(&dir, "", probe);
+    assert!(out.contains("rc=0"), "a pin: alive: {out}{err}");
+    fs::remove_dir_all(dir.join("bpf/northnarrow")).unwrap();
+    let (_, out, err) = pkg_run(&dir, "", probe);
+    assert!(out.contains("rc=1"), "absent: none: {out}{err}");
+    fs::write(dir.join("bpf/northnarrow"), "").unwrap();
+    let (_, out, err) = pkg_run(&dir, "", probe);
+    assert!(out.contains("rc=0"), "not a directory: alive: {out}{err}");
+}
+
+/// Named test (lot 2.4d; the re-check of #674, N6): the removal (the
+/// package's hook runs `uninstall.sh --package`, and `uninstall.sh` by
+/// hand) drops the links an upgrade kept beside our files by their inodes
+/// once no pin root of ours is left — the role binaries' `.nn-prev`, the
+/// deferred record's links (ours by their names only) and a transaction
+/// that never ended (its keep list, its copies, its state); with a pin
+/// root of ours (canonical, handover or next) still there, all stay. They
+/// leaked for good (two hidden copies of the old binaries in the binaries'
+/// directory; `--purge` deleted the record that named them).
+#[test]
+fn the_removal_drops_the_links_an_upgrade_kept_once_no_set_is_left() {
+    let dir = case_dir("uninstall-kept-links");
+    let (bin, share, txn) = (dir.join("bin"), dir.join("share"), dir.join("txn"));
+    for d in [&bin, &share, &txn.join("t1/backup")] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let prev = [
+        bin.join(".northnarrow-agent.nn-prev"),
+        bin.join(".northnarrow-watchdog.nn-prev"),
+    ];
+    let (keep_rec, keep_txn, not_ours) = (
+        share.join(".a.nn-keep"),
+        share.join(".g.nn-keep"),
+        share.join("operator-file"),
+    );
+    for f in prev.iter().chain([&keep_rec, &keep_txn, &not_ours]) {
+        fs::write(f, "x").unwrap();
+    }
+    fs::write(
+        txn.join("package-handover.keep-deferred"),
+        format!(
+            "boot=b\nset=handover\nlink={}\nlink={}\nlink={}/../share/.a.nn-keep\n",
+            keep_rec.display(),
+            not_ours.display(),
+            bin.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        txn.join("t1/keep"),
+        format!("{}\n", share.join("g").display()),
+    )
+    .unwrap();
+    fs::write(
+        txn.join("package-handover"),
+        format!("txn={}\nboot=b\n", txn.join("t1").display()),
+    )
+    .unwrap();
+    let run = |roots: &[&str]| -> String {
+        let bpf = dir.join("bpf");
+        let _ = fs::remove_dir_all(&bpf);
+        fs::create_dir_all(&bpf).unwrap();
+        for r in roots {
+            fs::create_dir_all(bpf.join(r)).unwrap();
+        }
+        let script = format!(
+            "set -uo pipefail\nBIN_DIR=$1/bin\nUPGRADE_TXN_ROOT=$1/txn\nBPFFS_ROOT=$1/bpf/northnarrow\n\
+             log() {{ echo \"uninstall.sh: $*\"; }}\n{}\ndrop_kept_links\necho rc=$?\n",
+            block("deploy/uninstall.sh", "kept_links")
+        );
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(script)
+            .arg("bash")
+            .arg(&dir)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
+    };
+    for roots in [
+        &["northnarrow"][..],
+        &["northnarrow-handover"][..],
+        &["northnarrow-next"][..],
+    ] {
+        let out = run(roots);
+        assert!(
+            out.contains("rc=0") && out.contains("stay"),
+            "{roots:?}: {out}"
+        );
+        assert!(
+            prev.iter().all(|p| p.exists()) && keep_rec.exists() && keep_txn.exists(),
+            "{roots:?}: a set may still name them"
+        );
+        assert!(txn.join("package-handover").exists() && txn.join("t1").is_dir());
+    }
+    let out = run(&[]);
+    assert!(out.contains("rc=0"), "{out}");
+    assert!(prev.iter().all(|p| !p.exists()), "{out}");
+    assert!(!keep_rec.exists() && !keep_txn.exists(), "{out}");
+    assert!(
+        not_ours.exists(),
+        "a record's link that is not one of ours stays"
+    );
+    assert!(
+        !txn.join("package-handover").exists()
+            && !txn.join("package-handover.keep-deferred").exists()
+            && !txn.join("t1").exists(),
+        "{out}"
+    );
+    // its place in the removal: after the binaries, before the purge
+    let un = read("deploy/uninstall.sh");
+    let at = |n: &str| un.find(n).unwrap_or_else(|| panic!("{n}"));
+    assert!(at("log \"removing $BIN_DIR/$b\"") < at("\ndrop_kept_links\n"));
+    assert!(
+        at("\ndrop_kept_links\n")
+            < at("for d in \"$ETC_DIR\" \"$STATE_DIR\" \"$UPGRADE_TXN_ROOT\"")
+    );
+    // the review of #677 (F3): after the late pin sweep
+    assert!(at("\nlate_pin_sweep\n") < at("\ndrop_kept_links\n"));
+    assert_eq!(un.matches("\ndrop_kept_links\n").count(), 1);
+}
+
+/// Named test (lot 2.4d, the review of #677, F3): a pin root a unit
+/// restarted after the stop made again (lot 377) is removed by the late
+/// sweep, and the links an upgrade kept go after it — the uninstall's order:
+/// before, the kept links were judged first, kept for that root, and never
+/// removed.
+#[test]
+fn the_kept_links_go_after_the_late_pin_sweep() {
+    let dir = case_dir("kept-links-late");
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(dir.join("txn")).unwrap();
+    let prev = bin.join(".northnarrow-agent.nn-prev");
+    fs::write(&prev, "x").unwrap();
+    let bpf = dir.join("bpf/northnarrow");
+    fs::create_dir_all(&bpf).unwrap();
+    let un = read("deploy/uninstall.sh");
+    let (sweep, kept) = (
+        un.find("\nlate_pin_sweep\n").unwrap(),
+        un.find("\ndrop_kept_links\n").unwrap(),
+    );
+    // the two calls in the uninstall's own order
+    let calls = if sweep < kept {
+        "late_pin_sweep\ndrop_kept_links"
+    } else {
+        "drop_kept_links\nlate_pin_sweep"
+    };
+    let script = format!(
+        "set -uo pipefail\nBIN_DIR=$1/bin\nUPGRADE_TXN_ROOT=$1/txn\nBPFFS_ROOT=$1/bpf/northnarrow\n\
+         log() {{ echo \"uninstall.sh: $*\"; }}\npins_present() {{ [ -e \"$BPFFS_ROOT\" ]; }}\n\
+         nn_unit_has_procs() {{ return 1; }}\nremove_pins() {{ rm -rf -- \"$BPFFS_ROOT\"; }}\n\
+         {}\n{}\n{calls}\necho rc=$?\n",
+        block("deploy/uninstall.sh", "kept_links"),
+        block("deploy/uninstall.sh", "late_pin_sweep"),
+    );
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .arg("bash")
+        .arg(&dir)
+        .output()
+        .unwrap();
+    let out =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(out.contains("rc=0"), "{out}");
+    assert!(!bpf.exists(), "the late sweep removed the root: {out}");
+    assert!(
+        !prev.exists(),
+        "the kept link outlived the uninstall: {out}"
+    );
+}
+
+/// Named test (lot 2.4d; the re-check of #674): the configure step with no
+/// transaction of this boot asks the agent's window only from an agent
+/// that runs — in a chroot (an image build: systemctl answers every online
+/// verb with success and does nothing) none runs and none is started: no
+/// window, no key, nothing refused (it refused every chroot install). A
+/// start under way (`activating`, unattended-upgrades at boot) is an agent
+/// that runs: the window is needed, asked first (it counted as not running
+/// and the step failed on its first protected write).
+#[test]
+fn a_configure_step_in_a_chroot_or_beside_a_starting_agent_asks_the_window_only_of_a_running_one() {
+    let dir = pkg_case("pkg-configure-chroot");
+    let probe = "UPGRADE=0; pkg_configure_window; echo \"win=$?\"; pkg_resume_units; echo \"res=$? UP=$UPGRADE\"";
+    // a chroot: systemctl's is-active answers success, and means nothing
+    fs::write(dir.join("chroot"), "").unwrap();
+    let (_, out, err) = pkg_run(&dir, "", probe);
+    assert!(
+        out.contains("win=0") && out.contains("res=0 UP=0"),
+        "{out}{err}"
+    );
+    assert!(!err.contains("needs its window"), "{err}");
+    let calls = fs::read_to_string(dir.join("calls")).unwrap_or_default();
+    assert!(!calls.contains("open_window"), "{calls}");
+    // a host where the agent is activating: refused before anything, the key named
+    fs::remove_file(dir.join("chroot")).unwrap();
+    fs::write(dir.join("agent-down"), "").unwrap();
+    fs::write(dir.join("agent-state"), "activating\n").unwrap();
+    let (_, out, err) = pkg_run(&dir, "", "pkg_configure_window; echo \"win=$?\"");
+    assert!(
+        out.contains("win=1") && err.contains("needs its window"),
+        "{out}{err}"
+    );
+    // with the key, its window is opened
+    let (_, out, err) = pkg_run(
+        &dir,
+        "GRANT_KEY=/k",
+        "pkg_configure_window; echo \"win=$?\"",
+    );
+    assert!(out.contains("win=0"), "{out}{err}");
+    let calls = fs::read_to_string(dir.join("calls")).unwrap_or_default();
+    assert!(calls.contains("open_window /k"), "{calls}");
+    // a failed agent: not running, no window asked
+    fs::write(dir.join("agent-state"), "failed\n").unwrap();
+    let (_, out, err) = pkg_run(&dir, "", "pkg_configure_window; echo \"win=$?\"");
+    assert!(out.contains("win=0"), "{out}{err}");
 }
 
 /// `bootstrap_admin_pub` of install.sh on the case's directory: `etc/`
@@ -11569,4 +12485,93 @@ fn every_agent_start_of_the_installer_follows_a_durable_sync() {
         .expect("the rollback restarts the units");
     let synced = rollback.find("durable_sync").expect("the rollback syncs");
     assert!(synced < restart, "the rollback syncs before its restart");
+}
+
+/// Named test (the merge of #678 into #677): lot M19 fsyncs each file the
+/// upgrade's switch renames before its rename (on XFS a rename is
+/// journaled before the data written just before it, and a power loss
+/// brings the new name back empty). Lot 2.4d's pending manifest, written
+/// just before that switch (and before a package's unpack), was renamed
+/// with no fsync: the new binaries could come back in place and the
+/// pending manifest that vouches for them empty. Its data is on disk
+/// before its rename, its directory after (a failed fsync said, never
+/// fatal, as M19's); the install manifest that voids it too, before the
+/// pending one goes.
+#[test]
+fn the_pending_manifest_is_on_disk_before_the_binaries_it_vouches_for() {
+    let dir = pkg_case("pending-fsync");
+    let etc = dir.join("etc");
+    fs::create_dir_all(&etc).unwrap();
+    fs::write(etc.join("install-manifest.json"), "{\"version\":\"0.1\"}\n").unwrap();
+    let pending = etc.join("install-manifest.pending.json");
+    // `sync` through fsync_paths' bound, each call with the pending
+    // manifest's state at that moment (in place, or not yet)
+    let stubs = |sync_rc: u8| {
+        format!(
+            "ETC_DIR=$T/etc\nNN_PKG_PENDING='{}'\ntimeout() {{ shift; \"$@\"; }}\n\
+             sync() {{ c \"sync $* final=$([ -s \"$ETC_DIR/install-manifest.pending.json\" ] && echo y || echo n)\"; return {sync_rc}; }}",
+            pkg_pending_value()
+        )
+    };
+    let (rc, out, err) = pkg_run(&dir, &stubs(0), "pkg_pending_manifest; echo rc=$?");
+    assert!(
+        rc == 0 && out.contains("recorded as pending") && out.contains("rc=0"),
+        "{out}{err}"
+    );
+    assert!(
+        fs::metadata(&pending).map(|m| m.len() > 0).unwrap_or(false),
+        "{out}{err}"
+    );
+    let calls = fs::read_to_string(dir.join("calls")).unwrap_or_default();
+    let t = dir.to_string_lossy();
+    let data = calls.find(&format!(
+        "sync -- {t}/etc/install-manifest.pending.json.nn-new final=n\n"
+    ));
+    let entry = calls.find(&format!("sync -- {t}/etc final=y\n"));
+    assert!(
+        matches!((data, entry), (Some(a), Some(b)) if a < b),
+        "the data before the rename, the directory after: {calls}"
+    );
+    // a failed fsync is said; the pending manifest is still written
+    fs::remove_file(dir.join("calls")).unwrap();
+    let (rc, out, err) = pkg_run(&dir, &stubs(1), "pkg_pending_manifest; echo rc=$?");
+    assert!(rc == 0 && out.contains("recorded as pending"), "{out}{err}");
+    assert!(err.contains("WARNING — fsync of"), "{err}");
+    assert!(fs::metadata(&pending).map(|m| m.len() > 0).unwrap_or(false));
+    // the adopted copy: the running agent syncs its own (install_manifest.rs)
+    fs::remove_file(dir.join("calls")).unwrap();
+    let (rc, out, err) = pkg_run(&dir, &stubs(0), "pkg_pending_manifest adopt; echo rc=$?");
+    assert!(rc == 0 && out.contains("rc=0"), "{out}{err}");
+    let calls = fs::read_to_string(dir.join("calls")).unwrap_or_default();
+    assert!(!calls.contains("sync -- "), "{calls}");
+
+    // the install manifest's rewrite: on disk before its rename, which
+    // precedes the pending manifest's removal
+    let install = read("deploy/install.sh");
+    let wim = &install[install.find("write_install_manifest() {").unwrap()..];
+    let wim = &wim[..wim.find("install manifest written to").unwrap()];
+    let at = |w: &str| wim.find(w).unwrap_or_else(|| panic!("no `{w}`: {wim}"));
+    assert!(
+        at("fsync_paths \"$manifest.nn-new\"") < at("mv -fT \"$manifest.nn-new\" \"$manifest\"")
+    );
+    assert!(
+        at("mv -fT \"$manifest.nn-new\" \"$manifest\"")
+            < at("rm -f -- \"$ETC_DIR/install-manifest.pending.json\"")
+    );
+    // fsync_paths is defined before any top-level call of either
+    let defined = install
+        .find("# >>> fsync_paths")
+        .expect("fsync_paths block");
+    assert!(
+        defined
+            < install
+                .find("\nwrite_install_manifest\n")
+                .expect("the rewrite's call")
+    );
+    assert!(
+        defined
+            < install
+                .find("# >>> package_handover")
+                .expect("package_handover block")
+    );
 }

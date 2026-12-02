@@ -1149,6 +1149,41 @@ impl SuccessorEntry {
     }
 }
 
+/// Lot 2.4d: an entry of `OWN_EXE_INODES` (keyed by the binary's
+/// [`InodeKey`]): the role (as before), and the inode's `i_generation` the
+/// agent read through the descriptor of the binary it registered
+/// (`generation_known`: 1 when its file system gave one). A number the
+/// binary's removal freed and the file system handed to a new file is
+/// another file, with another generation: it never takes the role
+/// (rev674 P2-A, the root cause: the entries were `(dev, ino)` only).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "std", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct OwnExeEntry {
+    pub role: u32,
+    pub i_generation: u32,
+    pub generation_known: u32,
+    pub _pad: u32,
+}
+
+impl OwnExeEntry {
+    /// The role this entry gives the executable whose inode has
+    /// `i_generation` (`None`: the field cannot be read on this kernel —
+    /// its offset not resolved —, where the entry is the `(dev, ino)` one
+    /// it was before, as when the file system gave no generation): 0 for
+    /// none.
+    #[inline(always)]
+    pub fn role_for(&self, i_generation: Option<u32>) -> u8 {
+        if self.role > u8::MAX as u32 {
+            return 0;
+        }
+        match i_generation {
+            Some(g) if self.generation_known != 0 && g != self.i_generation => 0,
+            _ => self.role as u8,
+        }
+    }
+}
+
 /// Lot 2.2: the agent-absent grace (N = 60 s, the design's section 5).
 pub const WINDOW_AGENT_GRACE_NS: u64 = 60_000_000_000;
 
@@ -3333,6 +3368,33 @@ pub fn cstr_lossy(buf: &[u8]) -> alloc::borrow::Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
+    /// Named test (lot 2.4d; rev674 P2-A, the root cause): our binaries'
+    /// role is given only to the inode generation registered with it — a
+    /// number freed and handed to a new file (another generation) takes
+    /// none; where no generation was registered (its file system gives
+    /// none), or the kernel cannot read the field (its offset unresolved),
+    /// the entry is the `(dev, ino)` one it was. A role past `u8` is none.
+    #[test]
+    fn our_binaries_role_is_their_inode_generation_s_only() {
+        use super::OwnExeEntry;
+        let e = OwnExeEntry {
+            role: 2,
+            i_generation: 7,
+            generation_known: 1,
+            _pad: 0,
+        };
+        assert_eq!(e.role_for(Some(7)), 2);
+        assert_eq!(e.role_for(Some(8)), 0);
+        assert_eq!(e.role_for(None), 2);
+        let unknown = OwnExeEntry {
+            generation_known: 0,
+            ..e
+        };
+        assert_eq!(unknown.role_for(Some(8)), 2);
+        assert_eq!(OwnExeEntry { role: 258, ..e }.role_for(Some(7)), 0);
+        assert_eq!(core::mem::size_of::<OwnExeEntry>(), 16);
+    }
+
     /// The review of #582 (F4, F6): the mark `role_exit` writes for a
     /// holder's exit — vacated always, inside a window or not; the two bits
     /// apart, neither ever a slot's value.

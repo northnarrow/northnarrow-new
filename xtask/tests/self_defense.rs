@@ -1756,6 +1756,17 @@ fn window_run_sanitises_and_the_member_requests_are_authenticated_first() {
         ],
     )
     .unwrap();
+    // lot 2.4d (the review of #677, F1): the pending manifest is adopted
+    // for a member of the window only
+    in_order(
+        body(&win, "dispatch_window_pending"),
+        &[
+            "ov.window_member(requester, peer, req.generation)",
+            "adopt_pending_manifest(root, &req.sha256)",
+            "ov.record_pending_manifest(",
+        ],
+    )
+    .unwrap();
     let ti = code("crates/nn-linux/src/anti_tamper/trusted_installer.rs");
     in_order(
         body(&ti, "window_member_with"),
@@ -2246,7 +2257,8 @@ fn the_role_of_an_executable_is_ours_then_an_upgrades_successor() {
     in_order(
         body(&d, "exe_role"),
         &[
-            "if let Some(r) = OWN_EXE_INODES.get(k) {\n            return *r;\n        }",
+            // lot 2.4d: ours only for the inode generation registered
+            "if let Some(e) = OWN_EXE_INODES.get(k) {\n            let r = e.role_for(task_exe_generation(task));\n            if r != 0 {\n                return r;\n            }\n        }",
             "let Some(e) = SUCCESSOR_EXE_INODES.get(k).copied() else {\n            return 0;\n        };",
             "e.role_for(task_exe_generation(task), crate::window_tree::slot_generation())",
         ],
@@ -2294,6 +2306,9 @@ fn the_role_of_an_executable_is_ours_then_an_upgrades_successor() {
     assert!(body(&w, "slot_generation").contains("Some(g) => g.generation,"));
     assert!(d.contains(
         "pub static SUCCESSOR_EXE_INODES: HashMap<InodeKey, SuccessorEntry> = HashMap::with_max_entries(2, 0);"
+    ));
+    assert!(d.contains(
+        "pub static OWN_EXE_INODES: HashMap<InodeKey, OwnExeEntry> = HashMap::with_max_entries(8, 0);"
     ));
     assert!(
         body(&d, "caller_role")

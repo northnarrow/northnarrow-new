@@ -848,8 +848,14 @@ EOT
     # Lab PR 220: next to the old one, then rename(2) over it — the agent
     # reads the old manifest or the new one, never half of it.
     install -m 0644 -o root -g root "$tmp" "$manifest.nn-new"
+    # the merge of #678 (lot M19's rule): on disk before the rename, and
+    # before the pending manifest it voids goes
+    fsync_paths "$manifest.nn-new"
     mv -fT "$manifest.nn-new" "$manifest"
     rm -f "$tmp"
+    # lot 2.4d: a package's pending manifest binds to the manifest it
+    # superseded — void now; removed (N1: a name left is said)
+    rm -f -- "$ETC_DIR/install-manifest.pending.json" || pending_name_left
     echo "install.sh: install manifest written to $manifest (provenance: $PROVENANCE)"
 }
 
@@ -1376,6 +1382,9 @@ txn_backup() {
 # could not be restored (each one named).
 txn_restore() {
     local p bad=0
+    # lot 2.4d: the files are the previous version's again — a pending
+    # manifest of the new ones goes
+    [[ -z ${ETC_DIR:-} ]] || rm -f -- "$ETC_DIR/install-manifest.pending.json" || pending_name_left
     # The new agent, when it started, set chattr +i on $STATE_DIR again (as
     # every agent does at boot); stopped, it leaves the flag, and the
     # control-surface files kept there could not be put back (lab, 21/10: a
@@ -2031,14 +2040,39 @@ feedback_line() {
     "$BIN_DIR/nn-admin" feedback-report --help >/dev/null 2>&1 || return 0
     echo "Thank you for trying NorthNarrow! To help us catch false alarms, \`sudo nn-admin feedback-report\` writes an anonymous report for you to read and share by hand (nothing is ever sent automatically)."
 }
+# The restart list, read: our units' names (UNITS_TO_RESTART), and — lot
+# 2.4d (the re-check of #674, N2) — the transaction of another boot a
+# configure step resumed (`resume=<dir>`, PKG_RESUME_TXN: its copies kept
+# until the started agent passed the check that follows). Any other line
+# is ignored.
+pkg_restart_read() {
+    local l
+    UNITS_TO_RESTART=()
+    PKG_RESUME_TXN=""
+    [[ -f $PKG_RESTART_FILE && ! -L $PKG_RESTART_FILE ]] || return 0
+    while IFS= read -r l; do
+        case $l in
+            northnarrow-agent|northnarrow-watchdog) UNITS_TO_RESTART+=("$l") ;;
+            resume=*)
+                l=${l#resume=}
+                [[ $l == "$UPGRADE_TXN_ROOT"/?* && $l != *..* && $l != */package-* ]] && PKG_RESUME_TXN=$l ;;
+        esac
+    done < "$PKG_RESTART_FILE"
+}
 if [[ $MODE == verify ]]; then
     # Lab PR 220: the rpm %posttrans, after the whole transaction (the old
     # package's scriptlets included): the health of the units the configure
     # step restarted, listed in the restart list it kept for this check.
     # Nothing to check on a first install (nothing was restarted).
     [[ -s "$PKG_RESTART_FILE" ]] || exit 0
-    mapfile -t UNITS_TO_RESTART < "$PKG_RESTART_FILE"
+    pkg_restart_read
     pkg_health_or_fail "${UNITS_TO_RESTART[@]}" || exit 1
+    # lot 2.4d (N2): the resumed transaction of another boot is complete
+    if [[ -n $PKG_RESUME_TXN ]]; then
+        rm -rf -- "$PKG_RESUME_TXN"
+        rm -f -- "$PKG_HANDOVER_FILE"
+        echo "install.sh: the package transaction interrupted in another boot is complete: its copies ($PKG_RESUME_TXN) are removed"
+    fi
     # the rpm's last word on an upgrade it checked
     feedback_line
     exit 0
@@ -3540,14 +3574,20 @@ pkg_keep_link_ok() {   # <link>: one of our kept links, by its name
 # name the original inodes — its handover directory (`handover`), or the
 # canonical pin root holding pins (`root`: the set of a previous agent kept
 # running through the unpack, or of one that died since).
+# Lot 2.4d (the re-check of #674, N4): a canonical root that is there but
+# cannot be listed (a refused or failed listing, not a directory) counts as
+# a live set — never as none: its links stay.
 pkg_prev_set_lives() {   # <handover|root>...
-    local s
+    local s l
     for s in "$@"; do
         case $s in
             handover) [[ -e "$(handover_dir)" || -L "$(handover_dir)" ]] && return 0 ;;
             root)
                 [[ -L $BPFFS_ROOT ]] && return 0
-                [[ -d $BPFFS_ROOT && -n $(ls -A -- "$BPFFS_ROOT" 2>/dev/null) ]] && return 0 ;;
+                [[ -e $BPFFS_ROOT ]] || continue
+                [[ -d $BPFFS_ROOT ]] || return 0
+                l=$(ls -A -- "$BPFFS_ROOT" 2>/dev/null) || return 0
+                [[ -n $l ]] && return 0 ;;
         esac
     done
     return 1
@@ -3645,6 +3685,109 @@ pkg_handover_drop_stale() {
     rm -f -- "$PKG_HANDOVER_FILE"
     (( ! PKG_KEPT ))
 }
+# Lot 2.4d (the pending manifest): the digests of the binaries the package
+# brings (NN_PKG_PENDING: `version=<v>` and `<name>=<sha256>` for the five
+# names the install manifest records, rendered into the pre-unpack hook by
+# mk-packages), written beside the install manifest and bound to it
+# (`supersedes`: its SHA-256). The boot after an upgrade interrupted between
+# the unpack and the configure step (a power loss, a crash) verifies the
+# binaries in place against it (crates/nn-linux/src/install_manifest.rs)
+# and starts protected; the configure step's manifest voids it and removes
+# it. Written by the pre-unpack hook inside its window (or with nothing
+# pinned any more); one already there goes first. A failure is said and
+# changes nothing else: that boot then refuses the new binaries, as before,
+# until the configure step runs.
+# The script flow (install.sh --upgrade) writes it too, just before its
+# switch, from the digests of the files it stages (NN_PENDING_PROVENANCE:
+# its provenance): a kill or a power loss between the switch and the
+# manifest's rewrite boots verified (pending_switch).
+# The review of #677 (F1): with `adopt` (the prepared handover: the agent
+# runs on through the unpack) the hook only stages it, and the running
+# agent puts its own copy in place, protected before it has a name
+# (`nn-admin window-pending`, with the SHA-256 of the bytes written here):
+# no process outside a window can change what the next boot trusts. An
+# agent that refuses it, or an nn-admin that cannot ask (an older
+# release), leaves none: that boot refuses the new binaries, as before.
+pkg_pending_file() { echo "$ETC_DIR/install-manifest.pending.json"; }
+# the fix round 2 of #677 (N1): after a removal of the pending manifest's
+# name that failed — another name of a protected file there (a member's
+# hard link to admin.pub, whose names no window removes) — said, never a
+# stop of the step: the running agent refuses to adopt over it, and a boot
+# refuses it as a pending manifest (named, signed). Always 0.
+pending_name_left() {
+    local p
+    p=$(pkg_pending_file)
+    if [[ -e $p || -L $p ]]; then
+        echo "${NN_SELF:-install.sh}: WARNING: $p could not be removed (another name of a protected file?): no pending install manifest can be put in place until it is gone — remove it yourself in one boot with both units masked" >&2
+    fi
+    return 0
+}
+pkg_pending_manifest() {   # [adopt]
+    local manifest="$ETC_DIR/install-manifest.json" out w k v ver="" files="" n=0 sup prov text sha r
+    prov=${NN_PENDING_PROVENANCE:-package}
+    [[ $prov =~ ^[a-z-]{1,32}$ ]] || prov=package
+    out=$(pkg_pending_file)
+    rm -f -- "$out" "$out.nn-new" "$out.nn-adopt" || pending_name_left
+    [[ -n ${NN_PKG_PENDING:-} ]] || return 0
+    [[ -f $manifest && ! -L $manifest ]] || return 0
+    for w in $NN_PKG_PENDING; do
+        k=${w%%=*} v=${w#*=}
+        case $k in
+            version) [[ $v =~ ^[0-9A-Za-z.~+-]{1,64}$ ]] && ver=$v ;;
+            northnarrow-agent|northnarrow-watchdog|nn-admin|northnarrow-scan|ebpf_object)
+                if [[ $v =~ ^[0-9a-f]{64}$ && $files != *"\"$k\""* ]]; then
+                    files+="${files:+,}"$'\n'"    \"$k\": \"$v\""
+                    n=$((n + 1))
+                fi ;;
+        esac
+    done
+    if [[ -z $ver ]] || (( n != 5 )); then
+        echo "$NN_SELF: WARNING: the new binaries' digests are not readable (${NN_PKG_PENDING:0:40}): no pending install manifest — a boot before the upgrade completes refuses them" >&2
+        return 0
+    fi
+    sup=$(sha256sum < "$manifest" 2>/dev/null) && sup=${sup%% *}
+    text=$(printf '{\n  "version": "%s",\n  "installed_at": "%s",\n  "provenance": "%s",\n  "bin_dir": "%s",\n  "supersedes": "%s",\n  "files": {%s\n  }\n}' \
+             "$ver" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$prov" "$BIN_DIR" "$sup" "$files")
+    # the merge of #678 (lot M19's rule): its data on disk before the rename
+    # that publishes it, the directory after — the switch's renames (or the
+    # unpack's) that follow are never durable while this file is not (on
+    # XFS the name came back empty). The adopted copy: the agent syncs it.
+    if ! { [[ $sup =~ ^[0-9a-f]{64}$ ]] && printf '%s\n' "$text" > "$out.nn-new" && chmod 0644 "$out.nn-new" \
+           && { [[ ${1:-} == adopt ]] \
+                || { fsync_paths "$out.nn-new" && mv -fT -- "$out.nn-new" "$out" && fsync_paths "$ETC_DIR"; }; }; }; then
+        rm -f -- "$out.nn-new"
+        echo "$NN_SELF: WARNING: $out could not be written: a boot before the upgrade completes refuses the new binaries" >&2
+        return 0
+    fi
+    if [[ ${1:-} == adopt ]]; then
+        # the digest of the bytes written here, never of the file read back
+        sha=$(printf '%s\n' "$text" | sha256sum) && sha=${sha%% *}
+        if ! nn_admin_knows window-pending; then
+            rm -f -- "$out.nn-new"
+            echo "$NN_SELF: WARNING: the installed nn-admin cannot hand the pending install manifest to the running agent (an older release): none is left — a boot before the upgrade completes refuses the new binaries" >&2
+            return 0
+        fi
+        if ! r=$("$BIN_DIR/nn-admin" window-pending --sha256 "$sha" 2>&1); then
+            rm -f -- "$out.nn-new"
+            echo "$NN_SELF: WARNING: the running agent did not take the pending install manifest (signed by it): ${r//$'\n'/ } — none is left: a boot before the upgrade completes refuses the new binaries" >&2
+            return 0
+        fi
+        echo "$NN_SELF: the new binaries ($ver) recorded as pending in $out, protected by the running agent: a boot before the upgrade completes verifies them there"
+        return 0
+    fi
+    echo "$NN_SELF: the new binaries ($ver) recorded as pending in $out: a boot before the upgrade completes verifies them there"
+}
+# The script flow: the files staged for the switch, as pending.
+pending_switch() {   # <version> <agent> <watchdog> <nn-admin> <scan> <ebpf object>
+    local w="version=${1##* }" k f d
+    shift
+    for k in northnarrow-agent northnarrow-watchdog nn-admin northnarrow-scan ebpf_object; do
+        f=$1; shift
+        d=$(sha256sum 2>/dev/null < "$f") || d=""
+        w+=" $k=${d%% *}"
+    done
+    NN_PKG_PENDING=$w NN_PENDING_PROVENANCE=$PROVENANCE pkg_pending_manifest
+}
 pkg_handover_prepare() {
     local r u root
     if ! pkg_keep_deferred_drop; then
@@ -3706,6 +3849,9 @@ pkg_handover_prepare() {
         rm -rf -- "$TXN_DIR"
         return 1
     fi
+    # lot 2.4d: what the unpack brings, for a boot before the configure step
+    # — the running agent puts it in place, protected (the review of #677)
+    pkg_pending_manifest adopt
     # the units run on: nothing for an abort hook to start again
     rm -f -- "$PKG_RESTART_FILE"
     # the window stays open for the unpack (the configure step's stop ends it)
@@ -3789,8 +3935,30 @@ pkg_handover_load() {
 # host restarted mid-transaction: dropped above; or a configure run again)
 # while the agent runs: its writes under /etc/northnarrow need the agent's
 # window — with the key, or refused before anything is written.
+# Lot 2.4d (the re-check of #674): in a chroot (an image build: debootstrap,
+# mkosi, virt-customize) systemctl answers its online verbs with success and
+# does nothing ("Running in chroot, ignoring command"): no agent runs there,
+# none is started, and the step needs no window. A start under way
+# (`activating`: unattended-upgrades at boot) is an agent that runs — its
+# hooks are being pinned: the step needs its window.
+pkg_in_chroot() {
+    local a b
+    if command -v systemd-detect-virt >/dev/null 2>&1; then
+        systemd-detect-virt --quiet --chroot && return 0
+        return 1
+    fi
+    a=$(stat -Lc '%d:%i' / 2>/dev/null) || return 1
+    b=$(stat -Lc '%d:%i' /proc/1/root/ 2>/dev/null) || return 1
+    [[ $a != "$b" ]]
+}
+pkg_agent_runs() {
+    local st
+    pkg_in_chroot && return 1
+    st=$(systemctl is-active northnarrow-agent.service 2>/dev/null) && return 0
+    [[ $st == activating || $st == reloading ]]
+}
 pkg_configure_window() {
-    systemctl is-active --quiet northnarrow-agent.service || return 0
+    pkg_agent_runs || return 0
     (( ${NN_WINDOW_INHERITED:-0} )) && return 0
     if [[ -z $GRANT_KEY ]]; then
         echo "install.sh: the agent runs and protects its files: this configure step needs its window — nothing changed." >&2
@@ -3814,13 +3982,16 @@ pkg_configure_window() {
 # that check and for a configure step run again.
 pkg_resume_units() {
     local u
-    systemctl is-active --quiet northnarrow-agent.service && return 0
+    pkg_in_chroot && return 0
+    pkg_agent_runs && return 0
     systemctl is-enabled --quiet northnarrow-agent.service 2>/dev/null || return 0
     UNITS_TO_RESTART=()
     for u in northnarrow-agent northnarrow-watchdog; do
         if systemctl is-enabled --quiet "$u.service" 2>/dev/null; then UNITS_TO_RESTART+=("$u"); fi
     done
-    if ! printf '%s\n' "${UNITS_TO_RESTART[@]}" > "$PKG_RESTART_FILE"; then
+    # lot 2.4d (N2): the rpm's %posttrans drops the resumed transaction once
+    # its check passed — named in the list it reads
+    if ! printf '%s\n' "${UNITS_TO_RESTART[@]}" ${PKG_RESUME_TXN:+"resume=$PKG_RESUME_TXN"} > "$PKG_RESTART_FILE"; then
         echo "install.sh: $PKG_RESTART_FILE could not be written: the agent is not running and this configure step cannot check its start — nothing changed; run it again" >&2
         return 1
     fi
@@ -3835,6 +4006,40 @@ pkg_resume_drop() {
     rm -f -- "$PKG_HANDOVER_FILE"
     echo "install.sh: the package transaction interrupted in another boot is complete: its copies ($PKG_RESUME_TXN) are removed"
     PKG_RESUME_TXN=""
+}
+# Lot 2.4d (item 2): a configure step killed after the agent's controlled
+# stop and the move of its pin root — its set enforcing alone from the
+# handover directory, no agent running. The configure step run again starts
+# the installed agent FIRST: the running set named it the agent's successor
+# (the entries outlive the killed step's window: only an agent's close ends
+# them), the start's integrity check verifies it against the pending install
+# manifest, and it adopts the old set per its signed manifest and releases
+# it once its own is attached and proven (handover_start_agent; its word
+# signed for the stop's window, recorded in the transaction). That start
+# writes nothing: no key is needed for it. The watchdog follows. 0 once the
+# agent runs on its own set (the old set released, or a leftover); 1 when
+# it did not start or kept the old set — that set still enforces, as before.
+PKG_RESUMED=0
+pkg_resume_successor() {
+    local g="" u
+    pkg_in_chroot && return 1
+    systemctl is-enabled --quiet northnarrow-agent.service 2>/dev/null || return 1
+    [[ -f $TXN_DIR/stop-window ]] && g=$(head -c 24 -- "$TXN_DIR/stop-window" 2>/dev/null)
+    [[ $g =~ ^[0-9]+$ ]] || g=""
+    echo "install.sh: the configure step was interrupted after the agent's stop: the installed agent (its named successor) is started first — no key needed for that start"
+    systemctl reset-failed northnarrow-agent.service 2>/dev/null || true
+    if ! NN_WINDOW_GENERATION=$g handover_start_agent; then
+        echo "install.sh: the installed agent did not take over: $HANDOVER_FAILURE" >&2
+        return 1
+    fi
+    for u in northnarrow-watchdog; do
+        systemctl is-enabled --quiet "$u.service" 2>/dev/null || continue
+        systemctl reset-failed "$u.service" 2>/dev/null || true
+        systemctl start "$u.service" || echo "install.sh: systemctl start $u.service failed" >&2
+    done
+    PKG_RESUMED=1
+    echo "install.sh: the installed agent runs again on its own set ($new_ver): the rest of this configure step (the install manifest, the units' health) needs its window — with the key"
+    return 0
 }
 pkg_handover_stop() {
     local here out outf rc=0 own_ids
@@ -3854,6 +4059,29 @@ pkg_handover_stop() {
             # starts the installed agent.
             here=$(handover_dir)
             pkg_prev_set_lives handover || here=$BPFFS_ROOT
+            # lot 2.4d (item 2): killed after the stop and the move — its
+            # successor started first
+            if [[ $here != "$BPFFS_ROOT" ]] && pkg_resume_successor; then
+                pkg_links_let_go handover
+                rm -rf -- "$TXN_DIR"
+                rm -f -- "$PKG_HANDOVER_FILE"
+                PKG_HANDOVER=0
+                HANDOVER=0
+                UNITS_TO_RESTART=()
+                for u in northnarrow-agent northnarrow-watchdog; do
+                    if systemctl is-enabled --quiet "$u.service" 2>/dev/null; then UNITS_TO_RESTART+=("$u"); fi
+                done
+                # no restart list (lab r1, KK2R): a list left here would
+                # send a run again with the key down the branch of units
+                # the pre-unpack hook stopped — the agent runs. Only the
+                # end of a handover (PKG_HANDOVER, cleared here) writes the
+                # rpm's %posttrans list; the plain configure ending this
+                # resume takes writes none (an rpm never resumes here: it
+                # has no configure step of its own to run again)
+                rm -f -- "$PKG_RESTART_FILE"
+                UPGRADE=1
+                return 0
+            fi
             echo "install.sh: the agent the pre-unpack hook kept running is not running now, and its set still enforces from $here: no agent can start in this boot (no window opens without one)" >&2
             pkg_links_let_go handover root
             rm -rf -- "$TXN_DIR"
@@ -3899,6 +4127,10 @@ pkg_handover_stop() {
         NN_PKG_WINDOW=0
     fi
     WINDOW_OPENED=1
+    # lot 2.4d (item 2): the window the stop is asked in — the new agent's
+    # word is signed for it (a configure step run again after a kill reads
+    # that word with it: pkg_resume_successor)
+    echo "${NN_WINDOW_GENERATION:-}" > "$TXN_DIR/stop-window" 2>/dev/null || true
     # the successors: the files the unpack installed (the package's
     # MANIFEST.sha256 holds their digests); asked from this shell itself
     HANDOVER=0
@@ -3969,6 +4201,8 @@ pkg_handover_rolled_back() {   # <stage> <reason>
         done < "$TXN_DIR/keep"
     fi
     rm -f -- "$PKG_HANDOVER_FILE"
+    # lot 2.4d: the files are the previous version's again
+    rm -f -- "$(pkg_pending_file)" || pending_name_left
     { printf 'failed=%s\nrestored=%s\nstage=%s\nat=%s\n' "$new_ver" "$old_ver" "$1" "$(date -u +%FT%TZ)"; } \
         > "$PKG_ROLLED_BACK_FILE" 2>/dev/null && chmod 0600 "$PKG_ROLLED_BACK_FILE"
     echo "install.sh: the package manager records $new_ver, but its files were rolled back to $old_ver (running)." >&2
@@ -4047,10 +4281,14 @@ if [[ $MODE == configure ]]; then
     pkg_keep_deferred_drop || true
     if pkg_handover_load; then
         pkg_handover_stop || exit 1
+        # lot 2.4d (item 2): the successor resumed — this step's writes
+        # need its window
+        if (( PKG_RESUMED )); then pkg_configure_window || exit 1; fi
     # The package's pre-unpack hook already stopped the units and dropped
     # the pins; it left the list of units to start again.
     elif [[ -s "$PKG_RESTART_FILE" ]]; then
-        mapfile -t UNITS_TO_RESTART < "$PKG_RESTART_FILE"
+        pkg_restart_read
+        PKG_RESUME_TXN=""
         UPGRADE=1
     else
         pkg_configure_window || exit 1
@@ -4245,6 +4483,10 @@ fi
 if [[ $MODE == stop ]]; then
     # $PKG_RESTART_FILE hands the list to --package-configure, or to the
     # abort hook that restarts the old version if the operation fails.
+    # Lot 2.4d: what the unpack brings (an upgrade's pre-unpack hook names
+    # it), for a boot before the configure step; nothing protects the
+    # manifest's directory any more, or the window is open.
+    pkg_pending_manifest
     echo "install.sh: units stopped and pins dropped for the package manager${UNITS_TO_RESTART[*]:+ (to restart: ${UNITS_TO_RESTART[*]})}"
     exit 0
 fi
@@ -4315,6 +4557,14 @@ for staged in "$AGENT_BIN:northnarrow-agent" "$WATCHDOG_BIN:northnarrow-watchdog
         exit 1
     fi
 done
+# lot 2.4d (the pending manifest): killed or powered off between this
+# switch and the manifest's rewrite, the boot verifies the new binaries
+# against the pending manifest and starts protected — the digests of the
+# staged copies the rename puts in place (never a binary of the tree run)
+if (( UPGRADE )); then
+    pending_switch "$new_ver" "$BIN_DIR/northnarrow-agent.nn-new" "$BIN_DIR/northnarrow-watchdog.nn-new" \
+        "$BIN_DIR/nn-admin.nn-new" "$BIN_DIR/northnarrow-scan.nn-new" "$EBPF_ARTIFACT"
+fi
 echo "install.sh: switching binaries and units (rename)"
 switched=()
 for f in "$BIN_DIR/northnarrow-agent" "$BIN_DIR/northnarrow-watchdog" "$BIN_DIR/nn-admin" \

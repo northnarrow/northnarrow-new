@@ -192,12 +192,27 @@ fn the_agent_s_maps_and_programs_are_off_limits_outside_a_window() {
 fn the_bpf_guard_s_hooks_are_pinned() {
     let u = code("crates/nn-linux/src/anti_tamper/bpf_defense.rs");
     let a = body(&u, "attach");
+    // lot 2.4d (S7): beside the previous start's until the census
     assert!(
-        a.contains(
-            "antitamper_bpf::reattach_fresh(ebpf, GUARD_PROGRAM, GUARD_HOOK, btf, pin_root)"
-        ),
+        a.contains("attach_map_guard(ebpf, btf, pin_root)"),
         "the map guard pinned"
     );
+    in_order(
+        body(&u, "attach_map_guard"),
+        &[
+            "Some(root) => attach_beside_or_fresh(ebpf, GUARD_PROGRAM, GUARD_HOOK, btf, root),",
+            "None => antitamper_bpf::reattach_fresh(ebpf, GUARD_PROGRAM, GUARD_HOOK, btf, None),",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&u, "attach_beside_or_fresh"),
+        &[
+            "antitamper_bpf::attach_fresh_beside(",
+            "None => antitamper_bpf::reattach_fresh(ebpf, program, hook, btf, Some(root)),",
+        ],
+    )
+    .unwrap();
     in_order(a, &["let enforce = enforce_mode();"]).unwrap();
     let flat = a.replace(char::is_whitespace, "");
     for (program, hook) in [
@@ -220,8 +235,7 @@ fn the_bpf_guard_s_hooks_are_pinned() {
     in_order(
         body(&u, "attach_guard_hook"),
         &[
-            "Some(root) if enforce => {",
-            "antitamper_bpf::reattach_fresh(ebpf, program, hook, btf, Some(root))",
+            "Some(root) if enforce => attach_beside_or_fresh(ebpf, program, hook, btf, root),",
             "antitamper_bpf::attach_transient(ebpf, program, hook, btf)?;",
             "antitamper_bpf::purge_stale_pin(&link_pin);",
             "antitamper_bpf::purge_stale_pin(&prog_pin);",
@@ -229,10 +243,10 @@ fn the_bpf_guard_s_hooks_are_pinned() {
     )
     .unwrap();
     let lib = code("antitamper-bpf/src/lib.rs");
+    in_order(body(&lib, "attach_fresh_beside_as"), &["prog.attach()"]).unwrap();
     in_order(
-        body(&lib, "reattach_fresh_as"),
+        body(&lib, "retire_and_pin"),
         &[
-            "prog.attach()",
             "purge_stale_pin(&link_path);",
             "held::pin_prog(prog.fd()?, &prog_path)",
             "held::pin_link(fd_link, &link_path)",
@@ -651,7 +665,12 @@ fn the_hook_s_watchdog_is_the_watchdog_the_agent_verifies() {
     );
     in_order(
         body(prod, "own_exe_keys"),
-        &["[(own.agent, ROLE_AGENT), (own.watchdog, ROLE_WATCHDOG)]"],
+        // lot 2.4d: each with its inode's generation (a reused number never
+        // takes the role)
+        &[
+            "(own.agent, own.agent_generation, ROLE_AGENT),",
+            "(own.watchdog, own.watchdog_generation, ROLE_WATCHDOG),",
+        ],
     )
     .unwrap();
     let at = code("crates/nn-linux/src/anti_tamper/mod.rs");
@@ -673,9 +692,11 @@ fn the_hook_s_watchdog_is_the_watchdog_the_agent_verifies() {
     .unwrap();
     in_order(
         body(&code("agent/src/boot/cli.rs"), "own_exes"),
+        // lot 2.4d: the identities read first, each with its generation
         &[
-            "agent: ExeIdentity::of_process(std::process::id()),",
-            "watchdog: ExeIdentity::of_file(&self.resolved_watchdog_exe()),",
+            "let agent = ExeIdentity::of_process(std::process::id());",
+            "let wd_path = self.resolved_watchdog_exe();",
+            "let watchdog = ExeIdentity::of_file(&wd_path);",
         ],
     )
     .unwrap();
@@ -1787,6 +1808,115 @@ fn the_tree_window_s_pins_exist_before_the_census_of_own_objects() {
             "bpf_defense::register_own_objects(bpf_guard, ebpf, pin_root, own)",
             "filesystem::register_bpffs_pins(ebpf, root)",
         ],
+    )
+    .unwrap();
+}
+
+/// Named ratchet (lot 2.4d, S7 of the independent review): at a restart
+/// the previous start's BPF guard — pinned, enforcing with the own ids and
+/// the mode it knows — retires only once this start's census registered
+/// its objects and armed its mode: its hooks attach beside it
+/// (`GUARD_BESIDE` open at the head of `attach`, before the map guard),
+/// and `retire_previous_guard` runs after `register_own_objects`, once, in
+/// the start. Retired at the attach (as before), the fresh guard knew no
+/// object and observed until the census: a foreign handle was given.
+#[test]
+fn a_restart_s_previous_guard_retires_only_after_this_start_s_census_armed() {
+    let u = code("crates/nn-linux/src/anti_tamper/bpf_defense.rs");
+    in_order(
+        body(&u, "attach"),
+        &[
+            "*GUARD_BESIDE.lock() = Some(Vec::new());",
+            "match attach_map_guard(ebpf, btf, pin_root) {",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&u, "retire_previous_guard"),
+        &["GUARD_BESIDE.lock().take()", "beside.retire_and_pin(ebpf)"],
+    )
+    .unwrap();
+    let at = code("crates/nn-linux/src/anti_tamper/mod.rs");
+    in_order(
+        body(&at, "attach_reporting"),
+        &[
+            "bpf_defense::attach(bpf_guard, ebpf, &btf, pin_root)",
+            "bpf_defense::register_own_objects(bpf_guard, ebpf, pin_root, own)",
+            "bpf_defense::retire_previous_guard(ebpf)",
+        ],
+    )
+    .unwrap();
+    let calls = at.matches("retire_previous_guard(ebpf)").count()
+        + code("agent/src/boot/attach.rs")
+            .matches("retire_previous_guard(")
+            .count();
+    assert_eq!(calls, 1, "retired once, by the start");
+    // the census vouches for the previous start's guard pair (never a
+    // signed foreign pin, never moved aside)
+    assert!(body(&u, "register_own_objects").contains("beside: beside_tags,"));
+}
+
+/// Named ratchet (lot 2.4d): a clean restart signs no `foreign_pin` of the
+/// agent's own pinned guard hooks. The census (`register_own_objects`)
+/// judges every entry of the pin root; a previous start's `prog_<hook>` /
+/// `link_<hook>` pair is vouched for only when this start attached its own
+/// program of that hook beside it before the census (`GUARD_BESIDE`, by its
+/// tag). The role marks' two hooks were attached after the census: their
+/// previous start's four pins, with no program of this start to vouch for
+/// them, were four `foreign_pin` findings and an INTEGRITY DRIFT at every
+/// restart. So: every function that attaches a pinned guard hook
+/// (`attach_guard_hook`) is `attach` or one it calls, or `arm_role_marks`,
+/// which the start calls once, after `attach` and before the census.
+#[test]
+fn a_clean_restart_signs_no_foreign_pin_of_the_agent_s_own_guard_hooks() {
+    let u = code("crates/nn-linux/src/anti_tamper/bpf_defense.rs");
+    let attach = body(&u, "attach");
+    let mut callers: Vec<String> = Vec::new();
+    let mut current: Option<String> = None;
+    for line in u.lines() {
+        let decl = line
+            .strip_prefix("pub(crate) fn ")
+            .or_else(|| line.strip_prefix("pub fn "))
+            .or_else(|| line.strip_prefix("fn "));
+        if let Some(rest) = decl {
+            current = rest.split(['(', '<']).next().map(str::to_string);
+        }
+        if line.contains("attach_guard_hook(") && !line.contains("fn attach_guard_hook(") {
+            let f = current.clone().expect("a call inside a function");
+            if !callers.contains(&f) {
+                callers.push(f);
+            }
+        }
+    }
+    assert!(callers.iter().any(|f| f == "arm_role_marks"), "{callers:?}");
+    for f in &callers {
+        assert!(
+            f == "attach" || f == "arm_role_marks" || attach.contains(&format!("{f}(")),
+            "`{f}` attaches a pinned guard hook outside `attach` and `arm_role_marks`: \
+             after the census, a restart signs its previous pins as foreign"
+        );
+    }
+    let at = code("crates/nn-linux/src/anti_tamper/mod.rs");
+    in_order(
+        body(&at, "attach_reporting"),
+        &[
+            "bpf_defense::attach(bpf_guard, ebpf, &btf, pin_root)",
+            "bpf_defense::arm_role_marks(ebpf, &btf, pin_root, own)",
+            "bpf_defense::register_own_objects(bpf_guard, ebpf, pin_root, own)",
+            "bpf_defense::retire_previous_guard(ebpf)",
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        at.matches("arm_role_marks(").count(),
+        1,
+        "armed once, by the start"
+    );
+    // the role hooks attach through the beside path while the census is
+    // pending, and are retired with the guard's
+    in_order(
+        body(&u, "attach_guard_hook"),
+        &["Some(root) if enforce => attach_beside_or_fresh(ebpf, program, hook, btf, root),"],
     )
     .unwrap();
 }

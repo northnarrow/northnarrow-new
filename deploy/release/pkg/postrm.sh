@@ -74,6 +74,21 @@ drop_prepared() {
     rm -f "$state"
     echo "northnarrow: the prepared handover was dropped (the unpack failed); the running agent is unchanged" >&2
 }
+# Lot 2.4d (the review of #677, F1): the pending install manifest of the
+# new binaries goes with the unpack that failed (dpkg put the previous
+# files back: it binds nothing any more). Inside the package manager's
+# window, which protects it from everyone else; a failure is said (the
+# next install removes it, and the boot never trusts it while the manifest
+# matches).
+drop_pending() {
+    etc=/etc/northnarrow
+    # test knob: honoured only off root, never on a real host
+    [ "$(id -u)" = 0 ] || etc=${ETC_DIR:-$etc}
+    for f in "$etc/install-manifest.pending.json" "$etc/install-manifest.pending.json.nn-new"; do
+        [ -e "$f" ] || continue
+        rm -f "$f" || echo "northnarrow: $f could not be removed (the window is closed): the next install removes it" >&2
+    done
+}
 case "${1:-}" in
     # the files are already gone: a failed cleanup is reported, it does not
     # leave the package half-removed
@@ -81,6 +96,7 @@ case "${1:-}" in
     purge) cleanup --purge || echo "northnarrow: purge incomplete" >&2 ;;
     abort-install|abort-upgrade)
         # our pre-unpack hook stopped a previous install, then the operation failed
+        drop_pending
         drop_prepared || true
         restart_stopped || exit 1
         ;;

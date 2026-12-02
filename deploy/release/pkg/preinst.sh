@@ -80,12 +80,18 @@ step=--package-stop
 case "${1:-}" in
     upgrade|[2-9]|[1-9][0-9]*) [ "$bindir" = /usr/bin ] && step=--package-prepare ;;
 esac
+# Lot 2.4d: the digests of the binaries this package brings (mk-packages
+# renders them here), recorded beside the install manifest as pending: a
+# boot between the unpack and the configure step (a power loss) verifies
+# the new binaries against them and starts protected.
+pending='@PKG_PENDING@'
+case "$pending" in @*) pending= ;; esac
 script=$(mktemp /run/nn-pkg-install.XXXXXX)
 cat > "$script" <<'NN_INSTALL_SH'
 @INSTALL_SH@
 NN_INSTALL_SH
 rc=0
-BIN_DIR="$bindir" REPO_ROOT=/nonexistent bash "$script" "$step" || rc=$?
+NN_PKG_PENDING="$pending" BIN_DIR="$bindir" REPO_ROOT=/nonexistent bash "$script" "$step" || rc=$?
 rm -f "$script"
 if [ "$rc" -ne 0 ]; then
     echo "northnarrow: could not stop the running agent for the package operation (the reason above); nothing was replaced." >&2

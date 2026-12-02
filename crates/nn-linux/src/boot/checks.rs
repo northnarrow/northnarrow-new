@@ -928,6 +928,7 @@ mod tests {
                 expected: "aa".into(),
                 actual: "bb".into(),
             }],
+            pending_refused: None,
         };
         let mut boot = BootSequence::new();
         let c = install_manifest_decided(

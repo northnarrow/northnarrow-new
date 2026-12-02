@@ -126,6 +126,15 @@ fn sites(c: &Corpus<'_>, rel: &str) -> Vec<Site> {
 /// caller wrote.
 const KNOWN: &[(&str, usize, &str)] = &[
     (
+        "agent/src/boot/cli.rs",
+        1,
+        "lot 2.4d: the agent's own `/proc/self/exe`, opened beneath the `/proc` root to read its \
+         inode generation, and kept only when that file is the identity already taken from this \
+         process (the same device and inode, `ExeIdentity::generation_at`) — the kernel's answer \
+         about this process, matched against nothing a caller wrote; any other answer binds no \
+         generation",
+    ),
+    (
         "antitamper-bpf/src/stop_signal.rs",
         1,
         "lot 2.5 (A9): PID 1's executable (`/proc/1/exe`), the kernel's answer, compared with \

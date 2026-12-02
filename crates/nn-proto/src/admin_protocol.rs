@@ -1764,6 +1764,22 @@ pub struct WindowSuccessorRequest {
     pub watchdog: String,
 }
 
+/// Lot 2.4d (the review of #677, F1) — the pending install manifest a
+/// package upgrade's pre-unpack hook staged beside the install manifest
+/// (`install-manifest.pending.json.nn-new`), handed to the running agent
+/// with the SHA-256 of the bytes the hook wrote. The agent checks the
+/// digest and the manifest it binds to, copies it into a file of its own
+/// whose inode it protects before the file has a name, and puts it in
+/// place: no process outside a window can write, replace or remove it
+/// while the agent runs. Authenticated as [`WindowControlRequest`].
+/// Replied to with [`AdminMessage::WindowReply`]; an agent that does not
+/// know it (an older release) leaves the hook to write none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowPendingRequest {
+    pub generation: u64,
+    pub sha256: String,
+}
+
 /// Lot 2.3b: the longest [`WindowReply::detail`] the agent sends.
 pub const MAX_WINDOW_DETAIL: usize = 4096;
 
@@ -2318,6 +2334,10 @@ pub enum AdminMessage {
     /// Lot 2.4b — the window's root names an upgrade's staged successors
     /// (the handover). Replied to with [`AdminMessage::WindowReply`].
     WindowSuccessorRequest(WindowSuccessorRequest),
+    /// Lot 2.4d (the review of #677, F1) — a member hands the running agent
+    /// the pending install manifest it staged. Replied to with
+    /// [`AdminMessage::WindowReply`].
+    WindowPendingRequest(WindowPendingRequest),
 
     // ── debug-only, LAST (external audit ASK-016, lab PR 170) ─────
     // A `cfg` variant shifts the postcard discriminant of every variant
@@ -2748,7 +2768,13 @@ mod tests {
             agent: String::new(),
             watchdog: String::new(),
         });
-        assert_eq!(first(&successor), 65, "the last production variant");
+        assert_eq!(first(&successor), 65, "WindowSuccessorRequest");
+        // Lot 2.4d (the review of #677, F1): the pending manifest's request
+        let pending = AdminMessage::WindowPendingRequest(WindowPendingRequest {
+            generation: 1,
+            sha256: String::new(),
+        });
+        assert_eq!(first(&pending), 66, "the last production variant");
         assert_eq!(
             first(&AdminMessage::StatusResponse(StatusResponse::public(
                 PostureKind::Observing,
@@ -2763,13 +2789,14 @@ mod tests {
         #[cfg(feature = "debug-trigger")]
         {
             // lot 2.3b: after the window's three appended variants; lot
-            // 2.4b: and after the successors' request (65) — the debug
+            // 2.4b: and after the successors' request (65); lot 2.4d: and
+            // after the pending manifest's request (66) — the debug
             // variants stay LAST, so the production ones never move
             assert_eq!(
                 first(&AdminMessage::DebugForcePosture(DebugForcePosture::Combat)),
-                66
+                67
             );
-            assert_eq!(first(&AdminMessage::DebugForcePostureAck), 67);
+            assert_eq!(first(&AdminMessage::DebugForcePostureAck), 68);
         }
     }
 
@@ -3174,7 +3201,8 @@ mod tests {
                 | AdminMessage::WindowControlRequest(_)
                 | AdminMessage::WindowLeaseRequest(_)
                 | AdminMessage::WindowReply(_)
-                | AdminMessage::WindowSuccessorRequest(_) => {}
+                | AdminMessage::WindowSuccessorRequest(_)
+                | AdminMessage::WindowPendingRequest(_) => {}
             }
         }
     }
@@ -4692,6 +4720,10 @@ mod tests {
                 watchdog: "/usr/local/bin/.northnarrow-watchdog.nn-new".to_string(),
             },
         ));
+        roundtrip(AdminMessage::WindowPendingRequest(WindowPendingRequest {
+            generation: 7,
+            sha256: "ab".repeat(32),
+        }));
         roundtrip(AdminMessage::WindowReply(WindowReply::new(
             AdminResult::ActionFailed,
             3,

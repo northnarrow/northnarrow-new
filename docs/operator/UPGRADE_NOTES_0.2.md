@@ -742,7 +742,6 @@ the value holds.
   move them back. A drop-in of ours larger than 1 MiB is now quarantined as
   one that cannot be judged whole.
 
-
 ## 18. R011: a `modprobe` gone before its environment was read is Low (lot M18)
 
 - **The record of the system's `modprobe` by module name, run by root, is
@@ -768,6 +767,66 @@ the value holds.
   `environment`) if you track them. An `nn-admin` and an agent of the same
   release read each other's status, as before (the status's
   `records_today` grew by one field).
+
+## 19. An interrupted upgrade comes back protected (lot 2.4d)
+
+- **A new file while an upgrade runs**:
+  `/etc/northnarrow/install-manifest.pending.json`, the digests of the
+  binaries the upgrade brings, bound to the install manifest it
+  supersedes. A package's pre-unpack hook writes it; `install.sh
+  --upgrade` writes it just before its switch. The manifest's rewrite and
+  a rollback remove it. A boot whose binaries match it, and not the
+  manifest, starts the agent protected: its `agent_boot` entry says
+  `binary_integrity: verified-pending`, and its journal names the step to
+  run with the key. Before, that boot refused the new agent until the
+  step ran. The file is synced to disk before its rename and before the
+  binaries' switch, as the switch's own files are (§20); the rewritten
+  manifest is synced before the pending one goes. An upgrade from a
+  release older than this one wrote none:
+  its first interrupted upgrade still boots without an agent.
+  The pending manifest is protected like the manifest it supersedes
+  (both `/etc` lists). While the previous agent runs on through a
+  package's unpack, the pre-unpack hook stages it and hands it to that
+  agent (`nn-admin window-pending`, a new admin request); the agent puts
+  its own protected copy in place and signs it
+  (`trusted_installer_tree_pending_manifest`). An agent that refuses it,
+  or an `nn-admin` that does not know the request, leaves none (the hook
+  says so). An unpack that fails (`abort-upgrade`) removes it. A start
+  verified against it shows a `binary_integrity` degradation in
+  `nn-admin status` (and a trust level below L3) until the configure step
+  runs; a pending manifest the boot refuses is named in the signed
+  refusal. The agent never replaces a name it finds at the pending
+  manifest's place: a name the hook could not remove (another name of a
+  protected file) is refused, said by the hook and signed, and no pending
+  manifest is put in place until the operator removes it in one boot
+  with both units masked. A key file (`admin.pub`, `agent.sig.key`) whose protection entry is
+  gone stays refused to every process outside the agent's family, and a
+  start that meets one inode under two names keeps both protections.
+- **A package's configure step killed after the agent's stop**: run again
+  in the same boot (`dpkg --configure -a`), it starts the installed agent
+  first — no key needed for that start — then the watchdog; without the key it then stops before its own
+  writes, the agent running, the package unconfigured. Before, it failed
+  until a reboot (`no agent can start in this boot`, which it still says
+  when the installed agent does not take over). An rpm has no configure
+  step of its own: install the package again with the key (without it the
+  old set keeps enforcing alone until the next boot).
+- **The BPF guard at a restart**: the previous start's guard hooks stay
+  pinned and enforcing until the new start registered its own objects and
+  armed its mode; their pins are then replaced. A restart's journal says
+  `BPF self-defence: a guard hook attached but NOT pinned after the
+  census` if one of them could not be pinned (attached while the agent
+  runs, a deny-hook failure for the map guard).
+- **No INTEGRITY DRIFT at a clean restart**: the role marks' two mapping
+  hooks are armed before the start's census of its pin directory and
+  retired with the guard's. Before, every restart signed four
+  `foreign_pin` entries (`prog_`/`link_` of `mmap_file` and
+  `file_mprotect`: the previous start's own pins) and logged `INTEGRITY
+  DRIFT … count=4`; a `foreign_pin` at a restart now names an entry that
+  is really not the agent's.
+- **Role binaries keyed by their inode's generation too**: `OWN_EXE_INODES`
+  values carry the generation (`FS_IOC_GETVERSION`) read at the start; the
+  wire type of the map changed (an agent and its eBPF object come from one
+  build).
 
 ## 20. After a power loss: no system daemon contained, no install without its admin key (lot M19)
 

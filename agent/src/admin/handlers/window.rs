@@ -13,8 +13,8 @@ use std::path::Path;
 use tracing::{info, warn};
 
 use nn_proto::admin_protocol::{
-    AdminResult, LeaseAction, WindowAction, WindowControlRequest, WindowLeaseRequest, WindowReply,
-    WindowSuccessorRequest,
+    AdminResult, LeaseAction, WindowAction, WindowControlRequest, WindowLeaseRequest,
+    WindowPendingRequest, WindowReply, WindowSuccessorRequest,
 };
 
 use crate::admin::ShutdownSignal;
@@ -205,6 +205,75 @@ pub(in crate::admin) fn dispatch_window_lease(
         ),
         Err(why) => refused(ov, "lease", why),
     }
+}
+
+/// Lot 2.4d (the review of #677, F1): a member of the window `req.generation`
+/// hands the running agent the pending install manifest it staged beside
+/// the install manifest, with the SHA-256 of the bytes it wrote. The agent
+/// adopts it ([`nn_linux::anti_tamper::filesystem::adopt_pending_manifest`]):
+/// the digest and the manifest it binds to checked, the bytes copied into a
+/// file whose inode is protected before it has a name, put in place. The
+/// adoption and each refusal are signed. Without a pin root nothing could
+/// protect it: refused, and the hook writes none.
+pub(in crate::admin) fn dispatch_window_pending(
+    req: WindowPendingRequest,
+    installer_override: Option<&TrustedInstallerOverride>,
+    (requester, peer): (u32, Option<&std::os::fd::OwnedFd>),
+) -> WindowReply {
+    const WHAT: &str = "pending_manifest";
+    let Some(ov) = installer_override else {
+        return WindowReply::new(AdminResult::UnknownOperation, 0, "");
+    };
+    let member = match ov.window_member(requester, peer, req.generation) {
+        Ok(m) => m,
+        Err(why) => return refused(ov, WHAT, why),
+    };
+    let adopted = ov
+        .bpffs_root()
+        .ok_or_else(|| "no pin root: nothing would protect it".to_string())
+        .and_then(|root| {
+            nn_linux::anti_tamper::filesystem::adopt_pending_manifest(root, &req.sha256)
+        });
+    let a = match adopted {
+        Ok(a) => a,
+        Err(why) => return refused(ov, WHAT, why),
+    };
+    if let Some(left) = &a.staged_left {
+        warn!(reason = %left, "the staged pending install manifest was not removed");
+    }
+    ov.record_pending_manifest(
+        serde_json::json!({
+            "generation": req.generation,
+            "member_pid": member.0,
+            "member_start_ticks": member.1,
+            "dev": a.key.0,
+            "ino": a.key.1,
+            // the fix round 2 of #677 (N1): every protection change named —
+            // the copy's entry added (above); an adoption drops none (a
+            // name still at the pending manifest's place is refused)
+            "protected": [[a.key.0, a.key.1]],
+            "dropped": [],
+            "sha256": a.sha256,
+            "version": a.version,
+            "staged_left": a.staged_left,
+        }),
+        format!(
+            "the pending install manifest of {} adopted: protected while the agent runs",
+            a.version
+        ),
+    );
+    info!(
+        target: "admin.trusted_installer_grant",
+        generation = req.generation,
+        member = member.0,
+        version = %a.version,
+        "the pending install manifest adopted and protected"
+    );
+    WindowReply::new(
+        AdminResult::Success,
+        req.generation,
+        "the pending install manifest is in place, protected while the agent runs",
+    )
 }
 
 /// Lot 2.4b: a successors' request refused — signed with its reason within

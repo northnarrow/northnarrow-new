@@ -16236,6 +16236,94 @@ no level changed.
   development host with a real FUSE daemon that answers only INIT: 0.03 s
   for the round's, the close's and the installer's passes), never waited
   on, never moved.
+- **Lot 2.4d — the upgrade handover's leftovers (stage S2, lane K; no
+  level change).** An upgrade interrupted between the unpack (or
+  `install.sh --upgrade`'s switch) and the install manifest's rewrite
+  boots protected: a pending manifest, bound to the manifest it
+  supersedes, vouches for the binaries in place (`verified-pending`). A
+  package's configure step killed after the agent's stop and run again in
+  the same boot (`dpkg --configure -a`) starts the installed agent first,
+  with or without the key; an rpm has no configure step of its own (the
+  package installed again with the key; without it the old set enforces
+  alone until the next boot: KNOWN_LIMITATIONS). At a restart the previous
+  start's BPF guard hooks and the role marks' two mapping hooks stay
+  pinned beside this start's until its census registered its objects and
+  armed its mode; the census no longer signs the previous start's
+  role-mark pins as foreign (four `foreign_pin` rows and an INTEGRITY
+  DRIFT at every restart, on main too). `OWN_EXE_INODES` carries the
+  inode generation. The automatic resume by the watchdog,
+  `PROTECTED_INODES`' generation and the A12 residuals are left to the
+  trust sprint.
+  - Lab, as measured (2026-12-01/02, our own guests; TWO builds: release
+    2 the branch, release 3 the branch plus one `#[used]` static in the
+    agent and the watchdog, their digests differ):
+
+    | case | Ubuntu 24.04 / 6.8 (`.deb`) | AlmaLinux 9 / 5.14 (`.rpm`) |
+    |---|---|---|
+    | the power lost as the configure step starts (unpack done) | agent and watchdog active 1 s after the boot, `binary_integrity` `verified-pending`, 73 of our LSM programs; the step with the key then: `ii` | the same (`verified-pending`, 73); the reinstall with the key completed |
+    | our configure step killed after the stop and the move (from inside the window's tree) | run again WITHOUT the key: the installed agent started first, agent and watchdog active, the package `iF` (rc 1); then with the key: `ii` (rc 0) | `rpm -U --replacepkgs` without the key: refused (rc 1), the old set enforcing, no agent (as documented); with the key: complete, both units active (the round before the census fix) |
+    | the power off after the stop and the move (the round before the census fix) | active 1 s after the boot; the step with the key: `ii` | the same |
+    | 20 controlled restarts, a foreign root's `OBJ_GET` on the agent's pins every ~2 ms | 20/20 restarts; 235,597 samples, every one `EPERM`, none given; 0 `foreign_pin` rows (44 before the census fix: 4 per restart) | 20/20; 219,731 samples, all `EPERM`; 0 `foreign_pin` rows (52 before: 4 per restart) |
+    | cold boot, then the removal | active 1 s after the boot and 30 s later, 184 pins, 73 LSM programs; removed clean | the same |
+
+    The verifier check of this eBPF object: 6.8, 148 programs, 0 failing
+    (highest `execmap_check` 29.1% of the 900k gate); 5.14, 0 failing
+    (33.9%); 5.15 (Ubuntu 22.04, the object synced), 0 failing (highest
+    `module_read_file_observe` 51.9%); 6.12 (Debian 13, synced), 0
+    failing (33.9%); stack chains within 448 of 512 bytes on each. The restart rounds before the probe was paced tripped
+    the watchdog's ceiling (5 restarts in 60 s: it holds) and are not
+    counted; the counts of LSM programs read with `bpftool` while the
+    guard enforces are 0 (the guard refuses it) and are not counted
+    either.
+  - The fix round of the review (the pending manifest protected; no level
+    change): the pending manifest in both `/etc` lists, adopted by the
+    running agent from the pre-unpack hook (`nn-admin window-pending`: a
+    copy whose inode is protected before it has a name), removed by
+    `abort-upgrade`; a refused one named in the signed refusal; a start on
+    it a signed `binary_integrity` degradation. Lab, as measured
+    (2026-12-02, Ubuntu 24.04 / 6.8, the same two builds, `.deb`): release
+    2 installed and enabled, then `dpkg --unpack` of release 3 alone (apt's
+    gap: the old agent running, the package `iU`): the pending manifest in
+    place, nothing staged left, the adoption signed
+    (`trusted_installer_tree_pending_manifest`); root outside any window —
+    an append, a truncate, an unlink, a move over it, a rename, a chmod —
+    each refused (`EPERM`), its digest unchanged, the denial signed (a
+    `combat_stage` record, `FsProtectDenial`). Then the power cut (no
+    configure step): the boot's agent active 1 s after the boot,
+    `binary_integrity` `verified-pending`, 73 of our LSM programs, the
+    pending manifest refused to an append again, the degradation signed
+    (`subsystem_degraded`, `verified-pending: …`); the configure step with
+    the key: `ii`, `verified`, the pending manifest gone; the removal
+    clean.
+  - Fix round 2 (the re-check of the review; no level change): an
+    adoption never drops the protection of what a name points at — a name
+    still at the pending manifest's place is refused, signed; the staged
+    file and the manifest read only as one regular file with one name; one
+    adoption at a time, the name checked once renamed; a key file whose
+    `PROTECTED_INODES` entry is gone stays refused in the eBPF
+    (`kept_without_entry`, fail closed); a start keeps the union of the
+    flags of one inode's names; the hook's and the configure step's
+    removals of the pending name say a name they cannot take and go on.
+    Lab, as measured (2026-12-02, Ubuntu 24.04 / 6.8.0-151, `.deb`, the
+    branch's eBPF object): release 2 installed and enabled; in a window, a
+    member's hard link from the pending manifest's name to
+    `agent.sig.key` (inode 272642, 2 names), a valid staged pending
+    manifest, `window-pending`: refused (`is still there (inode 272642, 2
+    names)`), signed (`trusted_installer_tree_member_refused`); the
+    member's `rm` of that name `EPERM`. Outside the window, root: the
+    key's read, an append to the key and to `admin.pub`, a read and an
+    unlink through the pending name — each `EPERM`, both files' digests
+    unchanged, the audit chain verified. Then, the name left, `apt-get
+    install` of release 3 with the key: `ii`, both units active, 73 of
+    our LSM programs; the hook and the configure step said the name twice
+    (`could not be removed`), the adoption refused and said once; after
+    the new agent's start (which registers that name last, MUTATE and
+    WRITE), the same five operations each `EPERM`, the key's read
+    included, digests unchanged. Seen in that upgrade, not from this
+    round's code (no mount path changed): the configure step's start
+    could not make the pin lock (its self-bind `EPERM`), signed
+    `pin_lock_missing` (two `integrity_drift` rows); evidence kept for its
+    triage. The removal clean.
 - **Lot M19 — robustness after an unclean power-off (lane M; no level
   change).** Two lab findings after a power cut. (1) The agent had moved
   `systemd-journald` into its blocked scope: `systemd-journald`,

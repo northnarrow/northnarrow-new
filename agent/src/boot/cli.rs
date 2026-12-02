@@ -1085,9 +1085,17 @@ impl Cli {
     /// `bpf` hook's roles take this one value (lot 344, #554's KVM suites).
     pub(crate) fn own_exes(&self) -> northnarrow_agent::anti_tamper::OwnExes {
         use northnarrow_agent::anti_tamper::{ExeIdentity, OwnExes};
+        let agent = ExeIdentity::of_process(std::process::id());
+        let wd_path = self.resolved_watchdog_exe();
+        let watchdog = ExeIdentity::of_file(&wd_path);
+        // lot 2.4d: and each one's inode generation (a reused number is
+        // another file)
         OwnExes {
-            agent: ExeIdentity::of_process(std::process::id()),
-            watchdog: ExeIdentity::of_file(&self.resolved_watchdog_exe()),
+            agent,
+            watchdog,
+            agent_generation: agent
+                .and_then(|a| a.generation_at(std::path::Path::new("/proc/self/exe"))),
+            watchdog_generation: watchdog.and_then(|w| w.generation_at(&wd_path)),
         }
     }
 }

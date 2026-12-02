@@ -1156,6 +1156,13 @@ const KNOWN: &[(&str, &str, &str)] = &[
          installer); unreadable, an invalid profile with its reason — the stricter side",
     ),
     (
+        "crates/nn-linux/src/install_manifest.rs",
+        "read_to_string(pending)",
+        "lot 2.4d: the pending manifest of an upgrade interrupted before its rewrite: absent or \
+         unreadable, no pending one — the install manifest's own verdict stands (the new \
+         binaries refused, as before): the stricter side",
+    ),
+    (
         "crates/nn-linux/src/response/block_outbound.rs",
         "read_state(dir.join(\"net\").join(table))",
         "a process's own `/proc/<pid>/net/<table>`, read as bytes: absent, a protocol the \
