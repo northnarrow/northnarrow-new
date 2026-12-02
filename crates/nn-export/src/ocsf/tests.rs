@@ -562,6 +562,50 @@ fn lines_are_ascii_with_escapes() {
     assert_eq!(serde_json::from_slice::<Value>(&l).unwrap(), v);
 }
 
+/// Lot M18 (the review of #676, F1): an R011 record whose environment the
+/// exec pump did not read says so in the signed row (`"unverified":
+/// "environment"`), and the Detection Finding carries it apart from the same
+/// record read clean, which has none.
+#[test]
+fn a_record_that_could_not_verify_its_environment_says_so_in_the_finding() {
+    let body = |extra: &str| {
+        sealed(&format!(
+            r#"{{"id":11,"ts":"2026-06-08T12:00:06.000000Z","sensor":"Exec","path":"Rule","rule_id":"R011_KernelModuleTooling","rule_name":"Kernel-module tooling exec","severity":"Low","verdict":{{"Rule":"Log"}},"confidence":1.0,"mitre":{{"tactic":["TA0003"],"technique":["T1547.006"]}},"principal":{{"pid":4243,"comm":"modprobe","uid":0,"ppid":1}},"exe":"/usr/bin/kmod","posture_at":"Calm","response":"none","detection_type":"persistence","status":"Open"{extra}}}"#
+        ))
+    };
+    let map = |raw: &str| {
+        let row = Row {
+            chain: ExportChain::Detections,
+            file: 1,
+            line: 1,
+            end: 100,
+            raw: raw.as_bytes(),
+            rotate: None,
+            verified: true,
+            prev_hash: Some("0".repeat(64)),
+            entry_hash: Some("1".repeat(64)),
+        };
+        let recs = Mapper::new().map(&ctx(), &row);
+        for r in &recs {
+            let errs = check_record(r);
+            assert!(errs.is_empty(), "{}", errs.join("\n"));
+        }
+        recs[0].clone()
+    };
+    let unread = map(&body(r#","unverified":"environment""#));
+    assert_eq!(unread["class_uid"], 2004);
+    assert_eq!(
+        unread["unmapped"]["northnarrow"]["unverified"],
+        "environment"
+    );
+    let clean = map(&body(""));
+    assert!(
+        clean["unmapped"]["northnarrow"].get("unverified").is_none(),
+        "{clean}"
+    );
+    assert_ne!(unread["raw_data"], clean["raw_data"]);
+}
+
 /// Lot 275's inbound connections in the netflow chain (`"inbound": true`:
 /// the peer that connected as `src_*`, the local listener as `dst_*`, the
 /// byte counters the local socket's): direction Inbound, OCSF's `bytes_out`

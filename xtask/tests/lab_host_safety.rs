@@ -857,11 +857,12 @@ fn a_guest_on_its_provisioning_boot_is_not_ready() {
     let integrity = "none [integrity] confidentiality";
     for (case, lockdown, answer, want) in [
         ("no answer", "", None, 1),
+        // lot M18: it answers — not "did not become reachable"
         (
             "still provisioning (no marker)",
             "",
             Some(facts(FIRST_BOOT, None, DEBIAN_FIRST_LSM, none)),
-            1,
+            6,
         ),
         (
             "no boot id",
@@ -982,6 +983,16 @@ fn wait_ssh_returns_only_after_the_provisioning_boot() {
             "bpf is not among its active LSMs (/sys/kernel/security/lsm) after 2s",
         ),
         (vec![], "guest did not become reachable within 2s"),
+        // lot M18: up, cloud-init still in apt — said so, with its words
+        (
+            vec![format!(
+                "{}cloudinit=status: running \nlastout=Ign:1 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 linux-tools-5.15.0-203\n",
+                facts(FIRST_BOOT, None, DEBIAN_FIRST_LSM, none)
+            )],
+            "guest debian12 answers ssh, but its provisioning did not finish within 2s \
+             (cloud-init: status: running ; its output's last line: Ign:1 \
+             http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 linux-tools-5.15.0-203)",
+        ),
     ] {
         answers(&dir, &seq);
         let script = guest_boot_script(&dir, "", "wait_ssh 2; echo WAIT-OK");
@@ -1022,9 +1033,12 @@ fn the_guests_boot_facts_are_its_own() {
         marker,
         "{t}"
     );
-    assert_eq!(lines.len(), if marker { 4 } else { 3 }, "{t}");
-    assert!(lines[lines.len() - 2].starts_with("lsm="), "{t}");
-    assert!(lines[lines.len() - 1].starts_with("lockdown="), "{t}");
+    assert_eq!(lines.len(), if marker { 6 } else { 5 }, "{t}");
+    assert!(lines[lines.len() - 4].starts_with("lsm="), "{t}");
+    assert!(lines[lines.len() - 3].starts_with("lockdown="), "{t}");
+    // lot M18: what cloud-init says and its output's last line
+    assert!(lines[lines.len() - 2].starts_with("cloudinit="), "{t}");
+    assert!(lines[lines.len() - 1].starts_with("lastout="), "{t}");
 }
 
 /// Every template writes its provisioning boot's id into the lab marker,
@@ -2248,5 +2262,64 @@ fn both_up_paths_run_the_provisioning_check() {
             body[..end].contains("guest_provision_check"),
             "{name} does not call guest_provision_check"
         );
+    }
+}
+
+// ── Lot M18: the Ubuntu guest's apt on a CI runner ──────────────────────
+
+/// PR #674's lab-vm: the 22.04 guest's cloud-init spent its 1200 s in apt,
+/// each fetch from archive.ubuntu.com stalling. The Ubuntu template bounds
+/// apt's connections (its last key, `apt:`), and on a CI runner whose
+/// resolver names the Azure mirror nn-lab.sh adds it under that key as the
+/// primary and security archive — only there: not outside CI, not on
+/// another distribution's template, not when the name does not resolve.
+#[test]
+fn a_ci_ubuntu_guest_installs_from_the_runners_mirror_with_bounded_apt() {
+    let tmpl = read("deploy/lab/user-data.tmpl");
+    let apt = tmpl
+        .rfind("\napt:\n")
+        .expect("the Ubuntu template's apt: key")
+        + 1;
+    let tail = &tmpl[apt..];
+    assert!(
+        tail.lines().skip(1).all(|l| l.starts_with("  ")),
+        "apt: is the template's last key (nn-lab.sh appends under it): {tail}"
+    );
+    for want in [
+        "Acquire::Retries \"5\";",
+        "Acquire::http::Timeout \"20\";",
+        "Acquire::https::Timeout \"20\";",
+    ] {
+        assert!(tail.contains(want), "{want}: {tail}");
+    }
+    let lab = read(NN_LAB);
+    let f = &lab[lab.find("ci_apt_mirror() {").expect("ci_apt_mirror")..];
+    let f = &f[..f.find("\n}\n").expect("its end") + 3];
+    let dir = case_dir("ci-apt-mirror");
+    let debian = read("deploy/lab/user-data.debian12.tmpl");
+    for (case, ci, resolves, file, added) in [
+        ("CI, Ubuntu, resolves", "1", true, &tmpl, true),
+        ("not CI", "0", true, &tmpl, false),
+        ("CI, does not resolve", "1", false, &tmpl, false),
+        ("CI, Debian", "1", true, &debian, false),
+    ] {
+        let out_file = dir.join("user-data");
+        fs::write(&out_file, file).unwrap();
+        let script = format!(
+            "{}CI_MODE={ci}\ngetent() {{ {}; }}\n{f}ci_apt_mirror {:?}\n",
+            fn_prelude(),
+            if resolves { "return 0" } else { "return 2" },
+            out_file.display().to_string()
+        );
+        let out = bash(&script, &[], &[]);
+        assert!(out.status.success(), "{case}: {}", text(&out));
+        let got = fs::read_to_string(&out_file).unwrap();
+        let mirror = "  primary:\n    - arches: [default]\n      uri: http://azure.archive.ubuntu.com/ubuntu/\n  \
+                      security:\n    - arches: [default]\n      uri: http://azure.archive.ubuntu.com/ubuntu/\n";
+        if added {
+            assert_eq!(got, format!("{file}{mirror}"), "{case}");
+        } else {
+            assert_eq!(&got, file, "{case}");
+        }
     }
 }

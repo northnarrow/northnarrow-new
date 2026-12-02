@@ -626,6 +626,14 @@ mod tests {
     /// keeps a writer out until it is let go.
     #[test]
     fn the_host_probe_reads_a_writer_s_lock_and_holds_a_free_file() {
+        // Lot M18: in a test process of its own (lot M16's helper). An open
+        // file description lock lives as long as ANY descriptor of the
+        // description: a child another test forks while the read lock below
+        // is held keeps a copy until its exec, and the writer is still kept
+        // out after `drop(fd)` (463 of 3000 parallel runs).
+        if !crate::fuse_testing::alone() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let lock = dir.path().join("lock");
         std::fs::write(&lock, b"").unwrap();
@@ -650,5 +658,53 @@ mod tests {
         // a missing file: absent
         let gone = dir.path().join("none");
         assert_eq!(HostLocks.probe(gone.to_str().unwrap()).0, LockState::Absent);
+    }
+
+    /// Lot M18 (the cause of the test above's flake, shown on purpose): the
+    /// agent's read lock is an open file description lock, so it ends when
+    /// the LAST descriptor of the description is closed — a child forked
+    /// while it is held keeps it past the holder's `drop`, until the child
+    /// execs or exits. Any test forking in the same process is such a child.
+    #[test]
+    fn a_forked_child_keeps_the_read_lock_past_the_holder_s_drop() {
+        if !crate::fuse_testing::alone() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("lock");
+        std::fs::write(&lock, b"").unwrap();
+        let (state, fd) = HostLocks.probe(lock.to_str().unwrap());
+        assert_eq!(state, LockState::Held);
+        let fd = fd.expect("the descriptor that holds it");
+        // SAFETY: fork; the child only calls async-signal-safe functions
+        // (bounded by alarm, then pause until killed).
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork");
+        if pid == 0 {
+            // SAFETY: as above.
+            unsafe {
+                libc::alarm(30);
+                libc::pause();
+                libc::_exit(0);
+            }
+        }
+        drop(fd);
+        let w = std::fs::OpenOptions::new().write(true).open(&lock).unwrap();
+        let mut fl = whole_file(libc::F_WRLCK);
+        // SAFETY: a valid descriptor and flock.
+        let rc = unsafe { libc::fcntl(w.as_raw_fd(), libc::F_OFD_SETLK, &mut fl) };
+        let kept = rc == -1;
+        // SAFETY: our own child, killed and reaped.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+        assert!(
+            kept,
+            "the forked child's copy keeps the lock after the holder's drop"
+        );
+        // SAFETY: as above.
+        let rc = unsafe { libc::fcntl(w.as_raw_fd(), libc::F_OFD_SETLK, &mut fl) };
+        assert_eq!(rc, 0, "the child gone: the writer takes it");
     }
 }

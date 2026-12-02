@@ -54,6 +54,7 @@ use std::time::{Duration, Instant};
 
 mod common;
 use common::agent_state::{AgentState, InstalledAgent, Launch};
+use common::child_wait::{BoundedChild as _, BoundedCommand as _};
 use common::{EniIptablesGuard, InstalledBin, install_to_priv_bin};
 
 const SOCKET_POLL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -199,7 +200,7 @@ impl NetFixture {
             .arg(&tmp_pub)
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
-            .status()
+            .status_bounded()
             .expect("spawn nn-admin init");
         assert!(init_status.success(), "nn-admin init failed");
         let tmp_body = std::fs::read_to_string(&tmp_pub).expect("read tmp pubkey");
@@ -337,7 +338,7 @@ impl NetFixture {
             .arg("--socket")
             .arg(&self.admin_socket)
             .stderr(Stdio::inherit())
-            .output()
+            .output_bounded()
             .expect("spawn nn-admin net");
         assert!(
             out.status.success(),
@@ -519,7 +520,7 @@ s.close()
         .arg(&helper)
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
-        .status()
+        .status_bounded()
         .expect("spawn python3 helper for net flow test #1");
     assert!(
         status.success(),
@@ -792,7 +793,7 @@ s.close()
         .arg(&helper)
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
-        .status()
+        .status_bounded()
         .expect("spawn python3 helper for net flow test #3");
     assert!(
         status.success(),
@@ -871,7 +872,7 @@ s.close()
         .arg(&helper)
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
-        .status()
+        .status_bounded()
         .expect("spawn python3 helper for the IPv6 UDP flow test");
     assert!(
         status.success(),
@@ -956,7 +957,7 @@ u.close()
         .arg(&helper)
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
-        .status()
+        .status_bounded()
         .expect("spawn python3 helper for the UDP burst test");
     assert!(
         status.success(),
@@ -1044,7 +1045,7 @@ r.close()
         .arg(&helper)
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
-        .status()
+        .status_bounded()
         .expect("spawn python3 helper for the named-send test");
     assert!(
         status.success(),
@@ -1111,7 +1112,7 @@ except Exception:
     let out = Command::new("python3")
         .arg("-c")
         .arg(resolved)
-        .output()
+        .output_bounded()
         .expect("spawn the resolved client");
     let _ = server_thread.join();
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -1131,7 +1132,7 @@ except Exception:
     let out = Command::new("python3")
         .arg("-c")
         .arg(literal)
-        .output()
+        .output_bounded()
         .expect("spawn the literal client");
     let literal_pid: u64 = String::from_utf8_lossy(&out.stdout)
         .trim()
@@ -1191,7 +1192,7 @@ s.close()
     let status = Command::new("python3")
         .arg("-c")
         .arg(&helper)
-        .status()
+        .status_bounded()
         .expect("spawn the inbound client");
     assert!(status.success(), "client: {status:?}");
     let _ = accept_thread.join();
@@ -1256,7 +1257,7 @@ s.close()
     let status = Command::new("python3")
         .arg("-c")
         .arg(&helper)
-        .status()
+        .status_bounded()
         .expect("spawn the TLS client");
     assert!(status.success(), "client: {status:?}");
     let _ = accept_thread.join();
@@ -1362,7 +1363,7 @@ if dst:
         let mut stdin = self.child.stdin.take().expect("its stdin");
         writeln!(stdin, "{UNNAMED_ADDR}").expect("release the client");
         drop(stdin);
-        let status = self.child.wait().expect("the client's exit");
+        let status = self.child.wait_bounded().expect("the client's exit");
         assert!(status.success(), "the resolving client: {status}");
     }
 }
@@ -1416,7 +1417,7 @@ except Exception:
     let out = Command::new("python3")
         .arg("-c")
         .arg(literal)
-        .output()
+        .output_bounded()
         .expect("spawn the literal client");
     let literal_pid: u64 = String::from_utf8_lossy(&out.stdout)
         .trim()
@@ -1523,7 +1524,7 @@ except Exception:
     let out = Command::new("python3")
         .arg("-c")
         .arg(literal)
-        .output()
+        .output_bounded()
         .expect("spawn the literal client");
     let literal_pid: u64 = String::from_utf8_lossy(&out.stdout)
         .trim()

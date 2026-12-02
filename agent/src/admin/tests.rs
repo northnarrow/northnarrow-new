@@ -2273,6 +2273,7 @@ fn the_signed_status_carries_the_profile_and_today_s_records() {
         since: "2026-11-13T00:00:00Z".to_string(),
         by_severity: vec![("High".to_string(), 1)],
         would_have: vec![("KillProcessTree".to_string(), 1)],
+        unverified: vec![("environment".to_string(), 1)],
     };
     let handles = AdminHandles {
         profile: Some("alpha (install manifest)".to_string()),

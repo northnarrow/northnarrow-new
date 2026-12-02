@@ -71,6 +71,7 @@ use nn_linux::cgroup_join::{Mark, pinned_lost, pinned_mark};
 
 mod common;
 use common::agent_state::{AgentState, InstalledAgent, Launch};
+use common::child_wait::{BoundedChild as _, BoundedCommand as _};
 use common::{InstalledBin, install_to_priv_bin};
 
 const SOCKET_POLL_TIMEOUT: Duration = Duration::from_secs(20);
@@ -139,7 +140,7 @@ impl Fixture {
             .arg(&tmp_pub)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
+            .status_bounded()
             .expect("spawn nn-admin init");
         assert!(init.success(), "nn-admin init failed");
         let body = std::fs::read_to_string(&tmp_pub).expect("read tmp pubkey");
@@ -396,7 +397,7 @@ fn a_move_is_marked_and_passed_on_to_every_fork() {
             "child {k} of a marked process"
         );
     }
-    let _ = p.wait();
+    let _ = p.wait_bounded();
     for pid in &pids {
         assert!(wait_gone(*pid), "{pid}'s mark outlived it");
     }
@@ -451,7 +452,7 @@ fn a_threaded_move_of_the_leader_is_marked() {
         }),
         "the leader moved by its own second thread"
     );
-    let _ = p.wait();
+    let _ = p.wait_bounded();
     assert!(wait_gone(me));
 }
 
@@ -491,7 +492,7 @@ fn a_clone_into_cgroup_start_is_marked() {
         "the child started in another cgroup"
     );
     assert_eq!(mark(me), None, "its forker moved nowhere");
-    let _ = p.wait();
+    let _ = p.wait_bounded();
     assert!(wait_gone(kid));
 }
 
@@ -520,16 +521,58 @@ fn the_mark_goes_with_the_last_thread_not_the_leader() {
         mark(me).is_some(),
         "its leader exited, a thread lives: the mark stays"
     );
-    let _ = p.wait();
+    let _ = p.wait_bounded();
     assert!(wait_gone(me), "the last thread exited: the mark goes");
+}
+
+/// Lot M18: the Python of a fork at a chosen pid — `clone3(2)` with
+/// `set_tid` (Linux 5.5; root), which creates the child at exactly that pid
+/// or fails (`EEXIST` while another process holds it). The scripts below
+/// used to steer `fork` with `ns_last_pid` (50 tries), and every other fork
+/// on the host between the write and the fork took the pid: under load the
+/// 50 tries were lost (PR #666's ubuntu2404 run). A pid freed by a reap is
+/// behind the allocator's cursor: no other fork takes it before the pid
+/// space wraps. `fork_at(want)` returns the child's pid in the parent, 0 in
+/// the child, `-errno` when the kernel refused, and says on stderr who
+/// holds the pid. `PyDLL`: the call keeps the interpreter's lock, so the
+/// child, which skips Python's fork hooks, resumes holding it.
+macro_rules! fork_at_py {
+    () => {
+        r#"
+import ctypes, os, struct, sys
+def fork_at(want):
+    libc = ctypes.PyDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    tid = (ctypes.c_int * 1)(want)
+    # struct clone_args, CLONE_ARGS_SIZE_VER1: flags, pidfd, child_tid,
+    # parent_tid, exit_signal (SIGCHLD), stack, stack_size, tls, set_tid,
+    # set_tid_size
+    args = ctypes.create_string_buffer(
+        struct.pack("=10Q", 0, 0, 0, 0, 17, 0, 0, 0, ctypes.addressof(tid), 1), 80)
+    n = libc.syscall(ctypes.c_long(435), args, ctypes.c_size_t(80))
+    if n < 0:
+        e = ctypes.get_errno()
+        try:
+            with open(f"/proc/{want}/comm") as f:
+                who = f.read().strip()
+        except OSError:
+            who = "no process"
+        print(f"fork_at({want}): clone3 set_tid refused: errno {e}; the pid: {who}",
+              file=sys.stderr, flush=True)
+        return -e
+    return n
+"#
+    };
 }
 
 /// Forks a child that exits at once, waits for it to be a zombie, writes
 /// its pid into argv[1]'s `cgroup.procs` (the move of a group already
 /// dead), prints it; on a line from stdin reaps it, forks again at that pid
-/// (`ns_last_pid`; a few tries: other forks may take it), prints the new
-/// child's pid (0 when the pid was not had), waits for it.
-const DEAD_GROUP: &str = r#"
+/// (`fork_at`, lot M18), prints the new child's pid (0 when the pid was not
+/// had), waits for it.
+const DEAD_GROUP: &str = concat!(
+    fork_at_py!(),
+    r#"
 import os, sys, time
 z = os.fork()
 if z == 0:
@@ -544,23 +587,16 @@ with open(sys.argv[1] + "/cgroup.procs", "w") as f:
 print(z, flush=True)
 sys.stdin.readline()
 os.waitpid(z, 0)
-got = 0
-for _ in range(50):
-    with open("/proc/sys/kernel/ns_last_pid", "w") as f:
-        f.write(str(z - 1))
-    n = os.fork()
-    if n == 0:
-        time.sleep(2)
-        os._exit(0)
-    if n == z:
-        got = n
-        break
-    os.kill(n, 9)
-    os.waitpid(n, 0)
+n = fork_at(z)
+if n == 0:
+    time.sleep(2)
+    os._exit(0)
+got = max(n, 0)
 print(got, flush=True)
 if got:
     os.waitpid(got, 0)
-"#;
+"#
+);
 
 #[test]
 #[ignore = "requires root + bpf LSM; lab: nn-lab.sh test-ignored"]
@@ -588,7 +624,7 @@ fn a_dead_group_s_mark_is_not_the_next_owner_s() {
         .expect("go");
     let n = read_pids(&mut p)[0];
     let next = if n == 0 { None } else { Some(mark(n)) };
-    let _ = p.wait();
+    let _ = p.wait_bounded();
     assert_eq!(
         planted,
         Some(Mark {
@@ -597,7 +633,10 @@ fn a_dead_group_s_mark_is_not_the_next_owner_s() {
         }),
         "the move of a dead group marks its tgid (the case this test is about)"
     );
-    assert_eq!(n, z, "the pid's next process (ns_last_pid, 50 tries)");
+    assert_eq!(
+        n, z,
+        "the pid's next process (clone3 set_tid; its stderr says why not)"
+    );
     assert_eq!(
         next,
         Some(None),
@@ -644,28 +683,23 @@ for k in kids:
     os.waitpid(k, 0)
 "#;
 
-/// Forks at pid argv[1] (`ns_last_pid`, a few tries), prints the child's
-/// pid (0 when the pid was not had), waits for it.
-const REUSE_PID: &str = r#"
+/// Forks at pid argv[1] (`fork_at`, lot M18), prints the child's pid (0
+/// when the pid was not had), waits for it.
+const REUSE_PID: &str = concat!(
+    fork_at_py!(),
+    r#"
 import os, sys, time
 want = int(sys.argv[1])
-got = 0
-for _ in range(50):
-    with open("/proc/sys/kernel/ns_last_pid", "w") as f:
-        f.write(str(want - 1))
-    n = os.fork()
-    if n == 0:
-        time.sleep(2)
-        os._exit(0)
-    if n == want:
-        got = n
-        break
-    os.kill(n, 9)
-    os.waitpid(n, 0)
+n = fork_at(want)
+if n == 0:
+    time.sleep(2)
+    os._exit(0)
+got = max(n, 0)
 print(got, flush=True)
 if got:
     os.waitpid(got, 0)
-"#;
+"#
+);
 
 #[test]
 #[ignore = "requires root + bpf LSM; lab: nn-lab.sh test-ignored"]
@@ -701,15 +735,19 @@ fn a_full_map_makes_that_tree_not_known_and_no_one_else() {
     let (me, kids, x, y) = (pids[0], &pids[1..81], pids[81], pids[82]);
     // a unit systemd starts while the map is full: neither
     let unit = "nn-test-join-full.service";
-    let _ = Command::new("systemctl").args(["stop", unit]).status();
+    let _ = Command::new("systemctl")
+        .args(["stop", unit])
+        .status_bounded();
     let st = Command::new("systemd-run")
         .args(["--quiet", "--unit", unit, "-p", "Type=exec", "sleep", "60"])
-        .status()
+        .status_bounded()
         .expect("systemd-run");
     assert!(st.success());
     let svc = main_pid(unit);
     let svc_state = (mark(svc), lost(svc));
-    let _ = Command::new("systemctl").args(["stop", unit]).status();
+    let _ = Command::new("systemctl")
+        .args(["stop", unit])
+        .status_bounded();
     let me_state = (mark(me), lost(me));
     let kid_states: Vec<(u32, Option<Mark>, bool)> =
         kids.iter().map(|k| (*k, mark(*k), lost(*k))).collect();
@@ -731,8 +769,8 @@ fn a_full_map_makes_that_tree_not_known_and_no_one_else() {
     let mut r = spawn_py(REUSE_PID, &[&x.to_string()]);
     let again = read_pids(&mut r)[0];
     let again_state = (again != 0).then(|| (mark(again), lost(again)));
-    let _ = r.wait();
-    let _ = p.wait();
+    let _ = r.wait_bounded();
+    let _ = p.wait_bounded();
 
     assert!(
         me_state.0.is_some() || me_state.1,
@@ -762,7 +800,10 @@ fn a_full_map_makes_that_tree_not_known_and_no_one_else() {
         (None, false),
         "a unit systemd started keeps its standing"
     );
-    assert_eq!(again, x, "the pid's next process (ns_last_pid, 50 tries)");
+    assert_eq!(
+        again, x,
+        "the pid's next process (clone3 set_tid; its stderr says why not)"
+    );
     assert_eq!(
         again_state,
         Some((None, false)),
@@ -815,7 +856,7 @@ fn a_planted_tracker_directory_is_never_adopted() {
     );
     let out = Command::new("python3")
         .args(["-I", "-c", PLANT_LRU, &planted])
-        .output()
+        .output_bounded()
         .expect("python3");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
@@ -974,7 +1015,7 @@ impl ExemptSleep {
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let out = Command::new("sha256sum")
             .arg(&exe)
-            .output()
+            .output_bounded()
             .expect("sha256sum");
         let text = String::from_utf8_lossy(&out.stdout);
         let sha256 = text
@@ -1023,7 +1064,7 @@ impl ExemptSleep {
         };
         if exe != self.exe {
             let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.wait_bounded();
         }
         assert_eq!(
             exe, self.exe,
@@ -1057,7 +1098,7 @@ fn run_py(code: &str, args: &[&str]) -> String {
         .arg("-c")
         .arg(code)
         .args(args)
-        .output()
+        .output_bounded()
         .expect("python3");
     let o = String::from_utf8_lossy(&out.stdout).trim().to_string();
     assert!(
@@ -1141,7 +1182,7 @@ fn a_ptrace_attach_to_an_exempt_process_revokes_it_and_is_signed() {
     }
     let signed = revoked_line(&fx, tpid);
     let _ = target.kill();
-    let _ = target.wait();
+    let _ = target.wait_bounded();
     assert_eq!(m.how, ::common::cgroup_join::HOW_INJECTED, "{m:?}");
     assert_eq!(m.by, injector, "by the injector");
     assert!(signed, "no signed revocation:\n{}", tail(&fx.log_text()));
@@ -1162,7 +1203,7 @@ fn a_read_only_proc_mem_open_does_not_revoke() {
     let after = mark(tpid);
     let signed = revoked_line(&fx, tpid);
     let _ = target.kill();
-    let _ = target.wait();
+    let _ = target.wait_bounded();
     assert_eq!(
         read.split_whitespace().nth(2),
         Some("14"),
@@ -1193,7 +1234,7 @@ fn a_proc_mem_write_handle_revokes() {
     let opener: u32 = out.split_whitespace().nth(1).unwrap().parse().unwrap();
     let m = wait_mark(tpid);
     let _ = target.kill();
-    let _ = target.wait();
+    let _ = target.wait_bounded();
     let m = m.expect("a write handle on its memory taints the target");
     assert_eq!((m.how, m.by), (::common::cgroup_join::HOW_INJECTED, opener));
 }
@@ -1220,7 +1261,7 @@ fn process_vm_writev_revokes() {
     }
     let signed = revoked_line(&fx, tpid);
     let _ = target.kill();
-    let _ = target.wait();
+    let _ = target.wait_bounded();
     let m = m.expect("process_vm_writev taints the target");
     assert_eq!(
         (m.how, m.by),
@@ -1264,7 +1305,7 @@ fn the_child_of_a_tainted_process_is_not_exempt() {
     let (child_lost, parent_lost) = (lost(child), lost(ppid));
     let epoch = nn_linux::cgroup_join::pinned_epoch(root());
     let _ = parent.kill();
-    let _ = parent.wait();
+    let _ = parent.wait_bounded();
     let pm = pm.expect("the parent tainted");
     assert_ne!(pm.how & ::common::cgroup_join::HOW_INJECTED, 0, "{pm:?}");
     let cm = cm.unwrap_or_else(|| {
@@ -1297,7 +1338,7 @@ fn the_agent_s_own_ptrace_does_not_revoke() {
     std::thread::sleep(Duration::from_millis(500));
     let m = mark(target.id());
     let _ = target.kill();
-    let _ = target.wait();
+    let _ = target.wait_bounded();
     assert!(
         opened,
         "the agent did not open it:\n{}",
@@ -1389,7 +1430,9 @@ fn a_reset_makes_what_started_before_it_not_known() {
     let unit = "nn-test-join-reset.service";
     let pidfile = "/run/nn-test-join-reset.child";
     let _ = std::fs::remove_file(pidfile);
-    let _ = Command::new("systemctl").args(["stop", unit]).status();
+    let _ = Command::new("systemctl")
+        .args(["stop", unit])
+        .status_bounded();
     let st = Command::new("systemd-run")
         .args([
             "--quiet",
@@ -1402,7 +1445,7 @@ fn a_reset_makes_what_started_before_it_not_known() {
             "-c",
             &format!("sleep 30 & echo $! > {pidfile}; exec sleep 30"),
         ])
-        .status()
+        .status_bounded()
         .expect("systemd-run");
     assert!(st.success());
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1419,10 +1462,12 @@ fn a_reset_makes_what_started_before_it_not_known() {
     let svc = main_pid(unit);
     let svc_state = (mark(svc), lost(svc));
     let svc_child_state = (mark(svc_child), lost(svc_child));
-    let _ = Command::new("systemctl").args(["stop", unit]).status();
+    let _ = Command::new("systemctl")
+        .args(["stop", unit])
+        .status_bounded();
     let _ = std::fs::remove_file(pidfile);
     let _ = before.kill();
-    let _ = before.wait();
+    let _ = before.wait_bounded();
     drop(fx);
     // the next tests' agents: new maps again, with no epoch (a debug
     // build's capacity remake), so that this harness's own children are
@@ -1459,7 +1504,7 @@ fn a_reset_makes_what_started_before_it_not_known() {
 fn main_pid(unit: &str) -> u32 {
     let out = Command::new("systemctl")
         .args(["show", "-p", "MainPID", "--value", unit])
-        .output()
+        .output_bounded()
         .expect("systemctl show");
     String::from_utf8_lossy(&out.stdout)
         .trim()
@@ -1477,10 +1522,12 @@ fn systemd_s_own_placement_marks_nothing() {
     // unit failed once on the lab's 24.04, "Job … failed", with nothing
     // about the tracker).
     for round in 0..10 {
-        let _ = Command::new("systemctl").args(["stop", unit]).status();
+        let _ = Command::new("systemctl")
+            .args(["stop", unit])
+            .status_bounded();
         let _ = Command::new("systemctl")
             .args(["reset-failed", unit])
-            .status();
+            .status_bounded();
         let out = Command::new("systemd-run")
             .args([
                 "--quiet",
@@ -1492,7 +1539,7 @@ fn systemd_s_own_placement_marks_nothing() {
                 "sleep",
                 "300",
             ])
-            .output()
+            .output_bounded()
             .expect("systemd-run");
         assert!(
             out.status.success(),
@@ -1507,7 +1554,9 @@ fn systemd_s_own_placement_marks_nothing() {
             "round {round}: systemd started {pid} in its unit"
         );
     }
-    let _ = Command::new("systemctl").args(["stop", unit]).status();
+    let _ = Command::new("systemctl")
+        .args(["stop", unit])
+        .status_bounded();
     // a scope's process: systemd attaches it on the caller's request
     let mut p = Command::new("systemd-run")
         .args([
@@ -1524,5 +1573,5 @@ fn systemd_s_own_placement_marks_nothing() {
         .expect("systemd-run --scope");
     let pid = read_pids(&mut p)[0];
     assert_eq!(mark(pid), None, "a scope's process systemd placed");
-    let _ = p.wait();
+    let _ = p.wait_bounded();
 }

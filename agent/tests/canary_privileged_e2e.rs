@@ -63,6 +63,7 @@ use std::time::{Duration, Instant};
 
 mod common;
 use common::agent_state::{AgentState, InstalledAgent, Launch};
+use common::child_wait::{BoundedChild as _, BoundedCommand as _};
 use common::{EniIptablesGuard, InstalledBin, install_to_priv_bin};
 
 const SOCKET_POLL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -123,7 +124,7 @@ fn label_as_a_system_binary(path: &Path) {
     let ok = Command::new("chcon")
         .args(["-t", "bin_t"])
         .arg(path)
-        .status()
+        .status_bounded()
         .is_ok_and(|s| s.success());
     assert!(ok, "chcon -t bin_t {}", path.display());
 }
@@ -282,7 +283,7 @@ impl CanaryFixture {
             .arg(&tmp_pub)
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
-            .status()
+            .status_bounded()
             .expect("spawn nn-admin init");
         assert!(init_status.success(), "nn-admin init failed");
         // Extract the 64-hex pubkey from the nn-admin init output
@@ -450,7 +451,7 @@ impl CanaryFixture {
             .arg("--path")
             .arg(decoy_path)
             .stderr(Stdio::inherit())
-            .output()
+            .output_bounded()
             .expect("spawn nn-admin canary deploy file");
         assert!(
             out.status.success(),
@@ -481,7 +482,7 @@ impl CanaryFixture {
             .arg("--cred-family")
             .arg(family)
             .stderr(Stdio::inherit())
-            .output()
+            .output_bounded()
             .expect("spawn nn-admin canary deploy credential");
         assert!(
             out.status.success(),
@@ -538,7 +539,7 @@ impl CanaryFixture {
             .arg("--fake-arg0")
             .arg(fake_arg0)
             .stderr(Stdio::inherit())
-            .output()
+            .output_bounded()
             .expect("spawn nn-admin canary deploy process");
         assert!(
             out.status.success(),
@@ -569,7 +570,7 @@ impl CanaryFixture {
             .arg("--bind-port")
             .arg(bind_port.to_string())
             .stderr(Stdio::inherit())
-            .output()
+            .output_bounded()
             .expect("spawn nn-admin canary deploy network");
         assert!(
             out.status.success(),
@@ -598,7 +599,7 @@ impl CanaryFixture {
             .arg(&self.admin_socket)
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
-            .status()
+            .status_bounded()
             .expect("spawn nn-admin canary refresh");
         assert!(
             status.success(),
@@ -739,7 +740,7 @@ fn file_canary_open_triggers_canary_tripped_event_and_combat() {
     let status = Command::new("cat")
         .arg(&decoy)
         .stdout(Stdio::null())
-        .status()
+        .status_bounded()
         .expect("spawn cat for canary trip");
     assert_reader_outcome_by_design(status, "cat subprocess");
 
@@ -807,7 +808,7 @@ fn a_reader_daemon_older_than_the_agent_stays_spared_after_2100_execs() {
     assert!(
         Command::new("mkfifo")
             .arg(&go)
-            .status()
+            .status_bounded()
             .expect("mkfifo")
             .success()
     );
@@ -843,7 +844,7 @@ fn a_reader_daemon_older_than_the_agent_stays_spared_after_2100_execs() {
     let fx = CanaryFixture::setup(&[]);
     // 2,100 execs of other processes
     for _ in 0..2_100 {
-        let _ = Command::new("/bin/true").status();
+        let _ = Command::new("/bin/true").status_bounded();
     }
     let canary_id = fx.deploy_file_canary("honeypot-backup", &decoy);
     assert_eq!(canary_id.len(), 32);
@@ -883,7 +884,7 @@ fn a_reader_daemon_older_than_the_agent_stays_spared_after_2100_execs() {
         "the daemon still runs"
     );
     let _ = daemon.kill();
-    let _ = daemon.wait();
+    let _ = daemon.wait_bounded();
 }
 
 /// Third review of #475 (X1): an anti-malware daemon started after the
@@ -908,7 +909,7 @@ fn a_type_forking_reader_daemon_started_after_the_agent_stays_spared() {
     assert!(
         Command::new("mkfifo")
             .arg(&go)
-            .status()
+            .status_bounded()
             .expect("mkfifo")
             .success()
     );
@@ -925,7 +926,7 @@ fn a_type_forking_reader_daemon_started_after_the_agent_stays_spared() {
                 .args(["stop", &self.1])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status();
+                .status_bounded();
             let _ = std::fs::remove_dir_all(&self.0);
             let _ = std::fs::remove_file(&self.2);
         }
@@ -952,7 +953,7 @@ fn a_type_forking_reader_daemon_started_after_the_agent_stays_spared() {
         ))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
+        .status_bounded()
         .expect("systemd-run");
     assert!(started.success(), "the Type=forking unit started");
     let pid: u32 = std::fs::read_to_string(&pid_file)
@@ -1022,7 +1023,7 @@ fn file_canary_deployed_at_runtime_survives_an_agent_restart() {
         Command::new("cat")
             .arg(&decoy)
             .stdout(Stdio::null())
-            .status()
+            .status_bounded()
             .expect("spawn cat for canary trip")
     };
     assert_reader_outcome_by_design(cat(), "first cat of the decoy");
@@ -1084,16 +1085,35 @@ fn a_trip_the_agent_stopped_before_recording_is_kept_across_the_restart() {
         Command::new("cat")
             .arg(&decoy)
             .stdout(Stdio::null())
-            .status()
+            .spawn()
             .expect("spawn cat for canary trip")
     };
-    assert_reader_outcome_by_design(cat(), "first cat of the decoy");
+    // Lot M18: the first reader is waited for only after the restart. Its
+    // response (`KillProcessTree`) runs beside the trip's recording: the
+    // agent stopped after the response moved the reader into its kill
+    // cgroup and froze it, before the kill, leaves the reader frozen until
+    // the next start finishes the kill (`reap_stale_kill_cgroups`). Waiting
+    // for it here hung lab-vm's Ubuntu 22.04 job for 3 h.
+    let mut first = cat();
     let rows = fx.wait_access(1);
     assert_eq!(rows[0]["canary_id"].as_str(), Some(canary_id.as_str()));
     assert_eq!(rows[0]["first_trip"].as_bool(), Some(true), "{rows:?}");
     let status = fx.wait_agent_exit(ACCESS_LOG_POLL_TIMEOUT);
     assert!(!status.success(), "the agent aborted: {status}");
     assert!(!trigger.exists(), "the agent took the trigger");
+    // Lot M18: whether the stop left the first reader running (frozen in
+    // the kill cgroup when the response had moved it there), said for the
+    // lab's count; the next start ends it either way.
+    if first
+        .try_wait()
+        .expect("try_wait on the first reader")
+        .is_none()
+    {
+        eprintln!(
+            "lot M18: the first reader still runs at the agent's stop: {}",
+            common::child_wait::describe(first.id())
+        );
+    }
     let trips = |fx: &CanaryFixture| -> Vec<serde_json::Value> {
         fx.registry_rows(&canary_id)
             .into_iter()
@@ -1114,6 +1134,12 @@ fn a_trip_the_agent_stopped_before_recording_is_kept_across_the_restart() {
 
     fx.stop();
     fx.start();
+    // Killed by the response, exited first, or frozen by the stopped agent
+    // and killed by this start: ended either way.
+    let ended = first
+        .wait_within(ACCESS_LOG_POLL_TIMEOUT)
+        .expect("the first reader ended once the agent started again");
+    assert_reader_outcome_by_design(ended, "first cat of the decoy");
     let recorded = trips(&fx);
     assert_eq!(
         recorded.len(),
@@ -1142,7 +1168,12 @@ fn a_trip_the_agent_stopped_before_recording_is_kept_across_the_restart() {
     assert_eq!(audit[0]["extra"]["first_trip_rows"].as_u64(), Some(1));
 
     std::thread::sleep(Duration::from_millis(500));
-    assert!(cat().success());
+    assert!(
+        cat()
+            .wait_within(ACCESS_LOG_POLL_TIMEOUT)
+            .expect("the second reader")
+            .success()
+    );
     let rows = fx.wait_access(2);
     assert_eq!(rows[1]["canary_id"].as_str(), Some(canary_id.as_str()));
     assert_eq!(
@@ -1177,7 +1208,10 @@ fn a_decoy_changed_while_the_agent_is_down_is_reported() {
 
     fx.stop();
     // Read and changed by other processes, with the agent down.
-    let out = Command::new("cat").arg(&decoy).output().expect("spawn cat");
+    let out = Command::new("cat")
+        .arg(&decoy)
+        .output_bounded()
+        .expect("spawn cat");
     let body = String::from_utf8_lossy(&out.stdout).to_lowercase();
     assert!(body.contains("aws_access_key_id"), "{body}");
     for m in ["northnarrow", "canary", "do not use", "decoy", "nn-l-"] {
@@ -1188,7 +1222,7 @@ fn a_decoy_changed_while_the_agent_is_down_is_reported() {
         .arg("printf '[default]\\n' > \"$1\"")
         .arg("sh")
         .arg(&decoy)
-        .status()
+        .status_bounded()
         .expect("spawn sh");
     assert!(status.success());
     fx.start();
@@ -1263,7 +1297,10 @@ fn credential_decoys_are_new_at_each_deploy_and_refresh() {
     assert_eq!(refreshed["decoy_state"].as_str(), Some("intact"));
 
     fx.stop();
-    let out = Command::new("cat").arg(&decoy).output().expect("spawn cat");
+    let out = Command::new("cat")
+        .arg(&decoy)
+        .output_bounded()
+        .expect("spawn cat");
     assert_eq!(
         Some(hex::encode(Sha256::digest(&out.stdout)).as_str()),
         refreshed["contents_sha256"].as_str(),
@@ -1332,7 +1369,7 @@ fn process_canary_exec_triggers_canary_tripped_event_and_combat() {
     let probe = Command::new(&decoy)
         .arg("0")
         .stdout(Stdio::null())
-        .status()
+        .status_bounded()
         .expect("spawn the decoy's probe");
     assert!(
         probe.success(),
@@ -1438,7 +1475,7 @@ fn refresh_rearms_canary_for_repeat_trips() {
     let _ = Command::new("cat")
         .arg(&decoy)
         .stdout(Stdio::null())
-        .status()
+        .status_bounded()
         .expect("spawn cat (trip #1)");
     let rows = fx.wait_access(1);
     assert_eq!(
@@ -1456,7 +1493,7 @@ fn refresh_rearms_canary_for_repeat_trips() {
     let _ = Command::new("cat")
         .arg(&decoy)
         .stdout(Stdio::null())
-        .status()
+        .status_bounded()
         .expect("spawn cat (trip #2)");
     let rows = fx.wait_access(2);
     // Row 2 must also be first_trip=true because refresh
@@ -1506,7 +1543,7 @@ fn wait_exit(child: &mut Child, timeout: Duration) -> Option<std::process::ExitS
         std::thread::sleep(POLL_INTERVAL);
     }
     let _ = child.kill();
-    let _ = child.wait();
+    let _ = child.wait_bounded();
     None
 }
 

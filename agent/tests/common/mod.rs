@@ -16,6 +16,11 @@ use std::time::{Duration, Instant};
 /// way to start it ([`agent_state::InstalledAgent::command`]).
 pub mod agent_state;
 
+/// Lot M18: every wait of a privileged test on a child process, bounded
+/// (`xtask/tests/bounded_test_waits.rs`).
+pub mod child_wait;
+use child_wait::{BoundedChild as _, BoundedCommand as _};
+
 // ── Tappa 10 hotfix — EniIptablesGuard ────────────────────────────────
 //
 // Privileged tests that drive the agent into the COMBAT posture
@@ -176,7 +181,7 @@ fn run_quiet(bin: &str, args: &[&str]) -> bool {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
+        .status_bounded()
         .is_ok_and(|s| s.success())
 }
 
@@ -188,7 +193,7 @@ fn installed(bin: &str) -> bool {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status(),
+            .status_bounded(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound
     )
 }
@@ -205,7 +210,7 @@ pub fn chain_leftovers(bin: &str, family: &str, chain: &str) -> Result<Vec<Strin
     let out = Command::new(bin)
         .arg("-S")
         .stdin(Stdio::null())
-        .output()
+        .output_bounded()
         .map_err(|e| format!("could not run `{bin} -S`: {e}"))?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     if out.status.success() {
@@ -265,7 +270,7 @@ fn nft_leftovers(family: &str, chain: &str) -> Result<Vec<String>, String> {
     let out = Command::new("nft")
         .args(["list", "table", family, "filter"])
         .stdin(Stdio::null())
-        .output()
+        .output_bounded()
         .map_err(|e| format!("the table is unreadable by iptables and `nft` could not run: {e}"))?;
     if out.status.success() {
         return Ok(nft_table_leftovers(
@@ -303,7 +308,10 @@ pub fn process_tree(pid: u32) -> Vec<u32> {
             continue;
         }
         seen.push(p);
-        if let Ok(out) = Command::new("pgrep").args(["-P", &p.to_string()]).output() {
+        if let Ok(out) = Command::new("pgrep")
+            .args(["-P", &p.to_string()])
+            .output_bounded()
+        {
             for line in String::from_utf8_lossy(&out.stdout).lines() {
                 if let Ok(c) = line.trim().parse::<u32>() {
                     todo.push(c);
@@ -356,7 +364,7 @@ pub fn require_bpftool() {
         match Command::new("sudo")
             .args(["bpftool", "version"])
             .stdin(Stdio::null())
-            .output()
+            .output_bounded()
         {
             Ok(o) if o.status.success() => Ok(()),
             Ok(o) => Err(format!("exit {:?}: {}", o.status.code(), brief(&o))),
@@ -399,7 +407,7 @@ pub fn unprotect_pids(pids: &[u32]) -> Result<(), String> {
         .arg("test")
         .arg("-e")
         .arg(&pin)
-        .status()
+        .status_bounded()
     {
         Ok(s) if !s.success() => return Ok(()),
         Ok(_) => {}
@@ -413,7 +421,7 @@ pub fn unprotect_pids(pids: &[u32]) -> Result<(), String> {
             .arg("key")
             .args(pid_key_bytes(p))
             .stdin(Stdio::null())
-            .output();
+            .output_bounded();
         match out {
             Ok(o) if o.status.success() => {}
             Ok(o) => {
@@ -442,7 +450,7 @@ fn pid_protected(pid: u32) -> Option<bool> {
         .arg("key")
         .args(pid_key_bytes(pid))
         .stdin(Stdio::null())
-        .output()
+        .output_bounded()
         .ok()?;
     if o.status.success() {
         return Some(true);
@@ -671,7 +679,7 @@ pub fn shutdown_signed(
         .arg(s.socket)
         .args(["--grace-secs", "10"])
         .stdin(Stdio::null())
-        .output()
+        .output_bounded()
         .map_err(|e| format!("spawning nn-admin shutdown: {e}"))?;
     if !out.status.success() {
         return Err(format!(
@@ -721,7 +729,7 @@ impl Drop for InstalledBin {
             .args(["rm", "-f"])
             .arg(&self.path)
             .stdin(Stdio::null())
-            .output();
+            .output_bounded();
         let failed = match &out {
             Ok(o) if o.status.success() => None,
             Ok(o) => Some(format!("exit {:?}: {}", o.status.code(), brief(o))),
@@ -744,7 +752,7 @@ pub fn install_bin_at(src: &Path, dst: &Path) -> InstalledBin {
         .arg(src)
         .arg(dst)
         .stdin(Stdio::null())
-        .status()
+        .status_bounded()
         .expect("spawn sudo install");
     assert!(
         status.success(),
@@ -903,7 +911,7 @@ pub fn exec_barrier(
         .spawn()
         .expect("exec the barrier");
     let pid = u64::from(child.id());
-    let _ = child.wait();
+    let _ = child.wait_bounded();
     wait_jsonl_row(detections, timeout, "barrier exec record", |r| {
         r["principal"]["pid"].as_u64() == Some(pid)
             && r["exe"]
@@ -1103,7 +1111,7 @@ pub fn chain_present(chain: &str) -> Result<bool, String> {
     let out = Command::new("iptables")
         .args(["-S", chain])
         .stdin(Stdio::null())
-        .output()
+        .output_bounded()
         .map_err(|e| format!("could not run iptables: {e}"))?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     if !stderr.to_ascii_lowercase().contains("incompatible") {
@@ -1112,7 +1120,7 @@ pub fn chain_present(chain: &str) -> Result<bool, String> {
     let table = Command::new("iptables")
         .args(["-S"])
         .stdin(Stdio::null())
-        .output()
+        .output_bounded()
         .map_err(|e| format!("could not run iptables: {e}"))?;
     if !table.status.success() {
         return Err(format!(
@@ -1317,6 +1325,7 @@ pub fn strip_ansi(s: &str) -> String {
 /// programs still loaded: 1"). The lab's shell helpers do the same
 /// (`deploy/lab/lib/our-lsm.sh`), from the same list of names.
 pub mod our_bpf {
+    use super::child_wait::BoundedCommand as _;
     use std::collections::BTreeSet;
     use std::path::Path;
     use std::process::{Command, Stdio};
@@ -1410,7 +1419,7 @@ pub mod our_bpf {
             let out = Command::new("sudo")
                 .args(["bpftool", "prog", "show"])
                 .stdin(Stdio::null())
-                .output()
+                .output_bounded()
                 .map_err(|e| format!("spawn sudo bpftool prog show: {e}"))?;
             if !out.status.success() {
                 return Err(format!(

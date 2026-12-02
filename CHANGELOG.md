@@ -305,6 +305,50 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     other services no longer takes the units' share (one half at most
     against both default slices, two thirds against one).
 #### Fixed
+- Lot M18 (lane M): **flakes and lab hangs, root-caused.**
+  - A privileged test's wait on a child is bounded: the lab-vm job on
+    Ubuntu 22.04 waited 3 h on a `cat` — most likely moved into its kill
+    cgroup and frozen by the canary response, the agent stopped (on purpose,
+    by the test) before the kill, which only the next start finishes (read
+    from the code; the lab never caught the reader still running at the
+    stop). The test now waits
+    for that reader after the restart. Every `Command::status`/`output` and
+    `Child::wait`/`wait_with_output` of the privileged suites (274 calls),
+    and every `waitpid` on a child forked by hand, goes through
+    `agent/tests/common/child_wait.rs`: past the bound (5 min by default,
+    30 min at most) the child is killed and the test fails, naming the
+    child's state, kernel wait channel, cgroup and whether it is frozen.
+    An xtask rule (`bounded_test_waits.rs`) refuses an unbounded wait in
+    the files the lab's privileged steps run as root: any file gated by
+    the `test-privileged` feature (however the `cfg` is written), the agent
+    tests' helpers, and every file with an `#[ignore]` test — `waitpid`,
+    `wait4`, `waitid` without `WNOHANG`, `libc::wait`, a name of its own
+    for `Command`, `Child` or those waits, and a literal bound over 30 min
+    included. The `#[ignore]` unit tests of the source trees (nn-linux,
+    nn-core, nn-export, one agent test) still hold 74 unbounded waits:
+    counted per file in the rule, which lets that count only go down
+    (their owners convert them).
+  - `cgroup_join_privileged_e2e`'s pid-reuse tests create the process at
+    the reaped pid with `clone3(2)`'s `set_tid` instead of steering `fork`
+    with `ns_last_pid` (50 tries, lost to other forks under load).
+  - `package_lock`'s host-probe test runs in a test process of its own: a
+    child another test forked kept its open file description lock until
+    its exec. An xtask rule requires that of any unit test taking a file
+    lock or a lease; a test shows the cause.
+  - R011: a root `modprobe` by module name whose process exited before the
+    exec pump read its environment is Low, as the same exec read clean
+    (Medium since lot 340): the severity no longer depends on that race.
+    The signed record says which it was: `"unverified": "environment"` on
+    an R011 record of a module tool whose environment the exec pump did not
+    read (absent when it was read), in `nn-admin detections` and in the
+    export (the OCSF finding's `unmapped.northnarrow.unverified`), and
+    `nn-admin status` counts today's (`unverified : N environment`)
+    (`UPGRADE_NOTES_0.2.md` §18).
+  - The lab guests: the Ubuntu template bounds apt's connections (20 s, 5
+    retries) and, on a CI runner, installs from the Azure mirror; a guest
+    that answers ssh while cloud-init still provisions is reported as such,
+    with cloud-init's status and its output's last line (it read "did not
+    become reachable").
 - Lot 2.4b: **about twenty of the agent's BPF-LSM links were not pinned
   and dropped at every restart or crash.** The FIM observers and the
   file-open sensor's programs (ten), the exploit guard's three LSM

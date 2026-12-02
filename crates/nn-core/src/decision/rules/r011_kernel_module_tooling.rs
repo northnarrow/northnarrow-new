@@ -56,7 +56,7 @@
 //! | a `kmod` command other than `help`, `list`, `static-nodes`, the version | kill |
 //! | not the system's tool: its path outside `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin` or another name, its device and inode not those of the file `/usr/bin/kmod` resolves to (as the exec pump stats it), `/usr/bin/kmod` and `/bin/kmod` two different files, a filesystem of another mount namespace | kill |
 //! | `MODPROBE_OPTIONS`, `LD_PRELOAD`, `LD_AUDIT` or `LD_LIBRARY_PATH` in its environment (read, it is evidence: killed even if the process has since exited); a running process whose environment the exec pump could not read at the exec; an environment over 1 MiB; an unknown start | kill |
-//! | a process that had exited before the exec pump could read its environment (no process with its pid, its pid another's, a zombie, its memory gone), the rest of it recorded — not a leader that exited while another thread runs on: that thread's environment is read and judged, refused when not read whole or when no thread is seen while the kernel counts more than one | record, its environment not verified |
+//! | a process that had exited before the exec pump could read its environment (no process with its pid, its pid another's, a zombie, its memory gone), the rest of it recorded — not a leader that exited while another thread runs on: that thread's environment is read and judged, refused when not read whole or when no thread is seen while the kernel counts more than one | record, its environment not verified (the signed record's `unverified: environment`, lot M18) |
 //! | an argv the kernel did not read whole | kill |
 //! | in an initramfs build (lot 287: the packaged `update-initramfs`, `mkinitramfs` or `dracut`, run and still running as root, which the exec pump found from the exec's parent up at the exec), a root exec — the environment not refused — of a `#!` script of a system tree outside the tools' places (the hook `kmod`) or of the system's `modprobe` asked to load nothing (`--show-depends`, `--dry-run`, whatever else: `-S`, an argv cut after the flag) | record |
 //! | lot 347: forked by the installed `containerd` or `dockerd` (the kernel's fork record, the image's identity), root, the system's tool, a container runtime's modules by name ([`RUNTIME_MODULES`], [`RUNTIME_MODULE_FAMILIES`]) and no parameter, its environment clean, exited, or refused only for containerd's `opt` plugin's `LD_LIBRARY_PATH` | record, Low |
@@ -474,14 +474,24 @@ fn is_module_tool_image(exe: &str) -> bool {
 /// ([`Credentials::of_forker`]) — Low too: an environment changes nothing
 /// the kernel lets a process without the means to load a module do. A
 /// variable read stays a kill; a root exec, Medium.
+///
+/// Lot M18 (2.6's lab round on Ubuntu 24.04: the e2e's packaged `modprobe
+/// dummy`, its environment clean, recorded Medium once — it exited before
+/// the exec pump read it): the severity no longer depends on whether that
+/// read came in time. A root exec whose process had gone is Low, as the same
+/// exec read clean: "gone" is unverifiable, said so in the signed record
+/// (its `unverified` field, [`kmod_exec_facts::unverified`]: the review of
+/// #676) and in the reasoning ([`EXITED_NOTE`]), never a higher severity
+/// than the facts the pump did
+/// check. A variable that WAS read stays a kill; a non-root exec, High
+/// unless it cannot load a module.
 pub fn plain_root_record_severity(
     judged: &Result<(String, bool), String>,
     uid: u32,
     credentials: &Credentials,
 ) -> Severity {
     match judged {
-        Ok((_, false)) if uid == 0 => Severity::Low,
-        Ok((_, true)) if uid == 0 => Severity::Medium,
+        Ok(_) if uid == 0 => Severity::Low,
         Ok(_) if matches!(credentials, Credentials::CannotLoad(_)) => Severity::Low,
         _ => Severity::High,
     }
@@ -1350,7 +1360,7 @@ mod tests {
     /// shapes keep High: a forker thread with a uid 0, with a capability in
     /// PID 1's namespace (`CAP_SETUID` would give its fork a uid 0;
     /// `CAP_SYS_MODULE`), its namespace not read, one privileged thread
-    /// among others, a status cut, no thread read; root's exec stays Medium,
+    /// among others, a status cut, no thread read; root's exec is Low (lot M18),
     /// and every kill stays a kill.
     #[test]
     fn a_user_s_modprobe_gone_before_the_read_is_judged_by_its_forker() {
@@ -1427,12 +1437,14 @@ mod tests {
             let v = r.evaluate(&read_as(user(), gone(creds))).expect("recorded");
             assert_eq!(v.severity, Severity::High, "{why}: High");
         }
-        // root's exec gone before the read: Medium, as before
+        // root's exec gone before the read: Low since lot M18 (Medium
+        // before), said unverified
         let cannot = || Credentials::of_forker(&[thread(1000, 0, Some(false))]);
         let v = r
             .evaluate(&read_as(modprobe(&["overlay"]), gone(cannot())))
             .expect("recorded");
-        assert_eq!(v.severity, Severity::Medium);
+        assert_eq!(v.severity, Severity::Low);
+        assert!(v.reasoning.contains(EXITED_NOTE), "{}", v.reasoning);
         // the kills stay kills
         for e in [
             as_uid(modprobe(&["/tmp/rk.ko"]), 1000),
@@ -1447,13 +1459,16 @@ mod tests {
     /// Lot 340 (named, the alpha's daily false positives): the system's
     /// `modprobe` by module name, run by root, whose process exited before
     /// the exec pump could read its environment (a module already loaded, or
-    /// built in: it exits at once) is recorded Medium — on `main` High. The
+    /// built in: it exits at once) is recorded Medium — on `main` High.
+    /// Lot M18: Low, as the same exec read clean — whether the read came in
+    /// time is a race, not a fact about the exec; the record says the
+    /// environment was not verified ([`EXITED_NOTE`]). The
     /// attack variants keep High: the same exec by a user, a variable that
     /// was read (`MODPROBE_OPTIONS`, `LD_PRELOAD`: killed even once the
     /// process has gone), a file named, a copy of the tool, an option that
     /// moves the tree.
     #[test]
-    fn a_root_system_modprobe_that_exited_before_its_environment_was_read_is_medium() {
+    fn a_root_system_modprobe_that_exited_before_its_environment_was_read_is_low_said_unverified() {
         let r = rule();
         let exited = || ExecFacts {
             program: Ok(()),
@@ -1469,7 +1484,7 @@ mod tests {
             .expect("recorded");
         assert_eq!(
             (v.action.clone(), v.severity),
-            (ResponseAction::Log, Severity::Medium),
+            (ResponseAction::Log, Severity::Low),
             "{}",
             v.reasoning
         );
@@ -2482,8 +2497,8 @@ mod tests {
     /// run by root, its environment read clean, is recorded Low; the same
     /// exec whose process exited before its environment was read stays
     /// High, a non-root one and every kill stay High. Lot 340: that exited
-    /// exec is a non-root one here — a root one is Medium
-    /// ([`a_root_system_modprobe_that_exited_before_its_environment_was_read_is_medium`]).
+    /// exec is a non-root one here — a root one is Low since lot M18
+    /// ([`a_root_system_modprobe_that_exited_before_its_environment_was_read_is_low_said_unverified`]).
     #[test]
     fn a_plain_root_modprobe_is_low_and_the_suspicious_keep_high() {
         let r = rule();
@@ -2528,6 +2543,12 @@ mod tests {
             plain_root_record_severity(&Ok(("x".to_string(), true)), 1000, &Credentials::NotRead),
             Severity::High
         );
+        // lot M18: root's exec gone before the read is not above the same
+        // exec read clean (it was Medium: the pump's race decided it)
+        assert_eq!(
+            plain_root_record_severity(&Ok(("x".to_string(), true)), 0, &Credentials::NotRead),
+            plain_root_record_severity(&ok, 0, &Credentials::NotRead),
+        );
         assert_eq!(
             plain_root_record_severity(&Err("names a file".to_string()), 0, &Credentials::NotRead),
             Severity::High
@@ -2558,7 +2579,7 @@ mod tests {
                 "kmod: the version printed",
             ),
         ] {
-            // lot 340: a non-root exec (a root one is Medium)
+            // lot 340: a non-root exec (a root one is Low since lot M18)
             // (no record text in the messages: it names the exec's user)
             let v = r
                 .evaluate(&read_as(as_uid(e, 1000), exited()))

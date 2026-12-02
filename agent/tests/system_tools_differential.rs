@@ -34,6 +34,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
+// Lot M18 (the review of #676, F2): the lab's privileged step runs this
+// file's `#[ignore]` tests as root — every wait on a child bounded, by the
+// agent tests' helper (`xtask/tests/bounded_test_waits.rs`).
+#[allow(dead_code)]
+#[path = "common/child_wait.rs"]
+mod child_wait;
+use child_wait::BoundedCommand as _;
+
 use nn_model::{Event, ExeIdentity};
 use northnarrow_agent::impair::{
     BUILTIN_SECURITY_TOOLS_V1, DefenseDetector, EvaRule, SecurityTools,
@@ -66,7 +74,7 @@ fn enabled() -> bool {
 fn is_root() -> bool {
     Command::new("id")
         .arg("-u")
-        .output()
+        .output_bounded()
         .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
 }
 
@@ -223,7 +231,7 @@ fn sh(prefix: &[&str], script: &str, args: &[String]) -> Option<String> {
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null());
-    let out = c.output().ok()?;
+    let out = c.output_bounded().ok()?;
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .last()
@@ -777,7 +785,10 @@ fn systemctl_on(
             vec!["stop", unit],
             vec!["reset-failed", unit],
         ] {
-            let _ = Command::new(exe).args(&a).stderr(Stdio::null()).status();
+            let _ = Command::new(exe)
+                .args(&a)
+                .stderr(Stdio::null())
+                .status_bounded();
         }
     };
     let mut g = Gen(0x316_0004);
@@ -794,7 +805,7 @@ fn systemctl_on(
         let started = Command::new("systemd-run")
             .args(["--quiet", "--unit", unit, "sleep", "600"])
             .stderr(Stdio::null())
-            .status()
+            .status_bounded()
             .is_ok_and(|s| s.success());
         if !started {
             tally.add(&args, None, false);
@@ -807,11 +818,11 @@ fn systemctl_on(
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .status_bounded();
         std::thread::sleep(std::time::Duration::from_millis(200));
         let show = Command::new(exe)
             .args(["show", "-p", "ActiveState", "-p", "FreezerState", unit])
-            .output()
+            .output_bounded()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default();
         let effect = if show.contains("ActiveState=active") {

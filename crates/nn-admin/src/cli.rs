@@ -3525,6 +3525,21 @@ fn summary_lines(out: &StatusOutcome, tty: bool) -> Vec<String> {
                     .join(", ")
             };
             lines.push(format!("would have        : {would}"));
+            // lot M18 (the review of #676, F1): the records that say what
+            // they could not verify, apart from the ones read clean
+            if !r.unverified.is_empty() {
+                let what = r
+                    .unverified
+                    .iter()
+                    .map(|(w, n)| format!("{n} {w}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                lines.push(format!(
+                    "unverified        : {what} — records whose rule could not verify it (R011: \
+                     a module tool's environment not read, its process gone first); \
+                     `nn-admin detections` shows their \"unverified\""
+                ));
+            }
         }
     }
     lines.push("─────────────────────────────────────────────────────────".to_string());
@@ -7863,6 +7878,7 @@ mod flow_sock_line_tests {
             since: "2026-11-13T09:30:00Z".to_string(),
             by_severity: vec![("High".to_string(), 2), ("Low".to_string(), 7)],
             would_have: vec![("KillProcessTree".to_string(), 2)],
+            unverified: vec![],
         });
         let l = summary_lines(&o, false);
         assert!(l[0].starts_with("── summary"), "{l:?}");
@@ -7880,6 +7896,22 @@ mod flow_sock_line_tests {
         );
         assert_eq!(l[4], "would have        : KillProcessTree x2");
         assert!(l[5].starts_with("────"), "{l:?}");
+        // lot M18 (the review of #676, F1): the records that could not
+        // verify their environment, said apart from the ones read clean
+        if let Some(r) = o.records_today.as_mut() {
+            r.unverified = vec![("environment".to_string(), 3)];
+        }
+        let l = summary_lines(&o, false);
+        assert!(
+            l[5].starts_with(
+                "unverified        : 3 environment — records whose rule could not verify it (R011"
+            ),
+            "{l:?}"
+        );
+        assert!(l[6].starts_with("────"), "{l:?}");
+        if let Some(r) = o.records_today.as_mut() {
+            r.unverified = vec![];
+        }
         // degraded: the count, and the events lost
         o.degradations = Some(vec!["module_load: x".to_string()]);
         o.ringbuf_drops_total = Some(4);
