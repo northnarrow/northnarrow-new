@@ -2886,7 +2886,8 @@ mod tests {
     #[test]
     fn a_32_bit_call_is_judged_by_the_32_bit_table() {
         // arch/x86/entry/syscalls/syscall_32.tbl
-        let (old_mmap, ipc, mmap2, remap_file_pages, shmat) = (90u64, 117u64, 192u64, 257u64, 397u64);
+        let (old_mmap, ipc, mmap2, remap_file_pages, shmat) =
+            (90u64, 117u64, 192u64, 257u64, 397u64);
         assert_eq!(
             MMAP_INTENT_CALLS_IA32,
             [old_mmap, ipc, mmap2, remap_file_pages, shmat]
@@ -2899,8 +2900,8 @@ mod tests {
         let (munmap, brk, mremap, execve, mprotect, link, utime) =
             (91u64, 45u64, 163u64, 11u64, 125u64, 9u64, 30u64);
         for nr in [
-            munmap, brk, mremap, execve, mprotect, link, utime, 216, 0, 89, 118, 191, 193, 256, 258,
-            396, 398,
+            munmap, brk, mremap, execve, mprotect, link, utime, 216, 0, 89, 118, 191, 193, 256,
+            258, 396, 398,
         ] {
             assert!(!intent_may_follow(nr, Some(true)), "ia32 {nr}");
         }
@@ -2917,7 +2918,10 @@ mod tests {
         let x32 = |nr: u64| nr | u64::from(X32_SYSCALL_BIT);
         for nr in [9u64, 30, 216] {
             assert!(intent_may_follow(x32(nr), Some(false)), "x32 {nr}");
-            assert!(intent_may_follow(nr | (0xdead_u64 << 32), Some(false)), "high bits {nr}");
+            assert!(
+                intent_may_follow(nr | (0xdead_u64 << 32), Some(false)),
+                "high bits {nr}"
+            );
             assert!(intent_may_follow(nr, None), "unread compat {nr}");
             // an x32 call where `TS_COMPAT` cannot be read: still split
             assert!(intent_may_follow(x32(nr), None), "x32, unread compat {nr}");
@@ -2928,7 +2932,10 @@ mod tests {
         }
         for nr in [90u64, 117, 192, 257, 397] {
             assert!(intent_may_follow(nr, None), "unread compat, ia32 {nr}");
-            assert!(intent_may_follow(nr | (1u64 << 40), Some(true)), "high bits, ia32 {nr}");
+            assert!(
+                intent_may_follow(nr | (1u64 << 40), Some(true)),
+                "high bits, ia32 {nr}"
+            );
         }
         for nr in [12u64, 25, 45, 163] {
             assert!(!intent_may_follow(nr, None), "unread compat {nr}");
@@ -2953,14 +2960,21 @@ mod tests {
         for rc in [-E2BIG, -ENOMEM, -EBUSY, -ENOENT, -1, 1, EEXIST] {
             assert_eq!(intent_reserved(rc), INTENT_RESERVE_FULL, "{rc}");
         }
-        let all = [INTENT_RESERVED_NEW, INTENT_RESERVED_HELD, INTENT_RESERVE_FULL];
+        let all = [
+            INTENT_RESERVED_NEW,
+            INTENT_RESERVED_HELD,
+            INTENT_RESERVE_FULL,
+        ];
         for (i, a) in all.iter().enumerate() {
             for b in &all[i + 1..] {
                 assert_ne!(a, b);
             }
         }
         assert!(intent_end_releases(0), "a value deleted now");
-        assert!(!intent_end_releases(-ENOENT), "none: nothing of this call reserved");
+        assert!(
+            !intent_end_releases(-ENOENT),
+            "none: nothing of this call reserved"
+        );
         assert!(!intent_end_releases(-EBUSY), "not deleted: still counted");
         // the cap bounds the agent's memory: about 500 bytes an intent
         assert_eq!(MMAP_INTENT_LIVE_MAX, 32_768);
@@ -3010,7 +3024,12 @@ mod tests {
         assert!(mmap_lost_refuses(8, 7));
         assert!(mmap_lost_refuses(0, u64::MAX), "a wrapped sum");
         assert!(mmap_lost_refuses(3, 5), "an answer past the count");
-        let slots = [MMAP_LOST_COUNT, MMAP_LOST_ACK, MMAP_LOST_CAP, MMAP_LOST_START];
+        let slots = [
+            MMAP_LOST_COUNT,
+            MMAP_LOST_ACK,
+            MMAP_LOST_CAP,
+            MMAP_LOST_START,
+        ];
         for (i, a) in slots.iter().enumerate() {
             assert!(*a < MMAP_LOST_SLOTS, "slot {a} inside the map");
             for b in &slots[i + 1..] {

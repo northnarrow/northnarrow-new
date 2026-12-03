@@ -513,14 +513,15 @@ fn count_intents_not_carried(
 ) -> Result<bool, String> {
     use antitamper_bpf::per_cpu;
     use common::window_tree::{
-        mmap_lost_answer_not_carried, MMAP_LOST_ACK, MMAP_LOST_COUNT, MMAP_LOST_START,
+        MMAP_LOST_ACK, MMAP_LOST_COUNT, MMAP_LOST_START, mmap_lost_answer_not_carried,
     };
     let before = before.ok_or("the pin root not read before the object's load")?;
     let Some(root) = pin_root.filter(|_| before.pinned) else {
         return Ok(false);
     };
     let name = common::wire::TREE_MMAP_LOST_MAP_NAME;
-    let md = MapData::from_pin(root.join(name)).map_err(|e| format!("opening pinned {name}: {e}"))?;
+    let md =
+        MapData::from_pin(root.join(name)).map_err(|e| format!("opening pinned {name}: {e}"))?;
     let lost: aya::maps::PerCpuArray<MapData, u64> =
         aya::maps::PerCpuArray::try_from(aya::maps::Map::PerCpuArray(md))
             .map_err(|e| e.to_string())?;
@@ -533,8 +534,13 @@ fn count_intents_not_carried(
         return Ok(false);
     }
     let counted = per_cpu::sum(&lost, MMAP_LOST_COUNT).map_err(|e| e.to_string())?;
-    per_cpu::set(&lost, MMAP_LOST_ACK, mmap_lost_answer_not_carried(counted), 0)
-        .map_err(|e| e.to_string())?;
+    per_cpu::set(
+        &lost,
+        MMAP_LOST_ACK,
+        mmap_lost_answer_not_carried(counted),
+        0,
+    )
+    .map_err(|e| e.to_string())?;
     per_cpu::set(&lost, MMAP_LOST_START, starts.wrapping_add(1), 0).map_err(|e| e.to_string())?;
     warn!(
         "trusted-installer window per process tree: the mapping intents an earlier set recorded \
@@ -640,7 +646,10 @@ mod tests {
             ]
         );
         assert!(optional_absent(IA32_REMAP_FILE_PAGES, true));
-        assert!(!optional_absent(IA32_REMAP_FILE_PAGES, false), "present: attached");
+        assert!(
+            !optional_absent(IA32_REMAP_FILE_PAGES, false),
+            "present: attached"
+        );
         for (_, _, t) in PROGRAMS {
             if t != IA32_REMAP_FILE_PAGES {
                 assert!(!optional_absent(t, true), "{t}: never optional");
@@ -665,15 +674,39 @@ mod tests {
             recorder_in_root,
             recorder_in_handover,
         };
-        assert!(!intents_not_carried(b(false, false, false), 0), "a boot's first start");
-        assert!(!intents_not_carried(b(true, true, false), 0), "a restart: carried");
-        assert!(intents_not_carried(b(false, true, false), 0), "the pin gone");
-        assert!(intents_not_carried(b(false, true, false), 3), "the pin gone again");
-        assert!(intents_not_carried(b(false, false, true), 0), "an upgrade's start");
-        assert!(intents_not_carried(b(true, true, true), 0), "a start stopped before counting");
-        assert!(!intents_not_carried(b(true, true, true), 1), "counted once for the root");
+        assert!(
+            !intents_not_carried(b(false, false, false), 0),
+            "a boot's first start"
+        );
+        assert!(
+            !intents_not_carried(b(true, true, false), 0),
+            "a restart: carried"
+        );
+        assert!(
+            intents_not_carried(b(false, true, false), 0),
+            "the pin gone"
+        );
+        assert!(
+            intents_not_carried(b(false, true, false), 3),
+            "the pin gone again"
+        );
+        assert!(
+            intents_not_carried(b(false, false, true), 0),
+            "an upgrade's start"
+        );
+        assert!(
+            intents_not_carried(b(true, true, true), 0),
+            "a start stopped before counting"
+        );
+        assert!(
+            !intents_not_carried(b(true, true, true), 1),
+            "counted once for the root"
+        );
         assert!(!intents_not_carried(b(false, false, true), 1));
-        assert!(!intents_not_carried(IntentsBefore::default(), 0), "no pin root");
+        assert!(
+            !intents_not_carried(IntentsBefore::default(), 0),
+            "no pin root"
+        );
         let unpinned = IntentsBefore {
             pinned: false,
             ..b(false, true, true)
@@ -705,7 +738,10 @@ mod tests {
         assert_eq!(intents_before(Some(&root)), b(true, true, true));
         // not read before the load: refused, never let through
         assert!(count_intents_not_carried(Some(&root), None).is_err());
-        assert_eq!(count_intents_not_carried(None, Some(IntentsBefore::default())), Ok(false));
+        assert_eq!(
+            count_intents_not_carried(None, Some(IntentsBefore::default())),
+            Ok(false)
+        );
     }
 
     #[test]

@@ -4744,7 +4744,10 @@ mod tests {
         assert_eq!(maps.ops.last().map(String::as_str), Some("clear members"));
         assert_eq!(maps.lost, (5, 5));
         assert!(e.contains("no memory for the thread's record"), "{e}");
-        assert!(!e.contains("past the cap") && !e.contains("an upgrade"), "{e}");
+        assert!(
+            !e.contains("past the cap") && !e.contains("an upgrade"),
+            "{e}"
+        );
         // asked again, nothing else lost: the window opens
         assert!(arm(&ov, &mut maps, &host(), &[]).is_ok());
         assert!(ov.tree_window_open());

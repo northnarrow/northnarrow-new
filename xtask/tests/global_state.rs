@@ -334,6 +334,14 @@ const STATICS: &[Kept] = &[
          them) and armed into the one eBPF object; immutable after",
     ),
     kept(
+        "crates/nn-linux/src/anti_tamper/window_tree.rs",
+        "INTENTS_BEFORE",
+        HostFact,
+        "what the pin root held of the mapping intents before the one eBPF object's load \
+         (the third re-check of #685, NEW-2), read once before that load and kept: a second \
+         read after a load that pinned the maps would hide an earlier set's intents",
+    ),
+    kept(
         "crates/nn-linux/src/anti_tamper/fail_open.rs",
         "TOTALS",
         Kernel,

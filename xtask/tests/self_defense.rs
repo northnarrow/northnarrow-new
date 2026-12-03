@@ -1703,7 +1703,10 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
             "#[fexit(function = \"{function}\")]\npub fn {prog}(_ctx: FExitContext) -> i32 {{\n    \
              let _ = intent_end();\n    0\n}}"
         );
-        assert!(w.contains(&end), "{prog}: not the end of {function}'s intent");
+        assert!(
+            w.contains(&end),
+            "{prog}: not the end of {function}'s intent"
+        );
     }
     // the third re-check of #685 (NEW-2): whether the intents' map is
     // pinned already is read before the load pins a fresh one, and the
@@ -1807,7 +1810,10 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
     // NEW-3: judged in its own ABI's table), the caller the freeze judges,
     // and the kernel's own answer that there is none — all three, in this
     // order (the delete only where the other two hold)
-    line("intent_unreadable_refuses", "let compat = unsafe { compat_now() };");
+    line(
+        "intent_unreadable_refuses",
+        "let compat = unsafe { compat_now() };",
+    );
     line(
         "intent_unreadable_refuses",
         "intent_may_follow(nr, compat) && outsider_in_window().is_some() && intent_end() != -ENOENT",
