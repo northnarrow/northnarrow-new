@@ -2919,9 +2919,12 @@ mod tests {
             assert!(intent_may_follow(x32(nr), Some(false)), "x32 {nr}");
             assert!(intent_may_follow(nr | (0xdead_u64 << 32), Some(false)), "high bits {nr}");
             assert!(intent_may_follow(nr, None), "unread compat {nr}");
+            // an x32 call where `TS_COMPAT` cannot be read: still split
+            assert!(intent_may_follow(x32(nr), None), "x32, unread compat {nr}");
         }
         for nr in [11u64, 12, 25, 59, 520, 545] {
             assert!(!intent_may_follow(x32(nr), Some(false)), "x32 {nr}");
+            assert!(!intent_may_follow(x32(nr), None), "x32, unread compat {nr}");
         }
         for nr in [90u64, 117, 192, 257, 397] {
             assert!(intent_may_follow(nr, None), "unread compat, ia32 {nr}");
