@@ -825,8 +825,13 @@ pub(crate) fn tree_mount_detached(mnt: u64) -> u64 {
 /// is: a mount below one in no member's namespace can be in a group that
 /// reaches theirs. An offset unknown or the mount unread: unread (refused,
 /// an impairment). Out of line, as [`subtree_takes`].
+///
+/// A global function (verified once, on its own): as a static call its
+/// walk was verified again for every state its caller reached it with,
+/// past the verifier's million instructions on 6.8 (the re-check's lab).
+#[unsafe(no_mangle)]
 #[inline(never)]
-pub(crate) fn tree_umount_frozen(mnt: u64, generation: u64, lazy: u64) -> u64 {
+pub extern "C" fn tree_umount_frozen(mnt: u64, generation: u64, lazy: u64) -> u64 {
     // the mount and its subtree are read through `bpf_probe_read_kernel`
     // only (a fault reads zeros); the map is this object's
     let Some(o) = Offs::load() else {

@@ -5678,8 +5678,12 @@ fi
 #          directory's place in it, then joined to /'s peer group) — the
 #          tmpfs unmounted by an outsider inside the window: refused, the
 #          cover still in place;
-#   C126i  MOVE_MOUNT_SET_GROUP of /'s peer group onto a private view of /,
-#          by an outsider inside the window: refused.
+#   C126i  MOVE_MOUNT_SET_GROUP of /'s peer group (through a bind of /, a
+#          peer of it) onto a private view of /, by an outsider inside the
+#          window: refused.
+# (A regroup from / itself is refused by the mount guard, window or not: a
+# move of / would take the agent's mounts along; the fixtures regroup through
+# a bind of / with no submounts, in /'s peer group.)
 C126Y_IDS=C126h,C126i
 post_private() {   # <path>: the mount on top of <path> is in no peer group
     awk -v p="$1" '$5 == p' /proc/self/mountinfo 2>/dev/null | tail -1 | grep -q ' shared:' \
@@ -5697,7 +5701,7 @@ if selected_any "$C126Y_IDS"; then
         skipped_case "$C126Y_IDS" "a trusted-installer window still open after 90 s" 0
     elif [[ -e $D5AL ]] || (( $(mounts_at "$C126H_DIR") > 0 )); then
         skipped_case "$C126Y_IDS" "$D5AL exists, or $C126H_DIR is a mount point (left by an earlier run?)" 0
-    elif ! mkdir -m 0700 "$D5AL" "$D5AL/c126h-q" "$D5AL/c126i-q" 2>"$TMPD/c126y.err" \
+    elif ! mkdir -m 0700 "$D5AL" "$D5AL/c126h-q" "$D5AL/c126i-q" "$D5AL/c126h-g" 2>"$TMPD/c126y.err" \
             || ! mkdir -m 0755 "$D5AL/c126h-cover" 2>>"$TMPD/c126y.err"; then
         skipped_case "$C126Y_IDS" "the fixtures were not made: $(head -1 "$TMPD/c126y.err")" 0
     else
@@ -5708,8 +5712,14 @@ if selected_any "$C126Y_IDS"; then
                 D5_MOUNTS+=("$D5AL/c126h-q")
                 if mount --make-private "$D5AL/c126h-q" && mount -t tmpfs -o size=1m,mode=0755 nn-lab-c126h "$D5AL/c126h-q$C126H_DIR" 2>"$TMPD/c126y.err"; then
                     D5_MOUNTS+=("$D5AL/c126h-q$C126H_DIR")
-                    if nnpy mountop setgroup / "$D5AL/c126h-q" > "$TMPD/c126y.err" 2>&1; then
-                        C126H=1
+                    # a peer of / to regroup through (a bind of the shared root joins its group)
+                    if mount --bind / "$D5AL/c126h-g" 2>"$TMPD/c126y.err"; then
+                        D5_MOUNTS+=("$D5AL/c126h-g")
+                        if ! grep -q ' shared:' <(awk -v p="$D5AL/c126h-g" '$5 == p' /proc/self/mountinfo); then
+                            echo "setup: / is in no peer group here (its bind is private): nothing propagates to regroup into" > "$TMPD/c126y.err"
+                        elif nnpy mountop setgroup "$D5AL/c126h-g" "$D5AL/c126h-q" > "$TMPD/c126y.err" 2>&1; then
+                            C126H=1
+                        fi
                     fi
                 fi
             fi
@@ -5735,8 +5745,8 @@ if selected_any "$C126Y_IDS"; then
                 :
             elif (( C126I )); then
                 OWN=c126i NEED=$(post tw_open) POST=$(post post_private "$D5AL/c126i-q") \
-                    run_case C126i "MOVE_MOUNT_SET_GROUP of /'s peer group onto a private view of / by an outsider (window open)" denied "$(own_twice freeze_mount)" 0 -- \
-                    own_helper c126i mountop setgroup / "$D5AL/c126i-q"
+                    run_case C126i "MOVE_MOUNT_SET_GROUP of /'s peer group (through a bind of /) onto a private view of / by an outsider (window open)" denied "$(own_twice freeze_mount)" 0 -- \
+                    own_helper c126i mountop setgroup "$D5AL/c126h-g" "$D5AL/c126i-q"
             else
                 skipped_case C126i "the private view of / was not made: $(head -1 "$TMPD/c126i.err" 2>/dev/null)" 0
             fi

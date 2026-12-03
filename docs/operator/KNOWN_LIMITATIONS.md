@@ -663,7 +663,10 @@ not cause as an incident.
   server's write through a cold handle to a root-owned file of a
   `no_root_squash` export is refused too (signed as an impairment). A host
   whose `/usr` is merged by `systemd-sysext` (an overlay) cannot open a
-  window while it is merged: the census refuses. A layout that mounts
+  window while it is merged: the census refuses; so does a host whose
+  system code has more than 65,536 frozen files with other names (an
+  all-hard-linked `/usr`, as an ostree deployment's), named. A layout
+  that mounts
   below the code refuses every window as a cover (WSL2's `/usr/lib/wsl`, a
   live system's `/usr/lib/live/mount`, an NFS `/usr/local/bin`), and so
   does, while it is mounted, an overlay whose upper directory the mount

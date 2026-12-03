@@ -1758,6 +1758,11 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
     .unwrap();
     {
         let mg = code("agent-ebpf/src/mount_guard.rs");
+        // a global function: verified once, not for every state of its
+        // caller (6.8's verifier refused the static call's walk)
+        assert!(mg.contains(
+            "#[unsafe(no_mangle)]\n#[inline(never)]\npub extern \"C\" fn tree_umount_frozen("
+        ));
         in_order(
             body(&mg, "tree_umount_frozen"),
             &[
