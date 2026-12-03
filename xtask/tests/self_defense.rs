@@ -1641,23 +1641,80 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
             // the re-check of #685 (N2): the call's number kept with it;
             // its second re-check (R1): in the thread's own storage, a
             // record not made refused and signed only where
-            // `intent_unrecorded_refuses` says (inside a window)
-            "TREE_MMAP_INTENT.current(true)",
-            "Some(p) => *p = [intent, syscall_nr()],",
-            "if intent_unrecorded_refuses() {",
+            // `intent_unrecorded_refuses` says (inside a window); its third
+            // (NEW-1): under the cap of live intents (`intent_record`), and
+            // a call that records none ends what its thread kept
+            "if let Some(capped) = intent_record(intent) {",
+            "if intent_unrecorded_refuses(capped) {",
             "emit_attempt(FS_OP_SHARED_MAP_UNFOLLOWED, file_key(intent))",
             "return -EPERM;",
-            "TREE_MMAP_INTENT.current(false)",
-            "(*p)[0] = 0;",
+            "let _ = intent_end();",
             "TREE_MEMBERS.get(&tgid)",
         ],
     )
     .unwrap();
     assert!(!body(&w, "tree_mmap_file").contains("outsider_in_window().is_some()"));
-    // no table any process can fill: the intent is the thread's own
-    // storage, never a map keyed by a thread's id
+    // no table any process can fill unbounded: the intent is the thread's
+    // own storage, never a map keyed by a thread's id; the third re-check
+    // of #685 (NEW-1): each held under a reservation of a capped map
+    // (`TREE_MMAP_LIVE`), past whose cap a record is not made
     assert!(!w.contains("TREE_MMAP_INTENT.insert("));
     assert!(!w.contains("TREE_MMAP_INTENT.get("));
+    in_order(
+        body(&w, "intent_record"),
+        &[
+            "let task = bpf_get_current_task();",
+            "TREE_MMAP_LIVE.insert(&task, &0u8, u64::from(BPF_NOEXIST))",
+            "let reserved = intent_reserved(rc);",
+            "if reserved == INTENT_RESERVE_FULL {",
+            "return Some(true);",
+            "match TREE_MMAP_INTENT.current(true) {",
+            "*p = [intent, syscall_nr()];",
+            "None",
+            "if reserved == INTENT_RESERVED_NEW {",
+            "let _ = TREE_MMAP_LIVE.remove(&task);",
+            "Some(false)",
+        ],
+    )
+    .unwrap();
+    // the end of an intent: its value deleted, and only a value deleted
+    // now gives its reservation back (`-EBUSY` before 6.2 keeps both)
+    in_order(
+        body(&w, "intent_end"),
+        &[
+            "let rc = TREE_MMAP_INTENT.delete();",
+            "if intent_end_releases(rc) {",
+            "let task = unsafe { bpf_get_current_task() };",
+            "let _ = TREE_MMAP_LIVE.remove(&task);",
+            "rc",
+        ],
+    )
+    .unwrap();
+    // at the end of every call that can record one, whatever its outcome
+    // (`security_mmap_file`'s callers' returns), the 32-bit entry's too
+    for (prog, function) in [
+        ("tree_mmap_end", "vm_mmap_pgoff"),
+        ("tree_vmmap_end", "vm_mmap"),
+        ("tree_shmat_end", "do_shmat"),
+        ("tree_remap_end", "__x64_sys_remap_file_pages"),
+        ("tree_remap_ia32", "__ia32_sys_remap_file_pages"),
+    ] {
+        let end = format!(
+            "#[fexit(function = \"{function}\")]\npub fn {prog}(_ctx: FExitContext) -> i32 {{\n    \
+             let _ = intent_end();\n    0\n}}"
+        );
+        assert!(w.contains(&end), "{prog}: not the end of {function}'s intent");
+    }
+    // and a freed task's reservation given back (its value the kernel
+    // frees right after `task_free`)
+    in_order(
+        body(&w, "tree_task_free"),
+        &[
+            "if TREE_MMAP_LIVE.get(&(task as u64)).is_some() {",
+            "let _ = TREE_MMAP_LIVE.remove(&(task as u64));",
+        ],
+    )
+    .unwrap();
     // the second re-check of #685 (R1): a record not made is refused only
     // where the freeze judges the caller (an outsider in a window), counted
     // anywhere else but the agent's family (never refused there); the
@@ -1669,6 +1726,11 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
             "let mut v = intent_unrecorded(family, outsider_in_window().is_some());",
             "if v == INTENT_UNRECORDED_COUNT {",
             "TREE_MMAP_LOST.get_ptr_mut(MMAP_LOST_COUNT)",
+            "*p += 1",
+            // the third re-check of #685 (NEW-1): those past the cap
+            // counted apart (the grant's refusal names the cause)
+            "if capped {",
+            "TREE_MMAP_LOST.get_ptr_mut(MMAP_LOST_CAP)",
             "*p += 1",
             "v = intent_unrecorded(family, outsider_in_window().is_some());",
             "v == INTENT_UNRECORDED_REFUSE",
@@ -1688,20 +1750,29 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
         "let mut v = intent_unrecorded(family, outsider_in_window().is_some());",
         "if v == INTENT_UNRECORDED_COUNT {",
         "unsafe { *p += 1 };",
+        "if capped {",
         "v = intent_unrecorded(family, outsider_in_window().is_some());",
         "v == INTENT_UNRECORDED_REFUSE",
     ] {
         line("intent_unrecorded_refuses", l);
     }
     for l in [
-        "match TREE_MMAP_INTENT.current(true) {",
-        "Some(p) => *p = [intent, syscall_nr()],",
-        "if intent_unrecorded_refuses() {",
-        "} else if let Some(p) = TREE_MMAP_INTENT.current(false) {",
-        "(*p)[0] = 0;",
+        "if let Some(capped) = intent_record(intent) {",
+        "if intent_unrecorded_refuses(capped) {",
+        "} else {",
+        "let _ = intent_end();",
     ] {
         line("tree_mmap_file", l);
     }
+    for l in [
+        "let reserved = intent_reserved(rc);",
+        "if reserved == INTENT_RESERVE_FULL {",
+        "return Some(true);",
+        "if reserved == INTENT_RESERVED_NEW {",
+    ] {
+        line("intent_record", l);
+    }
+    line("intent_end", "if intent_end_releases(rc) {");
     for l in [
         "let nr = syscall_nr();",
         "let Some(p) = TREE_MMAP_INTENT.current(false) else {",
@@ -1712,13 +1783,25 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
     ] {
         line("tree_mmap_addr", l);
     }
-    // the call that may carry an intent, the caller the freeze judges, and
-    // the kernel's own answer that there is none — all three, in this order
-    // (the delete only where the other two hold)
+    // the call that may carry an intent (the third re-check of #685,
+    // NEW-3: judged in its own ABI's table), the caller the freeze judges,
+    // and the kernel's own answer that there is none — all three, in this
+    // order (the delete only where the other two hold)
+    line("intent_unreadable_refuses", "let compat = unsafe { compat_now() };");
     line(
         "intent_unreadable_refuses",
-        "intent_may_follow(nr) && outsider_in_window().is_some() && !TREE_MMAP_INTENT.absent()",
+        "intent_may_follow(nr, compat) && outsider_in_window().is_some() && intent_end() != -ENOENT",
     );
+    in_order(
+        body(&w, "compat_now"),
+        &[
+            "let ti = off_opt!(TASK_STRUCT_TI_STATUS_OFFSET)?;",
+            "let task = bpf_get_current_task() as *const u8;",
+            "read_u32(task.add(ti)).map(|status| status & TS_COMPAT != 0)",
+        ],
+    )
+    .unwrap();
+    assert!(w.lines().any(|x| x == "const ENOENT: i64 = 2;"));
     let wm = code("agent-ebpf/src/window_maps.rs");
     for l in [
         "let flags = if create {",
@@ -1731,25 +1814,30 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
     }
     // none, told by the kernel's delete (`-ENOENT`); `-EBUSY` (before 6.2)
     // or a value found are not none
-    for l in ["bpf_task_storage_delete(", "r == -ENOENT"] {
-        assert!(
-            body(&wm, "absent").lines().any(|x| x.trim() == l),
-            "absent: no line `{l}`"
-        );
-    }
-    assert!(wm.lines().any(|x| x == "const ENOENT: i64 = 2;"));
+    assert!(
+        body(&wm, "delete")
+            .lines()
+            .any(|x| x.trim() == "bpf_task_storage_delete("),
+        "delete: not the kernel's delete"
+    );
     in_order(
         &wm,
         &[
+            "const LIBBPF_PIN_BY_NAME: usize = 1;",
             "pub struct TaskStorage<T> {",
             "r#type: *const [i32; BPF_MAP_TYPE_TASK_STORAGE as usize],",
             "key: *const i32,",
             "value: *const T,",
             "max_entries: *const [i32; 0],",
             "map_flags: *const [i32; BPF_F_NO_PREALLOC as usize],",
+            // the third re-check of #685 (NEW-2): pinned by name, so a
+            // restart's load reuses it
+            "pinning: *const [i32; LIBBPF_PIN_BY_NAME],",
             "u64::from(BPF_LOCAL_STORAGE_GET_F_CREATE)",
             "bpf_get_current_task_btf(),",
             "#[btf_map]\npub static TREE_MMAP_INTENT: TaskStorage<[u64; MMAP_INTENT_WORDS]> = TaskStorage::new();",
+            // its NEW-1: the cap of live intents, a map the kernel bounds
+            "#[map]\npub static TREE_MMAP_LIVE: HashMap<u64, u8> = HashMap::pinned(MMAP_INTENT_LIVE_MAX, BPF_F_NO_PREALLOC);",
             "#[map]\npub static TREE_MMAP_LOST: PerCpuArray<u64> = PerCpuArray::pinned(MMAP_LOST_SLOTS, 0);",
         ],
     )
@@ -2183,8 +2271,13 @@ fn the_grant_reads_the_lost_mappings_after_the_census_in_their_slots() {
     let pinned = &pinned[..support::matching_brace(&pinned[pinned.find('{').unwrap()..])
         + pinned.find('{').unwrap()];
     for l in [
-        "antitamper_bpf::per_cpu::sum(&m, MMAP_LOST_COUNT).map_err(|e| e.to_string())?;",
-        "let answered = antitamper_bpf::per_cpu::get(&m, MMAP_LOST_ACK)",
+        "let sum = |slot| antitamper_bpf::per_cpu::sum(&m, slot).map_err(|e| e.to_string());",
+        "antitamper_bpf::per_cpu::get(&m, slot)",
+        "counted: sum(MMAP_LOST_COUNT)?,",
+        "answered: first(MMAP_LOST_ACK)?,",
+        // the third re-check of #685: the causes counted, read with them
+        "capped: sum(MMAP_LOST_CAP)?,",
+        "starts: first(MMAP_LOST_START)?,",
         "antitamper_bpf::per_cpu::set(&m, common::window_tree::MMAP_LOST_ACK, counted, 0)",
     ] {
         assert!(
@@ -2195,7 +2288,7 @@ fn the_grant_reads_the_lost_mappings_after_the_census_in_their_slots() {
     let tr = &t[t.find("trait TreeMaps {").expect("the trait")..];
     let tr = &tr[..support::matching_brace(&tr[tr.find('{').unwrap()..]) + tr.find('{').unwrap()];
     for l in [
-        "fn mmap_lost(&mut self) -> std::result::Result<(u64, u64), String>;",
+        "fn mmap_lost(&mut self) -> std::result::Result<MmapLost, String>;",
         "fn answer_mmap_lost(&mut self, counted: u64) -> std::result::Result<(), String>;",
     ] {
         assert!(

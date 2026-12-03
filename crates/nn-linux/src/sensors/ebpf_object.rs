@@ -61,7 +61,10 @@ pub(crate) static EBPF_BYTES: &[u8] =
 /// fill, freed with each thread), which only the programs use. aya refuses
 /// the WHOLE object for such a map unless told to allow it (lab PR 219's
 /// boot failure on Debian 12); `every_map_is_one_the_agents_aya_loads`
-/// holds every other map of the object to the types aya hands out.
+/// holds every other map of the object to the types aya hands out. Its
+/// third re-check (NEW-2): pinned by name in the pin root like the
+/// window's other maps — aya reuses the pin at the next start after
+/// checking its type, sizes and flags against the object's.
 pub(crate) fn object_loader<'a>() -> aya::EbpfLoader<'a> {
     let mut loader = aya::EbpfLoader::new();
     loader.btf_source(|_| {
@@ -265,6 +268,14 @@ mod tests {
                         "{name}: local storage is never preallocated"
                     );
                     assert!(map.value_size() > 0, "{name}: a value");
+                    // the third re-check of #685 (NEW-2): pinned with the
+                    // window's other maps, so a call between its two hooks
+                    // across an agent restart keeps its value
+                    assert_eq!(
+                        map.pinning(),
+                        aya_obj::maps::PinningType::ByName,
+                        "{name}: pinned by name"
+                    );
                     task_storage.push(name.clone());
                 }
                 Ok(ty) => refused.push(format!("{name}: {ty:?} ({t})")),

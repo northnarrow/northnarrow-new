@@ -1247,28 +1247,118 @@ pub const fn intent_follows(set_nr: u64, now_nr: u64) -> bool {
     set_nr == now_nr
 }
 
-/// The system calls whose `mmap_file` can record an intent (x86_64's
-/// numbers): `mmap`, `shmat` and `remap_file_pages` (which calls the hook
-/// since 6.12).
+/// The system calls whose `mmap_file` can record an intent, in x86_64's
+/// table (x32's are the same numbers with `epg::X32_SYSCALL_BIT`):
+/// `mmap`, `shmat` and `remap_file_pages` (which calls the hook since 6.12,
+/// and where a stable kernel took that fix).
 pub const MMAP_INTENT_CALLS: [u64; 3] = [9, 30, 216];
 
-/// The second re-check of #685 (R1): whether the current system call
-/// (`now_nr`) may carry an intent to judge on `mmap_addr` — one of
-/// [`MMAP_INTENT_CALLS`], or any where the number cannot be read (closed).
-/// A call that cannot (`mremap`, `brk`, an exec's own mappings) is never
-/// refused for an intent that could not be read.
+/// The third re-check of #685 (NEW-3): the same calls in the 32-bit table
+/// (`int 0x80`, `sysenter`: `TS_COMPAT` set while one runs) — `old_mmap`
+/// (90), `mmap2` (192), `ipc` (117: its `SHMAT`), `remap_file_pages` (257)
+/// and `shmat` (397, a call of its own since 5.1)
+/// (arch/x86/entry/syscalls/syscall_32.tbl).
+pub const MMAP_INTENT_CALLS_IA32: [u64; 5] = [90, 117, 192, 257, 397];
+
 #[inline(always)]
-pub const fn intent_may_follow(now_nr: u64) -> bool {
-    now_nr == MMAP_INTENT_NR_UNKNOWN
-        || now_nr == MMAP_INTENT_CALLS[0]
-        || now_nr == MMAP_INTENT_CALLS[1]
-        || now_nr == MMAP_INTENT_CALLS[2]
+const fn x64_intent_call(nr: u64) -> bool {
+    nr == MMAP_INTENT_CALLS[0] || nr == MMAP_INTENT_CALLS[1] || nr == MMAP_INTENT_CALLS[2]
+}
+
+#[inline(always)]
+const fn ia32_intent_call(nr: u64) -> bool {
+    nr == MMAP_INTENT_CALLS_IA32[0]
+        || nr == MMAP_INTENT_CALLS_IA32[1]
+        || nr == MMAP_INTENT_CALLS_IA32[2]
+        || nr == MMAP_INTENT_CALLS_IA32[3]
+        || nr == MMAP_INTENT_CALLS_IA32[4]
+}
+
+/// The second re-check of #685 (R1): whether the current system call may
+/// carry an intent to judge on `mmap_addr` — `now_nr`, the thread's
+/// `pt_regs.orig_ax` ([`MMAP_INTENT_NR_UNKNOWN`]: unread, any call:
+/// closed); `compat`, `TS_COMPAT` (`None`: unread — a call of either table
+/// may). Its third re-check (NEW-3): by the call's ABI, as the kernel
+/// dispatches it (`epg::split_abi` on the number's low 32 bits — the
+/// kernel's `(int)orig_ax`, whatever a 64-bit caller left in the high
+/// ones): a 32-bit call's numbers ([`MMAP_INTENT_CALLS_IA32`]), an x32
+/// call's (the x86_64 ones with the x32 bit), x86_64's
+/// ([`MMAP_INTENT_CALLS`]). A call that cannot (`mremap`, `brk`, an exec's
+/// own mappings, in any table) is never refused for an intent that could
+/// not be read.
+#[inline(always)]
+pub const fn intent_may_follow(now_nr: u64, compat: Option<bool>) -> bool {
+    if now_nr == MMAP_INTENT_NR_UNKNOWN {
+        return true;
+    }
+    let raw = now_nr as u32;
+    match compat {
+        None => {
+            let (_, nr) = crate::epg::split_abi(raw, false);
+            x64_intent_call(nr as u64) || ia32_intent_call(raw as u64)
+        }
+        Some(compat) => {
+            let (abi_, nr) = crate::epg::split_abi(raw, compat);
+            if abi_ == crate::epg::abi::IA32 {
+                ia32_intent_call(nr as u64)
+            } else {
+                x64_intent_call(nr as u64)
+            }
+        }
+    }
+}
+
+/// The third re-check of #685 (NEW-1): at most this many intents live at
+/// once on the host — the threads in a mapping call between its
+/// `mmap_file` and its end (`TREE_MMAP_LIVE`, a hash of their tasks whose
+/// entry count the kernel keeps: the cap is its `max_entries`). Each costs
+/// the agent's memory cgroup its task-storage value and its entry (about
+/// 500 bytes): at most about 16 MiB, whatever the number of threads. Past
+/// it no intent is recorded: as a record the kernel could not make
+/// ([`intent_unrecorded`]).
+pub const MMAP_INTENT_LIVE_MAX: u32 = 32_768;
+
+/// The third re-check of #685 (NEW-1): a thread's reservation of one of
+/// the [`MMAP_INTENT_LIVE_MAX`] live intents, from the kernel's answer to
+/// the insert of its task (`BPF_NOEXIST`): made now ([`INTENT_RESERVED_NEW`]:
+/// 0), already the thread's ([`INTENT_RESERVED_HELD`]: `-EEXIST`), or none
+/// ([`INTENT_RESERVE_FULL`]: the cap reached — `-E2BIG` — or the kernel
+/// could not make the entry): no record then.
+pub const INTENT_RESERVED_NEW: u8 = 0;
+pub const INTENT_RESERVED_HELD: u8 = 1;
+pub const INTENT_RESERVE_FULL: u8 = 2;
+/// `EEXIST` (include/uapi/asm-generic/errno-base.h).
+pub const EEXIST: i64 = 17;
+
+#[inline(always)]
+pub const fn intent_reserved(insert_rc: i64) -> u8 {
+    if insert_rc == 0 {
+        INTENT_RESERVED_NEW
+    } else if insert_rc == -EEXIST {
+        INTENT_RESERVED_HELD
+    } else {
+        INTENT_RESERVE_FULL
+    }
+}
+
+/// The third re-check of #685 (NEW-1): whether the end of a mapping call
+/// gives the thread's reservation back, from the kernel's answer to the
+/// delete of its intent — only for a value deleted now (0): none
+/// (`-ENOENT`) means nothing of it was reserved by this call, and a value
+/// the kernel could not delete (before 6.2, its lock of task storage held
+/// on this CPU: `-EBUSY`) stays reserved, counted, until the thread's next
+/// mapping call ends or the thread is freed.
+#[inline(always)]
+pub const fn intent_end_releases(delete_rc: i64) -> bool {
+    delete_rc == 0
 }
 
 /// The second re-check of #685 (R1): an intent the kernel could not record
 /// — the thread's own value (`TREE_MMAP_INTENT`, BPF task storage, freed
-/// with the thread: no table any process can fill) not made (memory) —
-/// for the agent's own family: nothing, the freeze never judges it.
+/// with the thread: no table any process can fill) not made (memory); its
+/// third re-check (NEW-1): or not reserved, [`MMAP_INTENT_LIVE_MAX`]
+/// intents live — for the agent's own family: nothing, the freeze never
+/// judges it.
 pub const INTENT_UNRECORDED_PASS: u8 = 0;
 /// Anyone else the freeze does not judge now (outside a window, or a
 /// member the window lifts for): the mapping let through and counted
@@ -1299,12 +1389,33 @@ pub const fn intent_unrecorded(family: bool, judged: bool) -> u8 {
 /// [`MMAP_LOST_COUNT`], per CPU, the mappings counted
 /// ([`INTENT_UNRECORDED_COUNT`]); at [`MMAP_LOST_ACK`], the count the
 /// agent last answered with a refused grant (its own write, the same in
+/// every CPU's slot). Its third re-check (NEW-1): at [`MMAP_LOST_CAP`],
+/// per CPU, those of them not recorded because [`MMAP_INTENT_LIVE_MAX`]
+/// intents were live (increments only: the grant's refusal names the
+/// cause); its NEW-2: at [`MMAP_LOST_START`], the agent's count of the
+/// starts whose intents' map was made while an earlier set recorded
+/// intents ([`mmap_lost_answer_not_carried`]; its own write, the same in
 /// every CPU's slot).
-pub const MMAP_LOST_SLOTS: u32 = 2;
+pub const MMAP_LOST_SLOTS: u32 = 4;
 /// The programs' count.
 pub const MMAP_LOST_COUNT: u32 = 0;
 /// The agent's answer.
 pub const MMAP_LOST_ACK: u32 = 1;
+/// The programs' count of the losses past the cap.
+pub const MMAP_LOST_CAP: u32 = 2;
+/// The agent's count of the starts that did not carry the intents over.
+pub const MMAP_LOST_START: u32 = 3;
+
+/// The third re-check of #685 (NEW-2): the answer a start writes when the
+/// intents an earlier set recorded are not carried over (an upgrade's
+/// fresh pin root, its predecessor's set in the handover): one short of
+/// the count read, so that the next grant is refused once
+/// ([`mmap_lost_refuses`]) for exactly one mapping — a call held between
+/// its two hooks across the change of sets, judged by no set's values.
+#[inline(always)]
+pub const fn mmap_lost_answer_not_carried(counted: u64) -> u64 {
+    counted.wrapping_sub(1)
+}
 
 /// The second re-check of #685 (R1): whether a grant is refused for the
 /// shared writable mappings whose second check was lost — `counted`, the
@@ -2744,6 +2855,8 @@ mod tests {
     /// `mmap_addr` (before 6.2, the kernel's lock of task storage held on
     /// that CPU) is judged only in a call that may carry one — `mmap`,
     /// `shmat`, `remap_file_pages` (x86_64's numbers), or a number unread.
+    /// Its third re-check (NEW-3): in each ABI's own table, as the kernel
+    /// dispatches the call.
     #[test]
     fn an_unreadable_intent_is_judged_only_in_a_call_that_may_carry_one() {
         // x86_64's system call table (arch/x86/entry/syscalls/syscall_64.tbl)
@@ -2751,13 +2864,98 @@ mod tests {
         let (munmap, brk, mremap, execve, mprotect) = (11u64, 12u64, 25u64, 59u64, 10u64);
         assert_eq!(MMAP_INTENT_CALLS, [mmap, shmat, remap_file_pages]);
         for nr in [mmap, shmat, remap_file_pages, MMAP_INTENT_NR_UNKNOWN] {
-            assert!(intent_may_follow(nr), "{nr}");
+            assert!(intent_may_follow(nr, Some(false)), "{nr}");
         }
         for nr in [
             munmap, brk, mremap, execve, mprotect, 0, 8, 10, 29, 31, 215, 217,
         ] {
-            assert!(!intent_may_follow(nr), "{nr}");
+            assert!(!intent_may_follow(nr, Some(false)), "{nr}");
         }
+    }
+
+    /// The third re-check of #685 (NEW-3): a 32-bit call (`int 0x80`,
+    /// `TS_COMPAT`) is judged by the 32-bit table — `old_mmap`, `mmap2`,
+    /// `ipc` (its `SHMAT`), `remap_file_pages`, `shmat` — and never by
+    /// x86_64's numbers (its 9 is `link`, its 30 `utime`).
+    #[test]
+    fn a_32_bit_call_is_judged_by_the_32_bit_table() {
+        // arch/x86/entry/syscalls/syscall_32.tbl
+        let (old_mmap, ipc, mmap2, remap_file_pages, shmat) = (90u64, 117u64, 192u64, 257u64, 397u64);
+        assert_eq!(
+            MMAP_INTENT_CALLS_IA32,
+            [old_mmap, ipc, mmap2, remap_file_pages, shmat]
+        );
+        for nr in [old_mmap, ipc, mmap2, remap_file_pages, shmat] {
+            assert!(intent_may_follow(nr, Some(true)), "ia32 {nr}");
+            assert!(!intent_may_follow(nr, Some(false)), "x86_64 {nr}");
+        }
+        // ia32's munmap, brk, mremap, execve, mprotect, link, utime
+        let (munmap, brk, mremap, execve, mprotect, link, utime) =
+            (91u64, 45u64, 163u64, 11u64, 125u64, 9u64, 30u64);
+        for nr in [
+            munmap, brk, mremap, execve, mprotect, link, utime, 216, 0, 89, 118, 191, 193, 256, 258,
+            396, 398,
+        ] {
+            assert!(!intent_may_follow(nr, Some(true)), "ia32 {nr}");
+        }
+        assert!(intent_may_follow(MMAP_INTENT_NR_UNKNOWN, Some(true)));
+    }
+
+    /// The third re-check of #685 (NEW-3): an x32 call carries the x32 bit
+    /// over x86_64's numbers; the high 32 bits of `orig_ax` (what a 64-bit
+    /// caller leaves there, which the kernel's `(int)` drops) change
+    /// nothing; `TS_COMPAT` unread: a call of either table may follow.
+    #[test]
+    fn an_x32_call_and_the_high_bits_are_judged_as_the_kernel_dispatches() {
+        use crate::epg::X32_SYSCALL_BIT;
+        let x32 = |nr: u64| nr | u64::from(X32_SYSCALL_BIT);
+        for nr in [9u64, 30, 216] {
+            assert!(intent_may_follow(x32(nr), Some(false)), "x32 {nr}");
+            assert!(intent_may_follow(nr | (0xdead_u64 << 32), Some(false)), "high bits {nr}");
+            assert!(intent_may_follow(nr, None), "unread compat {nr}");
+        }
+        for nr in [11u64, 12, 25, 59, 520, 545] {
+            assert!(!intent_may_follow(x32(nr), Some(false)), "x32 {nr}");
+        }
+        for nr in [90u64, 117, 192, 257, 397] {
+            assert!(intent_may_follow(nr, None), "unread compat, ia32 {nr}");
+            assert!(intent_may_follow(nr | (1u64 << 40), Some(true)), "high bits, ia32 {nr}");
+        }
+        for nr in [12u64, 25, 45, 163] {
+            assert!(!intent_may_follow(nr, None), "unread compat {nr}");
+        }
+        // no call (an exception entry: orig_ax -1) reads as unread: closed
+        assert_eq!(MMAP_INTENT_NR_UNKNOWN, u64::MAX);
+        assert!(intent_may_follow(u64::MAX, None));
+    }
+
+    /// The third re-check of #685 (NEW-1): a thread reserves one of the
+    /// live intents with the insert of its task — made, already its own,
+    /// or refused (the cap reached, or no entry made): no record then; the
+    /// end of its call gives it back only for a value deleted then.
+    #[test]
+    fn an_intent_is_reserved_under_the_cap_and_given_back_at_the_call_s_end() {
+        const E2BIG: i64 = 7;
+        const ENOMEM: i64 = 12;
+        const EBUSY: i64 = 16;
+        const ENOENT: i64 = 2;
+        assert_eq!(intent_reserved(0), INTENT_RESERVED_NEW);
+        assert_eq!(intent_reserved(-EEXIST), INTENT_RESERVED_HELD);
+        for rc in [-E2BIG, -ENOMEM, -EBUSY, -ENOENT, -1, 1, EEXIST] {
+            assert_eq!(intent_reserved(rc), INTENT_RESERVE_FULL, "{rc}");
+        }
+        let all = [INTENT_RESERVED_NEW, INTENT_RESERVED_HELD, INTENT_RESERVE_FULL];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        assert!(intent_end_releases(0), "a value deleted now");
+        assert!(!intent_end_releases(-ENOENT), "none: nothing of this call reserved");
+        assert!(!intent_end_releases(-EBUSY), "not deleted: still counted");
+        // the cap bounds the agent's memory: about 500 bytes an intent
+        assert_eq!(MMAP_INTENT_LIVE_MAX, 32_768);
+        const { assert!(MMAP_INTENT_LIVE_MAX as u64 * 512 <= 16 << 20) };
     }
 
     /// The second re-check of #685 (R1): an intent the kernel could not
@@ -2802,8 +3000,28 @@ mod tests {
         assert!(mmap_lost_refuses(8, 7));
         assert!(mmap_lost_refuses(0, u64::MAX), "a wrapped sum");
         assert!(mmap_lost_refuses(3, 5), "an answer past the count");
-        assert_ne!(MMAP_LOST_COUNT, MMAP_LOST_ACK);
-        const { assert!(MMAP_LOST_COUNT < MMAP_LOST_SLOTS && MMAP_LOST_ACK < MMAP_LOST_SLOTS) };
+        let slots = [MMAP_LOST_COUNT, MMAP_LOST_ACK, MMAP_LOST_CAP, MMAP_LOST_START];
+        for (i, a) in slots.iter().enumerate() {
+            assert!(*a < MMAP_LOST_SLOTS, "slot {a} inside the map");
+            for b in &slots[i + 1..] {
+                assert_ne!(a, b, "one slot each");
+            }
+        }
+        assert_eq!(MMAP_LOST_SLOTS as usize, slots.len());
+    }
+
+    /// The third re-check of #685 (NEW-2): a start that did not carry the
+    /// intents over answers one short of the count — the next grant is
+    /// refused for exactly one mapping, at any count (a wrapped one
+    /// included), and answering it opens the following one.
+    #[test]
+    fn a_start_that_did_not_carry_the_intents_refuses_one_grant_for_one_mapping() {
+        for counted in [0, 1, 7, u64::MAX] {
+            let answer = mmap_lost_answer_not_carried(counted);
+            assert!(mmap_lost_refuses(counted, answer), "{counted}: refused");
+            assert_eq!(counted.wrapping_sub(answer), 1, "{counted}: one mapping");
+            assert!(!mmap_lost_refuses(counted, counted), "answered: open");
+        }
     }
 
     /// The review of #685's adversarial pass (B4): the census counts what

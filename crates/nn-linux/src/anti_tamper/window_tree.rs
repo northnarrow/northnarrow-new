@@ -3,7 +3,7 @@
 //! and what the kernel needs for a tree window (the design's section 8,
 //! "Kernel manifest").
 //!
-//! [`attach`] loads and attaches the seventeen programs ([`PROGRAMS`]), each pinned
+//! [`attach`] loads and attaches the twenty-two programs ([`PROGRAMS`]), each pinned
 //! under its own name in the pin root (`prog_<program>`, `link_<program>`:
 //! several share their hook with another program of the agent, and a deny
 //! hook's pin is named by its hook), the fresh one attached before the prior
@@ -22,8 +22,8 @@ use std::sync::OnceLock;
 
 use aya::maps::{Array, MapData};
 use aya::programs::links::FdLink;
-use aya::programs::{BtfTracePoint, Lsm};
-use aya::{Btf, Ebpf};
+use aya::programs::{BtfTracePoint, FExit, Lsm, ProgramError};
+use aya::{Btf, BtfError, Ebpf};
 use tracing::{info, warn};
 
 /// How a program attaches.
@@ -32,6 +32,9 @@ pub enum Kind {
     Lsm,
     /// A BTF tracepoint.
     TpBtf,
+    /// The third re-check of #685 (NEW-1): an fexit program, at a kernel
+    /// function's return.
+    FExit,
 }
 
 /// The tree's programs: `(program, how, hook or tracepoint)`, in the order
@@ -39,7 +42,7 @@ pub enum Kind {
 /// process), the judges, the guards, then the fork's two halves (a child
 /// joins only once what judges it runs; lot 2.3a's review of #647: its
 /// `task_alloc` half before the confirmation at `sched_process_fork`).
-pub const PROGRAMS: [(&str, Kind, &str); 17] = [
+pub const PROGRAMS: [(&str, Kind, &str); 22] = [
     ("tree_exit", Kind::TpBtf, "sched_process_exit"),
     ("tree_task_free", Kind::Lsm, "task_free"),
     ("tree_bprm_check", Kind::Lsm, "bprm_check_security"),
@@ -62,9 +65,33 @@ pub const PROGRAMS: [(&str, Kind, &str); 17] = [
     // its adversarial pass (B1): a shared writable mapping that passed
     // `mmap_file` judged again where `do_mmap` links it
     ("tree_mmap_addr", Kind::Lsm, "mmap_addr"),
+    // its third re-check (NEW-1): the intent `mmap_file` records ends with
+    // its call, whatever the call's outcome (`security_mmap_file`'s
+    // callers' returns)
+    ("tree_mmap_end", Kind::FExit, "vm_mmap_pgoff"),
+    ("tree_vmmap_end", Kind::FExit, "vm_mmap"),
+    ("tree_shmat_end", Kind::FExit, "do_shmat"),
+    ("tree_remap_end", Kind::FExit, "__x64_sys_remap_file_pages"),
+    ("tree_remap_ia32", Kind::FExit, IA32_REMAP_FILE_PAGES),
     ("tree_task_alloc", Kind::Lsm, "task_alloc"),
     ("tree_fork", Kind::TpBtf, "sched_process_fork"),
 ];
+
+/// The third re-check of #685 (NEW-1): the 32-bit `remap_file_pages`'s
+/// entry — on a kernel without 32-bit system calls (no IA32 emulation) the
+/// function is not there, and no call can record an intent through it:
+/// [`tree_remap_ia32`'s](PROGRAMS) absence is then nothing missing
+/// ([`optional_absent`]).
+pub const IA32_REMAP_FILE_PAGES: &str = "__ia32_sys_remap_file_pages";
+
+/// The third re-check of #685 (NEW-1): whether program `target`'s absence
+/// from this kernel is nothing missing — only [`IA32_REMAP_FILE_PAGES`],
+/// and only where the kernel's BTF has no such function (`absent`: its
+/// look-up's answer). Any other target, or a look-up that failed otherwise,
+/// is attached or missing.
+pub fn optional_absent(target: &str, absent: bool) -> bool {
+    target == IA32_REMAP_FILE_PAGES && absent
+}
 
 /// The fields the kernel reads for the lift test and the tree's judges
 /// (`common::btf_offsets`), each one a missing hook when this kernel does
@@ -183,6 +210,31 @@ pub const KERNEL_MANIFEST: &[(&str, &str, [Has; 6])] = {
             [Y; 6],
         ),
         (
+            "vm_mmap_pgoff",
+            "an mmap's intent ends with its call (fexit)",
+            [Y; 6],
+        ),
+        (
+            "vm_mmap",
+            "the kernel's own mappings' intents end with their call (fexit)",
+            [Y; 6],
+        ),
+        (
+            "do_shmat",
+            "a shmat's intent ends with its call (fexit)",
+            [Y; 6],
+        ),
+        (
+            "__x64_sys_remap_file_pages",
+            "a remap_file_pages's intent ends with its call (fexit)",
+            [Y; 6],
+        ),
+        (
+            IA32_REMAP_FILE_PAGES,
+            "a 32-bit remap_file_pages's intent ends with its call (fexit; absent without 32-bit calls, and nothing to end)",
+            [Y; 6],
+        ),
+        (
             "file_open, inode_* (the deny hooks)",
             "the freeze of the system code, PID 1's leased link removal",
             [Y; 6],
@@ -254,13 +306,31 @@ pub fn attach(ebpf: &mut Ebpf, btf: &Btf, pin_root: Option<&Path>) -> Result<(),
     let zeroed = zero_closed(ebpf);
     let mut missing = Vec::new();
     for (name, kind, target) in PROGRAMS {
-        if let Err(e) = attach_one(ebpf, btf, pin_root, name, kind, target) {
-            dump_verifier_log(name, &e);
-            missing.push(format!("{name} ({target}): {e}"));
+        match attach_one(ebpf, btf, pin_root, name, kind, target) {
+            Ok(Attached::Yes) => {}
+            // the third re-check of #685 (NEW-1): the 32-bit entry's end, on
+            // a kernel without 32-bit calls — nothing to end, nothing missing
+            Ok(Attached::NotOnThisKernel) => info!(
+                program = name,
+                function = target,
+                "trusted-installer window per process tree: the kernel has no such function \
+                 (no 32-bit calls) — nothing to end there"
+            ),
+            Err(e) => {
+                dump_verifier_log(name, &e);
+                missing.push(format!("{name} ({target}): {e}"));
+            }
         }
     }
     if let Err(e) = zeroed {
         missing.push(format!("{TREE_CLOSED_MAP_NAME} not emptied: {e}"));
+    }
+    // the third re-check of #685 (NEW-2)
+    if let Err(e) = count_intents_not_carried(pin_root, INTENTS_BEFORE.get().copied()) {
+        missing.push(format!(
+            "{}: the mapping intents not carried over by this start not counted ({e})",
+            common::wire::TREE_MMAP_LOST_MAP_NAME
+        ));
     }
     let outcome = if missing.is_empty() {
         info!(
@@ -300,6 +370,15 @@ fn zero_closed(ebpf: &mut Ebpf) -> Result<(), String> {
     a.set(0, &[0u64; 2], 0).map_err(|e| e.to_string())
 }
 
+/// What [`attach_one`] did with a program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Attached {
+    Yes,
+    /// The third re-check of #685 (NEW-1): an [`optional_absent`] target
+    /// this kernel's BTF does not have.
+    NotOnThisKernel,
+}
+
 fn attach_one(
     ebpf: &mut Ebpf,
     btf: &Btf,
@@ -307,7 +386,7 @@ fn attach_one(
     name: &str,
     kind: Kind,
     target: &str,
-) -> Result<(), String> {
+) -> Result<Attached, String> {
     let prog = ebpf
         .program_mut(name)
         .ok_or_else(|| format!("program {name} missing from the eBPF object"))?;
@@ -326,12 +405,26 @@ fn attach_one(
             let id = p.attach().map_err(|e| format!("{e:#}"))?;
             p.take_link(id).map_err(|e| format!("{e:#}"))?.into()
         }
+        Kind::FExit => {
+            let p = <&mut FExit>::try_from(prog).map_err(|e| e.to_string())?;
+            match p.load(target, btf) {
+                Ok(()) => {}
+                Err(ProgramError::Btf(BtfError::UnknownBtfTypeName { .. }))
+                    if optional_absent(target, true) =>
+                {
+                    return Ok(Attached::NotOnThisKernel);
+                }
+                Err(e) => return Err(format!("{e:#}")),
+            }
+            let id = p.attach().map_err(|e| format!("{e:#}"))?;
+            p.take_link(id).map_err(|e| format!("{e:#}"))?.into()
+        }
     };
     let Some(root) = pin_root else {
         // no bpffs: attached for this start (the descriptor kept for the
         // agent's life)
         HELD.lock().push(fd_link);
-        return Ok(());
+        return Ok(Attached::Yes);
     };
     let (prog_path, link_path) = pin_paths(root, name);
     antitamper_bpf::purge_stale_pin(&link_path);
@@ -344,7 +437,111 @@ fn attach_one(
         .map_err(|e| format!("pinning {name} to {}: {e:#}", prog_path.display()))?;
     antitamper_bpf::held::pin_link(fd_link, &link_path)
         .map_err(|e| format!("pinning {name}'s link to {}: {e:#}", link_path.display()))?;
-    Ok(())
+    Ok(Attached::Yes)
+}
+
+/// The third re-check of #685 (NEW-2): what the pin root held of the
+/// mapping intents before the object's load ([`note_intents_before_load`]).
+/// The intents' map (`TREE_MMAP_INTENT`, BPF task storage) is pinned by
+/// name: a restart in the same root reuses it, and a call between its two
+/// hooks keeps its value. An upgrade's start makes it fresh (a fresh root,
+/// the predecessor's set in the handover beside it, with its own maps).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IntentsBefore {
+    /// A pin root at all (without one the tree window is refused).
+    pub pinned: bool,
+    /// The intents' map pinned in the root: the load reuses it.
+    pub intent_pin: bool,
+    /// An earlier set's `tree_mmap_file` pinned in the root.
+    pub recorder_in_root: bool,
+    /// An earlier set's `tree_mmap_file` pinned in the upgrade's handover
+    /// beside the root (the predecessor's set).
+    pub recorder_in_handover: bool,
+}
+
+/// The third re-check of #685 (NEW-2): whether this start counts one
+/// mapping lost (the answer of `TREE_MMAP_LOST` one short of its count:
+/// the next grant refused once, named) — when an earlier set recorded
+/// intents this start's map does not hold: its pin gone from the root
+/// while the set's recorder is pinned there, or the predecessor's set in
+/// the handover while no start of this root counted it yet
+/// (`starts_counted`, `TREE_MMAP_LOST`'s START slot: a start that stopped
+/// before counting is followed by one that does). A call held between its
+/// two hooks across the change of sets is judged by no set's values.
+pub fn intents_not_carried(before: IntentsBefore, starts_counted: u64) -> bool {
+    before.pinned
+        && ((!before.intent_pin && before.recorder_in_root)
+            || (before.recorder_in_handover && starts_counted == 0))
+}
+
+/// [`IntentsBefore`] from what `pin_root` holds now (before the load).
+pub fn intents_before(pin_root: Option<&Path>) -> IntentsBefore {
+    let Some(root) = pin_root else {
+        return IntentsBefore::default();
+    };
+    let there = |p: &Path| antitamper_bpf::kernel_roots::symlink_metadata(p).is_ok();
+    let recorder = |dir: &Path| there(&pin_paths(dir, "tree_mmap_file").1);
+    IntentsBefore {
+        pinned: true,
+        intent_pin: there(&root.join(common::wire::TREE_MMAP_INTENT_MAP_NAME)),
+        recorder_in_root: recorder(root),
+        recorder_in_handover: antitamper_bpf::handover_dir(root).is_some_and(|d| recorder(&d)),
+    }
+}
+
+/// [`intents_before`], read by the multiplexer before the object's load
+/// (which pins a map it makes), for [`attach`].
+static INTENTS_BEFORE: OnceLock<IntentsBefore> = OnceLock::new();
+
+/// The third re-check of #685 (NEW-2): [`intents_before`] kept for this
+/// start's [`attach`] — called before the object's load.
+pub fn note_intents_before_load(pin_root: Option<&Path>) -> IntentsBefore {
+    let before = intents_before(pin_root);
+    let _ = INTENTS_BEFORE.set(before);
+    before
+}
+
+/// The third re-check of #685 (NEW-2): at a start whose intents are not
+/// carried over ([`intents_not_carried`]), one mapping counted lost — the
+/// answer written first (a start stopped before the START slot's write
+/// counts again: one refusal still), then the count of such starts.
+/// `Ok(true)`: counted. `Err`: the tree window is refused for this start
+/// ([`attach`]: a loss that cannot be counted is never let through).
+fn count_intents_not_carried(
+    pin_root: Option<&Path>,
+    before: Option<IntentsBefore>,
+) -> Result<bool, String> {
+    use antitamper_bpf::per_cpu;
+    use common::window_tree::{
+        mmap_lost_answer_not_carried, MMAP_LOST_ACK, MMAP_LOST_COUNT, MMAP_LOST_START,
+    };
+    let before = before.ok_or("the pin root not read before the object's load")?;
+    let Some(root) = pin_root.filter(|_| before.pinned) else {
+        return Ok(false);
+    };
+    let name = common::wire::TREE_MMAP_LOST_MAP_NAME;
+    let md = MapData::from_pin(root.join(name)).map_err(|e| format!("opening pinned {name}: {e}"))?;
+    let lost: aya::maps::PerCpuArray<MapData, u64> =
+        aya::maps::PerCpuArray::try_from(aya::maps::Map::PerCpuArray(md))
+            .map_err(|e| e.to_string())?;
+    let starts = per_cpu::get(&lost, MMAP_LOST_START)
+        .map_err(|e| e.to_string())?
+        .first()
+        .copied()
+        .ok_or("no CPU's slot")?;
+    if !intents_not_carried(before, starts) {
+        return Ok(false);
+    }
+    let counted = per_cpu::sum(&lost, MMAP_LOST_COUNT).map_err(|e| e.to_string())?;
+    per_cpu::set(&lost, MMAP_LOST_ACK, mmap_lost_answer_not_carried(counted), 0)
+        .map_err(|e| e.to_string())?;
+    per_cpu::set(&lost, MMAP_LOST_START, starts.wrapping_add(1), 0).map_err(|e| e.to_string())?;
+    warn!(
+        "trusted-installer window per process tree: the mapping intents an earlier set recorded \
+         are not carried over by this start (an upgrade's handover, or their pin gone) — counted \
+         as one lost, the next tree grant is refused once"
+    );
+    Ok(true)
 }
 
 /// What a tree window lacks on this kernel and this start (`[]`: nothing):
@@ -421,6 +618,96 @@ mod tests {
         assert_eq!(MANIFEST_KERNELS.len(), 6);
     }
 
+    /// The third re-check of #685 (NEW-1): an intent ends with every call
+    /// that can record one — each caller of `security_mmap_file` has its
+    /// end (fexit) among the programs; only the 32-bit entry's may be
+    /// absent, and only where the kernel has no such function.
+    #[test]
+    fn every_call_that_records_an_intent_has_its_end() {
+        let ends: Vec<&str> = PROGRAMS
+            .iter()
+            .filter(|(_, k, _)| *k == Kind::FExit)
+            .map(|(_, _, t)| *t)
+            .collect();
+        assert_eq!(
+            ends,
+            [
+                "vm_mmap_pgoff",
+                "vm_mmap",
+                "do_shmat",
+                "__x64_sys_remap_file_pages",
+                IA32_REMAP_FILE_PAGES
+            ]
+        );
+        assert!(optional_absent(IA32_REMAP_FILE_PAGES, true));
+        assert!(!optional_absent(IA32_REMAP_FILE_PAGES, false), "present: attached");
+        for (_, _, t) in PROGRAMS {
+            if t != IA32_REMAP_FILE_PAGES {
+                assert!(!optional_absent(t, true), "{t}: never optional");
+            }
+        }
+        // the ends attach before the fork's halves, after the judges
+        let pos = |n: &str| PROGRAMS.iter().position(|(p, _, _)| *p == n).unwrap();
+        assert!(pos("tree_mmap_file") < pos("tree_mmap_end"));
+        assert!(pos("tree_remap_ia32") < pos("tree_task_alloc"));
+    }
+
+    /// The third re-check of #685 (NEW-2): the intents' map pinned is
+    /// carried; made fresh while an earlier set recorded intents — its pin
+    /// gone from the root, or an upgrade's predecessor in the handover not
+    /// counted yet by this root — one mapping is counted lost; at a boot's
+    /// first start, at a restart in the same root, or once counted, none.
+    #[test]
+    fn intents_not_carried_across_a_change_of_sets_are_counted_once() {
+        let b = |intent_pin, recorder_in_root, recorder_in_handover| IntentsBefore {
+            pinned: true,
+            intent_pin,
+            recorder_in_root,
+            recorder_in_handover,
+        };
+        assert!(!intents_not_carried(b(false, false, false), 0), "a boot's first start");
+        assert!(!intents_not_carried(b(true, true, false), 0), "a restart: carried");
+        assert!(intents_not_carried(b(false, true, false), 0), "the pin gone");
+        assert!(intents_not_carried(b(false, true, false), 3), "the pin gone again");
+        assert!(intents_not_carried(b(false, false, true), 0), "an upgrade's start");
+        assert!(intents_not_carried(b(true, true, true), 0), "a start stopped before counting");
+        assert!(!intents_not_carried(b(true, true, true), 1), "counted once for the root");
+        assert!(!intents_not_carried(b(false, false, true), 1));
+        assert!(!intents_not_carried(IntentsBefore::default(), 0), "no pin root");
+        let unpinned = IntentsBefore {
+            pinned: false,
+            ..b(false, true, true)
+        };
+        assert!(!intents_not_carried(unpinned, 0));
+        // the pin's name is the map's
+        let src = include_str!(concat!(
+            env!("NN_REPO_ROOT"),
+            "/agent-ebpf/src/window_maps.rs"
+        ));
+        assert!(src.contains(&format!(
+            "pub static {}: TaskStorage<",
+            common::wire::TREE_MMAP_INTENT_MAP_NAME
+        )));
+        // read from the pin root
+        assert_eq!(intents_before(None), IntentsBefore::default());
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("northnarrow");
+        std::fs::create_dir(&root).unwrap();
+        assert_eq!(intents_before(Some(&root)), b(false, false, false));
+        std::fs::write(pin_paths(&root, "tree_mmap_file").1, b"").unwrap();
+        assert_eq!(intents_before(Some(&root)), b(false, true, false));
+        std::fs::write(root.join(common::wire::TREE_MMAP_INTENT_MAP_NAME), b"").unwrap();
+        assert_eq!(intents_before(Some(&root)), b(true, true, false));
+        let handover = antitamper_bpf::handover_dir(&root).unwrap();
+        std::fs::create_dir(&handover).unwrap();
+        assert_eq!(intents_before(Some(&root)), b(true, true, false));
+        std::fs::write(pin_paths(&handover, "tree_mmap_file").1, b"").unwrap();
+        assert_eq!(intents_before(Some(&root)), b(true, true, true));
+        // not read before the load: refused, never let through
+        assert!(count_intents_not_carried(Some(&root), None).is_err());
+        assert_eq!(count_intents_not_carried(None, Some(IntentsBefore::default())), Ok(false));
+    }
+
     #[test]
     fn the_fork_is_attached_last_and_the_exit_first() {
         assert_eq!(PROGRAMS[0].0, "tree_exit");
@@ -471,6 +758,7 @@ mod tests {
                 Kind::TpBtf => {
                     format!("#[btf_tracepoint(function = \"{target}\")]\npub fn {name}(")
                 }
+                Kind::FExit => format!("#[fexit(function = \"{target}\")]\npub fn {name}("),
             };
             assert!(src.contains(&attr), "{attr}");
         }

@@ -353,6 +353,11 @@ impl<G: ExecGuards> SensorMultiplexer<G> {
         crate::cgroup_join::prepare_pins(&mut loader, pin_root, joined_entries);
         // Lot 285: the module files' write history, beside it too.
         crate::module_writes::prepare_pins(&mut loader, pin_root);
+        // Lot 2.8e (the third re-check of #685, NEW-2): whether the mapping
+        // intents' map is pinned already (a restart reuses it) — read before
+        // the load pins a fresh one; the tree's attach counts the intents an
+        // earlier set recorded that this start does not carry over.
+        crate::anti_tamper::window_tree::note_intents_before_load(pin_root);
         let mut ebpf = loader
             .load(EBPF_BYTES)
             .with_context(|| "loading eBPF object (BTF, maps, programs)")?;

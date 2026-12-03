@@ -21,15 +21,19 @@
 //! * [`TREE_MMAP_INTENT`]: each thread's shared writable mapping between
 //!   its two hooks (BPF task storage, the thread's own value), and
 //!   [`TREE_MMAP_LOST`]: the ones whose value the kernel could not make
-//!   outside a window (the second re-check of #685, R1).
+//!   outside a window (the second re-check of #685, R1); [`TREE_MMAP_LIVE`]:
+//!   the threads that hold one, at most `MMAP_INTENT_LIVE_MAX` (its third
+//!   re-check, NEW-1: a value lives only while its call does).
 //!
-//! All pinned by name but the ring (process-local, as every event ring)
-//! and the intents (process-local, each thread's own): a restarted agent
-//! zeroes them at its start (boot-zero), and the drops and the sequence
-//! counted while no agent ran are read by the next start; the intents not
-//! followed are never zeroed (the next grant judges them). The per-tree
-//! decisions that read them are lot 2.3's; nothing here lifts or refuses
-//! anything.
+//! All pinned by name but the ring (process-local, as every event ring): a
+//! restarted agent zeroes the window's state at its start (boot-zero), and
+//! the drops and the sequence counted while no agent ran are read by the
+//! next start; the intents, their reservations and the count of those not
+//! followed are never zeroed — a call between its two hooks across a
+//! restart is judged by the next start's programs on the same values (the
+//! third re-check of #685, NEW-2), and the next grant judges the count. The
+//! per-tree decisions that read them are lot 2.3's; nothing here lifts or
+//! refuses anything.
 
 use core::ffi::c_void;
 
@@ -42,7 +46,9 @@ use aya_ebpf::{
     macros::{btf_map, map},
     maps::{Array, HashMap, PerCpuArray, RingBuf},
 };
-use northnarrow_common::window_tree::{CENSUS_SLOT_WORDS, MMAP_INTENT_WORDS, MMAP_LOST_SLOTS};
+use northnarrow_common::window_tree::{
+    CENSUS_SLOT_WORDS, MMAP_INTENT_LIVE_MAX, MMAP_INTENT_WORDS, MMAP_LOST_SLOTS,
+};
 use northnarrow_common::wire::{
     FrozenName, FsGrantV2, InodeKey, TreeMember, WindowEventRaw, WindowLease, FROZEN_ALIASES_MAX,
     FROZEN_INODES_MAX, FROZEN_MOUNTS_MAX, FROZEN_NAMES_MAX, TREE_CGROUP_FILES_MAX, TREE_MEMBERS_MAX, TREE_PENDING_MAX,
@@ -107,8 +113,10 @@ pub static FROZEN_MOUNTS: HashMap<InodeKey, u64> = HashMap::pinned(FROZEN_MOUNTS
 #[map]
 pub static FROZEN_CENSUS: Array<[u64; CENSUS_SLOT_WORDS]> = Array::pinned(1, 0);
 
-/// `ENOENT`: no value for the task (the kernel's delete).
-const ENOENT: i64 = 2;
+/// `LIBBPF_PIN_BY_NAME`: the loader pins the map by its name in the pin
+/// root and a later start reuses the pin (aya-obj reads a BTF map's
+/// `pinning`).
+const LIBBPF_PIN_BY_NAME: usize = 1;
 
 /// The second re-check of #685 (R1): a BPF task-storage map
 /// (`BPF_MAP_TYPE_TASK_STORAGE`, kernel 5.11 and later): one value per
@@ -121,7 +129,10 @@ const ENOENT: i64 = 2;
 /// `btf_map_def!`), written out for one value type — the loader reads the
 /// map from the object's BTF (`.maps`), and aya 0.16 hands it out as
 /// `Map::Unsupported`, which `nn_linux::sensors::ebpf_object::object_loader`
-/// allows (no user space reads it).
+/// allows (no user space reads it). The third re-check of #685 (NEW-2):
+/// pinned by name with the window's other maps (`pinning`), so a call
+/// between its two hooks across an agent restart is judged on its value by
+/// the next start's programs.
 #[repr(C)]
 pub struct TaskStorage<T> {
     r#type: *const [i32; BPF_MAP_TYPE_TASK_STORAGE as usize],
@@ -129,6 +140,7 @@ pub struct TaskStorage<T> {
     value: *const T,
     max_entries: *const [i32; 0],
     map_flags: *const [i32; BPF_F_NO_PREALLOC as usize],
+    pinning: *const [i32; LIBBPF_PIN_BY_NAME],
 }
 
 // SAFETY: the fields are the BTF layout's placeholders, null and never
@@ -144,6 +156,7 @@ impl<T> TaskStorage<T> {
             value: core::ptr::null(),
             max_entries: core::ptr::null(),
             map_flags: core::ptr::null(),
+            pinning: core::ptr::null(),
         }
     }
 
@@ -152,7 +165,7 @@ impl<T> TaskStorage<T> {
     /// not make it (memory) — or, before 6.2, when the kernel's lock of
     /// task storage is held on this CPU (a task preempted inside a
     /// task-storage call: a look-up answers nothing either; see
-    /// [`TaskStorage::absent`]).
+    /// [`TaskStorage::delete`]).
     #[inline(always)]
     pub fn current(&self, create: bool) -> Option<*mut T> {
         let flags = if create {
@@ -177,22 +190,20 @@ impl<T> TaskStorage<T> {
         }
     }
 
-    /// Whether the running thread has no value — told by the kernel's
-    /// delete (`-ENOENT`), for a look-up that answered nothing: before 6.2
-    /// that is also the answer while the kernel's lock of task storage is
-    /// held on this CPU (`-EBUSY` here); a value found is deleted (its
-    /// call's intent could not be read). The second re-check of #685 (R1).
+    /// The third re-check of #685 (NEW-1): the running thread's value
+    /// deleted — the kernel's answer: 0 (deleted now), `-ENOENT` (none),
+    /// `-EBUSY` (before 6.2, its lock of task storage held on this CPU: the
+    /// value stays).
     #[inline(always)]
-    pub fn absent(&self) -> bool {
+    pub fn delete(&self) -> i64 {
         // SAFETY: the helper takes this map and the running task (a BTF
         // pointer the verifier types) and returns 0 or an error number.
-        let r = unsafe {
+        unsafe {
             bpf_task_storage_delete(
                 self as *const Self as *mut c_void,
                 bpf_get_current_task_btf(),
             )
-        };
-        r == -ENOENT
+        }
     }
 }
 
@@ -205,12 +216,28 @@ impl<T> TaskStorage<T> {
 #[btf_map]
 pub static TREE_MMAP_INTENT: TaskStorage<[u64; MMAP_INTENT_WORDS]> = TaskStorage::new();
 
+/// The third re-check of #685 (NEW-1): the threads that hold an intent, by
+/// their `task_struct` (the value unused) — a value lives only while its
+/// mapping call does (`crate::window_tree::intent_end`, at the end of
+/// every call, success or failure) and at most `MMAP_INTENT_LIVE_MAX` live
+/// at once: the kernel keeps the hash's entry count (no atomics in this
+/// crate), and an insert past `max_entries` fails — no record then, as one
+/// the kernel could not make. The agent's memory cgroup pays at most the
+/// cap's values and entries, whatever the number of threads. Pinned with
+/// the intents (NEW-2), never zeroed: an entry goes with its value, or with
+/// its task (`crate::window_tree::tree_task_free`).
+#[map]
+pub static TREE_MMAP_LIVE: HashMap<u64, u8> = HashMap::pinned(MMAP_INTENT_LIVE_MAX, BPF_F_NO_PREALLOC);
+
 /// The second re-check of #685 (R1): per CPU, at
 /// `common::window_tree::MMAP_LOST_COUNT`, the shared writable mappings
 /// whose intent the kernel could not record and that the freeze did not
 /// refuse (`common::window_tree::INTENT_UNRECORDED_COUNT`; increments
 /// only); at `MMAP_LOST_ACK`, the count the agent last answered (the
-/// agent's alone, the same in every CPU's slot). Read by the agent at each grant once its census has run
+/// agent's alone, the same in every CPU's slot); its third re-check: at
+/// `MMAP_LOST_CAP`, per CPU, those past the cap of live intents (NEW-1), at
+/// `MMAP_LOST_START`, the agent's count of the starts that did not carry an
+/// earlier set's intents over (NEW-2). Read by the agent at each grant once its census has run
 /// (`common::wire::TREE_MMAP_LOST_MAP_NAME`): a count past the answer
 /// refuses the window, named. Pinned, never zeroed by the agent: the
 /// losses while no agent runs are the next grant's.

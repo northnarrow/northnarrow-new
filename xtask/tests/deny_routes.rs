@@ -680,7 +680,7 @@ const SITES: &[(&str, &str, usize, Route)] = &[
         "tree_mmap_file",
         2,
         Enforced(
-            "while a tree window is open, an outsider's MAP_SHARED (or MAP_SHARED_VALIDATE) mapping of a descriptor open for writing of the system's code: no store through a mapping escapes the freeze (lot 2.8e, A6); and one whose call cannot be followed to where the kernel links it (its intent not recorded: the review of #685's adversarial pass, B1)",
+            "while a tree window is open, an outsider's MAP_SHARED (or MAP_SHARED_VALIDATE) mapping of a descriptor open for writing of the system's code: no store through a mapping escapes the freeze (lot 2.8e, A6); and one whose call cannot be followed to where the kernel links it (its intent not recorded: the review of #685's adversarial pass, B1; or past the cap of live intents: its third re-check, NEW-1)",
         ),
     ),
     (
@@ -688,7 +688,7 @@ const SITES: &[(&str, &str, usize, Route)] = &[
         "tree_mmap_addr",
         2,
         Enforced(
-            "while a tree window is open, an outsider's shared writable mapping of the system's code judged again where do_mmap links it, under the mm's lock: one that passed mmap_file before the window and waited for the lock (the review of #685's adversarial pass, B1); and an outsider's mapping call whose intent cannot be read back there (before 6.2, the kernel's lock of task storage held on the CPU: the second re-check of #685, R1)",
+            "while a tree window is open, an outsider's shared writable mapping of the system's code judged again where do_mmap links it, under the mm's lock: one that passed mmap_file before the window and waited for the lock (the review of #685's adversarial pass, B1); and an outsider's mapping call whose intent cannot be read back there (before 6.2, the kernel's lock of task storage held on the CPU: the second re-check of #685, R1), in any ABI's table (its third re-check, NEW-3)",
         ),
     ),
     (

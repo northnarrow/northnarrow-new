@@ -64,10 +64,12 @@ use aya_ebpf::{
         bpf_get_current_pid_tgid, bpf_get_current_task, bpf_ktime_get_boot_ns, bpf_ktime_get_ns,
         bpf_probe_read_kernel, generated,
     },
-    macros::{btf_tracepoint, lsm, map},
+    bindings::BPF_NOEXIST,
+    macros::{btf_tracepoint, fexit, lsm, map},
     maps::{Array, PerCpuArray},
-    programs::{BtfTracePointContext, LsmContext},
+    programs::{BtfTracePointContext, FExitContext, LsmContext},
 };
+use northnarrow_common::epg::TS_COMPAT;
 use northnarrow_common::exec_marks::CODE_ANONYMOUS;
 use northnarrow_common::window_tree::{
     caller_state_verdict, child_joins, denial_class, entry_is_process, env_head_dangerous, exec_verdict,
@@ -84,7 +86,8 @@ use northnarrow_common::window_tree::{
     CENSUS_TID_CODE, CENSUS_TID_SUBTREE, CENSUS_UNREAD, FREEZE_WALK, MMAP_INTENT_NR_UNKNOWN,
 };
 use northnarrow_common::window_tree::{
-    intent_may_follow, intent_unrecorded, INTENT_UNRECORDED_COUNT, INTENT_UNRECORDED_REFUSE, MMAP_LOST_COUNT,
+    intent_end_releases, intent_may_follow, intent_reserved, intent_unrecorded, INTENT_RESERVED_NEW,
+    INTENT_RESERVE_FULL, INTENT_UNRECORDED_COUNT, INTENT_UNRECORDED_REFUSE, MMAP_LOST_CAP, MMAP_LOST_COUNT,
 };
 use northnarrow_common::wire::{
     start_ticks, FrozenName, FsGrantV2, InodeKey, TreeMember, DENIAL_WINDOW_EXEC_EVICTED, DENIAL_WINDOW_PID1_LEASE,
@@ -105,15 +108,17 @@ use crate::btf_offsets::{
     TASK_STRUCT_GROUP_LEADER_OFFSET, TASK_STRUCT_MM_OFFSET, TASK_STRUCT_NSPROXY_OFFSET,
     TASK_STRUCT_PTRACE_OFFSET, TASK_STRUCT_REAL_PARENT_OFFSET, TASK_STRUCT_SECCOMP_MODE_OFFSET,
     TASK_STRUCT_SIGNAL_OFFSET, TASK_STRUCT_START_BOOTTIME_OFFSET, TASK_STRUCT_STATE_OFFSET,
-    TASK_STRUCT_TGID_OFFSET, USER_NAMESPACE_INUM_OFFSET, VFSMOUNT_MNT_ROOT_OFFSET,
+    TASK_STRUCT_TGID_OFFSET, TASK_STRUCT_TI_STATUS_OFFSET, USER_NAMESPACE_INUM_OFFSET, VFSMOUNT_MNT_ROOT_OFFSET,
     VM_AREA_STRUCT_VM_FILE_OFFSET, VM_AREA_STRUCT_VM_FLAGS_OFFSET,
 };
 use crate::window_maps::{
     emit_window_event, FROZEN_ALIASES, FROZEN_CENSUS, FROZEN_INODES, FROZEN_NAMES, FS_GRANT_V2, TREE_MMAP_INTENT, TREE_CGROUP_FILES, TREE_MEMBERS, TREE_PENDING,
-    TREE_MMAP_LOST, WINDOW_LEASES,
+    TREE_MMAP_LIVE, TREE_MMAP_LOST, WINDOW_LEASES,
 };
 
 const EPERM: c_int = 1;
+/// `ENOENT`: no value for the task (the kernel's delete).
+const ENOENT: i64 = 2;
 /// `PROT_EXEC`, `VM_EXEC`.
 const PROT_EXEC: u64 = 0x4;
 const VM_EXEC: u64 = 0x4;
@@ -1721,6 +1726,12 @@ pub fn tree_task_free(ctx: LsmContext) -> i32 {
         if task.is_null() {
             return 0;
         }
+        // the third re-check of #685 (NEW-1): a task freed with an intent's
+        // reservation (its value the kernel frees right after this hook: a
+        // call whose end could not delete it) gives it back
+        if TREE_MMAP_LIVE.get(&(task as u64)).is_some() {
+            let _ = TREE_MMAP_LIVE.remove(&(task as u64));
+        }
         // a fork that failed after `task_alloc` (or a task freed before its
         // confirmation): its span goes, while a tree grant is armed
         if matches!(grant_now(), Some(g) if g.generation != 0) {
@@ -1971,17 +1982,19 @@ unsafe fn file_key(file: u64) -> InodeKey {
 }
 
 /// The second re-check of #685 (R1): a shared writable mapping whose intent
-/// the kernel could not record (`TREE_MMAP_INTENT` not made: memory) —
-/// refused, signed, when the freeze judges the caller now (an outsider in
-/// a window, pending or open: [`outsider_in_window`]); otherwise counted
-/// (`TREE_MMAP_LOST`) and let through, and the next window's grant is
-/// refused, named — for any process but the agent's family, which the
-/// freeze never judges. Counted before the window is read again: a grant
-/// made pending in between either reads the count once its census has run
-/// (the agent's read comes after its census, milliseconds later), or this
-/// call sees the grant and is refused.
+/// the kernel could not record (`TREE_MMAP_INTENT` not made: memory; its
+/// third re-check, NEW-1: or not reserved, `capped`, the cap of live
+/// intents reached) — refused, signed, when the freeze judges the caller
+/// now (an outsider in a window, pending or open: [`outsider_in_window`]);
+/// otherwise counted (`TREE_MMAP_LOST`, and the losses past the cap apart)
+/// and let through, and the next window's grant is refused, named — for
+/// any process but the agent's family, which the freeze never judges.
+/// Counted before the window is read again: a grant made pending in
+/// between either reads the count once its census has run (the agent's
+/// read comes after its census, milliseconds later), or this call sees the
+/// grant and is refused.
 #[inline(always)]
-fn intent_unrecorded_refuses() -> bool {
+fn intent_unrecorded_refuses(capped: bool) -> bool {
     let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
     let family = crate::task_kill::is_exempt_pid(tgid);
     let mut v = intent_unrecorded(family, outsider_in_window().is_some());
@@ -1991,21 +2004,99 @@ fn intent_unrecorded_refuses() -> bool {
             // interleaved run loses still moves the count)
             unsafe { *p += 1 };
         }
+        if capped {
+            if let Some(p) = TREE_MMAP_LOST.get_ptr_mut(MMAP_LOST_CAP) {
+                // SAFETY: as above
+                unsafe { *p += 1 };
+            }
+        }
         v = intent_unrecorded(family, outsider_in_window().is_some());
     }
     v == INTENT_UNRECORDED_REFUSE
+}
+
+/// The third re-check of #685 (NEW-1): the thread's intent recorded for
+/// `mmap_addr` — under the cap of live intents first (its task reserved in
+/// `TREE_MMAP_LIVE`: made now, or already the thread's), then in its own
+/// value. `None`: recorded; `Some(capped)`: not — past the cap (`true`), or
+/// the value not made (`false`: memory; before 6.2, the kernel's lock of
+/// task storage held on this CPU), a reservation made for it given back.
+#[inline(always)]
+unsafe fn intent_record(intent: u64) -> Option<bool> {
+    // SAFETY: the running thread's own value and its own task's entry.
+    unsafe {
+        let task = bpf_get_current_task();
+        let rc = match TREE_MMAP_LIVE.insert(&task, &0u8, u64::from(BPF_NOEXIST)) {
+            Ok(()) => 0,
+            Err(e) => e as i64,
+        };
+        let reserved = intent_reserved(rc);
+        if reserved == INTENT_RESERVE_FULL {
+            return Some(true);
+        }
+        match TREE_MMAP_INTENT.current(true) {
+            Some(p) => {
+                *p = [intent, syscall_nr()];
+                None
+            }
+            None => {
+                if reserved == INTENT_RESERVED_NEW {
+                    let _ = TREE_MMAP_LIVE.remove(&task);
+                }
+                Some(false)
+            }
+        }
+    }
+}
+
+/// The third re-check of #685 (NEW-1): the end of the thread's intent —
+/// its value deleted and, for a value deleted now
+/// ([`intent_end_releases`]), its reservation given back; the kernel's
+/// answer to the delete returned (`-ENOENT`: none; before 6.2, `-EBUSY`:
+/// the value and its reservation stay, counted, until the thread's next
+/// mapping call ends or it is freed). Run at the end of every call that can
+/// record one, whatever its outcome ([`tree_mmap_end`], [`tree_vmmap_end`],
+/// [`tree_shmat_end`], [`tree_remap_end`], [`tree_remap_ia32`]), and by a
+/// mapping call that records none: an idle thread holds nothing.
+#[inline(always)]
+fn intent_end() -> i64 {
+    let rc = TREE_MMAP_INTENT.delete();
+    if intent_end_releases(rc) {
+        // SAFETY: a helper call with no argument.
+        let task = unsafe { bpf_get_current_task() };
+        let _ = TREE_MMAP_LIVE.remove(&task);
+    }
+    rc
+}
+
+/// The third re-check of #685 (NEW-3): whether the current call is a
+/// 32-bit one (`TS_COMPAT` in `thread_info.status`, set while an `int
+/// 0x80` or `sysenter` call runs); `None` unread.
+#[inline(always)]
+unsafe fn compat_now() -> Option<bool> {
+    // SAFETY: the running task's field, read through the helper only.
+    unsafe {
+        let ti = off_opt!(TASK_STRUCT_TI_STATUS_OFFSET)?;
+        let task = bpf_get_current_task() as *const u8;
+        read_u32(task.add(ti)).map(|status| status & TS_COMPAT != 0)
+    }
 }
 
 /// The second re-check of #685 (R1): a look-up of the thread's intent on
 /// `mmap_addr` that answered nothing, where the kernel cannot tell none
 /// from none readable (before 6.2, its lock of task storage held on this
 /// CPU): refused when the call may carry an intent
-/// ([`intent_may_follow`]), the freeze judges the caller (an outsider in a
-/// window) and the kernel's delete does not answer that there is none — a
-/// call whose intent cannot be read is never let through unjudged there.
+/// ([`intent_may_follow`]: its third re-check, NEW-3, by the call's ABI —
+/// a 32-bit or an x32 call in its own table), the freeze judges the caller
+/// (an outsider in a window) and the kernel's delete does not answer that
+/// there is none (a value found is deleted, its reservation given back:
+/// [`intent_end`]) — a call whose intent cannot be read is never let
+/// through unjudged there.
 #[inline(always)]
 fn intent_unreadable_refuses(nr: u64) -> bool {
-    intent_may_follow(nr) && outsider_in_window().is_some() && !TREE_MMAP_INTENT.absent()
+    // SAFETY: the running task's field, read through the helper only.
+    let compat = unsafe { compat_now() };
+    intent_may_follow(nr, compat) && outsider_in_window().is_some() && intent_end() != -ENOENT
 }
 
 /// `mmap_file(struct file *file, unsigned long reqprot, unsigned long prot,
@@ -2035,22 +2126,21 @@ pub fn tree_mmap_file(ctx: LsmContext) -> i32 {
         // the review of #685's adversarial pass (B1): this thread's latest
         // call, judged again at `mmap_addr` ([`tree_mmap_addr`]) — its
         // re-check (N2): in this system call only; its second re-check
-        // (R1): in the thread's own storage, no table to fill
+        // (R1): in the thread's own storage, no table to fill; its third
+        // (NEW-1): under the cap of live intents, until the call's end
         if intent != 0 {
-            match TREE_MMAP_INTENT.current(true) {
-                Some(p) => *p = [intent, syscall_nr()],
-                None => {
-                    // not followed to its end: refused and signed inside a
-                    // window only; outside one, counted for the next grant
-                    if intent_unrecorded_refuses() {
-                        crate::inode_protect::emit_attempt(FS_OP_SHARED_MAP_UNFOLLOWED, file_key(intent));
-                        return -EPERM;
-                    }
+            if let Some(capped) = intent_record(intent) {
+                // not followed to its end: refused and signed inside a
+                // window only; outside one, counted for the next grant
+                if intent_unrecorded_refuses(capped) {
+                    crate::inode_protect::emit_attempt(FS_OP_SHARED_MAP_UNFOLLOWED, file_key(intent));
+                    return -EPERM;
                 }
             }
-        } else if let Some(p) = TREE_MMAP_INTENT.current(false) {
-            // a stale intent (a call that failed before `mmap_addr`) dropped
-            (*p)[0] = 0;
+        } else {
+            // a call that records none: an intent its thread kept (an
+            // earlier call's end could not delete it) goes now
+            let _ = intent_end();
         }
         let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
         if TREE_MEMBERS.get(&tgid).is_none() {
@@ -2077,7 +2167,9 @@ pub fn tree_mmap_file(ctx: LsmContext) -> i32 {
 /// (`window_tree::intent_follows`) — a stale intent (a call that failed
 /// before this hook) is dropped by the thread's next `get_unmapped_area`
 /// of another call (`brk`, a moving `mremap`, `shmat`), never judged on a
-/// file that may be gone; and with the thread (its own storage).
+/// file that may be gone; and with the thread (its own storage). Its third
+/// re-check (NEW-1): the call's end deletes it ([`intent_end`]): a stale
+/// intent is one whose end the kernel could not delete (before 6.2).
 #[lsm(hook = "mmap_addr")]
 pub fn tree_mmap_addr(_ctx: LsmContext) -> i32 {
     // SAFETY: the file (held by the system call for its length) is read
@@ -2110,6 +2202,65 @@ pub fn tree_mmap_addr(_ctx: LsmContext) -> i32 {
             }
         }
     }
+    0
+}
+
+// ── the third re-check of #685 (NEW-1): an intent ends with its call ────
+//
+// Each call that can record an intent (`security_mmap_file`'s callers) has
+// its end here, success or failure: the thread's value and its reservation
+// go ([`intent_end`]). A call the kernel fails between `mmap_file` and
+// `mmap_addr` (a zero length, `shmat` over a mapping without `SHM_REMAP`, a
+// lock wait cut by a fatal signal, `remap_file_pages` whose mapping changed)
+// leaves nothing on an idle thread: the values live only while their calls
+// do, at most `MMAP_INTENT_LIVE_MAX` of them (`TREE_MMAP_LIVE`).
+
+/// `unsigned long vm_mmap_pgoff(struct file *, unsigned long addr, unsigned
+/// long len, unsigned long prot, unsigned long flag, unsigned long pgoff)`
+/// returned: the end of an `mmap` of every ABI (`mmap`, `mmap2`,
+/// `old_mmap`, x32's).
+#[fexit(function = "vm_mmap_pgoff")]
+pub fn tree_mmap_end(_ctx: FExitContext) -> i32 {
+    let _ = intent_end();
+    0
+}
+
+/// `unsigned long vm_mmap(struct file *, unsigned long addr, unsigned long
+/// len, unsigned long prot, unsigned long flag, unsigned long offset)`
+/// returned: the end of the kernel's own mappings for a caller (the ELF
+/// loader, a driver's mapping ioctl) — where the compiler made
+/// `vm_mmap_pgoff` part of it.
+#[fexit(function = "vm_mmap")]
+pub fn tree_vmmap_end(_ctx: FExitContext) -> i32 {
+    let _ = intent_end();
+    0
+}
+
+/// `long do_shmat(int shmid, char __user *shmaddr, int shmflg, ulong
+/// *raddr, unsigned long shmlba)` returned: the end of a `shmat` (and of
+/// the 32-bit `ipc`'s `SHMAT`).
+#[fexit(function = "do_shmat")]
+pub fn tree_shmat_end(_ctx: FExitContext) -> i32 {
+    let _ = intent_end();
+    0
+}
+
+/// `long __x64_sys_remap_file_pages(const struct pt_regs *)` returned: the
+/// end of a `remap_file_pages` (x86_64's and x32's), which calls
+/// `security_mmap_file` since 6.12 (and where a stable kernel took that
+/// fix).
+#[fexit(function = "__x64_sys_remap_file_pages")]
+pub fn tree_remap_end(_ctx: FExitContext) -> i32 {
+    let _ = intent_end();
+    0
+}
+
+/// `long __ia32_sys_remap_file_pages(const struct pt_regs *)` returned: the
+/// end of a 32-bit `remap_file_pages` (absent from a kernel without 32-bit
+/// calls: nothing to end there).
+#[fexit(function = "__ia32_sys_remap_file_pages")]
+pub fn tree_remap_ia32(_ctx: FExitContext) -> i32 {
+    let _ = intent_end();
     0
 }
 

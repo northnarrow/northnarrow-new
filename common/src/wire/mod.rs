@@ -2344,11 +2344,15 @@ pub const FS_OP_FREEZE_HOLD: u8 = 70;
 /// window's tree). Anyone else's but the family's is let through and
 /// counted ([`TREE_MMAP_LOST_MAP_NAME`]), and the next window's grant is
 /// refused, named: unfollowed, a mapping made before a window opened
-/// could be linked after its census. Also, at `mmap_addr`, a mapping call
-/// of such an outsider (`mmap`, `shmat`, `remap_file_pages`) whose record
-/// cannot be read back (before 6.2, the kernel's lock of task storage held
-/// on that CPU), `target_dev`/`target_ino` 0. An impairment (`target_dev`/
-/// `target_ino` = the file's inode). Minor ([`is_minor_denial`]).
+/// could be linked after its census. Its third re-check (NEW-1): or not
+/// recorded because `window_tree::MMAP_INTENT_LIVE_MAX` intents were live
+/// (mapping calls between their two hooks), the same way. Also, at
+/// `mmap_addr`, a mapping call of such an outsider (`mmap`, `shmat`,
+/// `remap_file_pages`, in any ABI's table: the third re-check, NEW-3) whose
+/// record cannot be read back (before 6.2, the kernel's lock of task
+/// storage held on that CPU), `target_dev`/`target_ino` 0. An impairment
+/// (`target_dev`/`target_ino` = the file's inode). Minor
+/// ([`is_minor_denial`]).
 pub const FS_OP_SHARED_MAP_UNFOLLOWED: u8 = 71;
 
 /// The second re-check of #685 (R1, lot 2.8e): the pinned per-CPU count of
@@ -2357,6 +2361,12 @@ pub const FS_OP_SHARED_MAP_UNFOLLOWED: u8 = 71;
 /// by the agent at each grant, once its census has run — any since the
 /// last grant refuses the window, named. Never zeroed by the agent.
 pub const TREE_MMAP_LOST_MAP_NAME: &str = "TREE_MMAP_LOST";
+
+/// The third re-check of #685 (NEW-2, lot 2.8e): the intents' map (BPF task
+/// storage), pinned by this name in the pin root: a later start in the
+/// same root reuses it, so a call between its two hooks across a restart
+/// keeps its value.
+pub const TREE_MMAP_INTENT_MAP_NAME: &str = "TREE_MMAP_INTENT";
 
 /// Lot 2.3a: the pinned map of the block devices that back the agent's
 /// files, keyed by the kernel's `dev_t` (`MKDEV`: major << 20 | minor), as

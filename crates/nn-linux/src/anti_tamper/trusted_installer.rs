@@ -3160,6 +3160,23 @@ fn census_pass(
     Ok(walked)
 }
 
+/// The second re-check of #685 (R1): `TREE_MMAP_LOST` read
+/// ([`TreeMaps::mmap_lost`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MmapLost {
+    /// Every CPU's count of the mappings whose second check was lost,
+    /// summed (`MMAP_LOST_COUNT`).
+    pub counted: u64,
+    /// The agent's last answer (`MMAP_LOST_ACK`, one CPU's slot).
+    pub answered: u64,
+    /// The third re-check of #685 (NEW-1): of the count, those past the cap
+    /// of live intents, summed (`MMAP_LOST_CAP`).
+    pub capped: u64,
+    /// Its NEW-2: the starts that did not carry an earlier set's intents
+    /// over (`MMAP_LOST_START`, one CPU's slot).
+    pub starts: u64,
+}
+
 /// The second re-check of #685 (R1): the grant's refusal when the count of
 /// the shared writable mappings whose second check the kernel could not
 /// record (`TREE_MMAP_LOST`: a mapping of a file opened for writing made
@@ -3169,7 +3186,12 @@ fn census_pass(
 /// such a mapping could have been linked after the census, unseen).
 fn mmap_lost(maps: &mut dyn TreeMaps) -> Option<String> {
     use common::wire::TREE_MMAP_LOST_MAP_NAME;
-    let (counted, answered) = match maps.mmap_lost() {
+    let MmapLost {
+        counted,
+        answered,
+        capped,
+        starts,
+    } = match maps.mmap_lost() {
         Ok(v) => v,
         Err(e) => {
             return Some(format!(
@@ -3183,10 +3205,11 @@ fn mmap_lost(maps: &mut dyn TreeMaps) -> Option<String> {
     }
     let why = format!(
         "{} shared writable mapping(s) of a file opened for writing since the last grant whose \
-         second check the kernel could not record ({TREE_MMAP_LOST_MAP_NAME}: no memory for the \
-         thread's record) — one could have been linked after the census of the frozen code; \
-         asking again opens the window if no other is lost",
-        counted.wrapping_sub(answered)
+         second check the kernel could not record ({TREE_MMAP_LOST_MAP_NAME}: {}) — one could \
+         have been linked after the census of the frozen code; asking again opens the window if \
+         no other is lost",
+        counted.wrapping_sub(answered),
+        mmap_lost_causes(capped, starts)
     );
     Some(match maps.answer_mmap_lost(counted) {
         Ok(()) => why,
@@ -3194,6 +3217,36 @@ fn mmap_lost(maps: &mut dyn TreeMaps) -> Option<String> {
             format!("{why} (and the count not answered: {e} — the next grant is refused too)")
         }
     })
+}
+
+/// The third re-check of #685: the causes of the lost mappings' count, as
+/// `TREE_MMAP_LOST` keeps them since it was made — `capped`, those not
+/// recorded because `MMAP_INTENT_LIVE_MAX` mapping calls were between their
+/// two checks (NEW-1); `starts`, the starts that did not carry an earlier
+/// set's intents over (NEW-2: one each); any other, no memory for the
+/// thread's record.
+fn mmap_lost_causes(capped: u64, starts: u64) -> String {
+    let mut causes = Vec::new();
+    if capped > 0 {
+        causes.push(format!(
+            "{capped} past the cap of {} mapping calls between their two checks",
+            common::window_tree::MMAP_INTENT_LIVE_MAX
+        ));
+    }
+    if starts > 0 {
+        causes.push(format!(
+            "{starts} at an agent's start that did not carry an earlier set's intents over (an \
+             upgrade)"
+        ));
+    }
+    if causes.is_empty() {
+        "no memory for the thread's record".to_string()
+    } else {
+        format!(
+            "{} since the count began; any other, no memory for the thread's record",
+            causes.join(", ")
+        )
+    }
 }
 
 /// A refused arming's members taken out again; `why`, with what could not
@@ -3222,9 +3275,10 @@ trait TreeMaps {
     fn zero_closed(&mut self) -> std::result::Result<(), String>;
     /// The second re-check of #685 (R1): `TREE_MMAP_LOST` — every CPU's
     /// count of the mappings whose second check was lost, summed, and the
-    /// agent's last answer. No default: a map set that cannot read it
-    /// refuses every grant ([`mmap_lost`]).
-    fn mmap_lost(&mut self) -> std::result::Result<(u64, u64), String>;
+    /// agent's last answer; its third re-check: and their causes counted
+    /// ([`MmapLost`]). No default: a map set that cannot read it refuses
+    /// every grant ([`mmap_lost`]).
+    fn mmap_lost(&mut self) -> std::result::Result<MmapLost, String>;
     /// The second re-check of #685 (R1): `TREE_MMAP_LOST`'s answer set to
     /// `counted`.
     fn answer_mmap_lost(&mut self, counted: u64) -> std::result::Result<(), String>;
@@ -3524,18 +3578,24 @@ impl TreeMaps for PinnedTreeMaps<'_> {
         self.guard_conf()?.get(&0, 0).map_err(|e| e.to_string())
     }
 
-    fn mmap_lost(&mut self) -> std::result::Result<(u64, u64), String> {
-        use common::window_tree::{MMAP_LOST_ACK, MMAP_LOST_COUNT};
+    fn mmap_lost(&mut self) -> std::result::Result<MmapLost, String> {
+        use common::window_tree::{MMAP_LOST_ACK, MMAP_LOST_CAP, MMAP_LOST_COUNT, MMAP_LOST_START};
         let m = self.lost()?;
         // lot 353 (#563 F2): no per-thread read of /sys by path
-        let counted =
-            antitamper_bpf::per_cpu::sum(&m, MMAP_LOST_COUNT).map_err(|e| e.to_string())?;
-        let answered = antitamper_bpf::per_cpu::get(&m, MMAP_LOST_ACK)
-            .map_err(|e| e.to_string())?
-            .first()
-            .copied()
-            .ok_or("no CPU's slot")?;
-        Ok((counted, answered))
+        let sum = |slot| antitamper_bpf::per_cpu::sum(&m, slot).map_err(|e| e.to_string());
+        let first = |slot| {
+            antitamper_bpf::per_cpu::get(&m, slot)
+                .map_err(|e| e.to_string())?
+                .first()
+                .copied()
+                .ok_or_else(|| "no CPU's slot".to_string())
+        };
+        Ok(MmapLost {
+            counted: sum(MMAP_LOST_COUNT)?,
+            answered: first(MMAP_LOST_ACK)?,
+            capped: sum(MMAP_LOST_CAP)?,
+            starts: first(MMAP_LOST_START)?,
+        })
     }
 
     fn answer_mmap_lost(&mut self, counted: u64) -> std::result::Result<(), String> {
@@ -4079,6 +4139,8 @@ mod tests {
         guard_unarmed: bool,
         /// `TREE_MMAP_LOST`: the count and the answer
         lost: (u64, u64),
+        /// `TREE_MMAP_LOST`: the causes counted (past the cap, at a start)
+        lost_causes: (u64, u64),
         /// `TREE_MMAP_LOST` unreadable
         lost_unread: bool,
         /// `TREE_MMAP_LOST`'s answer not written
@@ -4092,12 +4154,17 @@ mod tests {
         fn mount_guard_host(&mut self) -> std::result::Result<u64, String> {
             Ok(u64::from(!self.guard_unarmed))
         }
-        fn mmap_lost(&mut self) -> std::result::Result<(u64, u64), String> {
+        fn mmap_lost(&mut self) -> std::result::Result<MmapLost, String> {
             self.reads.push(format!("lost@{}", self.ops.len()));
             if self.lost_unread {
                 return Err("EPERM".to_string());
             }
-            Ok(self.lost)
+            Ok(MmapLost {
+                counted: self.lost.0,
+                answered: self.lost.1,
+                capped: self.lost_causes.0,
+                starts: self.lost_causes.1,
+            })
         }
         fn answer_mmap_lost(&mut self, counted: u64) -> std::result::Result<(), String> {
             if self.lost_unanswered {
@@ -4676,9 +4743,51 @@ mod tests {
         assert!(pending < answered && answered < zeroed, "{:?}", maps.ops);
         assert_eq!(maps.ops.last().map(String::as_str), Some("clear members"));
         assert_eq!(maps.lost, (5, 5));
+        assert!(e.contains("no memory for the thread's record"), "{e}");
+        assert!(!e.contains("past the cap") && !e.contains("an upgrade"), "{e}");
         // asked again, nothing else lost: the window opens
         assert!(arm(&ov, &mut maps, &host(), &[]).is_ok());
         assert!(ov.tree_window_open());
+    }
+
+    /// The third re-check of #685: a grant refused for lost mappings names
+    /// their causes as counted — past the cap of live intents (NEW-1), at a
+    /// start that did not carry an earlier set's intents over (NEW-2) — and
+    /// is refused once, as for a record the kernel had no memory for.
+    #[test]
+    fn a_lost_mapping_s_refusal_names_the_cap_and_the_start() {
+        let ov = tree_override();
+        let mut maps = FakeMaps {
+            lost: (9, 2),
+            lost_causes: (4, 0),
+            ..FakeMaps::default()
+        };
+        let e = arm(&ov, &mut maps, &host(), &[]).unwrap_err();
+        assert!(e.contains("7 shared writable mapping(s)"), "{e}");
+        assert!(
+            e.contains(&format!(
+                "4 past the cap of {} mapping calls between their two checks",
+                common::window_tree::MMAP_INTENT_LIVE_MAX
+            )),
+            "{e}"
+        );
+        assert!(!e.contains("an upgrade"), "{e}");
+        assert!(arm(&ov, &mut maps, &host(), &[]).is_ok(), "refused once");
+        // a fresh override: one window at a time
+        let ov = tree_override();
+        let mut maps = FakeMaps {
+            lost: (0, u64::MAX),
+            lost_causes: (0, 1),
+            ..FakeMaps::default()
+        };
+        let e = arm(&ov, &mut maps, &host(), &[]).unwrap_err();
+        assert!(e.contains("1 shared writable mapping(s)"), "{e}");
+        assert!(
+            e.contains("1 at an agent's start that did not carry an earlier set's intents over"),
+            "{e}"
+        );
+        assert!(!e.contains("past the cap"), "{e}");
+        assert!(arm(&ov, &mut maps, &host(), &[]).is_ok(), "refused once");
     }
 
     /// The second re-check of #685 (R1): a count that cannot be read
@@ -5980,7 +6089,7 @@ mod tests {
         fn zero_closed(&mut self) -> std::result::Result<(), String> {
             self.base.zero_closed()
         }
-        fn mmap_lost(&mut self) -> std::result::Result<(u64, u64), String> {
+        fn mmap_lost(&mut self) -> std::result::Result<MmapLost, String> {
             self.base.mmap_lost()
         }
         fn answer_mmap_lost(&mut self, counted: u64) -> std::result::Result<(), String> {
