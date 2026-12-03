@@ -1703,12 +1703,22 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
         line("tree_mmap_file", l);
     }
     for l in [
+        "let nr = syscall_nr();",
         "let Some(p) = TREE_MMAP_INTENT.current(false) else {",
+        "if intent_unreadable_refuses(nr) {",
         "if intent[0] == 0 {",
         "(*p)[0] = 0;",
+        "if !intent_follows(intent[1], nr) {",
     ] {
         line("tree_mmap_addr", l);
     }
+    // the call that may carry an intent, the caller the freeze judges, and
+    // the kernel's own answer that there is none — all three, in this order
+    // (the delete only where the other two hold)
+    line(
+        "intent_unreadable_refuses",
+        "intent_may_follow(nr) && outsider_in_window().is_some() && !TREE_MMAP_INTENT.absent()",
+    );
     let wm = code("agent-ebpf/src/window_maps.rs");
     for l in [
         "let flags = if create {",
@@ -1719,6 +1729,15 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
             "current: no line `{l}`"
         );
     }
+    // none, told by the kernel's delete (`-ENOENT`); `-EBUSY` (before 6.2)
+    // or a value found are not none
+    for l in ["bpf_task_storage_delete(", "r == -ENOENT"] {
+        assert!(
+            body(&wm, "absent").lines().any(|x| x.trim() == l),
+            "absent: no line `{l}`"
+        );
+    }
+    assert!(wm.lines().any(|x| x == "const ENOENT: i64 = 2;"));
     in_order(
         &wm,
         &[
@@ -1740,13 +1759,21 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
     in_order(
         body(&w, "tree_mmap_addr"),
         &[
+            "let nr = syscall_nr();",
             "TREE_MMAP_INTENT.current(false)",
+            // the second re-check of #685 (R1): a look-up that answered
+            // nothing, where none and none readable (before 6.2) look the
+            // same — refused, signed, where `intent_unreadable_refuses` says
+            "if intent_unreadable_refuses(nr) {",
+            "emit_attempt(FS_OP_SHARED_MAP_UNFOLLOWED, InodeKey { dev: 0, ino: 0 })",
+            "return -EPERM;",
+            "return 0;",
             "let intent = *p;",
             "if intent[0] == 0 {",
             "return 0;",
             "(*p)[0] = 0;",
             // the re-check of #685 (N2): only in the call that set it
-            "if !intent_follows(intent[1], syscall_nr()) {",
+            "if !intent_follows(intent[1], nr) {",
             "return 0;",
             "let f = intent[0] as *const u8;",
             "frozen_now(dentry as u64, u64::from(FS_OP_SHARED_MAP), 0, 0)",

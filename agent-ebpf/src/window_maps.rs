@@ -37,7 +37,7 @@ use aya_ebpf::{
     bindings::{bpf_map_type::BPF_MAP_TYPE_TASK_STORAGE, BPF_LOCAL_STORAGE_GET_F_CREATE},
     helpers::{
         bpf_get_smp_processor_id, bpf_ktime_get_boot_ns,
-        generated::{bpf_get_current_task_btf, bpf_task_storage_get},
+        generated::{bpf_get_current_task_btf, bpf_task_storage_delete, bpf_task_storage_get},
     },
     macros::{btf_map, map},
     maps::{Array, HashMap, PerCpuArray, RingBuf},
@@ -107,6 +107,9 @@ pub static FROZEN_MOUNTS: HashMap<InodeKey, u64> = HashMap::pinned(FROZEN_MOUNTS
 #[map]
 pub static FROZEN_CENSUS: Array<[u64; CENSUS_SLOT_WORDS]> = Array::pinned(1, 0);
 
+/// `ENOENT`: no value for the task (the kernel's delete).
+const ENOENT: i64 = 2;
+
 /// The second re-check of #685 (R1): a BPF task-storage map
 /// (`BPF_MAP_TYPE_TASK_STORAGE`, kernel 5.11 and later): one value per
 /// thread, made by the thread's first `get` with
@@ -146,8 +149,10 @@ impl<T> TaskStorage<T> {
 
     /// The running thread's value (`create`: made, zeroed, when it has
     /// none); `None` when it has none — or, `create`, when the kernel could
-    /// not make it (memory; before 6.2, another task-storage call in flight
-    /// on this CPU).
+    /// not make it (memory) — or, before 6.2, when the kernel's lock of
+    /// task storage is held on this CPU (a task preempted inside a
+    /// task-storage call: a look-up answers nothing either; see
+    /// [`TaskStorage::absent`]).
     #[inline(always)]
     pub fn current(&self, create: bool) -> Option<*mut T> {
         let flags = if create {
@@ -170,6 +175,24 @@ impl<T> TaskStorage<T> {
         } else {
             Some(p as *mut T)
         }
+    }
+
+    /// Whether the running thread has no value — told by the kernel's
+    /// delete (`-ENOENT`), for a look-up that answered nothing: before 6.2
+    /// that is also the answer while the kernel's lock of task storage is
+    /// held on this CPU (`-EBUSY` here); a value found is deleted (its
+    /// call's intent could not be read). The second re-check of #685 (R1).
+    #[inline(always)]
+    pub fn absent(&self) -> bool {
+        // SAFETY: the helper takes this map and the running task (a BTF
+        // pointer the verifier types) and returns 0 or an error number.
+        let r = unsafe {
+            bpf_task_storage_delete(
+                self as *const Self as *mut c_void,
+                bpf_get_current_task_btf(),
+            )
+        };
+        r == -ENOENT
     }
 }
 

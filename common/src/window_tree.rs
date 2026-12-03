@@ -1247,6 +1247,24 @@ pub const fn intent_follows(set_nr: u64, now_nr: u64) -> bool {
     set_nr == now_nr
 }
 
+/// The system calls whose `mmap_file` can record an intent (x86_64's
+/// numbers): `mmap`, `shmat` and `remap_file_pages` (which calls the hook
+/// since 6.12).
+pub const MMAP_INTENT_CALLS: [u64; 3] = [9, 30, 216];
+
+/// The second re-check of #685 (R1): whether the current system call
+/// (`now_nr`) may carry an intent to judge on `mmap_addr` — one of
+/// [`MMAP_INTENT_CALLS`], or any where the number cannot be read (closed).
+/// A call that cannot (`mremap`, `brk`, an exec's own mappings) is never
+/// refused for an intent that could not be read.
+#[inline(always)]
+pub const fn intent_may_follow(now_nr: u64) -> bool {
+    now_nr == MMAP_INTENT_NR_UNKNOWN
+        || now_nr == MMAP_INTENT_CALLS[0]
+        || now_nr == MMAP_INTENT_CALLS[1]
+        || now_nr == MMAP_INTENT_CALLS[2]
+}
+
 /// The second re-check of #685 (R1): an intent the kernel could not record
 /// — the thread's own value (`TREE_MMAP_INTENT`, BPF task storage, freed
 /// with the thread: no table any process can fill) not made (memory) —
@@ -2720,6 +2738,26 @@ mod tests {
             MMAP_INTENT_NR_UNKNOWN
         ));
         assert!(!intent_follows(9, MMAP_INTENT_NR_UNKNOWN));
+    }
+
+    /// The second re-check of #685 (R1): an intent that cannot be read on
+    /// `mmap_addr` (before 6.2, the kernel's lock of task storage held on
+    /// that CPU) is judged only in a call that may carry one — `mmap`,
+    /// `shmat`, `remap_file_pages` (x86_64's numbers), or a number unread.
+    #[test]
+    fn an_unreadable_intent_is_judged_only_in_a_call_that_may_carry_one() {
+        // x86_64's system call table (arch/x86/entry/syscalls/syscall_64.tbl)
+        let (mmap, shmat, remap_file_pages) = (9u64, 30u64, 216u64);
+        let (munmap, brk, mremap, execve, mprotect) = (11u64, 12u64, 25u64, 59u64, 10u64);
+        assert_eq!(MMAP_INTENT_CALLS, [mmap, shmat, remap_file_pages]);
+        for nr in [mmap, shmat, remap_file_pages, MMAP_INTENT_NR_UNKNOWN] {
+            assert!(intent_may_follow(nr), "{nr}");
+        }
+        for nr in [
+            munmap, brk, mremap, execve, mprotect, 0, 8, 10, 29, 31, 215, 217,
+        ] {
+            assert!(!intent_may_follow(nr), "{nr}");
+        }
     }
 
     /// The second re-check of #685 (R1): an intent the kernel could not

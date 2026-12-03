@@ -2339,11 +2339,15 @@ pub const FS_OP_FREEZE_HOLD: u8 = 70;
 /// opened for writing whose second judgement (`mmap_addr`, the
 /// adversarial pass's B1) cannot be recorded — the kernel did not make the
 /// thread's record (its second re-check, R1: BPF task storage, no table to
-/// fill) — refused inside a window (pending or open), for any process but
-/// the agent's family. Outside a window such a mapping is let through and
+/// fill) — refused for a process the freeze judges in a window (pending or
+/// open: an outsider; neither the agent's family nor a lifted member of the
+/// window's tree). Anyone else's but the family's is let through and
 /// counted ([`TREE_MMAP_LOST_MAP_NAME`]), and the next window's grant is
 /// refused, named: unfollowed, a mapping made before a window opened
-/// could be linked after its census. An impairment (`target_dev`/
+/// could be linked after its census. Also, at `mmap_addr`, a mapping call
+/// of such an outsider (`mmap`, `shmat`, `remap_file_pages`) whose record
+/// cannot be read back (before 6.2, the kernel's lock of task storage held
+/// on that CPU), `target_dev`/`target_ino` 0. An impairment (`target_dev`/
 /// `target_ino` = the file's inode). Minor ([`is_minor_denial`]).
 pub const FS_OP_SHARED_MAP_UNFOLLOWED: u8 = 71;
 

@@ -3648,13 +3648,20 @@ allows the one map aya hands out as `Map::Unsupported`
 types). Each value is charged to the agent's memory cgroup while its
 thread lives: a few hundred bytes for each live thread that made such a
 mapping, bounded by the host's thread limit. When the kernel cannot make
-the value (memory), the call is refused, signed
+the value (memory; before 6.2 also while the kernel's lock of task
+storage is held on that CPU, by a task preempted inside a task-storage
+call on a fully preemptible kernel), the call is refused, signed
 (`shared_map_unfollowed`), only for a caller the freeze judges (an
-outsider in a window); anyone else's is let through and counted in the
-pinned per-CPU `TREE_MMAP_LOST`, and the agent, which reads the count
-after the census of the frozen code, refuses the next grant, named, and
-answers the count. A call that stays under way from before that refused
-grant until after the next grant's census is not seen (declared).
+outsider in a window); anyone else's but the agent's family's is let
+through and counted in the pinned per-CPU `TREE_MMAP_LOST`, and the
+agent, which reads the count after the census of the frozen code,
+refuses the next grant, named, and answers the count. A call that stays
+under way from before that refused grant until after the next grant's
+census is not seen (declared). Before 6.2 that lock also makes a
+look-up on `mmap_addr` answer nothing: where the call may carry an intent
+(`mmap`, `shmat`, `remap_file_pages`) and the freeze judges the caller,
+the kernel's delete tells none (`-ENOENT`) from none readable, and a call
+whose intent cannot be read is refused, signed, with no file named.
 
 ### 2. PID 1 is no deputy
 

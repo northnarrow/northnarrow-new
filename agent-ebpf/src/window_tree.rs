@@ -84,7 +84,7 @@ use northnarrow_common::window_tree::{
     CENSUS_TID_CODE, CENSUS_TID_SUBTREE, CENSUS_UNREAD, FREEZE_WALK, MMAP_INTENT_NR_UNKNOWN,
 };
 use northnarrow_common::window_tree::{
-    intent_unrecorded, INTENT_UNRECORDED_COUNT, INTENT_UNRECORDED_REFUSE, MMAP_LOST_COUNT,
+    intent_may_follow, intent_unrecorded, INTENT_UNRECORDED_COUNT, INTENT_UNRECORDED_REFUSE, MMAP_LOST_COUNT,
 };
 use northnarrow_common::wire::{
     start_ticks, FrozenName, FsGrantV2, InodeKey, TreeMember, DENIAL_WINDOW_EXEC_EVICTED, DENIAL_WINDOW_PID1_LEASE,
@@ -1996,6 +1996,18 @@ fn intent_unrecorded_refuses() -> bool {
     v == INTENT_UNRECORDED_REFUSE
 }
 
+/// The second re-check of #685 (R1): a look-up of the thread's intent on
+/// `mmap_addr` that answered nothing, where the kernel cannot tell none
+/// from none readable (before 6.2, its lock of task storage held on this
+/// CPU): refused when the call may carry an intent
+/// ([`intent_may_follow`]), the freeze judges the caller (an outsider in a
+/// window) and the kernel's delete does not answer that there is none — a
+/// call whose intent cannot be read is never let through unjudged there.
+#[inline(always)]
+fn intent_unreadable_refuses(nr: u64) -> bool {
+    intent_may_follow(nr) && outsider_in_window().is_some() && !TREE_MMAP_INTENT.absent()
+}
+
 /// `mmap_file(struct file *file, unsigned long reqprot, unsigned long prot,
 /// unsigned long flags)`: an executable mapping by a member. Lot 2.8e
 /// (A6): an outsider's shared mapping of the frozen code, of a descriptor
@@ -2071,7 +2083,16 @@ pub fn tree_mmap_addr(_ctx: LsmContext) -> i32 {
     // SAFETY: the file (held by the system call for its length) is read
     // through the helper only; the value is the running thread's own.
     unsafe {
+        let nr = syscall_nr();
         let Some(p) = TREE_MMAP_INTENT.current(false) else {
+            // none made (most calls) — or, before 6.2, none readable (the
+            // kernel's lock of task storage held on this CPU): such a call
+            // is refused, signed, where the freeze judges the caller and the
+            // call may carry an intent (the second re-check of #685, R1)
+            if intent_unreadable_refuses(nr) {
+                crate::inode_protect::emit_attempt(FS_OP_SHARED_MAP_UNFOLLOWED, InodeKey { dev: 0, ino: 0 });
+                return -EPERM;
+            }
             return 0;
         };
         let intent = *p;
@@ -2079,7 +2100,7 @@ pub fn tree_mmap_addr(_ctx: LsmContext) -> i32 {
             return 0;
         }
         (*p)[0] = 0;
-        if !intent_follows(intent[1], syscall_nr()) {
+        if !intent_follows(intent[1], nr) {
             return 0;
         }
         let f = intent[0] as *const u8;

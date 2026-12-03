@@ -681,7 +681,10 @@ not cause as an incident.
   namespace of a tree of more than 32 mounts, and a shared writable
   mapping, by a process outside the tree, of a file opened for writing
   whose second check the kernel cannot record (no memory for the thread's
-  own record). Outside a window such a mapping is never refused: it is
+  own record), and, before Linux 6.2 on a fully preemptible kernel, a
+  mapping call (`mmap`, `shmat`) by such a process that comes while the
+  kernel's lock of per-thread BPF storage is held on its CPU (its second
+  check cannot be read back). Outside a window such a mapping is never refused: it is
   counted, and the next window's grant is refused, naming the count
   (asked again, the window opens when no other was lost); one whose
   mapping call is still under way after that refusal, and completes after
