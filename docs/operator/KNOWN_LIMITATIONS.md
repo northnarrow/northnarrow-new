@@ -607,22 +607,18 @@ not cause as an incident.
   `a_held_program_is_refused_at_every_run_and_attach`;
   `a_held_program_still_loaded_after_its_window_is_signed_once`; lot 356;
   internal check Phase 3 §7.1.
-- **What root prepared before a window can still change the frozen code
-  during it.** While a window per process tree is open, the system's code
-  is frozen against every root process outside the tree, judged by the
-  path the kernel gives the agent. Measured in the lab (lot 2.8d), each of
-  these is let through and leaves no record of its own: a write through a
-  hard link made before the window outside the frozen directories; a file
-  opened `O_PATH` through its file handle, then reopened for writing or
-  given a new name, when it is not code by its mode (a `0644` library, a
-  hook's configuration); a writable shared mapping (`MAP_SHARED`) of a
-  descriptor opened before the window, or taken before it; a mount over a
-  frozen file that a mount already covered. A clean copy mounted over a
-  hook directory before the window hides a hook planted beneath it from
-  the check that refuses the window, and can be unmounted during the
-  window, unrecorded. While a window is open, a file handle opened by a
-  process outside the tree is refused and signed High, a cgroup's
-  directory included (systemd opens some by their handles). *For you:*
+- **Some routes root prepares before a window reach the frozen system
+  code during it.** While a window per process tree is open, the system's
+  code is frozen against every root process outside the tree. Some routes
+  that root prepares before the window reach frozen files other than by
+  their path and are not yet refused, and leave no record: a second name
+  made outside the frozen directories, a file handle, a writable shared
+  mapping, a mount stacked on an earlier one. A mount over a package
+  manager's hook directory, made before the window, blinds the check that
+  refuses the window, and is not held during it. While a window is open, a
+  file opened through its handle (other than `O_PATH`) by a process
+  outside the tree is refused and signed High, a cgroup's directory
+  included, which systemd opens that way: a false refusal. *For you:*
   before an upgrade, check that nothing is mounted over the package
   manager's directories or `/usr` (`findmnt`), keep windows short, and
   treat root's activity during a window as you would outside it.
@@ -630,13 +626,11 @@ not cause as an incident.
   gaps); lot 2.8d.
 - **From kernel 6.17, `file_setattr(2)` passes the guard of the agent's
   file flags.** The guard that refuses a change of the immutable or
-  append-only flag of the agent's files judges the `ioctl` route only
-  (`chattr`, `FS_IOC_FSSETXATTR`: refused and signed). The system call
-  `file_setattr(2)`, new in 6.17, changes the same flags without an
-  `ioctl`: measured on Ubuntu 26.04 (7.0), a root process cleared the
-  immutable flag of the agent's state directory and made its audit log
-  append-only, outside any window, and nothing was signed (the flags were
-  put back at once). *For you:* on a kernel from 6.17, compare the flags
+  append-only flag of the agent's files does not yet see the system call
+  `file_setattr(2)`, new in 6.17: measured on Ubuntu 26.04 (7.0), a root
+  process outside any window changed those flags of the agent's state
+  directory and audit log, and nothing was signed. `chattr` is still
+  refused and signed. *For you:* on a kernel from 6.17, compare the flags
   of the agent's directories and files (`lsattr`) with a fresh install's
   when you check the host. *Evidence:* `deploy/lab/adversarial/anti-tamper.sh`
   C127 (a known gap); lot 2.8d.

@@ -74,11 +74,20 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   systemd does); C126: a hook planted in `/etc/apt/apt.conf.d` (the
   pre-grant check refuses the window), then hidden by a clean copy bound
   over the directory before the window; C127: `file_setattr(2)` (6.17+)
-  against the flag guard. A known gap must be the action's own outcome: a
-  case whose window closed before it ended, whose helper stopped before
-  the action or failed on its own is a deviation, never OK nor a known
-  gap. The variants let through stay in the suite as known gaps (lot note
-  2.8d in `CAPABILITY_PROGRAM.md`).
+  against the flag guard. Controls by the object's own path (C122d in
+  `/etc/apt/apt.conf.d`, C126d in the cover) show the base freeze and the
+  records a fix must give; C123c (a store through a mapping taken before
+  the window) has a window of its own, so that a fix refusing the grant
+  while such a mapping exists leaves the other cases' window open. The
+  verdicts are stricter for the whole suite: a case whose helper stopped
+  before the action (`setup:`) is a deviation, never OK; a known gap must
+  be shown (a refusal reported, or the end state changed), so a helper
+  that did nothing and a window closed before the case ended are
+  deviations; and a known-gap case whose defence holds fails the run
+  until its marker is set to 0, so that a later regression reads as a
+  deviation. Cleanup checks its removals and waits bounded. The variants
+  let through stay in the suite as known gaps (lot note 2.8d in
+  `CAPABILITY_PROGRAM.md`).
 - Lot 2.8a: the benign-workload and fault-injection harness for the lab
   guests (`deploy/lab/benign/`, driven from the host by `host-run.sh`).
   Workloads: an apt/dnf package storm, `daemon-reload`/`daemon-reexec`

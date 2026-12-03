@@ -16543,3 +16543,27 @@ no level changed.
   kernel hands the freeze the real file's path; an upstream kernel before
   6.8 (and el9's) was not run. Every round ended with the package removed
   under a tty, no fixture, mount or `.local` left, the guests powered off.
+
+  The review of #683 made the verdicts stricter for the whole suite and
+  added two controls; the changed cases were re-run on Ubuntu 24.04 only
+  (03/12, with `main`'s agent after #682; 21 rows, 0 deviations, C127 N/A).
+  A helper that stopped before the action (`setup:`) is a deviation, never
+  OK; a known gap must be shown (a refusal reported, or the end state
+  changed), so a helper that did nothing is a deviation; a known-gap case
+  whose defence holds fails the run (`known gap closed`) until its marker
+  is set to 0, so that the fix's lot flips it and a later regression
+  reads as a deviation. C122d, the hook directory's file written by its
+  path inside the window, was refused, signed `deny=write` by the
+  helper's own pid, the file unchanged; C126d, a new file made by its
+  path in the cover inside C126's window, was refused, signed
+  `deny=create`, nothing made: both freezes are armed by the name, which
+  the aliases go around. C123c now has a window of its own over a holder
+  that alone mapped the file before it (the other cases' holder maps
+  nothing before their window), and expects the grant refused while such
+  a mapping exists: the window opened and the store went through, nothing
+  signed (a known gap, as before). The C125 gap is now shown by its own
+  refusal (`deny=read`, signed by the helper's pid) and the helper's
+  output; C126a's by the window's member having run. Every gap row of the
+  round was shown by the changed object or the refusal; the cleanup
+  checked its removals (none left), the package was removed under a tty,
+  the guest powered off.
