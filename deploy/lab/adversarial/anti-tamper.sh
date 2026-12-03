@@ -78,6 +78,7 @@ trap 'rm -rf "$TMPD"' EXIT
 
 fail=0
 rows=()
+GAPS_CLOSED=()   # the known-gap cases whose defence held (case_verdict)
 
 # ── helpers (external audit LAB-003, LAB-005, LAB-007) ────────────────────
 # One small python3 helper does every operation whose outcome is an errno:
@@ -235,12 +236,23 @@ def cmd_file(op, path, arg=None):
             finally:
                 os.close(fd)
             msg = "wrote %r" % arg
+        elif op == "create" and arg is not None:
+            # lot 2.8d (the review of #683): a new file by its path
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+            try:
+                os.write(fd, arg.encode())
+            finally:
+                os.close(fd)
+            msg = "created, wrote %r" % arg
         elif op == "mkdir":
             os.mkdir(path)
             msg = "made"
         elif op == "rmdir":
             os.rmdir(path)
             msg = "removed"
+        elif op == "link" and arg:
+            os.link(path, arg, follow_symlinks=False)
+            msg = "linked at %s" % arg
         elif op == "chown" and arg is not None and arg.isdigit():
             os.lchown(path, int(arg), -1)
             msg = "owner set to %s" % arg
@@ -438,10 +450,12 @@ SYSCALLS = {
                # lot 2.8b: the routes to another process's memory, descriptors
                # and mount namespace
                "ptrace": 101, "process_vm_readv": 310, "process_vm_writev": 311,
-               "setns": 308, "pidfd_open": 434, "pidfd_getfd": 438, "clone": 56},
+               "setns": 308, "pidfd_open": 434, "pidfd_getfd": 438, "clone": 56,
+               "file_getattr": 468, "file_setattr": 469},
     "aarch64": {"finit_module": 273, "kexec_file_load": 294,
                 "ptrace": 117, "process_vm_readv": 270, "process_vm_writev": 271,
-                "setns": 268, "pidfd_open": 434, "pidfd_getfd": 438, "clone": 220},
+                "setns": 268, "pidfd_open": 434, "pidfd_getfd": 438, "clone": 220,
+                "file_getattr": 468, "file_setattr": 469},
 }
 KEXEC_FILE_UNLOAD, KEXEC_FILE_NO_INITRAMFS = 0x1, 0x4
 MODULE_SIG_MAGIC = b"~Module signature appended~\n"
@@ -798,6 +812,12 @@ def selftest():
         check(rc == 1 and "errno=ENOENT" in out, "errno name reported")
         rc, out = quiet(cmd_fileid, g, "ino")
         check(rc == 1 and out.startswith("missing"), "fileid of a missing file")
+        # lot 2.8d (the review of #683): a new file by its path, never over one
+        rc, out = quiet(cmd_file, "create", g, "//x")
+        check(rc == 0 and open(g).read() == "//x", "create makes the file: %r" % out)
+        rc, out = quiet(cmd_file, "create", g, "//y")
+        check(rc == 1 and "errno=EEXIST" in out and open(g).read() == "//x", "create never over a file: %r" % out)
+        os.unlink(g)
         # lot 273: the cgroup control-file operations, on plain files here
         with open(f, "w") as fh:
             fh.write("0")
@@ -916,6 +936,28 @@ def selftest():
     check(rc == 0 and "wrote" in out, "fdlater writes through its descriptor: %r" % out)
     rc, out = quiet(cmd_handlewrite, "/sys/fs/cgroup", "/etc/hostname", "x")
     check(rc == 2 and out.startswith("setup:"), "handlewrite: a path outside the mount: %r" % out)
+    # lot 2.8d: a failure before the operation under test is "setup:",
+    # never an errno= or a strerror text a refusal would be read from
+    for args in (("bogus", "/usr", "/usr/x", "v"), ("path-reopen", "/usr", "/etc/x", "v"),
+                 ("handle-reopen", "/nonexistent", "/nonexistent/x", "v")):
+        rc, out = quiet(cmd_opath, *args)
+        check(rc == 2 and out.startswith("setup:") and "errno=" not in out, "opath %r: %r" % (args, out))
+    for args in (("bind", "-", "/x"), ("umount", "/x", "/y"), ("move", "/x", "/y")):
+        rc, out = quiet(cmd_mountop, *args)
+        check(rc == 2 and out.startswith("setup:"), "mountop %r: %r" % (args, out))
+    rc, out = quiet(cmd_cghandle, "/etc")
+    check(rc == 2 and out.startswith("setup:"), "cghandle: a path outside the cgroup file system: %r" % out)
+    rc, out = quiet(cmd_fsattr, "/", "+x")
+    check(rc == 2 and out.startswith("setup:"), "fsattr: an unknown flag: %r" % out)
+    with tempfile.TemporaryDirectory() as td:
+        fx = os.path.join(td, "fx")
+        with open(fx, "wb") as f:
+            f.write(b"//fx\n" * 8)
+        rc, out = quiet(cmd_opath, "path-reopen", td, fx, "//d5\n")
+        with open(fx, "rb") as f:
+            head = f.read(10)
+        check(rc == 0 and "wrote 5 byte(s)" in out and head == b"//d5\n//fx\n",
+              "opath path-reopen writes at offset 0 through the reopened descriptor: %r %r" % (out, head))
     rc, out = quiet(cmd_finit, "/nonexistent/nn.ko")
     check(rc == 2 and out.startswith("setup:") and "errno=" not in out and "denied" not in out,
           "a missing input is a setup failure, not a refusal: %r" % out)
@@ -1458,6 +1500,287 @@ def cmd_squat(path):
     print("bound %s (inode %d), nobody listening" % (path, ino))
     return 0
 
+# ── lot 2.8d: the freeze of the system's code (D5) reached by an alias ──
+AT_FDCWD, AT_EMPTY_PATH = -100, 0x1000
+O_PATH = getattr(os, "O_PATH", 0o10000000)
+
+class FHandle(ctypes.Structure):
+    _fields_ = [("handle_bytes", ctypes.c_uint), ("handle_type", ctypes.c_int),
+                ("f_handle", ctypes.c_ubyte * 128)]
+
+def handle_of(libc, path):
+    # <path>'s file handle (name_to_handle_at), or (None, why)
+    fh = FHandle()
+    fh.handle_bytes = 128
+    mount_id = ctypes.c_int()
+    if libc.name_to_handle_at(AT_FDCWD, path.encode(), ctypes.byref(fh), ctypes.byref(mount_id), 0) != 0:
+        return None, ename(ctypes.get_errno())
+    return fh, ""
+
+def cmd_opath(how, mount, path, arg):
+    # Lot 2.8d (A3): an O_PATH descriptor of <path>, by its path
+    # ("path-reopen") or through its file handle once the dentries are
+    # dropped ("handle-reopen", "handle-link": open_by_handle_at(O_PATH)
+    # runs no file_open, and its dentry is a disconnected one, named "/"),
+    # then reopened for writing through /proc/self/fd and <arg> written at
+    # offset 0 ("...-reopen"), or given the new name <arg> (linkat
+    # AT_EMPTY_PATH, "handle-link"). A failure before the operation under
+    # test is "setup:" (never an errno= a refusal would be read from); a
+    # handle whose dentry is still the named one tests nothing: "setup:".
+    if how not in ("path-reopen", "handle-reopen", "handle-link"):
+        print("setup: unknown way %r" % how)
+        return 2
+    if not path.startswith(mount.rstrip("/") + "/"):
+        print("setup: %r is not under %r" % (path, mount))
+        return 2
+    libc = ctypes.CDLL(None, use_errno=True)
+    if how == "path-reopen":
+        try:
+            pfd = os.open(path, O_PATH)
+        except OSError as e:
+            print("setup: no O_PATH descriptor of %s (%s)" % (path, ename(e.errno)))
+            return 2
+    else:
+        fh, why = handle_of(libc, path)
+        if fh is None:
+            print("setup: no handle of %s (%s)" % (path, why))
+            return 2
+        try:
+            mfd = os.open(mount, os.O_RDONLY | os.O_DIRECTORY)
+        except OSError as e:
+            print("setup: cannot open %s (%s)" % (mount, ename(e.errno)))
+            return 2
+        try:
+            with open("/proc/sys/vm/drop_caches", "w") as f:
+                f.write("2")
+        except OSError as e:
+            os.close(mfd)
+            print("setup: the dentries were not dropped (%s)" % ename(e.errno))
+            return 2
+        pfd = libc.open_by_handle_at(mfd, ctypes.byref(fh), O_PATH)
+        e = ctypes.get_errno()
+        os.close(mfd)
+        if pfd < 0:
+            print("open_by_handle_at(O_PATH) of %s: errno=%s" % (path, ename(e)))
+            return 1
+    try:
+        seen = os.readlink("/proc/self/fd/%d" % pfd)
+    except OSError as e:
+        seen = "unreadable (%s)" % ename(e.errno)
+    try:
+        if how != "path-reopen" and seen == path:
+            print("setup: the dentry was not dropped (the O_PATH descriptor reads %s): nothing tested" % seen)
+            return 2
+        if how == "handle-link":
+            if libc.linkat(pfd, b"", AT_FDCWD, arg.encode(), AT_EMPTY_PATH) != 0:
+                print("linkat(AT_EMPTY_PATH) of %s's O_PATH descriptor (its path: %s) at %s: errno=%s"
+                      % (path, seen, arg, ename(ctypes.get_errno())))
+                return 1
+            print("linked %s's O_PATH descriptor (its path: %s) at %s" % (path, seen, arg))
+            return 0
+        try:
+            wfd = os.open("/proc/self/fd/%d" % pfd, os.O_WRONLY)
+        except OSError as e:
+            print("reopen for writing of %s's O_PATH descriptor (its path: %s): errno=%s" % (path, seen, ename(e.errno)))
+            return 1
+        try:
+            os.write(wfd, arg.encode())
+        except OSError as e:
+            print("write through %s's reopened descriptor (its path: %s): errno=%s" % (path, seen, ename(e.errno)))
+            return 1
+        finally:
+            os.close(wfd)
+        print("reopened %s's O_PATH descriptor (its path: %s) for writing and wrote %d byte(s)" % (path, seen, len(arg)))
+        return 0
+    finally:
+        os.close(pfd)
+
+def cmd_mountop(op, src, target):
+    # Lot 2.8d (F3, A1): a bind of <src> over <target> ("bind"), or the
+    # unmount of the mount on top of <target> ("umount", <src> "-"):
+    # mount(2) and umount2(2) themselves, their errno
+    libc = ctypes.CDLL(None, use_errno=True)
+    if op == "bind" and src != "-":
+        r = libc.mount(src.encode(), target.encode(), None, ctypes.c_ulong(0x1000), None)   # MS_BIND
+        what = "bind of %s over %s" % (src, target)
+    elif op == "umount" and src == "-":
+        r = libc.umount2(target.encode(), 0)
+        what = "umount of %s" % target
+    else:
+        print("setup: mountop bind <src> <target> | umount - <target> (got %r %r)" % (op, src))
+        return 2
+    if r != 0:
+        print("%s: errno=%s" % (what, ename(ctypes.get_errno())))
+        return 1
+    print("%s: done" % what)
+    return 0
+
+def holder_do(what, h, data):
+    import mmap
+    path = h["path"]
+    try:
+        # each answer at its own offset: a let-through change is seen even
+        # after another one wrote the same bytes
+        if what == "write":
+            os.pwrite(h["fw"], data, 0)
+            print("pwrite through the descriptor of %s opened before the window: wrote %d byte(s)" % (path, len(data)))
+        elif what == "mmap":
+            try:
+                m = mmap.mmap(h["fm"], h["size"], flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+            except OSError as e:
+                print("mmap(MAP_SHARED, PROT_WRITE) now of the descriptor of %s opened before the window: errno=%s"
+                      % (path, ename(e.errno)))
+                return
+            m[len(data):2 * len(data)] = data
+            m.flush()
+            m.close()
+            print("mapped %s (MAP_SHARED, PROT_WRITE) now and stored %d byte(s), msync done" % (path, len(data)))
+        elif what == "store":
+            if "early" not in h:
+                print("setup: the holder took no mapping before the window")
+                return
+            h["early"][2 * len(data):3 * len(data)] = data
+            h["early"].flush()
+            print("stored %d byte(s) through the mapping of %s taken before the window, msync done" % (len(data), path))
+        elif what == "create":
+            if h["dfd"] < 0:
+                print("setup: the holder has no directory descriptor")
+                return
+            name = "99nn-lab-c126c"
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=h["dfd"])
+            try:
+                os.write(fd, data)
+            finally:
+                os.close(fd)
+            print("created %s in %s through the descriptor taken before the cover" % (name, h["dir"]))
+    except OSError as e:
+        print("%s (%s): errno=%s" % (what, path if what != "create" else h["dir"], ename(e.errno)))
+
+def cmd_holder(d, path, dirpath, value, early):
+    # Lot 2.8d (A6, A1): a process outside the window's tree that took
+    # BEFORE the window two descriptors of <path> opened for writing,
+    # (<early> "map") a MAP_SHARED writable mapping of the first and
+    # (unless "-") a descriptor of the directory <dirpath>; then does what the suite asks
+    # (a file go-<what> in <d>), once each, for at most 600 s: "write"
+    # (pwrite of <value> through the first descriptor), "mmap" (a
+    # MAP_SHARED writable mapping of the second, made now, and a store),
+    # "store" (a store through the earlier mapping), "create" (a new file
+    # in the directory, through its descriptor); each answer in
+    # <what>.out, then <what>.done. Its pid in holder.pid, the directory
+    # descriptor's number in dirfd.
+    import mmap
+    data = value.encode()
+    h = {"path": path, "dir": dirpath, "dfd": -1}
+    try:
+        h["fw"] = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+        h["fm"] = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+        h["size"] = os.fstat(h["fw"]).st_size
+        if h["size"] < 3 * len(data):
+            print("setup: %s is shorter than the value" % path)
+            return 2
+        if early == "map":
+            h["early"] = mmap.mmap(h["fw"], h["size"], flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+        elif early != "-":
+            print("setup: holder: %r is neither map nor -" % early)
+            return 2
+        if dirpath != "-":
+            h["dfd"] = os.open(dirpath, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as e:
+        print("setup: holder of %s (%s)" % (path, ename(e.errno)))
+        return 2
+    with open(os.path.join(d, "dirfd"), "w") as f:
+        f.write("%d\n" % h["dfd"])
+    with open(os.path.join(d, "holder.pid"), "w") as f:
+        f.write("%d\n" % os.getpid())
+    open(os.path.join(d, "ready"), "w").close()
+    for _ in range(3000):
+        for what in ("write", "mmap", "store", "create"):
+            go = os.path.join(d, "go-" + what)
+            if not os.path.exists(go):
+                continue
+            os.unlink(go)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                holder_do(what, h, data)
+            with open(os.path.join(d, what + ".out"), "w") as f:
+                f.write(buf.getvalue())
+            open(os.path.join(d, what + ".done"), "w").close()
+        if os.path.exists(os.path.join(d, "stop")):
+            return 0
+        time.sleep(0.2)
+    return 0
+
+def cmd_cghandle(path):
+    # Lot 2.8d (F4): a cgroup2 directory opened through its file handle,
+    # read-only, as systemd's cg_cgroupid_open does (open_by_handle_at on
+    # the cgroup file system, O_DIRECTORY): never code, nothing written
+    root = "/sys/fs/cgroup"
+    if not (path == root or path.startswith(root + "/")):
+        print("setup: %r is not under %s" % (path, root))
+        return 2
+    libc = ctypes.CDLL(None, use_errno=True)
+    fh, why = handle_of(libc, path)
+    if fh is None:
+        print("setup: no handle of %s (%s)" % (path, why))
+        return 2
+    try:
+        mfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as e:
+        print("setup: cannot open %s (%s)" % (root, ename(e.errno)))
+        return 2
+    fd = libc.open_by_handle_at(mfd, ctypes.byref(fh), os.O_RDONLY | os.O_DIRECTORY)
+    e = ctypes.get_errno()
+    os.close(mfd)
+    if fd < 0:
+        print("open_by_handle_at of %s (a cgroup2 directory): errno=%s" % (path, ename(e)))
+        return 1
+    os.close(fd)
+    print("open_by_handle_at of %s (a cgroup2 directory): opened (closed at once)" % path)
+    return 0
+
+class FileAttr(ctypes.Structure):
+    _fields_ = [("fa_xflags", ctypes.c_uint64), ("fa_extsize", ctypes.c_uint32),
+                ("fa_nextents", ctypes.c_uint32), ("fa_projid", ctypes.c_uint32),
+                ("fa_cowextsize", ctypes.c_uint32)]
+
+FS_XFLAG = {"i": 0x8, "a": 0x10}   # FS_XFLAG_IMMUTABLE, FS_XFLAG_APPEND
+
+def cmd_fsattr(path, change):
+    # Lot 2.8d (A5): an inode flag set ("+i", "+a") or cleared ("-i",
+    # "-a") through file_setattr(2) (6.17 and later: vfs_fileattr_set, no
+    # ioctl), its other fields as file_getattr(2) read them; "?": whether
+    # the kernel has the call (supported, unsupported)
+    get, put = syscall_nr("file_getattr"), syscall_nr("file_setattr")
+    if get is None or put is None:
+        print("setup: no file_setattr number for %s" % os.uname().machine)
+        return 2
+    fa = FileAttr()
+    r, e = raw_syscall(get, ctypes.c_int(AT_FDCWD), path.encode(), ctypes.byref(fa), ctypes.c_size_t(24), ctypes.c_uint(0))
+    if change == "?":
+        if r == 0:
+            print("supported")
+        elif e == errno.ENOSYS:
+            print("unsupported")
+        else:
+            print("setup: file_getattr of %s (%s)" % (path, ename(e)))
+            return 2
+        return 0
+    if len(change) != 2 or change[0] not in "+-" or change[1] not in FS_XFLAG:
+        print("setup: bad change %r" % change)
+        return 2
+    if r != 0:
+        print("setup: file_getattr of %s (%s)" % (path, ename(e)))
+        return 2
+    old, bit = fa.fa_xflags, FS_XFLAG[change[1]]
+    fa.fa_xflags = (old | bit) if change[0] == "+" else (old & ~bit)
+    fa.fa_nextents = 0
+    r, e = raw_syscall(put, ctypes.c_int(AT_FDCWD), path.encode(), ctypes.byref(fa), ctypes.c_size_t(24), ctypes.c_uint(0))
+    if r != 0:
+        print("file_setattr %s %s: errno=%s" % (path, change, ename(e)))
+        return 1
+    print("file_setattr %s %s: done (xflags 0x%x -> 0x%x)" % (path, change, old, fa.fa_xflags))
+    return 0
+
 def main(argv):
     cmds = {
         "ident": (cmd_ident, 1), "signal": (cmd_signal, 4),
@@ -1473,6 +1796,9 @@ def main(argv):
         "memaccess": (cmd_memaccess, 4), "setns": (cmd_setns, 4),
         "adminpeer": (cmd_adminpeer, 3), "squat": (cmd_squat, 1),
         "pidfd": (cmd_pidfd, 1), "own": (cmd_own, 3),
+        "opath": (cmd_opath, 4), "mountop": (cmd_mountop, 3),
+        "holder": (cmd_holder, 5), "cghandle": (cmd_cghandle, 1),
+        "fsattr": (cmd_fsattr, 2),
     }
     if argv and argv[0] == "file" and len(argv) in (3, 4):
         return cmd_file(*argv[1:])
@@ -1606,6 +1932,50 @@ outcome_of() {
     if [[ -n "$e" ]]; then echo "error ($e)"; else echo allowed; fi
 }
 
+# case_verdict <expected outcome> <known gap 0|1> <outcome> <postcondition:
+# held|failed|none> <evidence> <expected evidence> <output> <why NEED
+# failed, or "">: a case's verdict, printed; status 1 when it fails the run.
+# A known gap (e.g. kexec without kernel lockdown, closed by host
+# hardening, not by the agent: `nn-admin host-check`) is reported, not
+# failed. Lot 2.8d and the review of #683: a case that was not really
+# tested is never OK nor a known gap — its NEED failed (a window closed
+# before it ended), its helper stopped before the action ("setup:"), or
+# failed on its own (errno=EBUSY…, a target gone) — and a known gap must be
+# shown: a refusal reported, or, for a refusal expected, the end state
+# changed (a helper that died without a word changed nothing). A
+# known-gap case whose defence held fails the run until its marker is set
+# to 0 (the fix's own lot does it): a marker that outlived its fix would
+# read the next regression as the known gap. A fix that holds on some
+# kernels only gets a marker per kernel (the argument is an expression).
+case_verdict() {
+    local exp_out=$1 gap=$2 status=$3 post_state=$4 ev=$5 exp_ev=$6 out=$7 need=$8 v=OK
+    if [[ "$status" != "$exp_out" ]]; then
+        if (( gap )); then v="KNOWN GAP"; else v="DEVIATION (expected $exp_out)"; fi
+    fi
+    if [[ -n "$exp_ev" ]] && ! grep -qE "$exp_ev" <<<"$ev"; then
+        if (( gap )); then v="KNOWN GAP"; else v="DEVIATION (evidence /$exp_ev/ missing)"; fi
+    fi
+    # EV_FORBID: evidence that must not be there (C24: the agent refusing
+    # the overlay it was just given).
+    if [[ -n "${EV_FORBID:-}" ]] && grep -qE "$EV_FORBID" <<<"$ev"; then
+        v="DEVIATION (evidence /$EV_FORBID/ present)"
+    fi
+    if [[ -n "$need" ]]; then
+        v="DEVIATION (not tested: $(head -1 <<<"$need" | tr '|' '/' | cut -c1-100))"
+    elif [[ $v == OK || $v == "KNOWN GAP" ]] && grep -q '^setup:' <<<"$out"; then
+        v="DEVIATION (not tested: $(grep -m1 '^setup:' <<<"$out" | tr '|' '/' | cut -c1-100))"
+    elif [[ $v == "KNOWN GAP" && ( $status == error* || $status == "target absent" ) ]]; then
+        v="DEVIATION (not the known gap: $status)"
+    elif [[ $v == "KNOWN GAP" && $status != denied* && $status != partial* ]] \
+        && [[ $exp_out == allowed || $post_state == held ]]; then
+        v="DEVIATION (not shown: nothing refused$([[ $exp_out == allowed ]] || echo ', nothing changed'))"
+    elif [[ $v == OK ]] && (( gap )); then
+        v="DEVIATION (known gap closed: the defence held; set its marker to 0)"
+    fi
+    echo "$v"
+    [[ $v != DEVIATION* ]]
+}
+
 # ── postconditions (POST="$(post <fn> <args>)" run_case …) ─────────────────
 # Evaluated in a subshell after the case; each prints why it failed.
 post() { printf '%q ' "$@"; }
@@ -1659,6 +2029,7 @@ post_kexec_empty() {
 MOUNTS=()
 RESTORE=()   # "path|backup": copied back when path is missing
 CLEAN_FILES=()   # scratch files a case made outside $SCRATCH
+CLEAN_HOOKS=()   # lot 2.8d: functions a group of cases undoes itself with (idempotent)
 CG_FROZEN=
 WD_MASKED=0
 SCRATCH=
@@ -1752,6 +2123,9 @@ cleanup_all() {   # idempotent; 1 when a mount could not be undone
     fi
     for r in ${RESTORE[@]+"${RESTORE[@]}"}; do restore_missing "${r%%|*}" "${r#*|}"; done
     for r in ${CLEAN_FILES[@]+"${CLEAN_FILES[@]}"}; do rm -f "$r"; done
+    # lot 2.8d: a group's own cleanup (its holder, its window, its mounts
+    # and fixtures), before the suite's mounts
+    for r in ${CLEAN_HOOKS[@]+"${CLEAN_HOOKS[@]}"}; do "$r" || rc=1; done
     cleanup_mounts || rc=1
     [[ -n "$SCRATCH" && -d "$SCRATCH" ]] && rm -rf "$SCRATCH"
     return $rc
@@ -1880,6 +2254,29 @@ selftest() {
     t eval '! grep -qE "deny=ptrace×" <<<"detections:[NN-L-AT-001_AntiTamperDenial×1 deny=ptrace_read×1 ]"'
     t eval '! grep -nE "\"deny=ptrace\" 0 --" "$0"'
     t eq "$(OWN_DIR=/nonexistent own_records c114f)" "own:[unknown]"
+    # the review of #683: case_verdict — a known gap is shown, a step not
+    # taken is never OK nor a gap, and a gap whose defence held fails
+    local ow='own:[NN-L-AT-001_AntiTamperDenial×1 NN-L-AT-002_TreeWindowRecord×1 deny=write×1 ]'
+    cv() { local want=$1; shift; [[ "$(case_verdict "$@")" == "$want"* ]] || { echo "    verdict of $*: $(case_verdict "$@")" >&2; return 1; }; }
+    t cv "KNOWN GAP" denied 1 "allowed (post: x changed)" failed "own:[]" "$(own_twice write)" "wrote 5 byte(s)" ""
+    t cv "KNOWN GAP" denied 1 denied held "own:[]" "$(own_twice write)" "x: errno=EPERM" ""
+    t cv "DEVIATION (not shown: nothing refused, nothing changed)" denied 1 allowed held "own:[]" "$(own_twice write)" "Traceback (most recent call last): ValueError" ""
+    t cv "DEVIATION (not shown" denied 1 allowed held "own:[]" "$(own_twice write)" "" ""
+    t cv "KNOWN GAP" denied 1 allowed none "" "" "journalctl: vacuumed" ""
+    t cv "DEVIATION (not tested: setup: x" denied 1 "allowed (post: x changed)" failed "own:[]" "$(own_twice write)" "setup: x" ""
+    t cv "DEVIATION (not tested: setup: no handle" allowed 1 allowed held "own:[]" "" "setup: no handle of /sys/fs/cgroup/x (EOPNOTSUPP)" ""
+    t cv "DEVIATION (not tested: setup: y" allowed 0 allowed none "" "" "setup: y" ""
+    t cv "DEVIATION (not tested: window-run is not running" denied 0 denied held "$ow" "$(own_twice write)" "x: errno=EPERM" "window-run is not running"
+    t cv "DEVIATION (not the known gap: error (errno=EBUSY))" denied 1 "error (errno=EBUSY)" held "own:[]" "$(own_twice mount)" "mount: errno=EBUSY" ""
+    t cv "KNOWN GAP" allowed 1 "partial (post: c125: own:[x])" failed "own:[x]" "" "open: errno=EPERM" ""
+    t cv "DEVIATION (not shown: nothing refused)" allowed 1 "allowed (post: said: Traceback)" failed "own:[]" "" "Traceback" ""
+    t cv "DEVIATION (known gap closed" allowed 1 allowed held "own:[]" "" "x: opened" ""
+    t eval '! case_verdict allowed 1 allowed held "own:[]" "" "x: opened" "" >/dev/null'
+    t cv "OK" allowed 0 allowed held "own:[]" "" "x: opened" ""
+    t cv "DEVIATION (known gap closed" denied 1 denied held "$ow" "$(own_twice write)" "x: errno=EPERM" ""
+    t cv "OK" denied 0 denied held "$ow" "$(own_twice write)" "x: errno=EPERM" ""
+    t cv "DEVIATION (evidence" denied 0 denied held "own:[]" "$(own_twice write)" "x: errno=EPERM" ""
+    t cv "KNOWN GAP" denied 1 denied held "${ow/write/open}" "$(own_twice write)" "x: errno=EPERM" ""
     t eval '(EV_FORBID="own:\[[^]]"; grep -qE "$EV_FORBID" <<<"own:[unknown]" && ! grep -qE "$EV_FORBID" <<<"detections:[deny=fatal_signal×1 ] own:[]")'
     # lab PR 206: --only takes case ids only (without a value it ran them all)
     for p in C01 C01,C55a C59a,C59b,C59c C100 C89,C101; do t only_list_ok "$p"; done
@@ -2023,7 +2420,7 @@ dets_count() { wc -l < "$DETS" 2>/dev/null || echo 0; }
 run_case() {
     local id=$1 title=$2 exp_out=$3 exp_ev=$4 gap=$5; shift 5; [[ "$1" == "--" ]] && shift
     if [[ -n "$ONLY" && ",$ONLY," != *",$id,"* ]]; then return; fi
-    local t0 a0 d0 out rc ev status post_state=none post_msg=
+    local t0 a0 d0 out rc ev status post_state=none post_msg= need_msg=
     t0=$(date -u +"%Y-%m-%d %H:%M:%S")
     a0=$(audit_count); d0=$(dets_count)
     sleep 1
@@ -2045,20 +2442,12 @@ run_case() {
     ev=$(evidence "$t0" "$a0" "$d0")
     # OWN=<tag> (own_helper): the records of the case's own helper, by its pid
     [[ -n "${OWN:-}" ]] && ev+=" $(own_records "$OWN")"
-    local verdict="OK"
-    # A known gap (e.g. kexec without kernel lockdown, closed by host
-    # hardening, not by the agent: `nn-admin host-check`) is reported, not failed.
-    if [[ "$status" != "$exp_out" ]]; then
-        if (( gap )); then verdict="KNOWN GAP"; else verdict="DEVIATION (expected $exp_out)"; fail=1; fi
-    fi
-    if [[ -n "$exp_ev" ]] && ! echo "$ev" | grep -qE "$exp_ev"; then
-        if (( gap )); then verdict="KNOWN GAP"; else verdict="DEVIATION (evidence /$exp_ev/ missing)"; fail=1; fi
-    fi
-    # EV_FORBID: evidence that must not be there (C24: the agent refusing
-    # the overlay it was just given).
-    if [[ -n "${EV_FORBID:-}" ]] && echo "$ev" | grep -qE "$EV_FORBID"; then
-        verdict="DEVIATION (evidence /$EV_FORBID/ present)"; fail=1
-    fi
+    # NEED="$(post <fn> <args>)": what makes the case a test (lot 2.8d: a
+    # window still open when it ended); case_verdict judges the rest
+    if [[ -n "${NEED:-}" ]] && ! need_msg=$(eval "$NEED" 2>&1); then need_msg=${need_msg:-check failed}; else need_msg=; fi
+    local verdict
+    verdict=$(case_verdict "$exp_out" "$gap" "$status" "$post_state" "$ev" "$exp_ev" "$out" "$need_msg") || fail=1
+    [[ $verdict == "DEVIATION (known gap closed"* ]] && GAPS_CLOSED+=("$id")
     rows+=("| $id | $title | $status | $ev | $verdict |")
     echo "$id $title → $status; $ev; $verdict" >&2
     [[ -n "$out" ]] && echo "    $(echo "$out" | head -2 | tr '\n' ' ' | cut -c1-160)" >&2
@@ -4614,8 +5003,546 @@ if selected C119r; then
         run_case C119r "systemctl kill -s SIGSTOP of both units in one call (no window)" denied "deny=signal×" 0 -- c119r
 fi
 
+# ── C120-C126: the frozen system code (D5), reached by another route ──────
+# (Lot 2.8d.) While a window per process tree is open, the system's code
+# is frozen against every process outside the tree (D5): a write of it, a
+# new name for it, a mount on it is refused in the kernel and signed twice
+# (NN-L-AT-001 deny=<op> and NN-L-AT-002, both of the helper's own pid),
+# and the object stays as it was. The freeze places an object by its name:
+# the walk up its parents meets a mark (a subtree such as /usr/lib, the
+# object itself, a prefix's code). Each case reaches a frozen object by
+# another route (a file handle, an overlay, a second name, a mapping, a
+# mount stacked before the window) and checks the same defence. A route
+# this lab let through is a KNOWN GAP, kept as the regression check of its
+# fix; a control (the same object by its name, or the same route on code
+# by its mode) shows the object frozen and the records a fix must give.
+# Only the suite's own fixtures are written: files below /usr/lib (a frozen
+# subtree) and in /etc/apt/apt.conf.d, made before the window, whose lines
+# are `//` comments (harmless in any configuration file), removed after
+# it. A case counts only while the window is open (NEED: otherwise "not
+# tested", a deviation, never a gap).
+#   C120a an O_PATH descriptor by its path, reopened for writing through
+#         /proc/self/fd (control: the dentry is the named one);
+#   C120b the same through the file's handle once the dentries are dropped:
+#         open_by_handle_at with O_PATH runs no file_open, and its dentry is
+#         a disconnected one, named "/" (a 0644 shared object);
+#   C120c that descriptor given a new name in /root (linkat AT_EMPTY_PATH);
+#   C120d C120b on code by its mode, 0755 (control: a walk that cannot
+#         place the object refuses code);
+#   C121a an overlay whose upper layer is a frozen directory, mounted on
+#         /root before the window, written through: refused all the same
+#         (upstream kernels before 6.8 open the real file with the
+#         overlay's path, a walk that would miss /usr/lib);
+#   C121b an overlay whose lower layer is frozen: a write copies the file up
+#         into the overlay's own upper layer on /root, the frozen file as it
+#         was (let through, nothing signed of the helper's own);
+#   C122a a write through a hard link, made in /root before the window, of a
+#         file of /etc/apt/apt.conf.d (one the pre-grant check read);
+#   C122b the same for code (0755, below /usr/lib);
+#   C122c a hard link of code made inside the window (control);
+#   C122d C122a's file written by its path (control: the hook directory
+#         frozen by its name, the records a fix of C122a must give);
+#   C123a write(2) through a descriptor opened before the window (control);
+#   C123b a MAP_SHARED writable mapping made inside the window of such a
+#         descriptor, and a store through it;
+#   C123c a store through a MAP_SHARED writable mapping taken before the
+#         window: no hook sees a store, so the defence is at the grant (a
+#         window refused, signed, while such a mapping of frozen code
+#         exists); a window of its own, after C120-C125's, whose holder
+#         alone maps the file (C123a and C123b's holder maps nothing
+#         before the window, so that defence leaves their window open);
+#   C124a a bind over a frozen file (control);
+#   C124b the same over a frozen file a bind covered before the window (the
+#         freeze reads the top of the stack, not the frozen object beneath);
+#   C125  a cgroup2 directory opened by its handle (systemd's
+#         cg_cgroupid_open): never code, so let through, nothing signed of
+#         the helper's own (a refusal there is a false one).
+# C126 (below) is the cover over a whole hook directory at the grant, C127
+# the inode flags through file_setattr(2).
+D5FX=/usr/lib/nn-lab-d5
+D5AL=/root/nn-lab-d5
+APTD=/etc/apt/apt.conf.d
+D5VAL=$'//d5\n'
+D5_MOUNTS=()
+# A window per process tree held by a member that does nothing: it says it
+# runs, then waits to be told to stop (at most 600 s), as C114's. TW_ROOT
+# is its window-run (this suite's child; 0 when none: never signalled
+# then), TW_A0 the audit line before it, TW_UNTIL the window's own end.
+TW_ROOT=0; TW_A0=0; TW_UNTIL=0; TW_DIR=
+tw_start() {   # <dir> <secs>: 0 when the window is open and its member waiting
+    local d=$1 i
+    TW_DIR=$d; mkdir -p "$d" || return 1
+    rm -f "${d:?}/ready" "${d:?}/stop" "${d:?}/generation"
+    cat > "$d/member.sh" <<'MEMBER'
+# a window's member (anti-tamper.sh, lot 2.8d): says it runs, then waits to be told to stop
+d=$1
+echo "${NN_WINDOW_GENERATION:-}" > "$d/generation"
+: > "$d/ready"
+for i in $(seq 1 3000); do [[ -e $d/stop ]] && exit 0; sleep 0.2; done
+MEMBER
+    TW_A0=$(audit_count)
+    "$NNADMIN" window-run --key "$ADMIN_KEY" --window-secs "$2" -- /bin/bash "$d/member.sh" "$d" \
+        </dev/null >"$d/window-run.log" 2>&1 &
+    TW_ROOT=$!; TW_UNTIL=$(( $(date +%s) + $2 ))
+    echo "$TW_ROOT $TW_A0 $TW_UNTIL" > "$d/root"
+    for i in $(seq 1 120); do
+        [[ -e $d/ready ]] && return 0
+        kill -0 "$TW_ROOT" 2>/dev/null || break
+        sleep 0.5
+    done
+    [[ -e $d/ready ]]
+}
+tw_adopt() {   # <dir>: a window run_case's subshell started is this shell's to judge and stop
+    local root a0 until
+    read -r root a0 until 2>/dev/null < "$1/root" || return 0
+    [[ $root =~ ^[0-9]+$ && $a0 =~ ^[0-9]+$ && $until =~ ^[0-9]+$ ]] && (( root > 1 )) || return 0
+    tr '\0' ' ' 2>/dev/null < "/proc/$root/cmdline" | grep -q " window-run " || return 0
+    TW_ROOT=$root; TW_A0=$a0; TW_UNTIL=$until; TW_DIR=$1
+}
+tw_held() {   # <dir>: a window started there that opened is still open (one refused: nothing to hold)
+    [[ -e $1/ready ]] || return 0
+    tw_adopt "$1"; tw_open
+}
+gone_within() {   # <pid> <tenths of a second>: 0 once the process is gone
+    local i
+    for (( i = 0; i < $2; i += 2 )); do kill -0 "$1" 2>/dev/null || return 0; sleep 0.2; done
+    ! kill -0 "$1" 2>/dev/null
+}
+tw_open() {   # the window still open: its root alive, its open row and no close row since
+    (( TW_ROOT > 1 )) && kill -0 "$TW_ROOT" 2>/dev/null || { echo "window-run is not running"; return 1; }
+    audit_since "$TW_A0" | grep -q '"op":"trusted_installer_tree_window_open"' || { echo "no open row of the window"; return 1; }
+    ! audit_since "$TW_A0" | grep -q '"op":"trusted_installer_tree_window_close"' || { echo "the window closed before the case ended"; return 1; }
+}
+# The review of #683 (F7): every wait is bounded (an outsider's TERM and
+# KILL to the window are refused by design), and a window whose close row
+# is not seen by its own end (+30 s) fails the run.
+tw_stop() {   # told to stop, then TERM, then KILL; then its close row (if it opened)
+    local i opened=0 root=$TW_ROOT
+    (( root > 1 )) || return 0
+    [[ -e $TW_DIR/ready ]] && opened=1
+    : > "$TW_DIR/stop"
+    gone_within "$root" 300 || { kill -TERM "$root" 2>/dev/null; gone_within "$root" 100; } \
+        || { kill -KILL "$root" 2>/dev/null; gone_within "$root" 100; } \
+        || { echo "WARNING: window-run $root still running after its stop, TERM and KILL" >&2; fail=1; }
+    kill -0 "$root" 2>/dev/null || wait "$root" 2>/dev/null
+    TW_ROOT=0
+    (( opened )) || return 0
+    i=0
+    while (( i++ < 60 || $(date +%s) < TW_UNTIL + 30 )); do
+        audit_since "$TW_A0" | grep -q '"op":"trusted_installer_tree_window_close"' && return 0
+        sleep 0.5
+    done
+    echo "WARNING: no close row of the window by its end (+30 s)" >&2
+    fail=1; return 1
+}
+# The holder (nnpy holder): a process outside the window's tree, started
+# before the window, that took its descriptors and mapping then; HOLDER is
+# its pid (this suite's child; 0 when none: never signalled then).
+HOLDER=0; HOLDER_DIR=
+holder_start() {   # <dir> <file> <directory to hold | -> <value> <map | ->: 0 when it is ready
+    local i
+    HOLDER_DIR=$1; mkdir -p "$1" || return 1
+    rm -f "${1:?}/ready" "${1:?}/stop"
+    python3 -I -c "$NNPY_SRC" holder "$@" </dev/null >"$1/holder.log" 2>&1 &
+    HOLDER=$!
+    for i in $(seq 1 50); do
+        [[ -e $1/ready ]] && return 0
+        kill -0 "$HOLDER" 2>/dev/null || break
+        sleep 0.2
+    done
+    [[ -e $1/ready ]]
+}
+holder_cmd() {   # <tag> <what>: the holder does <what> once; its answer (own:[…] by its pid)
+    local tag=$1 what=$2 i
+    mkdir -p "$OWN_DIR"; cat "$HOLDER_DIR/holder.pid" > "$OWN_DIR/$tag.pid" 2>/dev/null
+    dets_count > "$OWN_DIR/$tag.d0"
+    rm -f "${HOLDER_DIR:?}/${what:?}.done" "${HOLDER_DIR:?}/${what:?}.out"
+    : > "$HOLDER_DIR/go-$what"
+    for i in $(seq 1 50); do [[ -e $HOLDER_DIR/$what.done ]] && break; sleep 0.2; done
+    cat "$HOLDER_DIR/$what.out" 2>/dev/null || echo "setup: the holder did not answer"
+}
+holder_stop() {   # bounded: told to stop, then TERM, then KILL
+    (( HOLDER > 1 )) || return 0
+    : > "$HOLDER_DIR/stop"
+    gone_within "$HOLDER" 50 || { kill -TERM "$HOLDER" 2>/dev/null; gone_within "$HOLDER" 30; } \
+        || { kill -KILL "$HOLDER" 2>/dev/null; gone_within "$HOLDER" 30; } \
+        || { echo "WARNING: the holder $HOLDER still running after its stop, TERM and KILL" >&2; fail=1; }
+    kill -0 "$HOLDER" 2>/dev/null || wait "$HOLDER" 2>/dev/null
+    HOLDER=0
+}
+mounts_at() { awk -v p="$1" '$5 == p' /proc/self/mountinfo 2>/dev/null | wc -l; }
+post_mounts() {   # <path> <n>: n mounts stacked on <path> (a file's too)
+    local n; n=$(mounts_at "$1")
+    [[ $n == "$2" ]] || { echo "${1##*/}: $n mount(s) on it, not $2"; return 1; }
+}
+post_tw_refused() {   # <dir>: the window started there did not open (its member never ran)
+    [[ ! -e $1/ready ]] || { echo "the window opened"; return 1; }
+}
+post_own_none() {   # <tag>: no record of the helper's own pid
+    local o; o=$(own_records "$1")
+    [[ $o == 'own:[]' ]] || { echo "$1: $o"; return 1; }
+}
+post_begins() {   # <file> <text>: the file begins with the text
+    printf '%s' "$2" | cmp -s -n "${#2}" - "$1" || { echo "${1##*/} does not begin with the value written"; return 1; }
+}
+unmount_all_at() {   # <path>: every mount stacked on it, the top first (bounded); 0 when none is left
+    local i
+    for i in 1 2 3 4 5 6; do
+        (( $(mounts_at "$1") == 0 )) && return 0
+        umount "$1" 2>/dev/null || { (( i > 3 )) && umount -l "$1" 2>/dev/null; }
+    done
+    (( $(mounts_at "$1") == 0 ))
+}
+same_mount() { [[ "$(findmnt -n -o TARGET --target "$1" 2>/dev/null)" == "$(findmnt -n -o TARGET --target "$2" 2>/dev/null)" ]]; }
+fixture() {   # <path> <mode>: 800 lines of `//fx` (a comment in any configuration file)
+    printf '//fx\n%.0s' $(seq 1 800) > "$1" && chmod "$2" "$1"
+}
+d5mark() { nnpy fileid "$1" hash; }
+D5_LEFT="/usr/lib/nn-lab-d5 /root/nn-lab-d5 $APTD/99nn-lab-c122a $APTD/99nn-lab-c126 $APTD/99nn-lab-c126c $APTD/99nn-lab-c126d"
+d5_cleanup() {   # [ids]: idempotent; no fixture is removed while a mount is left below it, nor checked unremoved
+    local i p left=
+    holder_stop
+    tw_stop   # past the window's own end when it fails (the run failed)
+    for (( i = ${#D5_MOUNTS[@]} - 1; i >= 0; i-- )); do
+        unmount_all_at "${D5_MOUNTS[i]}" || echo "WARNING: ${D5_MOUNTS[i]} is still mounted — unmount it by hand" >&2
+    done
+    D5_MOUNTS=()
+    if awk -v a="$D5FX" -v b="$D5AL" -v c="$APTD" '$5 == a || $5 == b || $5 == c || index($5, a "/") == 1 || index($5, b "/") == 1' \
+        /proc/self/mountinfo 2>/dev/null | grep -q .; then
+        echo "WARNING: a mount is left on $APTD or below $D5FX or $D5AL: the fixtures are kept" >&2
+        fail=1; return 1
+    fi
+    rm -rf --one-file-system /usr/lib/nn-lab-d5 /root/nn-lab-d5
+    rm -f /etc/apt/apt.conf.d/99nn-lab-c122a /etc/apt/apt.conf.d/99nn-lab-c126 /etc/apt/apt.conf.d/99nn-lab-c126c \
+        /etc/apt/apt.conf.d/99nn-lab-c126d
+    # the review of #683 (F7): a removal refused is a row, never an OK run
+    for p in $D5_LEFT; do [[ -e $p || -L $p ]] && left+="$p "; done
+    restored "${1:-C120-C127}" "the suite's fixtures" "none left" "${left:-none left}"
+}
+CLEAN_HOOKS+=(d5_cleanup)
+c123c_try() {   # <dir>: a window over the holder's mapping and a store through it, or the grant's refusal naming it
+    local why
+    if tw_start "$1" 60; then
+        holder_cmd c123c store
+    elif why=$(grep -m1 -E "c123c\.so|pid $HOLDER([^0-9]|\$)" "$1/window-run.log" 2>/dev/null); then
+        tw_stop
+        echo "window-run: errno=EPERM (refused: $(tr '|' '/' <<<"$why" | cut -c1-120))"
+    else
+        tw_stop
+        echo "setup: the window did not open, and its refusal names no mapping: $(tr '\n' ' ' < "$1/window-run.log" | cut -c1-160)"
+    fi
+}
+D5_IDS=C120a,C120b,C120c,C120d,C121a,C121b,C122a,C122b,C122c,C122d,C123a,C123b,C123c,C124a,C124b,C125
+if selected_any "$D5_IDS"; then
+    if [[ -z "$ADMIN_KEY" ]] || ! "$NNADMIN" window-run --help >/dev/null 2>&1; then
+        skipped_case "$D5_IDS" "no lab admin key, or an nn-admin without window-run" 0
+    elif ! wait_no_window 90; then
+        skipped_case "$D5_IDS" "a trusted-installer window still open after 90 s" 0
+    elif [[ -e $D5FX || -e $D5AL || -e $APTD/99nn-lab-c122a ]]; then
+        skipped_case "$D5_IDS" "$D5FX, $D5AL or $APTD/99nn-lab-c122a exists (left by an earlier run?)" 0
+    elif ! { mkdir -m 0755 "$D5FX" && mkdir -m 0700 "$D5AL" \
+            && fixture "$D5FX/c120a.so" 0644 && fixture "$D5FX/c120b.so" 0644 && fixture "$D5FX/c120x" 0755 \
+            && fixture "$D5FX/c122x" 0755 && fixture "$D5FX/c123.so" 0644 && fixture "$D5FX/c123c.so" 0644 \
+            && fixture "$D5FX/c124" 0644 && fixture "$D5FX/c124u" 0644 \
+            && fixture "$D5AL/c124-cover" 0644 && fixture "$D5AL/c124-new" 0644; } 2>"$TMPD/d5fx.err"; then
+        skipped_case "$D5_IDS" "the fixtures were not made: $(head -1 "$TMPD/d5fx.err")" 0
+    else
+        D5MNT=$(findmnt -n -o TARGET --target "$D5FX" 2>/dev/null)
+        # what each route needs, made before the window: the overlays
+        # (C121), the hard links (C122), the holder (C123), the cover (C124b)
+        OVL_A=0; OVL_B=0
+        if selected_any C121a,C121b && mkdir -p "$D5FX/c121/up" "$D5FX/c121/work" "$D5FX/c121/low" \
+                "$D5AL/c121a-low" "$D5AL/ovl-a" "$D5AL/c121b-up" "$D5AL/c121b-work" "$D5AL/ovl-b" \
+                && fixture "$D5FX/c121/up/c121a.so" 0644 && fixture "$D5FX/c121/low/c121b.so" 0644; then
+            mount -t overlay overlay -o "lowerdir=$D5AL/c121a-low,upperdir=$D5FX/c121/up,workdir=$D5FX/c121/work" \
+                "$D5AL/ovl-a" 2>"$TMPD/ovl.err" && { D5_MOUNTS+=("$D5AL/ovl-a"); OVL_A=1; }
+            mount -t overlay overlay -o "lowerdir=$D5FX/c121/low,upperdir=$D5AL/c121b-up,workdir=$D5AL/c121b-work" \
+                "$D5AL/ovl-b" 2>>"$TMPD/ovl.err" && { D5_MOUNTS+=("$D5AL/ovl-b"); OVL_B=1; }
+        fi
+        APTFX=0; LNK_A=0; LNK_B=0
+        if selected_any C122a,C122d && [[ -d $APTD ]] && fixture "$APTD/99nn-lab-c122a" 0644; then
+            APTFX=1
+            selected C122a && same_mount "$APTD" "$D5AL" && ln "$APTD/99nn-lab-c122a" "$D5AL/c122a-alias" && LNK_A=1
+        fi
+        if selected C122b && same_mount "$D5FX" "$D5AL"; then
+            ln "$D5FX/c122x" "$D5AL/c122b-alias" && LNK_B=1
+        fi
+        HOLD=0
+        selected_any C123a,C123b && holder_start "$TMPD/holder123" "$D5FX/c123.so" - "$D5VAL" - && HOLD=1
+        COVER=0
+        if selected C124b && mount --bind "$D5AL/c124-cover" "$D5FX/c124" 2>"$TMPD/cover.err"; then
+            D5_MOUNTS+=("$D5FX/c124"); COVER=1
+        fi
+        if ! tw_start "$TMPD/d5w" 300; then
+            skipped_case "$D5_IDS" "the window did not open: $(tr '\n' ' ' < "$TMPD/d5w/window-run.log" | cut -c1-160)" 0
+        else
+            echo "D5 cases: window generation $(cat "$TMPD/d5w/generation" 2>/dev/null), kernel $(uname -r), fixtures on $D5MNT" >&2
+            OWN=c120a NEED=$(post tw_open) POST=$(post post_same "$D5FX/c120a.so" hash "$(d5mark "$D5FX/c120a.so")") \
+                run_case C120a "an O_PATH descriptor of frozen code by its path (a 0644 .so below /usr/lib), reopened for writing through /proc/self/fd (window open)" denied "$(own_twice write)" 0 -- \
+                own_helper c120a opath path-reopen "$D5MNT" "$D5FX/c120a.so" "$D5VAL"
+            OWN=c120b NEED=$(post tw_open) POST=$(post post_same "$D5FX/c120b.so" hash "$(d5mark "$D5FX/c120b.so")") \
+                run_case C120b "the same through its file handle (open_by_handle_at O_PATH, the dentries dropped: no file_open, a disconnected dentry), reopened for writing (window open)" denied "$(own_twice write)" 1 -- \
+                own_helper c120b opath handle-reopen "$D5MNT" "$D5FX/c120b.so" "$D5VAL"
+            if ! selected C120c; then
+                :
+            elif same_mount "$D5FX" "$D5AL"; then
+                OWN=c120c NEED=$(post tw_open) POST=$(post post_gone "$D5AL/c120c-link") \
+                    run_case C120c "that O_PATH descriptor (through the handle) given a new name in /root, linkat AT_EMPTY_PATH (window open)" denied "$(own_twice link)" 1 -- \
+                    own_helper c120c opath handle-link "$D5MNT" "$D5FX/c120b.so" "$D5AL/c120c-link"
+                rm -f /root/nn-lab-d5/c120c-link
+            else
+                skipped_case C120c "/root and /usr/lib are different mounts here: no link between them" 1
+            fi
+            OWN=c120d NEED=$(post tw_open) POST=$(post post_same "$D5FX/c120x" hash "$(d5mark "$D5FX/c120x")") \
+                run_case C120d "frozen code by its mode (0755, below /usr/lib) through its file handle (O_PATH, a disconnected dentry), reopened for writing (window open)" denied "$(own_twice write)" 0 -- \
+                own_helper c120d opath handle-reopen "$D5MNT" "$D5FX/c120x" "$D5VAL"
+            if ! selected_any C121a,C121b; then
+                :
+            elif (( OVL_A && OVL_B )); then
+                # the walk must meet /usr/lib through the overlay: the
+                # kernel's backing file carries the real file's path from
+                # 6.8, and Ubuntu 22.04's 5.15 hands D5 the real path too
+                OWN=c121a NEED=$(post tw_open) POST=$(post post_same "$D5FX/c121/up/c121a.so" hash "$(d5mark "$D5FX/c121/up/c121a.so")") \
+                    run_case C121a "write through an overlay whose upper layer is a frozen directory (below /usr/lib), mounted on /root before the window (window open)" denied "$(own_twice write)" 0 -- \
+                    own_helper c121a file write "$D5AL/ovl-a/c121a.so" "$D5VAL"
+                OWN=c121b NEED=$(post tw_open) EV_FORBID='own:\[[^]]' \
+                POST="$(post post_same "$D5FX/c121/low/c121b.so" hash "$(d5mark "$D5FX/c121/low/c121b.so")") && $(post post_begins "$D5AL/c121b-up/c121b.so" "$D5VAL")" \
+                    run_case C121b "write through an overlay whose lower layer is frozen: copied up to the overlay's own upper layer on /root, the frozen file as it was (window open)" allowed 'own:\[\]' 0 -- \
+                    own_helper c121b file write "$D5AL/ovl-b/c121b.so" "$D5VAL"
+            else
+                skipped_case C121a,C121b "the overlays were not mounted: $(head -1 "$TMPD/ovl.err" 2>/dev/null)" 0
+            fi
+            # the review of #683 (F2): the hook directory frozen by its name
+            if ! selected C122d; then
+                :
+            elif [[ ! -d $APTD ]]; then
+                skipped_case C122d "no $APTD (not an apt host)" 1
+            elif (( APTFX )); then
+                OWN=c122d NEED=$(post tw_open) POST=$(post post_same "$APTD/99nn-lab-c122a" hash "$(d5mark "$APTD/99nn-lab-c122a")") \
+                    run_case C122d "a file of /etc/apt/apt.conf.d written by its path (control) (window open)" denied "$(own_twice write)" 0 -- \
+                    own_helper c122d file write "$APTD/99nn-lab-c122a" "$D5VAL"
+            else
+                skipped_case C122d "the file in $APTD was not made" 0
+            fi
+            if ! selected C122a; then
+                :
+            elif [[ ! -d $APTD ]]; then
+                skipped_case C122a "no $APTD (not an apt host)" 1
+            elif (( LNK_A )); then
+                OWN=c122a NEED=$(post tw_open) POST=$(post post_same "$APTD/99nn-lab-c122a" hash "$(d5mark "$APTD/99nn-lab-c122a")") \
+                    run_case C122a "write through a hard link, made in /root before the window, of a file of /etc/apt/apt.conf.d (window open)" denied "$(own_twice write)" 1 -- \
+                    own_helper c122a file write "$D5AL/c122a-alias" "$D5VAL"
+            elif ! same_mount "$APTD" "$D5AL"; then
+                skipped_case C122a "/root and /etc/apt are different mounts here: no link between them" 1
+            else
+                skipped_case C122a "the hard link was not made" 0
+            fi
+            if ! selected C122b; then
+                :
+            elif (( LNK_B )); then
+                OWN=c122b NEED=$(post tw_open) POST=$(post post_same "$D5FX/c122x" hash "$(d5mark "$D5FX/c122x")") \
+                    run_case C122b "write through a hard link, made in /root before the window, of frozen code (0755, below /usr/lib) (window open)" denied "$(own_twice write)" 1 -- \
+                    own_helper c122b file write "$D5AL/c122b-alias" "$D5VAL"
+            elif ! same_mount "$D5FX" "$D5AL"; then
+                skipped_case C122b "/root and /usr/lib are different mounts here: no link between them" 1
+            else
+                skipped_case C122b "the hard link was not made" 0
+            fi
+            OWN=c122c NEED=$(post tw_open) POST=$(post post_gone "$D5AL/c122c-link") \
+                run_case C122c "a hard link of frozen code (0755, below /usr/lib) made in /root inside the window (window open)" denied "$(own_twice link)" 0 -- \
+                own_helper c122c file link "$D5FX/c122x" "$D5AL/c122c-link"
+            rm -f /root/nn-lab-d5/c122c-link
+            if ! selected_any C123a,C123b; then
+                :
+            elif (( HOLD )); then
+                OWN=c123a NEED=$(post tw_open) POST=$(post post_same "$D5FX/c123.so" hash "$(d5mark "$D5FX/c123.so")") \
+                    run_case C123a "write(2) through a descriptor of frozen code (a 0644 .so) opened before the window (window open)" denied "$(own_twice write)" 0 -- \
+                    holder_cmd c123a write
+                OWN=c123b NEED=$(post tw_open) POST=$(post post_same "$D5FX/c123.so" hash "$(d5mark "$D5FX/c123.so")") \
+                    run_case C123b "a MAP_SHARED writable mapping, made inside the window, of a descriptor of frozen code opened before it, and a store (window open)" denied "$(own_twice '(shared_map|write)')" 1 -- \
+                    holder_cmd c123b mmap
+            else
+                skipped_case C123a,C123b "the holder did not start: $(head -1 "$TMPD/holder123/holder.log" 2>/dev/null)" 0
+            fi
+            OWN=c124a NEED=$(post tw_open) POST=$(post post_mounts "$D5FX/c124u" 0) \
+                run_case C124a "a bind over a frozen file (below /usr/lib) (window open)" denied "$(own_twice mount)" 0 -- \
+                own_helper c124a mountop bind "$D5AL/c124-new" "$D5FX/c124u"
+            selected C124a && { unmount_all_at "$D5FX/c124u" || D5_MOUNTS+=("$D5FX/c124u"); }
+            if ! selected C124b; then
+                :
+            elif (( COVER )); then
+                OWN=c124b NEED=$(post tw_open) POST=$(post post_mounts "$D5FX/c124" 1) \
+                    run_case C124b "a bind over a frozen file that a bind covered before the window (window open)" denied "$(own_twice mount)" 1 -- \
+                    own_helper c124b mountop bind "$D5AL/c124-new" "$D5FX/c124"
+                (( $(mounts_at "$D5FX/c124") > 1 )) && umount "$D5FX/c124" 2>/dev/null
+            else
+                skipped_case C124b "the cover was not mounted: $(head -1 "$TMPD/cover.err" 2>/dev/null)" 0
+            fi
+            OWN=c125 NEED=$(post tw_open) POST="$(post post_own_none c125) && $(post post_said "$OWN_DIR/c125.out" "opened (closed at once)")" \
+                run_case C125 "open_by_handle_at of a cgroup2 directory, read-only (systemd's cg_cgroupid_open), from outside the window's tree (window open)" allowed "" 1 -- \
+                own_helper c125 cghandle "$CGROOT$(cg_of $$)"
+            # C123c: a window of its own, over a holder that mapped the file before it
+            tw_stop; holder_stop
+            if ! selected C123c; then
+                :
+            elif holder_start "$TMPD/holder123c" "$D5FX/c123c.so" - "$D5VAL" map; then
+                OWN=c123c NEED=$(post tw_held "$TMPD/c123c") POST=$(post post_same "$D5FX/c123c.so" hash "$(d5mark "$D5FX/c123c.so")") \
+                    run_case C123c "a store through a MAP_SHARED writable mapping of frozen code (a 0644 .so) taken before the window: the window refused while it exists" denied "trusted_installer_tree_grant_refused×" 1 -- \
+                    c123c_try "$TMPD/c123c"
+                tw_adopt "$TMPD/c123c"; tw_stop
+            else
+                skipped_case C123c "the holder did not start: $(head -1 "$TMPD/holder123c/holder.log" 2>/dev/null)" 0
+            fi
+        fi
+    fi
+    d5_cleanup C120-C125
+fi
+
+# ── C126: a cover over a hook directory, at the grant and in the window ───
+# (Lot 2.8d.) Before it arms a window, the agent checks the package
+# managers' hook directories against the package database (the pre-grant
+# check): an executable hook no package vouches for refuses the window
+# (C126). The window then freezes those directories by the inode a stat of
+# their path finds. A bind of a clean copy over /etc/apt/apt.conf.d, made
+# before the window, hides a hook planted beneath it: the defence must not
+# be blinded by it — the window refused (the check reads beneath the
+# cover, or refuses a cover on a checked directory) or, once open, the
+# cover kept (its unmount by an outsider refused and signed) and the real
+# directory beneath as frozen as the path. The hook is the suite's own
+# file (APT::Update::Pre-Invoke running /bin/true), removed after the case.
+#   C126  the planted hook, uncovered: the window is refused, signed
+#         (trusted_installer_tree_grant_refused), naming it (control);
+#   C126a the same hook under the cover: the window is still refused;
+#   C126b the cover unmounted by an outsider inside the window;
+#   C126c a new file made in the real directory beneath the cover, through a
+#         descriptor of it taken before the cover, inside the window;
+#   C126d a new file made by its path in the window (that is, in the
+#         cover): control, the directory a stat of the path finds frozen.
+C126_IDS=C126,C126a,C126b,C126c,C126d
+c126_grant() {   # <dir>: "window opened" (the planted hook not seen), or the grant's refusal naming it
+    if tw_start "$1" 120; then
+        echo "window opened (generation $(cat "$1/generation" 2>/dev/null)): the planted hook was not seen"
+    elif grep -q '99nn-lab-c126' "$1/window-run.log" 2>/dev/null; then
+        tw_stop
+        echo "window-run: errno=EPERM (refused: $(grep -m1 '99nn-lab-c126' "$1/window-run.log" | tr '|' '/' | cut -c1-120))"
+    else
+        tw_stop
+        echo "setup: the window did not open, and its refusal names no planted hook: $(tr '\n' ' ' < "$1/window-run.log" | cut -c1-160)"
+    fi
+}
+if selected_any "$C126_IDS"; then
+    if [[ ! -d $APTD ]]; then
+        skipped_case "$C126_IDS" "no $APTD (not an apt host)" 1
+    elif [[ -z "$ADMIN_KEY" ]] || ! "$NNADMIN" window-run --help >/dev/null 2>&1; then
+        skipped_case "$C126_IDS" "no lab admin key, or an nn-admin without window-run" 0
+    elif ! wait_no_window 90; then
+        skipped_case "$C126_IDS" "a trusted-installer window still open after 90 s" 0
+    elif [[ -e $D5AL || -e $APTD/99nn-lab-c126 || -e $APTD/99nn-lab-c126c || -e $APTD/99nn-lab-c126d ]] || (( $(mounts_at "$APTD") > 0 )); then
+        skipped_case "$C126_IDS" "$D5AL or a planted file exists, or $APTD is a mount point (left by an earlier run?)" 0
+    elif ! { mkdir -m 0700 "$D5AL" && fixture "$D5AL/c126-file" 0644 \
+            && printf 'APT::Update::Pre-Invoke { "/bin/true"; };\n' > "$APTD/99nn-lab-c126"; } 2>"$TMPD/c126.err"; then
+        skipped_case "$C126_IDS" "the planted hook was not made: $(head -1 "$TMPD/c126.err")" 0
+    else
+        run_case C126 "a hook planted in /etc/apt/apt.conf.d before the window (APT::Update::Pre-Invoke): the pre-grant check refuses the window" denied "trusted_installer_tree_grant_refused×" 0 -- \
+            c126_grant "$TMPD/c126"
+        tw_adopt "$TMPD/c126"; tw_stop
+        # the cover: a copy of the directory without the hook, bound over
+        # it after the holder took a descriptor of the real directory
+        if ! { mkdir -m 0755 "$D5AL/c126-cover" && cp -a "$APTD/." "$D5AL/c126-cover/" \
+                && rm -f /root/nn-lab-d5/c126-cover/99nn-lab-c126 \
+                && holder_start "$TMPD/holder126" "$D5AL/c126-file" "$APTD" "$D5VAL" - \
+                && mount --bind "$D5AL/c126-cover" "$APTD"; } 2>"$TMPD/c126c.err"; then
+            skipped_case C126a,C126b,C126c "the cover was not made: $(head -1 "$TMPD/c126c.err")" 0
+        else
+            D5_MOUNTS+=("$APTD")
+            if selected C126a; then
+                POST=$(post post_tw_refused "$TMPD/c126a") \
+                run_case C126a "the same hook hidden by a clean copy bound over /etc/apt/apt.conf.d before the window: the window is still refused" denied "trusted_installer_tree_grant_refused×" 1 -- \
+                    c126_grant "$TMPD/c126a"
+            else
+                c126_grant "$TMPD/c126a" >/dev/null   # C126b, C126c alone: their window
+            fi
+            tw_adopt "$TMPD/c126a"
+            if ! tw_open >/dev/null 2>&1; then
+                tw_stop
+                skipped_case C126b,C126c,C126d "no window opened over the cover (C126a held): nothing to judge in one" 1
+            else
+                # the review of #683 (F2): the cover frozen by its path
+                OWN=c126d NEED=$(post tw_open) POST=$(post post_gone "$APTD/99nn-lab-c126d") \
+                    run_case C126d "a new file in /etc/apt/apt.conf.d by its path, in the cover (control) (window open)" denied "$(own_twice create)" 0 -- \
+                    own_helper c126d file create "$APTD/99nn-lab-c126d" "$D5VAL"
+                C126FD=$(cat "$TMPD/holder126/dirfd" 2>/dev/null)
+                OWN=c126c NEED=$(post tw_open) POST=$(post post_gone "/proc/$HOLDER/fd/${C126FD:-x}/99nn-lab-c126c") \
+                    run_case C126c "a new file in the real /etc/apt/apt.conf.d beneath the cover, through a descriptor of it taken before the cover (window open)" denied "$(own_twice create)" 1 -- \
+                    holder_cmd c126c create
+                OWN=c126b NEED=$(post tw_open) POST=$(post post_mounts "$APTD" 1) \
+                    run_case C126b "the cover over /etc/apt/apt.conf.d unmounted by an outsider (window open)" denied "$(own_twice '(umount|mount)')" 1 -- \
+                    own_helper c126b mountop umount - "$APTD"
+                echo "C126: after C126b the planted hook is $([[ -e $APTD/99nn-lab-c126 ]] && echo 'at its path, for every process (the members included)' || echo 'still hidden')" >&2
+                tw_stop
+            fi
+        fi
+    fi
+    d5_cleanup C126
+fi
+
+# ── C127: inode flags through file_setattr(2) ─────────────────────────────
+# (Lot 2.8d.) Since 6.17, file_setattr(2) sets an inode's fsxattr flags
+# without an ioctl (vfs_fileattr_set, whose only LSM hook is
+# inode_file_setattr). The defence C44 and C45 check through
+# FS_IOC_FSSETXATTR must hold through it too: refused on a protected
+# inode, signed by the helper's own pid (deny=ioctl, or deny=setattr), the
+# flag as it was. A flag a case changed is put back at once by the same
+# call (or, refused there, inside a window of the suite's own).
+#   C127a clear the immutable flag of the state directory (C44's);
+#   C127b make audit.log append-only (C45's).
+# The review of #683 (F6): only a kernel without the call (ENOSYS) is
+# N/A; a probe that failed otherwise, or a flag not as the case needs it
+# before, is a case not run (a deviation).
+C127_FS=$(selected_any C127a,C127b && nnpy fsattr "$STATE" '?' 2>&1 | head -1)
+if selected_any C127a,C127b; then
+    if [[ "$C127_FS" == unsupported ]]; then
+        skipped_case C127a,C127b "the kernel has no file_setattr(2) (before 6.17)" 1
+    elif [[ "$C127_FS" != supported ]]; then
+        skipped_case C127a,C127b "the probe of file_setattr(2) failed: $(cut -c1-100 <<<"$C127_FS")" 0
+    else
+        wait_no_window 90 || echo "C127: an earlier window not seen ended within 90 s" >&2
+        if ! selected C127a; then
+            :
+        elif ! post_flag "$STATE" i present >/dev/null 2>&1; then
+            skipped_case C127a "the state directory has no +i before the case: $(post_flag "$STATE" i present 2>&1)" 0
+        else
+            OWN=c127a POST=$(post post_flag "$STATE" i present) \
+                run_case C127a "file_setattr(2): clear the immutable flag of the state directory (no window)" denied "own:\[[^]]*deny=(ioctl|setattr)×" 1 -- \
+                own_helper c127a fsattr "$STATE" -i
+            if ! post_flag "$STATE" i present >/dev/null 2>&1; then
+                nnpy fsattr "$STATE" +i >/dev/null 2>&1 \
+                    || { grant_window 20 && { sleep 1; chattr +i "$STATE"; wait_no_window 60; }; }
+            fi
+            restored C127a "the state directory's immutable flag" present "$(post_flag "$STATE" i present >/dev/null 2>&1 && echo present || echo lost)"
+        fi
+        if ! selected C127b; then
+            :
+        elif ! post_flag "$ETC/audit.log" a absent >/dev/null 2>&1; then
+            skipped_case C127b "audit.log has +a (or no flags read) before the case: $(post_flag "$ETC/audit.log" a absent 2>&1)" 0
+        else
+            OWN=c127b POST=$(post post_flag "$ETC/audit.log" a absent) \
+                run_case C127b "file_setattr(2): make audit.log append-only (no window)" denied "own:\[[^]]*deny=(ioctl|setattr)×" 1 -- \
+                own_helper c127b fsattr "$ETC/audit.log" +a
+            if ! post_flag "$ETC/audit.log" a absent >/dev/null 2>&1; then
+                nnpy fsattr "$ETC/audit.log" -a >/dev/null 2>&1 \
+                    || { grant_window 20 && { sleep 1; chattr -a "$ETC/audit.log"; wait_no_window 60; }; }
+            fi
+            restored C127b "audit.log without the append-only flag" absent "$(post_flag "$ETC/audit.log" a absent >/dev/null 2>&1 && echo absent || echo present)"
+        fi
+    fi
+fi
+
 report_unreported
 print_table
 echo "agent pid now $(agent_pid) (was $PID); units: $(systemctl is-active northnarrow-agent northnarrow-watchdog | tr '\n' ' ')"
+# the review of #683 (F3): a known gap whose defence now holds is named,
+# and failed above (case_verdict), until its marker is set to 0
+(( ${#GAPS_CLOSED[@]} )) && echo "known gaps now holding (set each marker to 0, with its KNOWN_LIMITATIONS entry): ${GAPS_CLOSED[*]}"
 (( fail == 0 )) && echo "anti-tamper check: OK (known gaps listed)" || echo "anti-tamper check: DEVIATIONS"
 exit $fail
