@@ -1083,6 +1083,11 @@ pub fn tree_frz_mount(ctx: LsmContext) -> i32 {
 pub fn tree_frz_move(ctx: LsmContext) -> i32 {
     // SAFETY: as above.
     unsafe {
+        // the re-check of #685 (N1): a regroup first — signed as what it is
+        // (decisive), even from `/`, whose hold of a move is an impairment
+        if regroup_refused(raw_arg(&ctx, 0), raw_arg(&ctx, 1)) {
+            return -EPERM;
+        }
         let from = raw_arg(&ctx, 0) as *const u8;
         if !from.is_null() {
             if let Some(mnt) = read_ptr(from.add(off!(PATH_MNT_OFFSET))) {
@@ -1090,9 +1095,6 @@ pub fn tree_frz_move(ctx: LsmContext) -> i32 {
                     return -EPERM;
                 }
             }
-        }
-        if regroup_refused(raw_arg(&ctx, 0), raw_arg(&ctx, 1)) {
-            return -EPERM;
         }
         frozen_path(raw_arg(&ctx, 1))
     }

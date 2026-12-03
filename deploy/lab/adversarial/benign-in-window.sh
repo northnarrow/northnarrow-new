@@ -81,9 +81,53 @@ if command -v dpkg-deb >/dev/null; then
     rc=$?; pid2=$(systemctl show -p MainPID --value "$UNIT")
     { systemctl is-active --quiet "$UNIT" && [[ $pid2 != "$pid1" && $pid2 != 0 ]]; } || rc=${rc/#0/9}
     say B02 "$rc" "its upgrade, the postinst restarting the sandboxed service, in a window (MainPID $pid1 -> $pid2)"
+elif command -v rpmbuild >/dev/null && command -v rpm >/dev/null; then
+    # the re-check of #685 (N6): the same package as an rpm (an el host),
+    # its scriptlets restarting the sandboxed service
+    for v in 1 2; do
+        t=$W/rpm$v
+        mkdir -p "$t/SPECS" "$t/SOURCES"
+        printf '[Unit]\nDescription=NorthNarrow lab: a benign sandboxed service\n[Service]\nExecStart=/bin/sleep infinity\nPrivateTmp=yes\nProtectSystem=strict\nProtectHome=yes\nPrivateDevices=yes\n[Install]\nWantedBy=multi-user.target\n' > "$t/SOURCES/$UNIT"
+        cat > "$t/SPECS/nn-lab-benign.spec" <<SPEC
+Name: nn-lab-benign
+Version: $v
+Release: 1
+Summary: NorthNarrow lab: a benign sandboxed service
+License: Apache-2.0
+BuildArch: noarch
+Source0: $UNIT
+%description
+NorthNarrow lab: a benign sandboxed service.
+%install
+install -D -m 0644 %{SOURCE0} %{buildroot}/usr/lib/systemd/system/$UNIT
+mkdir -p %{buildroot}/usr/share/nn-lab-benign
+echo $v > %{buildroot}/usr/share/nn-lab-benign/version
+%post
+systemctl daemon-reload
+systemctl enable $UNIT >/dev/null 2>&1 || true
+systemctl restart $UNIT
+%preun
+if [ \$1 -eq 0 ]; then systemctl stop $UNIT >/dev/null 2>&1 || true; systemctl disable $UNIT >/dev/null 2>&1 || true; fi
+%postun
+systemctl daemon-reload >/dev/null 2>&1 || true
+%files
+/usr/lib/systemd/system/$UNIT
+/usr/share/nn-lab-benign
+SPEC
+        rpmbuild --quiet --define "_topdir $t" -bb "$t/SPECS/nn-lab-benign.spec" >/dev/null 2>&1
+        cp "$t"/RPMS/noarch/nn-lab-benign-"$v"-1.noarch.rpm "$W/" 2>/dev/null
+    done
+    window 180 /usr/bin/rpm -Uvh "$W/nn-lab-benign-1-1.noarch.rpm" > "$W/b01.log" 2>&1
+    rc=$?; systemctl is-active --quiet "$UNIT" || rc=${rc/#0/9}
+    pid1=$(systemctl show -p MainPID --value "$UNIT")
+    say B01 "$rc" "rpm -U of a package whose %post starts a sandboxed service (PrivateTmp, ProtectSystem=strict), in a window (MainPID $pid1)"
+    window 180 /usr/bin/rpm -Uvh "$W/nn-lab-benign-2-1.noarch.rpm" > "$W/b02.log" 2>&1
+    rc=$?; pid2=$(systemctl show -p MainPID --value "$UNIT")
+    { systemctl is-active --quiet "$UNIT" && [[ $pid2 != "$pid1" && $pid2 != 0 ]]; } || rc=${rc/#0/9}
+    say B02 "$rc" "its rpm upgrade, the %post restarting the sandboxed service, in a window (MainPID $pid1 -> $pid2)"
 else
-    say B01 N/A "no dpkg-deb on this guest"
-    say B02 N/A "no dpkg-deb on this guest"
+    say B01 N/A "no dpkg-deb or rpmbuild on this guest"
+    say B02 N/A "no dpkg-deb or rpmbuild on this guest"
 fi
 # a distribution's own package with a sandboxed service, reinstalled (its
 # postinst restarts it), when the archive answers
@@ -96,8 +140,18 @@ if command -v apt-get >/dev/null && systemctl cat systemd-timesyncd.service 2>/d
         systemctl is-active --quiet systemd-timesyncd || rc=${rc/#0/9}
         say B03 "$rc" "apt-get install --reinstall systemd-timesyncd (its postinst restarts the sandboxed unit), in a window"
     fi
+elif command -v dnf >/dev/null && rpm -q chrony >/dev/null 2>&1; then
+    # an el host: its own chrony reinstalled (%postun restarts chronyd)
+    window 300 /usr/bin/dnf reinstall -y -q chrony > "$W/b03.log" 2>&1
+    rc=$?
+    if (( rc != 0 )) && grep -qiE 'cannot download|curl error|failed to download|no package|not available' "$W/b03.log"; then
+        say B03 N/A "dnf reinstall chrony: no repository reachable"
+    else
+        systemctl is-active --quiet chronyd || rc=${rc/#0/9}
+        say B03 "$rc" "dnf reinstall chrony (its scriptlet restarts chronyd), in a window"
+    fi
 else
-    say B03 N/A "no apt-get, or no sandboxed systemd-timesyncd unit"
+    say B03 N/A "no apt-get with a sandboxed systemd-timesyncd unit, no dnf with chrony"
 fi
 
 # ── a window held open; outside its tree, while it is open, the host's
@@ -120,7 +174,8 @@ else
 fi
 if [[ -e $R/open ]]; then
     restarted=0
-    for u in systemd-timesyncd.service systemd-resolved.service chronyd.service "$UNIT"; do
+    for u in systemd-timesyncd.service systemd-resolved.service chronyd.service systemd-hostnamed.service \
+            systemd-timedated.service "$UNIT"; do
         systemctl cat "$u" >/dev/null 2>&1 || continue
         restarted=1
         before=$(systemctl show -p MainPID --value "$u")
@@ -129,7 +184,7 @@ if [[ -e $R/open ]]; then
         { systemctl is-active --quiet "$u" && [[ $after != "$before" ]]; } || rc=${rc/#0/9}
         say "B05-$u" "$rc" "systemctl restart of a sandboxed unit ($(systemctl show -p PrivateTmp,ProtectSystem --value "$u" | tr '\n' ' ')) outside the window's tree"
     done
-    (( restarted )) || say B05 N/A "none of systemd-timesyncd, systemd-resolved, chronyd or the package's unit on this guest"
+    (( restarted )) || say B05 N/A "none of systemd-timesyncd, -resolved, -hostnamed, -timedated, chronyd or the package's unit on this guest"
     timeout 90 systemd-run --wait --quiet -p PrivateTmp=yes -p ProtectSystem=strict -p ProtectHome=yes /bin/true </dev/null > "$W/run.log" 2>&1
     say B06 $? "systemd-run --wait -p PrivateTmp=yes -p ProtectSystem=strict /bin/true (a transient sandboxed unit)"
     timeout 30 unshare -m --propagation unchanged /bin/sh -c 'mount --make-rslave / && mount -t tmpfs nn-lab-benign /mnt && : > /mnt/x && umount /mnt' </dev/null > "$W/u1.log" 2>&1
@@ -141,6 +196,17 @@ if [[ -e $R/open ]]; then
     say B09 $? "unshare -m, / rslave: a copy of / (rbind) lazily unmounted, as a container runtime's old root $(head -c 120 "$W/u3.log")"
     timeout 30 unshare -m --propagation unchanged /bin/sh -c "mount --make-rprivate / && mount --bind / $R/root-copy && umount -l $R/root-copy" </dev/null > "$W/u4.log" 2>&1
     say B10 $? "unshare -m, / rprivate: a bind of / lazily unmounted $(head -c 120 "$W/u4.log")"
+    # the re-check of #685 (N1): a namespace of peers made slave, then its
+    # copies of the mounts that hold the code unmounted (no propagation
+    # reaches PID 1's); /run alone made slave, a mount under it
+    timeout 30 unshare -m --propagation unchanged /bin/sh -c 'mount --make-rslave / && umount -l /run' </dev/null > "$W/u5.log" 2>&1
+    say B17 $? "unshare -m, / rslave: its copy of /run lazily unmounted (the place of a mount that holds the code, no peer group) $(head -c 120 "$W/u5.log")"
+    mkdir -p "$R/b18"
+    timeout 30 unshare -m --propagation unchanged /bin/sh -c "mount --make-rslave /run && mount -t tmpfs nn-lab-benign $R/b18 && umount $R/b18" </dev/null > "$W/u6.log" 2>&1
+    say B18 $? "unshare -m --propagation unchanged: /run alone made rslave, a tmpfs under it mounted and unmounted $(head -c 120 "$W/u6.log")"
+    mkdir -p "$R/b19"
+    timeout 60 unshare -m --propagation unchanged /bin/sh -c "mount --make-rslave / && i=0 && while [ \$i -lt 40 ]; do i=\$((i+1)); mkdir -p $R/b19/\$i && mount -t tmpfs nn-lab-benign $R/b19/\$i || exit 1; done && mount --rbind / $R/root-copy && umount -l $R/root-copy" </dev/null > "$W/u7.log" 2>&1
+    say B19 $? "unshare -m, / rslave, 40 more mounts: a copy of / of more mounts than the hook reads lazily unmounted, as a container runtime's old root $(head -c 120 "$W/u7.log")"
     if command -v ip >/dev/null; then
         { timeout 30 ip netns add nn-lab-benign && timeout 30 ip netns exec nn-lab-benign ip -br link show lo \
             && timeout 30 ip netns del nn-lab-benign; } </dev/null > "$W/ns.log" 2>&1
@@ -188,8 +254,12 @@ if [[ -e $W/nn-lab-benign_2_all.deb ]] && dpkg -s nn-lab-benign >/dev/null 2>&1;
     window 180 /usr/bin/dpkg --purge nn-lab-benign > "$W/b16.log" 2>&1
     rc=$?; systemctl cat "$UNIT" >/dev/null 2>&1 && rc=${rc/#0/9}
     say B16 "$rc" "the package purged (its prerm stops the sandboxed service), in a window"
+elif [[ -e $W/nn-lab-benign-2-1.noarch.rpm ]] && rpm -q nn-lab-benign >/dev/null 2>&1; then
+    window 180 /usr/bin/rpm -e nn-lab-benign > "$W/b16.log" 2>&1
+    rc=$?; systemctl cat "$UNIT" >/dev/null 2>&1 && rc=${rc/#0/9}
+    say B16 "$rc" "the rpm erased (its %preun stops the sandboxed service), in a window"
 else
-    say B16 N/A "the package was not installed (no dpkg-deb on this guest)"
+    say B16 N/A "the package was not installed (no dpkg-deb or rpmbuild on this guest)"
 fi
 sleep 5
 

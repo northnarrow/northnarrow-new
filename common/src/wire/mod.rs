@@ -2309,7 +2309,12 @@ pub const FS_OP_BDEV_PASSTHROUGH_NOTED: u8 = 67;
 /// mount over a frozen object, the unmount or move of a mount whose root
 /// is one: a cover laid before the window), refused while the window is
 /// open — the freeze's own record, not the mount guard's (`target_dev`/
-/// `target_ino` = the frozen object's inode). Decisive.
+/// `target_ino` = the frozen object's inode). Its re-check (N1): also an
+/// unmount that would take a mount the frozen paths lie on (itself, one
+/// at its place the kernel's propagation would reach, one below a lazy
+/// unmount), and a move of `MOVE_MOUNT_SET_GROUP`'s shape into the
+/// members' propagation — the target then the unmounted or moved mount's
+/// root. Decisive.
 pub const FS_OP_FREEZE_MOUNT: u8 = 68;
 /// The review of #685 (F3, lot 2.8e): an outsider's change (a write, a
 /// setattr, an extended attribute, a shared writable mapping, a new name)

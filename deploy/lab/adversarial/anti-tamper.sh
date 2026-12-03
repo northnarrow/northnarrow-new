@@ -1628,8 +1628,16 @@ def cmd_mountop(op, src, target):
     elif op == "lazy" and src == "-":
         r = libc.umount2(target.encode(), 2)   # MNT_DETACH
         what = "lazy umount of %s" % target
+    elif op == "setgroup" and src != "-":
+        # the re-check of #685 (N1): move_mount(2) with MOVE_MOUNT_SET_GROUP
+        # (0x100): <target> joins <src>'s peer group (x86_64's syscall 429)
+        libc.syscall.restype = ctypes.c_long
+        r = libc.syscall(ctypes.c_long(429), ctypes.c_int(-100), src.encode(), ctypes.c_int(-100),
+                         target.encode(), ctypes.c_uint(0x100))
+        what = "move_mount(MOVE_MOUNT_SET_GROUP) of %s's peer group onto %s" % (src, target)
     else:
-        print("setup: mountop bind <src> <target> | umount - <target> | lazy - <target> (got %r %r)" % (op, src))
+        print("setup: mountop bind <src> <target> | umount - <target> | lazy - <target> | setgroup <src> <target>"
+              " (got %r %r)" % (op, src))
         return 2
     if r != 0:
         print("%s: errno=%s" % (what, ename(ctypes.get_errno())))
@@ -5594,7 +5602,9 @@ fi
 #          outsider inside it;
 #   C126f  a bind of / made before the window, lazily unmounted by an outsider
 #          inside it (the review of #685: `/` holds the lazy unmount of a copy
-#          of it, the way a copy's unmount reaches the covers it took along);
+#          of it, the way a copy's unmount reaches the covers it took along;
+#          its re-check, N5: signed as an impairment — a backup's or a chroot
+#          helper's copy of / meets it too);
 #   C126g  that bind unmounted, not lazily (control: a second view of the root
 #          file system, as a backup tool's, changes no member's view).
 if selected_any "$C126X_IDS"; then
@@ -5635,7 +5645,7 @@ if selected_any "$C126X_IDS"; then
                 :
             elif (( C126F )); then
                 OWN=c126f NEED=$(post tw_open) POST=$(post post_mounts "$D5AL/c126f-root" 1) \
-                    run_case C126f "a bind of / made before the window, lazily unmounted by an outsider (window open)" denied "$(own_twice freeze_mount)" 0 -- \
+                    run_case C126f "a bind of / made before the window, lazily unmounted by an outsider (window open)" denied "$(own_twice freeze_hold)" 0 -- \
                     own_helper c126f mountop lazy - "$D5AL/c126f-root"
             else
                 skipped_case C126f "/ was not bound: $(head -1 "$TMPD/c126f.err" 2>/dev/null)" 0
@@ -5653,6 +5663,87 @@ if selected_any "$C126X_IDS"; then
         fi
     fi
     d5_cleanup C126e-C126f
+fi
+
+# ── C126h, C126i (lot 2.8e, the re-check of #685, N1): a mount that holds the
+# frozen code, reached by the kernel's propagation of an unmount ───────────
+# The kernel carries an unmount to the mount at the same place under every
+# peer and slave of the unmounted mount's parent, with no LSM call of its
+# own: the freeze holds the mounts the frozen paths lie on by their identity
+# and by their place, whatever peer group an unmount would reach them
+# through, and refuses a change of propagation of MOVE_MOUNT_SET_GROUP's
+# shape into the members' propagation while a window is open.
+#   C126h  a copy of the package manager's directory bound over it before the
+#          window; a second view of / (made private, a tmpfs at that
+#          directory's place in it, then joined to /'s peer group) — the
+#          tmpfs unmounted by an outsider inside the window: refused, the
+#          cover still in place;
+#   C126i  MOVE_MOUNT_SET_GROUP of /'s peer group onto a private view of /,
+#          by an outsider inside the window: refused.
+C126Y_IDS=C126h,C126i
+post_private() {   # <path>: the mount on top of <path> is in no peer group
+    awk -v p="$1" '$5 == p' /proc/self/mountinfo 2>/dev/null | tail -1 | grep -q ' shared:' \
+        && { echo "${1##*/}: in a peer group"; return 1; }
+    return 0
+}
+if selected_any "$C126Y_IDS"; then
+    C126H_DIR=
+    for c in /etc/apt /etc/dnf; do [[ -d $c ]] && { C126H_DIR=$c; break; }; done
+    if [[ -z $C126H_DIR ]]; then
+        skipped_case "$C126Y_IDS" "no /etc/apt or /etc/dnf (no package manager the freeze names)" 1
+    elif [[ -z "$ADMIN_KEY" ]] || ! "$NNADMIN" window-run --help >/dev/null 2>&1; then
+        skipped_case "$C126Y_IDS" "no lab admin key, or an nn-admin without window-run" 0
+    elif ! wait_no_window 90; then
+        skipped_case "$C126Y_IDS" "a trusted-installer window still open after 90 s" 0
+    elif [[ -e $D5AL ]] || (( $(mounts_at "$C126H_DIR") > 0 )); then
+        skipped_case "$C126Y_IDS" "$D5AL exists, or $C126H_DIR is a mount point (left by an earlier run?)" 0
+    elif ! mkdir -m 0700 "$D5AL" "$D5AL/c126h-q" "$D5AL/c126i-q" 2>"$TMPD/c126y.err" \
+            || ! mkdir -m 0755 "$D5AL/c126h-cover" 2>>"$TMPD/c126y.err"; then
+        skipped_case "$C126Y_IDS" "the fixtures were not made: $(head -1 "$TMPD/c126y.err")" 0
+    else
+        C126H=0; C126I=0; C126Y_WHY=
+        if cp -a "$C126H_DIR/." "$D5AL/c126h-cover/" && mount --bind "$D5AL/c126h-cover" "$C126H_DIR" 2>"$TMPD/c126y.err"; then
+            D5_MOUNTS+=("$C126H_DIR")
+            if mount --bind / "$D5AL/c126h-q" 2>"$TMPD/c126y.err"; then
+                D5_MOUNTS+=("$D5AL/c126h-q")
+                if mount --make-private "$D5AL/c126h-q" && mount -t tmpfs -o size=1m,mode=0755 nn-lab-c126h "$D5AL/c126h-q$C126H_DIR" 2>"$TMPD/c126y.err"; then
+                    D5_MOUNTS+=("$D5AL/c126h-q$C126H_DIR")
+                    if nnpy mountop setgroup / "$D5AL/c126h-q" > "$TMPD/c126y.err" 2>&1; then
+                        C126H=1
+                    fi
+                fi
+            fi
+        fi
+        (( C126H )) || C126Y_WHY=$(head -1 "$TMPD/c126y.err" 2>/dev/null)
+        if (( C126H )) && mount --bind / "$D5AL/c126i-q" 2>"$TMPD/c126i.err"; then
+            D5_MOUNTS+=("$D5AL/c126i-q")
+            mount --make-private "$D5AL/c126i-q" 2>>"$TMPD/c126i.err" && C126I=1
+        fi
+        if grep -q 'errno=EINVAL' "$TMPD/c126y.err" 2>/dev/null; then
+            skipped_case "$C126Y_IDS" "MOVE_MOUNT_SET_GROUP refused by this kernel (EINVAL): $(uname -r)" 1
+        elif ! (( C126H )); then
+            skipped_case "$C126Y_IDS" "the fixtures were not mounted: $C126Y_WHY" 0
+        elif ! tw_start "$TMPD/c126y" 120; then
+            skipped_case "$C126Y_IDS" "the window did not open: $(tr '\n' ' ' < "$TMPD/c126y/window-run.log" | cut -c1-160)" 0
+        else
+            if selected C126h; then
+                OWN=c126h NEED=$(post tw_open) POST=$(post post_mounts "$C126H_DIR" 1) \
+                    run_case C126h "a tmpfs at the place of a cover of $C126H_DIR, in a second view of / joined to /'s peer group before the window, unmounted by an outsider (window open): the kernel's propagation would take the cover" denied "$(own_twice freeze_mount)" 0 -- \
+                    own_helper c126h mountop umount - "$D5AL/c126h-q$C126H_DIR"
+            fi
+            if ! selected C126i; then
+                :
+            elif (( C126I )); then
+                OWN=c126i NEED=$(post tw_open) POST=$(post post_private "$D5AL/c126i-q") \
+                    run_case C126i "MOVE_MOUNT_SET_GROUP of /'s peer group onto a private view of / by an outsider (window open)" denied "$(own_twice freeze_mount)" 0 -- \
+                    own_helper c126i mountop setgroup / "$D5AL/c126i-q"
+            else
+                skipped_case C126i "the private view of / was not made: $(head -1 "$TMPD/c126i.err" 2>/dev/null)" 0
+            fi
+            tw_stop
+        fi
+    fi
+    d5_cleanup C126h-C126i
 fi
 
 # ── C127: inode flags through file_setattr(2) ─────────────────────────────

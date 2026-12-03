@@ -844,7 +844,9 @@ pub(crate) fn tree_umount_frozen(mnt: u64, generation: u64, lazy: u64) -> u64 {
     if lazy == 0 {
         return 0;
     }
-    frozen_below(umount_below(&t, real))
+    // SAFETY: the namespace is read through `bpf_probe_read_kernel` only
+    let guarded = unsafe { guard_of(o, real) } != 0;
+    frozen_below(umount_below(&t, real), guarded)
 }
 
 /// The re-check of #685 (N1): the mounts below an unmounted one, each

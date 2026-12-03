@@ -1121,8 +1121,8 @@ pub const fn held_sign(value: Option<&[u64; 2]>) -> u8 {
 /// it (a lazy unmount).
 pub const FROZEN_MOUNT_TAKES: u64 = 1;
 /// … or a lazy unmount's subtree was not read whole
-/// (`mount_guard::SUBTREE_MAX`): what lies past the mounts read is not
-/// known.
+/// (`mount_guard::SUBTREE_MAX`) where what lies past the mounts read can
+/// reach a held mount ([`frozen_below`]).
 pub const FROZEN_MOUNT_UNREAD: u64 = 2;
 
 /// The re-check of #685 (N1, N5): what an outsider's unmount in a window
@@ -1131,9 +1131,9 @@ pub const FROZEN_MOUNT_UNREAD: u64 = 2;
 /// mount reaches no member), `takes` what `tree_umount_frozen` found. One
 /// that takes a mount holding the frozen code is decisive
 /// ([`crate::wire::FS_OP_FREEZE_MOUNT`]), whatever its root; a subtree not
-/// read whole an impairment ([`crate::wire::FS_OP_FREEZE_HOLD`]: refused,
-/// fails closed — more than `SUBTREE_MAX` mounts lazily unmounted in a
-/// window).
+/// read whole that can reach one an impairment
+/// ([`crate::wire::FS_OP_FREEZE_HOLD`]: refused, fails closed — more than
+/// `SUBTREE_MAX` mounts lazily unmounted in a window, [`frozen_below`]).
 #[inline(always)]
 pub const fn frozen_umount_sign(root: u8, takes: u64) -> u8 {
     if takes == FROZEN_MOUNT_TAKES {
@@ -1180,15 +1180,22 @@ pub fn frozen_below_of(
 
 /// The re-check of #685 (N1): a lazy unmount's subtree as the freeze
 /// judges it (`mount_guard::umount_below` with [`frozen_below_of`]):
-/// [`FROZEN_MOUNT_TAKES`], [`FROZEN_MOUNT_UNREAD`] — whatever groups the
-/// mounts read are in (a subtree whose first mounts are private hides
-/// nothing past them) — or 0.
+/// [`FROZEN_MOUNT_TAKES`]; [`FROZEN_MOUNT_UNREAD`] when it was not read
+/// whole and can reach a held mount — the mount guard's rule
+/// (`mount_guard::below_takes_held`): in a guarded namespace (`guarded`:
+/// PID 1's, where a copy may lie behind private mounts), or past a mount
+/// read under a parent in a peer group; or 0. A container runtime's old
+/// root (`pivot_root`, then `umount2(MNT_DETACH)`: every mount a slave or
+/// private, in a namespace of its own) is let through, however many
+/// mounts it has — and so is a subtree whose first `SUBTREE_MAX` mounts
+/// are private in a namespace the guard does not watch (declared: the
+/// known limitations).
 #[inline(always)]
-pub const fn frozen_below(b: crate::mount_guard::Below) -> u64 {
+pub const fn frozen_below(b: crate::mount_guard::Below, guarded: bool) -> u64 {
     match b {
         crate::mount_guard::Below::Takes => FROZEN_MOUNT_TAKES,
-        crate::mount_guard::Below::Unread { .. } => FROZEN_MOUNT_UNREAD,
-        crate::mount_guard::Below::Clear => 0,
+        crate::mount_guard::Below::Unread { reaches } if guarded || reaches => FROZEN_MOUNT_UNREAD,
+        crate::mount_guard::Below::Unread { .. } | crate::mount_guard::Below::Clear => 0,
     }
 }
 
@@ -2536,7 +2543,11 @@ mod tests {
     }
 
     fn takes(t: &Mounts) -> u64 {
-        frozen_below(crate::mount_guard::umount_below(t, 0))
+        frozen_below(crate::mount_guard::umount_below(t, 0), false)
+    }
+
+    fn takes_guarded(t: &Mounts) -> u64 {
+        frozen_below(crate::mount_guard::umount_below(t, 0), true)
     }
 
     /// The re-check of #685 (N1): an unmount propagates by place — the
@@ -2546,7 +2557,9 @@ mod tests {
     /// made it a peer of the cover's parent: `MOVE_MOUNT_SET_GROUP`); under
     /// a private parent it takes nothing; a held mount itself, below the
     /// unmounted one, is taken whatever its parent; past the mounts read,
-    /// nothing is known — however private the mounts read are.
+    /// nothing is known: refused in a guarded namespace, or past a mount
+    /// under a peer group; let through past private mounts in a namespace
+    /// of its own (a container runtime's old root).
     #[test]
     fn an_unmount_takes_what_sits_at_a_held_mount_s_place_under_a_peer_group() {
         use crate::mount_guard::{BELOW_TAKES, SUBTREE_MAX};
@@ -2569,7 +2582,8 @@ mod tests {
         assert_eq!(takes(&t), 0, "elsewhere under that group");
         t.what[m].0 = true;
         assert_eq!(takes(&t), FROZEN_MOUNT_TAKES, "a held mount below");
-        // more mounts than read, all private: what lies past them is not known
+        assert_eq!(takes_guarded(&t), FROZEN_MOUNT_TAKES, "guarded");
+        // more mounts than read: what lies past them is not known
         let mut t = Mounts::new();
         for _ in 0..SUBTREE_MAX + 1 {
             t.add(0, false, false);
@@ -2577,7 +2591,34 @@ mod tests {
         let q = t.add(0, false, false);
         t.add(q, false, true);
         t.group(q, 9);
-        assert_eq!(takes(&t), FROZEN_MOUNT_UNREAD);
+        assert_eq!(
+            takes_guarded(&t),
+            FROZEN_MOUNT_UNREAD,
+            "in a guarded namespace"
+        );
+        assert_eq!(
+            takes(&t),
+            0,
+            "past private mounts, in a namespace of its own"
+        );
+        t.group(0, 9);
+        assert_eq!(
+            takes(&t),
+            FROZEN_MOUNT_UNREAD,
+            "past mounts under a peer group"
+        );
+        t.group(0, 0);
+        let mut c = Mounts::new();
+        for _ in 0..SUBTREE_MAX + 1 {
+            c.add(0, false, false);
+        }
+        assert_eq!(takes(&c), 0, "a container runtime's old root");
+        assert_eq!(takes_guarded(&c), FROZEN_MOUNT_UNREAD);
+        assert_eq!(
+            frozen_below(crate::mount_guard::Below::Clear, true),
+            0,
+            "read whole"
+        );
         let mut t = Mounts::new();
         for _ in 0..SUBTREE_MAX - 2 {
             t.add(0, false, false);

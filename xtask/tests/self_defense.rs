@@ -1714,11 +1714,12 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
     in_order(
         body(&w, "tree_frz_move"),
         &[
-            "held_mount(mnt as u64, false, true) != 0",
-            "return -EPERM;",
             // the re-check of #685 (N1): a move of `MOVE_MOUNT_SET_GROUP`'s
-            // shape, whatever the marks
+            // shape, whatever the marks — first, signed decisive even from
+            // `/` (whose hold of a move is an impairment)
             "regroup_refused(raw_arg(&ctx, 0), raw_arg(&ctx, 1))",
+            "return -EPERM;",
+            "held_mount(mnt as u64, false, true) != 0",
             "return -EPERM;",
             "frozen_path(raw_arg(&ctx, 1))",
         ],
@@ -1765,7 +1766,8 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
                 "t.below(real) & BELOW_TAKES != 0",
                 "return FROZEN_MOUNT_TAKES;",
                 "if lazy == 0 {",
-                "frozen_below(umount_below(&t, real))",
+                "let guarded = unsafe { guard_of(o, real) } != 0;",
+                "frozen_below(umount_below(&t, real), guarded)",
             ],
         )
         .unwrap();

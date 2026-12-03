@@ -151,7 +151,9 @@ pub(in crate::admin) fn held_paths(canon: &dyn Fn(&str) -> Option<String>) -> Ve
 /// below a path of `held` ([`held_paths`]), each named (its point, type
 /// and id). A mount above them (`/usr`, `/var`, `/boot` on a file system
 /// of their own) is a host's layout: it is held in the window by the
-/// kernel (`tree_frz_umount`), never refused here.
+/// kernel (`tree_frz_umount`: by its id, and at its place whatever peer
+/// group an unmount would reach it through — the re-check of #685, N1),
+/// never refused here.
 pub(in crate::admin) fn covers(mounts: &[Mount], held: &[String]) -> Vec<String> {
     mounts
         .iter()
