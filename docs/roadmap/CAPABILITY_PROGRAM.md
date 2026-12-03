@@ -16610,3 +16610,40 @@ no level changed.
     VM gate: 5.15 and 6.8). The round ended with the agent uninstalled
     under a tty, no unit, pin root or `.local` left, the guest powered
     off.
+  - The review of #684. (F1) From 6.17 `inode_file_setattr` refuses the
+    chattr ioctls too, with the record of the deny self-test's
+    `file_ioctl` step: a `file_ioctl` that stopped would have been
+    answered for by the new hook. The step now passes `FS_IOC_SETFLAGS`
+    an argument the kernel cannot read: `file_ioctl` refuses it before
+    any read, and without it the kernel answers `EFAULT` before
+    `vfs_fileattr_set`, a missed step. (F3) Each chattr step pinned to its
+    own file through its dispatch. (F2) `main` merged after #683: C125,
+    C127a and C127b hold, their known-gap markers 0, #683's two
+    KNOWN_LIMITATIONS entries amended. The lab's check found a defect of
+    its own: its detach on purpose (`debug-deny-detach`, debug-trigger
+    builds) removed the link's pin only, and since fix round 3 of #567
+    the agent holds every link's descriptor, so the hook stayed attached
+    (pinned again, `bpf_pin_vanished`) and D4 failed for any hook; the
+    detach now goes through `purge_stale_pin`.
+  - Lab, as measured (2026-12-03, Ubuntu 26.04, 7.0.0-44, one guest, two
+    rounds; the branch with `main`'s suite):
+
+    | check | result |
+    |---|---|
+    | `deny-selftest-check`, `DETACH=file_ioctl`, before the detach fix | D0–D3 pass (D1: the 28 attempted hooks refused and reported in each of 10 rounds); D4 fails, no row: the pin removed, the agent pinned the link again from its descriptor |
+    | the same after it | every step passes: D4 signs `deny_selftest` naming `file_ioctl` within 41 s ("missed — not refused: other: errno 14"), the alert within 106 s, one `bpf_link_missing`; the restart attaches it again; G passes |
+    | `main`'s suite `--only C44,C45,C125,C127a,C127b` | 5/5 OK with the markers at 0 (C127a/b refused, `deny=ioctl` of the helper's pid; C125 let through, nothing signed) |
+    | benign work inside a window per process tree (a member reinstalling `systemd-timesyncd` and restarting `systemd-resolved`; outsiders restarting `systemd-timedated`, `systemd-timesyncd`, `systemd-hostnamed`, `unshare -m` with a mount, `ip netns exec`, hard links and `rsync --link-dest` under `/var/tmp`, a `MAP_SHARED` write) | each went through; the posture stayed Observing |
+
+    The whole signed record of both rounds was read. Every refusal is a
+    case's own or the lab's own step, except rows that do not come from
+    this lot: a deny self-test round that fell inside the window signed
+    each of its refusals as a High `NN-L-AT-002` "outside the window's
+    tree" (27 rows, the agent's own child; this lot's step adds one);
+    `needrestart` was refused the agent's memory views (six Low rows);
+    apt's `http` method got a Medium `NN-L-CHAIN-008`; two of apt's
+    methods under seccomp were evicted from the window (High
+    `NN-L-AT-002`); the agent and the watchdog got a High
+    `NN-L-BPF-002` at the start after the check's restart gap. Each
+    round ended with the agent uninstalled under a tty, nothing left, the
+    guest powered off.
