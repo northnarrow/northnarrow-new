@@ -163,12 +163,13 @@ const KNOWN: &[(&str, usize, &str)] = &[
     ),
     (
         "crates/nn-linux/src/anti_tamper/mount_guard.rs",
-        6,
+        7,
         "the review of #567 (F1, F2): a guarded namespace's own mount table, its namespace link \
          and its root (`/proc/<pid>/mountinfo`, `/proc/<pid>/ns/mnt`, `/proc/<pid>/root`) read for \
          the mount guard's registration: read, no match; lot 359: PID 1's root the points are \
          read beneath (`point_metadata`, the root's link followed) \
-         — lot 1.7a: the AST scan also counts `not_canonical_in`'s test of a mount point (the kernel's mount table) against the kernel views' roots (`VIEW_TYPES`)",
+         — lot 1.7a: the AST scan also counts `not_canonical_in`'s test of a mount point (the kernel's mount table) against the kernel views' roots (`VIEW_TYPES`) \
+         — the re-check of #685 (N1): `frozen_mounts` reads the frozen code's directories in PID 1's root (`/proc/1/root`) to key the mounts that hold them: read, no match",
     ),
     (
         "crates/nn-linux/src/posture_host_linux.rs",

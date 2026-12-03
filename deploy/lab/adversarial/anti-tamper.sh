@@ -5717,12 +5717,24 @@ if selected_any "$C126Y_IDS"; then
                     # a peer of / to regroup through (a bind of the shared root joins its group)
                     if mount --bind / "$D5AL/c126h-g" 2>"$TMPD/c126y.err"; then
                         D5_MOUNTS+=("$D5AL/c126h-g")
+                        C126Y_A0=$(audit_count)
                         if ! grep -q ' shared:' <(awk -v p="$D5AL/c126h-g" '$5 == p' /proc/self/mountinfo); then
                             echo "setup: / is in no peer group here (its bind is private): nothing propagates to regroup into" > "$TMPD/c126y.err"
                         elif "$NNADMIN" window-run --key "$ADMIN_KEY" --window-secs 60 -- /usr/bin/python3 -I -c "$NNPY_SRC" \
                                 mountop setgroup "$D5AL/c126h-g" "$D5AL/c126h-q" > "$TMPD/c126y.err" 2>&1 </dev/null \
                                 && grep -q ': done' "$TMPD/c126y.err"; then
-                            C126H=1
+                            # the setup window's close row, written by the agent's tick after
+                            # window-run returns, before the case's window: tw_open reads every
+                            # row since that window started (rc2 on 7.0 saw this row land there)
+                            for i in $(seq 1 60); do
+                                audit_since "$C126Y_A0" | grep -q '"op":"trusted_installer_tree_window_close"' && break
+                                sleep 0.5
+                            done
+                            if audit_since "$C126Y_A0" | grep -q '"op":"trusted_installer_tree_window_close"'; then
+                                C126H=1
+                            else
+                                echo "setup: the setup window's close row not seen in 30 s" > "$TMPD/c126y.err"
+                            fi
                         fi
                     fi
                 fi
