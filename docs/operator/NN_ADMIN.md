@@ -205,10 +205,28 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
     `update-initramfs` source (`/usr/share/debconf`,
     `/usr/share/initramfs-tools`), `/etc`, `/var` and `/run` themselves
     (a rename, a mount over them, an unmount or a move of a mount laid
-    over them), and `/` for one thing only: the lazy unmount of a copy of
-    it (a bind or an rbind of the root, seen by the window's tree: `umount
-    -l` of it takes the copies of other mounts with it and reaches the
-    originals by propagation — a plain `umount` of it is not judged);
+    over them), and `/` for one thing only: the lazy unmount or the move
+    of a copy of it (a bind or an rbind of the root, seen by the window's
+    tree: `umount -l` of it takes the copies of other mounts with it and
+    reaches the originals by propagation — a plain `umount` of it is not
+    judged), signed as an impairment since the re-check of lot 2.8e (a
+    backup's or a chroot helper's copy meets it; never COMBAT on its
+    own);
+  - since the re-check of lot 2.8e: the mounts the frozen paths lie on in
+    PID 1's namespace (a separate `/usr`, `/var` or `/run`, a cover laid
+    before the window), held by their identity and by their place: an
+    unmount that would take one — itself, the mount at its place under a
+    mount in a peer group (the kernel's propagation of an unmount reaches
+    it with no check of its own), one below a lazy unmount — and a change
+    of a mount's peer group of `MOVE_MOUNT_SET_GROUP`'s shape that would
+    join the members' mounts are refused and signed High as a tamper. The
+    grant writes these mounts before it takes effect and reads them again
+    after: a mount laid or taken meanwhile refuses the window, named. A
+    namespace made slave (a unit's sandbox, a container, `ip netns
+    exec`) and its own mounts are never judged; a lazy unmount of a tree
+    the kernel's check cannot read whole (more than 32 mounts) is refused
+    as an impairment in PID 1's namespace, or past a mount in a peer
+    group;
   - every `binfmt_misc` file system, wherever it is mounted.
 
   Each attempt is refused and signed High. Two more are refused to an
@@ -228,7 +246,11 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
   cover: the census below finds each one, before the grant takes effect)
   is refused a change of its content or attributes through any of them —
   its names stay free (an unlink, a rename); a new name for a frozen file
-  is refused. Any other file with several names is not judged: a
+  is refused through its frozen path (through one of its other names it
+  is let through: the file stays judged by its inode under every name).
+  A shared writable mapping whose second check cannot be recorded (the
+  kernel's table of such calls in flight full) is refused and signed as
+  an impairment, in a window or not. Any other file with several names is not judged: a
   container runtime's image layers, a backup's link tree (`rsync
   --link-dest`, `rsnapshot`, `cp -al`), knfsd. An outsider's shared
   writable mapping of a frozen file (`mmap` with `MAP_SHARED` of a

@@ -614,7 +614,13 @@ not cause as an incident.
   handle or an `O_PATH` descriptor reopened, a hard link made before the
   window (found by the census before the grant takes effect), a new
   writable shared mapping, an unmount or a stack on a mount that covers
-  the code are refused and signed; a mount covering a frozen or checked
+  the code are refused and signed — and, since the re-check of lot 2.8e,
+  an unmount that would take a mount the frozen code lies on in PID 1's
+  namespace (the mount itself; the mount at its place under a mount in a
+  peer group, which the kernel's propagation of an unmount reaches with
+  no check of its own; one below a lazy unmount), and a change of a
+  mount's peer group (`MOVE_MOUNT_SET_GROUP`) that would join the
+  members' mounts; a mount covering a frozen or checked
   directory, an overlay writing to one, a writable shared mapping of the
   code (the kernel's own count of each frozen file), or a frozen directory
   replaced while the window is armed refuses the window itself. Not yet
@@ -634,7 +640,22 @@ not cause as an incident.
   `/opt` or `/boot` (their code is frozen file by file), or a file system
   mounted below one (`/boot/efi`, a separate `/opt`: neither frozen nor
   counted); a change of a mount's attributes (`mount_setattr`); the package
-  database, which the pre-window check trusts, prepared with the files.
+  database, which the pre-window check trusts, prepared with the files; a
+  mount whose own kernel check ran before the window was armed and that
+  the kernel attaches while it is open (a bind whose source's lookup is
+  held across the grant: neither judged nor seen — backlog: refuse the
+  grant while a process outside the tree is inside a mount call); the
+  shell configuration the tools that rebuild the boot image and the boot
+  menu read (`/etc/initramfs-tools`, `/etc/dracut.conf` and
+  `/etc/dracut.conf.d`, `/etc/default/grub` and `/etc/default/grub.d`):
+  not frozen, so a change of it outside the tree during a window runs when
+  a member rebuilds them (a kernel upgrade); a symbolic link in a checked
+  hook directory whose target lies outside the frozen directories: the
+  check vouches for the link by its target, which stays writable during
+  the window; a lazy unmount, in a mount namespace of its own, of a tree
+  of more mounts than the kernel's check reads (32) whose first mounts are
+  private — what lies past them is not read (the mount guard's own rule,
+  which lets a container runtime's old root through).
   While a window is open, a file opened through its handle (other than
   `O_PATH`) by a process outside the tree is refused and signed High; a
   cgroup's (systemd opens its directories that way) is let through, as it
@@ -647,12 +668,23 @@ not cause as an incident.
   live system's `/usr/lib/live/mount`, an NFS `/usr/local/bin`), and so
   does, while it is mounted, an overlay whose upper directory the mount
   table gives as a relative path (container runtimes do for images with
-  very many layers). *For you:* before an
+  very many layers). While a window is open, a few things benign work can
+  do are refused too, signed as an impairment (never COMBAT on their
+  own): a lazy unmount or a move of a copy of `/` by a process outside the
+  tree (a backup's or a chroot helper's), a lazy unmount in PID 1's mount
+  namespace of a tree of more than 32 mounts, and — in a window or not —
+  a shared writable mapping whose second check cannot be recorded (the
+  kernel's table of such calls in flight full: 65,536). An unmount, in a
+  mount namespace whose mounts are peers of PID 1's (`unshare -m
+  --propagation unchanged`, not made slave), of a mount at the place of
+  one the frozen code lies on is refused as a tamper even when the kernel
+  would not take the original (it has submounts). *For you:* before an
   upgrade, check that nothing is mounted over the package manager's
   directories or `/usr` (`findmnt`), keep windows short, and treat root's
   activity during a window as you would outside it. *Evidence:*
-  `deploy/lab/adversarial/anti-tamper.sh` C120–C126 (C125, a cgroup's
-  handle, holds since lot 2.8f); lots 2.8d, 2.8e.
+  `deploy/lab/adversarial/anti-tamper.sh` C120–C126i (C125, a cgroup's
+  handle, holds since lot 2.8f); `deploy/lab/adversarial/benign-in-window.sh`;
+  lots 2.8d, 2.8e.
 - **A refused use of a held program is signed once.** When a program
   held from a window is used again, the use is refused; repeats by the same
   caller are coalesced into one signed record per program and caller, so

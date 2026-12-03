@@ -972,3 +972,19 @@ and a write to a file with several names that is not the system code (a
 container's image layers, `rsync --link-dest`, `rsnapshot`) are not
 judged. *For you:* run such work inside the window's command, or after
 the window.
+
+Since its re-check, the grant also writes the mounts the frozen paths lie
+on in PID 1's namespace (a separate `/usr`, `/var` or `/run`, a cover)
+before it takes effect and reads them again after: a mount laid or taken
+meanwhile refuses the window, named (`the mounts that hold the frozen
+code changed while the window was armed`), as does a frozen path that
+lies on a FUSE file system's mount or on a stack of mounts. Inside the
+window, an outsider's unmount that would take one of these mounts —
+through the kernel's propagation from a copy at its place too — and a
+`move_mount` with `MOVE_MOUNT_SET_GROUP` into the members' mounts are
+refused, signed as a tamper. A copy of `/` lazily unmounted or moved by
+an outsider, and a lazy unmount in PID 1's namespace of more than 32
+mounts, are refused and signed as an impairment (`freeze_hold`): run a
+backup's or a chroot helper's `umount -l` after the window. A shared
+writable mapping whose second check cannot be recorded is refused and
+signed (`shared_map_unfollowed`).

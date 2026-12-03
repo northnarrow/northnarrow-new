@@ -1067,8 +1067,20 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   scripts source (`/usr/share/debconf`, `/usr/share/initramfs-tools`). A
   memfd, a file of another file system, a hard link's own name, a
   container's writable mappings and any file outside the frozen code with
-  several names stay free. What it still does not see:
-  `KNOWN_LIMITATIONS.md`; what changes for you: `UPGRADE_NOTES_0.2.md` §23.
+  several names stay free. Its re-check closed two more before release:
+  the kernel carries an unmount to the mount at the same place under
+  every peer of the unmounted mount's parent, with no check of its own —
+  the mounts the frozen paths lie on (a separate `/usr` or `/run`, a cover
+  laid before the window) are now held by their identity and by their
+  place, written before the grant takes effect and read again after (a
+  change refuses the window), and a change of a mount's peer group
+  (`MOVE_MOUNT_SET_GROUP`) into the members' mounts is refused; a shared
+  writable mapping is judged again only in the call that made it, and one
+  whose second check cannot be recorded is refused and signed. A copy of
+  `/` lazily unmounted or moved in a window, a lazy unmount the check
+  cannot read whole, are signed as an impairment, never COMBAT on their
+  own. What it still does not see: `KNOWN_LIMITATIONS.md`; what changes
+  for you: `UPGRADE_NOTES_0.2.md` §23.
 
 ## [0.1.1-alpha] - 2026-11-27
 

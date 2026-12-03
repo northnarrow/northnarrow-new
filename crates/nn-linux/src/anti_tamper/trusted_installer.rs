@@ -2228,10 +2228,6 @@ pub enum FreezeMark {
     Name(common::wire::FrozenName, u64),
 }
 
-/// Lot 2.8e (the adversarial pass): why the frozen objects found `again`
-/// (once the freeze is in force) are not those the window marked
-/// (`armed`) — an object replaced, made or removed in between, or not
-/// found again; `None` when they are the same.
 /// The re-check of #685 (N1): the mounts that hold the frozen code
 /// (`reader.frozen_mounts()`), each key written into `FROZEN_MOUNTS` for
 /// the window `generation`; unread, too many
@@ -2283,6 +2279,10 @@ pub fn mounts_moved(
     }
 }
 
+/// Lot 2.8e (the adversarial pass): why the frozen objects found `again`
+/// (once the freeze is in force) are not those the window marked
+/// (`armed`) — an object replaced, made or removed in between, or not
+/// found again; `None` when they are the same.
 pub fn plan_moved(
     armed: &[FreezeMark],
     again: std::result::Result<Vec<FreezeMark>, String>,
