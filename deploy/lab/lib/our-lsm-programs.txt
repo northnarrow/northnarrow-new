@@ -55,6 +55,7 @@ perf_event_guard
 probe_bprm
 probe_file_open
 protected_create_deny
+protected_file_setattr_deny
 protected_ioctl_compat_deny
 protected_link_deny
 protected_mkdir_deny

@@ -904,6 +904,28 @@ pub const fn kernel_object_fs(magic: u64) -> bool {
     )
 }
 
+/// Lot 2.8f (F4 of the review of #682): whether a super block of `magic`
+/// is a cgroup hierarchy's (cgroup2, or a v1 hierarchy;
+/// `crate::wire::CGROUP2_SUPER_MAGIC`, `CGROUP_SUPER_MAGIC`): kernfs,
+/// mounted by the kernel's cgroup code alone, whose entries are cgroup
+/// directories and their control files, never the system's code, and
+/// where no frozen path lives. A cgroup's id is its handle: an
+/// `open_by_handle_at` of one is everyday work (systemd's
+/// `cg_cgroupid_open`, the container runtimes, the tools that resolve a
+/// cgroup id), and an outsider's was refused and signed `deny=read` while a
+/// window per process tree was open. Asked by the handle rule only
+/// (`nn_tree_handle_open`): [`kernel_object_fs`] stays the freeze's list,
+/// which judges a cgroup2 object by its marks (the review of #682 pinned
+/// it), and the cgroup files of the agent's units and of the window's
+/// members keep their own refusals, judged after the handle rule.
+#[inline(always)]
+pub const fn cgroup_fs(magic: u64) -> bool {
+    matches!(
+        magic,
+        crate::wire::CGROUP2_SUPER_MAGIC | crate::wire::CGROUP_SUPER_MAGIC
+    )
+}
+
 /// The fix round of #654 (P2-2): the freeze's verdict once the walk has
 /// ended — `marked`: a mark of the window froze the object on the way;
 /// `inconclusive`: the walk ended before the file system's root (its bound,
@@ -2546,6 +2568,33 @@ mod tests {
         assert_eq!(SECRETMEM_MAGIC, ascii(b"SECM"));
         assert_eq!(ANON_INODE_FS_MAGIC, 0x0904_1934);
         assert_eq!(AIO_RING_MAGIC, 0xa10a_10a1);
+    }
+
+    /// Lot 2.8f (F4): a cgroup's handle (cgroup2's, a v1 hierarchy's) is
+    /// no code, and the handle rule lets it through; every other real file
+    /// system's handle stays refused (a real code handle), an unread magic
+    /// is judged, and the freeze's own list is unchanged — a cgroup2 object
+    /// is still judged by its marks there (the review of #682).
+    #[test]
+    fn a_cgroup_handle_is_not_code_and_every_other_real_fs_handle_is_judged() {
+        assert!(cgroup_fs(0x6367_7270), "cgroup2");
+        assert!(cgroup_fs(0x0027_e0eb), "a cgroup v1 hierarchy");
+        assert_eq!(crate::wire::CGROUP2_SUPER_MAGIC, ascii4(b"cgrp"));
+        for (magic, fs) in REAL_FS {
+            if fs == "cgroup2" {
+                assert!(!kernel_object_fs(magic), "the freeze still judges cgroup2");
+                continue;
+            }
+            assert!(!cgroup_fs(magic), "{fs}: its handle stays judged");
+        }
+        assert!(!cgroup_fs(0), "an unread magic is judged");
+        // sysfs and proc are kernfs/pseudo file systems too, but not a
+        // cgroup's: no handle of theirs is let through by this rule
+        assert!(!cgroup_fs(0x6265_6572) && !cgroup_fs(0x9fa0));
+    }
+
+    fn ascii4(b: &[u8; 4]) -> u64 {
+        u64::from(u32::from_be_bytes(*b))
     }
 
     /// Lot 2.8c: a regular root-owned 0700 code file on a real file system

@@ -5080,7 +5080,8 @@ fi
 #         freeze reads the top of the stack, not the frozen object beneath);
 #   C125  a cgroup2 directory opened by its handle (systemd's
 #         cg_cgroupid_open): never code, so let through, nothing signed of
-#         the helper's own (a refusal there is a false one).
+#         the helper's own (a refusal there is a false one; holds since
+#         lot 2.8f).
 # C126 (below) is the cover over a whole hook directory at the grant, C127
 # the inode flags through file_setattr(2).
 D5FX=/usr/lib/nn-lab-d5
@@ -5434,7 +5435,7 @@ if selected_any "$D5_IDS"; then
                 own_helper c124a mountop bind "$D5AL/c124-new" "$D5FX/c124u"
             selected C124a && { unmount_all_at "$D5FX/c124u" || D5_MOUNTS+=("$D5FX/c124u"); }
             OWN=c125 NEED=$(post tw_open) POST="$(post post_own_none c125) && $(post post_said "$OWN_DIR/c125.out" "opened (closed at once)")" \
-                run_case C125 "open_by_handle_at of a cgroup2 directory, read-only (systemd's cg_cgroupid_open), from outside the window's tree (window open)" allowed "" 1 -- \
+                run_case C125 "open_by_handle_at of a cgroup2 directory, read-only (systemd's cg_cgroupid_open), from outside the window's tree (window open)" allowed "" 0 -- \
                 own_helper c125 cghandle "$CGROOT$(cg_of $$)"
             # C123c: a window of its own, over a holder that mapped the file before it
             tw_stop; holder_stop
@@ -5660,7 +5661,8 @@ fi
 # inode_file_setattr). The defence C44 and C45 check through
 # FS_IOC_FSSETXATTR must hold through it too: refused on a protected
 # inode, signed by the helper's own pid (deny=ioctl, or deny=setattr), the
-# flag as it was. A flag a case changed is put back at once by the same
+# flag as it was (holds since lot 2.8f: the deny on inode_file_setattr).
+# A flag a case changed is put back at once by the same
 # call (or, refused there, inside a window of the suite's own).
 #   C127a clear the immutable flag of the state directory (C44's);
 #   C127b make audit.log append-only (C45's).
@@ -5681,7 +5683,7 @@ if selected_any C127a,C127b; then
             skipped_case C127a "the state directory has no +i before the case: $(post_flag "$STATE" i present 2>&1)" 0
         else
             OWN=c127a POST=$(post post_flag "$STATE" i present) \
-                run_case C127a "file_setattr(2): clear the immutable flag of the state directory (no window)" denied "own:\[[^]]*deny=(ioctl|setattr)×" 1 -- \
+                run_case C127a "file_setattr(2): clear the immutable flag of the state directory (no window)" denied "own:\[[^]]*deny=(ioctl|setattr)×" 0 -- \
                 own_helper c127a fsattr "$STATE" -i
             if ! post_flag "$STATE" i present >/dev/null 2>&1; then
                 nnpy fsattr "$STATE" +i >/dev/null 2>&1 \
@@ -5695,7 +5697,7 @@ if selected_any C127a,C127b; then
             skipped_case C127b "audit.log has +a (or no flags read) before the case: $(post_flag "$ETC/audit.log" a absent 2>&1)" 0
         else
             OWN=c127b POST=$(post post_flag "$ETC/audit.log" a absent) \
-                run_case C127b "file_setattr(2): make audit.log append-only (no window)" denied "own:\[[^]]*deny=(ioctl|setattr)×" 1 -- \
+                run_case C127b "file_setattr(2): make audit.log append-only (no window)" denied "own:\[[^]]*deny=(ioctl|setattr)×" 0 -- \
                 own_helper c127b fsattr "$ETC/audit.log" +a
             if ! post_flag "$ETC/audit.log" a absent >/dev/null 2>&1; then
                 nnpy fsattr "$ETC/audit.log" -a >/dev/null 2>&1 \

@@ -383,6 +383,13 @@ const SITES: &[(&str, &str, usize, Route)] = &[
         Enforced(OWN_FILES),
     ),
     ("inode_protect.rs", "try_file_ioctl", 1, Enforced(OWN_FILES)),
+    // lot 2.8f: the same flags by file_setattr(2) (6.17+), no ioctl
+    (
+        "inode_protect.rs",
+        "protected_file_setattr_deny",
+        1,
+        Enforced(OWN_FILES),
+    ),
     (
         "inode_protect.rs",
         "try_file_ioctl",

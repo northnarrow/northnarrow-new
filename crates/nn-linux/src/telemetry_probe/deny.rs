@@ -22,7 +22,8 @@
 //!   registered `MUTATE | WRITE`: a create, a directory, a FIFO, a symlink
 //!   and a hard link made in it, a file unlinked, a directory removed, a
 //!   file renamed; a file's mode set to the one it has, its inode flags to
-//!   the ones it has, a `user.` attribute set and one removed, (6.2+) a
+//!   the ones it has (by `ioctl`, and (6.17+) another's by `file_setattr(2)`),
+//!   a `user.` attribute set and one removed, (6.2+) a
 //!   POSIX ACL equal to its mode set and one removed, a write-open, and a
 //!   write of 0 bytes through a descriptor the agent opened before and
 //!   handed to the child ([`WRITE_FD`]);
@@ -119,6 +120,10 @@ pub mod file {
     pub const SET_ACL: &str = "acl-set";
     pub const REMOVE_ACL: &str = "acl-remove";
     pub const WRITE_OPEN: &str = "write-open";
+    /// Lot 2.8f: its inode flags set to theirs through `file_setattr(2)`
+    /// (6.17+; another file than the ioctl's, so each refusal's record
+    /// names its own hook's target).
+    pub const FILEATTR: &str = "fileattr";
     /// Opened for writing by the agent, handed to the child as fd 3.
     pub const WRITE_FD: &str = "write-fd";
     /// Not registered: the directory's protection refuses their removal.
@@ -127,7 +132,7 @@ pub mod file {
     /// An empty directory.
     pub const RMDIR: &str = "rmdir";
     /// The registered files (`MUTATE | WRITE`).
-    pub const PROTECTED: [&str; 7] = [
+    pub const PROTECTED: [&str; 8] = [
         ATTR,
         SETXATTR,
         REMOVEXATTR,
@@ -135,6 +140,7 @@ pub mod file {
         REMOVE_ACL,
         WRITE_OPEN,
         WRITE_FD,
+        FILEATTR,
     ];
 }
 
@@ -219,7 +225,7 @@ const MODULE_WHY: &str = "a module or a kexec image read: the self-test never lo
                           unit's seccomp filter (nor has it CAP_SYS_MODULE or CAP_SYS_BOOT)";
 
 /// Every deny hook, in slot order: the attempts, then the attach checks.
-pub const HOOKS: [HookTest; 32] = [
+pub const HOOKS: [HookTest; 33] = [
     HookTest {
         hook: crate::anti_tamper::TASK_KILL_HOOK,
         programs: &["task_kill"],
@@ -271,7 +277,7 @@ pub const HOOKS: [HookTest; 32] = [
     HookTest {
         hook: "file_ioctl",
         programs: &["file_ioctl"],
-        step: "FS_IOC_SETFLAGS of a protected file with its own flags",
+        step: "FS_IOC_SETFLAGS of a protected file, an argument the kernel cannot read",
         check: attempt(
             Op::Ioctl,
             None,
@@ -433,6 +439,19 @@ pub const HOOKS: [HookTest; 32] = [
             Op::Xattr,
             None,
             Expect::File(file::REMOVE_ACL),
+            EPERM,
+            Needs::Loaded,
+        ),
+    },
+    // Lot 2.8f: the chattr deny's record (`op=ioctl`), on its own file
+    HookTest {
+        hook: "inode_file_setattr",
+        programs: &["protected_file_setattr_deny"],
+        step: "file_setattr(2) of a protected file with its own attributes (6.17+)",
+        check: attempt(
+            Op::Ioctl,
+            None,
+            Expect::File(file::FILEATTR),
             EPERM,
             Needs::Loaded,
         ),
@@ -966,6 +985,7 @@ fn attempt_one(hook: &str, errno: i32, nonce: &str, plan: &Plan) -> String {
             }
         }
         "file_ioctl" => ioctl_step(&d.join(file::ATTR), errno),
+        "inode_file_setattr" => fileattr_step(&d.join(file::FILEATTR), errno),
         "file_open" => word(
             std::fs::OpenOptions::new()
                 .write(true)
@@ -1078,34 +1098,83 @@ fn attempt_one(hook: &str, errno: i32, nonce: &str, plan: &Plan) -> String {
     }
 }
 
-/// `FS_IOC_GETFLAGS` (`_IOR('f', 1, long)`), which no hook judges.
-const FS_IOC_GETFLAGS: u32 = 0x8008_6601;
+/// Lot 2.8f: `file_getattr(2)` and `file_setattr(2)` (6.17; one number on
+/// x86_64 and on the generic table alike), which the libc crate does not
+/// name yet, and their `struct file_attr` (`FILE_ATTR_SIZE_VER0`).
+const SYS_FILE_GETATTR: libc::c_long = 468;
+const SYS_FILE_SETATTR: libc::c_long = 469;
+#[repr(C)]
+#[derive(Default)]
+struct FileAttr {
+    xflags: u64,
+    extsize: u32,
+    nextents: u32,
+    projid: u32,
+    cowextsize: u32,
+}
+
+/// `file_setattr(2)` of `p` with the attributes `file_getattr(2)` reads
+/// (`fa_nextents` is read-only: 0), by its path: no descriptor, no ioctl.
+fn fileattr_step(p: &Path, errno: i32) -> String {
+    let Some(path) = cstr(p) else {
+        return "skipped: a path with a NUL".to_string();
+    };
+    let mut fa = FileAttr::default();
+    let size = std::mem::size_of::<FileAttr>();
+    // SAFETY: file_getattr(AT_FDCWD, path, &fa, size, 0) writes at most
+    // `size` bytes into `fa`.
+    let r = unsafe {
+        libc::syscall(
+            SYS_FILE_GETATTR,
+            libc::AT_FDCWD as libc::c_long,
+            path.as_ptr(),
+            &mut fa as *mut FileAttr,
+            size,
+            0 as libc::c_long,
+        )
+    };
+    if r == -1 {
+        return format!("skipped: file_getattr: {}", std::io::Error::last_os_error());
+    }
+    fa.nextents = 0;
+    // SAFETY: file_setattr(AT_FDCWD, path, &fa, size, 0) reads `size` bytes
+    // of `fa`.
+    let r = unsafe {
+        libc::syscall(
+            SYS_FILE_SETATTR,
+            libc::AT_FDCWD as libc::c_long,
+            path.as_ptr(),
+            &fa as *const FileAttr,
+            size,
+            0 as libc::c_long,
+        )
+    };
+    word(last_os(r), errno)
+}
 /// `F_SETSIG` (Linux): the signal a file's owner gets.
 const F_SETSIG: libc::c_int = 10;
 
-/// `FS_IOC_SETFLAGS` with the flags the file has (0 where it reports
-/// none: tmpfs before 6.0).
+/// `FS_IOC_SETFLAGS` with an argument the kernel cannot read (NULL). The
+/// `file_ioctl` program refuses the chattr commands before it reads any
+/// argument (EPERM, its record). Without it the kernel's own read of the
+/// flags fails first (`get_user`: EFAULT, the step missed), before
+/// `vfs_fileattr_set`: so `inode_file_setattr` (6.17+), which refuses the
+/// same flags with the same record (`op=ioctl`), can never answer for a
+/// `file_ioctl` that stopped (the review of #684, F1). No flag is ever
+/// changed, whichever program runs.
 fn ioctl_step(p: &Path, errno: i32) -> String {
     use std::os::fd::AsRawFd;
     let f = match std::fs::File::open(p) {
         Ok(f) => f,
         Err(e) => return format!("skipped: {e}"),
     };
-    let mut flags: libc::c_int = 0;
-    // SAFETY: FS_IOC_GETFLAGS into a c_int (the kernel writes an int).
-    unsafe {
-        libc::ioctl(
-            f.as_raw_fd(),
-            FS_IOC_GETFLAGS as _,
-            &mut flags as *mut libc::c_int,
-        )
-    };
-    // SAFETY: FS_IOC_SETFLAGS from a c_int the kernel reads.
+    // SAFETY: FS_IOC_SETFLAGS with a NULL argument: the kernel's read of
+    // it fails (EFAULT), nothing of ours is read or written.
     let r = unsafe {
         libc::ioctl(
             f.as_raw_fd(),
             common::wire::FS_IOC_SETFLAGS as _,
-            &flags as *const libc::c_int,
+            std::ptr::null::<libc::c_int>(),
         )
     };
     word(last_os(r), errno)

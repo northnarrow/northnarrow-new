@@ -21,7 +21,7 @@
 //! Slot order is wire-stable: append only.
 
 /// Number of counted hooks (map size).
-pub const FAIL_OPEN_SLOTS: u32 = 34;
+pub const FAIL_OPEN_SLOTS: u32 = 35;
 
 /// Slot of each deny hook in `DENY_FAIL_OPEN`: the agent's `DENY_HOOKS`,
 /// then its optional deny hooks, then the `bpf` hook (an observer that
@@ -80,6 +80,9 @@ pub mod hook {
     /// The review of #567 (F3): a super block's reconfigure let through
     /// because a read of it or of the caller failed.
     pub const SB_REMOUNT: u32 = 33;
+    /// Lot 2.8f: the inode flags through `file_setattr(2)` (an optional
+    /// deny hook, 6.17+), let through because its dentry's inode was unread.
+    pub const INODE_FILE_SETATTR: u32 = 34;
 }
 
 /// LSM hook names, indexed by slot (the names `DENY_HOOKS` uses).
@@ -120,6 +123,7 @@ pub const FAIL_OPEN_HOOKS: [&str; FAIL_OPEN_SLOTS as usize] = [
     "sb_umount",
     "sb_pivotroot",
     "sb_remount",
+    "inode_file_setattr",
 ];
 
 #[cfg(test)]
@@ -165,11 +169,12 @@ mod tests {
             (hook::SB_UMOUNT, "sb_umount"),
             (hook::SB_PIVOTROOT, "sb_pivotroot"),
             (hook::SB_REMOUNT, "sb_remount"),
+            (hook::INODE_FILE_SETATTR, "inode_file_setattr"),
         ];
         for (i, (slot, name)) in pinned.iter().enumerate() {
             assert_eq!(*slot as usize, i, "slot {name} moved");
             assert_eq!(FAIL_OPEN_HOOKS[i], *name);
         }
-        assert_eq!(hook::SB_REMOUNT + 1, FAIL_OPEN_SLOTS);
+        assert_eq!(hook::INODE_FILE_SETATTR + 1, FAIL_OPEN_SLOTS);
     }
 }

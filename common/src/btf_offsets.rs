@@ -3041,7 +3041,7 @@ pub const HOOK_ARG_MAX: u32 = 6;
 /// A mismatch refuses the start like a missing field (BUG-036): the
 /// program would read another argument. A hook the kernel does not have
 /// (`inode_set_acl` before 6.2, `file_ioctl_compat` before 6.8 and its
-/// stable backports) is not checked: its program does not attach. Only pointer arguments are listed; a prototype that shifts
+/// stable backports, `inode_file_setattr` before 6.17) is not checked: its program does not attach. Only pointer arguments are listed; a prototype that shifts
 /// moves them as well.
 #[derive(Debug, Clone, Copy)]
 pub struct HookArgCheck {
@@ -3089,6 +3089,8 @@ pub const HOOK_ARG_CHECKS: &[HookArgCheck] = &[
     check("bpf_lsm_file_ioctl", 0, "file"),
     // 6.8+ and the stable backports (lab PR 174): `(file, cmd, arg)`.
     check("bpf_lsm_file_ioctl_compat", 0, "file"),
+    // 6.17+ (lot 2.8f): `(dentry, fa)`.
+    check("bpf_lsm_inode_file_setattr", 0, "dentry"),
     // the review of #685 (lot 2.8e): the census of the frozen code
     check("bpf_lsm_inode_getattr", 0, "path"),
     check("bpf_lsm_file_permission", 0, "file"),
@@ -3569,9 +3571,9 @@ mod tests {
         }
         // lot 293: + `bpf_lsm_file_send_sigiotask`'s task
         // lot 357: + the mount guard's five paths and mount; the review of
-        // #567: + `sb_remount`'s super block; the review of #685: +
-        // `inode_getattr`'s path
-        assert_eq!(HOOK_ARG_CHECKS.len(), 41);
+        // #567: + `sb_remount`'s super block; lot 2.8f: + `inode_file_setattr`'s
+        // dentry; the review of #685: + `inode_getattr`'s path
+        assert_eq!(HOOK_ARG_CHECKS.len(), 42);
     }
 
     /// Lot 273: the cgroup move guard reads the return value at the slot

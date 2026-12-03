@@ -792,7 +792,8 @@ fn lab_guests() -> (Vec<String>, Vec<String>) {
 /// gates are the lab's (the nightly's and the pull requests' guests, the
 /// verified matrix's kernels), and its deny-hook figures are the code's:
 /// the mandatory hooks plus the optional ones, the two ACL hooks only
-/// from 6.2 (or on RHEL 9's 5.14, which backports them).
+/// from 6.2 (or on RHEL 9's 5.14, which backports them), and (lot 2.8f)
+/// `inode_file_setattr` only from 6.17 (`file_setattr(2)`).
 #[test]
 fn the_readme_kernel_table_is_the_lab_s_and_the_code_s() {
     let readme = read("README.md");
@@ -804,6 +805,14 @@ fn the_readme_kernel_table_is_the_lab_s_and_the_code_s() {
         .map(|t| t.matches("_acl\"").count())
         .expect("OPTIONAL_DENY_HOOKS");
     assert_eq!(acl, 2, "the optional ACL hooks");
+    // lot 2.8f: `file_setattr(2)`'s deny, 6.17 and later
+    let setattr = read("crates/nn-linux/src/anti_tamper/mod.rs")
+        .split("pub const OPTIONAL_DENY_HOOKS")
+        .nth(1)
+        .and_then(|t| t.split("];").next())
+        .map(|t| t.matches("\"inode_file_setattr\"").count())
+        .expect("OPTIONAL_DENY_HOOKS");
+    assert_eq!(setattr, 1, "the optional file_setattr(2) hook");
     let (on_prs, nightly) = lab_guests();
     let compat = read("docs/operator/KERNEL_COMPATIBILITY.md");
     let rows: Vec<Vec<String>> = readme
@@ -852,7 +861,11 @@ fn the_readme_kernel_table_is_the_lab_s_and_the_code_s() {
         // attached on 5.14.0-741 el9_9 (lot 1.10's round)
         let from_6_2 = (major.parse::<u32>().unwrap(), minor.parse::<u32>().unwrap()) >= (6, 2)
             || kernel.ends_with("(el9)");
-        let want = c.deny + c.optional - if from_6_2 { 0 } else { acl };
+        let from_6_17 = (major.parse::<u32>().unwrap(), minor.parse::<u32>().unwrap()) >= (6, 17)
+            && !kernel.ends_with("(el9)");
+        let want = c.deny + c.optional
+            - if from_6_2 { 0 } else { acl }
+            - if from_6_17 { 0 } else { setattr };
         assert_eq!(
             hooks.parse::<usize>().ok(),
             Some(want),
@@ -864,9 +877,11 @@ fn the_readme_kernel_table_is_the_lab_s_and_the_code_s() {
     want.sort();
     assert_eq!(nightly_rows, want, "every nightly guest is a README row");
     let sentence = format!(
-        "{} on 6.8, 6.12 and 7.0, {} on 5.15 and 6.1 (the ACL hooks start in 6.2)",
+        "{} on 7.0, {} on 6.8 and 6.12, {} on 5.15 and 6.1 (the ACL hooks start in 6.2, \
+         `inode_file_setattr` in 6.17)",
         c.deny + c.optional,
-        c.deny + c.optional - acl
+        c.deny + c.optional - setattr,
+        c.deny + c.optional - setattr - acl
     );
     assert!(readme.contains(&sentence), "the README says: {sentence}");
 }

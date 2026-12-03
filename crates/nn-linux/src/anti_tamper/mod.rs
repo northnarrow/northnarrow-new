@@ -1186,20 +1186,21 @@ pub const DENY_HOOKS: [&str; 22] = [
 /// Deny hooks attached only where the kernel has them
 /// ([`filesystem::OPTIONAL_LSM_PROGRAMS`]: the ACL hooks, 6.2 and later;
 /// `file_ioctl_compat`, 6.8 and the stable releases 6.7.3, 6.6.15, 6.1.76,
-/// 5.15.149 and 5.10.210, lab PR 174). Each one the kernel has adds one
-/// to the expected deny hooks.
+/// 5.15.149 and 5.10.210, lab PR 174; `inode_file_setattr`, 6.17, lot
+/// 2.8f). Each one the kernel has adds one to the expected deny hooks.
 ///
 /// Lot 273: and the cgroup move guard's programs, attached together where
 /// the kernel's BTF has `cgroup_procs_write_start` in the shape its fexit
 /// reads and (lot 273b, lot 303) `cgroup_file_write` ([`cgroup_guard`]);
 /// where it has not, the guard's absence is signed degraded.
-pub const OPTIONAL_DENY_HOOKS: [&str; 6] = [
+pub const OPTIONAL_DENY_HOOKS: [&str; 7] = [
     "inode_set_acl",
     "inode_remove_acl",
     "file_ioctl_compat",
     cgroup_guard::MOVE_DENY_HOOK,
     cgroup_guard::MOVE_STASH_HOOK,
     cgroup_guard::MOVE_CLEAR_HOOK,
+    "inode_file_setattr",
 ];
 
 /// Deny hooks expected on a healthy boot of every supported kernel; the
@@ -2052,8 +2053,10 @@ mod tests {
         if std::env::var(ALLOW_DEGRADED_ENV).as_deref() == Ok("1") {
             return;
         }
+        // lot 2.8f: a kernel with every optional FS deny hook has four
+        // (`inode_file_setattr`, 6.17+, the fourth)
         for (in_kernel, expected, attached) in
-            [(None, 22, 3), (Some(false), 22, 3), (Some(true), 25, 3)]
+            [(None, 22, 3), (Some(false), 22, 3), (Some(true), 26, 3)]
         {
             let fs = filesystem::hooks_lost_to_bootstrap_failure(
                 |_| in_kernel,

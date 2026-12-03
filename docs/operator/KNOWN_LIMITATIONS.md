@@ -636,9 +636,9 @@ not cause as an incident.
   counted); a change of a mount's attributes (`mount_setattr`); the package
   database, which the pre-window check trusts, prepared with the files.
   While a window is open, a file opened through its handle (other than
-  `O_PATH`) by a process outside the tree is refused and signed High, a
-  cgroup's directory included, which systemd opens that way: a false
-  refusal; on the file system that holds the system code, the kernel NFS
+  `O_PATH`) by a process outside the tree is refused and signed High; a
+  cgroup's (systemd opens its directories that way) is let through, as it
+  holds no code (lot 2.8f); on the file system that holds the system code, the kernel NFS
   server's write through a cold handle to a root-owned file of a
   `no_root_squash` export is refused too (signed as an impairment). A host
   whose `/usr` is merged by `systemd-sysext` (an overlay) cannot open a
@@ -651,17 +651,8 @@ not cause as an incident.
   upgrade, check that nothing is mounted over the package manager's
   directories or `/usr` (`findmnt`), keep windows short, and treat root's
   activity during a window as you would outside it. *Evidence:*
-  `deploy/lab/adversarial/anti-tamper.sh` C120–C127; lots 2.8d, 2.8e.
-- **From kernel 6.17, `file_setattr(2)` passes the guard of the agent's
-  file flags.** The guard that refuses a change of the immutable or
-  append-only flag of the agent's files does not yet see the system call
-  `file_setattr(2)`, new in 6.17: measured on Ubuntu 26.04 (7.0), a root
-  process outside any window changed those flags of the agent's state
-  directory and audit log, and nothing was signed. `chattr` is still
-  refused and signed. *For you:* on a kernel from 6.17, compare the flags
-  of the agent's directories and files (`lsattr`) with a fresh install's
-  when you check the host. *Evidence:* `deploy/lab/adversarial/anti-tamper.sh`
-  C127 (a known gap); lot 2.8d.
+  `deploy/lab/adversarial/anti-tamper.sh` C120–C126 (C125, a cgroup's
+  handle, holds since lot 2.8f); lots 2.8d, 2.8e.
 - **A refused use of a held program is signed once.** When a program
   held from a window is used again, the use is refused; repeats by the same
   caller are coalesced into one signed record per program and caller, so
