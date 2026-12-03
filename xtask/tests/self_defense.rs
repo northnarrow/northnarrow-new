@@ -2143,16 +2143,6 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
     .unwrap();
 }
 
-/// Lot 2.8c: the freeze leaves a kernel object's file system (pidfs, nsfs,
-/// anonymous inodes, sockets, pipes, dma-bufs, aio rings, secret memory)
-/// by its super block, right after `binfmt_misc`'s refusal and before any
-/// class or walk — on a kernel that types a pidfs inode as a root-owned
-/// 0700 regular file, every pidfd open by an outsider was refused and
-/// signed High while a window was open. An outsider's handle-open of such
-/// a file system's handle (a pidfd's, a namespace's) is no file's. And the
-/// structural rule: every function of the eBPF crate that classes an
-/// object as code asks for its file system first.
-
 /// The second re-check of #685 (R1): the agent reads the count of the
 /// shared writable mappings whose second check the kernel could not record
 /// once the grant's census has run and before the lift — the programs'
@@ -2214,6 +2204,16 @@ fn the_grant_reads_the_lost_mappings_after_the_census_in_their_slots() {
         );
     }
 }
+
+/// Lot 2.8c: the freeze leaves a kernel object's file system (pidfs, nsfs,
+/// anonymous inodes, sockets, pipes, dma-bufs, aio rings, secret memory)
+/// by its super block, right after `binfmt_misc`'s refusal and before any
+/// class or walk — on a kernel that types a pidfs inode as a root-owned
+/// 0700 regular file, every pidfd open by an outsider was refused and
+/// signed High while a window was open. An outsider's handle-open of such
+/// a file system's handle (a pidfd's, a namespace's) is no file's. And the
+/// structural rule: every function of the eBPF crate that classes an
+/// object as code asks for its file system first.
 #[test]
 fn a_kernel_object_fs_is_never_frozen_and_every_code_class_asks_it_first() {
     let w = code("agent-ebpf/src/window_tree.rs");
