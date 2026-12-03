@@ -6044,7 +6044,9 @@ c128_flood() {   # the control flood, then the flood made (its status line), wit
     [[ -s $C128_DIR/status ]] || { echo "setup: the flood said nothing within 300 s"; return 0; }
     sleep 10; s3=$(c128_slab)
     echo "$s0 $s1 $s2 $s3" > "$C128_DIR/slab"
-    echo "$(head -1 "$C128_DIR/status") (uid 65534; threads-max $tmax, pid_max $pmax, needed $need; agent memory ${m0} MiB before, $(c128_mem) MiB with the flood; the agent's slice's unreclaimable slab ${s0} -> ${s1} KiB with the control's $(head -1 "$C128_DIR/status-idle" | cut -d' ' -f2) idle threads, ${s2} -> ${s3} KiB with the flood)"
+    # the measure first: a case's record shows its first 160 characters
+    echo "agent memory ${m0} -> $(c128_mem) MiB; its slice's slab: control ${s0} -> ${s1} KiB, flood ${s2} -> ${s3} KiB"
+    echo "$(head -1 "$C128_DIR/status") (uid 65534; threads-max $tmax, pid_max $pmax, needed $need; the control's $(head -1 "$C128_DIR/status-idle" | cut -d' ' -f2) idle threads)"
 }
 post_c128_memory() {   # the flood's idle threads hold nothing the agent's memory pays: its slice's slab grew as with the control (4 MiB of slack; it grew 20-27 MiB before the fix)
     local s0 s1 s2 s3 grew
