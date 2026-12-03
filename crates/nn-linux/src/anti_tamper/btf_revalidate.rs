@@ -3540,6 +3540,81 @@ mod tests {
         }
     }
 
+    /// Lot 2.8f: a kernel BTF with `file_ioctl` and, when `setattr`,
+    /// `inode_file_setattr` (its `struct dentry *` at `dentry_at`, its
+    /// `struct file_kattr *` at the other position).
+    fn fileattr_btf(setattr: bool, dentry_at: usize) -> Btf {
+        let mut b = BtfBuilder::new();
+        let int = b.int("int");
+        let file = b.composite(Some("file"), false, false, &[]);
+        let dentry = b.composite(Some("dentry"), false, false, &[]);
+        let kattr = b.composite(Some("file_kattr"), false, false, &[]);
+        let p_file = b.ptr(file);
+        let p_dentry = b.ptr(dentry);
+        let p_kattr = b.ptr(kattr);
+        b.func("bpf_lsm_file_ioctl", int, &[p_file, int, int]);
+        if setattr {
+            let mut args = [p_kattr, p_kattr];
+            args[dentry_at] = p_dentry;
+            b.func("bpf_lsm_inode_file_setattr", int, &args);
+        }
+        Btf::parse(&b.build()).expect("file_setattr fixture parses")
+    }
+
+    /// Lot 2.8f (named): the `file_setattr(2)` deny is selected from the
+    /// kernel's BTF — attached and expected where
+    /// `bpf_lsm_inode_file_setattr` exists (6.17+: the syscall is there),
+    /// neither before (no such syscall: the chattr ioctls are judged at
+    /// `file_ioctl`) — and the dentry it reads at argument 0 is checked
+    /// where the hook exists: a moved one refuses the start.
+    #[test]
+    fn inode_file_setattr_is_selected_from_the_kernels_btf_and_its_dentry_checked() {
+        use super::super::filesystem::{OPTIONAL_LSM_PROGRAMS, OptionalHook, attach_optional};
+        assert!(
+            OPTIONAL_LSM_PROGRAMS.contains(&("protected_file_setattr_deny", "inode_file_setattr"))
+        );
+        for (kernel, setattr) in [("6.17, 7.0", true), ("6.8, 6.12, 6.16", false)] {
+            let r = hooks_only(&fileattr_btf(setattr, 0));
+            let in_btf = optional_hook_gate(Some(&r), "inode_file_setattr");
+            assert_eq!(in_btf, Some(setattr), "{kernel}");
+            let outcome = attach_optional("inode_file_setattr", in_btf, || {
+                assert!(setattr, "attached on a kernel without the hook ({kernel})");
+                Ok(())
+            });
+            assert_eq!(outcome == OptionalHook::Attached, setattr, "{kernel}");
+            assert_eq!(
+                outcome.expected(),
+                setattr,
+                "{kernel}: one more deny hook expected"
+            );
+        }
+        let checks: Vec<HookArgCheck> = HOOK_ARG_CHECKS
+            .iter()
+            .copied()
+            .filter(|c| c.func == "bpf_lsm_inode_file_setattr")
+            .collect();
+        assert_eq!(checks.len(), 1);
+        assert_eq!((checks[0].position, checks[0].pointee), (0, "dentry"));
+        for (setattr, checked) in [(true, 1), (false, 0)] {
+            match resolve_with(&fileattr_btf(setattr, 0), &[], &[], &[], &checks, &|_| None) {
+                ResolveOutcome::Resolved(r) => assert_eq!(r.hook_args_checked, checked),
+                other => panic!("expected Resolved, got {other:?}"),
+            }
+        }
+        match resolve_with(&fileattr_btf(true, 1), &[], &[], &[], &checks, &|_| None) {
+            ResolveOutcome::Refuse(RefuseReason::Drift(m)) => {
+                assert_eq!(m.len(), 1);
+                assert_eq!(m[0].name, "bpf_lsm_inode_file_setattr");
+                assert!(
+                    m[0].detail.contains("argument 0 is not a struct dentry *"),
+                    "{}",
+                    m[0].detail
+                );
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
     /// Typedefs, cv-qualifiers and type tags on either side of the pointer,
     /// and a forward declaration, all name the struct pointed to.
     #[test]

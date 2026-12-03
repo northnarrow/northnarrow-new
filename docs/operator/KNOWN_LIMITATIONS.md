@@ -617,23 +617,13 @@ not cause as an incident.
   manager's hook directory, made before the window, blinds the check that
   refuses the window, and is not held during it. While a window is open, a
   file opened through its handle (other than `O_PATH`) by a process
-  outside the tree is refused and signed High, a cgroup's directory
-  included, which systemd opens that way: a false refusal. *For you:*
-  before an upgrade, check that nothing is mounted over the package
+  outside the tree is refused and signed High; a cgroup's (systemd opens
+  its directories that way) is let through, as it holds no code. *For
+  you:* before an upgrade, check that nothing is mounted over the package
   manager's directories or `/usr` (`findmnt`), keep windows short, and
   treat root's activity during a window as you would outside it.
-  *Evidence:* `deploy/lab/adversarial/anti-tamper.sh` C120–C127 (the known
-  gaps); lot 2.8d.
-- **From kernel 6.17, `file_setattr(2)` passes the guard of the agent's
-  file flags.** The guard that refuses a change of the immutable or
-  append-only flag of the agent's files does not yet see the system call
-  `file_setattr(2)`, new in 6.17: measured on Ubuntu 26.04 (7.0), a root
-  process outside any window changed those flags of the agent's state
-  directory and audit log, and nothing was signed. `chattr` is still
-  refused and signed. *For you:* on a kernel from 6.17, compare the flags
-  of the agent's directories and files (`lsattr`) with a fresh install's
-  when you check the host. *Evidence:* `deploy/lab/adversarial/anti-tamper.sh`
-  C127 (a known gap); lot 2.8d.
+  *Evidence:* `deploy/lab/adversarial/anti-tamper.sh` C120–C126 (the known
+  gaps; C125, a cgroup's handle, holds since lot 2.8f); lot 2.8d.
 - **A refused use of a held program is signed once.** When a program
   held from a window is used again, the use is refused; repeats by the same
   caller are coalesced into one signed record per program and caller, so

@@ -964,6 +964,12 @@ pub extern "C" fn nn_tree_handle_open(inode: u64, write: u64) -> u64 {
         if kernel_object_fs(sb_magic(inode as *const u8)) {
             return 0;
         }
+        // Lot 2.8f (F4): nor a cgroup's (a cgroup id: systemd's
+        // `cg_cgroupid_open`), never code; the cgroup files of the agent's
+        // units and of the members keep their refusals after this rule
+        if northnarrow_common::window_tree::cgroup_fs(sb_magic(inode as *const u8)) {
+            return 0;
+        }
         let key = match crate::inode_protect::read_inode_key(inode as *const c_void) {
             Some(k) => k,
             None => InodeKey { dev: 0, ino: 0 },

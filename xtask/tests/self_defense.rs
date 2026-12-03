@@ -1692,6 +1692,92 @@ fn a_kernel_object_fs_is_never_frozen_and_every_code_class_asks_it_first() {
     assert!(judges >= 2, "the freeze's two judges were found ({judges})");
 }
 
+/// Lot 2.8f (named): the inode flags are judged on every way the
+/// kernel changes them — the chattr ioctls at `file_ioctl` and
+/// `file_ioctl_compat`, unchanged (the same commands, the same decision),
+/// and `file_setattr(2)` at `inode_file_setattr` (6.17+: by a path, no
+/// open file, no ioctl), with the same decision and the same record
+/// (`deny_if_protected`, `op=ioctl`) and a fail-open slot of its own.
+#[test]
+fn the_inode_flags_are_judged_on_every_kernel_path() {
+    let ip = code("agent-ebpf/src/inode_protect.rs");
+    in_order(
+        body(&ip, "try_file_ioctl"),
+        &[
+            "if cmd != FS_IOC_SETFLAGS && cmd != FS_IOC32_SETFLAGS && cmd != FS_IOC_FSSETXATTR {",
+            "return 0;",
+            "if deny_if_protected(FS_OP_IOCTL, inode, hook) {",
+            "return -EPERM;",
+        ],
+    )
+    .unwrap_or_else(|e| panic!("the ioctl path: {e}"));
+    assert!(body(&ip, "file_ioctl").contains("try_file_ioctl(&ctx, hook::FILE_IOCTL)"));
+    assert!(
+        body(&ip, "protected_ioctl_compat_deny")
+            .contains("try_file_ioctl(&ctx, hook::FILE_IOCTL_COMPAT)")
+    );
+    assert!(ip.contains(
+        "#[lsm(hook = \"inode_file_setattr\")]\npub fn protected_file_setattr_deny(ctx: LsmContext)"
+    ));
+    in_order(
+        body(&ip, "protected_file_setattr_deny"),
+        &[
+            "inode_from_dentry(ctx.arg(0), hook::INODE_FILE_SETATTR)",
+            "return 0;",
+            "if deny_if_protected(FS_OP_IOCTL, inode, hook::INODE_FILE_SETATTR) {",
+            "return -EPERM;",
+        ],
+    )
+    .unwrap_or_else(|e| panic!("file_setattr(2): {e}"));
+    assert_eq!(
+        ip.matches("hook::INODE_FILE_SETATTR").count(),
+        2,
+        "its own fail-open slot, used by its program alone"
+    );
+}
+
+/// Lot 2.8f (F4 of the review of #682, named): an outsider's
+/// `open_by_handle_at` of a cgroup (a cgroup id is its handle: systemd's
+/// `cg_cgroupid_open`) while a window per process tree is open is let
+/// through by the handle rule — after the kernel-object check, before any
+/// record — and a real file system's handle is still refused and signed.
+/// Only the handle rule asks `cgroup_fs`: the freeze's two judges never do
+/// (a cgroup2 object stays judged by its marks, the review of #682), nor
+/// does any other function of the eBPF crate.
+#[test]
+fn a_cgroup_handle_is_let_through_by_the_handle_rule_only() {
+    let w = code("agent-ebpf/src/window_tree.rs");
+    in_order(
+        body(&w, "nn_tree_handle_open"),
+        &[
+            "outsider_in_window()",
+            "is_handle_open(nr)",
+            "if kernel_object_fs(sb_magic(inode as *const u8)) {",
+            "return 0;",
+            "if northnarrow_common::window_tree::cgroup_fs(sb_magic(inode as *const u8)) {",
+            "return 0;",
+            "emit_attempt(FS_OP_WRITE, key)",
+            "emit_attempt(FS_OP_READ, key)",
+        ],
+    )
+    .unwrap();
+    for f in ["nn_tree_frozen", "nn_tree_frozen_write"] {
+        assert!(
+            !body(&w, f).contains("cgroup_fs("),
+            "{f}: the freeze never asks cgroup_fs"
+        );
+    }
+    let mut asks = 0;
+    let mut files = Vec::new();
+    support::rs_files(&repo_root().join("agent-ebpf/src"), &mut files);
+    assert!(!files.is_empty(), "agent-ebpf/src has Rust files");
+    for path in files {
+        let c = strip_comments(&fs::read_to_string(&path).expect("readable"));
+        asks += c.matches("cgroup_fs(").count();
+    }
+    assert_eq!(asks, 1, "cgroup_fs is asked by nn_tree_handle_open alone");
+}
+
 /// Lot 2.3b (the single-use leases): a lease is consumed in the unlink hook
 /// only, before its other refusals, for PID 1 only, in a directory of our
 /// units' links and for one of their names; the slot is the window's,

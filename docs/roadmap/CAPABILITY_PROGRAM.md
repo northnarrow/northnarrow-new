@@ -16502,7 +16502,6 @@ no level changed.
     chains within 448 bytes on both. Each round ended with the agent
     uninstalled under a tty, no unit, pin root or `.local` left, the
     guests powered off.
-
 - Lot 2.8d (lane K, the freeze of the system's code during a window per
   process tree, reached by another route than the frozen path; no level
   change, no product change, lab only, as measured on 02–03/12 with
@@ -16567,3 +16566,84 @@ no level changed.
   round was shown by the changed object or the refusal; the cleanup
   checked its removals (none left), the package was removed under a tty,
   the guest powered off.
+- **Lot 2.8f — `file_setattr(2)` and the flag guard; a cgroup's handle in
+  a window (stage S2, lane K; no level change).** Two findings of lot
+  2.8d's cases. First, the guard of the agent's file flags judged the
+  `ioctl` route only; `file_setattr(2)` (kernel 6.17 and later) changes
+  the same flags by a path, with no ioctl, and went through unsigned. A
+  deny program on `inode_file_setattr` — the hook `vfs_fileattr_set`
+  calls for the system call and for the chattr ioctls alike — now
+  refuses it with the ioctl deny's decision and record (`op=ioctl`); an
+  optional deny hook, attached and expected where the kernel has it (29
+  deny hooks on 7.0), its dentry argument checked at boot (41 positions),
+  its own fail-open slot, proved by the deny self-test every round.
+  Second (F4 of the review of #682): while a window per process tree was
+  open, an outsider's `open_by_handle_at` of a cgroup (systemd's
+  `cg_cgroupid_open`) was refused and signed High; the handle rule now lets a cgroup hierarchy's
+  handle through (cgroup2 or v1, by the super block's magic), the
+  freeze's own list unchanged.
+  - Lab, as measured (2026-12-03, our own Ubuntu 26.04 guest, 7.0.0-44;
+    the lot's build, and lot 2.8d's suite from #683 put into the guest's
+    tree for the run; `main`'s column is lot 2.8d's measure on the same
+    guest, 03/12):
+
+    | case | Ubuntu 26.04, `main` | Ubuntu 26.04, the lot |
+    |---|---|---|
+    | C127a, C127b: `file_setattr(2)` clears `+i` on the state directory, sets `+a` on the audit log (no window) | **let through**, nothing signed | refused, `NN-L-AT-001` `deny=ioctl` of the caller's own pid, the flags unchanged |
+    | C44, C45: the same flags by `FS_IOC_FSSETXATTR` | refused, `deny=ioctl` | the same |
+    | C125: a cgroup2 directory by its handle, from outside the window's tree | **refused**, `deny=read` + `NN-L-AT-002` | let through, nothing signed |
+    | `file_setattr(2)` on a descriptor (`AT_EMPTY_PATH`), relative to a directory descriptor; the audit log's own attributes set back | — | refused, one `deny=ioctl` record each |
+    | `chattr -i` of the state directory (the ioctl) | refused, one record | refused, one record (not two: `file_ioctl` refuses first) |
+    | a window's member: `file_setattr(2)` `-i` then `+i` on the state directory | — | let through, nothing signed, `+i` kept |
+    | a file of no protection: `+a`, `-a`; `file_getattr(2)` of the state directory | — | let through, nothing signed |
+    | an outsider in a window: a cgroup2 directory, a `cgroup.procs`, the agent's own cgroup directory by their handles | — | let through, nothing signed |
+    | an outsider in a window: the agent's `cgroup.kill` by its handle for writing; `/usr/bin/dash`, `/etc/hostname` by their handles | — | refused, `deny=cgroup_kill`; `deny=read`, each |
+
+    The boot: `deny_attached=29 deny_expected=29`, `hook_args_checked=41`,
+    `inode_file_setattr` present; no deny self-test miss in four rounds
+    (two before and two after a restart). An `O_PATH` descriptor with
+    `AT_EMPTY_PATH` is refused by the kernel itself (`EBADF`). The
+    verifier on 7.0: 149 programs, 144 loaded, 5 not counted, 0 failing;
+    `protected_file_setattr_deny` 3,070 instructions, 3,014 processed
+    (0.3% of the 900,000 gate), stack 96 of a 224-byte chain. Kernels
+    before 6.17 have neither the system call nor the hook (the PR's lab
+    VM gate: 5.15 and 6.8). The round ended with the agent uninstalled
+    under a tty, no unit, pin root or `.local` left, the guest powered
+    off.
+  - The review of #684. (F1) From 6.17 `inode_file_setattr` refuses the
+    chattr ioctls too, with the record of the deny self-test's
+    `file_ioctl` step: a `file_ioctl` that stopped would have been
+    answered for by the new hook. The step now passes `FS_IOC_SETFLAGS`
+    an argument the kernel cannot read: `file_ioctl` refuses it before
+    any read, and without it the kernel answers `EFAULT` before
+    `vfs_fileattr_set`, a missed step. (F3) Each chattr step pinned to its
+    own file through its dispatch. (F2) `main` merged after #683: C125,
+    C127a and C127b hold, their known-gap markers 0, #683's two
+    KNOWN_LIMITATIONS entries amended. The lab's check found a defect of
+    its own: its detach on purpose (`debug-deny-detach`, debug-trigger
+    builds) removed the link's pin only, and since fix round 3 of #567
+    the agent holds every link's descriptor, so the hook stayed attached
+    (pinned again, `bpf_pin_vanished`) and D4 failed for any hook; the
+    detach now goes through `purge_stale_pin`.
+  - Lab, as measured (2026-12-03, Ubuntu 26.04, 7.0.0-44, one guest, two
+    rounds; the branch with `main`'s suite):
+
+    | check | result |
+    |---|---|
+    | `deny-selftest-check`, `DETACH=file_ioctl`, before the detach fix | D0–D3 pass (D1: the 28 attempted hooks refused and reported in each of 10 rounds); D4 fails, no row: the pin removed, the agent pinned the link again from its descriptor |
+    | the same after it | every step passes: D4 signs `deny_selftest` naming `file_ioctl` within 41 s ("missed — not refused: other: errno 14"), the alert within 106 s, one `bpf_link_missing`; the restart attaches it again; G passes |
+    | `main`'s suite `--only C44,C45,C125,C127a,C127b` | 5/5 OK with the markers at 0 (C127a/b refused, `deny=ioctl` of the helper's pid; C125 let through, nothing signed) |
+    | benign work inside a window per process tree (a member reinstalling `systemd-timesyncd` and restarting `systemd-resolved`; outsiders restarting `systemd-timedated`, `systemd-timesyncd`, `systemd-hostnamed`, `unshare -m` with a mount, `ip netns exec`, hard links and `rsync --link-dest` under `/var/tmp`, a `MAP_SHARED` write) | each went through; the posture stayed Observing |
+
+    The whole signed record of both rounds was read. Every refusal is a
+    case's own or the lab's own step, except rows that do not come from
+    this lot: a deny self-test round that fell inside the window signed
+    each of its refusals as a High `NN-L-AT-002` "outside the window's
+    tree" (27 rows, the agent's own child; this lot's step adds one);
+    `needrestart` was refused the agent's memory views (six Low rows);
+    apt's `http` method got a Medium `NN-L-CHAIN-008`; two of apt's
+    methods under seccomp were evicted from the window (High
+    `NN-L-AT-002`); the agent and the watchdog got a High
+    `NN-L-BPF-002` at the start after the check's restart gap. Each
+    round ended with the agent uninstalled under a tty, nothing left, the
+    guest powered off.
