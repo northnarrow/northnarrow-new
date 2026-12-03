@@ -1587,6 +1587,111 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
     assert!(linux.contains("(\"tree_frz_move\", Kind::Lsm, \"move_mount\")"));
 }
 
+/// Lot 2.8c: the freeze leaves a kernel object's file system (pidfs, nsfs,
+/// anonymous inodes, sockets, pipes, dma-bufs, aio rings, secret memory)
+/// by its super block, right after `binfmt_misc`'s refusal and before any
+/// class or walk — on a kernel that types a pidfs inode as a root-owned
+/// 0700 regular file, every pidfd open by an outsider was refused and
+/// signed High while a window was open. An outsider's handle-open of such
+/// a file system's handle (a pidfd's, a namespace's) is no file's. And the
+/// structural rule: every function of the eBPF crate that classes an
+/// object as code asks for its file system first.
+#[test]
+fn a_kernel_object_fs_is_never_frozen_and_every_code_class_asks_it_first() {
+    let w = code("agent-ebpf/src/window_tree.rs");
+    for f in ["nn_tree_frozen", "nn_tree_frozen_write"] {
+        in_order(
+            body(&w, f),
+            &[
+                "outsider_in_window()",
+                "magic0 == BINFMTFS_MAGIC",
+                "return 1;",
+                "if kernel_object_fs(magic0) {",
+                "return 0;",
+                "code_object(",
+                "walk_request(generation, code)",
+            ],
+        )
+        .unwrap_or_else(|e| panic!("{f}: {e}"));
+    }
+    // the review of #682 (F1): the early return is only as closed as its
+    // inputs. A name about to be made (a negative dentry: `inode_create`,
+    // `mknod`, `symlink`, `link`, a rename's target) has no inode, and a
+    // super block that cannot be read has no magic: both read 0, which is
+    // judged (`kernel_object_fs(0)` is false), never a kernel object's
+    // magic that would let a frozen name or new code through unsigned
+    in_order(
+        body(&w, "nn_tree_frozen"),
+        &[
+            "let (mode0, uid0, magic0) = match inode0 {",
+            "Some(i) => inode_class(i),",
+            "None => (0, 0, 0),",
+            "};",
+            "magic0 == BINFMTFS_MAGIC",
+            "if kernel_object_fs(magic0) {",
+        ],
+    )
+    .unwrap_or_else(|e| panic!("nn_tree_frozen: the negative dentry's class: {e}"));
+    in_order(
+        body(&w, "nn_tree_handle_open"),
+        &[
+            "outsider_in_window()",
+            "is_handle_open(nr)",
+            "if kernel_object_fs(sb_magic(inode as *const u8)) {",
+            "return 0;",
+            "emit_attempt(FS_OP_WRITE, key)",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&w, "sb_magic"),
+        &[
+            "INODE_I_SB_OFFSET",
+            "SUPER_BLOCK_S_MAGIC_OFFSET",
+            "unwrap_or(0)",
+            "None => 0,",
+        ],
+    )
+    .unwrap_or_else(|e| panic!("sb_magic: an unread magic is 0: {e}"));
+    assert!(body(&w, "inode_class").contains("sb_magic(inode)"));
+    // the structural rule, over the whole eBPF crate: a function that
+    // classes an object as code (`code_object(`) has asked for its file
+    // system before (every `.rs` file below `agent-ebpf/src`, its
+    // subdirectories included)
+    let mut judges = 0;
+    let mut files = Vec::new();
+    support::rs_files(&repo_root().join("agent-ebpf/src"), &mut files);
+    assert!(!files.is_empty(), "agent-ebpf/src has Rust files");
+    for path in files {
+        let c = strip_comments(&fs::read_to_string(&path).expect("readable"));
+        for (at, _) in c.match_indices("fn ") {
+            let rest = &c[at + 3..];
+            let Some(name_len) = rest.find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+            else {
+                continue;
+            };
+            if name_len == 0 || !rest[name_len..].starts_with(['(', '<']) {
+                continue;
+            }
+            let Some(open) = rest.find('{').map(|o| at + 3 + o) else {
+                continue;
+            };
+            let b = &c[open..open + support::matching_brace(&c[open..])];
+            if let Some(first) = b.find("code_object(") {
+                judges += 1;
+                assert!(
+                    b[..first].contains("kernel_object_fs("),
+                    "{}: fn {} classes an object as code before asking for its file system \
+                     (window_tree::kernel_object_fs)",
+                    path.display(),
+                    &rest[..name_len]
+                );
+            }
+        }
+    }
+    assert!(judges >= 2, "the freeze's two judges were found ({judges})");
+}
+
 /// Lot 2.3b (the single-use leases): a lease is consumed in the unlink hook
 /// only, before its other refusals, for PID 1 only, in a directory of our
 /// units' links and for one of their names; the slot is the window's,
