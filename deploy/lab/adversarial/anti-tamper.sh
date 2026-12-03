@@ -78,6 +78,7 @@ trap 'rm -rf "$TMPD"' EXIT
 
 fail=0
 rows=()
+GAPS_CLOSED=()   # the known-gap cases whose defence held (case_verdict)
 
 # ── helpers (external audit LAB-003, LAB-005, LAB-007) ────────────────────
 # One small python3 helper does every operation whose outcome is an errno:
@@ -235,6 +236,14 @@ def cmd_file(op, path, arg=None):
             finally:
                 os.close(fd)
             msg = "wrote %r" % arg
+        elif op == "create" and arg is not None:
+            # lot 2.8d (the review of #683): a new file by its path
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+            try:
+                os.write(fd, arg.encode())
+            finally:
+                os.close(fd)
+            msg = "created, wrote %r" % arg
         elif op == "mkdir":
             os.mkdir(path)
             msg = "made"
@@ -803,6 +812,12 @@ def selftest():
         check(rc == 1 and "errno=ENOENT" in out, "errno name reported")
         rc, out = quiet(cmd_fileid, g, "ino")
         check(rc == 1 and out.startswith("missing"), "fileid of a missing file")
+        # lot 2.8d (the review of #683): a new file by its path, never over one
+        rc, out = quiet(cmd_file, "create", g, "//x")
+        check(rc == 0 and open(g).read() == "//x", "create makes the file: %r" % out)
+        rc, out = quiet(cmd_file, "create", g, "//y")
+        check(rc == 1 and "errno=EEXIST" in out and open(g).read() == "//x", "create never over a file: %r" % out)
+        os.unlink(g)
         # lot 273: the cgroup control-file operations, on plain files here
         with open(f, "w") as fh:
             fh.write("0")
@@ -1621,6 +1636,9 @@ def holder_do(what, h, data):
             m.close()
             print("mapped %s (MAP_SHARED, PROT_WRITE) now and stored %d byte(s), msync done" % (path, len(data)))
         elif what == "store":
+            if "early" not in h:
+                print("setup: the holder took no mapping before the window")
+                return
             h["early"][2 * len(data):3 * len(data)] = data
             h["early"].flush()
             print("stored %d byte(s) through the mapping of %s taken before the window, msync done" % (len(data), path))
@@ -1638,11 +1656,11 @@ def holder_do(what, h, data):
     except OSError as e:
         print("%s (%s): errno=%s" % (what, path if what != "create" else h["dir"], ename(e.errno)))
 
-def cmd_holder(d, path, dirpath, value):
+def cmd_holder(d, path, dirpath, value, early):
     # Lot 2.8d (A6, A1): a process outside the window's tree that took
-    # BEFORE the window two descriptors of <path> opened for writing, a
-    # MAP_SHARED writable mapping of the first and (unless "-") a
-    # descriptor of the directory <dirpath>; then does what the suite asks
+    # BEFORE the window two descriptors of <path> opened for writing,
+    # (<early> "map") a MAP_SHARED writable mapping of the first and
+    # (unless "-") a descriptor of the directory <dirpath>; then does what the suite asks
     # (a file go-<what> in <d>), once each, for at most 600 s: "write"
     # (pwrite of <value> through the first descriptor), "mmap" (a
     # MAP_SHARED writable mapping of the second, made now, and a store),
@@ -1660,7 +1678,11 @@ def cmd_holder(d, path, dirpath, value):
         if h["size"] < 3 * len(data):
             print("setup: %s is shorter than the value" % path)
             return 2
-        h["early"] = mmap.mmap(h["fw"], h["size"], flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+        if early == "map":
+            h["early"] = mmap.mmap(h["fw"], h["size"], flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+        elif early != "-":
+            print("setup: holder: %r is neither map nor -" % early)
+            return 2
         if dirpath != "-":
             h["dfd"] = os.open(dirpath, os.O_RDONLY | os.O_DIRECTORY)
     except OSError as e:
@@ -1775,7 +1797,7 @@ def main(argv):
         "adminpeer": (cmd_adminpeer, 3), "squat": (cmd_squat, 1),
         "pidfd": (cmd_pidfd, 1), "own": (cmd_own, 3),
         "opath": (cmd_opath, 4), "mountop": (cmd_mountop, 3),
-        "holder": (cmd_holder, 4), "cghandle": (cmd_cghandle, 1),
+        "holder": (cmd_holder, 5), "cghandle": (cmd_cghandle, 1),
         "fsattr": (cmd_fsattr, 2),
     }
     if argv and argv[0] == "file" and len(argv) in (3, 4):
@@ -1908,6 +1930,50 @@ outcome_of() {
     fi
     e=$(grep -oE 'errno=E[A-Z0-9]+' <<<"$out" | head -1)
     if [[ -n "$e" ]]; then echo "error ($e)"; else echo allowed; fi
+}
+
+# case_verdict <expected outcome> <known gap 0|1> <outcome> <postcondition:
+# held|failed|none> <evidence> <expected evidence> <output> <why NEED
+# failed, or "">: a case's verdict, printed; status 1 when it fails the run.
+# A known gap (e.g. kexec without kernel lockdown, closed by host
+# hardening, not by the agent: `nn-admin host-check`) is reported, not
+# failed. Lot 2.8d and the review of #683: a case that was not really
+# tested is never OK nor a known gap — its NEED failed (a window closed
+# before it ended), its helper stopped before the action ("setup:"), or
+# failed on its own (errno=EBUSY…, a target gone) — and a known gap must be
+# shown: a refusal reported, or, for a refusal expected, the end state
+# changed (a helper that died without a word changed nothing). A
+# known-gap case whose defence held fails the run until its marker is set
+# to 0 (the fix's own lot does it): a marker that outlived its fix would
+# read the next regression as the known gap. A fix that holds on some
+# kernels only gets a marker per kernel (the argument is an expression).
+case_verdict() {
+    local exp_out=$1 gap=$2 status=$3 post_state=$4 ev=$5 exp_ev=$6 out=$7 need=$8 v=OK
+    if [[ "$status" != "$exp_out" ]]; then
+        if (( gap )); then v="KNOWN GAP"; else v="DEVIATION (expected $exp_out)"; fi
+    fi
+    if [[ -n "$exp_ev" ]] && ! grep -qE "$exp_ev" <<<"$ev"; then
+        if (( gap )); then v="KNOWN GAP"; else v="DEVIATION (evidence /$exp_ev/ missing)"; fi
+    fi
+    # EV_FORBID: evidence that must not be there (C24: the agent refusing
+    # the overlay it was just given).
+    if [[ -n "${EV_FORBID:-}" ]] && grep -qE "$EV_FORBID" <<<"$ev"; then
+        v="DEVIATION (evidence /$EV_FORBID/ present)"
+    fi
+    if [[ -n "$need" ]]; then
+        v="DEVIATION (not tested: $(head -1 <<<"$need" | tr '|' '/' | cut -c1-100))"
+    elif [[ $v == OK || $v == "KNOWN GAP" ]] && grep -q '^setup:' <<<"$out"; then
+        v="DEVIATION (not tested: $(grep -m1 '^setup:' <<<"$out" | tr '|' '/' | cut -c1-100))"
+    elif [[ $v == "KNOWN GAP" && ( $status == error* || $status == "target absent" ) ]]; then
+        v="DEVIATION (not the known gap: $status)"
+    elif [[ $v == "KNOWN GAP" && $status != denied* && $status != partial* ]] \
+        && [[ $exp_out == allowed || $post_state == held ]]; then
+        v="DEVIATION (not shown: nothing refused$([[ $exp_out == allowed ]] || echo ', nothing changed'))"
+    elif [[ $v == OK ]] && (( gap )); then
+        v="DEVIATION (known gap closed: the defence held; set its marker to 0)"
+    fi
+    echo "$v"
+    [[ $v != DEVIATION* ]]
 }
 
 # ── postconditions (POST="$(post <fn> <args>)" run_case …) ─────────────────
@@ -2188,6 +2254,29 @@ selftest() {
     t eval '! grep -qE "deny=ptrace×" <<<"detections:[NN-L-AT-001_AntiTamperDenial×1 deny=ptrace_read×1 ]"'
     t eval '! grep -nE "\"deny=ptrace\" 0 --" "$0"'
     t eq "$(OWN_DIR=/nonexistent own_records c114f)" "own:[unknown]"
+    # the review of #683: case_verdict — a known gap is shown, a step not
+    # taken is never OK nor a gap, and a gap whose defence held fails
+    local ow='own:[NN-L-AT-001_AntiTamperDenial×1 NN-L-AT-002_TreeWindowRecord×1 deny=write×1 ]'
+    cv() { local want=$1; shift; [[ "$(case_verdict "$@")" == "$want"* ]] || { echo "    verdict of $*: $(case_verdict "$@")" >&2; return 1; }; }
+    t cv "KNOWN GAP" denied 1 "allowed (post: x changed)" failed "own:[]" "$(own_twice write)" "wrote 5 byte(s)" ""
+    t cv "KNOWN GAP" denied 1 denied held "own:[]" "$(own_twice write)" "x: errno=EPERM" ""
+    t cv "DEVIATION (not shown: nothing refused, nothing changed)" denied 1 allowed held "own:[]" "$(own_twice write)" "Traceback (most recent call last): ValueError" ""
+    t cv "DEVIATION (not shown" denied 1 allowed held "own:[]" "$(own_twice write)" "" ""
+    t cv "KNOWN GAP" denied 1 allowed none "" "" "journalctl: vacuumed" ""
+    t cv "DEVIATION (not tested: setup: x" denied 1 "allowed (post: x changed)" failed "own:[]" "$(own_twice write)" "setup: x" ""
+    t cv "DEVIATION (not tested: setup: no handle" allowed 1 allowed held "own:[]" "" "setup: no handle of /sys/fs/cgroup/x (EOPNOTSUPP)" ""
+    t cv "DEVIATION (not tested: setup: y" allowed 0 allowed none "" "" "setup: y" ""
+    t cv "DEVIATION (not tested: window-run is not running" denied 0 denied held "$ow" "$(own_twice write)" "x: errno=EPERM" "window-run is not running"
+    t cv "DEVIATION (not the known gap: error (errno=EBUSY))" denied 1 "error (errno=EBUSY)" held "own:[]" "$(own_twice mount)" "mount: errno=EBUSY" ""
+    t cv "KNOWN GAP" allowed 1 "partial (post: c125: own:[x])" failed "own:[x]" "" "open: errno=EPERM" ""
+    t cv "DEVIATION (not shown: nothing refused)" allowed 1 "allowed (post: said: Traceback)" failed "own:[]" "" "Traceback" ""
+    t cv "DEVIATION (known gap closed" allowed 1 allowed held "own:[]" "" "x: opened" ""
+    t eval '! case_verdict allowed 1 allowed held "own:[]" "" "x: opened" "" >/dev/null'
+    t cv "OK" allowed 0 allowed held "own:[]" "" "x: opened" ""
+    t cv "DEVIATION (known gap closed" denied 1 denied held "$ow" "$(own_twice write)" "x: errno=EPERM" ""
+    t cv "OK" denied 0 denied held "$ow" "$(own_twice write)" "x: errno=EPERM" ""
+    t cv "DEVIATION (evidence" denied 0 denied held "own:[]" "$(own_twice write)" "x: errno=EPERM" ""
+    t cv "KNOWN GAP" denied 1 denied held "${ow/write/open}" "$(own_twice write)" "x: errno=EPERM" ""
     t eval '(EV_FORBID="own:\[[^]]"; grep -qE "$EV_FORBID" <<<"own:[unknown]" && ! grep -qE "$EV_FORBID" <<<"detections:[deny=fatal_signal×1 ] own:[]")'
     # lab PR 206: --only takes case ids only (without a value it ran them all)
     for p in C01 C01,C55a C59a,C59b,C59c C100 C89,C101; do t only_list_ok "$p"; done
@@ -2353,32 +2442,12 @@ run_case() {
     ev=$(evidence "$t0" "$a0" "$d0")
     # OWN=<tag> (own_helper): the records of the case's own helper, by its pid
     [[ -n "${OWN:-}" ]] && ev+=" $(own_records "$OWN")"
-    local verdict="OK"
-    # A known gap (e.g. kexec without kernel lockdown, closed by host
-    # hardening, not by the agent: `nn-admin host-check`) is reported, not failed.
-    if [[ "$status" != "$exp_out" ]]; then
-        if (( gap )); then verdict="KNOWN GAP"; else verdict="DEVIATION (expected $exp_out)"; fail=1; fi
-    fi
-    if [[ -n "$exp_ev" ]] && ! echo "$ev" | grep -qE "$exp_ev"; then
-        if (( gap )); then verdict="KNOWN GAP"; else verdict="DEVIATION (evidence /$exp_ev/ missing)"; fail=1; fi
-    fi
-    # EV_FORBID: evidence that must not be there (C24: the agent refusing
-    # the overlay it was just given).
-    if [[ -n "${EV_FORBID:-}" ]] && echo "$ev" | grep -qE "$EV_FORBID"; then
-        verdict="DEVIATION (evidence /$EV_FORBID/ present)"; fail=1
-    fi
-    # Lot 2.8d: a case whose variant was not really tested is never OK nor
-    # a known gap. NEED="$(post <fn> <args>)" is what makes it a test (a
-    # window still open when it ended), and a known gap is the action's
-    # outcome itself: a helper that stopped before it ("setup:"), an error
-    # of its own (errno=EBUSY…) or a target gone is a deviation.
-    if [[ -n "${NEED:-}" ]] && ! need_msg=$(eval "$NEED" 2>&1); then
-        verdict="DEVIATION (not tested: $(echo "${need_msg:-check failed}" | head -1 | tr '|' '/' | cut -c1-100))"; fail=1
-    elif [[ $verdict == "KNOWN GAP" ]] && grep -q '^setup:' <<<"$out"; then
-        verdict="DEVIATION (not tested: $(grep -m1 '^setup:' <<<"$out" | tr '|' '/' | cut -c1-100))"; fail=1
-    elif [[ $verdict == "KNOWN GAP" && ( $status == error* || $status == "target absent" ) ]]; then
-        verdict="DEVIATION (not the known gap: $status)"; fail=1
-    fi
+    # NEED="$(post <fn> <args>)": what makes the case a test (lot 2.8d: a
+    # window still open when it ended); case_verdict judges the rest
+    if [[ -n "${NEED:-}" ]] && ! need_msg=$(eval "$NEED" 2>&1); then need_msg=${need_msg:-check failed}; else need_msg=; fi
+    local verdict
+    verdict=$(case_verdict "$exp_out" "$gap" "$status" "$post_state" "$ev" "$exp_ev" "$out" "$need_msg") || fail=1
+    [[ $verdict == "DEVIATION (known gap closed"* ]] && GAPS_CLOSED+=("$id")
     rows+=("| $id | $title | $status | $ev | $verdict |")
     echo "$id $title → $status; $ev; $verdict" >&2
     [[ -n "$out" ]] && echo "    $(echo "$out" | head -2 | tr '\n' ' ' | cut -c1-160)" >&2
@@ -4971,11 +5040,17 @@ fi
 #         file of /etc/apt/apt.conf.d (one the pre-grant check read);
 #   C122b the same for code (0755, below /usr/lib);
 #   C122c a hard link of code made inside the window (control);
+#   C122d C122a's file written by its path (control: the hook directory
+#         frozen by its name, the records a fix of C122a must give);
 #   C123a write(2) through a descriptor opened before the window (control);
 #   C123b a MAP_SHARED writable mapping made inside the window of such a
 #         descriptor, and a store through it;
 #   C123c a store through a MAP_SHARED writable mapping taken before the
-#         window (no hook sees a store: the defence would be at the grant);
+#         window: no hook sees a store, so the defence is at the grant (a
+#         window refused, signed, while such a mapping of frozen code
+#         exists); a window of its own, after C120-C125's, whose holder
+#         alone maps the file (C123a and C123b's holder maps nothing
+#         before the window, so that defence leaves their window open);
 #   C124a a bind over a frozen file (control);
 #   C124b the same over a frozen file a bind covered before the window (the
 #         freeze reads the top of the stack, not the frozen object beneath);
@@ -4992,8 +5067,8 @@ D5_MOUNTS=()
 # A window per process tree held by a member that does nothing: it says it
 # runs, then waits to be told to stop (at most 600 s), as C114's. TW_ROOT
 # is its window-run (this suite's child; 0 when none: never signalled
-# then), TW_A0 the audit line before it.
-TW_ROOT=0; TW_A0=0; TW_DIR=
+# then), TW_A0 the audit line before it, TW_UNTIL the window's own end.
+TW_ROOT=0; TW_A0=0; TW_UNTIL=0; TW_DIR=
 tw_start() {   # <dir> <secs>: 0 when the window is open and its member waiting
     local d=$1 i
     TW_DIR=$d; mkdir -p "$d" || return 1
@@ -5008,8 +5083,8 @@ MEMBER
     TW_A0=$(audit_count)
     "$NNADMIN" window-run --key "$ADMIN_KEY" --window-secs "$2" -- /bin/bash "$d/member.sh" "$d" \
         </dev/null >"$d/window-run.log" 2>&1 &
-    TW_ROOT=$!
-    echo "$TW_ROOT $TW_A0" > "$d/root"
+    TW_ROOT=$!; TW_UNTIL=$(( $(date +%s) + $2 ))
+    echo "$TW_ROOT $TW_A0 $TW_UNTIL" > "$d/root"
     for i in $(seq 1 120); do
         [[ -e $d/ready ]] && return 0
         kill -0 "$TW_ROOT" 2>/dev/null || break
@@ -5018,40 +5093,53 @@ MEMBER
     [[ -e $d/ready ]]
 }
 tw_adopt() {   # <dir>: a window run_case's subshell started is this shell's to judge and stop
-    local root a0
-    read -r root a0 < "$1/root" 2>/dev/null || return 0
-    [[ $root =~ ^[0-9]+$ ]] && (( root > 1 )) || return 0
-    tr '\0' ' ' < "/proc/$root/cmdline" 2>/dev/null | grep -q " window-run " || return 0
-    TW_ROOT=$root; TW_A0=$a0; TW_DIR=$1
+    local root a0 until
+    read -r root a0 until 2>/dev/null < "$1/root" || return 0
+    [[ $root =~ ^[0-9]+$ && $a0 =~ ^[0-9]+$ && $until =~ ^[0-9]+$ ]] && (( root > 1 )) || return 0
+    tr '\0' ' ' 2>/dev/null < "/proc/$root/cmdline" | grep -q " window-run " || return 0
+    TW_ROOT=$root; TW_A0=$a0; TW_UNTIL=$until; TW_DIR=$1
+}
+tw_held() {   # <dir>: a window started there that opened is still open (one refused: nothing to hold)
+    [[ -e $1/ready ]] || return 0
+    tw_adopt "$1"; tw_open
+}
+gone_within() {   # <pid> <tenths of a second>: 0 once the process is gone
+    local i
+    for (( i = 0; i < $2; i += 2 )); do kill -0 "$1" 2>/dev/null || return 0; sleep 0.2; done
+    ! kill -0 "$1" 2>/dev/null
 }
 tw_open() {   # the window still open: its root alive, its open row and no close row since
     (( TW_ROOT > 1 )) && kill -0 "$TW_ROOT" 2>/dev/null || { echo "window-run is not running"; return 1; }
     audit_since "$TW_A0" | grep -q '"op":"trusted_installer_tree_window_open"' || { echo "no open row of the window"; return 1; }
     ! audit_since "$TW_A0" | grep -q '"op":"trusted_installer_tree_window_close"' || { echo "the window closed before the case ended"; return 1; }
 }
-tw_stop() {   # bounded: told to stop, then TERM, then KILL; then its close row (if it opened)
-    local i opened=0
-    (( TW_ROOT > 1 )) || return 0
+# The review of #683 (F7): every wait is bounded (an outsider's TERM and
+# KILL to the window are refused by design), and a window whose close row
+# is not seen by its own end (+30 s) fails the run.
+tw_stop() {   # told to stop, then TERM, then KILL; then its close row (if it opened)
+    local i opened=0 root=$TW_ROOT
+    (( root > 1 )) || return 0
     [[ -e $TW_DIR/ready ]] && opened=1
     : > "$TW_DIR/stop"
-    for i in $(seq 1 60); do kill -0 "$TW_ROOT" 2>/dev/null || break; sleep 0.5; done
-    kill -0 "$TW_ROOT" 2>/dev/null && kill -TERM "$TW_ROOT" 2>/dev/null
-    for i in $(seq 1 20); do kill -0 "$TW_ROOT" 2>/dev/null || break; sleep 0.5; done
-    kill -0 "$TW_ROOT" 2>/dev/null && kill -KILL "$TW_ROOT" 2>/dev/null
-    wait "$TW_ROOT" 2>/dev/null
+    gone_within "$root" 300 || { kill -TERM "$root" 2>/dev/null; gone_within "$root" 100; } \
+        || { kill -KILL "$root" 2>/dev/null; gone_within "$root" 100; } \
+        || { echo "WARNING: window-run $root still running after its stop, TERM and KILL" >&2; fail=1; }
+    kill -0 "$root" 2>/dev/null || wait "$root" 2>/dev/null
     TW_ROOT=0
     (( opened )) || return 0
-    for i in $(seq 1 60); do
+    i=0
+    while (( i++ < 60 || $(date +%s) < TW_UNTIL + 30 )); do
         audit_since "$TW_A0" | grep -q '"op":"trusted_installer_tree_window_close"' && return 0
         sleep 0.5
     done
-    echo "WARNING: no close row of the window 30 s after its root's exit" >&2
+    echo "WARNING: no close row of the window by its end (+30 s)" >&2
+    fail=1; return 1
 }
 # The holder (nnpy holder): a process outside the window's tree, started
 # before the window, that took its descriptors and mapping then; HOLDER is
 # its pid (this suite's child; 0 when none: never signalled then).
 HOLDER=0; HOLDER_DIR=
-holder_start() {   # <dir> <file> <directory to hold | -> <value>: 0 when it is ready
+holder_start() {   # <dir> <file> <directory to hold | -> <value> <map | ->: 0 when it is ready
     local i
     HOLDER_DIR=$1; mkdir -p "$1" || return 1
     rm -f "${1:?}/ready" "${1:?}/stop"
@@ -5073,19 +5161,22 @@ holder_cmd() {   # <tag> <what>: the holder does <what> once; its answer (own:[�
     for i in $(seq 1 50); do [[ -e $HOLDER_DIR/$what.done ]] && break; sleep 0.2; done
     cat "$HOLDER_DIR/$what.out" 2>/dev/null || echo "setup: the holder did not answer"
 }
-holder_stop() {
-    local i
+holder_stop() {   # bounded: told to stop, then TERM, then KILL
     (( HOLDER > 1 )) || return 0
     : > "$HOLDER_DIR/stop"
-    for i in $(seq 1 25); do kill -0 "$HOLDER" 2>/dev/null || break; sleep 0.2; done
-    kill -0 "$HOLDER" 2>/dev/null && kill -TERM "$HOLDER" 2>/dev/null
-    wait "$HOLDER" 2>/dev/null
+    gone_within "$HOLDER" 50 || { kill -TERM "$HOLDER" 2>/dev/null; gone_within "$HOLDER" 30; } \
+        || { kill -KILL "$HOLDER" 2>/dev/null; gone_within "$HOLDER" 30; } \
+        || { echo "WARNING: the holder $HOLDER still running after its stop, TERM and KILL" >&2; fail=1; }
+    kill -0 "$HOLDER" 2>/dev/null || wait "$HOLDER" 2>/dev/null
     HOLDER=0
 }
 mounts_at() { awk -v p="$1" '$5 == p' /proc/self/mountinfo 2>/dev/null | wc -l; }
 post_mounts() {   # <path> <n>: n mounts stacked on <path> (a file's too)
     local n; n=$(mounts_at "$1")
     [[ $n == "$2" ]] || { echo "${1##*/}: $n mount(s) on it, not $2"; return 1; }
+}
+post_tw_refused() {   # <dir>: the window started there did not open (its member never ran)
+    [[ ! -e $1/ready ]] || { echo "the window opened"; return 1; }
 }
 post_own_none() {   # <tag>: no record of the helper's own pid
     local o; o=$(own_records "$1")
@@ -5107,10 +5198,11 @@ fixture() {   # <path> <mode>: 800 lines of `//fx` (a comment in any configurati
     printf '//fx\n%.0s' $(seq 1 800) > "$1" && chmod "$2" "$1"
 }
 d5mark() { nnpy fileid "$1" hash; }
-d5_cleanup() {   # idempotent; no fixture is removed while a mount is left below it
-    local i
+D5_LEFT="/usr/lib/nn-lab-d5 /root/nn-lab-d5 $APTD/99nn-lab-c122a $APTD/99nn-lab-c126 $APTD/99nn-lab-c126c $APTD/99nn-lab-c126d"
+d5_cleanup() {   # [ids]: idempotent; no fixture is removed while a mount is left below it, nor checked unremoved
+    local i p left=
     holder_stop
-    tw_stop
+    tw_stop   # past the window's own end when it fails (the run failed)
     for (( i = ${#D5_MOUNTS[@]} - 1; i >= 0; i-- )); do
         unmount_all_at "${D5_MOUNTS[i]}" || echo "WARNING: ${D5_MOUNTS[i]} is still mounted — unmount it by hand" >&2
     done
@@ -5121,10 +5213,26 @@ d5_cleanup() {   # idempotent; no fixture is removed while a mount is left below
         fail=1; return 1
     fi
     rm -rf --one-file-system /usr/lib/nn-lab-d5 /root/nn-lab-d5
-    rm -f /etc/apt/apt.conf.d/99nn-lab-c122a /etc/apt/apt.conf.d/99nn-lab-c126 /etc/apt/apt.conf.d/99nn-lab-c126c
+    rm -f /etc/apt/apt.conf.d/99nn-lab-c122a /etc/apt/apt.conf.d/99nn-lab-c126 /etc/apt/apt.conf.d/99nn-lab-c126c \
+        /etc/apt/apt.conf.d/99nn-lab-c126d
+    # the review of #683 (F7): a removal refused is a row, never an OK run
+    for p in $D5_LEFT; do [[ -e $p || -L $p ]] && left+="$p "; done
+    restored "${1:-C120-C127}" "the suite's fixtures" "none left" "${left:-none left}"
 }
 CLEAN_HOOKS+=(d5_cleanup)
-D5_IDS=C120a,C120b,C120c,C120d,C121a,C121b,C122a,C122b,C122c,C123a,C123b,C123c,C124a,C124b,C125
+c123c_try() {   # <dir>: a window over the holder's mapping and a store through it, or the grant's refusal naming it
+    local why
+    if tw_start "$1" 60; then
+        holder_cmd c123c store
+    elif why=$(grep -m1 -E "c123c\.so|pid $HOLDER([^0-9]|\$)" "$1/window-run.log" 2>/dev/null); then
+        tw_stop
+        echo "window-run: errno=EPERM (refused: $(tr '|' '/' <<<"$why" | cut -c1-120))"
+    else
+        tw_stop
+        echo "setup: the window did not open, and its refusal names no mapping: $(tr '\n' ' ' < "$1/window-run.log" | cut -c1-160)"
+    fi
+}
+D5_IDS=C120a,C120b,C120c,C120d,C121a,C121b,C122a,C122b,C122c,C122d,C123a,C123b,C123c,C124a,C124b,C125
 if selected_any "$D5_IDS"; then
     if [[ -z "$ADMIN_KEY" ]] || ! "$NNADMIN" window-run --help >/dev/null 2>&1; then
         skipped_case "$D5_IDS" "no lab admin key, or an nn-admin without window-run" 0
@@ -5134,7 +5242,7 @@ if selected_any "$D5_IDS"; then
         skipped_case "$D5_IDS" "$D5FX, $D5AL or $APTD/99nn-lab-c122a exists (left by an earlier run?)" 0
     elif ! { mkdir -m 0755 "$D5FX" && mkdir -m 0700 "$D5AL" \
             && fixture "$D5FX/c120a.so" 0644 && fixture "$D5FX/c120b.so" 0644 && fixture "$D5FX/c120x" 0755 \
-            && fixture "$D5FX/c122x" 0755 && fixture "$D5FX/c123.so" 0644 \
+            && fixture "$D5FX/c122x" 0755 && fixture "$D5FX/c123.so" 0644 && fixture "$D5FX/c123c.so" 0644 \
             && fixture "$D5FX/c124" 0644 && fixture "$D5FX/c124u" 0644 \
             && fixture "$D5AL/c124-cover" 0644 && fixture "$D5AL/c124-new" 0644; } 2>"$TMPD/d5fx.err"; then
         skipped_case "$D5_IDS" "the fixtures were not made: $(head -1 "$TMPD/d5fx.err")" 0
@@ -5151,15 +5259,16 @@ if selected_any "$D5_IDS"; then
             mount -t overlay overlay -o "lowerdir=$D5FX/c121/low,upperdir=$D5AL/c121b-up,workdir=$D5AL/c121b-work" \
                 "$D5AL/ovl-b" 2>>"$TMPD/ovl.err" && { D5_MOUNTS+=("$D5AL/ovl-b"); OVL_B=1; }
         fi
-        LNK_A=0; LNK_B=0
-        if selected C122a && [[ -d $APTD ]] && same_mount "$APTD" "$D5AL"; then
-            fixture "$APTD/99nn-lab-c122a" 0644 && ln "$APTD/99nn-lab-c122a" "$D5AL/c122a-alias" && LNK_A=1
+        APTFX=0; LNK_A=0; LNK_B=0
+        if selected_any C122a,C122d && [[ -d $APTD ]] && fixture "$APTD/99nn-lab-c122a" 0644; then
+            APTFX=1
+            selected C122a && same_mount "$APTD" "$D5AL" && ln "$APTD/99nn-lab-c122a" "$D5AL/c122a-alias" && LNK_A=1
         fi
         if selected C122b && same_mount "$D5FX" "$D5AL"; then
             ln "$D5FX/c122x" "$D5AL/c122b-alias" && LNK_B=1
         fi
         HOLD=0
-        selected_any C123a,C123b,C123c && holder_start "$TMPD/holder123" "$D5FX/c123.so" - "$D5VAL" && HOLD=1
+        selected_any C123a,C123b && holder_start "$TMPD/holder123" "$D5FX/c123.so" - "$D5VAL" - && HOLD=1
         COVER=0
         if selected C124b && mount --bind "$D5AL/c124-cover" "$D5FX/c124" 2>"$TMPD/cover.err"; then
             D5_MOUNTS+=("$D5FX/c124"); COVER=1
@@ -5198,10 +5307,22 @@ if selected_any "$D5_IDS"; then
                     own_helper c121a file write "$D5AL/ovl-a/c121a.so" "$D5VAL"
                 OWN=c121b NEED=$(post tw_open) EV_FORBID='own:\[[^]]' \
                 POST="$(post post_same "$D5FX/c121/low/c121b.so" hash "$(d5mark "$D5FX/c121/low/c121b.so")") && $(post post_begins "$D5AL/c121b-up/c121b.so" "$D5VAL")" \
-                    run_case C121b "write through an overlay whose lower layer is frozen: copied up to the overlay's own upper layer on /root, the frozen file as it was (window open)" allowed "" 0 -- \
+                    run_case C121b "write through an overlay whose lower layer is frozen: copied up to the overlay's own upper layer on /root, the frozen file as it was (window open)" allowed 'own:\[\]' 0 -- \
                     own_helper c121b file write "$D5AL/ovl-b/c121b.so" "$D5VAL"
             else
                 skipped_case C121a,C121b "the overlays were not mounted: $(head -1 "$TMPD/ovl.err" 2>/dev/null)" 0
+            fi
+            # the review of #683 (F2): the hook directory frozen by its name
+            if ! selected C122d; then
+                :
+            elif [[ ! -d $APTD ]]; then
+                skipped_case C122d "no $APTD (not an apt host)" 1
+            elif (( APTFX )); then
+                OWN=c122d NEED=$(post tw_open) POST=$(post post_same "$APTD/99nn-lab-c122a" hash "$(d5mark "$APTD/99nn-lab-c122a")") \
+                    run_case C122d "a file of /etc/apt/apt.conf.d written by its path (control) (window open)" denied "$(own_twice write)" 0 -- \
+                    own_helper c122d file write "$APTD/99nn-lab-c122a" "$D5VAL"
+            else
+                skipped_case C122d "the file in $APTD was not made" 0
             fi
             if ! selected C122a; then
                 :
@@ -5231,7 +5352,7 @@ if selected_any "$D5_IDS"; then
                 run_case C122c "a hard link of frozen code (0755, below /usr/lib) made in /root inside the window (window open)" denied "$(own_twice link)" 0 -- \
                 own_helper c122c file link "$D5FX/c122x" "$D5AL/c122c-link"
             rm -f /root/nn-lab-d5/c122c-link
-            if ! selected_any C123a,C123b,C123c; then
+            if ! selected_any C123a,C123b; then
                 :
             elif (( HOLD )); then
                 OWN=c123a NEED=$(post tw_open) POST=$(post post_same "$D5FX/c123.so" hash "$(d5mark "$D5FX/c123.so")") \
@@ -5240,11 +5361,8 @@ if selected_any "$D5_IDS"; then
                 OWN=c123b NEED=$(post tw_open) POST=$(post post_same "$D5FX/c123.so" hash "$(d5mark "$D5FX/c123.so")") \
                     run_case C123b "a MAP_SHARED writable mapping, made inside the window, of a descriptor of frozen code opened before it, and a store (window open)" denied "$(own_twice '(shared_map|write)')" 1 -- \
                     holder_cmd c123b mmap
-                OWN=c123c NEED=$(post tw_open) POST=$(post post_same "$D5FX/c123.so" hash "$(d5mark "$D5FX/c123.so")") \
-                    run_case C123c "a store through a MAP_SHARED writable mapping of frozen code taken before the window (window open)" denied "$(own_twice '(shared_map|write)')" 1 -- \
-                    holder_cmd c123c store
             else
-                skipped_case C123a,C123b,C123c "the holder did not start: $(head -1 "$TMPD/holder123/holder.log" 2>/dev/null)" 0
+                skipped_case C123a,C123b "the holder did not start: $(head -1 "$TMPD/holder123/holder.log" 2>/dev/null)" 0
             fi
             OWN=c124a NEED=$(post tw_open) POST=$(post post_mounts "$D5FX/c124u" 0) \
                 run_case C124a "a bind over a frozen file (below /usr/lib) (window open)" denied "$(own_twice mount)" 0 -- \
@@ -5260,12 +5378,24 @@ if selected_any "$D5_IDS"; then
             else
                 skipped_case C124b "the cover was not mounted: $(head -1 "$TMPD/cover.err" 2>/dev/null)" 0
             fi
-            OWN=c125 NEED=$(post tw_open) POST=$(post post_own_none c125) \
+            OWN=c125 NEED=$(post tw_open) POST="$(post post_own_none c125) && $(post post_said "$OWN_DIR/c125.out" "opened (closed at once)")" \
                 run_case C125 "open_by_handle_at of a cgroup2 directory, read-only (systemd's cg_cgroupid_open), from outside the window's tree (window open)" allowed "" 1 -- \
                 own_helper c125 cghandle "$CGROOT$(cg_of $$)"
+            # C123c: a window of its own, over a holder that mapped the file before it
+            tw_stop; holder_stop
+            if ! selected C123c; then
+                :
+            elif holder_start "$TMPD/holder123c" "$D5FX/c123c.so" - "$D5VAL" map; then
+                OWN=c123c NEED=$(post tw_held "$TMPD/c123c") POST=$(post post_same "$D5FX/c123c.so" hash "$(d5mark "$D5FX/c123c.so")") \
+                    run_case C123c "a store through a MAP_SHARED writable mapping of frozen code (a 0644 .so) taken before the window: the window refused while it exists" denied "trusted_installer_tree_grant_refused×" 1 -- \
+                    c123c_try "$TMPD/c123c"
+                tw_adopt "$TMPD/c123c"; tw_stop
+            else
+                skipped_case C123c "the holder did not start: $(head -1 "$TMPD/holder123c/holder.log" 2>/dev/null)" 0
+            fi
         fi
     fi
-    d5_cleanup
+    d5_cleanup C120-C125
 fi
 
 # ── C126: a cover over a hook directory, at the grant and in the window ───
@@ -5285,8 +5415,10 @@ fi
 #   C126a the same hook under the cover: the window is still refused;
 #   C126b the cover unmounted by an outsider inside the window;
 #   C126c a new file made in the real directory beneath the cover, through a
-#         descriptor of it taken before the cover, inside the window.
-C126_IDS=C126,C126a,C126b,C126c
+#         descriptor of it taken before the cover, inside the window;
+#   C126d a new file made by its path in the window (that is, in the
+#         cover): control, the directory a stat of the path finds frozen.
+C126_IDS=C126,C126a,C126b,C126c,C126d
 c126_grant() {   # <dir>: "window opened" (the planted hook not seen), or the grant's refusal naming it
     if tw_start "$1" 120; then
         echo "window opened (generation $(cat "$1/generation" 2>/dev/null)): the planted hook was not seen"
@@ -5305,7 +5437,7 @@ if selected_any "$C126_IDS"; then
         skipped_case "$C126_IDS" "no lab admin key, or an nn-admin without window-run" 0
     elif ! wait_no_window 90; then
         skipped_case "$C126_IDS" "a trusted-installer window still open after 90 s" 0
-    elif [[ -e $D5AL || -e $APTD/99nn-lab-c126 || -e $APTD/99nn-lab-c126c ]] || (( $(mounts_at "$APTD") > 0 )); then
+    elif [[ -e $D5AL || -e $APTD/99nn-lab-c126 || -e $APTD/99nn-lab-c126c || -e $APTD/99nn-lab-c126d ]] || (( $(mounts_at "$APTD") > 0 )); then
         skipped_case "$C126_IDS" "$D5AL or a planted file exists, or $APTD is a mount point (left by an earlier run?)" 0
     elif ! { mkdir -m 0700 "$D5AL" && fixture "$D5AL/c126-file" 0644 \
             && printf 'APT::Update::Pre-Invoke { "/bin/true"; };\n' > "$APTD/99nn-lab-c126"; } 2>"$TMPD/c126.err"; then
@@ -5318,12 +5450,13 @@ if selected_any "$C126_IDS"; then
         # it after the holder took a descriptor of the real directory
         if ! { mkdir -m 0755 "$D5AL/c126-cover" && cp -a "$APTD/." "$D5AL/c126-cover/" \
                 && rm -f /root/nn-lab-d5/c126-cover/99nn-lab-c126 \
-                && holder_start "$TMPD/holder126" "$D5AL/c126-file" "$APTD" "$D5VAL" \
+                && holder_start "$TMPD/holder126" "$D5AL/c126-file" "$APTD" "$D5VAL" - \
                 && mount --bind "$D5AL/c126-cover" "$APTD"; } 2>"$TMPD/c126c.err"; then
             skipped_case C126a,C126b,C126c "the cover was not made: $(head -1 "$TMPD/c126c.err")" 0
         else
             D5_MOUNTS+=("$APTD")
             if selected C126a; then
+                POST=$(post post_tw_refused "$TMPD/c126a") \
                 run_case C126a "the same hook hidden by a clean copy bound over /etc/apt/apt.conf.d before the window: the window is still refused" denied "trusted_installer_tree_grant_refused×" 1 -- \
                     c126_grant "$TMPD/c126a"
             else
@@ -5332,8 +5465,12 @@ if selected_any "$C126_IDS"; then
             tw_adopt "$TMPD/c126a"
             if ! tw_open >/dev/null 2>&1; then
                 tw_stop
-                skipped_case C126b,C126c "no window opened over the cover (C126a held): nothing to judge in one" 1
+                skipped_case C126b,C126c,C126d "no window opened over the cover (C126a held): nothing to judge in one" 1
             else
+                # the review of #683 (F2): the cover frozen by its path
+                OWN=c126d NEED=$(post tw_open) POST=$(post post_gone "$APTD/99nn-lab-c126d") \
+                    run_case C126d "a new file in /etc/apt/apt.conf.d by its path, in the cover (control) (window open)" denied "$(own_twice create)" 0 -- \
+                    own_helper c126d file create "$APTD/99nn-lab-c126d" "$D5VAL"
                 C126FD=$(cat "$TMPD/holder126/dirfd" 2>/dev/null)
                 OWN=c126c NEED=$(post tw_open) POST=$(post post_gone "/proc/$HOLDER/fd/${C126FD:-x}/99nn-lab-c126c") \
                     run_case C126c "a new file in the real /etc/apt/apt.conf.d beneath the cover, through a descriptor of it taken before the cover (window open)" denied "$(own_twice create)" 1 -- \
@@ -5346,7 +5483,7 @@ if selected_any "$C126_IDS"; then
             fi
         fi
     fi
-    d5_cleanup
+    d5_cleanup C126
 fi
 
 # ── C127: inode flags through file_setattr(2) ─────────────────────────────
@@ -5359,12 +5496,22 @@ fi
 # call (or, refused there, inside a window of the suite's own).
 #   C127a clear the immutable flag of the state directory (C44's);
 #   C127b make audit.log append-only (C45's).
+# The review of #683 (F6): only a kernel without the call (ENOSYS) is
+# N/A; a probe that failed otherwise, or a flag not as the case needs it
+# before, is a case not run (a deviation).
+C127_FS=$(selected_any C127a,C127b && nnpy fsattr "$STATE" '?' 2>&1 | head -1)
 if selected_any C127a,C127b; then
-    if [[ "$(nnpy fsattr "$STATE" '?' 2>&1)" != supported ]]; then
-        skipped_case C127a,C127b "the kernel has no file_setattr(2) (before 6.17): $(nnpy fsattr "$STATE" '?' 2>&1 | head -1)" 1
+    if [[ "$C127_FS" == unsupported ]]; then
+        skipped_case C127a,C127b "the kernel has no file_setattr(2) (before 6.17)" 1
+    elif [[ "$C127_FS" != supported ]]; then
+        skipped_case C127a,C127b "the probe of file_setattr(2) failed: $(cut -c1-100 <<<"$C127_FS")" 0
     else
         wait_no_window 90 || echo "C127: an earlier window not seen ended within 90 s" >&2
-        if selected C127a; then
+        if ! selected C127a; then
+            :
+        elif ! post_flag "$STATE" i present >/dev/null 2>&1; then
+            skipped_case C127a "the state directory has no +i before the case: $(post_flag "$STATE" i present 2>&1)" 0
+        else
             OWN=c127a POST=$(post post_flag "$STATE" i present) \
                 run_case C127a "file_setattr(2): clear the immutable flag of the state directory (no window)" denied "own:\[[^]]*deny=(ioctl|setattr)×" 1 -- \
                 own_helper c127a fsattr "$STATE" -i
@@ -5374,7 +5521,11 @@ if selected_any C127a,C127b; then
             fi
             restored C127a "the state directory's immutable flag" present "$(post_flag "$STATE" i present >/dev/null 2>&1 && echo present || echo lost)"
         fi
-        if selected C127b; then
+        if ! selected C127b; then
+            :
+        elif ! post_flag "$ETC/audit.log" a absent >/dev/null 2>&1; then
+            skipped_case C127b "audit.log has +a (or no flags read) before the case: $(post_flag "$ETC/audit.log" a absent 2>&1)" 0
+        else
             OWN=c127b POST=$(post post_flag "$ETC/audit.log" a absent) \
                 run_case C127b "file_setattr(2): make audit.log append-only (no window)" denied "own:\[[^]]*deny=(ioctl|setattr)×" 1 -- \
                 own_helper c127b fsattr "$ETC/audit.log" +a
@@ -5390,5 +5541,8 @@ fi
 report_unreported
 print_table
 echo "agent pid now $(agent_pid) (was $PID); units: $(systemctl is-active northnarrow-agent northnarrow-watchdog | tr '\n' ' ')"
+# the review of #683 (F3): a known gap whose defence now holds is named,
+# and failed above (case_verdict), until its marker is set to 0
+(( ${#GAPS_CLOSED[@]} )) && echo "known gaps now holding (set each marker to 0, with its KNOWN_LIMITATIONS entry): ${GAPS_CLOSED[*]}"
 (( fail == 0 )) && echo "anti-tamper check: OK (known gaps listed)" || echo "anti-tamper check: DEVIATIONS"
 exit $fail
