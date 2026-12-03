@@ -16502,6 +16502,70 @@ no level changed.
     chains within 448 bytes on both. Each round ended with the agent
     uninstalled under a tty, no unit, pin root or `.local` left, the
     guests powered off.
+- Lot 2.8d (lane K, the freeze of the system's code during a window per
+  process tree, reached by another route than the frozen path; no level
+  change, no product change, lab only, as measured on 02–03/12 with
+  `main`'s agent). `deploy/lab/adversarial/anti-tamper.sh` gains C120–C127,
+  each the defence that must hold and its check (the outcome, the signed
+  records of the helper's own pid, the end state). Each outsider is a root
+  process outside the window's tree, started by the suite; "own:[]" below
+  means no `NN-L-AT-001` nor `NN-L-AT-002` of the helper's pid.
+
+  | | Ubuntu 22.04, 5.15 | Ubuntu 24.04, 6.8 | Ubuntu 26.04, 7.0 |
+  |---|---|---|---|
+  | C120a, an `O_PATH` descriptor of frozen code (a `0644` `.so`) by its path, reopened for writing through `/proc/self/fd` (control) | refused, signed `NN-L-AT-001` + `NN-L-AT-002` `deny=write` | the same | the same |
+  | C120b, the same through its file handle (`open_by_handle_at` with `O_PATH`, the dentries dropped first) | **let through**: the file written, nothing signed | **let through** | the same |
+  | C120c, that descriptor given a name in `/root` (`linkat`, `AT_EMPTY_PATH`) | **let through**: the link made, nothing signed | **let through** | the same |
+  | C120d, C120b on code by its mode (`0755`) (control) | refused, signed `deny=write` | the same | the same |
+  | C121a, an overlay on `/root` whose upper layer is a frozen directory, written through | refused, signed `deny=write` (the mark met is the real `/usr/lib`'s) | the same | the same |
+  | C121b, an overlay whose lower layer is frozen, written through | let through as expected: copied up to the overlay's own upper layer, the frozen file unchanged, nothing signed | the same | the same |
+  | C122a, C122b, a write through a hard link made in `/root` before the window (a file of `/etc/apt/apt.conf.d`; `0755` code) | **let through** (both), nothing signed | **let through** (both) | the same |
+  | C122c, a hard link of frozen code made inside the window (control) | refused, signed `deny=link` | the same | the same |
+  | C123a, `write(2)` through a descriptor opened before the window (control) | refused, signed `deny=write` | the same | the same |
+  | C123b, a `MAP_SHARED` writable mapping made inside the window of that descriptor, and a store | **let through**: the file changed, nothing signed | **let through** | the same |
+  | C123c, a store through such a mapping taken before the window | **let through**, nothing signed | **let through** | the same |
+  | C124a, a bind over a frozen file (control) | refused, signed `deny=mount` | the same | the same |
+  | C124b, a bind over a frozen file that a bind covered before the window | **let through**: two mounts stacked on it, nothing signed | **let through** | the same |
+  | C125, a cgroup2 directory opened by its handle from outside the tree (as systemd's `cg_cgroupid_open`) | **refused** (a false refusal), signed High `deny=read` | **refused**, the same | the same |
+  | C126, a hook planted in `/etc/apt/apt.conf.d` (`APT::Update::Pre-Invoke`) (control) | the window refused by the pre-grant check, signed `trusted_installer_tree_grant_refused` | the same | the same |
+  | C126a, the same hook hidden by a clean copy bound over the directory before the window | **the window opened** | **the window opened** | the same |
+  | C126c, a new file in the real directory beneath the cover, through a descriptor of it taken before the cover | **let through**, nothing signed | **let through** | the same |
+  | C126b, the cover unmounted by an outsider inside the window | **let through**, nothing signed: the planted hook at its path for the members | **let through** | the same |
+  | C127a, C127b, the flag guard (no window): `file_setattr(2)` clears `+i` on the agent's state directory, sets `+a` on its audit log | N/A (before 6.17) | N/A | **let through** (both), nothing signed; the same flags through the ioctl (C44, C45) refused, signed `deny=ioctl`; each flag put back at once |
+
+  The let-through variants stay in the suite as known gaps, each a
+  regression check of the defence it lacks: a known gap must be the
+  action's own outcome (a window closed before the case ended, a helper
+  stopped before the action or failing on its own is a deviation). On
+  Ubuntu 22.04's 5.15 the write through the overlay (C121a) was refused
+  the same as on 6.8: the record names the real `/usr/lib`'s mark, so this
+  kernel hands the freeze the real file's path; an upstream kernel before
+  6.8 (and el9's) was not run. Every round ended with the package removed
+  under a tty, no fixture, mount or `.local` left, the guests powered off.
+
+  The review of #683 made the verdicts stricter for the whole suite and
+  added two controls; the changed cases were re-run on Ubuntu 24.04 only
+  (03/12, with `main`'s agent after #682; 21 rows, 0 deviations, C127 N/A).
+  A helper that stopped before the action (`setup:`) is a deviation, never
+  OK; a known gap must be shown (a refusal reported, or the end state
+  changed), so a helper that did nothing is a deviation; a known-gap case
+  whose defence holds fails the run (`known gap closed`) until its marker
+  is set to 0, so that the fix's lot flips it and a later regression
+  reads as a deviation. C122d, the hook directory's file written by its
+  path inside the window, was refused, signed `deny=write` by the
+  helper's own pid, the file unchanged; C126d, a new file made by its
+  path in the cover inside C126's window, was refused, signed
+  `deny=create`, nothing made: both freezes are armed by the name, which
+  the aliases go around. C123c now has a window of its own over a holder
+  that alone mapped the file before it (the other cases' holder maps
+  nothing before their window), and expects the grant refused while such
+  a mapping exists: the window opened and the store went through, nothing
+  signed (a known gap, as before). The C125 gap is now shown by its own
+  refusal (`deny=read`, signed by the helper's pid) and the helper's
+  output; C126a's by the window's member having run. Every gap row of the
+  round was shown by the changed object or the refusal; the cleanup
+  checked its removals (none left), the package was removed under a tty,
+  the guest powered off.
 - **Lot 2.8f — `file_setattr(2)` and the flag guard; a cgroup's handle in
   a window (stage S2, lane K; no level change).** Two findings of lot
   2.8d's cases. First, the guard of the agent's file flags judged the
