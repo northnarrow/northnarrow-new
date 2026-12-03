@@ -1675,7 +1675,50 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
         ],
     )
     .unwrap();
+    // the decisions whole, each its own line (a `&& false` or `|| true`
+    // appended to one is no longer it)
+    let line = |f: &str, l: &str| {
+        assert!(
+            body(&w, f).lines().any(|x| x.trim() == l),
+            "{f}: no line `{l}`"
+        );
+    };
+    for l in [
+        "let family = crate::task_kill::is_exempt_pid(tgid);",
+        "let mut v = intent_unrecorded(family, outsider_in_window().is_some());",
+        "if v == INTENT_UNRECORDED_COUNT {",
+        "unsafe { *p += 1 };",
+        "v = intent_unrecorded(family, outsider_in_window().is_some());",
+        "v == INTENT_UNRECORDED_REFUSE",
+    ] {
+        line("intent_unrecorded_refuses", l);
+    }
+    for l in [
+        "match TREE_MMAP_INTENT.current(true) {",
+        "Some(p) => *p = [intent, syscall_nr()],",
+        "if intent_unrecorded_refuses() {",
+        "} else if let Some(p) = TREE_MMAP_INTENT.current(false) {",
+        "(*p)[0] = 0;",
+    ] {
+        line("tree_mmap_file", l);
+    }
+    for l in [
+        "let Some(p) = TREE_MMAP_INTENT.current(false) else {",
+        "if intent[0] == 0 {",
+        "(*p)[0] = 0;",
+    ] {
+        line("tree_mmap_addr", l);
+    }
     let wm = code("agent-ebpf/src/window_maps.rs");
+    for l in [
+        "let flags = if create {",
+        "u64::from(BPF_LOCAL_STORAGE_GET_F_CREATE)",
+    ] {
+        assert!(
+            body(&wm, "current").lines().any(|x| x.trim() == l),
+            "current: no line `{l}`"
+        );
+    }
     in_order(
         &wm,
         &[
@@ -2082,6 +2125,68 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
 /// a file system's handle (a pidfd's, a namespace's) is no file's. And the
 /// structural rule: every function of the eBPF crate that classes an
 /// object as code asks for its file system first.
+
+/// The second re-check of #685 (R1): the agent reads the count of the
+/// shared writable mappings whose second check the kernel could not record
+/// once the grant's census has run and before the lift — the programs'
+/// slot summed, the agent's answer read and written in its own slot — and
+/// a count it cannot read refuses. `TreeMaps`' two methods have no
+/// default: the pins' maps cannot miss them.
+#[test]
+fn the_grant_reads_the_lost_mappings_after_the_census_in_their_slots() {
+    let t = code("crates/nn-linux/src/anti_tamper/trusted_installer.rs");
+    in_order(
+        body(&t, "arm_tree_locked"),
+        &[
+            "let pending = FsGrantV2 {",
+            "maps.write_grant(pending)",
+            "let pending_checks = checked.and_then(|n| census_of(maps, &census).map(|c| (n, c)));",
+            "if let Some(why) = mmap_lost(maps) {",
+            "let _ = maps.write_grant(FsGrantV2::default());",
+            "return Err(withdrawn(maps, why));",
+            "if let Err(e) = maps.write_grant(grant) {",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&t, "mmap_lost"),
+        &[
+            "match maps.mmap_lost() {",
+            "Ok(v) => v,",
+            "return Some(format!(",
+            "if !common::window_tree::mmap_lost_refuses(counted, answered) {",
+            "return None;",
+            "Some(match maps.answer_mmap_lost(counted) {",
+        ],
+    )
+    .unwrap();
+    let pinned = &t[t
+        .find("impl TreeMaps for PinnedTreeMaps")
+        .expect("the pins' impl")..];
+    let pinned = &pinned[..support::matching_brace(&pinned[pinned.find('{').unwrap()..])
+        + pinned.find('{').unwrap()];
+    for l in [
+        "antitamper_bpf::per_cpu::sum(&m, MMAP_LOST_COUNT).map_err(|e| e.to_string())?;",
+        "let answered = antitamper_bpf::per_cpu::get(&m, MMAP_LOST_ACK)",
+        "antitamper_bpf::per_cpu::set(&m, common::window_tree::MMAP_LOST_ACK, counted, 0)",
+    ] {
+        assert!(
+            pinned.lines().any(|x| x.trim() == l),
+            "PinnedTreeMaps: no line `{l}`"
+        );
+    }
+    let tr = &t[t.find("trait TreeMaps {").expect("the trait")..];
+    let tr = &tr[..support::matching_brace(&tr[tr.find('{').unwrap()..]) + tr.find('{').unwrap()];
+    for l in [
+        "fn mmap_lost(&mut self) -> std::result::Result<(u64, u64), String>;",
+        "fn answer_mmap_lost(&mut self, counted: u64) -> std::result::Result<(), String>;",
+    ] {
+        assert!(
+            tr.lines().any(|x| x.trim() == l),
+            "TreeMaps: `{l}` (no default)"
+        );
+    }
+}
 #[test]
 fn a_kernel_object_fs_is_never_frozen_and_every_code_class_asks_it_first() {
     let w = code("agent-ebpf/src/window_tree.rs");
