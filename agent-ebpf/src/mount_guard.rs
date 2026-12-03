@@ -741,6 +741,94 @@ pub(crate) fn tree_mount_reaches_members(path: u64) -> u64 {
     }
 }
 
+/// Lot 2.8e (A1): whether unmounting or moving away the mount `mnt` (a
+/// `struct vfsmount *`, a scalar) changes what PID 1's mount namespace
+/// sees — the mount is in it, or its parent's peer group propagates the
+/// unmount into it (the kernel takes the peers' and slaves' copies at the
+/// same place with no LSM call: `target_reach` of the parent), or its own
+/// group does: 1, else 0. A unit's sandbox or a container's namespace is
+/// never judged. The guard not armed, an offset unknown or the mount
+/// unread: 1 (judged: fails closed, as [`tree_mount_reaches_members`]).
+#[inline(never)]
+pub(crate) fn tree_umount_reaches_members(mnt: u64) -> u64 {
+    // SAFETY: the mount and the propagation objects are read through
+    // `bpf_probe_read_kernel` only (a fault reads zeros)
+    unsafe {
+        let host = match MOUNT_GUARD_CONF.get(0) {
+            Some(h) => *h,
+            None => 0,
+        };
+        if host == 0 {
+            return 1;
+        }
+        let Some(o) = Offs::load() else {
+            return 1;
+        };
+        let m = mnt as *const u8;
+        if m.is_null() {
+            return 1;
+        }
+        let real = real_mount(o, m);
+        let view = MembersView(Kernel(o));
+        if target_reach(&view, real).is_some() {
+            return 1;
+        }
+        let parent = peek_ptr(real.add(o.mnt_parent as usize));
+        if parent.is_null() || parent == real {
+            return 0;
+        }
+        target_reach(&view, parent).is_some() as u64
+    }
+}
+
+/// Lot 2.8e (F3): the dentry `depth` + 1 mounts below the top of the stack
+/// at the `struct path` `path` (a scalar) — the mount point beneath its
+/// mount's root, then beneath that one's parent's root … — or 0 when the
+/// path is no mount's root there (nothing stacked beneath), the stack ends
+/// (a namespace's root), or a field is unread. Out of line; bounded by
+/// `depth` (at most [`MAX_STACK`]).
+#[inline(never)]
+pub(crate) fn tree_mount_beneath(path: u64, depth: u64) -> u64 {
+    // SAFETY: the path and its mounts are read through
+    // `bpf_probe_read_kernel` only (a fault reads zeros)
+    unsafe {
+        let Some(o) = Offs::load() else {
+            return 0;
+        };
+        let p = path as *const u8;
+        if p.is_null() {
+            return 0;
+        }
+        let mnt = peek_ptr(p.add(o.path_mnt as usize));
+        let mut d = peek_ptr(p.add(o.path_dentry as usize));
+        if mnt.is_null() || d.is_null() {
+            return 0;
+        }
+        let mut real = real_mount(o, mnt);
+        let mut i: u32 = 0;
+        while i < MAX_STACK {
+            let root = peek_ptr(real.add(o.mount_mnt as usize + o.mnt_root as usize));
+            if root.is_null() || d != root {
+                return 0;
+            }
+            let parent = peek_ptr(real.add(o.mnt_parent as usize));
+            if parent.is_null() || parent == real {
+                return 0;
+            }
+            d = peek_ptr(real.add(o.mnt_mountpoint as usize));
+            if d.is_null() {
+                return 0;
+            }
+            if u64::from(i) == depth {
+                return d as u64;
+            }
+            real = parent;
+            i += 1;
+        }
+        0
+    }
+}
+
 /// The re-check 2 of #567 (N3): the mounts below an unmounted one
 /// (`common::mount_guard::Tree`) — its children (`mnt_mounts`, a
 /// `list_head` whose entries are the children's `mnt_child`), each asked

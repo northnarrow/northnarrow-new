@@ -185,6 +185,15 @@ const KNOWN: &[(&str, &str, &str)] = &[
         "read_state(format!(\"/proc/{pid}/status\"))",
         HELD_STATE,
     ),
+    // lot 2.8e: a process's /proc entries read at a tree grant (its
+    // mappings, its mounts, PID 1's mounts)
+    (
+        "agent/src/admin/handlers/grant_holds.rs",
+        "read_all(path)",
+        "lot 2.8e: a process's mappings or mounts read at a tree grant: gone (ENOENT, ESRCH) \
+         holds nothing; any other failure is returned, names the process and refuses the window \
+         — never a process or a namespace taken for clean",
+    ),
     // lot 2.3b: the window per process tree's inputs, each failing closed
     (
         "agent/src/admin/handlers/installer.rs",

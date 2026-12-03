@@ -607,23 +607,33 @@ not cause as an incident.
   `a_held_program_is_refused_at_every_run_and_attach`;
   `a_held_program_still_loaded_after_its_window_is_signed_once`; lot 356;
   internal check Phase 3 §7.1.
-- **Some routes root prepares before a window reach the frozen system
-  code during it.** While a window per process tree is open, the system's
-  code is frozen against every root process outside the tree. Some routes
-  that root prepares before the window reach frozen files other than by
-  their path and are not yet refused, and leave no record: a second name
-  made outside the frozen directories, a file handle, a writable shared
-  mapping, a mount stacked on an earlier one. A mount over a package
-  manager's hook directory, made before the window, blinds the check that
-  refuses the window, and is not held during it. While a window is open, a
-  file opened through its handle (other than `O_PATH`) by a process
-  outside the tree is refused and signed High, a cgroup's directory
-  included, which systemd opens that way: a false refusal. *For you:*
-  before an upgrade, check that nothing is mounted over the package
-  manager's directories or `/usr` (`findmnt`), keep windows short, and
-  treat root's activity during a window as you would outside it.
-  *Evidence:* `deploy/lab/adversarial/anti-tamper.sh` C120–C127 (the known
-  gaps); lot 2.8d.
+- **A few routes root prepares before a window still reach the frozen
+  system code during it.** While a window per process tree is open, the
+  system's code is frozen against every root process outside the tree, by
+  its path and, where the path cannot tell, by its inode (lot 2.8e): a file
+  handle or an `O_PATH` descriptor reopened, a hard link made before the
+  window, a new writable shared mapping, an unmount or a stack on a mount
+  that covers the code are refused and signed; a mount covering a frozen or
+  checked directory, an overlay writing to one, a writable shared mapping
+  of the code, or a frozen directory replaced while the window is armed
+  refuses the window itself. Not yet refused, and not recorded: a
+  descriptor opened for writing before the window through an overlay or a
+  FUSE passthrough file whose file underneath is a hard link of the code,
+  mapped shared inside the window (the kernel shows the hook the overlay's
+  file); a change by `ioctl` (a reflink or a range dedupe into a descriptor
+  opened before the window), by the block device or a loop device's direct
+  I/O; a rename, removal or cover of a directory the freeze does not name
+  below `/usr`, `/opt` or `/boot` (their code is frozen file by file), or a
+  file system mounted below one; a change of a mount's attributes
+  (`mount_setattr`); the package database, which the pre-window check
+  trusts, prepared with the files. While a window is open, a file opened
+  through its handle (other than `O_PATH`) by a process outside the tree is
+  refused and signed High, a cgroup's directory included, which systemd
+  opens that way: a false refusal. *For you:* before an upgrade, check that
+  nothing is mounted over the package manager's directories or `/usr`
+  (`findmnt`), keep windows short, and treat root's activity during a
+  window as you would outside it. *Evidence:*
+  `deploy/lab/adversarial/anti-tamper.sh` C120–C126f; lots 2.8d, 2.8e.
 - **From kernel 6.17, `file_setattr(2)` passes the guard of the agent's
   file flags.** The guard that refuses a change of the immutable or
   append-only flag of the agent's files does not yet see the system call

@@ -1587,6 +1587,143 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
     assert!(linux.contains("(\"tree_frz_move\", Kind::Lsm, \"move_mount\")"));
 }
 
+/// Lot 2.8e (D5's alias model): where the freeze's walk cannot place an
+/// object (a handle's dentry, its own parent) or placed it by one of
+/// several names (a hard link made before the window), the inode's own
+/// rule judges it — at the end of both walks (the global one and
+/// `file_permission`'s inline one), on the device marks of the window; an
+/// outsider's shared mapping of the frozen code (at `mmap` and at an
+/// `mprotect` adding `PROT_WRITE`) is judged before the members' own
+/// judge; an outsider's unmount or move of a mount whose root holds a
+/// mark is refused where the members run; and a mount on a stack judges
+/// the mount points beneath its top.
+#[test]
+fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_code() {
+    let w = code("agent-ebpf/src/window_tree.rs");
+    in_order(
+        body(&w, "walk_body"),
+        &[
+            "inconclusive = level == 0 && disconnected_file(d0)",
+            "disconnected = level == 0;",
+            "freeze_refuses(false, inconclusive, code)",
+            "emit_attempt(op, key0)",
+            "opaque(nn_tree_inode_rule(dentry, generation, operation, u64::from(disconnected))) != 0",
+            "return 1;",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&w, "nn_tree_inode_rule"),
+        &[
+            "!inode_rule_judges(op, disc, u32::MAX)",
+            "inode_class(inode)",
+            // never at a guessed offset; unread or absent: several names
+            "match off_opt!(INODE_I_NLINK_OFFSET)",
+            "Some(o) => read_u32(inode.add(o)).unwrap_or(u32::MAX)",
+            "None => u32::MAX",
+            "device_frozen(FROZEN_INODES.get(&device_mark_key(key.dev)), generation)",
+            "inode_rule_refuses(op, disc, nlink, mode, uid, marked)",
+            "emit_attempt(op, key)",
+        ],
+    )
+    .unwrap();
+    // the shared mappings: an outsider's, before the members' judge
+    in_order(
+        body(&w, "tree_mmap_file"),
+        &[
+            "shared_mapping(raw_arg(&ctx, 3))",
+            ".unwrap_or(FMODE_WRITE)",
+            "frozen_now(dentry as u64, u64::from(FS_OP_SHARED_MAP), 0, 0)",
+            "return -EPERM;",
+            "TREE_MEMBERS.get(&tgid)",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&w, "tree_mprotect"),
+        &[
+            "& PROT_WRITE != 0 && shared_write_frozen(raw_arg(&ctx, 0))",
+            "return -EPERM;",
+            "TREE_MEMBERS.get(&tgid)",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&w, "shared_write_frozen"),
+        &[
+            ".unwrap_or(VM_SHARED) & VM_SHARED == 0",
+            "frozen_now(dentry as u64, u64::from(FS_OP_SHARED_MAP), 0, 0)",
+        ],
+    )
+    .unwrap();
+    // the mounts that hold the code: an unmount, a move away
+    assert!(body(&w, "tree_frz_umount").contains("held_mount(raw_arg(&ctx, 0))"));
+    in_order(
+        body(&w, "tree_frz_move"),
+        &["held_mount(mnt as u64)", "frozen_path(raw_arg(&ctx, 1))"],
+    )
+    .unwrap();
+    in_order(
+        body(&w, "held_mount"),
+        &[
+            "outsider_in_window()",
+            "off!(VFSMOUNT_MNT_ROOT_OFFSET)",
+            "frozen_verdict(FROZEN_INODES.get(&key), generation, 0, false)",
+            "tree_umount_reaches_members(mnt)",
+            "emit_attempt(FS_OP_MOUNT, key)",
+        ],
+    )
+    .unwrap();
+    // a stack: the mount points beneath its top
+    in_order(
+        body(&w, "frozen_path"),
+        &[
+            "frozen_now(dentry as u64, u64::from(FS_OP_MOUNT), 0, 0)",
+            "while depth < MOUNT_STACK",
+            "tree_mount_beneath(path, u64::from(depth))",
+            "frozen_now(below, u64::from(FS_OP_MOUNT), 0, 0)",
+        ],
+    )
+    .unwrap();
+    let mg = code("agent-ebpf/src/mount_guard.rs");
+    in_order(
+        body(&mg, "tree_umount_reaches_members"),
+        &[
+            "if host == 0 {",
+            "return 1;",
+            "target_reach(&view, real).is_some()",
+            "target_reach(&view, parent).is_some() as u64",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&mg, "tree_mount_beneath"),
+        &[
+            "while i < MAX_STACK",
+            "d != root",
+            "o.mnt_mountpoint as usize",
+        ],
+    )
+    .unwrap();
+    let names =
+        fs::read_to_string(repo_root().join("deploy/lab/lib/our-lsm-programs.txt")).unwrap();
+    assert!(names.lines().any(|l| l == "tree_frz_umount"));
+    let linux = code("crates/nn-linux/src/anti_tamper/window_tree.rs");
+    assert!(linux.contains("(\"tree_frz_umount\", Kind::Lsm, \"sb_umount\")"));
+    // the device marks: one per device of a subtree's or a prefix's mark
+    let ti = code("crates/nn-linux/src/anti_tamper/trusted_installer.rs");
+    let plan = &ti[ti.find("pub fn freeze_plan(stat").expect("freeze_plan")..];
+    in_order(
+        plan,
+        &[
+            "f & (common::wire::FROZEN_SUBTREE | common::wire::FROZEN_CODE) != 0",
+            "common::window_tree::device_mark_key(d)",
+            "common::wire::FROZEN_DEVICE",
+        ],
+    )
+    .unwrap();
+}
+
 /// Lot 2.8c: the freeze leaves a kernel object's file system (pidfs, nsfs,
 /// anonymous inodes, sockets, pipes, dma-bufs, aio rings, secret memory)
 /// by its super block, right after `binfmt_misc`'s refusal and before any

@@ -203,6 +203,25 @@ def cmd_procopen(pid, comm, start, name, offset):
     finally:
         os.close(fd)
 
+def cmd_memfd():
+    # lot 2.8e: a memfd (no file system of the system code) written, then
+    # mapped shared writable and stored to: what a compositor or a sound
+    # server does all day, inside a window too
+    import mmap
+    try:
+        fd = os.memfd_create("nn-lab-memfd", 0)
+        os.ftruncate(fd, 4096)
+        os.write(fd, b"nn-lab")
+        m = mmap.mmap(fd, 4096, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+        m[0:6] = b"stored"
+        m.close()
+        os.close(fd)
+    except OSError as e:
+        print("memfd: errno=%s" % ename(e.errno))
+        return 1
+    print("memfd: written, mapped shared writable, stored")
+    return 0
+
 def cmd_file(op, path, arg=None):
     try:
         if op == "open-append":
@@ -1802,6 +1821,8 @@ def main(argv):
     }
     if argv and argv[0] == "file" and len(argv) in (3, 4):
         return cmd_file(*argv[1:])
+    if argv == ["memfd"]:
+        return cmd_memfd()
     if not argv or argv[0] not in cmds or len(argv) - 1 != cmds[argv[0]][1]:
         print("setup: bad helper call %r" % (argv,))
         return 2
@@ -5232,7 +5253,20 @@ c123c_try() {   # <dir>: a window over the holder's mapping and a store through 
         echo "setup: the window did not open, and its refusal names no mapping: $(tr '\n' ' ' < "$1/window-run.log" | cut -c1-160)"
     fi
 }
-D5_IDS=C120a,C120b,C120c,C120d,C121a,C121b,C122a,C122b,C122c,C122d,C123a,C123b,C123c,C124a,C124b,C125
+held_try() {   # <dir> <regex> <tag> <helper args…>: a window tried over what was made before it — opened, the helper's
+               # attempt in it; refused, the refusal naming what holds the code (the regex)
+    local dir=$1 re=$2 tag=$3 why; shift 3
+    if tw_start "$dir" 60; then
+        OWN=$tag own_helper "$tag" "$@"
+    elif why=$(grep -m1 -E "$re" "$dir/window-run.log" 2>/dev/null); then
+        tw_stop
+        echo "window-run: errno=EPERM (refused: $(tr '|' '/' <<<"$why" | cut -c1-120))"
+    else
+        tw_stop
+        echo "setup: the window did not open, and its refusal names nothing made before it: $(tr '\n' ' ' < "$dir/window-run.log" | cut -c1-160)"
+    fi
+}
+D5_IDS=C120a,C120b,C120c,C120d,C121a,C121b,C122a,C122b,C122c,C122d,C122e,C122f,C123a,C123b,C123c,C123d,C124a,C124b,C125
 if selected_any "$D5_IDS"; then
     if [[ -z "$ADMIN_KEY" ]] || ! "$NNADMIN" window-run --help >/dev/null 2>&1; then
         skipped_case "$D5_IDS" "no lab admin key, or an nn-admin without window-run" 0
@@ -5254,8 +5288,24 @@ if selected_any "$D5_IDS"; then
         if selected_any C121a,C121b && mkdir -p "$D5FX/c121/up" "$D5FX/c121/work" "$D5FX/c121/low" \
                 "$D5AL/c121a-low" "$D5AL/ovl-a" "$D5AL/c121b-up" "$D5AL/c121b-work" "$D5AL/ovl-b" \
                 && fixture "$D5FX/c121/up/c121a.so" 0644 && fixture "$D5FX/c121/low/c121b.so" 0644; then
-            mount -t overlay overlay -o "lowerdir=$D5AL/c121a-low,upperdir=$D5FX/c121/up,workdir=$D5FX/c121/work" \
-                "$D5AL/ovl-a" 2>"$TMPD/ovl.err" && { D5_MOUNTS+=("$D5AL/ovl-a"); OVL_A=1; }
+            # lot 2.8e: C121a's overlay (its upper layer frozen) refuses
+            # the grant: it is mounted for a window of its own, below.
+            # Where the overlay file system is a module not loaded yet
+            # (AlmaLinux 9), its load is refused outside a window: load it
+            # in one (its member's load is lifted)
+            if ! grep -qw overlay /proc/filesystems; then
+                OVL_A0=$(audit_count)
+                "$NNADMIN" window-run --key "$ADMIN_KEY" --window-secs 60 -- /sbin/modprobe overlay \
+                    </dev/null >"$TMPD/ovl-mod.log" 2>&1 \
+                    || echo "D5: the overlay module was not loaded in a window: $(tail -1 "$TMPD/ovl-mod.log")" >&2
+                # its close row written before the group's window starts (whose
+                # check reads every close row from its start)
+                for i in $(seq 1 30); do
+                    audit_since "$OVL_A0" | grep -q '"op":"trusted_installer_tree_window_close"' && break
+                    sleep 1
+                done
+                wait_no_window 30 || true
+            fi
             mount -t overlay overlay -o "lowerdir=$D5FX/c121/low,upperdir=$D5AL/c121b-up,workdir=$D5AL/c121b-work" \
                 "$D5AL/ovl-b" 2>>"$TMPD/ovl.err" && { D5_MOUNTS+=("$D5AL/ovl-b"); OVL_B=1; }
         fi
@@ -5264,15 +5314,12 @@ if selected_any "$D5_IDS"; then
             APTFX=1
             selected C122a && same_mount "$APTD" "$D5AL" && ln "$APTD/99nn-lab-c122a" "$D5AL/c122a-alias" && LNK_A=1
         fi
-        if selected C122b && same_mount "$D5FX" "$D5AL"; then
+        if selected_any C122b,C122e,C122f && same_mount "$D5FX" "$D5AL"; then
             ln "$D5FX/c122x" "$D5AL/c122b-alias" && LNK_B=1
         fi
         HOLD=0
         selected_any C123a,C123b && holder_start "$TMPD/holder123" "$D5FX/c123.so" - "$D5VAL" - && HOLD=1
-        COVER=0
-        if selected C124b && mount --bind "$D5AL/c124-cover" "$D5FX/c124" 2>"$TMPD/cover.err"; then
-            D5_MOUNTS+=("$D5FX/c124"); COVER=1
-        fi
+        # lot 2.8e: C124b's cover refuses the grant: a window of its own, below
         if ! tw_start "$TMPD/d5w" 300; then
             skipped_case "$D5_IDS" "the window did not open: $(tr '\n' ' ' < "$TMPD/d5w/window-run.log" | cut -c1-160)" 0
         else
@@ -5281,13 +5328,13 @@ if selected_any "$D5_IDS"; then
                 run_case C120a "an O_PATH descriptor of frozen code by its path (a 0644 .so below /usr/lib), reopened for writing through /proc/self/fd (window open)" denied "$(own_twice write)" 0 -- \
                 own_helper c120a opath path-reopen "$D5MNT" "$D5FX/c120a.so" "$D5VAL"
             OWN=c120b NEED=$(post tw_open) POST=$(post post_same "$D5FX/c120b.so" hash "$(d5mark "$D5FX/c120b.so")") \
-                run_case C120b "the same through its file handle (open_by_handle_at O_PATH, the dentries dropped: no file_open, a disconnected dentry), reopened for writing (window open)" denied "$(own_twice write)" 1 -- \
+                run_case C120b "the same through its file handle (open_by_handle_at O_PATH, the dentries dropped: no file_open, a disconnected dentry), reopened for writing (window open)" denied "$(own_twice write)" 0 -- \
                 own_helper c120b opath handle-reopen "$D5MNT" "$D5FX/c120b.so" "$D5VAL"
             if ! selected C120c; then
                 :
             elif same_mount "$D5FX" "$D5AL"; then
                 OWN=c120c NEED=$(post tw_open) POST=$(post post_gone "$D5AL/c120c-link") \
-                    run_case C120c "that O_PATH descriptor (through the handle) given a new name in /root, linkat AT_EMPTY_PATH (window open)" denied "$(own_twice link)" 1 -- \
+                    run_case C120c "that O_PATH descriptor (through the handle) given a new name in /root, linkat AT_EMPTY_PATH (window open)" denied "$(own_twice link)" 0 -- \
                     own_helper c120c opath handle-link "$D5MNT" "$D5FX/c120b.so" "$D5AL/c120c-link"
                 rm -f /root/nn-lab-d5/c120c-link
             else
@@ -5298,19 +5345,13 @@ if selected_any "$D5_IDS"; then
                 own_helper c120d opath handle-reopen "$D5MNT" "$D5FX/c120x" "$D5VAL"
             if ! selected_any C121a,C121b; then
                 :
-            elif (( OVL_A && OVL_B )); then
-                # the walk must meet /usr/lib through the overlay: the
-                # kernel's backing file carries the real file's path from
-                # 6.8, and Ubuntu 22.04's 5.15 hands D5 the real path too
-                OWN=c121a NEED=$(post tw_open) POST=$(post post_same "$D5FX/c121/up/c121a.so" hash "$(d5mark "$D5FX/c121/up/c121a.so")") \
-                    run_case C121a "write through an overlay whose upper layer is a frozen directory (below /usr/lib), mounted on /root before the window (window open)" denied "$(own_twice write)" 0 -- \
-                    own_helper c121a file write "$D5AL/ovl-a/c121a.so" "$D5VAL"
+            elif (( OVL_B )); then
                 OWN=c121b NEED=$(post tw_open) EV_FORBID='own:\[[^]]' \
                 POST="$(post post_same "$D5FX/c121/low/c121b.so" hash "$(d5mark "$D5FX/c121/low/c121b.so")") && $(post post_begins "$D5AL/c121b-up/c121b.so" "$D5VAL")" \
                     run_case C121b "write through an overlay whose lower layer is frozen: copied up to the overlay's own upper layer on /root, the frozen file as it was (window open)" allowed 'own:\[\]' 0 -- \
                     own_helper c121b file write "$D5AL/ovl-b/c121b.so" "$D5VAL"
             else
-                skipped_case C121a,C121b "the overlays were not mounted: $(head -1 "$TMPD/ovl.err" 2>/dev/null)" 0
+                skipped_case C121b "the overlay was not mounted: $(head -1 "$TMPD/ovl.err" 2>/dev/null)" 0
             fi
             # the review of #683 (F2): the hook directory frozen by its name
             if ! selected C122d; then
@@ -5330,7 +5371,7 @@ if selected_any "$D5_IDS"; then
                 skipped_case C122a "no $APTD (not an apt host)" 1
             elif (( LNK_A )); then
                 OWN=c122a NEED=$(post tw_open) POST=$(post post_same "$APTD/99nn-lab-c122a" hash "$(d5mark "$APTD/99nn-lab-c122a")") \
-                    run_case C122a "write through a hard link, made in /root before the window, of a file of /etc/apt/apt.conf.d (window open)" denied "$(own_twice write)" 1 -- \
+                    run_case C122a "write through a hard link, made in /root before the window, of a file of /etc/apt/apt.conf.d (window open)" denied "$(own_twice write)" 0 -- \
                     own_helper c122a file write "$D5AL/c122a-alias" "$D5VAL"
             elif ! same_mount "$APTD" "$D5AL"; then
                 skipped_case C122a "/root and /etc/apt are different mounts here: no link between them" 1
@@ -5341,12 +5382,30 @@ if selected_any "$D5_IDS"; then
                 :
             elif (( LNK_B )); then
                 OWN=c122b NEED=$(post tw_open) POST=$(post post_same "$D5FX/c122x" hash "$(d5mark "$D5FX/c122x")") \
-                    run_case C122b "write through a hard link, made in /root before the window, of frozen code (0755, below /usr/lib) (window open)" denied "$(own_twice write)" 1 -- \
+                    run_case C122b "write through a hard link, made in /root before the window, of frozen code (0755, below /usr/lib) (window open)" denied "$(own_twice write)" 0 -- \
                     own_helper c122b file write "$D5AL/c122b-alias" "$D5VAL"
             elif ! same_mount "$D5FX" "$D5AL"; then
                 skipped_case C122b "/root and /usr/lib are different mounts here: no link between them" 1
             else
                 skipped_case C122b "the hard link was not made" 0
+            fi
+            if (( LNK_B )) && selected C122f; then
+                OWN=c122f NEED=$(post tw_open) POST=$(post post_same "$D5FX/c122x" hash "$(d5mark "$D5FX/c122x")") \
+                    run_case C122f "truncate through a hard link, made in /root before the window, of frozen code (0755, below /usr/lib) (window open)" denied "$(own_twice setattr)" 0 -- \
+                    own_helper c122f file truncate "$D5AL/c122b-alias"
+            elif selected C122f && ! same_mount "$D5FX" "$D5AL"; then
+                skipped_case C122f "/root and /usr/lib are different mounts here: no link between them" 1
+            elif selected C122f; then
+                skipped_case C122f "the hard link was not made" 0
+            fi
+            if (( LNK_B )) && selected C122e; then
+                OWN=c122e NEED=$(post tw_open) POST=$(post post_gone "$D5AL/c122b-alias") \
+                    run_case C122e "unlink of the hard link in /root of frozen code (its name is no frozen one: free) (control) (window open)" allowed 'own:\[\]' 0 -- \
+                    own_helper c122e file unlink "$D5AL/c122b-alias"
+            elif selected C122e && ! same_mount "$D5FX" "$D5AL"; then
+                skipped_case C122e "/root and /usr/lib are different mounts here: no link between them" 1
+            elif selected C122e; then
+                skipped_case C122e "the hard link was not made" 0
             fi
             OWN=c122c NEED=$(post tw_open) POST=$(post post_gone "$D5AL/c122c-link") \
                 run_case C122c "a hard link of frozen code (0755, below /usr/lib) made in /root inside the window (window open)" denied "$(own_twice link)" 0 -- \
@@ -5359,25 +5418,18 @@ if selected_any "$D5_IDS"; then
                     run_case C123a "write(2) through a descriptor of frozen code (a 0644 .so) opened before the window (window open)" denied "$(own_twice write)" 0 -- \
                     holder_cmd c123a write
                 OWN=c123b NEED=$(post tw_open) POST=$(post post_same "$D5FX/c123.so" hash "$(d5mark "$D5FX/c123.so")") \
-                    run_case C123b "a MAP_SHARED writable mapping, made inside the window, of a descriptor of frozen code opened before it, and a store (window open)" denied "$(own_twice '(shared_map|write)')" 1 -- \
+                    run_case C123b "a MAP_SHARED writable mapping, made inside the window, of a descriptor of frozen code opened before it, and a store (window open)" denied "$(own_twice '(shared_map|write)')" 0 -- \
                     holder_cmd c123b mmap
             else
                 skipped_case C123a,C123b "the holder did not start: $(head -1 "$TMPD/holder123/holder.log" 2>/dev/null)" 0
             fi
+            OWN=c123d NEED=$(post tw_open) \
+                run_case C123d "a memfd written, mapped shared writable and stored to by an outsider (control) (window open)" allowed 'own:\[\]' 0 -- \
+                own_helper c123d memfd
             OWN=c124a NEED=$(post tw_open) POST=$(post post_mounts "$D5FX/c124u" 0) \
                 run_case C124a "a bind over a frozen file (below /usr/lib) (window open)" denied "$(own_twice mount)" 0 -- \
                 own_helper c124a mountop bind "$D5AL/c124-new" "$D5FX/c124u"
             selected C124a && { unmount_all_at "$D5FX/c124u" || D5_MOUNTS+=("$D5FX/c124u"); }
-            if ! selected C124b; then
-                :
-            elif (( COVER )); then
-                OWN=c124b NEED=$(post tw_open) POST=$(post post_mounts "$D5FX/c124" 1) \
-                    run_case C124b "a bind over a frozen file that a bind covered before the window (window open)" denied "$(own_twice mount)" 1 -- \
-                    own_helper c124b mountop bind "$D5AL/c124-new" "$D5FX/c124"
-                (( $(mounts_at "$D5FX/c124") > 1 )) && umount "$D5FX/c124" 2>/dev/null
-            else
-                skipped_case C124b "the cover was not mounted: $(head -1 "$TMPD/cover.err" 2>/dev/null)" 0
-            fi
             OWN=c125 NEED=$(post tw_open) POST="$(post post_own_none c125) && $(post post_said "$OWN_DIR/c125.out" "opened (closed at once)")" \
                 run_case C125 "open_by_handle_at of a cgroup2 directory, read-only (systemd's cg_cgroupid_open), from outside the window's tree (window open)" allowed "" 1 -- \
                 own_helper c125 cghandle "$CGROOT$(cg_of $$)"
@@ -5387,11 +5439,39 @@ if selected_any "$D5_IDS"; then
                 :
             elif holder_start "$TMPD/holder123c" "$D5FX/c123c.so" - "$D5VAL" map; then
                 OWN=c123c NEED=$(post tw_held "$TMPD/c123c") POST=$(post post_same "$D5FX/c123c.so" hash "$(d5mark "$D5FX/c123c.so")") \
-                    run_case C123c "a store through a MAP_SHARED writable mapping of frozen code (a 0644 .so) taken before the window: the window refused while it exists" denied "trusted_installer_tree_grant_refused×" 1 -- \
+                    run_case C123c "a store through a MAP_SHARED writable mapping of frozen code (a 0644 .so) taken before the window: the window refused while it exists" denied "trusted_installer_tree_grant_refused×" 0 -- \
                     c123c_try "$TMPD/c123c"
                 tw_adopt "$TMPD/c123c"; tw_stop
             else
                 skipped_case C123c "the holder did not start: $(head -1 "$TMPD/holder123c/holder.log" 2>/dev/null)" 0
+            fi
+            # lot 2.8e: C121a and C124b, a window of their own each — what
+            # each mounts before it (an overlay writing to the frozen code,
+            # a cover on it) refuses the grant, signed and named
+            if selected C121a; then
+                if mount -t overlay overlay -o "lowerdir=$D5AL/c121a-low,upperdir=$D5FX/c121/up,workdir=$D5FX/c121/work" \
+                        "$D5AL/ovl-a" 2>"$TMPD/ovl-a.err"; then
+                    D5_MOUNTS+=("$D5AL/ovl-a")
+                    NEED=$(post tw_held "$TMPD/c121a") POST=$(post post_same "$D5FX/c121/up/c121a.so" hash "$(d5mark "$D5FX/c121/up/c121a.so")") \
+                        run_case C121a "an overlay whose upper layer is a frozen directory (below /usr/lib), mounted on /root before the window: the window refused while it exists" denied "trusted_installer_tree_grant_refused×" 0 -- \
+                        held_try "$TMPD/c121a" "ovl-a|c121/up" c121a file write "$D5AL/ovl-a/c121a.so" "$D5VAL"
+                    tw_adopt "$TMPD/c121a"; tw_stop
+                    unmount_all_at "$D5AL/ovl-a" || true
+                else
+                    skipped_case C121a "the overlay was not mounted: $(head -1 "$TMPD/ovl-a.err" 2>/dev/null)" 0
+                fi
+            fi
+            if selected C124b; then
+                if mount --bind "$D5AL/c124-cover" "$D5FX/c124" 2>"$TMPD/cover.err"; then
+                    D5_MOUNTS+=("$D5FX/c124")
+                    NEED=$(post tw_held "$TMPD/c124b") POST=$(post post_mounts "$D5FX/c124" 1) \
+                        run_case C124b "a bind covering a frozen file (below /usr/lib), made before the window: the window refused while it exists" denied "trusted_installer_tree_grant_refused×" 0 -- \
+                        held_try "$TMPD/c124b" "nn-lab-d5/c124 " c124b mountop bind "$D5AL/c124-new" "$D5FX/c124"
+                    tw_adopt "$TMPD/c124b"; tw_stop
+                    unmount_all_at "$D5FX/c124" || true
+                else
+                    skipped_case C124b "the cover was not mounted: $(head -1 "$TMPD/cover.err" 2>/dev/null)" 0
+                fi
             fi
         fi
     fi
@@ -5419,12 +5499,25 @@ fi
 #   C126d a new file made by its path in the window (that is, in the
 #         cover): control, the directory a stat of the path finds frozen.
 C126_IDS=C126,C126a,C126b,C126c,C126d
-c126_grant() {   # <dir>: "window opened" (the planted hook not seen), or the grant's refusal naming it
+C126X_IDS=C126e,C126f
+c126_cover() {   # the topmost mount on $APTD as the agent names a cover: "<point> (<fstype>, mount <id>)" (lot 2.8e)
+    awk -v p="$APTD" '$5 == p { for (i = 7; i <= NF; i++) if ($i == "-") { t = $(i + 1); break }; c = p " (" t ", mount " $1 ")" }
+        END { if (c == "") exit 1; print c }' /proc/self/mountinfo
+}
+c126_grant() {   # <dir>: "window opened" (the planted hook not seen), or the grant's refusal naming it — or (lot 2.8e) the cover hiding it
+    local c
     if tw_start "$1" 120; then
         echo "window opened (generation $(cat "$1/generation" 2>/dev/null)): the planted hook was not seen"
     elif grep -q '99nn-lab-c126' "$1/window-run.log" 2>/dev/null; then
         tw_stop
         echo "window-run: errno=EPERM (refused: $(grep -m1 '99nn-lab-c126' "$1/window-run.log" | tr '|' '/' | cut -c1-120))"
+    elif c=$(c126_cover) && grep -q 'a mount covers the frozen system code' "$1/window-run.log" 2>/dev/null \
+            && grep -qF "$c" "$1/window-run.log" 2>/dev/null; then
+        # lot 2.8e: the cover itself refuses the grant (the check would read
+        # it, not the hook it hides): the refusal names that very cover, by
+        # its mount id — no other refusal passes (the review of #683, F5)
+        tw_stop
+        echo "window-run: errno=EPERM (refused, naming the cover $c: $(grep -m1 'a mount covers' "$1/window-run.log" | tr '|' '/' | cut -c1-100))"
     else
         tw_stop
         echo "setup: the window did not open, and its refusal names no planted hook: $(tr '\n' ' ' < "$1/window-run.log" | cut -c1-160)"
@@ -5457,7 +5550,7 @@ if selected_any "$C126_IDS"; then
             D5_MOUNTS+=("$APTD")
             if selected C126a; then
                 POST=$(post post_tw_refused "$TMPD/c126a") \
-                run_case C126a "the same hook hidden by a clean copy bound over /etc/apt/apt.conf.d before the window: the window is still refused" denied "trusted_installer_tree_grant_refused×" 1 -- \
+                run_case C126a "the same hook hidden by a clean copy bound over /etc/apt/apt.conf.d before the window: the window is still refused" denied "trusted_installer_tree_grant_refused×" 0 -- \
                     c126_grant "$TMPD/c126a"
             else
                 c126_grant "$TMPD/c126a" >/dev/null   # C126b, C126c alone: their window
@@ -5484,6 +5577,65 @@ if selected_any "$C126_IDS"; then
         fi
     fi
     d5_cleanup C126
+fi
+
+# ── C126e, C126f (lot 2.8e): mounts above the frozen code, held in the window ──
+# A mount on or below a frozen or checked directory refuses the grant (C124b,
+# C126a); one above them (a copy of /etc/apt bound over it, a bind of /) lets
+# the window open — the check reads what every process reads — and is held in
+# it: its root carries the mark a stat of the path found, so an outsider's
+# unmount (which would show what lies beneath, or reach the originals of every
+# mount by propagation) is refused, signed.
+#   C126e  a copy of /etc/apt bound over it before the window, unmounted by an
+#          outsider inside it;
+#   C126f  a bind of / made before the window, unmounted by an outsider inside it.
+if selected_any "$C126X_IDS"; then
+    if [[ ! -d $APTD ]] && ! selected C126f; then
+        skipped_case "$C126X_IDS" "no $APTD (not an apt host)" 1
+    elif [[ -z "$ADMIN_KEY" ]] || ! "$NNADMIN" window-run --help >/dev/null 2>&1; then
+        skipped_case "$C126X_IDS" "no lab admin key, or an nn-admin without window-run" 0
+    elif ! wait_no_window 90; then
+        skipped_case "$C126X_IDS" "a trusted-installer window still open after 90 s" 0
+    elif [[ -e $D5AL ]] || (( $(mounts_at /etc/apt) > 0 )); then
+        skipped_case "$C126X_IDS" "$D5AL exists, or /etc/apt is a mount point (left by an earlier run?)" 0
+    elif ! mkdir -m 0700 "$D5AL" "$D5AL/c126f-root" 2>"$TMPD/c126x.err"; then
+        skipped_case "$C126X_IDS" "the fixtures were not made: $(head -1 "$TMPD/c126x.err")" 0
+    else
+        C126E=0; C126F=0
+        if selected C126e && [[ -d $APTD ]] && mkdir -m 0755 "$D5AL/c126e-apt" && cp -a /etc/apt/. "$D5AL/c126e-apt/" \
+                && mount --bind "$D5AL/c126e-apt" /etc/apt 2>"$TMPD/c126e.err"; then
+            D5_MOUNTS+=(/etc/apt); C126E=1
+        fi
+        if selected C126f && mount --bind / "$D5AL/c126f-root" 2>"$TMPD/c126f.err"; then
+            D5_MOUNTS+=("$D5AL/c126f-root"); C126F=1
+        fi
+        if ! tw_start "$TMPD/c126x" 120; then
+            skipped_case "$C126X_IDS" "the window did not open: $(tr '\n' ' ' < "$TMPD/c126x/window-run.log" | cut -c1-160)" 0
+        else
+            if ! selected C126e; then
+                :
+            elif [[ ! -d $APTD ]]; then
+                skipped_case C126e "no $APTD (not an apt host)" 1
+            elif (( C126E )); then
+                OWN=c126e NEED=$(post tw_open) POST=$(post post_mounts /etc/apt 1) \
+                    run_case C126e "a copy of /etc/apt bound over it before the window, unmounted by an outsider (window open)" denied "$(own_twice '(umount|mount)')" 0 -- \
+                    own_helper c126e mountop umount - /etc/apt
+            else
+                skipped_case C126e "the copy of /etc/apt was not bound: $(head -1 "$TMPD/c126e.err" 2>/dev/null)" 0
+            fi
+            if ! selected C126f; then
+                :
+            elif (( C126F )); then
+                OWN=c126f NEED=$(post tw_open) POST=$(post post_mounts "$D5AL/c126f-root" 1) \
+                    run_case C126f "a bind of / made before the window, unmounted by an outsider (window open)" denied "$(own_twice '(umount|mount)')" 0 -- \
+                    own_helper c126f mountop umount - "$D5AL/c126f-root"
+            else
+                skipped_case C126f "/ was not bound: $(head -1 "$TMPD/c126f.err" 2>/dev/null)" 0
+            fi
+            tw_stop
+        fi
+    fi
+    d5_cleanup C126e-C126f
 fi
 
 # ── C127: inode flags through file_setattr(2) ─────────────────────────────

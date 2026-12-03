@@ -1461,6 +1461,13 @@ pub const FROZEN_SELF: u64 = 2;
 /// The fix round of #654 (P2-2): the code-class objects below it, at any
 /// depth (`window_tree::code_object`; a system prefix: `/usr`, `/etc` …).
 pub const FROZEN_CODE: u64 = 4;
+/// Lot 2.8e (D5's alias model): a device holding the window's code — the
+/// device of a subtree's or a prefix's mark, keyed `{dev, ino: 0}`
+/// (`window_tree::device_mark_key`). It freezes no object by itself: the
+/// inode's own rule (`window_tree::inode_rule_refuses`) reads it for an
+/// object the walk cannot place (a handle's dentry) or placed by another
+/// of its names (a hard link).
+pub const FROZEN_DEVICE: u64 = 8;
 
 /// A name frozen in its directory: the directory's inode and the name's
 /// first 31 bytes as four little-endian words

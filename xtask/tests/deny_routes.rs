@@ -659,11 +659,46 @@ const SITES: &[(&str, &str, usize, Route)] = &[
         1,
         Enforced(FROZEN_SYSTEM_CODE),
     ),
+    // lot 2.8e: the mount on a stack judged beneath its top too
     (
         "window_tree.rs",
         "frozen_path",
-        1,
+        2,
         Enforced(FROZEN_SYSTEM_CODE),
+    ),
+    // lot 2.8e (the D5 alias model): the stores no hook sees (a shared
+    // writable mapping) and the mounts that hold the code where it lies
+    (
+        "window_tree.rs",
+        "tree_mmap_file",
+        1,
+        Enforced(
+            "while a tree window is open, an outsider's MAP_SHARED (or MAP_SHARED_VALIDATE) mapping of a descriptor open for writing of the system's code: no store through a mapping escapes the freeze (lot 2.8e, A6)",
+        ),
+    ),
+    (
+        "window_tree.rs",
+        "tree_mprotect",
+        1,
+        Enforced(
+            "while a tree window is open, an outsider's mprotect adding PROT_WRITE to a shared mapping of the system's code (lot 2.8e, A6)",
+        ),
+    ),
+    (
+        "window_tree.rs",
+        "tree_frz_umount",
+        1,
+        Enforced(
+            "while a tree window is open, an outsider's unmount of a mount whose root is frozen: a cover laid over the code before the window keeps covering it, a copy of / does not reach the originals by propagation (lot 2.8e, A1)",
+        ),
+    ),
+    (
+        "window_tree.rs",
+        "tree_frz_move",
+        1,
+        Enforced(
+            "while a tree window is open, an outsider's move of a mount whose root is frozen away from where it lies (lot 2.8e, A1)",
+        ),
     ),
     // the fix round of #654 (P2-2, decision 6): a write itself, through a
     // descriptor opened before the window too; an outsider's handle-open

@@ -3,7 +3,7 @@
 //! and what the kernel needs for a tree window (the design's section 8,
 //! "Kernel manifest").
 //!
-//! [`attach`] loads and attaches the fourteen programs ([`PROGRAMS`]), each pinned
+//! [`attach`] loads and attaches the fifteen programs ([`PROGRAMS`]), each pinned
 //! under its own name in the pin root (`prog_<program>`, `link_<program>`:
 //! several share their hook with another program of the agent, and a deny
 //! hook's pin is named by its hook), the fresh one attached before the prior
@@ -39,7 +39,7 @@ pub enum Kind {
 /// process), the judges, the guards, then the fork's two halves (a child
 /// joins only once what judges it runs; lot 2.3a's review of #647: its
 /// `task_alloc` half before the confirmation at `sched_process_fork`).
-pub const PROGRAMS: [(&str, Kind, &str); 14] = [
+pub const PROGRAMS: [(&str, Kind, &str); 15] = [
     ("tree_exit", Kind::TpBtf, "sched_process_exit"),
     ("tree_task_free", Kind::Lsm, "task_free"),
     ("tree_bprm_check", Kind::Lsm, "bprm_check_security"),
@@ -54,6 +54,8 @@ pub const PROGRAMS: [(&str, Kind, &str); 14] = [
     // outsiders (programs of their own beside the mount guard's stages)
     ("tree_frz_mount", Kind::Lsm, "sb_mount"),
     ("tree_frz_move", Kind::Lsm, "move_mount"),
+    // lot 2.8e (A1): an unmount of a mount that holds the frozen code
+    ("tree_frz_umount", Kind::Lsm, "sb_umount"),
     ("tree_task_alloc", Kind::Lsm, "task_alloc"),
     ("tree_fork", Kind::TpBtf, "sched_process_fork"),
 ];
@@ -153,7 +155,12 @@ pub const KERNEL_MANIFEST: &[(&str, &str, [Has; 6])] = {
         ),
         (
             "move_mount",
-            "the freeze: a moved mount onto the system code",
+            "the freeze: a moved mount onto the system code, or one that holds it moved away",
+            [Y; 6],
+        ),
+        (
+            "sb_umount",
+            "the freeze: an unmount of a mount that holds the system code",
             [Y; 6],
         ),
         (

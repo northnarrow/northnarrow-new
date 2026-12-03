@@ -973,6 +973,39 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   the deadline cuts every time (a `debug-trigger` build's slow sweep,
   `NN_DEBUG_EXECQ_SLOW_SWEEP_US`).
 
+#### Security
+- Lot 2.8e: **the window's freeze of the system code judges a file by its
+  inode where its path cannot tell, and holds what root prepared before
+  the window.** While a window per process tree is open, a root process
+  outside the tree could reach frozen code other than by its path (lot
+  2.8d's lab cases C120–C126, its known gaps): a file handle or an `O_PATH`
+  descriptor reopened for writing or given a new name
+  (`linkat(AT_EMPTY_PATH)`), a hard link made before the window outside the
+  frozen directories, a writable shared mapping (made in the window of a
+  descriptor opened before it, or taken before it), a mount laid over a
+  frozen file or a hook directory before the window (hiding a planted hook
+  from the check that refuses the window), a mount stacked on such a cover.
+  Now the kernel marks each file system that holds the system code, and a
+  root-owned regular file there is judged by its inode: reached through a
+  handle (its place unreadable), its writes, attributes, extended
+  attributes, shared writable mappings and new names are refused; with
+  several names, its content and attributes (its names stay free). An
+  outsider's shared writable mapping of a frozen file is refused as a write
+  is; so are its unmount or move of a mount whose root is frozen, and a
+  mount stacked on a cover of a frozen object; `/`, `/etc`, `/var` and
+  `/run` are frozen themselves. Before the window opens (its freeze already
+  in force), the agent refuses it, signed and named, when a mount covers a
+  frozen or checked directory, an overlay writes to one, a process holds a
+  writable shared mapping of the frozen code (every process's mappings
+  read on one pass over `/proc` that a forking holder cannot outrun; a
+  mapping whose path no longer names its file found by inode), or a frozen
+  directory was replaced since its first look. The freeze also covers the
+  alternatives' links and databases and the shell libraries maintainer
+  scripts source (`/usr/share/debconf`, `/usr/share/initramfs-tools`). A
+  memfd, a file of another file system, a hard link's own name and a
+  container's writable mappings stay free. What it still does not see:
+  `KNOWN_LIMITATIONS.md`; what changes for you: `UPGRADE_NOTES_0.2.md` §23.
+
 ## [0.1.1-alpha] - 2026-11-27
 
 Tag `v0.1.1-alpha`: the second alpha, everything merged since

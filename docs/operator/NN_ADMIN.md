@@ -199,12 +199,33 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
     `/etc/dpkg/dpkg.cfg.d`, `/var/lib/dpkg/info`, `/etc/dnf/dnf.conf`,
     `/etc/dnf/plugins`, `/etc/yum.conf`, `/etc/yum/pluginconf.d`,
     `/etc/rpm`); systemd's `system.conf` and `system.conf.d`;
+  - since lot 2.8e: the alternatives' links and databases
+    (`/etc/alternatives`, `/var/lib/dpkg/alternatives`,
+    `/var/lib/alternatives`), the shell libraries maintainer scripts and
+    `update-initramfs` source (`/usr/share/debconf`,
+    `/usr/share/initramfs-tools`), and `/`, `/etc`, `/var` and `/run`
+    themselves (a rename, a mount over them, an unmount of a copy);
   - every `binfmt_misc` file system, wherever it is mounted.
 
   Each attempt is refused and signed High. Two more are refused to an
   outsider while a window is open: `open_by_handle_at` (x86_64), and a
   write to a file whose place the kernel cannot read (a handle's
-  disconnected entry) when it is code. A file of the kernel's own file
+  disconnected entry) when it is code. Since lot 2.8e the freeze also
+  judges a file by its inode where its path cannot tell: every file
+  system that holds the system code is marked, and on one, a root-owned
+  regular file reached through a handle or an `O_PATH` descriptor reopened
+  (its place unreadable) is refused a write, a change of its attributes or
+  extended attributes, a shared writable mapping and a new name
+  (`linkat(AT_EMPTY_PATH)`); one with several names (a hard link made
+  before the window in a directory the freeze does not cover) is refused a
+  change of its content or attributes — its names stay free (an unlink, a
+  rename). An outsider's shared writable mapping of a frozen file (`mmap`
+  with `MAP_SHARED` of a descriptor open for writing, `mprotect` adding
+  `PROT_WRITE` to one) is refused as a write is, and so are its unmount or
+  move of a mount whose root is frozen (a cover laid over the code before
+  the window keeps covering it) and a mount stacked on one that covers a
+  frozen object. A memfd, a file of another file system, a container's
+  own files stay free. A file of the kernel's own file
   systems of kernel objects is never the system's code and is not judged:
   a pidfd (pidfs), a namespace file (nsfs), an anonymous inode (an
   eventfd, a timerfd, an io_uring …), a socket, a pipe, a dma-buf, an aio
@@ -219,10 +240,11 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
   propagation reaches it): systemd's sandboxes for its units
   (`ProtectSystem=`, `ProtectKernelModules=`, `PrivateTmp=`) and
   containers mount what they need, so a unit restarted inside a window
-  starts normally. Not covered: a shared writable mapping of a code file
-  made before the window keeps writing through its pages (a write through
-  a descriptor is judged at each write; a new shared writable mapping of
-  one of the agent's protected files is refused, inside a window too).
+  starts normally. A shared writable mapping of the frozen code made
+  before the window refuses the window (below); one made inside it by an
+  outsider is refused. Not covered: a descriptor opened for writing through
+  an overlay or a FUSE passthrough file before the window, mapped inside
+  it (the kernel shows the mapping the overlay's file only).
   systemd's global environment (`systemctl set-environment`) cannot be
   refused: a change closes the window, signed High. PID 1's environment is read with retries (a manager slow after a
   `daemon-reload`); one that still cannot be read is recorded as degraded,
@@ -248,7 +270,24 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
   transaction) fails at its first write to a frozen file, before it
   changes anything, and is retried later.
 - **What is checked first.** While the window is being opened (its freeze
-  already in force, nothing lifted yet), the agent compares the files of
+  already in force, nothing lifted yet), the agent first looks up the
+  frozen objects again (one replaced since its first look withdraws the
+  window) and refuses the window, signed
+  (`trusted_installer_tree_grant_refused`) and named, when (lot 2.8e):
+  - a mount lies on or below a frozen directory or one of the files and
+    directories checked below (a cover: the check would read the cover,
+    not what it hides), or an overlay writes to one (its upper layer or work
+    directory there), in PID 1's mount namespace or any other;
+  - a process holds a shared writable mapping of the frozen code, read
+    from every process's `/proc/<pid>/maps` (a mapping whose path no
+    longer names its file is looked up by inode among the frozen
+    directories of its file system); a process whose mappings or whose
+    mount namespace's mounts cannot be read, a directory of that search
+    that cannot be read, no answer within 20 s, or a wrap of the process
+    ids during the read, refuses it too. Stop that process (or unmount
+    that mount), then ask again.
+
+  Then it compares the files of
   those hook directories, the loader's configuration and the interpreters'
   start-up files with the package database (dpkg's digests, rpm's):
   - a file no package owns, or one that differs from it, that holds code

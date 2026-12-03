@@ -899,3 +899,37 @@ the value holds.
   what it wrote; the step's own line is in `journalctl -u
   northnarrow-pin-lock`. *For you:* nothing to do; the finding is still
   High and signed while the lock is missing.
+
+## 23. The window's freeze judges by inode, and refuses what root prepared before it (lot 2.8e)
+
+A window per process tree (`nn-admin window-run`, `install.sh`,
+`uninstall.sh`, the package hooks) can now be **refused before it opens**,
+signed (`trusted_installer_tree_grant_refused`), with what it found named:
+
+- a mount on or below a frozen directory or a directory the pre-grant
+  check reads (`findmnt` shows it): unmount it, then ask again. A mount
+  above them (`/usr`, `/var`, `/boot` or `/home` on a file system of
+  their own, a container's) is a host's layout and refuses nothing;
+- an overlay whose upper layer or work directory lies in one;
+- a process holding a shared writable mapping of the frozen code (for
+  example one that keeps an rpm database under `/usr/lib/sysimage` open
+  where the distribution keeps it there): stop it, then ask again;
+- a process whose mappings cannot be read within 20 s, or a wrap of the
+  process ids while they are read: ask again (the first names the pid);
+- a frozen directory replaced while the window was being opened.
+
+The read of every process's mappings adds a moment to each grant (the
+window's signed open record notes the processes read and the
+milliseconds, `holds`).
+
+**Inside a window**, a process outside its tree is now also refused, and
+each refusal signed High: a write, truncation or change of attributes of
+a root-owned file with several hard links on the file system that holds
+the system code (an `rsync --inplace` into a `cp -al` copy kept there);
+a shared writable mapping of a frozen file; a rename of `/etc`, `/var` or
+`/run`, a mount over them or over `/`, an unmount of a copy of `/` (a
+bind) or of a mount laid over the frozen code; a change under
+`/etc/alternatives`, the alternatives databases, `/usr/share/debconf` and
+`/usr/share/initramfs-tools` (an `update-alternatives` run outside the
+window's tree). *For you:* run such work inside the window's command, or
+after the window.

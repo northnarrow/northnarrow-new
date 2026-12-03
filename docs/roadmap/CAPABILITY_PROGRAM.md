@@ -16567,3 +16567,68 @@ no level changed.
   round was shown by the changed object or the refusal; the cleanup
   checked its removals (none left), the package was removed under a tty,
   the guest powered off.
+
+- **Lot 2.8e — the D5 alias model (stage S2, lane K; no level change).**
+  While a window per process tree was open, a root process outside the
+  tree reached the frozen system code by routes the freeze's path walk
+  did not see (lot 2.8d's known gaps): a file handle or an `O_PATH`
+  descriptor reopened for writing or given a new name, a hard link made
+  before the window outside the frozen directories, a writable shared
+  mapping (made in the window of a descriptor opened before it, or taken
+  before it), a mount laid over a frozen file or a hook directory before
+  the window, a mount stacked on one. The freeze now marks each file
+  system that holds the code (`FROZEN_DEVICE`, per generation) and judges
+  a root-owned regular file there by its inode where its path cannot tell
+  (`nn_tree_inode_rule`: disconnected, its writes, attributes, extended
+  attributes, shared writable mappings and new names; several names, its
+  content and attributes); an outsider's shared writable mapping is
+  judged as a write; an outsider's unmount or move of a mount whose root
+  is frozen, and a mount on a cover's stack, are refused; `/`, `/etc`,
+  `/var` and `/run` are frozen themselves. At the grant, the freeze in
+  force, the agent refuses the window when a mount covers a frozen or
+  checked directory, an overlay writes to one, a process holds a writable
+  shared mapping of the code (one ascending pass over `/proc`, a 20 s
+  deadline, a pid wrap refused, a process it cannot place named), or the
+  frozen objects changed since the plan; the alternatives' links and
+  databases, `/usr/share/debconf` and `/usr/share/initramfs-tools` are
+  frozen. Twenty-five mutants of the new code, each caught by a named
+  test; a ratchet holds the eBPF's order.
+  - Lab, as measured (2026-12-03, our own guests; the suite of #683 with
+    this lot's changes; each refusal signed once, `NN-L-AT-001` +
+    `NN-L-AT-002`, by the case's own pid):
+
+    | case (outsider, window open unless said) | `main` (lot 2.8d's round: 22.04, 24.04, 26.04) | Ubuntu 22.04 (5.15) | Ubuntu 24.04 (6.8) | Ubuntu 26.04 (7.0) |
+    |---|---|---|---|---|
+    | C120b `O_PATH` by handle, reopened for writing | known gap: written, nothing signed | refused, `deny=write` | refused | refused |
+    | C120c that descriptor given a name (`linkat AT_EMPTY_PATH`) | known gap: linked | refused, `deny=link` | refused | refused |
+    | C122a, C122b write through a hard link made before the window | known gap: written | refused, `deny=write` | refused | refused |
+    | C122f truncate through that link (new) | — | refused, `deny=setattr` | refused | refused |
+    | C122e unlink of that link (control, new) | — | allowed, nothing signed | the same | the same |
+    | C123b `MAP_SHARED` writable of a pre-window descriptor | known gap: stored | refused, `deny=shared_map` | refused | refused |
+    | C123c a mapping taken before the window | known gap: the window opened, stored | window refused, named | the same | the same |
+    | C123d a memfd mapped shared and written (control, new) | — | allowed, nothing signed | the same | the same |
+    | C121a an overlay whose upper layer is frozen, made before | write refused | window refused, named | the same | the same |
+    | C124b a bind covering a frozen file, made before | known gap: bound over | window refused, named | the same | the same |
+    | C126a a clean copy bound over a planted hook directory | known gap: window opened | window refused, the cover named | the same | the same |
+    | C126b–d inside a window over that cover | C126b, C126c known gaps (unmounted, created); C126d refused | N/A (no window opens) | N/A | N/A |
+    | C126e a copy of `/etc/apt` bound over it, unmounted (new) | — | refused, `deny=mount` | refused | refused |
+    | C126f a bind of `/`, unmounted (new) | — | refused, `deny=mount` | refused | refused |
+    | C120a, C120d, C121b, C122c, C122d, C123a, C124a, C126 | OK | OK | OK | OK |
+    | C125 (lot 2.8f's) | known gap | known gap | known gap | known gap |
+    | verifier (`nn-lab.sh verifier-check`) | | 149 programs: 142 loaded, 7 not counted, 0 failing | 149: 146, 3, 0 | 149: 144, 5, 0 |
+
+    On AlmaLinux 9 (5.14, xfs, SELinux enforcing): the C114 group 11 of
+    11 OK (no regression of lot 2.8c); the D5 cases as above, the apt ones
+    N/A (its overlay file system is a module the agent refuses to load
+    outside a window: the suite now loads it in a window of its own
+    first); the verifier, 149 programs, 147 loaded, 2 not counted, 0
+    failing. After the last change of the grant's reads, the D5 and C126
+    groups again on Ubuntu 24.04 with the suite as merged: every case as
+    above, C126a refused naming its cover by its mount id. The whole
+    suite once, on Ubuntu 24.04: 225 cases OK, C106c
+    measured, the known gaps C27 (no lockdown on the guest), C57c and C125,
+    N/A where the kernel lacks the feature, and one deviation, C64 (the
+    enumeration from the agent's link ids ends `ENOENT`), as on `main`
+    (lot 2.8b's round on the same guest). Each guest ended with the agent
+    uninstalled under a tty, no unit, pin root or `.local` left, the guest
+    powered off.

@@ -952,6 +952,87 @@ pub const fn frozen_verdict(
             || (code && v[1] & crate::wire::FROZEN_CODE != 0))
 }
 
+// ── lot 2.8e: the freeze by the inode (D5's alias model) ───────────────
+
+/// Lot 2.8e (D5's alias model): the operations of `op` the inode's own
+/// rule ([`inode_rule_refuses`]) judges once the walk has met no mark — a
+/// change of the object's content or attributes (a write, a setattr, an
+/// extended attribute, a shared mapping of a descriptor opened for
+/// writing), and for a dentry that is its own parent (`disconnected`: a
+/// handle's, named "/", whose place no walk reads) a new name too
+/// (`linkat(AT_EMPTY_PATH)`); for a regular file with other names
+/// (`nlink` above 1: a hard link the walk did not take, made before the
+/// window) the content and attributes only — removing, moving or linking
+/// one of its names changes no frozen file (a backup's link tree stays
+/// free).
+#[inline(always)]
+pub const fn inode_rule_judges(op: u8, disconnected: bool, nlink: u32) -> bool {
+    let content = matches!(
+        op,
+        crate::wire::FS_OP_WRITE
+            | crate::wire::FS_OP_SETATTR
+            | crate::wire::FS_OP_XATTR
+            | crate::wire::FS_OP_SHARED_MAP
+    );
+    if disconnected {
+        content || op == crate::wire::FS_OP_LINK
+    } else {
+        content && nlink > 1
+    }
+}
+
+/// Lot 2.8e: the inode's own rule — a regular file (`mode`) owned by root
+/// (`uid`) on a device that holds the window's code (`device_marked`:
+/// [`device_frozen`]), judged for `op` ([`inode_rule_judges`]). The class
+/// a walk cannot give (the name is lost, or is another one) falls back to
+/// the owner and the device: the system's code is root's, and a device
+/// with no mark of the window has nothing frozen to reach (a memfd, a SysV
+/// segment, a secret area: the kernel's internal mounts hold no mark).
+#[inline(always)]
+pub const fn inode_rule_refuses(
+    op: u8,
+    disconnected: bool,
+    nlink: u32,
+    mode: u16,
+    uid: u32,
+    device_marked: bool,
+) -> bool {
+    device_marked
+        && mode & S_IFMT == S_IFREG
+        && uid == 0
+        && inode_rule_judges(op, disconnected, nlink)
+}
+
+/// Lot 2.8e: the `FROZEN_INODES` key of a device's mark (`ino` 0: no file
+/// system gives it to a file).
+#[inline(always)]
+pub const fn device_mark_key(dev: u64) -> crate::wire::InodeKey {
+    crate::wire::InodeKey { dev, ino: 0 }
+}
+
+/// Lot 2.8e: whether a device's mark (`value`, [`device_mark_key`]'s) is
+/// the window's (`generation`): the device holds the code it freezes.
+#[inline(always)]
+pub const fn device_frozen(value: Option<&[u64; 2]>, generation: u64) -> bool {
+    match value {
+        Some(v) => generation != 0 && v[0] == generation && v[1] & crate::wire::FROZEN_DEVICE != 0,
+        None => false,
+    }
+}
+
+/// `MAP_TYPE`, `MAP_SHARED`, `MAP_SHARED_VALIDATE` (include/uapi/linux/mman.h).
+pub const MAP_TYPE: u64 = 0x0f;
+pub const MAP_SHARED: u64 = 0x01;
+pub const MAP_SHARED_VALIDATE: u64 = 0x03;
+
+/// Lot 2.8e (A6): whether an `mmap` of `flags` is a shared mapping — its
+/// stores reach the file, and no hook sees one: judged at the `mmap` (a
+/// descriptor opened for writing) and at an `mprotect` adding `PROT_WRITE`.
+#[inline(always)]
+pub const fn shared_mapping(flags: u64) -> bool {
+    matches!(flags & MAP_TYPE, MAP_SHARED | MAP_SHARED_VALIDATE)
+}
+
 // ── records ────────────────────────────────────────────────────────────
 
 /// A refusal's context class (the design's section 7): no tree window in
@@ -1862,6 +1943,119 @@ mod tests {
             "the prefix itself: a directory"
         );
         assert!(!frozen_verdict(Some(&code), 4, 3, true), "another window's");
+    }
+
+    /// Lot 2.8e (A3): a handle's dentry (no name, no place) of a root-owned
+    /// regular file on the code's device is judged by its inode — a write,
+    /// a setattr, an extended attribute, a shared mapping and a new name
+    /// (`linkat(AT_EMPTY_PATH)`) — whatever its mode: a 0644 library was
+    /// writable through an `O_PATH` handle's reopen.
+    #[test]
+    fn a_disconnected_root_file_on_the_codes_device_is_judged_by_its_inode() {
+        use crate::wire::{
+            FS_OP_LINK, FS_OP_MOUNT, FS_OP_RENAME, FS_OP_SETATTR, FS_OP_SHARED_MAP, FS_OP_UNLINK,
+            FS_OP_WRITE, FS_OP_XATTR,
+        };
+        for op in [
+            FS_OP_WRITE,
+            FS_OP_SETATTR,
+            FS_OP_XATTR,
+            FS_OP_SHARED_MAP,
+            FS_OP_LINK,
+        ] {
+            assert!(inode_rule_refuses(op, true, 1, 0o100644, 0, true), "{op}");
+        }
+        // the device holds no code of the window: a memfd, a data disk
+        assert!(!inode_rule_refuses(
+            FS_OP_WRITE,
+            true,
+            1,
+            0o100644,
+            0,
+            false
+        ));
+        // not root's, not a regular file
+        assert!(!inode_rule_refuses(
+            FS_OP_WRITE,
+            true,
+            1,
+            0o100644,
+            1000,
+            true
+        ));
+        assert!(!inode_rule_refuses(FS_OP_WRITE, true, 1, 0o040755, 0, true));
+        // what moves or unmounts no file's content
+        for op in [FS_OP_UNLINK, FS_OP_RENAME, FS_OP_MOUNT] {
+            assert!(!inode_rule_refuses(op, true, 1, 0o100644, 0, true), "{op}");
+        }
+    }
+
+    /// Lot 2.8e (A2): a regular file with other names (a hard link made
+    /// before the window) is judged by its inode for its content and
+    /// attributes; a single name is the walk's alone, and removing, moving
+    /// or linking a name is free (a backup's link tree).
+    #[test]
+    fn an_aliased_root_file_is_judged_for_its_content_and_its_names_stay_free() {
+        use crate::wire::{
+            FS_OP_LINK, FS_OP_RENAME, FS_OP_SETATTR, FS_OP_SHARED_MAP, FS_OP_UNLINK, FS_OP_WRITE,
+            FS_OP_XATTR,
+        };
+        for op in [FS_OP_WRITE, FS_OP_SETATTR, FS_OP_XATTR, FS_OP_SHARED_MAP] {
+            assert!(inode_rule_refuses(op, false, 2, 0o100644, 0, true), "{op}");
+            assert!(
+                inode_rule_refuses(op, false, u32::MAX, 0o100755, 0, true),
+                "{op}: unread"
+            );
+            assert!(
+                !inode_rule_refuses(op, false, 1, 0o100644, 0, true),
+                "{op}: one name"
+            );
+        }
+        for op in [FS_OP_UNLINK, FS_OP_RENAME, FS_OP_LINK] {
+            assert!(!inode_rule_refuses(op, false, 2, 0o100644, 0, true), "{op}");
+        }
+        assert!(
+            !inode_rule_refuses(FS_OP_WRITE, false, 2, 0o100644, 0, false),
+            "no code there"
+        );
+        assert!(
+            !inode_rule_refuses(FS_OP_WRITE, false, 2, 0o100644, 33, true),
+            "not root's"
+        );
+    }
+
+    /// Lot 2.8e: a device's mark is the window's only, and no object's.
+    #[test]
+    fn a_device_mark_binds_its_generation_and_freezes_no_object() {
+        use crate::wire::{FROZEN_CODE, FROZEN_DEVICE};
+        let dev = [7u64, FROZEN_DEVICE];
+        assert!(device_frozen(Some(&dev), 7));
+        assert!(!device_frozen(Some(&dev), 8), "another window's");
+        assert!(!device_frozen(Some(&[0, FROZEN_DEVICE]), 0), "no window");
+        assert!(
+            !device_frozen(Some(&[7, FROZEN_CODE]), 7),
+            "a prefix's mark"
+        );
+        assert!(!device_frozen(None, 7));
+        for level in [0, 1, FREEZE_WALK - 1] {
+            for code in [false, true] {
+                assert!(
+                    !frozen_verdict(Some(&dev), 7, level, code),
+                    "{level} {code}"
+                );
+            }
+        }
+        assert_eq!(device_mark_key(9).ino, 0);
+    }
+
+    /// Lot 2.8e (A6): shared mappings, validated or not, are told from
+    /// private ones.
+    #[test]
+    fn shared_mappings_are_told_by_their_type() {
+        assert!(shared_mapping(MAP_SHARED) && shared_mapping(MAP_SHARED_VALIDATE));
+        assert!(shared_mapping(MAP_SHARED | 0x20), "MAP_ANONYMOUS aside");
+        assert!(!shared_mapping(0x02), "MAP_PRIVATE");
+        assert!(!shared_mapping(0x02 | 0x20));
     }
 
     fn words(name: &str) -> (u64, u64, usize) {

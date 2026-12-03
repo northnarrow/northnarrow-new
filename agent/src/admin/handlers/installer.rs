@@ -152,6 +152,10 @@ pub(in crate::admin) struct TreeHost<'a> {
     pub installed_admin: Option<(u64, u64)>,
     pub legacy_tiocsti: Option<String>,
     pub pregrant: &'a dyn Fn() -> super::pregrant::PregrantReport,
+    /// Lot 2.8e (A1, A6): what holds the frozen code beyond the freeze's
+    /// hooks — a cover on a frozen or checked path, a writable shared
+    /// mapping of the frozen code taken before the window.
+    pub holds: &'a dyn Fn() -> super::grant_holds::HoldsReport,
     /// The fix round of #654 (decision 3): the package managers' locks.
     pub locks: &'a dyn nn_linux::anti_tamper::package_lock::LockProbe,
     /// The fix round of #654 (decision 7): the socket's pidfd on the
@@ -244,6 +248,28 @@ impl nn_linux::anti_tamper::trusted_installer::ArmGate for TreeGate<'_> {
 
     fn while_pending(&mut self) -> std::result::Result<serde_json::Value, String> {
         use super::pregrant::Kind;
+        // Lot 2.8e (A1, A6): read first — with a cover in place the check
+        // below would read the cover
+        let holds = (self.host.holds)();
+        if !holds.covers.is_empty() {
+            return Err(format!(
+                "a mount covers the frozen system code or a checked path, or writes to it: {} \
+                 (the pre-grant check would read the cover, not what it hides; unmount it \
+                 before the window)",
+                holds.covers.join("; ")
+            ));
+        }
+        if !holds.mappings.is_empty() {
+            return Err(format!(
+                "the frozen system code held from before the window (a writable shared mapping, \
+                 an overlay writing to it, or a process not read whole): {} (no hook sees a \
+                 store through a mapping; end that process or its mount before the window; {} \
+                 processes read in {} ms)",
+                holds.mappings.join("; "),
+                holds.processes,
+                holds.millis
+            ));
+        }
         let report = (self.host.pregrant)();
         let mut refused = Vec::new();
         for f in &report.foreign {
@@ -282,6 +308,7 @@ impl nn_linux::anti_tamper::trusted_installer::ArmGate for TreeGate<'_> {
         }
         let row = |f: &super::pregrant::Foreign| serde_json::json!({ "path": f.path, "sha256": hex::encode(f.sha256), "why": f.why, "what": f.what });
         Ok(serde_json::json!({
+            "holds": { "processes": holds.processes, "millis": holds.millis },
             "pregrant": {
                 "checked": report.checked,
                 "millis": report.millis,
@@ -330,6 +357,7 @@ pub(in crate::admin) fn dispatch_tree_grant(
                 // unreadable: refused as absent (fails closed)
                 legacy_tiocsti: antitamper_bpf::kernel_roots::read_to_string(LEGACY_TIOCSTI).ok(),
                 pregrant: &pregrant,
+                holds: &super::grant_holds::check,
                 locks: &nn_linux::anti_tamper::package_lock::HostLocks,
                 script_packaged: &|pid, sha| script_packaged(&proc, pid, sha),
             };
@@ -500,6 +528,7 @@ pub(in crate::admin) fn tree_grant(
 #[cfg(test)]
 mod tree_tests {
     use super::*;
+    use crate::admin::handlers::grant_holds::HoldsReport;
     use crate::admin::handlers::pregrant::{Foreign, Kind, PregrantReport};
     use crate::anti_tamper::trusted_installer::ProcHop;
     use nn_proto::admin_protocol::AdminResult;
@@ -563,6 +592,7 @@ mod tree_tests {
             installed_admin: Some((1, 2)),
             legacy_tiocsti: tiocsti.map(str::to_string),
             pregrant,
+            holds: &HoldsReport::default,
             locks: &FreeLocks,
             peer: None,
             script_packaged: &|_, _| Err("not our package's copy".to_string()),
@@ -653,6 +683,65 @@ mod tree_tests {
             .expect("no transaction running");
         assert_eq!(n["package_locks"]["held"], 0);
         assert!(g.hold.is_some());
+    }
+
+    /// Lot 2.8e (A1, A6): a cover on a frozen or checked path, or a
+    /// writable shared mapping of the frozen code taken before the window,
+    /// refuses the grant while it is pending — named, before the pre-grant
+    /// check reads (a cover would show it the cover); a host with neither
+    /// opens as before.
+    #[test]
+    fn a_cover_or_a_writable_shared_mapping_of_the_frozen_code_refuses_the_grant() {
+        use nn_linux::anti_tamper::trusted_installer::ArmGate;
+        let covered = || HoldsReport {
+            covers: vec!["/etc/apt/apt.conf.d (tmpfs, mount 99)".to_string()],
+            ..HoldsReport::default()
+        };
+        let mapped = || HoldsReport {
+            mappings: vec![
+                "pid 500 (/usr/bin/x) maps /usr/lib/x.so (frozen: /usr/lib/x.so)".to_string(),
+            ],
+            processes: 120,
+            millis: 9,
+            ..HoldsReport::default()
+        };
+        let h = TreeHost {
+            holds: &covered,
+            ..host(&clean, None)
+        };
+        let e = gate(&h, &[]).while_pending().unwrap_err();
+        assert!(
+            e.contains("covers") && e.contains("/etc/apt/apt.conf.d (tmpfs, mount 99)"),
+            "{e}"
+        );
+        let h = TreeHost {
+            holds: &mapped,
+            ..host(&clean, None)
+        };
+        let e = gate(&h, &[]).while_pending().unwrap_err();
+        assert!(
+            e.contains("writable shared mapping") && e.contains("pid 500"),
+            "{e}"
+        );
+        // read first: a planted hook beneath a cover is not what is named
+        let h = TreeHost {
+            holds: &covered,
+            ..host(&planted, None)
+        };
+        let e = gate(&h, &[]).while_pending().unwrap_err();
+        assert!(!e.contains("99planted"), "{e}");
+        // neither: it opens, the processes read noted
+        let quiet = || HoldsReport {
+            processes: 120,
+            millis: 9,
+            ..HoldsReport::default()
+        };
+        let h = TreeHost {
+            holds: &quiet,
+            ..host(&clean, None)
+        };
+        let notes = gate(&h, &[]).while_pending().expect("opens");
+        assert_eq!(notes["holds"]["processes"], 120);
     }
 
     /// Lot 2.3b: a tree grant refused by the admission policy (a root that
@@ -812,6 +901,7 @@ mod tree_tests {
             installed_admin: Some((1, 2)),
             legacy_tiocsti: None,
             pregrant: &clean,
+            holds: &HoldsReport::default,
             locks: &FreeLocks,
             peer: None,
             script_packaged: &packaged,

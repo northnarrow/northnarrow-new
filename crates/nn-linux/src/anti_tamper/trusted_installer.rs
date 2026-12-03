@@ -1046,8 +1046,8 @@ impl TrustedInstallerOverride {
             Ok(p) => p,
             Err(e) => return Err(withdrawn(maps, format!("the frozen objects: {e}"))),
         };
-        for mark in plan {
-            let written = match mark {
+        for mark in &plan {
+            let written = match *mark {
                 FreezeMark::Inode(key, reach) => maps.put_frozen_inode(key, [generation, reach]),
                 FreezeMark::Name(name, reach) => maps.put_frozen_name(name, [generation, reach]),
             };
@@ -1114,7 +1114,15 @@ impl TrustedInstallerOverride {
                 format!("{FS_GRANT_V2_MAP_NAME} not written: {e}"),
             ));
         }
-        // 3b. the code planted before the window, checked while no outsider
+        // 3b. (lot 2.8e, the adversarial pass) the frozen objects found
+        // again, now that no outsider can rename one: a directory put in
+        // the place of one between the first look and the freeze would be
+        // free, its predecessor marked
+        if let Some(why) = plan_moved(&plan, reader.freeze_plan()) {
+            let _ = maps.write_grant(FsGrantV2::default());
+            return Err(withdrawn(maps, why));
+        }
+        // 3c. the code planted before the window, checked while no outsider
         // can change it any more
         match gate.while_pending() {
             Ok(n) => merge_notes(&mut gate_notes, n),
@@ -1130,7 +1138,7 @@ impl TrustedInstallerOverride {
                 });
             }
         }
-        // 3c. whole: the lift
+        // 3d. whole: the lift
         if let Err(e) = maps.write_grant(grant) {
             let _ = maps.write_grant(FsGrantV2::default());
             return Err(withdrawn(
@@ -2147,6 +2155,44 @@ pub enum FreezeMark {
     Name(common::wire::FrozenName, u64),
 }
 
+/// Lot 2.8e (the adversarial pass): why the frozen objects found `again`
+/// (once the freeze is in force) are not those the window marked
+/// (`armed`) — an object replaced, made or removed in between, or not
+/// found again; `None` when they are the same.
+pub fn plan_moved(
+    armed: &[FreezeMark],
+    again: std::result::Result<Vec<FreezeMark>, String>,
+) -> Option<String> {
+    let again = match again {
+        Ok(a) => a,
+        Err(e) => return Some(format!("the frozen objects not found again: {e}")),
+    };
+    let name = |m: &FreezeMark| match m {
+        FreezeMark::Inode(k, r) => format!("inode {}:{} (reach {r})", k.dev, k.ino),
+        FreezeMark::Name(n, r) => format!(
+            "a name in directory {}:{} (reach {r})",
+            n.dir.dev, n.dir.ino
+        ),
+    };
+    let gone = armed.iter().find(|m| !again.contains(m));
+    let new = again.iter().find(|m| !armed.contains(m));
+    match (gone, new) {
+        (None, None) => None,
+        (g, n) => Some(format!(
+            "the frozen objects changed while the window was armed (a directory replaced in \
+             between?): {}{}",
+            g.map(|m| format!("marked {}, no longer found", name(m)))
+                .unwrap_or_default(),
+            n.map(|m| format!(
+                "{}found {}, not marked",
+                if g.is_some() { "; " } else { "" },
+                name(m)
+            ))
+            .unwrap_or_default()
+        )),
+    }
+}
+
 /// Lot 2.3b (D5): the window's frozen objects
 /// (`nn_core::anti_tamper::trusted_installer::FROZEN`) as `stat` (an
 /// object's key, `None` when it does not exist) finds them: each existing
@@ -2169,10 +2215,26 @@ pub fn freeze_plan(stat: &dyn Fn(&Path) -> Option<InodeKey>) -> Vec<FreezeMark> 
             }
         }
     }
+    // Lot 2.8e (D5's alias model): each device holding a subtree's or a
+    // prefix's mark, once (`{dev, ino: 0}`): what the inode's own rule reads
+    // for an object no walk can place, or placed by another of its names
+    let mut devices: Vec<u64> = Vec::new();
+    for (k, f) in &inodes {
+        let content = f & (common::wire::FROZEN_SUBTREE | common::wire::FROZEN_CODE) != 0;
+        if content && !devices.contains(&k.dev) {
+            devices.push(k.dev);
+        }
+    }
     let mut out: Vec<FreezeMark> = inodes
         .into_iter()
         .map(|(k, f)| FreezeMark::Inode(k, f))
         .collect();
+    out.extend(devices.into_iter().map(|d| {
+        FreezeMark::Inode(
+            common::window_tree::device_mark_key(d),
+            common::wire::FROZEN_DEVICE,
+        )
+    }));
     for (parent, name, how) in frozen_names() {
         if let Some(dir) = stat(Path::new(parent)) {
             out.push(FreezeMark::Name(
@@ -4385,6 +4447,10 @@ mod tests {
         foreign_ns: Vec<u32>,
         dies: Vec<u32>,
         freeze: Vec<FreezeMark>,
+        /// Lot 2.8e: what the frozen objects are found to be from the
+        /// second look on (`None`: as at the first).
+        freeze_later: Option<Vec<FreezeMark>>,
+        plan_reads: Cell<usize>,
         pid1_env: RefCell<std::result::Result<Vec<String>, String>>,
         /// The fix round of #654: how many times PID 1's environment was read.
         pid1_reads: RefCell<usize>,
@@ -4403,6 +4469,8 @@ mod tests {
                 foreign_ns: Vec::new(),
                 dies: Vec::new(),
                 freeze: Vec::new(),
+                freeze_later: None,
+                plan_reads: Cell::new(0),
                 pid1_env: RefCell::new(Ok(Vec::new())),
                 pid1_reads: RefCell::new(0),
                 pins: Cell::new(0),
@@ -4450,7 +4518,11 @@ mod tests {
             self.args.get(&(pid, arg.to_string())).copied()
         }
         fn freeze_plan(&self) -> std::result::Result<Vec<FreezeMark>, String> {
-            Ok(self.freeze.clone())
+            self.plan_reads.set(self.plan_reads.get() + 1);
+            match &self.freeze_later {
+                Some(later) if self.plan_reads.get() > 1 => Ok(later.clone()),
+                _ => Ok(self.freeze.clone()),
+            }
         }
         fn pid1_env(&self) -> std::result::Result<Vec<String>, String> {
             *self.pid1_reads.borrow_mut() += 1;
@@ -4724,6 +4796,13 @@ mod tests {
                 "/usr/local/lib" | "/usr/local" => Some(key(40)),
                 "/usr" => Some(key(2)),
                 "/etc" => Some(key(3)),
+                // lot 2.8e: the prefix of code alone is `/opt` here (`/etc`
+                // is rename-only too since 2.8e)
+                "/opt" => Some(key(5)),
+                // lot 2.8e: a file system of its own — `/boot` a prefix
+                // (its device holds code), `/var` rename-only (it holds none)
+                "/boot" => Some(InodeKey { dev: 9, ino: 2 }),
+                "/var" => Some(InodeKey { dev: 7, ino: 2 }),
                 "/etc/ld.so.preload" => None,
                 "/etc/ld.so.cache" => Some(key(30)),
                 "/" => Some(key(1)),
@@ -4743,7 +4822,23 @@ mod tests {
         // the fix round of #654: `/usr` is rename-only and a system
         // prefix (its code at any depth), `/etc` a prefix only
         assert!(inodes.contains(&(key(2), FROZEN_SELF | common::wire::FROZEN_CODE)));
-        assert!(inodes.contains(&(key(3), common::wire::FROZEN_CODE)));
+        assert!(inodes.contains(&(key(5), common::wire::FROZEN_CODE)));
+        // lot 2.8e (A1): `/etc` rename-only too — a mount covering it has a
+        // marked root
+        assert!(inodes.contains(&(key(3), FROZEN_SELF | common::wire::FROZEN_CODE)));
+        // lot 2.8e (A2, A3): one device mark per device that holds code
+        // (a subtree's or a prefix's), none for a rename-only one
+        let dev = |d| common::window_tree::device_mark_key(d);
+        for d in [8, 9] {
+            assert_eq!(
+                inodes.iter().filter(|(k, _)| *k == dev(d)).count(),
+                1,
+                "{d}: {inodes:?}"
+            );
+            assert!(inodes.contains(&(dev(d), common::wire::FROZEN_DEVICE)));
+        }
+        assert!(!inodes.iter().any(|(k, _)| *k == dev(7)), "{inodes:?}");
+        assert!(inodes.contains(&(InodeKey { dev: 7, ino: 2 }, FROZEN_SELF)));
         assert!(inodes.contains(&(key(30), FROZEN_SUBTREE)));
         assert!(
             inodes.contains(&(key(40), FROZEN_SUBTREE | FROZEN_SELF)),
@@ -4857,6 +4952,51 @@ mod tests {
             serde_json::json!({ "root_kind": "window-run" }),
         )
         .expect("armed")
+    }
+
+    /// Lot 2.8e (the adversarial pass): a frozen directory replaced between
+    /// the first look and the freeze (its predecessor marked, itself free)
+    /// withdraws the window once the freeze is in force, named; found the
+    /// same again, the window opens.
+    #[test]
+    fn a_frozen_directory_replaced_while_the_window_is_armed_withdraws_it() {
+        let old = InodeKey { dev: 8, ino: 10 };
+        let new = InodeKey { dev: 8, ino: 11 };
+        let mut host = window_run_host();
+        host.freeze = vec![FreezeMark::Inode(old, common::wire::FROZEN_SUBTREE)];
+        host.freeze_later = Some(vec![FreezeMark::Inode(new, common::wire::FROZEN_SUBTREE)]);
+        let ov = flow_override();
+        let mut maps = FlowMaps::default();
+        let e = ov
+            .arm_tree_noted(
+                Some(&mut maps),
+                &host,
+                &[],
+                NOW,
+                (120, (700, 7_000), &[(700, 7_000)]),
+                serde_json::Value::Null,
+            )
+            .unwrap_err();
+        assert!(
+            e.contains("changed while the window was armed")
+                && e.contains("8:10")
+                && e.contains("8:11"),
+            "{e}"
+        );
+        assert!(
+            !maps.base.ops.iter().any(|o| o == "grant gen 1"),
+            "{:?}",
+            maps.base.ops
+        );
+        assert!(maps.frozen.is_empty() && maps.frozen_cleared >= 1);
+        assert_eq!(host.plan_reads.get(), 2);
+        // the same again: opens
+        assert_eq!(plan_moved(&host.freeze, Ok(host.freeze.clone())), None);
+        assert!(
+            plan_moved(&host.freeze, Err("stat".into()))
+                .unwrap()
+                .contains("not found again")
+        );
     }
 
     /// Lot 2.3b (D5): the frozen marks are written with the members, before
