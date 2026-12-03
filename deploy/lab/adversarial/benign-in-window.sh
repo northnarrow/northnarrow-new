@@ -199,7 +199,9 @@ if [[ -e $R/open ]]; then
     # the re-check of #685 (N1): a namespace of peers made slave, then its
     # copies of the mounts that hold the code unmounted (no propagation
     # reaches PID 1's); /run alone made slave, a mount under it
-    timeout 30 unshare -m --propagation unchanged /bin/sh -c 'mount --make-rslave / && umount -l /run' </dev/null > "$W/u5.log" 2>&1
+    # (-n: util-linux keeps its own table under /run itself — it cannot
+    # update it once /run is gone, and says so with exit 16)
+    timeout 30 unshare -m --propagation unchanged /bin/sh -c 'mount --make-rslave / && umount -n -l /run' </dev/null > "$W/u5.log" 2>&1
     say B17 $? "unshare -m, / rslave: its copy of /run lazily unmounted (the place of a mount that holds the code, no peer group) $(head -c 120 "$W/u5.log")"
     mkdir -p "$R/b18"
     timeout 30 unshare -m --propagation unchanged /bin/sh -c "mount --make-rslave /run && mount -t tmpfs nn-lab-benign $R/b18 && umount $R/b18" </dev/null > "$W/u6.log" 2>&1

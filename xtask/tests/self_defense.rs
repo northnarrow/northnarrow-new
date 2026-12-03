@@ -1728,10 +1728,14 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
     in_order(
         body(&w, "regroup_refused"),
         &[
-            "outsider_in_window().is_none()",
-            "tree_move_regroups(from, to)",
-            "tree_mount_reaches_members(from)",
-            "tree_mount_reaches_members(to)",
+            "if outsider_in_window().is_none() {",
+            "return false;",
+            "if opaque(crate::mount_guard::tree_move_regroups(from, to)) == 0 {",
+            "return false;",
+            // a regroup judged only where it reaches the members
+            "if opaque(crate::mount_guard::tree_mount_reaches_members(from)) == 0",
+            "&& opaque(crate::mount_guard::tree_mount_reaches_members(to)) == 0",
+            "return false;",
             "emit_attempt(FS_OP_FREEZE_MOUNT, key)",
             "true",
         ],
@@ -1803,6 +1807,10 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
             &["return 1;", "regroup_shape("],
         )
         .unwrap();
+        // every read that fails is a regroup (judged: fails closed)
+        let regroups = body(&mg, "tree_move_regroups");
+        assert!(!regroups.contains("return 0;"), "{regroups}");
+        assert_eq!(regroups.matches("return 1;").count(), 3, "{regroups}");
         assert!(body(&mg, "tree_mount_detached").contains(
             "tree_detached(!parent.is_null() && parent == real, guard_of(o, real) != 0)"
         ));
