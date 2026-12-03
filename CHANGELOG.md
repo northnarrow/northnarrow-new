@@ -424,6 +424,28 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     other services no longer takes the units' share (one half at most
     against both default slices, two thirds against one).
 #### Fixed
+- Lot 2.8c: **a pidfd is no longer refused while a window per process
+  tree is open.** On kernels whose pidfds have a file system of their own
+  and type its inodes (upstream 6.9 and later, so Debian 13's 6.12 and
+  Ubuntu 26.04's 7.0, and backports such as AlmaLinux 9's 5.14; measured
+  on 5.14 and 7.0, 6.12 by the kernel's source), every `pidfd_open` — and
+  every reopen or `open_by_handle_at` of a pidfd — by a process outside
+  the window's tree was refused (`EPERM`) and signed High twice (`NN-L-AT-001` `deny=write`
+  and `NN-L-AT-002`), root or not, whatever the target: systemd, container
+  runtimes and language runtimes use pidfds. The window's freeze of the
+  system's code took a pidfs inode (a root-owned regular file with mode
+  0700 inside the kernel; `stat` hides the type) for code, and its
+  anonymous dentry for a disconnected file, which the freeze refuses when
+  it cannot read its place. The freeze now leaves the kernel's internal
+  file systems of kernel objects (pidfs, nsfs, anonymous inodes, sockets,
+  pipes, dma-bufs, aio rings, secret memory) by their super block's
+  magic, which the kernel sets, before it judges an object's class; an
+  outsider's `open_by_handle_at` of such a handle (a pidfd's, a
+  namespace's) is no longer refused either. A write-open of the system's
+  code by an outsider is still refused and signed (a root-owned 0700
+  regular file below `/opt`, in the lab); a ratchet holds that every
+  function of the eBPF crate that classes an object as code asks for its
+  file system first.
 - Lot 2.4e: **a benign upgrade's handover no longer signs a High
   `pin_lock_missing`.** The new agent's unit step makes the pin
   directory's lock while the old agent's BPF-LSM set is still attached,

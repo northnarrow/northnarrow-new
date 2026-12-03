@@ -76,8 +76,8 @@ use northnarrow_common::window_tree::{
     EVICT_FULL, EVICT_MAP, EVICT_TRACED, MEMBER_LIFT, MEMBER_NONE,
 };
 use northnarrow_common::window_tree::{
-    code_name_tail, code_object, freeze_refuses, frozen_verdict, is_handle_open, lease_applies, pseudo_file,
-    BINFMTFS_MAGIC, FREEZE_WALK,
+    code_name_tail, code_object, freeze_refuses, frozen_verdict, is_handle_open, kernel_object_fs, lease_applies,
+    pseudo_file, BINFMTFS_MAGIC, FREEZE_WALK,
 };
 use northnarrow_common::wire::{
     start_ticks, FrozenName, FsGrantV2, InodeKey, TreeMember, DENIAL_WINDOW_EXEC_EVICTED, DENIAL_WINDOW_PID1_LEASE,
@@ -611,11 +611,19 @@ unsafe fn inode_class(inode: *const u8) -> (u16, u32, u64) {
     unsafe {
         let mode = bpf_probe_read_kernel::<u16>(inode.add(off!(INODE_I_MODE_OFFSET)) as *const u16).unwrap_or(0);
         let uid = read_u32(inode.add(off!(INODE_I_UID_OFFSET))).unwrap_or(u32::MAX);
-        let magic = match read_ptr(inode.add(off!(INODE_I_SB_OFFSET))) {
+        (mode, uid, sb_magic(inode))
+    }
+}
+
+/// Lot 2.8c: `inode`'s super block's magic (0 when unreadable: judged).
+#[inline(always)]
+unsafe fn sb_magic(inode: *const u8) -> u64 {
+    // SAFETY: the inode and its super block are read through the helper only.
+    unsafe {
+        match read_ptr(inode.add(off!(INODE_I_SB_OFFSET))) {
             Some(sb) => read_u64(sb.add(off!(SUPER_BLOCK_S_MAGIC_OFFSET))).unwrap_or(0),
             None => 0,
-        };
-        (mode, uid, magic)
+        }
     }
 }
 
@@ -668,6 +676,11 @@ pub extern "C" fn nn_tree_frozen(dentry: u64, operation: u64, subject: u64, forc
             refuse_binfmt(inode0, op);
             return 1;
         }
+        // Lot 2.8c: a kernel object's file system (a pidfd, a namespace, an
+        // anonymous inode …), by its super block: never code, never frozen
+        if kernel_object_fs(magic0) {
+            return 0;
+        }
         if let Some(parent) = read_ptr(d0.add(off!(DENTRY_D_PARENT_OFFSET))) {
             if name_frozen(d0, parent, generation, op) != 0 {
                 return 1;
@@ -718,6 +731,10 @@ pub extern "C" fn nn_tree_frozen_write(dentry: u64) -> u64 {
         if magic0 == BINFMTFS_MAGIC {
             refuse_binfmt(Some(inode0), op);
             return 1;
+        }
+        // Lot 2.8c: as in `nn_tree_frozen` (an eventfd's write, a pidfd's)
+        if kernel_object_fs(magic0) {
+            return 0;
         }
         let code = code_object(mode0, uid0, name_is_code(d0));
         walk_request(generation, code)
@@ -940,6 +957,11 @@ pub extern "C" fn nn_tree_handle_open(inode: u64, write: u64) -> u64 {
             return 0;
         };
         if !is_handle_open(nr) {
+            return 0;
+        }
+        // Lot 2.8c: a handle of a kernel object's file system (a pidfd's, a
+        // namespace's) opens a kernel object, never a file of the system
+        if kernel_object_fs(sb_magic(inode as *const u8)) {
             return 0;
         }
         let key = match crate::inode_protect::read_inode_key(inode as *const c_void) {
