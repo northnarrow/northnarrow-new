@@ -2803,7 +2803,7 @@ mod tests {
         assert!(mmap_lost_refuses(0, u64::MAX), "a wrapped sum");
         assert!(mmap_lost_refuses(3, 5), "an answer past the count");
         assert_ne!(MMAP_LOST_COUNT, MMAP_LOST_ACK);
-        assert!(MMAP_LOST_COUNT < MMAP_LOST_SLOTS && MMAP_LOST_ACK < MMAP_LOST_SLOTS);
+        const { assert!(MMAP_LOST_COUNT < MMAP_LOST_SLOTS && MMAP_LOST_ACK < MMAP_LOST_SLOTS) };
     }
 
     /// The review of #685's adversarial pass (B4): the census counts what

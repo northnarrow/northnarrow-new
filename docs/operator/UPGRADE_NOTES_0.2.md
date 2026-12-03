@@ -987,7 +987,8 @@ an outsider, and a lazy unmount in PID 1's namespace of more than 32
 mounts, are refused and signed as an impairment (`freeze_hold`): run a
 backup's or a chroot helper's `umount -l` after the window. A shared
 writable mapping, by a process outside the tree, whose second check the
-kernel cannot record (no memory for the thread's own record) is refused
-and signed (`shared_map_unfollowed`); outside a window such a mapping is
+kernel cannot record (no memory for the thread's own record) or, before
+Linux 6.2, read back, is refused and signed (`shared_map_unfollowed`);
+outside a window such a mapping is
 never refused: it is counted, and the next grant is refused, naming the
 count — ask again, and the window opens when no other was lost.

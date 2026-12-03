@@ -78,7 +78,9 @@ pub(crate) fn object_loader<'a>() -> aya::EbpfLoader<'a> {
 /// Lot 2.8e (the second re-check of #685, R1): the object's maps of a type
 /// aya 0.16 hands out only as `Map::Unsupported` — BPF task storage
 /// (`BPF_MAP_TYPE_TASK_STORAGE`), read and written by the programs alone:
-/// no user-space code takes one from the object.
+/// no user-space code takes one from the object. Held by the tests: the
+/// embedded object's every other map is a type aya 0.16 loads.
+#[cfg(test)]
 pub(crate) const TASK_STORAGE_MAPS: &[&str] = &["TREE_MMAP_INTENT"];
 
 /// `"1"` iff `build.rs` embedded a real, staleness-verified object.

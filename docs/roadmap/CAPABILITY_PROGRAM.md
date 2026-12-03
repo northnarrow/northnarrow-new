@@ -16799,3 +16799,44 @@ no level changed.
       AlmaLinux 9's record one more refusal, outside this lot: PID 1's
       write of a cgroup limit during B03's `dnf` transaction, refused
       by the cgroup guard and signed High — reported for a later lot.
+    - The second re-check of #685 (2026-12-03). The re-check's table of
+      mapping intents (65,536 threads, an entry held until the thread
+      exits) could be filled by any user's idle threads, each after one
+      failed shared writable mapping call, and the full table then refused
+      every shared writable mapping on the host. The intent is now the
+      thread's own BPF task storage (no capacity to fill, freed with the
+      thread, charged to the agent's memory cgroup). A record the kernel
+      cannot make or read back is refused, signed (`shared_map_unfollowed`),
+      only for an outsider in a window; outside one it is counted in a
+      pinned per-CPU counter (`TREE_MMAP_LOST`), and the next grant is
+      refused, naming the count, once (the agent answers it; a count it
+      cannot read refuses). Declared: a call under way from before that
+      refused grant until after the next grant's census; the padding
+      variant of the deep walk with both its bounds (32 mounts, 8 levels)
+      and its consequence. The mounts the frozen code lies on are pinned
+      by a test of the filter (`Subtree | SelfOnly`). Forty-seven mutants
+      of the round's code, each caught by a named test (the eBPF ones by
+      the ratchets).
+      Lab of the second re-check, as measured (2026-12-03, our own guests,
+      this head's agent code in every round): 152 programs
+      load on 5.15, 6.8, 7.0 and 5.14 el9, none failing, the task-storage
+      map with them. C128 (new: 70,000 idle threads of uid 65534, each
+      after one shared writable mapping call the kernel fails after the
+      first check): no mapping refused on any guest (70,000 calls EINVAL,
+      none EPERM); outside a window a shared writable mapping of a file
+      opened for writing is allowed; a window opens during the flood (no
+      record lost, so none counted) and after it; the agent restarted
+      during the flood attaches every deny hook (26 of 26 on 5.15, 28 on
+      6.8 and 5.14 el9, 29 on 7.0), keeps its pins and passes its
+      self-test. The agent's memory cgroup grows by 20 to 27 MiB with the
+      flood. The benign harness's cases all succeed (23 of 23 on each
+      Ubuntu, nothing refused; 21 of 21 on AlmaLinux 9, B15 N/A), and the
+      C114 group and C120–C127
+      give every case as the re-check's round (C126h, C126i refused,
+      `freeze_mount`, on the three Ubuntu kernels). Every signed refusal
+      in the four records is a case's own or a known kind; the harness's
+      own `ps -eLf` (procps 4, on 24.04 and 26.04) is refused its reads of
+      the agent's memory views, as needrestart's are. AlmaLinux 9's record
+      again holds the cgroup guard's refusal of PID 1 during B03's `dnf`
+      transaction (the re-check's R3, outside this lot), so the harness's
+      verdict there is FAILED, as in the re-check's round.

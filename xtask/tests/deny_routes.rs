@@ -686,9 +686,9 @@ const SITES: &[(&str, &str, usize, Route)] = &[
     (
         "window_tree.rs",
         "tree_mmap_addr",
-        1,
+        2,
         Enforced(
-            "while a tree window is open, an outsider's shared writable mapping of the system's code judged again where do_mmap links it, under the mm's lock: one that passed mmap_file before the window and waited for the lock (the review of #685's adversarial pass, B1)",
+            "while a tree window is open, an outsider's shared writable mapping of the system's code judged again where do_mmap links it, under the mm's lock: one that passed mmap_file before the window and waited for the lock (the review of #685's adversarial pass, B1); and an outsider's mapping call whose intent cannot be read back there (before 6.2, the kernel's lock of task storage held on the CPU: the second re-check of #685, R1)",
         ),
     ),
     (
