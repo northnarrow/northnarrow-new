@@ -59,6 +59,26 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   io_uring probe gains the modes. The lab VM workflow runs the suite on
   Sunday's nightly on one guest, keyed on that night's own cron entry
   (informational, its non-OK rows in the job summary).
+- Lot 2.8d: lab cases for the freeze of the system's code during a window
+  per process tree, reached by another route than the frozen path
+  (`deploy/lab/adversarial/anti-tamper.sh`, C120–C127), each the defence
+  that must hold and its check: the outcome, the helper's own signed
+  records, the end state. C120: an `O_PATH` descriptor of frozen code
+  reopened for writing through `/proc/self/fd`, by its path and through
+  its file handle, and given a new name (`linkat` with `AT_EMPTY_PATH`);
+  C121: an overlay whose upper or lower layer is a frozen directory; C122:
+  hard links made before the window, and one inside it; C123: a descriptor
+  and a `MAP_SHARED` writable mapping taken before the window; C124: a bind
+  over a frozen file, and over one a bind covered before the window; C125:
+  a cgroup2 directory opened by its handle from outside the tree (as
+  systemd does); C126: a hook planted in `/etc/apt/apt.conf.d` (the
+  pre-grant check refuses the window), then hidden by a clean copy bound
+  over the directory before the window; C127: `file_setattr(2)` (6.17+)
+  against the flag guard. A known gap must be the action's own outcome: a
+  case whose window closed before it ended, whose helper stopped before
+  the action or failed on its own is a deviation, never OK nor a known
+  gap. The variants let through stay in the suite as known gaps (lot note
+  2.8d in `CAPABILITY_PROGRAM.md`).
 - Lot 2.8a: the benign-workload and fault-injection harness for the lab
   guests (`deploy/lab/benign/`, driven from the host by `host-run.sh`).
   Workloads: an apt/dnf package storm, `daemon-reload`/`daemon-reexec`
