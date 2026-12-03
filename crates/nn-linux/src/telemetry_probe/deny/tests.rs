@@ -202,6 +202,7 @@ fn each_hooks_refusal_is_matched_to_its_hook_once() {
         ("inode_removexattr", file::REMOVEXATTR),
         ("inode_set_acl", file::SET_ACL),
         ("inode_remove_acl", file::REMOVE_ACL),
+        ("inode_file_setattr", file::FILEATTR),
     ] {
         let k = at(h);
         let (dev, ino) = file_key(f);
@@ -642,6 +643,23 @@ fn with_no_hook_every_attempt_goes_through() {
             "{h}: {text}"
         );
     }
+    // Lot 2.8f: `file_setattr(2)` of its own file goes through where the
+    // kernel has the call (6.17+), is skipped where it has not
+    let w = r.get("deny.inode_file_setattr").unwrap_or_default();
+    assert!(
+        w == "done" || w.starts_with("skipped: file_getattr"),
+        "inode_file_setattr: {text}"
+    );
+    // Lot 2.8f: every attempted hook has a step of its own — a hook with no
+    // step would be answered "no attempt for" every round, never proved
+    for slot in attempts() {
+        let h = HOOKS[slot].hook;
+        let w = r.get(&format!("deny.{h}"));
+        assert!(
+            w.is_some_and(|w| !w.starts_with("skipped: no attempt for")),
+            "{h}: {text}"
+        );
+    }
     // no target: the task steps skipped
     let none = run_steps(
         &nonce,
@@ -662,4 +680,58 @@ fn the_target_is_protected_never_exempt() {
     assert_eq!(TARGET_ROLE, antitamper_bpf::pid_role::WORKER);
     assert!(common::wire::pid_role::is_protected(TARGET_ROLE));
     assert!(!common::wire::pid_role::is_exempt(TARGET_ROLE));
+}
+
+/// Lot 2.8f: the `file_setattr(2)` step's numbers and structure are the
+/// kernel's (6.17: `file_getattr` 468, `file_setattr` 469;
+/// `FILE_ATTR_SIZE_VER0` 24 bytes), its target is a protected file of its
+/// own (not the ioctl's: each refusal names its hook's target), and it is
+/// attempted only where its program is loaded.
+#[test]
+fn the_file_setattr_step_is_the_kernel_s_call_on_its_own_file() {
+    assert_eq!((SYS_FILE_GETATTR, SYS_FILE_SETATTR), (468, 469));
+    assert_eq!(std::mem::size_of::<FileAttr>(), 24);
+    let h = &HOOKS[slot_of("inode_file_setattr").unwrap()];
+    assert_eq!(h.programs, ["protected_file_setattr_deny"]);
+    match h.check {
+        Check::Attempt {
+            op,
+            expect,
+            errno,
+            needs,
+            ..
+        } => {
+            assert_eq!(op, Op::Ioctl, "the chattr deny's record");
+            assert_eq!(expect, Expect::File(file::FILEATTR));
+            assert_eq!(errno, libc::EPERM);
+            assert_eq!(needs, Needs::Loaded);
+        }
+        Check::AttachOnly { .. } => panic!("file_setattr(2) has a safe attempt"),
+    }
+    assert!(file::PROTECTED.contains(&file::FILEATTR));
+    let ioctl = &HOOKS[slot_of("file_ioctl").unwrap()];
+    assert!(
+        matches!(ioctl.check, Check::Attempt { expect: Expect::File(f), .. } if f != file::FILEATTR)
+    );
+}
+
+/// Lot 2.8f: the step itself, on a file of the test's own (no protection,
+/// no agent): its attributes set to theirs go through ("done") where the
+/// kernel has the call (6.17+), and say why they were not tried where it
+/// has not (`ENOSYS`) or the file is missing — never a "refused" the
+/// round would read as the hook's.
+#[test]
+fn the_file_setattr_step_sets_a_file_s_own_attributes() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join("fileattr");
+    std::fs::write(&p, b"x").unwrap();
+    let r = fileattr_step(&p, libc::EPERM);
+    assert!(
+        r == "done" || r.starts_with("skipped: file_getattr"),
+        "an unprotected file's own attributes: {r}"
+    );
+    let gone = fileattr_step(&t.path().join("absent"), libc::EPERM);
+    assert!(gone.starts_with("skipped: file_getattr"), "{gone}");
+    // its attributes unchanged
+    assert_eq!(std::fs::read(&p).unwrap(), b"x");
 }

@@ -568,7 +568,9 @@ pub(crate) const LSM_PROGRAMS: &[(&str, &str)] = &[
 /// Lab PR 174: since 6.8 (and the stable releases 6.7.3, 6.6.15, 6.1.76,
 /// 5.15.149, 5.10.210) a 32-bit process's `ioctl` goes through
 /// `file_ioctl_compat` instead of `file_ioctl`, which covers it on older
-/// kernels. Attached where the kernel's BTF has the hook
+/// kernels. Lot 2.8f: since 6.17 `file_setattr(2)` changes an inode's
+/// flags with no ioctl, through `inode_file_setattr` (the chattr ioctls
+/// reach it too, after `file_ioctl`). Attached where the kernel's BTF has the hook
 /// (`bpf_lsm_<hook>`); where it has not, the program is skipped and not
 /// counted as a missing deny hook. A hook the kernel has but that fails to
 /// load or attach is a deny failure like any other.
@@ -576,6 +578,7 @@ pub(crate) const OPTIONAL_LSM_PROGRAMS: &[(&str, &str)] = &[
     ("protected_set_acl_deny", "inode_set_acl"),
     ("protected_remove_acl_deny", "inode_remove_acl"),
     ("protected_ioctl_compat_deny", "file_ioctl_compat"),
+    ("protected_file_setattr_deny", "inode_file_setattr"),
 ];
 
 /// BUG-034 module-load hooks — `MODULE_LOAD_EVENTS` producers. Lot 285:
@@ -4522,9 +4525,15 @@ mod tests {
             assert!(hooks.contains(&h), "no deny program on {h}");
         }
         let optional: Vec<&str> = OPTIONAL_LSM_PROGRAMS.iter().map(|(_, h)| *h).collect();
+        // lot 2.8f: + `inode_file_setattr` (file_setattr(2), 6.17+)
         assert_eq!(
             optional,
-            ["inode_set_acl", "inode_remove_acl", "file_ioctl_compat"]
+            [
+                "inode_set_acl",
+                "inode_remove_acl",
+                "file_ioctl_compat",
+                "inode_file_setattr"
+            ]
         );
         let mut programs = std::collections::HashSet::new();
         let mut seen = std::collections::HashSet::new();

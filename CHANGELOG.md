@@ -404,6 +404,42 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     other services no longer takes the units' share (one half at most
     against both default slices, two thirds against one).
 #### Fixed
+- Lot 2.8f: **`file_setattr(2)` no longer passes the guard of the agent's
+  file flags** (kernel 6.17 and later). The deny that refuses a change of
+  the immutable or append-only flag of the agent's files judged the
+  `ioctl` route only (`chattr`, `FS_IOC_SETFLAGS`, `FS_IOC_FSSETXATTR`);
+  `file_setattr(2)`, new in 6.17, changes the same flags by a path, with no
+  open file and no `ioctl`: a root process cleared the immutable flag of
+  the agent's state directory and made its audit log append-only, outside
+  any window, and nothing was signed (measured on Ubuntu 26.04's 7.0 by
+  lot 2.8d). A deny program on the kernel's `inode_file_setattr` hook,
+  which `vfs_fileattr_set` calls for the system call and for the two
+  ioctls alike (`protected_file_setattr_deny`), now refuses it with the
+  ioctl deny's decision (the trusted-installer window, the agent's
+  family, the key files, an upgrade's staged successor) and record
+  (`op=ioctl`); an ioctl is still refused at `file_ioctl` first, one record
+  per attempt. It is an optional deny hook: attached and counted among the
+  expected deny hooks where the kernel's BTF has
+  `bpf_lsm_inode_file_setattr` (29 on Ubuntu 26.04's 7.0), skipped where it
+  has not (before 6.17, where there is no such system call); its dentry
+  argument is checked at boot (41 checked positions), its fail-open count
+  has a slot of its own, and the deny self-test proves it every round
+  (`file_setattr(2)` of a protected file of its own, with the attributes
+  it has). `file_getattr(2)` needs nothing: reading the flags is not
+  refused through the ioctl either.
+- Lot 2.8f: **a cgroup's file handle is no longer refused while a window
+  per process tree is open.** While a window was open, every
+  `open_by_handle_at` by a process outside its tree was refused and signed
+  High (`NN-L-AT-001` `deny=read` and `NN-L-AT-002`), a cgroup's directory
+  included — a cgroup's id is its handle, and systemd
+  (`cg_cgroupid_open`), container runtimes and tools that resolve a cgroup
+  id open them. The handle rule now lets through a handle of a cgroup
+  hierarchy (cgroup2 or v1, by the super block's magic, which the kernel
+  sets), as lot 2.8c let through the kernel-object file systems'; nothing
+  frozen lives there. The freeze's own judges are unchanged (they still
+  judge a cgroup2 object by its marks), the cgroup files of the agent's
+  units and of the window's members keep their refusals, and a handle of
+  any other file system opened by an outsider is still refused and signed.
 - Lot 2.8c: **a pidfd is no longer refused while a window per process
   tree is open.** On kernels whose pidfds have a file system of their own
   and type its inodes (upstream 6.9 and later, so Debian 13's 6.12 and

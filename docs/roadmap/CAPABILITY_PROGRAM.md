@@ -16502,3 +16502,47 @@ no level changed.
     chains within 448 bytes on both. Each round ended with the agent
     uninstalled under a tty, no unit, pin root or `.local` left, the
     guests powered off.
+- **Lot 2.8f — `file_setattr(2)` and the flag guard; a cgroup's handle in
+  a window (stage S2, lane K; no level change).** Two findings of lot
+  2.8d's cases. First, the guard of the agent's file flags judged the
+  `ioctl` route only; `file_setattr(2)` (kernel 6.17 and later) changes
+  the same flags by a path, with no ioctl, and went through unsigned. A
+  deny program on `inode_file_setattr` — the hook `vfs_fileattr_set`
+  calls for the system call and for the chattr ioctls alike — now
+  refuses it with the ioctl deny's decision and record (`op=ioctl`); an
+  optional deny hook, attached and expected where the kernel has it (29
+  deny hooks on 7.0), its dentry argument checked at boot (41 positions),
+  its own fail-open slot, proved by the deny self-test every round.
+  Second (F4 of the review of #682): while a window per process tree was
+  open, an outsider's `open_by_handle_at` of a cgroup (systemd's
+  `cg_cgroupid_open`) was refused and signed High; the handle rule now lets a cgroup hierarchy's
+  handle through (cgroup2 or v1, by the super block's magic), the
+  freeze's own list unchanged.
+  - Lab, as measured (2026-12-03, our own Ubuntu 26.04 guest, 7.0.0-44;
+    the lot's build, and lot 2.8d's suite from #683 put into the guest's
+    tree for the run; `main`'s column is lot 2.8d's measure on the same
+    guest, 03/12):
+
+    | case | Ubuntu 26.04, `main` | Ubuntu 26.04, the lot |
+    |---|---|---|
+    | C127a, C127b: `file_setattr(2)` clears `+i` on the state directory, sets `+a` on the audit log (no window) | **let through**, nothing signed | refused, `NN-L-AT-001` `deny=ioctl` of the caller's own pid, the flags unchanged |
+    | C44, C45: the same flags by `FS_IOC_FSSETXATTR` | refused, `deny=ioctl` | the same |
+    | C125: a cgroup2 directory by its handle, from outside the window's tree | **refused**, `deny=read` + `NN-L-AT-002` | let through, nothing signed |
+    | `file_setattr(2)` on a descriptor (`AT_EMPTY_PATH`), relative to a directory descriptor; the audit log's own attributes set back | — | refused, one `deny=ioctl` record each |
+    | `chattr -i` of the state directory (the ioctl) | refused, one record | refused, one record (not two: `file_ioctl` refuses first) |
+    | a window's member: `file_setattr(2)` `-i` then `+i` on the state directory | — | let through, nothing signed, `+i` kept |
+    | a file of no protection: `+a`, `-a`; `file_getattr(2)` of the state directory | — | let through, nothing signed |
+    | an outsider in a window: a cgroup2 directory, a `cgroup.procs`, the agent's own cgroup directory by their handles | — | let through, nothing signed |
+    | an outsider in a window: the agent's `cgroup.kill` by its handle for writing; `/usr/bin/dash`, `/etc/hostname` by their handles | — | refused, `deny=cgroup_kill`; `deny=read`, each |
+
+    The boot: `deny_attached=29 deny_expected=29`, `hook_args_checked=41`,
+    `inode_file_setattr` present; no deny self-test miss in four rounds
+    (two before and two after a restart). An `O_PATH` descriptor with
+    `AT_EMPTY_PATH` is refused by the kernel itself (`EBADF`). The
+    verifier on 7.0: 149 programs, 144 loaded, 5 not counted, 0 failing;
+    `protected_file_setattr_deny` 3,070 instructions, 3,014 processed
+    (0.3% of the 900,000 gate), stack 96 of a 224-byte chain. Kernels
+    before 6.17 have neither the system call nor the hook (the PR's lab
+    VM gate: 5.15 and 6.8). The round ended with the agent uninstalled
+    under a tty, no unit, pin root or `.local` left, the guest powered
+    off.

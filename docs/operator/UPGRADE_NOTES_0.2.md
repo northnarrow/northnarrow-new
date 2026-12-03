@@ -899,3 +899,27 @@ the value holds.
   what it wrote; the step's own line is in `journalctl -u
   northnarrow-pin-lock`. *For you:* nothing to do; the finding is still
   High and signed while the lock is missing.
+
+## 22. `file_setattr(2)` refused on the agent's files; a cgroup's handle let through in a window (lot 2.8f)
+
+- **On a kernel from 6.17, `file_setattr(2)` of the agent's files is
+  refused**, as `chattr` of them is: the immutable or append-only flag
+  (or any other attribute of `struct file_attr`) of a file or directory
+  the agent protects, changed by a process outside its family and outside
+  a trusted-installer window, gets `EPERM` and a signed
+  `ANTI-TAMPER DENIAL … op=ioctl` (`NN-L-AT-001`). A member of a window
+  changes them as before. The boot line counts one more deny hook there
+  (`deny_attached=29 deny_expected=29` on Ubuntu 26.04's 7.0); kernels
+  before 6.17 have neither the system call nor the hook, and their counts
+  do not change. *For you:* nothing to do; a deny-hook shortfall naming
+  `inode_file_setattr` on a 6.17+ kernel is a failed attach, which
+  refuses the start like any other (`NN_ANTI_TAMPER_ALLOW_DEGRADED=1` to
+  run degraded).
+- **While a window per process tree is open, an `open_by_handle_at` of a
+  cgroup (cgroup2 or a v1 hierarchy) by a process outside the tree is no
+  longer refused** (it was, signed High `deny=read`: systemd opens some
+  cgroups by their ids). A handle of any other file system opened by an
+  outsider is still refused and signed, and the cgroup files of the
+  agent's units and of the window's members keep their refusals. *For
+  you:* nothing to do; fewer `NN-L-AT-001` / `NN-L-AT-002` records during
+  an upgrade on a busy systemd host.

@@ -16,6 +16,7 @@
 //! | `inode_setattr`| `chmod` / `chown` / `truncate` on a protected inode |
 //! | `file_ioctl`   | `chattr -i` / `chattr +i` via `FS_IOC_SETFLAGS` / `FS_IOC_FSSETXATTR` |
 //! | `file_ioctl_compat` (6.8+, 6.7.3, 6.6.15, 6.1.76, 5.15.149, 5.10.210) | the same ioctls from a 32-bit process |
+//! | `inode_file_setattr` (6.17+) | the same flags through `file_setattr(2)`, with no ioctl (lot 2.8f) |
 //! | `file_open`    | a write-open of a WRITE-protected inode, any open of a READ-protected one |
 //! | `inode_create`, `inode_mkdir`, `inode_mknod`, `inode_symlink`, `inode_link` | a new entry in a NOCREATE directory |
 //! | `inode_setxattr`, `inode_removexattr` (`inode_set_acl`, `inode_remove_acl` on 6.2+) | an extended attribute or ACL changed on a protected inode |
@@ -1397,6 +1398,35 @@ unsafe fn try_file_ioctl(ctx: &LsmContext, hook: u32) -> i32 {
             }
         };
         if deny_if_protected(FS_OP_IOCTL, inode, hook) {
+            return -EPERM;
+        }
+        0
+    }
+}
+
+/// Lot 2.8f: the inode flags changed through `file_setattr(2)` (6.17+).
+/// The syscall reaches `vfs_fileattr_set` by a path, with no open file
+/// and no `ioctl`, so the chattr deny of [`file_ioctl`] never saw it: the
+/// immutable flag of the agent's state directory cleared, `audit.log`
+/// made append-only, and no record. `vfs_fileattr_set` calls
+/// `security_inode_file_setattr(dentry, fa)` for the syscall and for the
+/// two chattr ioctls alike; it is judged here as [`file_ioctl`] judges
+/// them: the same decision ([`deny_if_protected`]: the trusted-installer
+/// window, the agent's family, the key files, an upgrade's staged
+/// successor) and the same record (`op=ioctl`). An ioctl is refused at
+/// `file_ioctl` first, before `vfs_fileattr_set`: one record per attempt.
+/// Attached only where the kernel's BTF has `bpf_lsm_inode_file_setattr`
+/// (an optional deny hook). `inode_file_getattr` needs nothing: reading
+/// the flags is not refused through the ioctl either (`FS_IOC_GETFLAGS`).
+#[lsm(hook = "inode_file_setattr")]
+pub fn protected_file_setattr_deny(ctx: LsmContext) -> i32 {
+    // SAFETY: the context is the hook's; the dentry is read through the helper only.
+    unsafe {
+        // Kernel signature: `(dentry, fa)` (the dentry's position checked at boot)
+        let Some(inode) = inode_from_dentry(ctx.arg(0), hook::INODE_FILE_SETATTR) else {
+            return 0;
+        };
+        if deny_if_protected(FS_OP_IOCTL, inode, hook::INODE_FILE_SETATTR) {
             return -EPERM;
         }
         0

@@ -439,13 +439,26 @@ struct RoundId {
 }
 
 /// One open round: what has been seen, and taken.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct Round {
     id: RoundId,
     seen: [bool; SENSORS],
     /// Lot 302: each deny hook's refusal arrived.
     deny_seen: [bool; deny::HOOK_COUNT],
     taken: [u8; SLOTS],
+}
+
+/// Lot 2.8f: by hand — the deny hooks are more than 32, past the arrays
+/// the standard library gives a `Default`.
+impl Default for Round {
+    fn default() -> Self {
+        Round {
+            id: RoundId::default(),
+            seen: [false; SENSORS],
+            deny_seen: [false; deny::HOOK_COUNT],
+            taken: [0; SLOTS],
+        }
+    }
 }
 
 /// What a taken event is: its slot and the sensor it speaks for (none for
@@ -962,7 +975,9 @@ impl TelemetryProbe {
         let round = st.round.take();
         #[allow(unused_mut)]
         let mut seen = round.as_ref().map(|r| r.seen).unwrap_or_default();
-        let deny_seen = round.as_ref().map(|r| r.deny_seen).unwrap_or_default();
+        let deny_seen = round
+            .as_ref()
+            .map_or([false; deny::HOOK_COUNT], |r| r.deny_seen);
         #[cfg(feature = "debug-trigger")]
         debug_blind(&mut seen);
         let outs = outcomes(&seen, report, window, checks, &|s| self.source_runs(s));

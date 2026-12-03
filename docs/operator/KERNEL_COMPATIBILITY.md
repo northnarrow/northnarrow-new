@@ -274,6 +274,7 @@ Hook prototypes per kernel, for the arguments the programs read
 | `inode_removexattr` | `(dentry, name)` | `(userns or idmap, dentry, name)` | `(idmap, dentry, name)` |
 | `inode_set_acl`, `inode_remove_acl` | — | from 6.2: `(idmap, dentry, acl_name, …)` | same |
 | `file_ioctl_compat` | — (5.10.210 and later: as below) | 6.8, and 5.15.149, 6.1.76 and later: `(file, cmd, arg)`, as `file_ioctl` | same |
+| `inode_file_setattr` | — | — | from 6.17 (the WSL2 6.18 host, Ubuntu 26.04's 7.0): `(dentry, fa)` |
 | the other inode, file, task, module and BPF hooks | as on 5.15 for the arguments read | unchanged | unchanged (`bpf` gains a fourth argument, not read) |
 
 What the agent does with a prototype:
@@ -292,8 +293,10 @@ What the agent does with a prototype:
   added `file_ioctl_compat`'s): checked against the running kernel's
   prototypes. A moved one refuses the start (exit 78), like a missing
   field; a hook the kernel does not have (`inode_set_acl` before 6.2,
-  `file_ioctl_compat` before 6.8 and its stable backports) is not
-  checked, its program does not attach.
+  `file_ioctl_compat` before 6.8 and its stable backports,
+  `inode_file_setattr` before 6.17) is not checked, its program does not
+  attach. Lot 2.8f added `inode_file_setattr`'s dentry: 41 checked
+  positions in all, each where its hook is.
 
 `--btf-check` reads the prototypes too: its summary counts the hook
 arguments checked, a resolved position that differs from the build kernel
@@ -363,6 +366,39 @@ or absent in the BTF given to it (`optional file_ioctl_compat … present`
 on the WSL2 6.18 host, `absent` on the BTFHub Ubuntu 20.04 5.8 kernel), and
 its summary counts the hook's `struct file *` argument among the hook
 arguments checked where the kernel has it (29 on the 6.18 host).
+
+## Inode flags by `file_setattr(2)`: `inode_file_setattr` (lot 2.8f)
+
+Kernel 6.17 added `file_getattr(2)` and `file_setattr(2)`: an inode's
+flags (immutable, append-only and the other `fsxattr` fields) read and
+changed by a path (a directory descriptor and a name, `AT_EMPTY_PATH` on
+a descriptor), with no open file and no `ioctl`. The same release moved
+the flags' change into `vfs_fileattr_set` for every route and gave it an
+LSM hook, `security_inode_file_setattr(dentry, fa)`, called after the
+change is validated and before the file system applies it — for the new
+system call and for the two chattr ioctls (`FS_IOC_SETFLAGS`,
+`FS_IOC_FSSETXATTR`) alike. A BPF LSM program on `file_ioctl` does not
+see the system call: until lot 2.8f a root process changed the flags of
+the agent's files through it, unrefused and unsigned (Ubuntu 26.04's 7.0,
+measured by lot 2.8d).
+
+`protected_file_setattr_deny` (`agent-ebpf/src/inode_protect.rs`) judges
+that hook with the `file_ioctl` deny's decision and record: the inode
+behind the dentry, the same `PROTECTED_INODES` lookup, the same
+agent-family and trusted-installer-window exemptions, the same
+`ANTI-TAMPER DENIAL op=ioctl` record. An ioctl is refused at `file_ioctl`
+first, before `vfs_fileattr_set`: one record per attempt. Its fail-open
+count is a slot of its own (`inode_file_setattr`), and the deny self-test
+proves it every round with a `file_setattr(2)` of a protected file of its
+own (the attributes it has). `security_inode_file_getattr` needs nothing:
+the flags are read through `FS_IOC_GETFLAGS` unjudged too.
+
+It is an **optional deny hook**: attached where the running kernel's BTF
+has `bpf_lsm_inode_file_setattr` (6.17 and later; a kernel before it has
+no such system call, and the ioctls go through `file_ioctl`), and then
+counted among the expected deny hooks, so a kernel that has it but does
+not attach it is a deny-hook shortfall. `--btf-check` prints its
+`optional inode_file_setattr … present` or `absent` line.
 
 ## Debian-family kernels and `perf_event_paranoid`
 

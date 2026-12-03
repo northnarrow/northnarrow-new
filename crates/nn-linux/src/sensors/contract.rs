@@ -105,8 +105,8 @@ const DENY_HOOK_LIST: &str = "LSM task_kill, ptrace_access_check, inode_unlink, 
      inode_symlink, inode_link, inode_setxattr, inode_removexattr, bpf_map, file_permission (lot \
      273b: the write deny), task_setrlimit, task_setscheduler, task_setnice, task_setioprio (lot \
      273c: another process's limits and priorities of a protected one), file_send_sigiotask (lot \
-     293: a signal through a file's owner, F_SETOWN and O_ASYNC); inode_set_acl, inode_remove_acl, file_ioctl_compat where the kernel \
-     has them; bpf (the agent's links); kernel_read_file and kernel_load_data (kexec); the cgroup \
+     293: a signal through a file's owner, F_SETOWN and O_ASYNC); inode_set_acl, inode_remove_acl, file_ioctl_compat, inode_file_setattr (lot \
+     2.8f: file_setattr(2)) where the kernel has them; bpf (the agent's links); kernel_read_file and kernel_load_data (kexec); the cgroup \
      move guard, inode_permission, fexit cgroup_procs_write_start and fexit \
      cgroup_file_write, where the kernel has the functions in the shape it reads";
 
