@@ -650,6 +650,15 @@ fn with_no_hook_every_attempt_goes_through() {
         w == "done" || w.starts_with("skipped: file_getattr"),
         "inode_file_setattr: {text}"
     );
+    // the review of #684 (F1): the ioctl step's argument is one the kernel
+    // cannot read — with no `file_ioctl` to refuse it first, the kernel's
+    // EFAULT (a missed step), never "done" nor a refusal
+    // `inode_file_setattr` (6.17+) could give in its place
+    assert_eq!(
+        r.get("deny.file_ioctl"),
+        Some(efault().as_str()),
+        "file_ioctl: {text}"
+    );
     // Lot 2.8f: every attempted hook has a step of its own — a hook with no
     // step would be answered "no attempt for" every round, never proved
     for slot in attempts() {
@@ -713,6 +722,90 @@ fn the_file_setattr_step_is_the_kernel_s_call_on_its_own_file() {
     assert!(
         matches!(ioctl.check, Check::Attempt { expect: Expect::File(f), .. } if f != file::FILEATTR)
     );
+}
+
+/// The word of a step the kernel answered EFAULT (the argument unread).
+fn efault() -> String {
+    word(
+        Err(std::io::Error::from_raw_os_error(libc::EFAULT)),
+        libc::EPERM,
+    )
+}
+
+/// The review of #684 (F1): from 6.17 `inode_file_setattr` refuses the
+/// chattr ioctls too, with the `file_ioctl` step's very record
+/// (`op=ioctl`, the same file, the same EPERM). The step passes an
+/// argument the kernel cannot read: `file_ioctl` refuses it before any
+/// read, and without that program the kernel's own read of the flags fails
+/// (EFAULT) before `vfs_fileattr_set` — the step missed, never answered by
+/// the other hook. On a file of the test's own (no hook): the EFAULT word,
+/// which the round reads as a miss, and the file as it was.
+#[test]
+fn the_ioctl_step_s_argument_is_one_the_kernel_cannot_read() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join(file::ATTR);
+    std::fs::write(&p, b"x").unwrap();
+    let w = ioctl_step(&p, libc::EPERM);
+    assert_eq!(w, efault());
+    assert!(w.starts_with("other: "), "{w}");
+    assert_eq!(std::fs::read(&p).unwrap(), b"x");
+}
+
+/// The review of #684 (F3): the two steps whose refusals carry the same
+/// record (`op=ioctl`) act each on its own file, through `attempt_one`:
+/// the ioctl's on `file::ATTR`, the `file_setattr(2)` step's on
+/// `file::FILEATTR`. A step on the other's file would be refused with
+/// the other's record: its own slot read "refused, but its refusal did not
+/// reach the pipeline", a signed degradation every round. Each is run in a
+/// directory that holds its own file only, then the other's only. The
+/// `file_setattr(2)` half needs the call (6.17+): before it the kernel
+/// answers `ENOSYS` before any lookup, and there is nothing to tell apart.
+#[test]
+fn each_chattr_step_acts_on_its_own_file() {
+    let only = |f: &str| {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join(f), b"x").unwrap();
+        t
+    };
+    let plan = |d: &tempfile::TempDir| Plan {
+        target: 0,
+        dir: d.path().to_path_buf(),
+        hooks: Vec::new(),
+        write_fd: false,
+        move_procs: None,
+        bpffs: None,
+    };
+    let nonce = crate::telemetry_probe::make_nonce().unwrap();
+    let (attr, fileattr) = (only(file::ATTR), only(file::FILEATTR));
+    let gone = std::io::Error::from_raw_os_error(libc::ENOENT);
+    // the ioctl's step: on its file, the kernel's EFAULT; on the other's,
+    // no file to open
+    assert_eq!(
+        attempt_one("file_ioctl", libc::EPERM, &nonce, &plan(&attr)),
+        efault()
+    );
+    assert_eq!(
+        attempt_one("file_ioctl", libc::EPERM, &nonce, &plan(&fileattr)),
+        format!("skipped: {gone}")
+    );
+    // the file_setattr(2) step
+    let own = attempt_one("inode_file_setattr", libc::EPERM, &nonce, &plan(&fileattr));
+    let other = attempt_one("inode_file_setattr", libc::EPERM, &nonce, &plan(&attr));
+    let enosys = format!(
+        "skipped: file_getattr: {}",
+        std::io::Error::from_raw_os_error(libc::ENOSYS)
+    );
+    if own == enosys {
+        assert_eq!(other, enosys, "a kernel without file_setattr(2)");
+    } else {
+        assert_eq!(own, "done", "its own file");
+        assert_eq!(
+            other,
+            format!("skipped: file_getattr: {gone}"),
+            "the ioctl's file"
+        );
+    }
+    assert_eq!(std::fs::read(attr.path().join(file::ATTR)).unwrap(), b"x");
 }
 
 /// Lot 2.8f: the step itself, on a file of the test's own (no protection,

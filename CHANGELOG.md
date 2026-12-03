@@ -454,8 +454,14 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   argument is checked at boot (41 checked positions), its fail-open count
   has a slot of its own, and the deny self-test proves it every round
   (`file_setattr(2)` of a protected file of its own, with the attributes
-  it has). `file_getattr(2)` needs nothing: reading the flags is not
-  refused through the ioctl either.
+  it has). The self-test's `file_ioctl` step now passes an argument the
+  kernel cannot read: the new hook refuses the chattr ioctls too, with the
+  same record, and would have answered for a `file_ioctl` that stopped;
+  without that program the kernel now answers `EFAULT` first, a missed
+  step, signed. `file_getattr(2)` needs nothing: reading the flags is not
+  refused through the ioctl either. The lab cases C127a/C127b (and C125,
+  below) now hold: their known-gap markers are 0, and the two
+  KNOWN_LIMITATIONS entries lot 2.8d added are amended.
 - Lot 2.8f: **a cgroup's file handle is no longer refused while a window
   per process tree is open.** While a window was open, every
   `open_by_handle_at` by a process outside its tree was refused and signed
@@ -467,8 +473,9 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   sets), as lot 2.8c let through the kernel-object file systems'; nothing
   frozen lives there. The freeze's own judges are unchanged (they still
   judge a cgroup2 object by its marks), the cgroup files of the agent's
-  units and of the window's members keep their refusals, and a handle of
-  any other file system opened by an outsider is still refused and signed.
+  units and the window's members' `cgroup.kill` and `cgroup.freeze` keep
+  their refusals, and a handle of any other file system opened by an
+  outsider is still refused and signed.
 - Lot 2.8c: **a pidfd is no longer refused while a window per process
   tree is open.** On kernels whose pidfds have a file system of their own
   and type its inodes (upstream 6.9 and later, so Debian 13's 6.12 and

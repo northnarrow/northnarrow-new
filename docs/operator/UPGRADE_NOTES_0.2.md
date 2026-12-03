@@ -920,6 +920,7 @@ the value holds.
   longer refused** (it was, signed High `deny=read`: systemd opens some
   cgroups by their ids). A handle of any other file system opened by an
   outsider is still refused and signed, and the cgroup files of the
-  agent's units and of the window's members keep their refusals. *For
-  you:* nothing to do; fewer `NN-L-AT-001` / `NN-L-AT-002` records during
-  an upgrade on a busy systemd host.
+  agent's units and the window's members' `cgroup.kill` and
+  `cgroup.freeze` keep their refusals. *For you:* nothing to do; fewer
+  `NN-L-AT-001` / `NN-L-AT-002` records during an upgrade on a busy
+  systemd host.

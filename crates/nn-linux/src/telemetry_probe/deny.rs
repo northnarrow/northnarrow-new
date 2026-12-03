@@ -277,7 +277,7 @@ pub const HOOKS: [HookTest; 33] = [
     HookTest {
         hook: "file_ioctl",
         programs: &["file_ioctl"],
-        step: "FS_IOC_SETFLAGS of a protected file with its own flags",
+        step: "FS_IOC_SETFLAGS of a protected file, an argument the kernel cannot read",
         check: attempt(
             Op::Ioctl,
             None,
@@ -1098,9 +1098,6 @@ fn attempt_one(hook: &str, errno: i32, nonce: &str, plan: &Plan) -> String {
     }
 }
 
-/// `FS_IOC_GETFLAGS` (`_IOR('f', 1, long)`), which no hook judges.
-const FS_IOC_GETFLAGS: u32 = 0x8008_6601;
-
 /// Lot 2.8f: `file_getattr(2)` and `file_setattr(2)` (6.17; one number on
 /// x86_64 and on the generic table alike), which the libc crate does not
 /// name yet, and their `struct file_attr` (`FILE_ATTR_SIZE_VER0`).
@@ -1157,29 +1154,27 @@ fn fileattr_step(p: &Path, errno: i32) -> String {
 /// `F_SETSIG` (Linux): the signal a file's owner gets.
 const F_SETSIG: libc::c_int = 10;
 
-/// `FS_IOC_SETFLAGS` with the flags the file has (0 where it reports
-/// none: tmpfs before 6.0).
+/// `FS_IOC_SETFLAGS` with an argument the kernel cannot read (NULL). The
+/// `file_ioctl` program refuses the chattr commands before it reads any
+/// argument (EPERM, its record). Without it the kernel's own read of the
+/// flags fails first (`get_user`: EFAULT, the step missed), before
+/// `vfs_fileattr_set`: so `inode_file_setattr` (6.17+), which refuses the
+/// same flags with the same record (`op=ioctl`), can never answer for a
+/// `file_ioctl` that stopped (the review of #684, F1). No flag is ever
+/// changed, whichever program runs.
 fn ioctl_step(p: &Path, errno: i32) -> String {
     use std::os::fd::AsRawFd;
     let f = match std::fs::File::open(p) {
         Ok(f) => f,
         Err(e) => return format!("skipped: {e}"),
     };
-    let mut flags: libc::c_int = 0;
-    // SAFETY: FS_IOC_GETFLAGS into a c_int (the kernel writes an int).
-    unsafe {
-        libc::ioctl(
-            f.as_raw_fd(),
-            FS_IOC_GETFLAGS as _,
-            &mut flags as *mut libc::c_int,
-        )
-    };
-    // SAFETY: FS_IOC_SETFLAGS from a c_int the kernel reads.
+    // SAFETY: FS_IOC_SETFLAGS with a NULL argument: the kernel's read of
+    // it fails (EFAULT), nothing of ours is read or written.
     let r = unsafe {
         libc::ioctl(
             f.as_raw_fd(),
             common::wire::FS_IOC_SETFLAGS as _,
-            &flags as *const libc::c_int,
+            std::ptr::null::<libc::c_int>(),
         )
     };
     word(last_os(r), errno)

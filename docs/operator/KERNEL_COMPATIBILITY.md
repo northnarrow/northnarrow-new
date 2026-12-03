@@ -372,12 +372,13 @@ arguments checked where the kernel has it (29 on the 6.18 host).
 Kernel 6.17 added `file_getattr(2)` and `file_setattr(2)`: an inode's
 flags (immutable, append-only and the other `fsxattr` fields) read and
 changed by a path (a directory descriptor and a name, `AT_EMPTY_PATH` on
-a descriptor), with no open file and no `ioctl`. The same release moved
-the flags' change into `vfs_fileattr_set` for every route and gave it an
-LSM hook, `security_inode_file_setattr(dentry, fa)`, called after the
-change is validated and before the file system applies it — for the new
-system call and for the two chattr ioctls (`FS_IOC_SETFLAGS`,
-`FS_IOC_FSSETXATTR`) alike. A BPF LSM program on `file_ioctl` does not
+a descriptor), with no open file and no `ioctl`. The two chattr ioctls
+(`FS_IOC_SETFLAGS`, `FS_IOC_FSSETXATTR`) have changed the flags through
+`vfs_fileattr_set` since 5.13; 6.17 added the system calls on the same
+function (moved to `fs/file_attr.c`) and gave it an LSM hook,
+`security_inode_file_setattr(dentry, fa)`, called after the change is
+validated and before the file system applies it — for the new system
+call and for the ioctls alike. A BPF LSM program on `file_ioctl` does not
 see the system call: until lot 2.8f a root process changed the flags of
 the agent's files through it, unrefused and unsigned (Ubuntu 26.04's 7.0,
 measured by lot 2.8d).
@@ -387,11 +388,20 @@ that hook with the `file_ioctl` deny's decision and record: the inode
 behind the dentry, the same `PROTECTED_INODES` lookup, the same
 agent-family and trusted-installer-window exemptions, the same
 `ANTI-TAMPER DENIAL op=ioctl` record. An ioctl is refused at `file_ioctl`
-first, before `vfs_fileattr_set`: one record per attempt. Its fail-open
-count is a slot of its own (`inode_file_setattr`), and the deny self-test
-proves it every round with a `file_setattr(2)` of a protected file of its
-own (the attributes it has). `security_inode_file_getattr` needs nothing:
-the flags are read through `FS_IOC_GETFLAGS` unjudged too.
+first, before `vfs_fileattr_set`: one record per attempt. The new hook
+runs after the kernel's own checks (the owner, `CAP_LINUX_IMMUTABLE`, the
+flags' validation) where `file_ioctl` runs before them, so an attempt the
+kernel refuses itself is refused without a record by the system call,
+with one by the ioctl; root with its capabilities, the threat model, is
+judged by both. Its fail-open count is a slot of its own
+(`inode_file_setattr`), and the deny self-test proves it every round with
+a `file_setattr(2)` of a protected file of its own (the attributes it
+has). The self-test's `file_ioctl` step passes an argument the kernel
+cannot read: `file_ioctl` refuses it before any read, and where that
+program does not run the kernel answers `EFAULT` before
+`vfs_fileattr_set`, so the new hook can never answer for it (a missed
+step, signed). `security_inode_file_getattr` needs nothing: the flags are
+read through `FS_IOC_GETFLAGS` unjudged too.
 
 It is an **optional deny hook**: attached where the running kernel's BTF
 has `bpf_lsm_inode_file_setattr` (6.17 and later; a kernel before it has
