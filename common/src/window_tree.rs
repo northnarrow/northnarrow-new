@@ -944,8 +944,14 @@ pub const NR_OPEN_BY_HANDLE_AT_X32: u64 = 304 | 0x4000_0000;
 pub const NR_OPEN_BY_HANDLE_AT_I386: u64 = 342;
 
 /// Whether the system call `nr` (`pt_regs.orig_ax`) is `open_by_handle_at`.
+/// Lot 2.8e (the mini-hunt of the third re-check of #685, NEW-3's
+/// sibling): read as the kernel dispatches it — its low 32 bits (a 64-bit
+/// call's upper bits are ignored by the entry, a 32-bit call's are zero);
+/// the whole register compared let a call with upper bits set through
+/// unjudged.
 #[inline(always)]
 pub const fn is_handle_open(nr: u64) -> bool {
+    let nr = nr as u32 as u64;
     nr == NR_OPEN_BY_HANDLE_AT || nr == NR_OPEN_BY_HANDLE_AT_X32 || nr == NR_OPEN_BY_HANDLE_AT_I386
 }
 
@@ -3231,6 +3237,20 @@ mod tests {
         );
         assert!(is_handle_open(304) && is_handle_open(342) && is_handle_open(304 | 0x4000_0000));
         assert!(!is_handle_open(257) && !is_handle_open(303) && !is_handle_open(2));
+    }
+
+    /// Lot 2.8e (the mini-hunt of the third re-check of #685, NEW-3's
+    /// sibling): `open_by_handle_at` is read as the kernel dispatches it,
+    /// on the low 32 bits of `orig_ax` — a 64-bit call with the register's
+    /// upper half set runs `open_by_handle_at` all the same, and was let
+    /// through unjudged by an outsider in a window.
+    #[test]
+    fn a_handle_open_is_read_as_the_kernel_dispatches_it() {
+        for high in [1u64 << 32, 0xffff_ffff_0000_0000, 0x8000_0000_0000_0000] {
+            assert!(is_handle_open(304 | high), "{high:#x}");
+            assert!(is_handle_open(304 | 0x4000_0000 | high), "x32 {high:#x}");
+            assert!(!is_handle_open(257 | high), "{high:#x}");
+        }
     }
 
     /// The kernel's own file systems of kernel objects, by their magic.
