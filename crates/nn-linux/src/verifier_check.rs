@@ -580,6 +580,17 @@ fn optional_reason(name: &str, section: &str, outcome: &Outcome) -> Option<Strin
                 .into(),
         );
     }
+    // Lot 2.8e (the third re-check of #685, NEW-1): the 32-bit
+    // remap_file_pages's end, on a kernel without 32-bit system calls (no
+    // such function: no call to end there)
+    if let (Some(target), Outcome::Absent(_)) = (section.strip_prefix("fexit/"), outcome) {
+        if crate::anti_tamper::window_tree::optional_absent(target, true) {
+            return Some(format!(
+                "optional: this kernel has no `{target}` (no 32-bit system calls): no mapping call \
+                 to end there"
+            ));
+        }
+    }
     if let Outcome::Absent(_) = outcome {
         let hook = section.strip_prefix("lsm/").unwrap_or("");
         if OPTIONAL_DENY_HOOKS.contains(&hook) {
@@ -1379,5 +1390,14 @@ mod tests {
         assert!(optional_reason("nn_calib_override", "kprobe", &other).is_none());
         assert!(optional_reason("nn_calib_override", "kprobe", &refused).is_none());
         assert!(optional_reason("nn_calib_signals", "kprobe", &no_override).is_none());
+        // lot 2.8e (the third re-check of #685, NEW-1): the 32-bit entry's
+        // end absent does not count; refused it does, and any other end
+        // absent does
+        let no_ia32 = Outcome::Absent("__ia32_sys_remap_file_pages".into());
+        let sec = "fexit/__ia32_sys_remap_file_pages";
+        assert!(optional_reason("tree_remap_ia32", sec, &no_ia32).is_some());
+        assert!(optional_reason("tree_remap_ia32", sec, &refused).is_none());
+        let no_end = Outcome::Absent("vm_mmap_pgoff".into());
+        assert!(optional_reason("tree_mmap_end", "fexit/vm_mmap_pgoff", &no_end).is_none());
     }
 }

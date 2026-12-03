@@ -7,15 +7,20 @@
  * re-check that record was an entry of a table of 65,536 threads, held
  * until the thread exited, and a full table refused every shared writable
  * mapping on the host. The record is now the thread's own storage: the
- * flood holds nothing anyone else needs.
+ * flood holds nothing anyone else needs. Its third re-check (NEW-1): that
+ * storage was charged to the agent's memory cgroup until the thread
+ * exited (20-27 MiB per 70,000 idle threads); an intent now lives only
+ * while its call does (deleted at the call's end, success or failure), so
+ * the idle threads hold nothing there either. "idle" makes the same
+ * threads without the call: the control whose memory the suite subtracts.
  *
- *   mmap-flood-probe <threads> <status file> <seconds>
+ *   mmap-flood-probe <threads> <status file> <seconds> [idle]
  *
  * The threads' stacks are carved from one reserved region (one mapping:
  * a stack each would pass vm.max_map_count). Threads are made in batches;
  * the first that cannot be made ends the making. The status file is
  * written once, when every thread made has made its call:
- *   "made <n> einval <n> eperm <n> other <n>"
+ *   "made <n> einval <n> eperm <n> other <n> idle <n>"
  * (eperm: calls the LSM refused — none is expected outside a window). The
  * probe then waits for <seconds>, or a SIGTERM, and exits (its threads
  * with it). It reads no input.
@@ -38,11 +43,18 @@
 #define BATCH 1000
 
 static int fd = -1;
-static atomic_long done, einval, eperm, other;
+static int no_call;
+static atomic_long done, einval, eperm, other, idled;
 
 static void *idle(void *arg)
 {
     (void)arg;
+    if (no_call) {
+        atomic_fetch_add(&idled, 1);
+        atomic_fetch_add(&done, 1);
+        for (;;)
+            pause();
+    }
     void *p = mmap(NULL, 0, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (p != MAP_FAILED) {
         atomic_fetch_add(&other, 1);
@@ -61,10 +73,11 @@ static void *idle(void *arg)
 
 int main(int argc, char **argv)
 {
-    if (argc != 4) {
-        fprintf(stderr, "usage: %s <threads> <status file> <seconds>\n", argv[0]);
+    if (argc != 4 && !(argc == 5 && strcmp(argv[4], "idle") == 0)) {
+        fprintf(stderr, "usage: %s <threads> <status file> <seconds> [idle]\n", argv[0]);
         return 2;
     }
+    no_call = argc == 5;
     long want = atol(argv[1]);
     long secs = atol(argv[3]);
     if (want <= 0 || want > 1000000 || secs <= 0) {
@@ -107,8 +120,8 @@ int main(int argc, char **argv)
         nanosleep(&ts, NULL);
     }
     char line[256];
-    snprintf(line, sizeof line, "made %ld einval %ld eperm %ld other %ld%s%s\n", made,
-             atomic_load(&einval), atomic_load(&eperm), atomic_load(&other),
+    snprintf(line, sizeof line, "made %ld einval %ld eperm %ld other %ld idle %ld%s%s\n", made,
+             atomic_load(&einval), atomic_load(&eperm), atomic_load(&other), atomic_load(&idled),
              stop_err ? " stopped: " : "", stop_err ? strerror(stop_err) : "");
     FILE *f = fopen(argv[2], "w");
     if (f) {

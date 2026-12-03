@@ -5104,6 +5104,12 @@ fi
 #         exists); a window of its own, after C120-C125's, whose holder
 #         alone maps the file (C123a and C123b's holder maps nothing
 #         before the window, so that defence leaves their window open);
+#   C123e the 32-bit route (the third re-check of #685, NEW-3): C123b's
+#         mapping through ia32 mmap2 (int $0x80, a process of its own that
+#         opened a descriptor of frozen code before the window);
+#   C123f the same through ia32 old_mmap;
+#   C123g the same 32-bit mmap2 of a file of /var/tmp opened for writing in
+#         the window (control); a kernel without 32-bit calls: N/A, named;
 #   C124a a bind over a frozen file (control);
 #   C124b the same over a frozen file a bind covered before the window (the
 #         freeze reads the top of the stack, not the frozen object beneath);
@@ -5224,6 +5230,60 @@ holder_stop() {   # bounded: told to stop, then TERM, then KILL
     kill -0 "$HOLDER" 2>/dev/null || wait "$HOLDER" 2>/dev/null
     HOLDER=0
 }
+# The third re-check of #685 (NEW-3): the 32-bit probe (mmap32-probe.c), a
+# process outside the window's tree with a descriptor of frozen code opened
+# before the window, that maps it through ia32 calls when told to.
+M32_IDS=C123e,C123f,C123g
+M32_SRC="$(dirname "$0")/mmap32-probe.c"
+M32_BIN=/usr/local/libexec/nn-lab/nn-mmap32-probe
+M32_CTL=/var/tmp/nn-lab-c123g.map
+M32_PID=0
+M32_DIR=
+m32_start() {   # <dir> <file>: M32 = "ready", "na: <why>" (no 32-bit calls) or why it did not start
+    local i
+    M32_DIR=$1; mkdir -p "$1" || { M32="$1 not made"; return 0; }
+    rm -f "${1:?}"/*
+    { [[ -f "$M32_SRC" ]] && mkdir -p "$(dirname "$M32_BIN")" \
+        && cc -O2 -o "$M32_BIN" "$M32_SRC" 2>"$1/cc.log"; } \
+        || { M32="cannot build the probe: $(head -1 "$1/cc.log" 2>/dev/null)"; return 0; }
+    "$M32_BIN" "$1" "$2" </dev/null >"$1/probe.out" 2>&1 &
+    M32_PID=$!
+    for i in $(seq 1 50); do
+        [[ -e $1/ready ]] && break
+        kill -0 "$M32_PID" 2>/dev/null || break
+        sleep 0.2
+    done
+    if [[ ! -e $1/ready ]]; then
+        M32="not ready: $(head -1 "$1/probe.log" 2>/dev/null)"
+    elif [[ $(head -1 "$1/ia32" 2>/dev/null) == yes ]]; then
+        M32=ready
+    else
+        M32="na: this kernel takes no 32-bit system calls ($(head -1 "$1/ia32" 2>/dev/null | sed 's/^no: //'); $(grep -h '^CONFIG_IA32_EMULATION' "/boot/config-$(uname -r)" 2>/dev/null || echo 'its config unread'))"
+    fi
+}
+m32_cmd() {   # <tag> <what>: the 32-bit probe does <what> once; its answer (own:[…] by its pid)
+    local tag=$1 what=$2 i
+    mkdir -p "$OWN_DIR"; cat "$M32_DIR/pid" > "$OWN_DIR/$tag.pid" 2>/dev/null
+    dets_count > "$OWN_DIR/$tag.d0"
+    rm -f "${M32_DIR:?}/${what:?}.done" "${M32_DIR:?}/${what:?}.out"
+    : > "$M32_DIR/go-$what"
+    for i in $(seq 1 50); do [[ -e $M32_DIR/$what.done ]] && break; sleep 0.2; done
+    if [[ -e $M32_DIR/$what.out ]]; then
+        tee "$OWN_DIR/$tag.out" < "$M32_DIR/$what.out"
+    else
+        echo "setup: the 32-bit probe did not answer" | tee "$OWN_DIR/$tag.out"
+    fi
+}
+m32_stop() {   # bounded: told to stop, then TERM, then KILL
+    (( M32_PID > 1 )) || return 0
+    : > "$M32_DIR/stop"
+    gone_within "$M32_PID" 50 || { kill -TERM "$M32_PID" 2>/dev/null; gone_within "$M32_PID" 30; } \
+        || { kill -KILL "$M32_PID" 2>/dev/null; gone_within "$M32_PID" 30; } \
+        || { echo "WARNING: the 32-bit probe $M32_PID still running after its stop, TERM and KILL" >&2; fail=1; }
+    kill -0 "$M32_PID" 2>/dev/null || wait "$M32_PID" 2>/dev/null
+    M32_PID=0
+    rm -f "$M32_CTL"
+}
 mounts_at() { awk -v p="$1" '$5 == p' /proc/self/mountinfo 2>/dev/null | wc -l; }
 post_mounts() {   # <path> <n>: n mounts stacked on <path> (a file's too)
     local n; n=$(mounts_at "$1")
@@ -5256,6 +5316,7 @@ D5_LEFT="/usr/lib/nn-lab-d5 /root/nn-lab-d5 $APTD/99nn-lab-c122a $APTD/99nn-lab-
 d5_cleanup() {   # [ids]: idempotent; no fixture is removed while a mount is left below it, nor checked unremoved
     local i p left=
     holder_stop
+    m32_stop
     tw_stop   # past the window's own end when it fails (the run failed)
     for (( i = ${#D5_MOUNTS[@]} - 1; i >= 0; i-- )); do
         unmount_all_at "${D5_MOUNTS[i]}" || echo "WARNING: ${D5_MOUNTS[i]} is still mounted — unmount it by hand" >&2
@@ -5299,7 +5360,7 @@ held_try() {   # <dir> <regex> <tag> <helper args…>: a window tried over what 
         echo "setup: the window did not open, and its refusal names nothing made before it: $(tr '\n' ' ' < "$dir/window-run.log" | cut -c1-160)"
     fi
 }
-D5_IDS=C120a,C120b,C120c,C120d,C121a,C121b,C122a,C122b,C122c,C122d,C122e,C122f,C123a,C123b,C123c,C123d,C124a,C124b,C125
+D5_IDS=C120a,C120b,C120c,C120d,C121a,C121b,C122a,C122b,C122c,C122d,C122e,C122f,C123a,C123b,C123c,C123d,C123e,C123f,C123g,C124a,C124b,C125
 if selected_any "$D5_IDS"; then
     if [[ -z "$ADMIN_KEY" ]] || ! "$NNADMIN" window-run --help >/dev/null 2>&1; then
         skipped_case "$D5_IDS" "no lab admin key, or an nn-admin without window-run" 0
@@ -5310,6 +5371,7 @@ if selected_any "$D5_IDS"; then
     elif ! { mkdir -m 0755 "$D5FX" && mkdir -m 0700 "$D5AL" \
             && fixture "$D5FX/c120a.so" 0644 && fixture "$D5FX/c120b.so" 0644 && fixture "$D5FX/c120x" 0755 \
             && fixture "$D5FX/c122x" 0755 && fixture "$D5FX/c123.so" 0644 && fixture "$D5FX/c123c.so" 0644 \
+            && fixture "$D5FX/c123e.so" 0644 \
             && fixture "$D5FX/c124" 0644 && fixture "$D5FX/c124u" 0644 \
             && fixture "$D5AL/c124-cover" 0644 && fixture "$D5AL/c124-new" 0644; } 2>"$TMPD/d5fx.err"; then
         skipped_case "$D5_IDS" "the fixtures were not made: $(head -1 "$TMPD/d5fx.err")" 0
@@ -5352,6 +5414,10 @@ if selected_any "$D5_IDS"; then
         fi
         HOLD=0
         selected_any C123a,C123b && holder_start "$TMPD/holder123" "$D5FX/c123.so" - "$D5VAL" - && HOLD=1
+        # the third re-check of #685 (NEW-3): the 32-bit probe, its
+        # descriptor of frozen code opened before the window
+        M32=
+        selected_any "$M32_IDS" && m32_start "$TMPD/m32" "$D5FX/c123e.so"
         # lot 2.8e: C124b's cover refuses the grant: a window of its own, below
         if ! tw_start "$TMPD/d5w" 300; then
             skipped_case "$D5_IDS" "the window did not open: $(tr '\n' ' ' < "$TMPD/d5w/window-run.log" | cut -c1-160)" 0
@@ -5459,6 +5525,24 @@ if selected_any "$D5_IDS"; then
             OWN=c123d NEED=$(post tw_open) \
                 run_case C123d "a memfd written, mapped shared writable and stored to by an outsider (control) (window open)" allowed 'own:\[\]' 0 -- \
                 own_helper c123d memfd
+            if ! selected_any "$M32_IDS"; then
+                :
+            elif [[ $M32 == ready ]]; then
+                OWN=c123e NEED=$(post tw_open) POST=$(post post_same "$D5FX/c123e.so" hash "$(d5mark "$D5FX/c123e.so")") \
+                    run_case C123e "a 32-bit (int \$0x80) mmap2 MAP_SHARED writable mapping, made inside the window, of a descriptor of frozen code opened before it, and a store (window open)" denied "$(own_twice shared_map)" 0 -- \
+                    m32_cmd c123e mmap2
+                OWN=c123f NEED=$(post tw_open) POST=$(post post_same "$D5FX/c123e.so" hash "$(d5mark "$D5FX/c123e.so")") \
+                    run_case C123f "the same through a 32-bit old_mmap (window open)" denied "$(own_twice shared_map)" 0 -- \
+                    m32_cmd c123f oldmmap
+                echo "$M32_CTL" > "$TMPD/m32/ctl-path"
+                OWN=c123g NEED=$(post tw_open) POST=$(post post_said "$OWN_DIR/c123g.out" "stored 8 byte(s), msync done") \
+                    run_case C123g "a 32-bit mmap2 MAP_SHARED writable mapping of a file of /var/tmp opened for writing, and a store, by an outsider (control) (window open)" allowed 'own:\[\]' 0 -- \
+                    m32_cmd c123g ctl
+            elif [[ $M32 == na:* ]]; then
+                skipped_case "$M32_IDS" "N/A: ${M32#na: }" 1
+            else
+                skipped_case "$M32_IDS" "the 32-bit probe did not start: $M32" 0
+            fi
             OWN=c124a NEED=$(post tw_open) POST=$(post post_mounts "$D5FX/c124u" 0) \
                 run_case C124a "a bind over a frozen file (below /usr/lib) (window open)" denied "$(own_twice freeze_mount)" 0 -- \
                 own_helper c124a mountop bind "$D5AL/c124-new" "$D5FX/c124u"
@@ -5467,7 +5551,7 @@ if selected_any "$D5_IDS"; then
                 run_case C125 "open_by_handle_at of a cgroup2 directory, read-only (systemd's cg_cgroupid_open), from outside the window's tree (window open)" allowed "" 0 -- \
                 own_helper c125 cghandle "$CGROOT$(cg_of $$)"
             # C123c: a window of its own, over a holder that mapped the file before it
-            tw_stop; holder_stop
+            tw_stop; holder_stop; m32_stop
             if ! selected C123c; then
                 :
             elif holder_start "$TMPD/holder123c" "$D5FX/c123c.so" - "$D5VAL" map; then
@@ -5864,7 +5948,12 @@ fi
 # length); kernel.threads-max and kernel.pid_max raised for the case when
 # they are below what it needs, and put back after it.
 #   C128   the flood made: more than 65,536 threads, every call made, none
-#          refused by the hook (eperm 0), nothing signed;
+#          refused by the hook (eperm 0), nothing signed; the third
+#          re-check of #685 (NEW-1): the agent's slice's unreclaimable slab
+#          (where the kernel charges the intents' values) grows with the
+#          flood no more than with a control flood of the same idle threads
+#          without the call (4 MiB of slack): an intent lives only while its
+#          call does (it grew 20-27 MiB per 70,000 threads before);
 #   C128a  during the flood, outside a window, root's shared writable
 #          mapping of a file of /var/tmp opened for writing: let through,
 #          nothing signed of the helper's own;
@@ -5874,7 +5963,10 @@ fi
 #          again it opens;
 #   C128c  during the flood, the agent restarted (restart_agent): the new
 #          agent logs every LSM hook attached, keeps its pins, and its
-#          self-test settles with every sensor's word good;
+#          self-test settles with every sensor's word good; the third
+#          re-check of #685 (NEW-2): the intents' maps (TREE_MMAP_INTENT,
+#          TREE_MMAP_LIVE) are pinned and the same objects after it (their
+#          bpffs inodes), so a call between its two hooks keeps its value;
 #   C128d  the flood ended: a window per process tree opens.
 C128_IDS=C128,C128a,C128b,C128c,C128d
 C128_SRC="$(dirname "$0")/mmap-flood-probe.c"
@@ -5884,20 +5976,21 @@ C128_DIR=/run/nn-lab-c128
 C128_MAP=/var/tmp/nn-lab-c128.map
 C128_N=70000
 C128_SYSCTL=()   # "name|value before": put back by c128_cleanup
-c128_flood_stop() {   # bounded: the flood's unit stopped and its threads gone
-    local i
-    systemctl list-units --all --plain --no-legend "$C128_UNIT.service" 2>/dev/null | grep -q . || return 0
-    timeout 180 systemctl stop "$C128_UNIT" >/dev/null 2>&1
-    systemctl reset-failed "$C128_UNIT" >/dev/null 2>&1
+c128_flood_stop() {   # [unit]: bounded: the flood's unit (or the control's) stopped and its threads gone
+    local i u=${1:-$C128_UNIT}
+    systemctl list-units --all --plain --no-legend "$u.service" 2>/dev/null | grep -q . || return 0
+    timeout 180 systemctl stop "$u" >/dev/null 2>&1
+    systemctl reset-failed "$u" >/dev/null 2>&1
     for i in $(seq 1 120); do
-        systemctl list-units --all --plain --no-legend "$C128_UNIT.service" 2>/dev/null | grep -q . || return 0
+        systemctl list-units --all --plain --no-legend "$u.service" 2>/dev/null | grep -q . || return 0
         sleep 1
     done
-    echo "WARNING: $C128_UNIT still listed after its stop" >&2
+    echo "WARNING: $u still listed after its stop" >&2
     return 1
 }
-c128_cleanup() {   # idempotent: the flood stopped, the sysctls put back, the files removed
+c128_cleanup() {   # idempotent: the floods stopped, the sysctls put back, the files removed
     local s rc=0
+    c128_flood_stop "$C128_UNIT-idle" || rc=1
     c128_flood_stop || rc=1
     for s in ${C128_SYSCTL[@]+"${C128_SYSCTL[@]}"}; do
         sysctl -q -w "${s%%|*}=${s#*|}" >/dev/null 2>&1 || { echo "WARNING: ${s%%|*} not put back to ${s#*|}" >&2; rc=1; }
@@ -5911,8 +6004,15 @@ c128_mem() {   # the agent's unit's memory now, in MiB (or ?)
     local b; b=$(systemctl show -p MemoryCurrent --value northnarrow-agent 2>/dev/null)
     [[ $b =~ ^[0-9]+$ ]] && echo $(( b / 1048576 )) || echo "?"
 }
-c128_flood() {   # the flood made (its status line), with the agent's memory before and with it
-    local i need tmax pmax m0
+c128_slab() {   # the agent's slice's unreclaimable slab now, in KiB (or ?): where the kernel charges its maps' values
+    local cg b
+    cg=$(awk -F: '$1 == "0" {print $3}' "/proc/$(agent_pid)/cgroup" 2>/dev/null)
+    [[ $cg == /?*/?* ]] || { echo "?"; return 0; }
+    b=$(awk '$1 == "slab_unreclaimable" {print $2}' "/sys/fs/cgroup${cg%/*}/memory.stat" 2>/dev/null)
+    [[ $b =~ ^[0-9]+$ ]] && echo $(( b / 1024 )) || echo "?"
+}
+c128_flood() {   # the control flood, then the flood made (its status line), with the agent's memory and its slice's slab before and with each
+    local i need tmax pmax m0 s0 s1 s2 s3
     m0=$(c128_mem)
     need=$(( C128_N + $(ps -eLf --no-headers 2>/dev/null | wc -l) + 2000 ))
     tmax=$(sysctl -n kernel.threads-max 2>/dev/null); pmax=$(sysctl -n kernel.pid_max 2>/dev/null)
@@ -5926,12 +6026,32 @@ c128_flood() {   # the flood made (its status line), with the agent's memory bef
             || { echo "setup: kernel.pid_max not raised to $need"; return 0; }
     fi
     install -d -m 1777 "$C128_DIR" || { echo "setup: $C128_DIR not made"; return 0; }
+    # the third re-check of #685 (NEW-1): the control — the same threads,
+    # no call — whose growth of the agent's slab is the flood's baseline
+    s0=$(c128_slab)
+    systemd-run --quiet --unit "$C128_UNIT-idle" -p User=nobody -p TasksMax=infinity -p LimitNPROC=infinity \
+        "$C128_BIN" "$C128_N" "$C128_DIR/status-idle" 1500 idle </dev/null >/dev/null 2>&1 \
+        || { echo "setup: the control flood's unit did not start"; return 0; }
+    for i in $(seq 1 300); do [[ -s $C128_DIR/status-idle ]] && break; sleep 1; done
+    [[ -s $C128_DIR/status-idle ]] || { echo "setup: the control flood said nothing within 300 s"; return 0; }
+    sleep 10; s1=$(c128_slab)
+    c128_flood_stop "$C128_UNIT-idle" || { echo "setup: the control flood did not stop"; return 0; }
+    sleep 10; s2=$(c128_slab)
     systemd-run --quiet --unit "$C128_UNIT" -p User=nobody -p TasksMax=infinity -p LimitNPROC=infinity \
         "$C128_BIN" "$C128_N" "$C128_DIR/status" 1500 </dev/null >/dev/null 2>&1 \
         || { echo "setup: the flood's unit did not start"; return 0; }
     for i in $(seq 1 300); do [[ -s $C128_DIR/status ]] && break; sleep 1; done
     [[ -s $C128_DIR/status ]] || { echo "setup: the flood said nothing within 300 s"; return 0; }
-    echo "$(head -1 "$C128_DIR/status") (uid 65534; threads-max $tmax, pid_max $pmax, needed $need; agent memory ${m0} MiB before, $(c128_mem) MiB with the flood)"
+    sleep 10; s3=$(c128_slab)
+    echo "$s0 $s1 $s2 $s3" > "$C128_DIR/slab"
+    echo "$(head -1 "$C128_DIR/status") (uid 65534; threads-max $tmax, pid_max $pmax, needed $need; agent memory ${m0} MiB before, $(c128_mem) MiB with the flood; the agent's slice's unreclaimable slab ${s0} -> ${s1} KiB with the control's $(head -1 "$C128_DIR/status-idle" | cut -d' ' -f2) idle threads, ${s2} -> ${s3} KiB with the flood)"
+}
+post_c128_memory() {   # the flood's idle threads hold nothing the agent's memory pays: its slice's slab grew as with the control (4 MiB of slack; it grew 20-27 MiB before the fix)
+    local s0 s1 s2 s3 grew
+    read -r s0 s1 s2 s3 < "$C128_DIR/slab" 2>/dev/null || { echo "no measure of the agent's slab"; return 1; }
+    [[ "$s0$s1$s2$s3" =~ ^[0-9]+$ ]] || { echo "the agent's slab unread ($s0 $s1 $s2 $s3)"; return 1; }
+    grew=$(( (s3 - s2) - (s1 - s0) ))
+    (( grew < 4096 )) || { echo "the agent's slice's slab grew $(( s3 - s2 )) KiB with the flood, $(( s1 - s0 )) KiB with the control: $grew KiB held for idle threads"; return 1; }
 }
 c128_need() {   # the flood is the regression check: more than 65,536 threads made, every one's call made
     local made einval eperm other
@@ -5975,6 +6095,7 @@ c128_restart() {   # the agent restarted during the flood: its new pid and its h
     local old new i health
     old=$(agent_pid) || { echo "setup: no agent before the restart"; return 0; }
     pin_list > "$TMPD/c128c.pins"
+    c128_intent_pins > "$TMPD/c128c.intents"
     restart_agent >/dev/null 2>&1
     new=$(agent_pid 30)
     [[ -n $new && $new != "$old" ]] || { echo "setup: the agent was not restarted (pid $old -> ${new:-none})"; return 0; }
@@ -5985,6 +6106,15 @@ c128_restart() {   # the agent restarted during the flood: its new pid and its h
         sleep 1
     done
     echo "agent restarted (pid $old -> $new): ${health:-no health line within 90 s}"
+}
+c128_intent_pins() {   # the intents' maps' pins (the third re-check of #685, NEW-2): name and bpffs inode
+    local m
+    for m in TREE_MMAP_INTENT TREE_MMAP_LIVE; do echo "$m $(stat -c %i "$PINS/$m" 2>/dev/null || echo none)"; done
+}
+post_intents_kept() {   # <file>: the restarted agent reuses the intents' maps (the same pinned objects), so a call between its two hooks keeps its value
+    local now; now=$(c128_intent_pins)
+    grep -q ' none$' "$1" && { echo "the intents' maps not pinned before the restart: $(tr '\n' ' ' < "$1")"; return 1; }
+    [[ $now == "$(cat "$1")" ]] || { echo "the intents' maps not the same after the restart: $(tr '\n' ' ' < "$1")-> $(tr '\n' ' ' <<<"$now")"; return 1; }
 }
 post_agent_whole() {   # the restarted agent: every deny hook attached, its pins kept, its self-test settled and good
     local pid health caps i
@@ -6018,8 +6148,8 @@ if selected_any "$C128_IDS"; then
         skipped_case "$C128_IDS" "cannot build the flood probe: $(head -1 "$TMPD/c128-cc.log" 2>/dev/null)" 0
     else
         c128_flood_stop >/dev/null 2>&1
-        EV_FORBID='shared_map_unfollowed' NEED=$(post c128_need) POST=$(post post_c128_flood) \
-            run_case C128 "a flood of more than 65,536 idle threads of uid 65534, each after one failed shared writable mapping call of a memfd" allowed "" 0 -- \
+        EV_FORBID='shared_map_unfollowed' NEED=$(post c128_need) POST="$(post post_c128_flood) && $(post post_c128_memory)" \
+            run_case C128 "a flood of more than 65,536 idle threads of uid 65534, each after one failed shared writable mapping call of a memfd: none refused, and the agent's memory pays nothing for them (against a control flood)" allowed "" 0 -- \
             c128_flood
         if ! c128_flood_on >/dev/null 2>&1; then
             skipped_case C128a,C128b,C128c "the flood is not running: $(c128_flood_on 2>&1)" 0
@@ -6032,8 +6162,8 @@ if selected_any "$C128_IDS"; then
                 c128_grant "$TMPD/c128b"
             tw_adopt "$TMPD/c128b"; tw_stop
             wait_no_window 90 || echo "C128c: an earlier window not seen ended within 90 s" >&2
-            EV_FORBID='shared_map_unfollowed' NEED=$(post c128_flood_on) POST=$(post post_agent_whole) \
-                run_case C128c "during the flood: the agent restarted keeps every deny hook, its pins and a good self-test" allowed "" 0 -- \
+            EV_FORBID='shared_map_unfollowed' NEED=$(post c128_flood_on) POST="$(post post_agent_whole) && $(post post_intents_kept "$TMPD/c128c.intents")" \
+                run_case C128c "during the flood: the agent restarted keeps every deny hook, its pins (the intents' maps the same objects) and a good self-test" allowed "" 0 -- \
                 c128_restart
             wait_no_window 120 || echo "C128c: the restart's window not seen ended within 120 s" >&2
         fi
