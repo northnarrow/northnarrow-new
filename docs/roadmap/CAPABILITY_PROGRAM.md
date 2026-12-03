@@ -16757,3 +16757,45 @@ no level changed.
       window, signed as an outsider's refusals, and needrestart's read of
       the agent's process refused by its self-protection. Measured before lot 2.8f merged,
       which closes C125 and C127.
+    - The re-check of #685 (2026-12-03). The kernel carries an unmount
+      to the mount at the same place under every peer and slave of the
+      unmounted mount's parent, with no LSM call for them: a mount at
+      the place of a cover, in a view of `/` joined to `/`'s peer group,
+      took the cover, and `MOVE_MOUNT_SET_GROUP` from `/` passed unjudged
+      (PID 1's `/`, its own parent, was taken for a detached mount). The
+      mounts the frozen paths lie on in PID 1's namespace are now keyed
+      by identity and by place (`FROZEN_MOUNTS`, written before the grant
+      is pending, read again after it; a FUSE parent, a stacked mount, an
+      unread directory or more than 1,024 keys refuse the grant, named);
+      an unmount that would take one — itself, the mount at its place
+      under a parent in a peer group, one below a lazy unmount — is
+      refused, a walk too deep to read only where the mount guard's is
+      (a container runtime's old root passes); a move of
+      `MOVE_MOUNT_SET_GROUP`'s shape reaching the members' propagation is
+      refused before the root's hold. The walk is a global BPF function
+      (6.8's verifier rejected it inlined: 1,000,001 instructions; now at
+      most 36.6% of the gate on the four lab kernels; 152 programs). A
+      hold of `/` alone is signed as an impairment (`freeze_hold`, 70),
+      never COMBAT on its own; a mapping whose second check cannot be
+      recorded is refused and signed (`shared_map_unfollowed`, 71); the
+      intent is judged only in the call that set it and removed at the
+      thread's exit. Declared: a mount whose check ran before the window
+      and that attaches inside it (backlog), the boot tools' shell
+      configuration and a hook directory's link vouched by its target
+      (pre-existing), the padding variant of the deep walk (the mount
+      guard's own), more than 65,536 aliases. Forty-four mutants of the
+      round's code, each caught (the eBPF ones by the ratchets).
+      Lab of the re-check, as measured (2026-12-03, our own guests, this
+      head's agent code in every round): 152 programs load on 5.15, 6.8,
+      7.0 and 5.14 el9, none failing; the benign harness passes whole
+      (23 of 23 cases on each Ubuntu, 21 of 21 on AlmaLinux 9, which
+      gains an rpm path, `dnf reinstall` and B05; new: a copy of `/run`
+      lazily unmounted, `/run` alone made a slave, a copy of `/` deeper
+      than the kernel's check reads); C126h (a mount at the place of a
+      cover, in a view of `/` joined to `/`'s peer group, unmounted) and
+      C126i (`MOVE_MOUNT_SET_GROUP` of `/`'s group) refused, signed
+      `freeze_mount`, on the three Ubuntu kernels (N/A on 5.14 el9,
+      whose kernel answers EINVAL); C126f signed `freeze_hold`. In
+      AlmaLinux 9's record one more refusal, outside this lot: PID 1's
+      write of a cgroup limit during B03's `dnf` transaction, refused
+      by the cgroup guard and signed High — reported for a later lot.
