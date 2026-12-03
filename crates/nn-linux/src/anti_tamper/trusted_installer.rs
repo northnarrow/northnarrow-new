@@ -92,6 +92,7 @@
 //!   judges by who acted).
 //! - Each grant, refusal and close appends to the audit log.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1041,6 +1042,28 @@ impl TrustedInstallerOverride {
                 ));
             }
         }
+        // 1b'. (the review of #685, F7) no window while the mount guard is
+        // not armed: its reach would answer "the members' namespace" for
+        // every mount namespace, and a unit's sandbox or a container's
+        // setup would meet the marks
+        match maps.mount_guard_host() {
+            Ok(0) => {
+                return Err(withdrawn(
+                    maps,
+                    "the mount guard is not armed (an offset it needs unknown on this kernel, or \
+                     not attached): the freeze could not tell the window's mount namespace from \
+                     another's"
+                        .to_string(),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return Err(withdrawn(
+                    maps,
+                    format!("the mount guard's state unread: {e}"),
+                ));
+            }
+        }
         // 1c. (lot 2.3b, D5) the system code frozen against outsiders
         let plan = match reader.freeze_plan() {
             Ok(p) => p,
@@ -1055,6 +1078,13 @@ impl TrustedInstallerOverride {
                 return Err(withdrawn(maps, format!("a frozen object not written: {e}")));
             }
         }
+        // 1c'. (the review of #685's adversarial pass, C1) the frozen files
+        // with other names, marked by their inode before the grant is
+        // pending: a write through one is judged from the pending grant on
+        let census = match aliases_before(maps, reader.census(), generation) {
+            Ok(c) => c,
+            Err(e) => return Err(withdrawn(maps, e)),
+        };
         // 1d. (lot 2.3b, D5) PID 1's environment, watched: detected, not
         // refused (no file holds it). The fix round of #654 (decision 5):
         // tried again after a wait; still unread, the window opens degraded
@@ -1123,9 +1153,17 @@ impl TrustedInstallerOverride {
             return Err(withdrawn(maps, why));
         }
         // 3c. the code planted before the window, checked while no outsider
-        // can change it any more
-        match gate.while_pending() {
-            Ok(n) => merge_notes(&mut gate_notes, n),
+        // can change it any more; then (the review of #685, F2, F3) the
+        // census of the frozen code: no shared writable mapping of it, by
+        // the kernel's own count of each frozen file, and its other names
+        // marked by the inode
+        let checked = gate.while_pending();
+        let pending_checks = checked.and_then(|n| census_of(maps, &census).map(|c| (n, c)));
+        match pending_checks {
+            Ok((n, c)) => {
+                merge_notes(&mut gate_notes, n);
+                merge_notes(&mut gate_notes, c);
+            }
             Err(why) => {
                 let zeroed = maps.write_grant(FsGrantV2::default());
                 let why = withdrawn(maps, why);
@@ -1971,6 +2009,12 @@ pub trait LineReader {
     fn pid1_env(&self) -> std::result::Result<Vec<String>, String> {
         Ok(Vec::new())
     }
+    /// The review of #685 (F2, F3): the census of the frozen code's host
+    /// (`super::census`). None: no census can be taken, and no tree grant
+    /// opens.
+    fn census(&self) -> Option<Arc<dyn super::census::CensusHost>> {
+        None
+    }
     /// The fix round of #654 (decision 5): wait `d` before a read is tried
     /// again (tests: no wait).
     fn pause(&self, _d: Duration) {}
@@ -2120,6 +2164,9 @@ impl LineReader for PeerPinned<'_> {
     fn freeze_plan(&self) -> std::result::Result<Vec<FreezeMark>, String> {
         self.inner.freeze_plan()
     }
+    fn census(&self) -> Option<Arc<dyn super::census::CensusHost>> {
+        self.inner.census()
+    }
     fn pid1_env(&self) -> std::result::Result<Vec<String>, String> {
         self.inner.pid1_env()
     }
@@ -2205,6 +2252,7 @@ pub fn freeze_plan(stat: &dyn Fn(&Path) -> Option<InodeKey>) -> Vec<FreezeMark> 
         Freeze::Subtree => common::wire::FROZEN_SUBTREE,
         Freeze::SelfOnly => common::wire::FROZEN_SELF,
         Freeze::Code => common::wire::FROZEN_CODE,
+        Freeze::Held => common::wire::FROZEN_HOLD,
     };
     let mut inodes: Vec<(InodeKey, u64)> = Vec::new();
     for (path, how) in FROZEN {
@@ -2406,6 +2454,10 @@ impl LineReader for ProcFs<'_> {
 
     fn freeze_plan(&self) -> std::result::Result<Vec<FreezeMark>, String> {
         Ok(freeze_plan(&stat_key))
+    }
+
+    fn census(&self) -> Option<Arc<dyn super::census::CensusHost>> {
+        Some(Arc::new(super::census::HostCensus))
     }
 
     fn pause(&self, d: Duration) {
@@ -2813,6 +2865,197 @@ fn merge_notes(notes: &mut serde_json::Value, more: serde_json::Value) {
     }
 }
 
+/// The census of the frozen code as armed: its host, its roots, the
+/// frozen files with other names marked before the grant was pending
+/// ([`aliases_before`]), and how long that took.
+struct Census {
+    host: Arc<dyn super::census::CensusHost>,
+    roots: Vec<super::census::Root>,
+    known: HashSet<InodeKey>,
+    millis: u64,
+}
+
+/// The census's two walks (`super::census::run`'s jobs): the subtrees'
+/// roots, every regular file; the prefixes', their code-class files, the
+/// subtrees passed over. The mount points are read here, on the caller's
+/// thread (`host.points()`): a census thread's own read of a file would be
+/// a `stat` the kernel counts.
+fn census_jobs(
+    host: &Arc<dyn super::census::CensusHost>,
+    roots: &[super::census::Root],
+    deadline: Instant,
+) -> [Option<super::census::Job>; 2] {
+    use common::window_tree::{CENSUS_CODE, CENSUS_SUBTREE};
+    let of = |region: u64| -> Vec<PathBuf> {
+        roots
+            .iter()
+            .filter(|(_, r)| *r == region)
+            .map(|(p, _)| p.clone())
+            .collect()
+    };
+    let (sub, code, skip) = (of(CENSUS_SUBTREE), of(CENSUS_CODE), of(CENSUS_SUBTREE));
+    let points = Arc::new(host.points());
+    let p2 = Arc::clone(&points);
+    [
+        Some(Box::new(move |h| {
+            h.walk(&sub, CENSUS_SUBTREE, &[], &points, deadline)
+        })),
+        Some(Box::new(move |h| {
+            h.walk(&code, CENSUS_CODE, &skip, &p2, deadline)
+        })),
+    ]
+}
+
+/// The walks' frozen files with other names, each inode once.
+fn census_aliases(walked: &[super::census::Walked; 2]) -> Vec<(InodeKey, PathBuf)> {
+    let mut aliases: Vec<(InodeKey, PathBuf)> = Vec::new();
+    for (k, p) in walked.iter().flat_map(|w| w.aliases.iter()) {
+        if !aliases.iter().any(|(a, _)| a == k) {
+            aliases.push((*k, p.clone()));
+        }
+    }
+    aliases
+}
+
+/// The review of #685 (F3) and its adversarial pass (C1): before the grant
+/// is pending — the frozen marks written, nobody lifted — the frozen
+/// regular files with other names (a hard link made before the window, in
+/// a directory no mark covers), each marked by its inode
+/// (`FROZEN_ALIASES`, the window's `generation`): from the pending grant
+/// on, a write, a mode, an attribute or a shared writable mapping through
+/// any of its names is judged as through its frozen one, and no new name
+/// can be made for it. A walk of its own on the reader's census `host` (no
+/// count: the kernel's slot is not written); the census ([`census_of`])
+/// refuses a grant whose walk finds one more (a name made between the two
+/// walks).
+fn aliases_before(
+    maps: &mut dyn TreeMaps,
+    host: Option<Arc<dyn super::census::CensusHost>>,
+    generation: u64,
+) -> std::result::Result<Census, String> {
+    use super::census::CENSUS_DEADLINE;
+    let Some(host) = host else {
+        return Err("the census of the frozen code cannot be taken on this host".to_string());
+    };
+    let t0 = Instant::now();
+    let roots = host
+        .roots()
+        .map_err(|e| format!("the census of the frozen code: a root unread: {e}"))?;
+    let deadline = t0 + CENSUS_DEADLINE;
+    let walked = super::census::run(
+        &host,
+        census_jobs(&host, &roots, deadline),
+        None,
+        &mut |_| Ok(()),
+        deadline,
+    )
+    .map_err(|e| {
+        format!("the census of the frozen code (its other names, before the window): {e}")
+    })?;
+    let aliases = census_aliases(&walked);
+    if aliases.len() > common::wire::FROZEN_ALIASES_MAX as usize {
+        return Err(format!(
+            "the census of the frozen code: {} frozen files have other names, more than the {} \
+             the kernel holds",
+            aliases.len(),
+            common::wire::FROZEN_ALIASES_MAX
+        ));
+    }
+    for (k, _) in &aliases {
+        maps.put_frozen_alias(*k, generation)
+            .map_err(|e| format!("a frozen file's other names not marked: {e}"))?;
+    }
+    Ok(Census {
+        host,
+        roots,
+        known: aliases.iter().map(|(k, _)| *k).collect(),
+        millis: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+    })
+}
+
+/// The review of #685 (F2): the census of the frozen code while the grant
+/// is pending (`super::census`): each frozen regular file `stat`ed on the
+/// census's threads and its shared writable mappings counted by the
+/// kernel, the census's own file first (its adversarial pass, B5); a
+/// frozen file with another name [`aliases_before`] did not mark refuses
+/// (its adversarial pass, C1). Its notes, or the refusal.
+fn census_of(
+    maps: &mut dyn TreeMaps,
+    census: &Census,
+) -> std::result::Result<serde_json::Value, String> {
+    use super::census::{CENSUS_DEADLINE, Refusal};
+    let t0 = Instant::now();
+    let deadline = t0 + CENSUS_DEADLINE;
+    let named = |r: Refusal| match r {
+        Refusal::Other(why) => format!("the census of the frozen code: {why}"),
+        Refusal::Hits { count, keys } => {
+            let (h, roots, keys2) = (Arc::clone(&census.host), census.roots.clone(), keys.clone());
+            let until = Instant::now() + CENSUS_DEADLINE;
+            let found = super::census::bounded(move || h.find(&roots, &keys2, until), until);
+            super::census::hits_message(count, &keys, &found.unwrap_or_default())
+        }
+    };
+    let walked = census_pass(
+        maps,
+        &census.host,
+        census_jobs(&census.host, &census.roots, deadline),
+        deadline,
+    )
+    .map_err(named)?;
+    let aliases = census_aliases(&walked);
+    let late: Vec<String> = aliases
+        .iter()
+        .filter(|(k, _)| !census.known.contains(k))
+        .map(|(_, p)| p.display().to_string())
+        .collect();
+    if !late.is_empty() {
+        return Err(format!(
+            "the census of the frozen code: {} frozen file(s) gained another name while the window \
+             was armed ({}): find the other name with `find / -xdev -samefile <file>`, remove it, \
+             and ask for the window again",
+            late.len(),
+            late.iter().take(4).cloned().collect::<Vec<_>>().join("; ")
+        ));
+    }
+    Ok(serde_json::json!({ "census": {
+        "files": walked[0].files + walked[1].files,
+        "names": walked[0].names + walked[1].names,
+        "aliases": aliases.len(),
+        "millis": census.millis.saturating_add(u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX)),
+    } }))
+}
+
+/// One census pass (`super::census::run`), with the census's own file:
+/// the kernel's slot read, then emptied whatever the pass answered, and
+/// judged against the walks.
+fn census_pass(
+    maps: &mut dyn TreeMaps,
+    host: &Arc<dyn super::census::CensusHost>,
+    jobs: [Option<super::census::Job>; 2],
+    deadline: Instant,
+) -> std::result::Result<[super::census::Walked; 2], super::census::Refusal> {
+    use super::census::Refusal;
+    use common::window_tree::CENSUS_SLOT_WORDS;
+    let name = common::wire::FROZEN_CENSUS_MAP_NAME;
+    let canary = host.canary().map_err(Refusal::Other)?;
+    let ran = super::census::run(
+        host,
+        jobs,
+        canary.as_ref(),
+        &mut |s| maps.write_census(s),
+        deadline,
+    );
+    let slot = maps.read_census();
+    let emptied = maps.write_census([0; CENSUS_SLOT_WORDS]);
+    let given = canary.is_some();
+    drop(canary);
+    let walked = ran.map_err(Refusal::Other)?;
+    let slot = slot.map_err(|e| Refusal::Other(format!("{name} unread: {e}")))?;
+    emptied.map_err(|e| Refusal::Other(format!("{name} not emptied: {e}")))?;
+    super::census::judge([walked[0].files, walked[1].files], &slot, given)?;
+    Ok(walked)
+}
+
 /// A refused arming's members taken out again; `why`, with what could not
 /// be taken out.
 fn withdrawn(maps: &mut dyn TreeMaps, why: String) -> String {
@@ -2837,6 +3080,12 @@ trait TreeMaps {
     fn read_closed(&mut self) -> std::result::Result<[u64; 2], String>;
     /// `TREE_CLOSED[0] = [0, 0]`.
     fn zero_closed(&mut self) -> std::result::Result<(), String>;
+    /// The review of #685 (F7): `MOUNT_GUARD_CONF[0]`, PID 1's mount
+    /// namespace as the mount guard judges it (0: the guard not armed).
+    /// A test's maps: armed.
+    fn mount_guard_host(&mut self) -> std::result::Result<u64, String> {
+        Ok(1)
+    }
     /// Lot 2.3a (D7): `TREE_CGROUP_FILES[key] = value` (`[generation,
     /// operation]`). Emptied with the members ([`Self::clear_members`]).
     fn put_cgroup_file(
@@ -2862,9 +3111,31 @@ trait TreeMaps {
     ) -> std::result::Result<(), String> {
         Ok(())
     }
-    /// Lot 2.3b (D5): both frozen maps emptied.
+    /// Lot 2.3b (D5): both frozen maps emptied (the review of #685: and
+    /// `FROZEN_ALIASES`).
     fn clear_frozen(&mut self) -> std::result::Result<(), String> {
         Ok(())
+    }
+    /// The review of #685 (F3): `FROZEN_ALIASES[key] = generation`.
+    fn put_frozen_alias(
+        &mut self,
+        _key: InodeKey,
+        _generation: u64,
+    ) -> std::result::Result<(), String> {
+        Ok(())
+    }
+    /// The review of #685 (F2): `FROZEN_CENSUS[0] = slot`.
+    fn write_census(
+        &mut self,
+        _slot: [u64; common::window_tree::CENSUS_SLOT_WORDS],
+    ) -> std::result::Result<(), String> {
+        Ok(())
+    }
+    /// The review of #685 (F2): `FROZEN_CENSUS[0]`.
+    fn read_census(
+        &mut self,
+    ) -> std::result::Result<[u64; common::window_tree::CENSUS_SLOT_WORDS], String> {
+        Ok([0; common::window_tree::CENSUS_SLOT_WORDS])
     }
     /// Lot 2.3b: `TREE_MEMBERS[tgid]`.
     fn member(&mut self, _tgid: u32) -> std::result::Result<Option<TreeMember>, String> {
@@ -2903,6 +3174,30 @@ impl PinnedTreeMaps<'_> {
 
     fn closed(&self) -> std::result::Result<AyaArray<MapData, [u64; 2]>, String> {
         let name = super::window_tree::TREE_CLOSED_MAP_NAME;
+        AyaArray::try_from(AyaMap::Array(self.open(name)?)).map_err(|e| e.to_string())
+    }
+
+    /// The review of #685 (F3): `FROZEN_ALIASES`.
+    fn aliases(
+        &self,
+    ) -> std::result::Result<aya::maps::HashMap<MapData, super::filesystem::AyaInodeKey, u64>, String>
+    {
+        let name = common::wire::FROZEN_ALIASES_MAP_NAME;
+        aya::maps::HashMap::try_from(AyaMap::HashMap(self.open(name)?)).map_err(|e| e.to_string())
+    }
+
+    /// The review of #685 (F7): `MOUNT_GUARD_CONF` (pinned at each start
+    /// with the guard's other maps).
+    fn guard_conf(&self) -> std::result::Result<AyaArray<MapData, u64>, String> {
+        AyaArray::try_from(AyaMap::Array(self.open("MOUNT_GUARD_CONF")?)).map_err(|e| e.to_string())
+    }
+
+    /// The review of #685 (F2): `FROZEN_CENSUS`.
+    fn census_slot(
+        &self,
+    ) -> std::result::Result<AyaArray<MapData, [u64; common::window_tree::CENSUS_SLOT_WORDS]>, String>
+    {
+        let name = common::wire::FROZEN_CENSUS_MAP_NAME;
         AyaArray::try_from(AyaMap::Array(self.open(name)?)).map_err(|e| e.to_string())
     }
 }
@@ -3001,7 +3296,42 @@ impl TreeMaps for PinnedTreeMaps<'_> {
         for k in &names {
             n.remove(k).map_err(|e| e.to_string())?;
         }
+        let mut a = self.aliases()?;
+        let keys: Vec<super::filesystem::AyaInodeKey> =
+            a.keys().filter_map(std::result::Result::ok).collect();
+        for k in &keys {
+            a.remove(k).map_err(|e| e.to_string())?;
+        }
         Ok(())
+    }
+
+    fn put_frozen_alias(
+        &mut self,
+        key: InodeKey,
+        generation: u64,
+    ) -> std::result::Result<(), String> {
+        self.aliases()?
+            .insert(&super::filesystem::AyaInodeKey(key), &generation, 0)
+            .map_err(|e| e.to_string())
+    }
+
+    fn write_census(
+        &mut self,
+        slot: [u64; common::window_tree::CENSUS_SLOT_WORDS],
+    ) -> std::result::Result<(), String> {
+        self.census_slot()?
+            .set(0, &slot, 0)
+            .map_err(|e| e.to_string())
+    }
+
+    fn read_census(
+        &mut self,
+    ) -> std::result::Result<[u64; common::window_tree::CENSUS_SLOT_WORDS], String> {
+        self.census_slot()?.get(&0, 0).map_err(|e| e.to_string())
+    }
+
+    fn mount_guard_host(&mut self) -> std::result::Result<u64, String> {
+        self.guard_conf()?.get(&0, 0).map_err(|e| e.to_string())
     }
 
     fn member(&mut self, tgid: u32) -> std::result::Result<Option<TreeMember>, String> {
@@ -3535,9 +3865,13 @@ mod tests {
         grant: FsGrantV2,
         closed: [u64; 2],
         refuse_grant: bool,
+        guard_unarmed: bool,
     }
 
     impl TreeMaps for FakeMaps {
+        fn mount_guard_host(&mut self) -> std::result::Result<u64, String> {
+            Ok(u64::from(!self.guard_unarmed))
+        }
         fn put_member(&mut self, tgid: u32, m: TreeMember) -> std::result::Result<(), String> {
             self.ops.push(format!(
                 "member {tgid} gen {} flags {}",
@@ -3586,6 +3920,208 @@ mod tests {
             self.cgroup_files.push((key, value));
             Ok(())
         }
+        fn put_frozen_alias(
+            &mut self,
+            key: InodeKey,
+            generation: u64,
+        ) -> std::result::Result<(), String> {
+            self.ops.push(format!("alias {} gen {generation}", key.ino));
+            Ok(())
+        }
+    }
+
+    /// A census host whose walks of the subtrees' region find the frozen
+    /// files with other names `first`, then `then` at every later walk.
+    struct AliasHost {
+        walks: std::sync::Mutex<u32>,
+        first: Vec<(InodeKey, PathBuf)>,
+        then: Vec<(InodeKey, PathBuf)>,
+    }
+
+    impl crate::anti_tamper::census::CensusHost for AliasHost {
+        fn tid(&self) -> u64 {
+            crate::anti_tamper::census::HostCensus.tid()
+        }
+        fn points(&self) -> std::collections::HashSet<PathBuf> {
+            std::collections::HashSet::new()
+        }
+        fn walk(
+            &self,
+            _: &[PathBuf],
+            region: u64,
+            _: &[PathBuf],
+            _: &std::collections::HashSet<PathBuf>,
+            _: Instant,
+        ) -> std::result::Result<crate::anti_tamper::census::Walked, String> {
+            let mut w = crate::anti_tamper::census::Walked::default();
+            if region == common::window_tree::CENSUS_SUBTREE {
+                let mut n = self.walks.lock().unwrap();
+                *n += 1;
+                w.aliases = if *n == 1 {
+                    self.first.clone()
+                } else {
+                    self.then.clone()
+                };
+            }
+            Ok(w)
+        }
+        fn find(
+            &self,
+            _: &[crate::anti_tamper::census::Root],
+            _: &[InodeKey],
+            _: Instant,
+        ) -> Vec<(InodeKey, PathBuf)> {
+            Vec::new()
+        }
+        fn roots(&self) -> std::result::Result<Vec<crate::anti_tamper::census::Root>, String> {
+            Ok(Vec::new())
+        }
+        fn canary(
+            &self,
+        ) -> std::result::Result<Option<crate::anti_tamper::census::Canary>, String> {
+            Ok(None)
+        }
+    }
+
+    /// The lab of the review round: every window was refused — the census
+    /// thread's own read of `/proc/self/mountinfo` was a `stat` the kernel
+    /// counted, one file more than the walk. The mount points are read once,
+    /// on the caller's thread, and handed to both walks.
+    #[test]
+    fn the_mount_points_are_read_on_the_callers_thread_never_a_census_thread() {
+        use crate::anti_tamper::census::{CensusHost, Walked};
+        use std::collections::HashSet;
+        use std::thread::ThreadId;
+        #[derive(Default)]
+        struct Threads {
+            points: std::sync::Mutex<Vec<ThreadId>>,
+            walks: std::sync::Mutex<Vec<(ThreadId, bool)>>,
+        }
+        impl CensusHost for Threads {
+            fn tid(&self) -> u64 {
+                crate::anti_tamper::census::HostCensus.tid()
+            }
+            fn points(&self) -> HashSet<PathBuf> {
+                self.points
+                    .lock()
+                    .unwrap()
+                    .push(std::thread::current().id());
+                HashSet::from([PathBuf::from("/usr/lib/a-mount")])
+            }
+            fn walk(
+                &self,
+                _: &[PathBuf],
+                _: u64,
+                _: &[PathBuf],
+                points: &HashSet<PathBuf>,
+                _: Instant,
+            ) -> std::result::Result<Walked, String> {
+                let seen = points.contains(Path::new("/usr/lib/a-mount"));
+                self.walks
+                    .lock()
+                    .unwrap()
+                    .push((std::thread::current().id(), seen));
+                Ok(Walked::default())
+            }
+            fn find(
+                &self,
+                _: &[crate::anti_tamper::census::Root],
+                _: &[InodeKey],
+                _: Instant,
+            ) -> Vec<(InodeKey, PathBuf)> {
+                Vec::new()
+            }
+            fn roots(&self) -> std::result::Result<Vec<crate::anti_tamper::census::Root>, String> {
+                Ok(Vec::new())
+            }
+            fn canary(
+                &self,
+            ) -> std::result::Result<Option<crate::anti_tamper::census::Canary>, String>
+            {
+                Ok(None)
+            }
+        }
+        let threads = Arc::new(Threads::default());
+        let host: Arc<dyn CensusHost> = threads.clone();
+        let roots = vec![
+            (
+                PathBuf::from("/usr/lib/x"),
+                common::window_tree::CENSUS_SUBTREE,
+            ),
+            (PathBuf::from("/usr"), common::window_tree::CENSUS_CODE),
+        ];
+        let deadline = Instant::now() + crate::anti_tamper::census::CENSUS_DEADLINE;
+        let me = std::thread::current().id();
+        let jobs = census_jobs(&host, &roots, deadline);
+        assert_eq!(
+            *threads.points.lock().unwrap(),
+            vec![me],
+            "read once, on the caller's thread"
+        );
+        let ran = crate::anti_tamper::census::run(&host, jobs, None, &mut |_| Ok(()), deadline);
+        assert!(ran.is_ok());
+        let walks = threads.walks.lock().unwrap().clone();
+        assert_eq!(walks.len(), 2, "{walks:?}");
+        assert!(walks.iter().all(|(t, seen)| *t != me && *seen), "{walks:?}");
+        assert_eq!(
+            threads.points.lock().unwrap().len(),
+            1,
+            "never again, on a census thread"
+        );
+    }
+
+    /// The review of #685's adversarial pass (C1): the frozen files with
+    /// other names are found and marked by their own walk before the grant
+    /// is pending; the census refuses one it finds that this walk did not
+    /// (a name made between the two), naming it, and takes the window when
+    /// it finds the same names. No census on the host: refused.
+    #[test]
+    fn the_other_names_are_marked_before_the_grant_and_a_new_one_refuses() {
+        let a = (
+            InodeKey {
+                dev: 8 << 20 | 1,
+                ino: 10,
+            },
+            PathBuf::from("/root/alias-of-ls"),
+        );
+        let b = (
+            InodeKey {
+                dev: 8 << 20 | 1,
+                ino: 11,
+            },
+            PathBuf::from("/var/tmp/alias-of-sudo"),
+        );
+        let host = |first: Vec<(InodeKey, PathBuf)>, then: Vec<(InodeKey, PathBuf)>| {
+            let h: Arc<dyn crate::anti_tamper::census::CensusHost> = Arc::new(AliasHost {
+                walks: std::sync::Mutex::new(0),
+                first,
+                then,
+            });
+            Some(h)
+        };
+        let mut maps = FakeMaps::default();
+        let census = aliases_before(&mut maps, host(vec![a.clone()], vec![a.clone()]), 7).unwrap();
+        assert_eq!(maps.ops, ["alias 10 gen 7"]);
+        let notes = census_of(&mut maps, &census).unwrap();
+        assert_eq!(notes["census"]["aliases"], 1);
+        assert_eq!(maps.ops, ["alias 10 gen 7"], "marked once, before");
+        let mut maps = FakeMaps::default();
+        let census = aliases_before(
+            &mut maps,
+            host(vec![a.clone()], vec![a.clone(), b.clone()]),
+            7,
+        )
+        .unwrap();
+        let e = census_of(&mut maps, &census).unwrap_err();
+        assert!(
+            e.contains("gained another name") && e.contains("/var/tmp/alias-of-sudo"),
+            "{e}"
+        );
+        assert!(!e.contains("alias-of-ls"), "{e}");
+        let e = aliases_before(&mut FakeMaps::default(), None, 7)
+            .err()
+            .unwrap();
+        assert!(e.contains("cannot be taken"), "{e}");
     }
 
     /// A `/proc`: per pid its parent, start, kind, tracer and seccomp mode.
@@ -3609,6 +4145,11 @@ mod tests {
     }
 
     impl LineReader for FakeProc {
+        fn census(&self) -> Option<std::sync::Arc<dyn crate::anti_tamper::census::CensusHost>> {
+            Some(std::sync::Arc::new(
+                crate::anti_tamper::census::NothingFrozen,
+            ))
+        }
         fn hop(&self, pid: u32) -> std::result::Result<ProcHop, String> {
             self.0
                 .get(&pid)
@@ -3936,6 +4477,40 @@ mod tests {
     /// number — and while the grant is pending (written, nobody lifted):
     /// its refusal then zeroes the grant and takes the members and marks
     /// out; its notes go into the open record.
+    #[test]
+    fn no_window_opens_while_the_mount_guard_is_not_armed() {
+        // the review of #685 (F7): unarmed, its reach answers "the
+        // members'" for every namespace — the freeze would refuse a unit's
+        // sandbox or a container's setup: no window, nothing frozen
+        let ov = tree_override();
+        let mut maps = FakeMaps {
+            guard_unarmed: true,
+            ..FakeMaps::default()
+        };
+        let mut gate = TestGate {
+            before: Ok(serde_json::Value::Null),
+            pending: Ok(serde_json::Value::Null),
+            asked: Vec::new(),
+        };
+        let e = gated(&ov, &mut maps, &mut gate).unwrap_err();
+        assert!(e.contains("mount guard is not armed"), "{e}");
+        assert!(
+            !maps.ops.iter().any(|o| o.starts_with("grant gen 1")),
+            "{:?}",
+            maps.ops
+        );
+        assert!(
+            !maps.ops.iter().any(|o| o.starts_with("alias")),
+            "{:?}",
+            maps.ops
+        );
+        assert_eq!(maps.ops.last().map(String::as_str), Some("clear members"));
+        assert!(maps.members.is_empty() && !ov.tree_window_open());
+        // armed: the same arming opens
+        let mut maps = FakeMaps::default();
+        assert!(gated(&ov, &mut maps, &mut gate).is_ok());
+    }
+
     #[test]
     fn the_gate_refuses_before_the_freeze_or_while_the_window_is_pending() {
         let ov = tree_override();
@@ -4348,6 +4923,11 @@ mod tests {
     struct CgroupReader(FakeProc, std::result::Result<Vec<(InodeKey, u8)>, String>);
 
     impl LineReader for CgroupReader {
+        fn census(&self) -> Option<std::sync::Arc<dyn crate::anti_tamper::census::CensusHost>> {
+            Some(std::sync::Arc::new(
+                crate::anti_tamper::census::NothingFrozen,
+            ))
+        }
         fn hop(&self, pid: u32) -> std::result::Result<ProcHop, String> {
             self.0.hop(pid)
         }
@@ -4486,6 +5066,11 @@ mod tests {
     }
 
     impl LineReader for FlowProc {
+        fn census(&self) -> Option<std::sync::Arc<dyn crate::anti_tamper::census::CensusHost>> {
+            Some(std::sync::Arc::new(
+                crate::anti_tamper::census::NothingFrozen,
+            ))
+        }
         fn hop(&self, pid: u32) -> std::result::Result<ProcHop, String> {
             self.base.hop(pid)
         }

@@ -1527,6 +1527,16 @@ pub enum FsProtectOperation {
     /// through and recorded by default; the fields as
     /// [`Self::BdevPassthrough`]'s.
     BdevPassthroughNoted,
+    /// The review of #685 (lot 2.8e): an outsider's mount, unmount or move
+    /// that would change what holds the system code a tree window freezes,
+    /// refused while the window is open (the freeze's own record). The
+    /// target the frozen object's inode.
+    FreezeMount,
+    /// The review of #685 (lot 2.8e): an outsider's change of a root-owned
+    /// regular file on a device that holds the frozen code, reached through
+    /// a handle (no path places it), refused while a tree window is open.
+    /// The target the file's inode.
+    FreezeHandle,
     /// Wire byte the agent does not recognise (forward-compatible
     /// safety net).
     Unknown(u8),
@@ -1602,6 +1612,8 @@ impl FsProtectOperation {
             crate::wire::FS_OP_BDEV_WRITE_NOTED => Self::BdevWriteNoted,
             crate::wire::FS_OP_BDEV_PASSTHROUGH => Self::BdevPassthrough,
             crate::wire::FS_OP_BDEV_PASSTHROUGH_NOTED => Self::BdevPassthroughNoted,
+            crate::wire::FS_OP_FREEZE_MOUNT => Self::FreezeMount,
+            crate::wire::FS_OP_FREEZE_HANDLE => Self::FreezeHandle,
             other => Self::Unknown(other),
         }
     }
@@ -1675,6 +1687,8 @@ impl FsProtectOperation {
             Self::BdevWriteNoted => "bdev_write_noted",
             Self::BdevPassthrough => "bdev_passthrough",
             Self::BdevPassthroughNoted => "bdev_passthrough_noted",
+            Self::FreezeMount => "freeze_mount",
+            Self::FreezeHandle => "freeze_handle",
             Self::Unknown(_) => "unknown",
         }
     }
@@ -2685,6 +2699,18 @@ mod tests {
                 FsProtectOperation::BdevPassthroughNoted,
                 "bdev_passthrough_noted",
             ),
+            // the review of #685: the freeze's own mount refusal, and its
+            // refusal of a change through a handle
+            (
+                crate::wire::FS_OP_FREEZE_MOUNT,
+                FsProtectOperation::FreezeMount,
+                "freeze_mount",
+            ),
+            (
+                crate::wire::FS_OP_FREEZE_HANDLE,
+                FsProtectOperation::FreezeHandle,
+                "freeze_handle",
+            ),
         ];
         for (byte, op, name) in cases {
             assert_eq!(FsProtectOperation::from_wire(byte), op);
@@ -2713,8 +2739,10 @@ mod tests {
             assert_eq!(op.as_str(), name, "{code}");
         }
         // lot 2.2's five and lot 2.3a's eight (the review of #647: three
-        // more, the block devices' records let through and their commands)
-        assert_eq!(landed, 13);
+        // more, the block devices' records let through and their commands);
+        // the review of #685 two more (the freeze's mount and handle
+        // refusals)
+        assert_eq!(landed, 15);
     }
 
     /// Lot 2.3a: the window record's kinds and classes are the wire's, byte

@@ -674,6 +674,20 @@ impl Rule for NnLAt001AntiTamperDenial {
                  — its page stores would reach the file with no further check, inside a \
                  trusted-installer window too"
             ),
+            // The review of #685: the freeze of the system code while a
+            // tree window is open (D5), recorded as itself.
+            FsProtectOperation::FreezeMount => format!(
+                "to mount over, unmount or move what holds the system code a \
+                 trusted-installer window's tree runs (the frozen object, inode \
+                 {target_dev}:{target_ino}), from outside the tree while the window is open — \
+                 the freeze of the system code, not the mount guard"
+            ),
+            FsProtectOperation::FreezeHandle => format!(
+                "to change a root-owned file on a file system that holds the frozen system \
+                 code (inode {target_dev}:{target_ino}), reached through a handle — no path \
+                 tells where it is — from outside a trusted-installer window's tree while the \
+                 window is open (knfsd writing an export through a cold handle meets it too)"
+            ),
             // Lot 2.3: the ancestors of the agent's paths, the block devices
             // under its files.
             FsProtectOperation::AncestorRename => format!(
@@ -1849,6 +1863,9 @@ mod tests {
             FsProtectOperation::BdevPassthrough,
             FsProtectOperation::BdevWriteNoted,
             FsProtectOperation::BdevPassthroughNoted,
+            // the review of #685
+            FsProtectOperation::FreezeMount,
+            FsProtectOperation::FreezeHandle,
         ] {
             let v = NnLAt001AntiTamperDenial
                 .evaluate(&denial(op))
@@ -2381,6 +2398,13 @@ mod tests {
             (FsProtectOperation::BdevWrite, "block device"),
             (FsProtectOperation::BdevRead, "kernel-read option"),
             (FsProtectOperation::FdReceive, "protected inode 9:709"),
+            // the review of #685 (F1, F3): the freeze's own records, named as
+            // the freeze — not as the mount guard
+            (
+                FsProtectOperation::FreezeMount,
+                "the freeze of the system code, not the mount guard",
+            ),
+            (FsProtectOperation::FreezeHandle, "reached through a handle"),
         ] {
             let v = r(&denial(op));
             assert_eq!(v.severity, Severity::High, "{op}");

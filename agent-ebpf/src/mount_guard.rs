@@ -781,6 +781,29 @@ pub(crate) fn tree_umount_reaches_members(mnt: u64) -> u64 {
     }
 }
 
+/// The review of #685 (F9): whether the mount `mnt` (a `struct vfsmount
+/// *`, a scalar) is its tree's root, its own parent — a detached
+/// `open_tree` clone (a namespace's root, which the kernel never moves) —
+/// for the freeze's move judge: 1 when it is. An offset unknown, or the
+/// mount unread: 0 (attached: held, never let through).
+#[inline(never)]
+pub(crate) fn tree_mount_detached(mnt: u64) -> u64 {
+    // SAFETY: the mount is read through `bpf_probe_read_kernel` only (a
+    // fault reads zeros)
+    unsafe {
+        let Some(o) = Offs::load() else {
+            return 0;
+        };
+        let m = mnt as *const u8;
+        if m.is_null() {
+            return 0;
+        }
+        let real = real_mount(o, m);
+        let parent = peek_ptr(real.add(o.mnt_parent as usize));
+        (!parent.is_null() && parent == real) as u64
+    }
+}
+
 /// Lot 2.8e (F3): the dentry `depth` + 1 mounts below the top of the stack
 /// at the `struct path` `path` (a scalar) — the mount point beneath its
 /// mount's root, then beneath that one's parent's root … — or 0 when the

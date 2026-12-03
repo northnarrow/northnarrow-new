@@ -931,6 +931,14 @@ impl<H: DecisionHost> TriggerDetector<H> {
                     // attacker's socket must not steer the ladder at an
                     // innocent process).
                     TriggerType::DefenseImpairment
+                } else if *operation == nn_model::FsProtectOperation::FreezeHandle {
+                    // The review of #685 (F3): a change of a root-owned file
+                    // on the frozen code's device reached through a handle,
+                    // whose path nothing can tell, refused while a tree window
+                    // is open — knfsd writes a `no_root_squash` export's file
+                    // through a cold handle too: refused and signed, ENGAGED,
+                    // never a COMBAT lock on its own.
+                    TriggerType::DefenseImpairment
                 } else if *pid == 1 {
                     TriggerType::RelayedTamperAttempt
                 } else if is_package_file_operation(*operation)
@@ -5288,8 +5296,9 @@ mod tests {
         // under the kernel-read option, and a fatal signal let through, two
         // more; the review of #647: a block device's raw write and command
         // let through and recorded, two more (the command refused under the
-        // option is decisive)
-        assert_eq!((minor, sole), (29, 7));
+        // option is decisive); the review of #685: the freeze's refusal of a
+        // change through a handle, one more (its mount refusal is decisive)
+        assert_eq!((minor, sole), (30, 7));
         use common::wire as w;
         for decisive in [
             w::FS_OP_UNLINK,
@@ -5326,10 +5335,15 @@ mod tests {
             // the review of #647: a passthrough command refused under the
             // kernel-read option
             w::FS_OP_BDEV_PASSTHROUGH,
+            // the review of #685: the freeze's mount refusal
+            w::FS_OP_FREEZE_MOUNT,
         ] {
             assert!(!w::is_minor_denial(decisive), "{decisive}");
         }
         for minor in [
+            // the review of #685: the freeze's refusal of a change through
+            // a handle (an impairment: knfsd's cold handles meet it)
+            w::FS_OP_FREEZE_HANDLE,
             w::FS_OP_KPROBES,
             w::FS_OP_LOCKDOWN,
             w::FS_OP_NICE,
@@ -5585,6 +5599,9 @@ mod tests {
             // the review of #647: a passthrough command refused under the
             // kernel-read option
             Op::BdevPassthrough,
+            // the review of #685 (F1): an outsider's mount, unmount or move
+            // over the code a tree window freezes
+            Op::FreezeMount,
         ] {
             assert_eq!(
                 det.detect(&ev(9999, op), &[]),
@@ -5601,6 +5618,16 @@ mod tests {
             det.detect(&ev(9999, Op::BdevRead), &[]),
             vec![TriggerType::SensitiveFileAccess]
         );
+        // the review of #685 (F3): a change through a handle of a root-owned
+        // file on the frozen code's device (knfsd's cold handle meets it) is
+        // an impairment, never a COMBAT lock — PID 1's too
+        for pid in [1, 9999] {
+            assert_eq!(
+                det.detect(&ev(pid, Op::FreezeHandle), &[]),
+                vec![TriggerType::DefenseImpairment],
+                "{pid}"
+            );
+        }
         for pid in [1, 9999] {
             // the review of #647: nor a block device's raw write or command
             // let through and recorded (High by its rule)

@@ -203,8 +203,12 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
     (`/etc/alternatives`, `/var/lib/dpkg/alternatives`,
     `/var/lib/alternatives`), the shell libraries maintainer scripts and
     `update-initramfs` source (`/usr/share/debconf`,
-    `/usr/share/initramfs-tools`), and `/`, `/etc`, `/var` and `/run`
-    themselves (a rename, a mount over them, an unmount of a copy);
+    `/usr/share/initramfs-tools`), `/etc`, `/var` and `/run` themselves
+    (a rename, a mount over them, an unmount or a move of a mount laid
+    over them), and `/` for one thing only: the lazy unmount of a copy of
+    it (a bind or an rbind of the root, seen by the window's tree: `umount
+    -l` of it takes the copies of other mounts with it and reaches the
+    originals by propagation — a plain `umount` of it is not judged);
   - every `binfmt_misc` file system, wherever it is mounted.
 
   Each attempt is refused and signed High. Two more are refused to an
@@ -216,12 +220,22 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
   regular file reached through a handle or an `O_PATH` descriptor reopened
   (its place unreadable) is refused a write, a change of its attributes or
   extended attributes, a shared writable mapping and a new name
-  (`linkat(AT_EMPTY_PATH)`); one with several names (a hard link made
-  before the window in a directory the freeze does not cover) is refused a
-  change of its content or attributes — its names stay free (an unlink, a
-  rename). An outsider's shared writable mapping of a frozen file (`mmap`
-  with `MAP_SHARED` of a descriptor open for writing, `mprotect` adding
-  `PROT_WRITE` to one) is refused as a write is, and so are its unmount or
+  (`linkat(AT_EMPTY_PATH)`) — signed as an impairment, not as a tamper
+  (no path tells which file it is; knfsd writing a `no_root_squash`
+  export's file through a cold handle meets it: see the known
+  limitations). A frozen file that had other names when the window
+  opened (a hard link made before it, in a directory the freeze does not
+  cover: the census below finds each one, before the grant takes effect)
+  is refused a change of its content or attributes through any of them —
+  its names stay free (an unlink, a rename); a new name for a frozen file
+  is refused. Any other file with several names is not judged: a
+  container runtime's image layers, a backup's link tree (`rsync
+  --link-dest`, `rsnapshot`, `cp -al`), knfsd. An outsider's shared
+  writable mapping of a frozen file (`mmap` with `MAP_SHARED` of a
+  descriptor open for writing, `mprotect` adding `PROT_WRITE` to one) is
+  refused as a write is — judged again where the kernel links the
+  mapping, so a call that passed its first check before the window and
+  waited for its process's memory lock is judged too — and so are its unmount or
   move of a mount whose root is frozen (a cover laid over the code before
   the window keeps covering it) and a mount stacked on one that covers a
   frozen object. A memfd, a file of another file system, a container's
@@ -237,10 +251,13 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
   gets outside any window (the kernel's own answer, such as AlmaLinux 9's
   `EPERM` for a pidfd's read-write reopen). A mount is judged only in PID 1's
   mount namespace, where the window's processes run (and a mount whose
-  propagation reaches it): systemd's sandboxes for its units
-  (`ProtectSystem=`, `ProtectKernelModules=`, `PrivateTmp=`) and
-  containers mount what they need, so a unit restarted inside a window
-  starts normally. A shared writable mapping of the frozen code made
+  propagation reaches it); a change of propagation alone is never judged
+  (`mount --make-rslave /`, `--make-private`: the first call of every
+  fresh mount namespace — systemd's sandboxes for its units, with
+  `PrivateTmp=`, `ProtectSystem=`, `ProtectHome=` …, containers, `unshare
+  -m`, `ip netns exec`). Before lot 2.8e's review it was refused on `/`,
+  and such a unit restarted inside a window failed (`226/NAMESPACE`).
+  A shared writable mapping of the frozen code made
   before the window refuses the window (below); one made inside it by an
   outsider is refused. Not covered: a descriptor opened for writing through
   an overlay or a FUSE passthrough file before the window, mapped inside
@@ -277,15 +294,36 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
   - a mount lies on or below a frozen directory or one of the files and
     directories checked below (a cover: the check would read the cover,
     not what it hides), or an overlay writes to one (its upper layer or work
-    directory there), in PID 1's mount namespace or any other;
-  - a process holds a shared writable mapping of the frozen code, read
-    from every process's `/proc/<pid>/maps` (a mapping whose path no
-    longer names its file is looked up by inode among the frozen
-    directories of its file system); a process whose mappings or whose
-    mount namespace's mounts cannot be read, a directory of that search
-    that cannot be read, no answer within 20 s, or a wrap of the process
-    ids during the read, refuses it too. Stop that process (or unmount
-    that mount), then ask again.
+    directory there), in PID 1's mount namespace or any other
+    (another namespace's is read through a process of it: best effort, a
+    namespace no process is in is not met; a process that ends while it is
+    read is passed over);
+  - a frozen file is mapped shared and writable by some process (the
+    census, since lot 2.8e's review: every frozen regular file is
+    `stat`ed by two threads of the agent and the kernel reads, for each,
+    its own count of the shared mappings of a descriptor opened for
+    writing — kept at every map, unmap, fork and exit, so no process list
+    is read and none can be missed). The refusal names the file: find its
+    holder with `fuser -v <file>`, stop it, then ask again. The census
+    also refuses when it cannot be whole: the kernel counted fewer (or
+    more) frozen files than the agent read, a count it could not read, a
+    frozen directory that cannot be read, a frozen root on an overlay or a
+    FUSE file system (`systemd-sysext` merges one over `/usr`: no window
+    while it is merged), more than 4 million names or 20 s. No window
+    opens either while the mount guard is not armed (an offset it needs
+    unknown on the kernel, or not attached): the freeze could not tell the
+    window's mount namespace from a sandboxed unit's or a container's.
+    Before its
+    counts, the kernel must read the census's own file — a `memfd` the
+    agent maps shared and writable twice — as mapped twice: a kernel whose
+    count the agent cannot prove that way (an offset that reads another
+    field, an accounting this build does not know) refuses every window,
+    named, rather than trusting a count of 0. The frozen files with other
+    names are found by a walk of their own before the grant takes effect,
+    and marked by their inode (above); a frozen file the census finds with
+    a name that walk did not see (a hard link made while the window was
+    being opened) refuses the window. Its figures are noted in the open
+    record (`census`: files, names, aliases, milliseconds of both walks).
 
   Then it compares the files of
   those hook directories, the loader's configuration and the interpreters'

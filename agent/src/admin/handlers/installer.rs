@@ -152,9 +152,10 @@ pub(in crate::admin) struct TreeHost<'a> {
     pub installed_admin: Option<(u64, u64)>,
     pub legacy_tiocsti: Option<String>,
     pub pregrant: &'a dyn Fn() -> super::pregrant::PregrantReport,
-    /// Lot 2.8e (A1, A6): what holds the frozen code beyond the freeze's
-    /// hooks — a cover on a frozen or checked path, a writable shared
-    /// mapping of the frozen code taken before the window.
+    /// Lot 2.8e (A1): what holds the frozen code beyond the freeze's hooks
+    /// — a cover on a frozen or checked path, an overlay writing to one
+    /// (the review of #685: the writable shared mappings are the census's,
+    /// `nn_linux::anti_tamper::census`).
     pub holds: &'a dyn Fn() -> super::grant_holds::HoldsReport,
     /// The fix round of #654 (decision 3): the package managers' locks.
     pub locks: &'a dyn nn_linux::anti_tamper::package_lock::LockProbe,
@@ -259,14 +260,13 @@ impl nn_linux::anti_tamper::trusted_installer::ArmGate for TreeGate<'_> {
                 holds.covers.join("; ")
             ));
         }
-        if !holds.mappings.is_empty() {
+        if !holds.overlays.is_empty() {
             return Err(format!(
-                "the frozen system code held from before the window (a writable shared mapping, \
-                 an overlay writing to it, or a process not read whole): {} (no hook sees a \
-                 store through a mapping; end that process or its mount before the window; {} \
-                 processes read in {} ms)",
-                holds.mappings.join("; "),
-                holds.processes,
+                "an overlay writes to the frozen system code from another mount namespace, or a \
+                 namespace could not be read: {} (unmount it before the window; {} namespaces \
+                 read in {} ms)",
+                holds.overlays.join("; "),
+                holds.namespaces,
                 holds.millis
             ));
         }
@@ -308,7 +308,7 @@ impl nn_linux::anti_tamper::trusted_installer::ArmGate for TreeGate<'_> {
         }
         let row = |f: &super::pregrant::Foreign| serde_json::json!({ "path": f.path, "sha256": hex::encode(f.sha256), "why": f.why, "what": f.what });
         Ok(serde_json::json!({
-            "holds": { "processes": holds.processes, "millis": holds.millis },
+            "holds": { "namespaces": holds.namespaces, "millis": holds.millis },
             "pregrant": {
                 "checked": report.checked,
                 "millis": report.millis,
@@ -538,6 +538,11 @@ mod tree_tests {
     struct Fake;
 
     impl LineReader for Fake {
+        fn census(&self) -> Option<std::sync::Arc<dyn nn_linux::anti_tamper::census::CensusHost>> {
+            Some(std::sync::Arc::new(
+                nn_linux::anti_tamper::census::NothingFrozen,
+            ))
+        }
         fn hop(&self, pid: u32) -> std::result::Result<ProcHop, String> {
             let (ppid, start_ticks) = match pid {
                 300 => (1, 30),
@@ -685,23 +690,26 @@ mod tree_tests {
         assert!(g.hold.is_some());
     }
 
-    /// Lot 2.8e (A1, A6): a cover on a frozen or checked path, or a
-    /// writable shared mapping of the frozen code taken before the window,
-    /// refuses the grant while it is pending — named, before the pre-grant
-    /// check reads (a cover would show it the cover); a host with neither
-    /// opens as before.
+    /// Lot 2.8e (A1): a cover on a frozen or checked path, or an overlay
+    /// writing to the frozen code from another namespace, refuses the grant
+    /// while it is pending — named, before the pre-grant check reads (a
+    /// cover would show it the cover); a host with neither opens as before.
+    /// The review of #685 (F2): a writable shared mapping is the census's
+    /// (`trusted_installer`'s `a_shared_writable_mapping_of_the_frozen_code_
+    /// refuses_the_grant_named`), no longer a finding of the `/proc` scan.
     #[test]
-    fn a_cover_or_a_writable_shared_mapping_of_the_frozen_code_refuses_the_grant() {
+    fn a_cover_or_an_overlay_writing_to_the_frozen_code_refuses_the_grant() {
         use nn_linux::anti_tamper::trusted_installer::ArmGate;
         let covered = || HoldsReport {
             covers: vec!["/etc/apt/apt.conf.d (tmpfs, mount 99)".to_string()],
             ..HoldsReport::default()
         };
         let mapped = || HoldsReport {
-            mappings: vec![
-                "pid 500 (/usr/bin/x) maps /usr/lib/x.so (frozen: /usr/lib/x.so)".to_string(),
+            overlays: vec![
+                "pid 500's mount namespace: the overlay at /mnt/o (mount 91) writes to /usr/lib/u"
+                    .to_string(),
             ],
-            processes: 120,
+            namespaces: 12,
             millis: 9,
             ..HoldsReport::default()
         };
@@ -720,7 +728,7 @@ mod tree_tests {
         };
         let e = gate(&h, &[]).while_pending().unwrap_err();
         assert!(
-            e.contains("writable shared mapping") && e.contains("pid 500"),
+            e.contains("overlay writes to the frozen system code") && e.contains("pid 500"),
             "{e}"
         );
         // read first: a planted hook beneath a cover is not what is named
@@ -730,9 +738,9 @@ mod tree_tests {
         };
         let e = gate(&h, &[]).while_pending().unwrap_err();
         assert!(!e.contains("99planted"), "{e}");
-        // neither: it opens, the processes read noted
+        // neither: it opens, the namespaces read noted
         let quiet = || HoldsReport {
-            processes: 120,
+            namespaces: 12,
             millis: 9,
             ..HoldsReport::default()
         };
@@ -741,7 +749,7 @@ mod tree_tests {
             ..host(&clean, None)
         };
         let notes = gate(&h, &[]).while_pending().expect("opens");
-        assert_eq!(notes["holds"]["processes"], 120);
+        assert_eq!(notes["holds"]["namespaces"], 12);
     }
 
     /// Lot 2.3b: a tree grant refused by the admission policy (a root that
@@ -816,6 +824,13 @@ mod tree_tests {
         use sha2::Digest;
         struct Sh(String);
         impl LineReader for Sh {
+            fn census(
+                &self,
+            ) -> Option<std::sync::Arc<dyn nn_linux::anti_tamper::census::CensusHost>> {
+                Some(std::sync::Arc::new(
+                    nn_linux::anti_tamper::census::NothingFrozen,
+                ))
+            }
             fn hop(&self, _pid: u32) -> std::result::Result<ProcHop, String> {
                 Err("unused".to_string())
             }
@@ -857,6 +872,13 @@ mod tree_tests {
     fn a_script_root_whose_script_is_no_package_s_is_refused() {
         struct Script;
         impl LineReader for Script {
+            fn census(
+                &self,
+            ) -> Option<std::sync::Arc<dyn nn_linux::anti_tamper::census::CensusHost>> {
+                Some(std::sync::Arc::new(
+                    nn_linux::anti_tamper::census::NothingFrozen,
+                ))
+            }
             fn hop(&self, pid: u32) -> std::result::Result<ProcHop, String> {
                 let (ppid, start_ticks) = match pid {
                     300 => (1, 30),

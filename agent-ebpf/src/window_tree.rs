@@ -76,13 +76,16 @@ use northnarrow_common::window_tree::{
     EVICT_FULL, EVICT_MAP, EVICT_TRACED, MEMBER_LIFT, MEMBER_NONE,
 };
 use northnarrow_common::window_tree::{
-    code_name_tail, code_object, device_frozen, device_mark_key, freeze_refuses, frozen_verdict, inode_rule_judges,
-    inode_rule_refuses, is_handle_open, kernel_object_fs, lease_applies, pseudo_file, shared_mapping, BINFMTFS_MAGIC,
-    FREEZE_WALK,
+    alias_frozen, canary_word, census_block, census_counts, code_name_tail, code_object, device_frozen, device_mark_key,
+    freeze_refuses,
+    frozen_verdict, held_verdict, inode_rule_judges, inode_rule_refuses, inode_rule_signs, is_handle_open,
+    kernel_object_fs, lease_applies, pseudo_file, shared_mapping, BINFMTFS_MAGIC, CENSUS_BLOCK_WORDS,
+    CENSUS_CANARY, CENSUS_CANARY_READ, CENSUS_CODE, CENSUS_HIT, CENSUS_HITS, CENSUS_SEEN, CENSUS_SUBTREE,
+    CENSUS_TID_CODE, CENSUS_TID_SUBTREE, CENSUS_UNREAD, FREEZE_WALK,
 };
 use northnarrow_common::wire::{
     start_ticks, FrozenName, FsGrantV2, InodeKey, TreeMember, DENIAL_WINDOW_EXEC_EVICTED, DENIAL_WINDOW_PID1_LEASE,
-    FS_OP_CGROUP_FREEZE, FS_OP_MOUNT, LEASE_REMOVE, WINDOW_EVENT_LEASE_USED, WINDOW_LEASES_MAX,
+    FS_OP_CGROUP_FREEZE, FS_OP_FREEZE_MOUNT, LEASE_REMOVE, WINDOW_EVENT_LEASE_USED, WINDOW_LEASES_MAX,
     FS_OP_CGROUP_KILL, FS_OP_READ, FS_OP_SHARED_MAP, FS_OP_WRITE,
     DENIAL_WINDOW_NONE, DENIAL_WINDOW_OUTSIDER, FS_OP_FD_RECEIVE, FS_OP_PTRACE,
     WINDOW_EVENT_CLOSE, WINDOW_EVENT_EVICTION, WINDOW_EVENT_OUTSIDER_REFUSED,
@@ -90,7 +93,7 @@ use northnarrow_common::wire::{
 
 use crate::btf_offsets::{
     CRED_USER_NS_OFFSET, DENTRY_D_INODE_OFFSET, DENTRY_D_NAME_OFFSET, DENTRY_D_PARENT_OFFSET,
-    FILE_F_INODE_OFFSET, FILE_F_MODE_OFFSET, FILE_F_PATH_OFFSET, INODE_I_MODE_OFFSET, INODE_I_NLINK_OFFSET,
+    FILE_F_INODE_OFFSET, FILE_F_MODE_OFFSET, FILE_F_PATH_OFFSET, INODE_I_MODE_OFFSET,
     LINUX_BINPRM_FILE_OFFSET,
     MM_STRUCT_ENV_END_OFFSET, MM_STRUCT_ENV_START_OFFSET, NSPROXY_PID_NS_FOR_CHILDREN_OFFSET,
     PATH_DENTRY_OFFSET, PATH_MNT_OFFSET, PF_IO_WORKER, PID_NAMESPACE_INUM_OFFSET, QSTR_LEN_OFFSET, QSTR_NAME_OFFSET,
@@ -103,7 +106,7 @@ use crate::btf_offsets::{
     VM_AREA_STRUCT_VM_FILE_OFFSET, VM_AREA_STRUCT_VM_FLAGS_OFFSET,
 };
 use crate::window_maps::{
-    emit_window_event, FROZEN_INODES, FROZEN_NAMES, FS_GRANT_V2, TREE_CGROUP_FILES, TREE_MEMBERS, TREE_PENDING,
+    emit_window_event, FROZEN_ALIASES, FROZEN_CENSUS, FROZEN_INODES, FROZEN_NAMES, FS_GRANT_V2, TREE_MMAP_INTENT, TREE_CGROUP_FILES, TREE_MEMBERS, TREE_PENDING,
     WINDOW_LEASES,
 };
 
@@ -891,50 +894,48 @@ unsafe fn walk_body(dentry: u64, operation: u64, request: u64) -> u64 {
 }
 
 /// Lot 2.8e (D5's alias model, A3, A2): the inode's own rule, once the
-/// freeze's walk from `dentry` (a scalar) met no mark of `generation` — a
-/// root-owned regular file on a device that holds the window's code
-/// ([`FROZEN_INODES`]' device mark, `window_tree::device_frozen`) is
-/// refused the change `operation` (`window_tree::inode_rule_refuses`):
-/// `disconnected` (the dentry is its own parent: a handle's, named "/",
-/// reached by an `O_PATH` handle's reopen through `/proc/self/fd` or a
-/// `linkat(AT_EMPTY_PATH)`) a write, a setattr, an extended attribute, a
-/// shared mapping or a new name; or, with other names (`i_nlink` above 1:
-/// a hard link made before the window, in a directory no mark covers),
-/// its content and attributes. Its `i_nlink` unread: taken as several
-/// names (fails closed), as when this kernel's BTF lacks the field. 1 when
-/// refused, signed (`operation`, the inode's key). A global function: one
+/// freeze's walk from `dentry` (a scalar) met no mark of `generation`
+/// (`window_tree::inode_rule_refuses`). The review of #685 (F3): a frozen
+/// regular file the census found with other names ([`FROZEN_ALIASES`]: a
+/// hard link made before the window, in a directory no mark covers) is
+/// refused a change of its content or attributes by any name, signed with
+/// the hook's `operation`; a root-owned regular file on a device that
+/// holds the window's code ([`FROZEN_INODES`]' device mark) reached
+/// through a handle (`disconnected`: the dentry is its own parent, named
+/// "/": an `O_PATH` handle's reopen through `/proc/self/fd`, a
+/// `linkat(AT_EMPTY_PATH)`, knfsd's cold handle) is refused a write, a
+/// setattr, an extended attribute, a shared mapping and a new name, signed
+/// `FS_OP_FREEZE_HANDLE` (`window_tree::inode_rule_signs`: an impairment —
+/// no path tells which file it is). 1 when refused. A global function: one
 /// call at the end of a walk.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn nn_tree_inode_rule(dentry: u64, generation: u64, operation: u64, disconnected: u64) -> u64 {
     // SAFETY: the dentry and its inode are read through the helper only;
-    // the map is this object's.
+    // the maps are this object's.
     unsafe {
         let d0 = dentry as *const u8;
         let op = operation as u8;
         let disc = disconnected != 0;
-        // an operation the rule never judges (an unlink, a rename, a mount
-        // …): nothing read
-        if d0.is_null() || !inode_rule_judges(op, disc, u32::MAX) {
+        // an operation the rule never judges (an unlink, a rename, a mount,
+        // a link by a name …): nothing read
+        if d0.is_null() || !inode_rule_judges(op, disc, true) {
             return 0;
         }
         let Some(inode) = read_ptr(d0.add(off!(DENTRY_D_INODE_OFFSET))) else {
             return 0;
         };
-        let (mode, uid, _) = inode_class(inode);
-        // a field this kernel's BTF lacks is never read at a guessed offset
-        let nlink = match off_opt!(INODE_I_NLINK_OFFSET) {
-            Some(o) => read_u32(inode.add(o)).unwrap_or(u32::MAX),
-            None => u32::MAX,
-        };
         let Some(key) = crate::inode_protect::read_inode_key(inode as *const c_void) else {
             return 0;
         };
-        let marked = device_frozen(FROZEN_INODES.get(&device_mark_key(key.dev)), generation);
-        if !inode_rule_refuses(op, disc, nlink, mode, uid, marked) {
+        let alias = alias_frozen(FROZEN_ALIASES.get(&key), generation);
+        let (mode, uid, _) = inode_class(inode);
+        let marked = disc && device_frozen(FROZEN_INODES.get(&device_mark_key(key.dev)), generation);
+        if !inode_rule_refuses(op, disc, alias, mode, uid, marked) {
             return 0;
         }
-        crate::inode_protect::emit_attempt(op, key);
+        let signed = inode_rule_signs(op, alias);
+        crate::inode_protect::emit_attempt(signed, key);
         1
     }
 }
@@ -1053,11 +1054,23 @@ pub extern "C" fn nn_tree_handle_open(inode: u64, write: u64) -> u64 {
 #[lsm(hook = "sb_mount")]
 pub fn tree_frz_mount(ctx: LsmContext) -> i32 {
     // SAFETY: the path is read through the helper only.
-    unsafe { frozen_path(raw_arg(&ctx, 1)) }
+    unsafe {
+        // the review of #685 (F1): a change of propagation alone (`mount
+        // --make-rslave /`: the first call of every fresh mount namespace —
+        // a unit's sandbox, runc, `unshare -m`, `ip netns exec`) changes no
+        // mount's root, place or children, nothing a member sees: let
+        // through on every mark, in every namespace (`mount_guard::
+        // regroups`, `path_mount`'s order)
+        if northnarrow_common::mount_guard::regroups(raw_arg(&ctx, 3)) {
+            return 0;
+        }
+        frozen_path(raw_arg(&ctx, 1))
+    }
 }
 
 /// Lot 2.3b (D5): `move_mount`'s target (argument 1). Lot 2.8e (A1): and
-/// the mount it moves away (argument 0, [`held_mount`]).
+/// the mount it moves away (argument 0, [`held_mount`]; the review of
+/// #685: a detached tree — an `open_tree` clone — moved reveals nothing).
 #[lsm(hook = "move_mount")]
 pub fn tree_frz_move(ctx: LsmContext) -> i32 {
     // SAFETY: as above.
@@ -1065,7 +1078,7 @@ pub fn tree_frz_move(ctx: LsmContext) -> i32 {
         let from = raw_arg(&ctx, 0) as *const u8;
         if !from.is_null() {
             if let Some(mnt) = read_ptr(from.add(off!(PATH_MNT_OFFSET))) {
-                if held_mount(mnt as u64) {
+                if held_mount(mnt as u64, false, true) {
                     return -EPERM;
                 }
             }
@@ -1074,17 +1087,20 @@ pub fn tree_frz_move(ctx: LsmContext) -> i32 {
     }
 }
 
+/// `MNT_DETACH` (include/linux/fs.h): a lazy unmount, its submounts with it.
+const MNT_DETACH: u64 = 0x2;
+
 /// Lot 2.8e (A1): `sb_umount(struct vfsmount *mnt, int flags)` — an
-/// outsider's unmount, lazy or not, of a mount that holds the frozen code
-/// ([`held_mount`]) while a window is open: what it covers would show
-/// through (a copy bound over a hook directory before the window, hiding
-/// a planted hook from the pre-grant check). Its own program beside the
-/// mount guard's.
+/// outsider's unmount of a mount that holds the frozen code
+/// ([`held_mount`]; lazy or not, `flags`) while a window is open: what it
+/// covers would show through (a copy bound over a hook directory before
+/// the window, hiding a planted hook from the pre-grant check). Its own
+/// program beside the mount guard's.
 #[lsm(hook = "sb_umount")]
 pub fn tree_frz_umount(ctx: LsmContext) -> i32 {
     // SAFETY: the mount is read through the helper only.
     unsafe {
-        if held_mount(raw_arg(&ctx, 0)) {
+        if held_mount(raw_arg(&ctx, 0), raw_arg(&ctx, 1) & MNT_DETACH != 0, false) {
             -EPERM
         } else {
             0
@@ -1093,17 +1109,20 @@ pub fn tree_frz_umount(ctx: LsmContext) -> i32 {
 }
 
 /// Lot 2.8e (A1): whether the mount `mnt` (a `struct vfsmount *`, a
-/// scalar), unmounted or moved away by the caller, holds the frozen code
-/// — an outsider while a window is open, the mount's root carrying a
-/// subtree's or an object's own mark of the window (`stat` followed the
-/// mount at the grant: a cover's root is what was marked; every ancestor
-/// of a frozen subtree or hook directory is marked, `/etc`, `/var`, `/run`
-/// included), and the mount in PID 1's namespace or propagating there
-/// (`mount_guard::tree_umount_reaches_members`). A prefix's code mark alone
-/// (`/boot`, `/opt`: an automount's expiry) holds nothing. Signed
-/// (`FS_OP_MOUNT`, the root's key).
+/// scalar), unmounted (`lazy`: `MNT_DETACH`) or moved away (`moving`) by
+/// the caller, holds the frozen code — an outsider while a window is open,
+/// the mount's root carrying a subtree's or an object's own mark of the
+/// window (`stat` followed the mount at the grant: a cover's root is what
+/// was marked; every ancestor of a frozen subtree or hook directory is
+/// marked, `/etc`, `/var`, `/run` included), and the mount in PID 1's
+/// namespace or propagating there (`mount_guard::tree_umount_reaches_members`).
+/// The review of #685 (`window_tree::held_verdict`): a detached tree moved
+/// is not held; `/`'s hold alone (a copy of the root, a second mount of the
+/// root device) only for a lazy unmount. A prefix's
+/// code mark alone (`/boot`, `/opt`: an automount's expiry) holds nothing.
+/// Signed `FS_OP_FREEZE_MOUNT` (the root's key).
 #[inline(always)]
-unsafe fn held_mount(mnt: u64) -> bool {
+unsafe fn held_mount(mnt: u64, lazy: bool, moving: bool) -> bool {
     // SAFETY: the mount, its root and the root's inode are read through
     // the helper only; the map is this object's.
     unsafe {
@@ -1123,14 +1142,127 @@ unsafe fn held_mount(mnt: u64) -> bool {
         let Some(key) = crate::inode_protect::read_inode_key(inode as *const c_void) else {
             return false;
         };
-        if !frozen_verdict(FROZEN_INODES.get(&key), generation, 0, false) {
+        let value = FROZEN_INODES.get(&key);
+        // nothing of the window's on its root: no shape read
+        if !held_verdict(value, generation, true, false, false) {
+            return false;
+        }
+        let detached = opaque(crate::mount_guard::tree_mount_detached(mnt)) != 0;
+        if !held_verdict(value, generation, lazy, moving, detached) {
             return false;
         }
         if opaque(crate::mount_guard::tree_umount_reaches_members(mnt)) == 0 {
             return false;
         }
-        crate::inode_protect::emit_attempt(FS_OP_MOUNT, key);
+        crate::inode_protect::emit_attempt(FS_OP_FREEZE_MOUNT, key);
         true
+    }
+}
+
+/// The review of #685 (F2): the census of the frozen code. While a tree
+/// grant is pending, the agent's thread named in [`FROZEN_CENSUS`] `stat`s
+/// every frozen regular file; each of its `stat`s that reads one
+/// (`window_tree::census_counts`, by the region the agent's walk is in) is
+/// counted, and the file's own count of the shared mappings of a
+/// descriptor opened for writing (`address_space.i_mmap_writable`, kept by
+/// the kernel at every map, unmap, fork and exit — no process list read
+/// twice) read: above 0, a process can store into the frozen code's pages
+/// past every hook, and the grant is refused. Any other thread, or no
+/// census: nothing read. Never refuses.
+#[lsm(hook = "inode_getattr")]
+pub fn tree_census(ctx: LsmContext) -> i32 {
+    // SAFETY: the path, its dentry and its inode are read through the
+    // helper only; the slot is this object's.
+    unsafe { census(raw_arg(&ctx, 0)) };
+    0
+}
+
+/// [`tree_census`]'s body: the region is the thread's (one walks the
+/// subtrees, the other the prefixes), its counts in that region's block.
+#[inline(always)]
+unsafe fn census(path: u64) {
+    // SAFETY: as above; a block is written by its own thread alone (a
+    // thread runs one system call at a time).
+    unsafe {
+        let Some(slot) = FROZEN_CENSUS.get_ptr_mut(0) else {
+            return;
+        };
+        let words = slot as *mut u64;
+        let me = bpf_get_current_pid_tgid() & 0xffff_ffff;
+        let sub = *words.add(CENSUS_TID_SUBTREE as usize);
+        let code = *words.add(CENSUS_TID_CODE as usize);
+        let region = if sub != 0 && sub == me {
+            CENSUS_SUBTREE
+        } else if code != 0 && code == me {
+            CENSUS_CODE
+        } else {
+            return;
+        };
+        let p = path as *const u8;
+        if p.is_null() {
+            return;
+        }
+        let Some(dentry) = read_ptr(p.add(off!(PATH_DENTRY_OFFSET))) else {
+            return;
+        };
+        let Some(inode) = read_ptr(dentry.add(off!(DENTRY_D_INODE_OFFSET))) else {
+            return;
+        };
+        // the review's adversarial pass (B5): the census's own file, its
+        // count written as read, not counted
+        let canary = *words.add(CENSUS_CANARY as usize + 1);
+        if canary != 0 {
+            if let Some(key) = crate::inode_protect::read_inode_key(inode as *const c_void) {
+                if key.ino == canary && key.dev == *words.add(CENSUS_CANARY as usize) {
+                    *words.add(CENSUS_CANARY_READ as usize) = canary_word(mapping_count(inode));
+                    return;
+                }
+            }
+        }
+        let (mode, uid, _) = inode_class(inode);
+        let named = region == CENSUS_CODE && name_is_code(dentry);
+        if !census_counts(region, mode, uid, named) {
+            return;
+        }
+        let b = &mut *(words.add(census_block(region)) as *mut [u64; CENSUS_BLOCK_WORDS as usize]);
+        b[CENSUS_SEEN as usize] += 1;
+        let Some(count) = mapping_count(inode) else {
+            b[CENSUS_UNREAD as usize] += 1;
+            return;
+        };
+        if count as i32 <= 0 {
+            return;
+        }
+        let n = b[CENSUS_HITS as usize];
+        b[CENSUS_HITS as usize] = n + 1;
+        let Some(key) = crate::inode_protect::read_inode_key(inode as *const c_void) else {
+            return;
+        };
+        // each key's two words at a constant place (no index the verifier
+        // must bound); `CENSUS_HIT_KEYS` of them
+        const H: usize = CENSUS_HIT as usize;
+        match n {
+            0 => (b[H], b[H + 1]) = (key.dev, key.ino),
+            1 => (b[H + 2], b[H + 3]) = (key.dev, key.ino),
+            2 => (b[H + 4], b[H + 5]) = (key.dev, key.ino),
+            3 => (b[H + 6], b[H + 7]) = (key.dev, key.ino),
+            _ => {}
+        }
+    }
+}
+
+/// The inode's (a scalar) count of the shared mappings of a descriptor
+/// opened for writing (`address_space.i_mmap_writable`, an `atomic_t`:
+/// above 0 such mappings, below 0 a write denied — a sealed memfd);
+/// `None` with its offset unknown or the inode unread.
+#[inline(always)]
+unsafe fn mapping_count(inode: *const u8) -> Option<u32> {
+    // SAFETY: read through the helper only.
+    unsafe {
+        match crate::btf_offsets::rt_armed(crate::btf_offsets::slot::INODE_I_MMAP_WRITABLE_OFFSET) {
+            Some(off) => read_u32(inode.add(off & 0xffff)),
+            None => None,
+        }
     }
 }
 
@@ -1157,7 +1289,7 @@ unsafe fn frozen_path(path: u64) -> i32 {
         let Some(dentry) = read_ptr(p.add(off!(PATH_DENTRY_OFFSET))) else {
             return 0;
         };
-        if frozen_now(dentry as u64, u64::from(FS_OP_MOUNT), 0, 0) {
+        if frozen_now(dentry as u64, u64::from(FS_OP_FREEZE_MOUNT), 0, 0) {
             return -EPERM;
         }
         // Lot 2.8e (F3): a mount on a stack — the mount points beneath its
@@ -1170,7 +1302,7 @@ unsafe fn frozen_path(path: u64) -> i32 {
             if below == 0 {
                 break;
             }
-            if frozen_now(below, u64::from(FS_OP_MOUNT), 0, 0) {
+            if frozen_now(below, u64::from(FS_OP_FREEZE_MOUNT), 0, 0) {
                 return -EPERM;
             }
             depth += 1;
@@ -1737,6 +1869,7 @@ unsafe fn env_clean(task: *const u8) -> bool {
 pub fn tree_mmap_file(ctx: LsmContext) -> i32 {
     unsafe {
         let file = raw_arg(&ctx, 0);
+        let mut intent = 0u64;
         if file != 0 && shared_mapping(raw_arg(&ctx, 3)) {
             let f = file as *const u8;
             // unread: judged (fails closed)
@@ -1747,7 +1880,19 @@ pub fn tree_mmap_file(ctx: LsmContext) -> i32 {
                         return -EPERM;
                     }
                 }
+                intent = file;
             }
+        }
+        // the review of #685's adversarial pass (B1): this thread's latest
+        // call, judged again at `mmap_addr` ([`tree_mmap_addr`])
+        let tid = bpf_get_current_pid_tgid() as u32;
+        if intent != 0 {
+            if TREE_MMAP_INTENT.insert(&tid, &intent, 0).is_err() && outsider_in_window().is_some() {
+                // not followed to its end: refused while a window is open
+                return -EPERM;
+            }
+        } else if TREE_MMAP_INTENT.get(&tid).is_some() {
+            let _ = TREE_MMAP_INTENT.remove(&tid);
         }
         let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
         if TREE_MEMBERS.get(&tgid).is_none() {
@@ -1755,6 +1900,39 @@ pub fn tree_mmap_file(ctx: LsmContext) -> i32 {
         }
         if (raw_arg(&ctx, 1) | raw_arg(&ctx, 2)) & PROT_EXEC != 0 {
             let _ = nn_tree_judge_file(raw_arg(&ctx, 0), EVICT_MAP);
+        }
+    }
+    0
+}
+
+/// The review of #685's adversarial pass (B1): `mmap_addr(unsigned long
+/// addr)` — called by `do_mmap` under the mm's lock, before the mapping is
+/// linked (and counted in its file's `i_mmap_writable`). A shared mapping
+/// of a descriptor opened for writing that passed `mmap_file`
+/// ([`tree_mmap_file`]: this thread's latest call, `TREE_MMAP_INTENT`) is
+/// judged again here: one that passed before a window opened and waited
+/// for the lock (held by another thread of its process) would be linked
+/// after the census read its file's count, and store into the frozen code
+/// past every hook. Refused as at `mmap_file` (an outsider, a window open,
+/// the file frozen — and a mark written since, an alias's, counts). A
+/// stale intent (a call that failed before this hook) is consumed by the
+/// thread's next `do_mmap` that no `mmap_file` precedes (`shmat`, a moving
+/// `mremap`): judged on that stale file — refused only when it is frozen.
+#[lsm(hook = "mmap_addr")]
+pub fn tree_mmap_addr(_ctx: LsmContext) -> i32 {
+    // SAFETY: the file (held by the system call for its length) is read
+    // through the helper only; the map is this object's.
+    unsafe {
+        let tid = bpf_get_current_pid_tgid() as u32;
+        let Some(file) = TREE_MMAP_INTENT.get(&tid).copied() else {
+            return 0;
+        };
+        let _ = TREE_MMAP_INTENT.remove(&tid);
+        let f = file as *const u8;
+        if let Some(dentry) = read_ptr(f.add(off!(FILE_F_PATH_OFFSET) + off!(PATH_DENTRY_OFFSET))) {
+            if frozen_now(dentry as u64, u64::from(FS_OP_SHARED_MAP), 0, 0) {
+                return -EPERM;
+            }
         }
     }
     0

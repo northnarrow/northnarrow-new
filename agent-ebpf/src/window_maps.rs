@@ -12,7 +12,8 @@
 //!   write (lot 2.3a, D7).
 //! * [`WINDOW_LEASES`]: the single-use leases of PID 1's link actions.
 //! * [`FROZEN_INODES`], [`FROZEN_NAMES`]: the system code frozen against
-//!   outsiders while a window is open (lot 2.3b, D5).
+//!   outsiders while a window is open (lot 2.3b, D5); [`FROZEN_ALIASES`],
+//!   [`FROZEN_CENSUS`]: its other names and its census (the review of #685).
 //! * [`WINDOW_EVENTS`]: the window's own ring, with its pinned per-CPU
 //!   sequence ([`WINDOW_EVENT_SEQ`]) and drop counters
 //!   ([`WINDOW_EVENT_DROPS`]); [`emit_window_event`] is the one writer.
@@ -27,11 +28,20 @@ use aya_ebpf::{
     macros::map,
     maps::{Array, HashMap, PerCpuArray, RingBuf},
 };
+use northnarrow_common::window_tree::CENSUS_SLOT_WORDS;
 use northnarrow_common::wire::{
-    FrozenName, FsGrantV2, InodeKey, TreeMember, WindowEventRaw, WindowLease, FROZEN_INODES_MAX,
-    FROZEN_NAMES_MAX, TREE_CGROUP_FILES_MAX, TREE_MEMBERS_MAX, TREE_PENDING_MAX, WINDOW_EVENTS_RING_BYTES,
-    WINDOW_LEASES_MAX,
+    FrozenName, FsGrantV2, InodeKey, TreeMember, WindowEventRaw, WindowLease, FROZEN_ALIASES_MAX,
+    FROZEN_INODES_MAX, FROZEN_NAMES_MAX, TREE_CGROUP_FILES_MAX, TREE_MEMBERS_MAX, TREE_PENDING_MAX,
+    WINDOW_EVENTS_RING_BYTES, WINDOW_LEASES_MAX,
 };
+
+/// `BPF_F_NO_PREALLOC`: a hash map's entries allocated as they are
+/// written (a large map mostly empty).
+const BPF_F_NO_PREALLOC: u32 = 1;
+
+/// The threads with a shared writable mapping between its two hooks at
+/// once (`TREE_MMAP_INTENT`): one each, overwritten at its next call.
+const TREE_MMAP_INTENT_MAX: u32 = 65_536;
 
 /// The grant slot (one).
 #[map]
@@ -67,6 +77,24 @@ pub static FROZEN_INODES: HashMap<InodeKey, [u64; 2]> = HashMap::pinned(FROZEN_I
 /// at the grant cannot be created).
 #[map]
 pub static FROZEN_NAMES: HashMap<FrozenName, [u64; 2]> = HashMap::pinned(FROZEN_NAMES_MAX, 0);
+
+/// The review of #685 (F3): the frozen regular files the census found
+/// with other names, by inode (the generation), written by the agent while
+/// the grant is pending (`crate::window_tree::nn_tree_inode_rule`).
+#[map]
+pub static FROZEN_ALIASES: HashMap<InodeKey, u64> = HashMap::pinned(FROZEN_ALIASES_MAX, BPF_F_NO_PREALLOC);
+
+/// The review of #685 (F2): the census's slot (`common::window_tree::
+/// CENSUS_*`): the two threads the agent writes (one per region), what
+/// `crate::window_tree::tree_census` counts.
+#[map]
+pub static FROZEN_CENSUS: Array<[u64; CENSUS_SLOT_WORDS]> = Array::pinned(1, 0);
+
+/// The review of #685's adversarial pass (B1): a thread's shared mapping of
+/// a descriptor opened for writing, from its `mmap_file` to its
+/// `mmap_addr` (the file, a scalar; `crate::window_tree::tree_mmap_addr`).
+#[map]
+pub static TREE_MMAP_INTENT: HashMap<u32, u64> = HashMap::with_max_entries(TREE_MMAP_INTENT_MAX, 0);
 
 /// The window's records. Process-local, as every event ring of the object
 /// (external audit SNS-015): whether lot 2.3 pins it, so that the next

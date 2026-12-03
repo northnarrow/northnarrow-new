@@ -910,26 +910,40 @@ signed (`trusted_installer_tree_grant_refused`), with what it found named:
   check reads (`findmnt` shows it): unmount it, then ask again. A mount
   above them (`/usr`, `/var`, `/boot` or `/home` on a file system of
   their own, a container's) is a host's layout and refuses nothing;
-- an overlay whose upper layer or work directory lies in one;
-- a process holding a shared writable mapping of the frozen code (for
-  example one that keeps an rpm database under `/usr/lib/sysimage` open
-  where the distribution keeps it there): stop it, then ask again;
-- a process whose mappings cannot be read within 20 s, or a wrap of the
-  process ids while they are read: ask again (the first names the pid);
-- a frozen directory replaced while the window was being opened.
+- an overlay whose upper layer or work directory lies in one, in any
+  mount namespace (a namespace that cannot be read refuses too, named);
+- a shared writable mapping of a frozen file, found by the kernel's own
+  count of each frozen file (the census): `fuser -v <file>` names its
+  holder; stop it, then ask again;
+- a census that cannot be taken whole: a frozen directory that cannot be
+  read, a frozen root on an overlay or a FUSE file system (`systemd-sysext`
+  merged over `/usr`), more than 4 million names or 20 s, or a kernel on
+  which the census cannot prove its count on its own file;
+- a frozen file that gained a hard link while the window was being
+  opened, or a frozen directory replaced then;
+- the mount guard not armed on this kernel (`nn-admin status` lists it
+  among the degradations).
 
-The read of every process's mappings adds a moment to each grant (the
-window's signed open record notes the processes read and the
-milliseconds, `holds`).
+The census adds a moment to each grant: two walks of the frozen code (the
+window's signed open record notes the files, their names, the frozen files
+with other names and the milliseconds, `census`) and a read of the mount
+namespaces (`holds`).
 
 **Inside a window**, a process outside its tree is now also refused, and
-each refusal signed High: a write, truncation or change of attributes of
-a root-owned file with several hard links on the file system that holds
-the system code (an `rsync --inplace` into a `cp -al` copy kept there);
-a shared writable mapping of a frozen file; a rename of `/etc`, `/var` or
-`/run`, a mount over them or over `/`, an unmount of a copy of `/` (a
-bind) or of a mount laid over the frozen code; a change under
-`/etc/alternatives`, the alternatives databases, `/usr/share/debconf` and
-`/usr/share/initramfs-tools` (an `update-alternatives` run outside the
-window's tree). *For you:* run such work inside the window's command, or
-after the window.
+each refusal signed: a write, truncation, change of attributes or shared
+writable mapping of a frozen file through any of its names (a hard link
+made before the window), a new hard link to a frozen file; a rename of
+`/etc`, `/var` or `/run`, a mount over them, an unmount or a move of a
+mount laid over the frozen code, a lazy unmount (`umount -l`) of a copy of
+`/`; a change under `/etc/alternatives`, the alternatives databases,
+`/usr/share/debconf` and `/usr/share/initramfs-tools` (an
+`update-alternatives` run outside the window's tree). On the file system
+that holds the system code, a write to a root-owned file through a file
+handle (`open_by_handle_at`, the kernel NFS server's cold handles) is
+refused too, signed as an impairment rather than an attack. A fresh mount
+namespace that only changes how its mounts propagate (`unshare -m`, `ip
+netns exec`, a unit with `PrivateTmp=` or `ProtectSystem=`, a container)
+and a write to a file with several names that is not the system code (a
+container's image layers, `rsync --link-dest`, `rsnapshot`) are not
+judged. *For you:* run such work inside the window's command, or after
+the window.

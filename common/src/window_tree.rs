@@ -954,53 +954,199 @@ pub const fn frozen_verdict(
 
 // ── lot 2.8e: the freeze by the inode (D5's alias model) ───────────────
 
-/// Lot 2.8e (D5's alias model): the operations of `op` the inode's own
-/// rule ([`inode_rule_refuses`]) judges once the walk has met no mark — a
-/// change of the object's content or attributes (a write, a setattr, an
-/// extended attribute, a shared mapping of a descriptor opened for
-/// writing), and for a dentry that is its own parent (`disconnected`: a
-/// handle's, named "/", whose place no walk reads) a new name too
-/// (`linkat(AT_EMPTY_PATH)`); for a regular file with other names
-/// (`nlink` above 1: a hard link the walk did not take, made before the
-/// window) the content and attributes only — removing, moving or linking
-/// one of its names changes no frozen file (a backup's link tree stays
-/// free).
+/// Whether `op` changes a file's content or attributes — a write, a
+/// setattr, an extended attribute, a shared mapping of a descriptor opened
+/// for writing — what the inode's own rule judges by the inode.
 #[inline(always)]
-pub const fn inode_rule_judges(op: u8, disconnected: bool, nlink: u32) -> bool {
-    let content = matches!(
+pub const fn inode_content_op(op: u8) -> bool {
+    matches!(
         op,
         crate::wire::FS_OP_WRITE
             | crate::wire::FS_OP_SETATTR
             | crate::wire::FS_OP_XATTR
             | crate::wire::FS_OP_SHARED_MAP
-    );
-    if disconnected {
-        content || op == crate::wire::FS_OP_LINK
-    } else {
-        content && nlink > 1
-    }
+    )
 }
 
-/// Lot 2.8e: the inode's own rule — a regular file (`mode`) owned by root
+/// Lot 2.8e (D5's alias model): the operations of `op` the inode's own
+/// rule ([`inode_rule_refuses`]) judges once the walk has met no mark —
+/// for a frozen file the census found with other names (`alias`, the
+/// review of #685: [`alias_frozen`]: a hard link made before the window,
+/// in a directory no mark covers) a change of its content or attributes
+/// ([`inode_content_op`]) — removing, moving or linking one of its names
+/// changes no frozen file; for a dentry that is its own parent
+/// (`disconnected`: a handle's, named "/", whose place no walk reads) a
+/// new name too (`linkat(AT_EMPTY_PATH)`).
+#[inline(always)]
+pub const fn inode_rule_judges(op: u8, disconnected: bool, alias: bool) -> bool {
+    let content = inode_content_op(op);
+    (alias && content) || (disconnected && (content || op == crate::wire::FS_OP_LINK))
+}
+
+/// Lot 2.8e: the inode's own rule. The review of #685 (F3): a frozen
+/// regular file the census found with other names (`alias`) is judged by
+/// its inode alone, whatever its owner, mode or device — the exact set,
+/// no longer every root-owned file with several names on a device that
+/// holds code (a container's layers, a backup's link tree, stay free). A
+/// handle's dentry (`disconnected`), whose file no path can tell, falls
+/// back to the owner and the device: a regular file (`mode`) owned by root
 /// (`uid`) on a device that holds the window's code (`device_marked`:
-/// [`device_frozen`]), judged for `op` ([`inode_rule_judges`]). The class
-/// a walk cannot give (the name is lost, or is another one) falls back to
-/// the owner and the device: the system's code is root's, and a device
-/// with no mark of the window has nothing frozen to reach (a memfd, a SysV
+/// [`device_frozen`]) — the system's code is root's, and a device with no
+/// mark of the window has nothing frozen to reach (a memfd, a SysV
 /// segment, a secret area: the kernel's internal mounts hold no mark).
 #[inline(always)]
 pub const fn inode_rule_refuses(
     op: u8,
     disconnected: bool,
-    nlink: u32,
+    alias: bool,
     mode: u16,
     uid: u32,
     device_marked: bool,
 ) -> bool {
-    device_marked
-        && mode & S_IFMT == S_IFREG
-        && uid == 0
-        && inode_rule_judges(op, disconnected, nlink)
+    (alias && inode_content_op(op))
+        || (disconnected
+            && device_marked
+            && mode & S_IFMT == S_IFREG
+            && uid == 0
+            && inode_rule_judges(op, true, false))
+}
+
+/// The review of #685 (F3): the operation the inode's rule signs a
+/// refusal with — the hook's own for a frozen file the census named
+/// (`alias`: its change is a tamper of the code); for a handle's file, of
+/// a class only (no path tells which file), its own code
+/// ([`crate::wire::FS_OP_FREEZE_HANDLE`]: an impairment, never a COMBAT
+/// lock on its own — knfsd writes an export through a cold handle too).
+#[inline(always)]
+pub const fn inode_rule_signs(op: u8, alias: bool) -> u8 {
+    if alias && inode_content_op(op) {
+        op
+    } else {
+        crate::wire::FS_OP_FREEZE_HANDLE
+    }
+}
+
+/// The review of #685 (F3): whether an alias mark (`FROZEN_ALIASES`'
+/// value: the generation that wrote it) is the window's.
+#[inline(always)]
+pub const fn alias_frozen(value: Option<&u64>, generation: u64) -> bool {
+    match value {
+        Some(g) => generation != 0 && *g == generation,
+        None => false,
+    }
+}
+
+/// The review of #685 (F1, F9): whether an outsider's unmount (`lazy`:
+/// `MNT_DETACH`) or move (`moving`) of a mount whose root's mark is
+/// `value` changes what holds the frozen code, for the window
+/// `generation`: a root carrying a subtree's or an object's own mark (a
+/// cover laid over a frozen or held path before the window, or a copy of
+/// one) — except a `detached` tree that is moved (an `open_tree` clone:
+/// moving it reveals nothing any attached namespace sees); a root carrying
+/// only the root's hold ([`crate::wire::FROZEN_HOLD`]: a copy of `/`, a
+/// second mount of the root device) only for a lazy unmount — which takes
+/// the copies of other mounts with it, and reaches PID 1's by propagation.
+/// Whatever submounts it has when the hook runs: the hook runs before the
+/// kernel locks the namespace, and a submount added meanwhile would be
+/// taken too (the review's adversarial pass, A7); a plain unmount of a
+/// mount with submounts fails (`EBUSY`) under that lock. Where the mount
+/// sits is the caller's (`mount_guard::tree_umount_reaches_members`).
+#[inline(always)]
+pub const fn held_verdict(
+    value: Option<&[u64; 2]>,
+    generation: u64,
+    lazy: bool,
+    moving: bool,
+    detached: bool,
+) -> bool {
+    let v = match value {
+        Some(v) => v,
+        None => return false,
+    };
+    if generation == 0 || v[0] != generation || (moving && detached) {
+        return false;
+    }
+    if v[1] & (crate::wire::FROZEN_SUBTREE | crate::wire::FROZEN_SELF) != 0 {
+        return true;
+    }
+    v[1] & crate::wire::FROZEN_HOLD != 0 && !moving && lazy
+}
+
+// ── the review of #685 (F2): the census of the frozen code ─────────────
+
+/// `FROZEN_CENSUS`' words (`[u64; CENSUS_SLOT_WORDS]`, one slot): the
+/// two threads whose `stat`s the kernel counts, written by the agent (0:
+/// none) — one walks the subtrees' regions ([`CENSUS_SUBTREE`]), the
+/// other the prefixes' ([`CENSUS_CODE`]): the region is the thread's, no
+/// word changed during a walk — then one block of
+/// [`CENSUS_BLOCK_WORDS`] per region ([`census_block`]) of what
+/// `tree_census` counted there: the frozen regular files seen, those
+/// whose count could not be read, those with a shared mapping of a
+/// descriptor opened for writing (`address_space.i_mmap_writable` above
+/// 0), and the first [`CENSUS_HIT_KEYS`] of these by `(dev, ino)`. Then
+/// (the review's adversarial pass, B5) the census's own file by `(dev,
+/// ino)` ([`CENSUS_CANARY`], the agent's: a `memfd` it maps shared and
+/// writable [`CENSUS_CANARY_MAPS`] times) and what the kernel read of its
+/// count ([`CENSUS_CANARY_READ`], [`canary_word`]): the count, its offset
+/// and this kernel's accounting proved on a file whose count is known.
+pub const CENSUS_TID_SUBTREE: u32 = 0;
+pub const CENSUS_TID_CODE: u32 = 1;
+pub const CENSUS_SEEN: u32 = 0;
+pub const CENSUS_UNREAD: u32 = 1;
+pub const CENSUS_HITS: u32 = 2;
+pub const CENSUS_HIT: u32 = 3;
+pub const CENSUS_HIT_KEYS: u32 = 4;
+pub const CENSUS_BLOCK_WORDS: u32 = CENSUS_HIT + 2 * CENSUS_HIT_KEYS;
+pub const CENSUS_CANARY: u32 = 2 + 2 * CENSUS_BLOCK_WORDS;
+pub const CENSUS_CANARY_READ: u32 = CENSUS_CANARY + 2;
+pub const CENSUS_SLOT_WORDS: usize = (CENSUS_CANARY_READ + 1) as usize;
+pub const CENSUS_CANARY_MAPS: u32 = 2;
+
+/// What the kernel writes of the census's own file's count
+/// ([`CENSUS_CANARY_READ`]): the count plus one (0: the file not seen),
+/// all ones when it could not be read.
+#[inline(always)]
+pub const fn canary_word(count: Option<u32>) -> u64 {
+    match count {
+        Some(c) => c as u64 + 1,
+        None => u64::MAX,
+    }
+}
+
+/// The first word of `region`'s block in the census's slot.
+#[inline(always)]
+pub const fn census_block(region: u64) -> usize {
+    if region == CENSUS_CODE {
+        (2 + CENSUS_BLOCK_WORDS) as usize
+    } else {
+        2
+    }
+}
+
+/// The census's regions: below a subtree's mark (every regular file is
+/// frozen), below a prefix's mark only (the code-class objects,
+/// [`code_object`]).
+pub const CENSUS_NONE: u64 = 0;
+pub const CENSUS_SUBTREE: u64 = 1;
+pub const CENSUS_CODE: u64 = 2;
+
+/// The review of #685 (F2): whether the census counts the object of
+/// `mode`, `uid` and code name (`name_code`) its walk `stat`ed in
+/// `region` — a frozen regular file, as the freeze's marks freeze it. The
+/// kernel's count and the agent's are the same function of the same
+/// object: they differ only when the kernel did not see a `stat` (the
+/// program not attached) or read another object (an unread field: a mode
+/// read 0 is no regular file).
+#[inline(always)]
+pub const fn census_counts(region: u64, mode: u16, uid: u32, name_code: bool) -> bool {
+    if mode & S_IFMT != S_IFREG {
+        return false;
+    }
+    match region {
+        CENSUS_SUBTREE => true,
+        CENSUS_CODE => code_object(mode, uid, name_code),
+        _ => false,
+    }
 }
 
 /// Lot 2.8e: the `FROZEN_INODES` key of a device's mark (`ino` 0: no file
@@ -1953,8 +2099,8 @@ mod tests {
     #[test]
     fn a_disconnected_root_file_on_the_codes_device_is_judged_by_its_inode() {
         use crate::wire::{
-            FS_OP_LINK, FS_OP_MOUNT, FS_OP_RENAME, FS_OP_SETATTR, FS_OP_SHARED_MAP, FS_OP_UNLINK,
-            FS_OP_WRITE, FS_OP_XATTR,
+            FS_OP_FREEZE_HANDLE, FS_OP_LINK, FS_OP_MOUNT, FS_OP_RENAME, FS_OP_SETATTR,
+            FS_OP_SHARED_MAP, FS_OP_UNLINK, FS_OP_WRITE, FS_OP_XATTR,
         };
         for op in [
             FS_OP_WRITE,
@@ -1963,13 +2109,18 @@ mod tests {
             FS_OP_SHARED_MAP,
             FS_OP_LINK,
         ] {
-            assert!(inode_rule_refuses(op, true, 1, 0o100644, 0, true), "{op}");
+            assert!(
+                inode_rule_refuses(op, true, false, 0o100644, 0, true),
+                "{op}"
+            );
+            // the review of #685 (F3): signed as a handle's, an impairment
+            assert_eq!(inode_rule_signs(op, false), FS_OP_FREEZE_HANDLE, "{op}");
         }
         // the device holds no code of the window: a memfd, a data disk
         assert!(!inode_rule_refuses(
             FS_OP_WRITE,
             true,
-            1,
+            false,
             0o100644,
             0,
             false
@@ -1978,22 +2129,38 @@ mod tests {
         assert!(!inode_rule_refuses(
             FS_OP_WRITE,
             true,
-            1,
+            false,
             0o100644,
             1000,
             true
         ));
-        assert!(!inode_rule_refuses(FS_OP_WRITE, true, 1, 0o040755, 0, true));
+        assert!(!inode_rule_refuses(
+            FS_OP_WRITE,
+            true,
+            false,
+            0o040755,
+            0,
+            true
+        ));
         // what moves or unmounts no file's content
         for op in [FS_OP_UNLINK, FS_OP_RENAME, FS_OP_MOUNT] {
-            assert!(!inode_rule_refuses(op, true, 1, 0o100644, 0, true), "{op}");
+            assert!(
+                !inode_rule_refuses(op, true, false, 0o100644, 0, true),
+                "{op}"
+            );
         }
     }
 
-    /// Lot 2.8e (A2): a regular file with other names (a hard link made
+    /// Lot 2.8e (A2): a frozen file with other names (a hard link made
     /// before the window) is judged by its inode for its content and
-    /// attributes; a single name is the walk's alone, and removing, moving
-    /// or linking a name is free (a backup's link tree).
+    /// attributes; removing, moving or linking a name is free. The review
+    /// of #685 (F3): "with other names" is now the census's exact set (an
+    /// alias mark of the window: [`alias_frozen`]), no longer every
+    /// root-owned file with several names on a device that holds code — so
+    /// the input of the old cases is the mark, and the mark alone decides:
+    /// an aliased frozen file is refused whatever its owner, mode or device,
+    /// and a root-owned file with several names that the census did not
+    /// mark (a container's layer, a backup's link tree) is free.
     #[test]
     fn an_aliased_root_file_is_judged_for_its_content_and_its_names_stay_free() {
         use crate::wire::{
@@ -2001,27 +2168,181 @@ mod tests {
             FS_OP_XATTR,
         };
         for op in [FS_OP_WRITE, FS_OP_SETATTR, FS_OP_XATTR, FS_OP_SHARED_MAP] {
-            assert!(inode_rule_refuses(op, false, 2, 0o100644, 0, true), "{op}");
             assert!(
-                inode_rule_refuses(op, false, u32::MAX, 0o100755, 0, true),
-                "{op}: unread"
+                inode_rule_refuses(op, false, true, 0o100644, 0, true),
+                "{op}"
             );
             assert!(
-                !inode_rule_refuses(op, false, 1, 0o100644, 0, true),
-                "{op}: one name"
+                inode_rule_refuses(op, false, true, 0o100755, 33, false),
+                "{op}: the mark alone decides"
             );
+            assert!(
+                !inode_rule_refuses(op, false, false, 0o100644, 0, true),
+                "{op}: not marked (a layer's link, a backup's tree)"
+            );
+            // signed as the hook's own operation: a tamper of the code
+            assert_eq!(inode_rule_signs(op, true), op, "{op}");
         }
         for op in [FS_OP_UNLINK, FS_OP_RENAME, FS_OP_LINK] {
-            assert!(!inode_rule_refuses(op, false, 2, 0o100644, 0, true), "{op}");
+            assert!(
+                !inode_rule_refuses(op, false, true, 0o100644, 0, true),
+                "{op}"
+            );
         }
+        // an alias mark is its window's only
+        assert!(alias_frozen(Some(&7), 7));
+        assert!(!alias_frozen(Some(&7), 8), "another window's");
+        assert!(!alias_frozen(Some(&0), 0), "no window");
+        assert!(!alias_frozen(None, 7));
+    }
+
+    /// The review of #685 (F1, F9): the unmount and move judge — a cover's
+    /// root (a subtree's or an object's own mark) is held, unless a detached
+    /// tree is moved; the root's hold alone only for a lazy unmount (with
+    /// or without submounts at the hook: one added before the namespace's
+    /// lock would be taken too — its adversarial pass, A7); another
+    /// window's mark, or none, holds nothing.
+    #[test]
+    fn a_mount_is_held_by_its_root_s_mark_and_the_root_s_hold_by_a_lazy_unmount() {
+        use crate::wire::{FROZEN_CODE, FROZEN_DEVICE, FROZEN_HOLD, FROZEN_SELF, FROZEN_SUBTREE};
+        for bits in [FROZEN_SELF, FROZEN_SUBTREE, FROZEN_SELF | FROZEN_HOLD] {
+            let v = [7, bits];
+            for lazy in [false, true] {
+                assert!(
+                    held_verdict(Some(&v), 7, lazy, false, false),
+                    "{bits} {lazy}"
+                );
+                assert!(
+                    held_verdict(Some(&v), 7, lazy, false, true),
+                    "{bits}: an unmount"
+                );
+            }
+            assert!(
+                held_verdict(Some(&v), 7, false, true, false),
+                "{bits}: an attached move"
+            );
+            assert!(
+                !held_verdict(Some(&v), 7, false, true, true),
+                "{bits}: a clone moved"
+            );
+            assert!(
+                !held_verdict(Some(&v), 8, true, false, false),
+                "{bits}: another window"
+            );
+            assert!(
+                !held_verdict(Some(&v), 0, true, false, false),
+                "{bits}: no window"
+            );
+        }
+        let root = [7, FROZEN_HOLD];
+        assert!(held_verdict(Some(&root), 7, true, false, false), "lazy");
         assert!(
-            !inode_rule_refuses(FS_OP_WRITE, false, 2, 0o100644, 0, false),
-            "no code there"
+            held_verdict(Some(&root), 7, true, false, true),
+            "lazy, detached"
         );
         assert!(
-            !inode_rule_refuses(FS_OP_WRITE, false, 2, 0o100644, 33, true),
+            !held_verdict(Some(&root), 7, false, false, false),
+            "plain: EBUSY or nothing"
+        );
+        assert!(!held_verdict(Some(&root), 7, false, true, false), "moved");
+        assert!(
+            !held_verdict(Some(&root), 7, true, true, false),
+            "a move is never the hold's"
+        );
+        for bits in [FROZEN_CODE, FROZEN_DEVICE] {
+            assert!(
+                !held_verdict(Some(&[7, bits]), 7, true, false, false),
+                "{bits}"
+            );
+        }
+        assert!(!held_verdict(None, 7, true, false, false));
+        // the root's hold is never the walk's: a mount over `/`, a change of
+        // its propagation, are not the freeze's
+        for level in [0, 1, FREEZE_WALK - 1] {
+            for code in [false, true] {
+                assert!(
+                    !frozen_verdict(Some(&root), 7, level, code),
+                    "{level} {code}"
+                );
+            }
+        }
+    }
+
+    /// The review of #685's adversarial pass (B4): the census counts what
+    /// the freeze's walk refuses, by the same functions — for every class
+    /// of regular file, below a subtree's mark every one, below a prefix's
+    /// the code-class ones (at any height of the walk), and nothing that
+    /// is not a regular file.
+    #[test]
+    fn the_census_counts_exactly_what_the_walk_freezes() {
+        use crate::wire::{FROZEN_CODE, FROZEN_SUBTREE};
+        let names: [&[u8]; 4] = [b"libx.so.6", b"tool", b"README", b"x.py"];
+        for mode in [
+            0o100644u16,
+            0o100755,
+            0o104755,
+            0o100600,
+            0o040755,
+            0o120777,
+            0,
+        ] {
+            for uid in [0u32, 1000] {
+                for name in names {
+                    let (l, p, k) = name_words_from_end(name);
+                    let named = code_name_tail(l, p, k);
+                    let code = code_object(mode, uid, named);
+                    let regular = mode & 0o170000 == 0o100000;
+                    for level in [1, FREEZE_WALK - 1] {
+                        let sub = frozen_verdict(Some(&[7, FROZEN_SUBTREE]), 7, level, code);
+                        let pre = frozen_verdict(Some(&[7, FROZEN_CODE]), 7, level, code);
+                        assert_eq!(
+                            census_counts(CENSUS_SUBTREE, mode, uid, named),
+                            regular && sub
+                        );
+                        assert_eq!(census_counts(CENSUS_CODE, mode, uid, named), regular && pre);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The review of #685 (F2): the census counts a frozen regular file as
+    /// the marks freeze it — every one below a subtree, the code-class ones
+    /// below a prefix — and nothing else (a directory, a link, a data file
+    /// below a prefix, a mode left unread).
+    #[test]
+    fn the_census_counts_the_frozen_regular_files_as_the_marks_freeze_them() {
+        assert!(census_counts(CENSUS_SUBTREE, 0o100644, 1000, false));
+        assert!(census_counts(CENSUS_CODE, 0o100755, 0, false));
+        assert!(census_counts(CENSUS_CODE, 0o100644, 0, true));
+        assert!(
+            !census_counts(CENSUS_CODE, 0o100644, 0, false),
+            "a data file"
+        );
+        assert!(
+            !census_counts(CENSUS_CODE, 0o100755, 1000, false),
             "not root's"
         );
+        for region in [CENSUS_SUBTREE, CENSUS_CODE] {
+            assert!(!census_counts(region, 0o040755, 0, true), "a directory");
+            assert!(!census_counts(region, 0o120777, 0, true), "a link");
+            assert!(!census_counts(region, 0, 0, true), "a mode unread");
+        }
+        assert!(!census_counts(CENSUS_NONE, 0o100755, 0, true));
+        // two tids, two blocks of seen, unread, hits and four keys, the
+        // census's own file and its count as read
+        assert_eq!(CENSUS_SLOT_WORDS, 27);
+        assert_eq!(census_block(CENSUS_SUBTREE), 2);
+        assert_eq!(census_block(CENSUS_CODE), 13);
+        assert_eq!(
+            census_block(CENSUS_CODE) + CENSUS_BLOCK_WORDS as usize,
+            CENSUS_CANARY as usize
+        );
+        assert_eq!(CENSUS_CANARY_READ as usize + 1, CENSUS_SLOT_WORDS);
+        // the count plus one; unseen 0; unread all ones
+        assert_eq!(canary_word(Some(CENSUS_CANARY_MAPS)), 3);
+        assert_eq!(canary_word(Some(0)), 1);
+        assert_eq!(canary_word(None), u64::MAX);
     }
 
     /// Lot 2.8e: a device's mark is the window's only, and no object's.

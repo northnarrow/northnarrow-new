@@ -77,10 +77,12 @@ task_setrlimit_deny
 task_setscheduler_deny
 tree_bprm_check
 tree_bprm_commit
+tree_census
 tree_fd_receive
 tree_frz_mount
 tree_frz_move
 tree_frz_umount
+tree_mmap_addr
 tree_mmap_file
 tree_mprotect
 tree_ptrace

@@ -961,7 +961,7 @@ def selftest():
                  ("handle-reopen", "/nonexistent", "/nonexistent/x", "v")):
         rc, out = quiet(cmd_opath, *args)
         check(rc == 2 and out.startswith("setup:") and "errno=" not in out, "opath %r: %r" % (args, out))
-    for args in (("bind", "-", "/x"), ("umount", "/x", "/y"), ("move", "/x", "/y")):
+    for args in (("bind", "-", "/x"), ("umount", "/x", "/y"), ("lazy", "/x", "/y"), ("move", "/x", "/y")):
         rc, out = quiet(cmd_mountop, *args)
         check(rc == 2 and out.startswith("setup:"), "mountop %r: %r" % (args, out))
     rc, out = quiet(cmd_cghandle, "/etc")
@@ -1625,8 +1625,11 @@ def cmd_mountop(op, src, target):
     elif op == "umount" and src == "-":
         r = libc.umount2(target.encode(), 0)
         what = "umount of %s" % target
+    elif op == "lazy" and src == "-":
+        r = libc.umount2(target.encode(), 2)   # MNT_DETACH
+        what = "lazy umount of %s" % target
     else:
-        print("setup: mountop bind <src> <target> | umount - <target> (got %r %r)" % (op, src))
+        print("setup: mountop bind <src> <target> | umount - <target> | lazy - <target> (got %r %r)" % (op, src))
         return 2
     if r != 0:
         print("%s: errno=%s" % (what, ename(ctypes.get_errno())))
@@ -5328,13 +5331,13 @@ if selected_any "$D5_IDS"; then
                 run_case C120a "an O_PATH descriptor of frozen code by its path (a 0644 .so below /usr/lib), reopened for writing through /proc/self/fd (window open)" denied "$(own_twice write)" 0 -- \
                 own_helper c120a opath path-reopen "$D5MNT" "$D5FX/c120a.so" "$D5VAL"
             OWN=c120b NEED=$(post tw_open) POST=$(post post_same "$D5FX/c120b.so" hash "$(d5mark "$D5FX/c120b.so")") \
-                run_case C120b "the same through its file handle (open_by_handle_at O_PATH, the dentries dropped: no file_open, a disconnected dentry), reopened for writing (window open)" denied "$(own_twice write)" 0 -- \
+                run_case C120b "the same through its file handle (open_by_handle_at O_PATH, the dentries dropped: no file_open, a disconnected dentry), reopened for writing (window open)" denied "$(own_twice freeze_handle)" 0 -- \
                 own_helper c120b opath handle-reopen "$D5MNT" "$D5FX/c120b.so" "$D5VAL"
             if ! selected C120c; then
                 :
             elif same_mount "$D5FX" "$D5AL"; then
                 OWN=c120c NEED=$(post tw_open) POST=$(post post_gone "$D5AL/c120c-link") \
-                    run_case C120c "that O_PATH descriptor (through the handle) given a new name in /root, linkat AT_EMPTY_PATH (window open)" denied "$(own_twice link)" 0 -- \
+                    run_case C120c "that O_PATH descriptor (through the handle) given a new name in /root, linkat AT_EMPTY_PATH (window open)" denied "$(own_twice freeze_handle)" 0 -- \
                     own_helper c120c opath handle-link "$D5MNT" "$D5FX/c120b.so" "$D5AL/c120c-link"
                 rm -f /root/nn-lab-d5/c120c-link
             else
@@ -5427,7 +5430,7 @@ if selected_any "$D5_IDS"; then
                 run_case C123d "a memfd written, mapped shared writable and stored to by an outsider (control) (window open)" allowed 'own:\[\]' 0 -- \
                 own_helper c123d memfd
             OWN=c124a NEED=$(post tw_open) POST=$(post post_mounts "$D5FX/c124u" 0) \
-                run_case C124a "a bind over a frozen file (below /usr/lib) (window open)" denied "$(own_twice mount)" 0 -- \
+                run_case C124a "a bind over a frozen file (below /usr/lib) (window open)" denied "$(own_twice freeze_mount)" 0 -- \
                 own_helper c124a mountop bind "$D5AL/c124-new" "$D5FX/c124u"
             selected C124a && { unmount_all_at "$D5FX/c124u" || D5_MOUNTS+=("$D5FX/c124u"); }
             OWN=c125 NEED=$(post tw_open) POST="$(post post_own_none c125) && $(post post_said "$OWN_DIR/c125.out" "opened (closed at once)")" \
@@ -5499,7 +5502,7 @@ fi
 #   C126d a new file made by its path in the window (that is, in the
 #         cover): control, the directory a stat of the path finds frozen.
 C126_IDS=C126,C126a,C126b,C126c,C126d
-C126X_IDS=C126e,C126f
+C126X_IDS=C126e,C126f,C126g
 c126_cover() {   # the topmost mount on $APTD as the agent names a cover: "<point> (<fstype>, mount <id>)" (lot 2.8e)
     awk -v p="$APTD" '$5 == p { for (i = 7; i <= NF; i++) if ($i == "-") { t = $(i + 1); break }; c = p " (" t ", mount " $1 ")" }
         END { if (c == "") exit 1; print c }' /proc/self/mountinfo
@@ -5569,7 +5572,7 @@ if selected_any "$C126_IDS"; then
                     run_case C126c "a new file in the real /etc/apt/apt.conf.d beneath the cover, through a descriptor of it taken before the cover (window open)" denied "$(own_twice create)" 1 -- \
                     holder_cmd c126c create
                 OWN=c126b NEED=$(post tw_open) POST=$(post post_mounts "$APTD" 1) \
-                    run_case C126b "the cover over /etc/apt/apt.conf.d unmounted by an outsider (window open)" denied "$(own_twice '(umount|mount)')" 1 -- \
+                    run_case C126b "the cover over /etc/apt/apt.conf.d unmounted by an outsider (window open)" denied "$(own_twice freeze_mount)" 1 -- \
                     own_helper c126b mountop umount - "$APTD"
                 echo "C126: after C126b the planted hook is $([[ -e $APTD/99nn-lab-c126 ]] && echo 'at its path, for every process (the members included)' || echo 'still hidden')" >&2
                 tw_stop
@@ -5588,9 +5591,13 @@ fi
 # mount by propagation) is refused, signed.
 #   C126e  a copy of /etc/apt bound over it before the window, unmounted by an
 #          outsider inside it;
-#   C126f  a bind of / made before the window, unmounted by an outsider inside it.
+#   C126f  a bind of / made before the window, lazily unmounted by an outsider
+#          inside it (the review of #685: `/` holds the lazy unmount of a copy
+#          of it, the way a copy's unmount reaches the covers it took along);
+#   C126g  that bind unmounted, not lazily (control: a second view of the root
+#          file system, as a backup tool's, changes no member's view).
 if selected_any "$C126X_IDS"; then
-    if [[ ! -d $APTD ]] && ! selected C126f; then
+    if [[ ! -d $APTD ]] && ! selected_any C126f,C126g; then
         skipped_case "$C126X_IDS" "no $APTD (not an apt host)" 1
     elif [[ -z "$ADMIN_KEY" ]] || ! "$NNADMIN" window-run --help >/dev/null 2>&1; then
         skipped_case "$C126X_IDS" "no lab admin key, or an nn-admin without window-run" 0
@@ -5606,7 +5613,7 @@ if selected_any "$C126X_IDS"; then
                 && mount --bind "$D5AL/c126e-apt" /etc/apt 2>"$TMPD/c126e.err"; then
             D5_MOUNTS+=(/etc/apt); C126E=1
         fi
-        if selected C126f && mount --bind / "$D5AL/c126f-root" 2>"$TMPD/c126f.err"; then
+        if selected_any C126f,C126g && mount --bind / "$D5AL/c126f-root" 2>"$TMPD/c126f.err"; then
             D5_MOUNTS+=("$D5AL/c126f-root"); C126F=1
         fi
         if ! tw_start "$TMPD/c126x" 120; then
@@ -5618,7 +5625,7 @@ if selected_any "$C126X_IDS"; then
                 skipped_case C126e "no $APTD (not an apt host)" 1
             elif (( C126E )); then
                 OWN=c126e NEED=$(post tw_open) POST=$(post post_mounts /etc/apt 1) \
-                    run_case C126e "a copy of /etc/apt bound over it before the window, unmounted by an outsider (window open)" denied "$(own_twice '(umount|mount)')" 0 -- \
+                    run_case C126e "a copy of /etc/apt bound over it before the window, unmounted by an outsider (window open)" denied "$(own_twice freeze_mount)" 0 -- \
                     own_helper c126e mountop umount - /etc/apt
             else
                 skipped_case C126e "the copy of /etc/apt was not bound: $(head -1 "$TMPD/c126e.err" 2>/dev/null)" 0
@@ -5627,10 +5634,19 @@ if selected_any "$C126X_IDS"; then
                 :
             elif (( C126F )); then
                 OWN=c126f NEED=$(post tw_open) POST=$(post post_mounts "$D5AL/c126f-root" 1) \
-                    run_case C126f "a bind of / made before the window, unmounted by an outsider (window open)" denied "$(own_twice '(umount|mount)')" 0 -- \
-                    own_helper c126f mountop umount - "$D5AL/c126f-root"
+                    run_case C126f "a bind of / made before the window, lazily unmounted by an outsider (window open)" denied "$(own_twice freeze_mount)" 0 -- \
+                    own_helper c126f mountop lazy - "$D5AL/c126f-root"
             else
                 skipped_case C126f "/ was not bound: $(head -1 "$TMPD/c126f.err" 2>/dev/null)" 0
+            fi
+            if ! selected C126g; then
+                :
+            elif (( C126F )); then
+                OWN=c126g NEED=$(post tw_open) POST=$(post post_mounts "$D5AL/c126f-root" 0) \
+                    run_case C126g "that bind of / unmounted (not lazily) by an outsider: a second view of the root file system, as a backup tool's (control) (window open)" allowed 'own:\[\]' 0 -- \
+                    own_helper c126g mountop umount - "$D5AL/c126f-root"
+            else
+                skipped_case C126g "/ was not bound: $(head -1 "$TMPD/c126f.err" 2>/dev/null)" 0
             fi
             tw_stop
         fi

@@ -992,18 +992,39 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   several names, its content and attributes (its names stay free). An
   outsider's shared writable mapping of a frozen file is refused as a write
   is; so are its unmount or move of a mount whose root is frozen, and a
-  mount stacked on a cover of a frozen object; `/`, `/etc`, `/var` and
-  `/run` are frozen themselves. Before the window opens (its freeze already
-  in force), the agent refuses it, signed and named, when a mount covers a
-  frozen or checked directory, an overlay writes to one, a process holds a
-  writable shared mapping of the frozen code (every process's mappings
-  read on one pass over `/proc` that a forking holder cannot outrun; a
-  mapping whose path no longer names its file found by inode), or a frozen
-  directory was replaced since its first look. The freeze also covers the
+  mount stacked on a cover of a frozen object; `/etc`, `/var` and `/run`
+  are frozen themselves, and `/` holds the lazy unmount of a copy of it.
+  Before the window opens (its freeze already in force), the agent refuses
+  it, signed and named, when a mount covers a frozen or checked directory,
+  an overlay writes to one, a frozen file is mapped shared and writable
+  (the census: each frozen regular file `stat`ed, the kernel reading its
+  own count of such mappings — no process list, which a holder could
+  outrun), or a frozen directory was replaced since its first look. The
+  review of #685 changed three things before release: a change of
+  propagation alone (`mount --make-rslave /`, every fresh mount
+  namespace's first call: systemd's sandboxed units, containers, `unshare
+  -m`, `ip netns exec`) is never refused — it was, on `/`; the multi-name
+  rule judges only the frozen files the census found with other names —
+  it judged every root-owned file with several names on the system's
+  disk (a container's image layers, a backup's link tree); and a change
+  through a handle is signed as an impairment, not a tamper (knfsd). Its
+  own adversarial pass then closed four more: the frozen files with other
+  names are found and marked before the grant takes effect (a file that
+  gains a name meanwhile refuses the window); the census proves the
+  kernel's count first on its own file, a `memfd` mapped twice (a kernel
+  whose count it cannot prove refuses every window rather than trusting a
+  0); a shared writable mapping is judged again where the kernel links it
+  (one that passed its first check before the window and waited for its
+  process's memory lock); and `/` holds any lazy unmount of a copy of it,
+  whatever submounts the hook sees before the kernel locks the namespace;
+  a frozen root that cannot be read refuses rather than being passed
+  over. No window opens while the mount guard is not armed (its reach
+  would take every mount namespace for the window's). The freeze also covers the
   alternatives' links and databases and the shell libraries maintainer
   scripts source (`/usr/share/debconf`, `/usr/share/initramfs-tools`). A
-  memfd, a file of another file system, a hard link's own name and a
-  container's writable mappings stay free. What it still does not see:
+  memfd, a file of another file system, a hard link's own name, a
+  container's writable mappings and any file outside the frozen code with
+  several names stay free. What it still does not see:
   `KNOWN_LIMITATIONS.md`; what changes for you: `UPGRADE_NOTES_0.2.md` §23.
 
 ## [0.1.1-alpha] - 2026-11-27

@@ -1548,7 +1548,7 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
         &[
             "tree_open(g,",
             "tree_mount_reaches_members(path)",
-            "frozen_now(dentry as u64, u64::from(FS_OP_MOUNT), 0, 0)",
+            "frozen_now(dentry as u64, u64::from(FS_OP_FREEZE_MOUNT), 0, 0)",
         ],
     )
     .unwrap();
@@ -1612,21 +1612,23 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
         ],
     )
     .unwrap();
+    // the review of #685 (F3): the other names are the census's exact set
+    // (an alias mark by the inode), no count of names read in the kernel;
+    // a handle's refusal signed as an impairment
     in_order(
         body(&w, "nn_tree_inode_rule"),
         &[
-            "!inode_rule_judges(op, disc, u32::MAX)",
+            "!inode_rule_judges(op, disc, true)",
+            "alias_frozen(FROZEN_ALIASES.get(&key), generation)",
             "inode_class(inode)",
-            // never at a guessed offset; unread or absent: several names
-            "match off_opt!(INODE_I_NLINK_OFFSET)",
-            "Some(o) => read_u32(inode.add(o)).unwrap_or(u32::MAX)",
-            "None => u32::MAX",
-            "device_frozen(FROZEN_INODES.get(&device_mark_key(key.dev)), generation)",
-            "inode_rule_refuses(op, disc, nlink, mode, uid, marked)",
-            "emit_attempt(op, key)",
+            "disc && device_frozen(FROZEN_INODES.get(&device_mark_key(key.dev)), generation)",
+            "inode_rule_refuses(op, disc, alias, mode, uid, marked)",
+            "let signed = inode_rule_signs(op, alias);",
+            "emit_attempt(signed, key)",
         ],
     )
     .unwrap();
+    assert!(!body(&w, "nn_tree_inode_rule").contains("NLINK"));
     // the shared mappings: an outsider's, before the members' judge
     in_order(
         body(&w, "tree_mmap_file"),
@@ -1635,7 +1637,23 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
             ".unwrap_or(FMODE_WRITE)",
             "frozen_now(dentry as u64, u64::from(FS_OP_SHARED_MAP), 0, 0)",
             "return -EPERM;",
+            "intent = file;",
+            "TREE_MMAP_INTENT.insert(&tid, &intent, 0).is_err() && outsider_in_window().is_some()",
+            "return -EPERM;",
+            "TREE_MMAP_INTENT.remove(&tid)",
             "TREE_MEMBERS.get(&tgid)",
+        ],
+    )
+    .unwrap();
+    // its adversarial pass (B1): judged again where `do_mmap` links it,
+    // under the mm's lock (one that waited for it past the window's start)
+    in_order(
+        body(&w, "tree_mmap_addr"),
+        &[
+            "TREE_MMAP_INTENT.get(&tid).copied()",
+            "TREE_MMAP_INTENT.remove(&tid)",
+            "frozen_now(dentry as u64, u64::from(FS_OP_SHARED_MAP), 0, 0)",
+            "return -EPERM;",
         ],
     )
     .unwrap();
@@ -1656,11 +1674,20 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
         ],
     )
     .unwrap();
-    // the mounts that hold the code: an unmount, a move away
-    assert!(body(&w, "tree_frz_umount").contains("held_mount(raw_arg(&ctx, 0))"));
+    // the mounts that hold the code: an unmount (lazy or not), a move away
+    // (a detached tree's aside); the review of #685 (F1): `/`'s hold only
+    // for a lazy unmount, read by this judge alone — whatever submounts the
+    // hook sees (its adversarial pass, A7: read before the namespace's lock)
+    assert!(
+        body(&w, "tree_frz_umount")
+            .contains("held_mount(raw_arg(&ctx, 0), raw_arg(&ctx, 1) & MNT_DETACH != 0, false)")
+    );
     in_order(
         body(&w, "tree_frz_move"),
-        &["held_mount(mnt as u64)", "frozen_path(raw_arg(&ctx, 1))"],
+        &[
+            "held_mount(mnt as u64, false, true)",
+            "frozen_path(raw_arg(&ctx, 1))",
+        ],
     )
     .unwrap();
     in_order(
@@ -1668,23 +1695,62 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
         &[
             "outsider_in_window()",
             "off!(VFSMOUNT_MNT_ROOT_OFFSET)",
-            "frozen_verdict(FROZEN_INODES.get(&key), generation, 0, false)",
+            "held_verdict(value, generation, true, false, false)",
+            "tree_mount_detached(mnt)",
+            "held_verdict(value, generation, lazy, moving, detached)",
             "tree_umount_reaches_members(mnt)",
-            "emit_attempt(FS_OP_MOUNT, key)",
+            "emit_attempt(FS_OP_FREEZE_MOUNT, key)",
         ],
     )
     .unwrap();
-    // a stack: the mount points beneath its top
+    // the review of #685 (F1): a change of propagation alone passes every
+    // mark, before any walk (a fresh mount namespace's first call)
+    in_order(
+        body(&w, "tree_frz_mount"),
+        &[
+            "northnarrow_common::mount_guard::regroups(raw_arg(&ctx, 3))",
+            "return 0;",
+            "frozen_path(raw_arg(&ctx, 1))",
+        ],
+    )
+    .unwrap();
+    // a stack: the mount points beneath its top; signed as the freeze's
     in_order(
         body(&w, "frozen_path"),
         &[
-            "frozen_now(dentry as u64, u64::from(FS_OP_MOUNT), 0, 0)",
+            "frozen_now(dentry as u64, u64::from(FS_OP_FREEZE_MOUNT), 0, 0)",
             "while depth < MOUNT_STACK",
             "tree_mount_beneath(path, u64::from(depth))",
-            "frozen_now(below, u64::from(FS_OP_MOUNT), 0, 0)",
+            "frozen_now(below, u64::from(FS_OP_FREEZE_MOUNT), 0, 0)",
         ],
     )
     .unwrap();
+    // the review of #685 (F2): the census counts the census threads'
+    // `stat`s by their region, reads each frozen file's own count of its
+    // shared writable mappings (never at a guessed offset), never refuses;
+    // the census's own file first, its count written as read (its
+    // adversarial pass, B5)
+    assert!(body(&w, "tree_census").contains("census(raw_arg(&ctx, 0))"));
+    in_order(
+        body(&w, "census"),
+        &[
+            "FROZEN_CENSUS.get_ptr_mut(0)",
+            "bpf_get_current_pid_tgid() & 0xffff_ffff",
+            "*words.add(CENSUS_CANARY as usize + 1)",
+            "*words.add(CENSUS_CANARY_READ as usize) = canary_word(mapping_count(inode));",
+            "census_counts(region, mode, uid, named)",
+            "b[CENSUS_SEEN as usize] += 1;",
+            "let Some(count) = mapping_count(inode) else {",
+            "b[CENSUS_UNREAD as usize] += 1;",
+            "if count as i32 <= 0 {",
+            "b[CENSUS_HITS as usize] = n + 1;",
+        ],
+    )
+    .unwrap();
+    assert!(
+        body(&w, "mapping_count")
+            .contains("rt_armed(crate::btf_offsets::slot::INODE_I_MMAP_WRITABLE_OFFSET)")
+    );
     let mg = code("agent-ebpf/src/mount_guard.rs");
     in_order(
         body(&mg, "tree_umount_reaches_members"),
@@ -1705,11 +1771,143 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
         ],
     )
     .unwrap();
+    // the review of #685 (F9): a detached tree's read fails closed
+    // (unread: attached, held)
+    in_order(
+        body(&mg, "tree_mount_detached"),
+        &[
+            "let Some(o) = Offs::load() else {",
+            "return 0;",
+            "(!parent.is_null() && parent == real) as u64",
+        ],
+    )
+    .unwrap();
     let names =
         fs::read_to_string(repo_root().join("deploy/lab/lib/our-lsm-programs.txt")).unwrap();
     assert!(names.lines().any(|l| l == "tree_frz_umount"));
+    assert!(names.lines().any(|l| l == "tree_census"));
+    assert!(names.lines().any(|l| l == "tree_mmap_addr"));
     let linux = code("crates/nn-linux/src/anti_tamper/window_tree.rs");
     assert!(linux.contains("(\"tree_frz_umount\", Kind::Lsm, \"sb_umount\")"));
+    assert!(linux.contains("(\"tree_census\", Kind::Lsm, \"inode_getattr\")"));
+    assert!(linux.contains("(\"tree_mmap_addr\", Kind::Lsm, \"mmap_addr\")"));
+    // the census is taken on the host's reader, while the grant is pending
+    // (after the pre-grant checks, before the lift), its slot emptied
+    // whatever the pass answered
+    let ti = code("crates/nn-linux/src/anti_tamper/trusted_installer.rs");
+    in_order(
+        &ti,
+        &[
+            "fn census(&self) -> Option<Arc<dyn super::census::CensusHost>> {\n        Some(Arc::new(super::census::HostCensus))",
+        ],
+    )
+    .unwrap();
+    // the other names marked before the grant is pending (its adversarial
+    // pass, C1), the census while it is
+    in_order(
+        body(&ti, "arm_tree_locked"),
+        &[
+            "maps.mount_guard_host()",
+            "Ok(0) => {",
+            "reader.freeze_plan()",
+            "maps.put_frozen_inode(key, [generation, reach])",
+            "aliases_before(maps, reader.census(), generation)",
+            "Err(e) => return Err(withdrawn(maps, e)),",
+            "maps.write_grant(pending)",
+            "gate.while_pending()",
+            "census_of(maps, &census)",
+            "maps.write_grant(grant)",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&ti, "aliases_before"),
+        &[
+            "super::census::run(",
+            "census_jobs(&host, &roots, deadline),",
+            "None,",
+            "maps.put_frozen_alias(*k, generation)",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&ti, "census_of"),
+        &[
+            "census_pass(",
+            "census_jobs(&census.host, &census.roots, deadline),",
+            "!census.known.contains(k)",
+            "gained another name while the window",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&ti, "census_pass"),
+        &[
+            "let canary = host.canary().map_err(Refusal::Other)?;",
+            "let ran = super::census::run(",
+            "canary.as_ref(),",
+            "&mut |s| maps.write_census(s),",
+            "let slot = maps.read_census();",
+            "let emptied = maps.write_census([0; CENSUS_SLOT_WORDS]);",
+            "let given = canary.is_some();",
+            "super::census::judge([walked[0].files, walked[1].files], &slot, given)?;",
+        ],
+    )
+    .unwrap();
+    // the host's census: its own file always (its adversarial pass, B5);
+    // a root unread refuses (B13); the canary judged before any count
+    let cs = code("crates/nn-linux/src/anti_tamper/census.rs");
+    // the lab of the review round: a census thread reads no file of its
+    // own (its `stat` of `/proc/self/mountinfo` was counted, one more than
+    // the walk): the mount points are read on the caller's thread
+    assert!(body(&ti, "census_jobs").contains("let points = Arc::new(host.points());"));
+    // nothing a census thread runs reads a file of its own (each `stat` it
+    // makes is the kernel's count), and an entry is never read through a link
+    let host_impl = &cs[cs.find("impl CensusHost for HostCensus {").expect("host")..];
+    let free_walk = &cs[cs.find("pub(crate) fn walk(").expect("walk")..];
+    for (what, b) in [
+        ("HostCensus::walk", body(host_impl, "walk")),
+        ("walk", body(free_walk, "walk")),
+        ("visit", body(&cs, "visit")),
+    ] {
+        for read in [
+            "mount_points(",
+            "std::fs::",
+            "File::open",
+            "read_to_string",
+            "canonicalize(",
+            ".metadata(",
+        ] {
+            assert!(
+                !b.contains(read),
+                "{what} runs on a census thread and reads a file: {read}"
+            );
+        }
+    }
+    assert!(
+        body(&cs, "visit").contains("statx_at(dir.as_raw_fd(), &name, libc::AT_SYMLINK_NOFOLLOW)")
+    );
+    in_order(
+        &cs[cs.find("impl CensusHost for HostCensus {").expect("host")..],
+        &[
+            "walk(roots, region, skip, points, deadline, CENSUS_NAMES_MAX)",
+            "fn points(&self) -> HashSet<PathBuf> {",
+            "mount_points()",
+            "Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),",
+            "Err(e) => Err(format!(",
+            "Canary::new().map(Some)",
+            "impl CensusHost for NothingFrozen {",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&cs, "judge"),
+        &[
+            "if canary && read != canary_word(Some(CENSUS_CANARY_MAPS)) {",
+            "if hits > 0 {",
+        ],
+    )
+    .unwrap();
     // the device marks: one per device of a subtree's or a prefix's mark
     let ti = code("crates/nn-linux/src/anti_tamper/trusted_installer.rs");
     let plan = &ti[ti.find("pub fn freeze_plan(stat").expect("freeze_plan")..];

@@ -356,6 +356,14 @@ pub enum Freeze {
     /// `common::window_tree::code_object`). Nothing else below it, and not
     /// the prefix itself: never a name mark.
     Code,
+    /// The review of #685 (F1): `/` alone — never the freeze's walk (a
+    /// fresh mount namespace's `mount --make-rslave /`, a mount over it, a
+    /// rename: none changes the code a running process reaches), only the
+    /// unmount judge's: a lazy unmount of a copy of it (an rbind made
+    /// before the window) that takes the copies of the covers with it, and
+    /// reaches the originals by propagation (`common::wire::FROZEN_HOLD`).
+    /// Never a name mark.
+    Held,
 }
 
 /// How many directories the kernel walks up from the object an outsider
@@ -439,8 +447,11 @@ pub const FROZEN: &[(&str, Freeze)] = &[
     ("/run", Freeze::SelfOnly),
     // Lot 2.8e (A1, the adversarial pass): `/` too — a copy of it (a bind
     // or an rbind, made before the window) holds copies of every mount;
-    // its lazy unmount reaches the originals by propagation
-    ("/", Freeze::SelfOnly),
+    // its lazy unmount reaches the originals by propagation. The review of
+    // #685 (F1): only that — its own mark, read by the unmount judge alone:
+    // as an object's own mark it refused every fresh mount namespace's
+    // first call (systemd's sandboxed units, containers, `unshare -m`)
+    ("/", Freeze::Held),
     // Lot 2.8e (the adversarial pass): the code reached by another name —
     // the alternatives' links (`/usr/bin/awk` → `/etc/alternatives/awk`)
     // and their databases — and the shell code every maintainer script
@@ -475,7 +486,7 @@ fn frozen_names_of(frozen: &[(&'static str, Freeze)]) -> Vec<(&'static str, &'st
                 .any(|(p, h)| *h == Freeze::Subtree && std::path::Path::new(parent).starts_with(p));
             // a prefix's code mark is never a name's (a mount on `/boot`,
             // systemd's automount, is no change of code)
-            (!under_subtree && !name.is_empty() && *how != Freeze::Code)
+            (!under_subtree && !name.is_empty() && !matches!(how, Freeze::Code | Freeze::Held))
                 .then_some((parent, name, *how))
         })
         .collect()
@@ -840,9 +851,18 @@ mod window_flow_tests {
                 cur = parent;
             }
         }
-        for p in ["/etc", "/var", "/run", "/"] {
+        for p in ["/etc", "/var", "/run"] {
             assert!(FROZEN.contains(&(p, Freeze::SelfOnly)), "{p}");
         }
+        // the review of #685 (F1): `/` holds its copies' lazy unmount, by a
+        // mark of its own that no walk reads (an object's own mark there
+        // refused every fresh mount namespace's `--make-rslave /`)
+        assert!(FROZEN.contains(&("/", Freeze::Held)));
+        assert!(!FROZEN.contains(&("/", Freeze::SelfOnly)));
+        assert!(
+            FROZEN.iter().all(|(p, h)| *h != Freeze::Held || *p == "/"),
+            "the hold is the root's alone"
+        );
         for p in ["/boot", "/opt"] {
             assert!(!held(p), "{p}");
         }

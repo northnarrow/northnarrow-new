@@ -3,7 +3,7 @@
 //! and what the kernel needs for a tree window (the design's section 8,
 //! "Kernel manifest").
 //!
-//! [`attach`] loads and attaches the fifteen programs ([`PROGRAMS`]), each pinned
+//! [`attach`] loads and attaches the seventeen programs ([`PROGRAMS`]), each pinned
 //! under its own name in the pin root (`prog_<program>`, `link_<program>`:
 //! several share their hook with another program of the agent, and a deny
 //! hook's pin is named by its hook), the fresh one attached before the prior
@@ -39,7 +39,7 @@ pub enum Kind {
 /// process), the judges, the guards, then the fork's two halves (a child
 /// joins only once what judges it runs; lot 2.3a's review of #647: its
 /// `task_alloc` half before the confirmation at `sched_process_fork`).
-pub const PROGRAMS: [(&str, Kind, &str); 15] = [
+pub const PROGRAMS: [(&str, Kind, &str); 17] = [
     ("tree_exit", Kind::TpBtf, "sched_process_exit"),
     ("tree_task_free", Kind::Lsm, "task_free"),
     ("tree_bprm_check", Kind::Lsm, "bprm_check_security"),
@@ -56,6 +56,12 @@ pub const PROGRAMS: [(&str, Kind, &str); 15] = [
     ("tree_frz_move", Kind::Lsm, "move_mount"),
     // lot 2.8e (A1): an unmount of a mount that holds the frozen code
     ("tree_frz_umount", Kind::Lsm, "sb_umount"),
+    // the review of #685 (F2): the census of the frozen code at the grant
+    // (the agent's own `stat`s only; never refuses)
+    ("tree_census", Kind::Lsm, "inode_getattr"),
+    // its adversarial pass (B1): a shared writable mapping that passed
+    // `mmap_file` judged again where `do_mmap` links it
+    ("tree_mmap_addr", Kind::Lsm, "mmap_addr"),
     ("tree_task_alloc", Kind::Lsm, "task_alloc"),
     ("tree_fork", Kind::TpBtf, "sched_process_fork"),
 ];
@@ -67,7 +73,7 @@ pub const PROGRAMS: [(&str, Kind, &str); 15] = [
 /// `TASK_NEW` guard; its `real_parent` is a field every start needs), and
 /// the vma's flags and file (the `mprotect` judge: without them every
 /// executable `mprotect` would be judged anonymous) are among them.
-pub const REQUIRED_FIELDS: [&str; 16] = [
+pub const REQUIRED_FIELDS: [&str; 17] = [
     "TASK_STRUCT_START_BOOTTIME_OFFSET",
     "TASK_STRUCT_PTRACE_OFFSET",
     "TASK_STRUCT_SECCOMP_MODE_OFFSET",
@@ -84,6 +90,9 @@ pub const REQUIRED_FIELDS: [&str; 16] = [
     "TASK_STRUCT_STATE_OFFSET",
     "VM_AREA_STRUCT_VM_FLAGS_OFFSET",
     "VM_AREA_STRUCT_VM_FILE_OFFSET",
+    // the review of #685 (F2): the census's count of a frozen file's
+    // shared writable mappings — without it no grant could tell
+    "INODE_I_MMAP_WRITABLE_OFFSET",
 ];
 
 /// Lot 2.3b (D9, the design's section 8): the kernels a tree window is
@@ -164,6 +173,16 @@ pub const KERNEL_MANIFEST: &[(&str, &str, [Has; 6])] = {
             [Y; 6],
         ),
         (
+            "inode_getattr",
+            "the census of the system code at the grant: no shared writable mapping of it",
+            [Y; 6],
+        ),
+        (
+            "mmap_addr",
+            "a shared writable mapping judged again where it is linked (one that waited for the lock)",
+            [Y; 6],
+        ),
+        (
             "file_open, inode_* (the deny hooks)",
             "the freeze of the system code, PID 1's leased link removal",
             [Y; 6],
@@ -186,6 +205,11 @@ pub const KERNEL_MANIFEST: &[(&str, &str, [Has; 6])] = {
         (
             "vm_area_struct.vm_flags, vm_file",
             "the mprotect judge",
+            [Y; 6],
+        ),
+        (
+            "inode.i_data.i_mmap_writable",
+            "the census's count of a frozen file's shared writable mappings",
             [Y; 6],
         ),
         (

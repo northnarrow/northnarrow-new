@@ -671,9 +671,17 @@ const SITES: &[(&str, &str, usize, Route)] = &[
     (
         "window_tree.rs",
         "tree_mmap_file",
+        2,
+        Enforced(
+            "while a tree window is open, an outsider's MAP_SHARED (or MAP_SHARED_VALIDATE) mapping of a descriptor open for writing of the system's code: no store through a mapping escapes the freeze (lot 2.8e, A6); and one whose call cannot be followed to where the kernel links it (its intent not recorded: the review of #685's adversarial pass, B1)",
+        ),
+    ),
+    (
+        "window_tree.rs",
+        "tree_mmap_addr",
         1,
         Enforced(
-            "while a tree window is open, an outsider's MAP_SHARED (or MAP_SHARED_VALIDATE) mapping of a descriptor open for writing of the system's code: no store through a mapping escapes the freeze (lot 2.8e, A6)",
+            "while a tree window is open, an outsider's shared writable mapping of the system's code judged again where do_mmap links it, under the mm's lock: one that passed mmap_file before the window and waited for the lock (the review of #685's adversarial pass, B1)",
         ),
     ),
     (

@@ -16632,3 +16632,47 @@ no level changed.
     (lot 2.8b's round on the same guest). Each guest ended with the agent
     uninstalled under a tty, no unit, pin root or `.local` left, the guest
     powered off.
+  - The review round of #685 (no level change). Three findings changed
+    the design. The mark on `/` refused, inside every window, the first
+    call of every fresh mount namespace (`MS_SLAVE|MS_REC`: systemd's
+    sandboxed units, containers, `unshare -m`, `ip netns exec`): a change
+    of propagation alone now passes every mark, and `/` holds only the
+    lazy unmount of a copy of it (`FROZEN_HOLD`). The pass over `/proc`
+    is replaced by a census the kernel vouches for: while the grant is
+    pending, two agent threads `stat` every frozen regular file and an
+    `inode_getattr` program reads, for each, the kernel's own count of
+    shared writable mappings (`i_mmap_writable`, its offset from BTF),
+    proved first on the census's own `memfd` mapped twice; an `mmap` that
+    waited for its memory lock is judged again on `mmap_addr`. The
+    multi-name rule judges only the frozen files with other names, found
+    and marked before the grant is pending (`FROZEN_ALIASES`); one that
+    gains a name while the window is armed refuses it. No window opens
+    while the mount guard is not armed. Seventeen mutants of the new code,
+    each caught by a named test (one after a new assertion); a ratchet
+    holds the arming's order and that a census thread reads no file of
+    its own.
+    - Lab of the review round, as measured (2026-12-03, our own guests;
+      a new harness of benign work beside an open window,
+      `deploy/lab/adversarial/benign-in-window.sh`, then the suite's
+      C120–C127 with this round's changes; after each run the whole
+      signed record was read):
+
+      | | Ubuntu 22.04 (5.15) | Ubuntu 24.04 (6.8) | Ubuntu 26.04 (7.0) | AlmaLinux 9 (5.14) |
+      |---|---|---|---|---|
+      | B01–B16: a package installed, upgraded, reinstalled and purged in windows, its scripts restarting sandboxed units; `systemctl restart` of three; a transient sandboxed unit; `unshare -m` four ways; `ip netns`; `rsync --link-dest`, `cp -al` and writes through multi-name files under `/var`; shared writable mappings outside the code; `podman pull` | 16 of 16 passed: no refusal, no signed deny, no COMBAT | the same | the same | 10 passed; B01–B03, B05, B15, B16 not run (no dpkg, apt or container runtime, none of the units B05 restarts) |
+      | C120b, C120c by handle | refused, signed `freeze_handle` | the same | the same | the same |
+      | C124a, C126e; C126f a bind of `/` lazily unmounted | refused, signed `freeze_mount` | the same | the same | C124a, C126f the same; C126e N/A |
+      | C126g that bind unmounted, not lazily (control, new) | allowed, nothing signed | the same | the same | the same |
+      | the rest of C120–C126 | as the first round | the same | the same | the same; C114 11 of 11 |
+      | C125; C127a, C127b | known gap; N/A | known gap; N/A | known gap; known gap | known gap; N/A |
+
+      The first run of the harness, on 24.04, refused every window: the
+      census thread's own read of `/proc/self/mountinfo` sized its buffer
+      with a `stat` the kernel counted, one file more than the walk (fixed:
+      the mount points are read on the caller's thread). The census: about
+      27,000 files and 120,000 names in 0.9 s on 24.04 (3.8 s cold). Every
+      refusal in the records is a case's own, signed once; besides, two
+      kinds an agent without this lot signs too (lot 2.8d's rounds show
+      both): the agent's own deny self-test, when its round falls inside a
+      window, signed as an outsider's refusals, and needrestart's read of
+      the agent's process refused by its self-protection.

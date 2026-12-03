@@ -3268,6 +3268,29 @@ pub(crate) fn zero_window_maps(ebpf: &mut Ebpf) -> std::result::Result<u64, Stri
             h.remove(&k).map_err(|e| e.to_string())?;
         }
     }
+    // the review of #685 (F2, F3): an earlier window's alias marks, a
+    // census an earlier start left (its threads' ids)
+    {
+        let m = ebpf
+            .map_mut(common::wire::FROZEN_ALIASES_MAP_NAME)
+            .ok_or_else(|| format!("{} missing", common::wire::FROZEN_ALIASES_MAP_NAME))?;
+        let mut h: HashMap<&mut MapData, super::filesystem::AyaInodeKey, u64> =
+            HashMap::try_from(m).map_err(|e| e.to_string())?;
+        let keys: Vec<super::filesystem::AyaInodeKey> =
+            h.keys().filter_map(std::result::Result::ok).collect();
+        for k in keys {
+            h.remove(&k).map_err(|e| e.to_string())?;
+        }
+    }
+    {
+        let m = ebpf
+            .map_mut(common::wire::FROZEN_CENSUS_MAP_NAME)
+            .ok_or_else(|| format!("{} missing", common::wire::FROZEN_CENSUS_MAP_NAME))?;
+        let mut a: aya::maps::Array<&mut MapData, [u64; common::window_tree::CENSUS_SLOT_WORDS]> =
+            aya::maps::Array::try_from(m).map_err(|e| e.to_string())?;
+        a.set(0, &[0u64; common::window_tree::CENSUS_SLOT_WORDS], 0)
+            .map_err(|e| e.to_string())?;
+    }
     let m = ebpf
         .map(WINDOW_EVENT_DROPS_MAP_NAME)
         .ok_or_else(|| format!("{WINDOW_EVENT_DROPS_MAP_NAME} missing"))?;
