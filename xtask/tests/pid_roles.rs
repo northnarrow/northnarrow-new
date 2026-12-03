@@ -95,8 +95,11 @@ fn every_kernel_lookup_of_protected_pids_goes_through_the_roles() {
         // lot 2.3a: the outsider signalling or tracing a member, the
         // receiver of a descriptor, the writer of a member's cgroup.kill or
         // cgroup.freeze — callers; lot 2.3b: the outsider changing the
-        // system code frozen while a window is open — a caller
-        ("window_tree.rs", 0, 4),
+        // system code frozen while a window is open — a caller; lot 2.8e
+        // (the second re-check of #685, R1): the mapper whose intent the
+        // kernel could not record (the agent's family neither counted nor
+        // refused) — a caller
+        ("window_tree.rs", 0, 5),
     ] {
         let code = strip_comments(&fs::read_to_string(dir.join(file)).unwrap());
         assert_eq!(

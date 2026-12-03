@@ -3623,9 +3623,9 @@ process's.
 | a process PID 1 starts (`systemctl start`, a unit the scriptlet restarts) | not a member: its parent is PID 1 |
 | the root's exit, or the root leaving the tree | the window ends for every member (section 5) |
 
-**Task-local storage (aya 0.16).** This is not used now. aya-ebpf 0.3
-defines no task-storage map: its BTF maps are inode, socket and cgroup
-storage. aya 0.16 loads `BPF_MAP_TYPE_TASK_STORAGE` only as
+**Task-local storage (aya 0.16).** The membership does not use it.
+aya-ebpf 0.3 defines no task-storage map: its BTF maps are inode, socket
+and cgroup storage. aya 0.16 loads `BPF_MAP_TYPE_TASK_STORAGE` only as
 `Map::Unsupported`, so there is no typed access from the agent, and the
 root's entry would need a raw `bpf(BPF_MAP_UPDATE_ELEM)` keyed by a
 pidfd. Task storage would also be per thread, not per process. A pinned
@@ -3634,6 +3634,27 @@ pinned maps use. Its capacity and its full-map behaviour are explicit
 (section 5), and the agent can read it back for `nn-admin status`. Look
 at this again when aya grows a task-storage map: a root keyed by its
 pidfd is the attractive part.
+
+One map is task storage since lot 2.8e (the second re-check of #685,
+R1): the shared writable mapping a thread has between its `mmap_file`
+and `mmap_addr` hooks (`TREE_MMAP_INTENT`), which only the programs read
+and write. A hash keyed by thread before it held 65,536 threads; idle
+threads, each with one failed mapping call, filled it, and the full map
+refused every shared writable mapping of the host. The thread's own value
+has no capacity anyone can fill and goes with the thread. Its layout is
+written out in `agent-ebpf` (aya-ebpf's BTF map layout), and the loader
+allows the one map aya hands out as `Map::Unsupported`
+(`ebpf_object::TASK_STORAGE_MAPS`; every other map stays one aya
+types). Each value is charged to the agent's memory cgroup while its
+thread lives: a few hundred bytes for each live thread that made such a
+mapping, bounded by the host's thread limit. When the kernel cannot make
+the value (memory), the call is refused, signed
+(`shared_map_unfollowed`), only for a caller the freeze judges (an
+outsider in a window); anyone else's is let through and counted in the
+pinned per-CPU `TREE_MMAP_LOST`, and the agent, which reads the count
+after the census of the frozen code, refuses the next grant, named, and
+answers the count. A call that stays under way from before that refused
+grant until after the next grant's census is not seen (declared).
 
 ### 2. PID 1 is no deputy
 

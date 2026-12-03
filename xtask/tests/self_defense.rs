@@ -1638,24 +1638,70 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
             "frozen_now(dentry as u64, u64::from(FS_OP_SHARED_MAP), 0, 0)",
             "return -EPERM;",
             "intent = file;",
-            // the re-check of #685 (N2): the call's number kept with it; a
-            // full map refused and signed, in a window or not
-            "TREE_MMAP_INTENT.insert(&tid, &[intent, syscall_nr()], 0).is_err()",
+            // the re-check of #685 (N2): the call's number kept with it;
+            // its second re-check (R1): in the thread's own storage, a
+            // record not made refused and signed only where
+            // `intent_unrecorded_refuses` says (inside a window)
+            "TREE_MMAP_INTENT.current(true)",
+            "Some(p) => *p = [intent, syscall_nr()],",
+            "if intent_unrecorded_refuses() {",
             "emit_attempt(FS_OP_SHARED_MAP_UNFOLLOWED, file_key(intent))",
             "return -EPERM;",
-            "TREE_MMAP_INTENT.remove(&tid)",
+            "TREE_MMAP_INTENT.current(false)",
+            "(*p)[0] = 0;",
             "TREE_MEMBERS.get(&tgid)",
         ],
     )
     .unwrap();
     assert!(!body(&w, "tree_mmap_file").contains("outsider_in_window().is_some()"));
+    // no table any process can fill: the intent is the thread's own
+    // storage, never a map keyed by a thread's id
+    assert!(!w.contains("TREE_MMAP_INTENT.insert("));
+    assert!(!w.contains("TREE_MMAP_INTENT.get("));
+    // the second re-check of #685 (R1): a record not made is refused only
+    // where the freeze judges the caller (an outsider in a window), counted
+    // anywhere else but the agent's family (never refused there); the
+    // count is made before the window is read again
+    in_order(
+        body(&w, "intent_unrecorded_refuses"),
+        &[
+            "let family = crate::task_kill::is_exempt_pid(tgid);",
+            "let mut v = intent_unrecorded(family, outsider_in_window().is_some());",
+            "if v == INTENT_UNRECORDED_COUNT {",
+            "TREE_MMAP_LOST.get_ptr_mut(MMAP_LOST_COUNT)",
+            "*p += 1",
+            "v = intent_unrecorded(family, outsider_in_window().is_some());",
+            "v == INTENT_UNRECORDED_REFUSE",
+        ],
+    )
+    .unwrap();
+    let wm = code("agent-ebpf/src/window_maps.rs");
+    in_order(
+        &wm,
+        &[
+            "pub struct TaskStorage<T> {",
+            "r#type: *const [i32; BPF_MAP_TYPE_TASK_STORAGE as usize],",
+            "key: *const i32,",
+            "value: *const T,",
+            "max_entries: *const [i32; 0],",
+            "map_flags: *const [i32; BPF_F_NO_PREALLOC as usize],",
+            "u64::from(BPF_LOCAL_STORAGE_GET_F_CREATE)",
+            "bpf_get_current_task_btf(),",
+            "#[btf_map]\npub static TREE_MMAP_INTENT: TaskStorage<[u64; MMAP_INTENT_WORDS]> = TaskStorage::new();",
+            "#[map]\npub static TREE_MMAP_LOST: PerCpuArray<u64> = PerCpuArray::pinned(MMAP_LOST_SLOTS, 0);",
+        ],
+    )
+    .unwrap();
     // its adversarial pass (B1): judged again where `do_mmap` links it,
     // under the mm's lock (one that waited for it past the window's start)
     in_order(
         body(&w, "tree_mmap_addr"),
         &[
-            "TREE_MMAP_INTENT.get(&tid).copied()",
-            "TREE_MMAP_INTENT.remove(&tid)",
+            "TREE_MMAP_INTENT.current(false)",
+            "let intent = *p;",
+            "if intent[0] == 0 {",
+            "return 0;",
+            "(*p)[0] = 0;",
             // the re-check of #685 (N2): only in the call that set it
             "if !intent_follows(intent[1], syscall_nr()) {",
             "return 0;",
@@ -1665,17 +1711,9 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
         ],
     )
     .unwrap();
-    // and dropped with its thread (never a reused id's, never a full map
-    // of the exited)
-    in_order(
-        body(&w, "tree_exit"),
-        &[
-            "let tid = bpf_get_current_pid_tgid() as u32;",
-            "TREE_MMAP_INTENT.remove(&tid)",
-            "TREE_MEMBERS.get(&tgid)",
-        ],
-    )
-    .unwrap();
+    // and dropped with its thread: the thread's own storage, freed with it
+    // (the second re-check of #685, R1) — never a reused id's
+    assert!(!body(&w, "tree_exit").contains("TREE_MMAP_INTENT"));
     in_order(
         body(&w, "syscall_nr"),
         &[

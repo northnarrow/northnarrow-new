@@ -1229,8 +1229,9 @@ pub const fn tree_detached(parent_is_self: bool, guarded: bool) -> bool {
 }
 
 /// The re-check of #685 (N2): `TREE_MMAP_INTENT`'s value — the file
-/// `mmap_file` judged and the number of the system call it ran in
-/// ([`MMAP_INTENT_NR_UNKNOWN`] where the registers cannot be read).
+/// `mmap_file` judged (0: none) and the number of the system call it ran
+/// in ([`MMAP_INTENT_NR_UNKNOWN`] where the registers cannot be read). Its
+/// second re-check (R1): the thread's own value (BPF task storage).
 pub const MMAP_INTENT_WORDS: usize = 2;
 /// The system call's number where it cannot be read (no
 /// `pt_regs.orig_ax` offset: x86_64 only).
@@ -1244,6 +1245,59 @@ pub const MMAP_INTENT_NR_UNKNOWN: u64 = u64::MAX;
 #[inline(always)]
 pub const fn intent_follows(set_nr: u64, now_nr: u64) -> bool {
     set_nr == now_nr
+}
+
+/// The second re-check of #685 (R1): an intent the kernel could not record
+/// — the thread's own value (`TREE_MMAP_INTENT`, BPF task storage, freed
+/// with the thread: no table any process can fill) not made (memory) —
+/// for the agent's own family: nothing, the freeze never judges it.
+pub const INTENT_UNRECORDED_PASS: u8 = 0;
+/// Anyone else the freeze does not judge now (outside a window, or a
+/// member the window lifts for): the mapping let through and counted
+/// (`TREE_MMAP_LOST`); the next window's grant is refused, named — the
+/// fail-closed point is the window, never a mapping made outside one.
+pub const INTENT_UNRECORDED_COUNT: u8 = 1;
+/// A caller the freeze judges now (an outsider in a window, pending or
+/// open): this call refused, signed `FS_OP_SHARED_MAP_UNFOLLOWED`.
+pub const INTENT_UNRECORDED_REFUSE: u8 = 2;
+
+/// The second re-check of #685 (R1): what a shared writable mapping whose
+/// intent could not be recorded gets ([`INTENT_UNRECORDED_PASS`],
+/// [`INTENT_UNRECORDED_COUNT`], [`INTENT_UNRECORDED_REFUSE`]): `family`,
+/// the caller one of the agent's own processes; `judged`, the freeze judges
+/// the caller now (an outsider in a window: never the family).
+#[inline(always)]
+pub const fn intent_unrecorded(family: bool, judged: bool) -> u8 {
+    if family {
+        INTENT_UNRECORDED_PASS
+    } else if judged {
+        INTENT_UNRECORDED_REFUSE
+    } else {
+        INTENT_UNRECORDED_COUNT
+    }
+}
+
+/// The second re-check of #685 (R1): `TREE_MMAP_LOST`'s slots — at
+/// [`MMAP_LOST_COUNT`], per CPU, the mappings counted
+/// ([`INTENT_UNRECORDED_COUNT`]); at [`MMAP_LOST_ACK`], the count the
+/// agent last answered with a refused grant (its own write, the same in
+/// every CPU's slot).
+pub const MMAP_LOST_SLOTS: u32 = 2;
+/// The programs' count.
+pub const MMAP_LOST_COUNT: u32 = 0;
+/// The agent's answer.
+pub const MMAP_LOST_ACK: u32 = 1;
+
+/// The second re-check of #685 (R1): whether a grant is refused for the
+/// shared writable mappings whose second check was lost — `counted`, the
+/// programs' sum (every CPU's [`MMAP_LOST_COUNT`]) read once the grant's
+/// census has run; `answered`, the agent's ([`MMAP_LOST_ACK`], one CPU's
+/// slot). Any
+/// difference (a wrapped sum included) refuses: one such mapping since the
+/// last refusal could have been linked after the census.
+#[inline(always)]
+pub const fn mmap_lost_refuses(counted: u64, answered: u64) -> bool {
+    counted != answered
 }
 
 // ── the review of #685 (F2): the census of the frozen code ─────────────
@@ -2666,6 +2720,52 @@ mod tests {
             MMAP_INTENT_NR_UNKNOWN
         ));
         assert!(!intent_follows(9, MMAP_INTENT_NR_UNKNOWN));
+    }
+
+    /// The second re-check of #685 (R1): an intent the kernel could not
+    /// record never refuses a mapping the freeze does not judge — it is
+    /// counted, and the next grant refuses — refuses the call of one it
+    /// judges (an outsider in a window), and is nothing for the agent's own
+    /// family, whatever the window.
+    #[test]
+    fn an_unrecorded_intent_is_counted_unless_judged_and_refused_only_when_judged() {
+        assert_eq!(
+            intent_unrecorded(false, false),
+            INTENT_UNRECORDED_COUNT,
+            "not judged (outside a window, a lifted member): never refused"
+        );
+        assert_eq!(
+            intent_unrecorded(false, true),
+            INTENT_UNRECORDED_REFUSE,
+            "an outsider in a window: this call refused"
+        );
+        assert_eq!(intent_unrecorded(true, true), INTENT_UNRECORDED_PASS);
+        assert_eq!(intent_unrecorded(true, false), INTENT_UNRECORDED_PASS);
+        let all = [
+            INTENT_UNRECORDED_PASS,
+            INTENT_UNRECORDED_COUNT,
+            INTENT_UNRECORDED_REFUSE,
+        ];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
+    /// The second re-check of #685 (R1): a grant is refused when the lost
+    /// mappings' count moved past the agent's last answer — by one, by
+    /// many, or wrapped — and only then.
+    #[test]
+    fn a_grant_is_refused_when_the_lost_mappings_count_moved() {
+        assert!(!mmap_lost_refuses(0, 0), "nothing lost");
+        assert!(!mmap_lost_refuses(7, 7), "all answered");
+        assert!(mmap_lost_refuses(1, 0), "one lost since");
+        assert!(mmap_lost_refuses(8, 7));
+        assert!(mmap_lost_refuses(0, u64::MAX), "a wrapped sum");
+        assert!(mmap_lost_refuses(3, 5), "an answer past the count");
+        assert_ne!(MMAP_LOST_COUNT, MMAP_LOST_ACK);
+        assert!(MMAP_LOST_COUNT < MMAP_LOST_SLOTS && MMAP_LOST_ACK < MMAP_LOST_SLOTS);
     }
 
     /// The review of #685's adversarial pass (B4): the census counts what

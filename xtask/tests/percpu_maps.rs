@@ -215,6 +215,10 @@ const KNOWN: &[(&str, Why)] = &[
     // still counted)
     ("WINDOW_EVENT_DROPS", Why::Counter),
     ("WINDOW_EVENT_SEQ", Why::Counter),
+    // lot 2.8e (the second re-check of #685, R1): the mappings whose intent
+    // could not be recorded outside a window — the grant judges only that
+    // the sum moved (an increment an interleaved run loses still moves it)
+    ("TREE_MMAP_LOST", Why::Counter),
     // lot 2.3a: the environment's read at `sched_process_exec` (a BTF
     // tracepoint), its length alone used
     ("TREE_ENV_SCRATCH", Why::PreemptOff),

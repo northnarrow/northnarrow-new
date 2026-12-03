@@ -248,9 +248,12 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
   its names stay free (an unlink, a rename); a new name for a frozen file
   is refused through its frozen path (through one of its other names it
   is let through: the file stays judged by its inode under every name).
-  A shared writable mapping whose second check cannot be recorded (the
-  kernel's table of such calls in flight full) is refused and signed as
-  an impairment, in a window or not. Any other file with several names is not judged: a
+  A shared writable mapping, by a process outside the tree, whose second
+  check the kernel cannot record (no memory for the thread's own record)
+  is refused and signed as an impairment; outside a window such a mapping
+  is let through and counted, and the next grant is refused, naming the
+  count (`TREE_MMAP_LOST`; asked again, the window opens when no other
+  was lost). Any other file with several names is not judged: a
   container runtime's image layers, a backup's link tree (`rsync
   --link-dest`, `rsnapshot`, `cp -al`), knfsd. An outsider's shared
   writable mapping of a frozen file (`mmap` with `MAP_SHARED` of a

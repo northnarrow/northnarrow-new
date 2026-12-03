@@ -83,6 +83,9 @@ use northnarrow_common::window_tree::{
     CENSUS_CANARY, CENSUS_CANARY_READ, CENSUS_CODE, CENSUS_HIT, CENSUS_HITS, CENSUS_SEEN, CENSUS_SUBTREE,
     CENSUS_TID_CODE, CENSUS_TID_SUBTREE, CENSUS_UNREAD, FREEZE_WALK, MMAP_INTENT_NR_UNKNOWN,
 };
+use northnarrow_common::window_tree::{
+    intent_unrecorded, INTENT_UNRECORDED_COUNT, INTENT_UNRECORDED_REFUSE, MMAP_LOST_COUNT,
+};
 use northnarrow_common::wire::{
     start_ticks, FrozenName, FsGrantV2, InodeKey, TreeMember, DENIAL_WINDOW_EXEC_EVICTED, DENIAL_WINDOW_PID1_LEASE,
     FS_OP_CGROUP_FREEZE, FS_OP_FREEZE_MOUNT, LEASE_REMOVE, WINDOW_EVENT_LEASE_USED, WINDOW_LEASES_MAX,
@@ -107,7 +110,7 @@ use crate::btf_offsets::{
 };
 use crate::window_maps::{
     emit_window_event, FROZEN_ALIASES, FROZEN_CENSUS, FROZEN_INODES, FROZEN_NAMES, FS_GRANT_V2, TREE_MMAP_INTENT, TREE_CGROUP_FILES, TREE_MEMBERS, TREE_PENDING,
-    WINDOW_LEASES,
+    TREE_MMAP_LOST, WINDOW_LEASES,
 };
 
 const EPERM: c_int = 1;
@@ -1683,16 +1686,13 @@ unsafe fn forget(tgid: u32, task: *const u8) {
 }
 
 /// `sched_process_exit(struct task_struct *p)`: the entry leaves with its
-/// thread group (the last thread's exit: `signal->live` is 0 by then). The
-/// re-check of #685 (N2): every thread's mapping intent leaves with it
-/// (a stale one never fills `TREE_MMAP_INTENT`, never meets a reused id).
+/// thread group (the last thread's exit: `signal->live` is 0 by then). A
+/// thread's mapping intent leaves with the thread itself (the second
+/// re-check of #685, R1: `TREE_MMAP_INTENT` is the thread's own storage,
+/// freed with it; never a reused id's).
 #[btf_tracepoint(function = "sched_process_exit")]
 pub fn tree_exit(_ctx: BtfTracePointContext) -> i32 {
     unsafe {
-        let tid = bpf_get_current_pid_tgid() as u32;
-        if TREE_MMAP_INTENT.get(&tid).is_some() {
-            let _ = TREE_MMAP_INTENT.remove(&tid);
-        }
         let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
         if TREE_MEMBERS.get(&tgid).is_none() {
             return 0;
@@ -1970,6 +1970,32 @@ unsafe fn file_key(file: u64) -> InodeKey {
     }
 }
 
+/// The second re-check of #685 (R1): a shared writable mapping whose intent
+/// the kernel could not record (`TREE_MMAP_INTENT` not made: memory) —
+/// refused, signed, when the freeze judges the caller now (an outsider in
+/// a window, pending or open: [`outsider_in_window`]); otherwise counted
+/// (`TREE_MMAP_LOST`) and let through, and the next window's grant is
+/// refused, named — for any process but the agent's family, which the
+/// freeze never judges. Counted before the window is read again: a grant
+/// made pending in between either reads the count once its census has run
+/// (the agent's read comes after its census, milliseconds later), or this
+/// call sees the grant and is refused.
+#[inline(always)]
+fn intent_unrecorded_refuses() -> bool {
+    let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
+    let family = crate::task_kill::is_exempt_pid(tgid);
+    let mut v = intent_unrecorded(family, outsider_in_window().is_some());
+    if v == INTENT_UNRECORDED_COUNT {
+        if let Some(p) = TREE_MMAP_LOST.get_ptr_mut(MMAP_LOST_COUNT) {
+            // SAFETY: this CPU's slot, increments only (an increment an
+            // interleaved run loses still moves the count)
+            unsafe { *p += 1 };
+        }
+        v = intent_unrecorded(family, outsider_in_window().is_some());
+    }
+    v == INTENT_UNRECORDED_REFUSE
+}
+
 /// `mmap_file(struct file *file, unsigned long reqprot, unsigned long prot,
 /// unsigned long flags)`: an executable mapping by a member. Lot 2.8e
 /// (A6): an outsider's shared mapping of the frozen code, of a descriptor
@@ -1996,18 +2022,23 @@ pub fn tree_mmap_file(ctx: LsmContext) -> i32 {
         }
         // the review of #685's adversarial pass (B1): this thread's latest
         // call, judged again at `mmap_addr` ([`tree_mmap_addr`]) — its
-        // re-check (N2): in this system call only
-        let tid = bpf_get_current_pid_tgid() as u32;
+        // re-check (N2): in this system call only; its second re-check
+        // (R1): in the thread's own storage, no table to fill
         if intent != 0 {
-            if TREE_MMAP_INTENT.insert(&tid, &[intent, syscall_nr()], 0).is_err() {
-                // not followed to its end (the map full): refused and
-                // signed, in a window or not — one made before a window
-                // could be linked after its census
-                crate::inode_protect::emit_attempt(FS_OP_SHARED_MAP_UNFOLLOWED, file_key(intent));
-                return -EPERM;
+            match TREE_MMAP_INTENT.current(true) {
+                Some(p) => *p = [intent, syscall_nr()],
+                None => {
+                    // not followed to its end: refused and signed inside a
+                    // window only; outside one, counted for the next grant
+                    if intent_unrecorded_refuses() {
+                        crate::inode_protect::emit_attempt(FS_OP_SHARED_MAP_UNFOLLOWED, file_key(intent));
+                        return -EPERM;
+                    }
+                }
             }
-        } else if TREE_MMAP_INTENT.get(&tid).is_some() {
-            let _ = TREE_MMAP_INTENT.remove(&tid);
+        } else if let Some(p) = TREE_MMAP_INTENT.current(false) {
+            // a stale intent (a call that failed before `mmap_addr`) dropped
+            (*p)[0] = 0;
         }
         let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
         if TREE_MEMBERS.get(&tgid).is_none() {
@@ -2034,17 +2065,20 @@ pub fn tree_mmap_file(ctx: LsmContext) -> i32 {
 /// (`window_tree::intent_follows`) — a stale intent (a call that failed
 /// before this hook) is dropped by the thread's next `get_unmapped_area`
 /// of another call (`brk`, a moving `mremap`, `shmat`), never judged on a
-/// file that may be gone; and at the thread's exit ([`tree_exit`]).
+/// file that may be gone; and with the thread (its own storage).
 #[lsm(hook = "mmap_addr")]
 pub fn tree_mmap_addr(_ctx: LsmContext) -> i32 {
     // SAFETY: the file (held by the system call for its length) is read
-    // through the helper only; the map is this object's.
+    // through the helper only; the value is the running thread's own.
     unsafe {
-        let tid = bpf_get_current_pid_tgid() as u32;
-        let Some(intent) = TREE_MMAP_INTENT.get(&tid).copied() else {
+        let Some(p) = TREE_MMAP_INTENT.current(false) else {
             return 0;
         };
-        let _ = TREE_MMAP_INTENT.remove(&tid);
+        let intent = *p;
+        if intent[0] == 0 {
+            return 0;
+        }
+        (*p)[0] = 0;
         if !intent_follows(intent[1], syscall_nr()) {
             return 0;
         }

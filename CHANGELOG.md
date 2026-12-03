@@ -1076,7 +1076,12 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   change refuses the window), and a change of a mount's peer group
   (`MOVE_MOUNT_SET_GROUP`) into the members' mounts is refused; a shared
   writable mapping is judged again only in the call that made it, and one
-  whose second check cannot be recorded is refused and signed. A copy of
+  whose second check cannot be recorded is refused and signed. Its second
+  re-check moved that record into each thread's own storage (BPF task
+  storage: no table an unprivileged user can fill — a full one refused
+  every shared writable mapping of the host) and refuses such a mapping
+  only for an outsider in a window: elsewhere it is counted, and the next
+  grant is refused, naming the count. A copy of
   `/` lazily unmounted or moved in a window, a lazy unmount the check
   cannot read whole, are signed as an impairment, never COMBAT on their
   own. What it still does not see: `KNOWN_LIMITATIONS.md`; what changes

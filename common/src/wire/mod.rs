@@ -2337,11 +2337,22 @@ pub const FS_OP_FREEZE_HANDLE: u8 = 69;
 pub const FS_OP_FREEZE_HOLD: u8 = 70;
 /// The re-check of #685 (N2, lot 2.8e): a shared mapping of a descriptor
 /// opened for writing whose second judgement (`mmap_addr`, the
-/// adversarial pass's B1) cannot be recorded — its map full — refused, in
-/// a window or not: unfollowed, a mapping made before a window opened
+/// adversarial pass's B1) cannot be recorded — the kernel did not make the
+/// thread's record (its second re-check, R1: BPF task storage, no table to
+/// fill) — refused inside a window (pending or open), for any process but
+/// the agent's family. Outside a window such a mapping is let through and
+/// counted ([`TREE_MMAP_LOST_MAP_NAME`]), and the next window's grant is
+/// refused, named: unfollowed, a mapping made before a window opened
 /// could be linked after its census. An impairment (`target_dev`/
 /// `target_ino` = the file's inode). Minor ([`is_minor_denial`]).
 pub const FS_OP_SHARED_MAP_UNFOLLOWED: u8 = 71;
+
+/// The second re-check of #685 (R1, lot 2.8e): the pinned per-CPU count of
+/// the shared writable mappings made outside a window whose second check
+/// could not be recorded (`window_tree::INTENT_UNRECORDED_COUNT`): summed
+/// by the agent at each grant, once its census has run — any since the
+/// last grant refuses the window, named. Never zeroed by the agent.
+pub const TREE_MMAP_LOST_MAP_NAME: &str = "TREE_MMAP_LOST";
 
 /// Lot 2.3a: the pinned map of the block devices that back the agent's
 /// files, keyed by the kernel's `dev_t` (`MKDEV`: major << 20 | minor), as

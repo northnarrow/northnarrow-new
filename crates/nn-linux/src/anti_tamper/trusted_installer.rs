@@ -1192,6 +1192,14 @@ impl TrustedInstallerOverride {
                 });
             }
         }
+        // 3c'. (the second re-check of #685, R1) the shared writable
+        // mappings whose second check the kernel could not record since
+        // the last grant, read once the census has run: one may have been
+        // linked after it
+        if let Some(why) = mmap_lost(maps) {
+            let _ = maps.write_grant(FsGrantV2::default());
+            return Err(withdrawn(maps, why));
+        }
         // 3d. whole: the lift
         if let Err(e) = maps.write_grant(grant) {
             let _ = maps.write_grant(FsGrantV2::default());
@@ -2317,12 +2325,6 @@ pub fn plan_moved(
     }
 }
 
-/// Lot 2.3b (D5): the window's frozen objects
-/// (`nn_core::anti_tamper::trusted_installer::FROZEN`) as `stat` (an
-/// object's key, `None` when it does not exist) finds them: each existing
-/// object by its inode — one mark per inode, the reaches joined (`/bin` is
-/// `/usr/bin` on a merged-`/usr` host) — and each name of
-/// `frozen_names()` in its existing parent.
 /// The re-check of #685 (N1): the paths whose mounts hold the frozen code
 /// (`mount_guard::frozen_mount_keys`) — every frozen subtree and every
 /// object frozen by its own mark (the ancestors): a mount any of their
@@ -2338,6 +2340,12 @@ pub fn frozen_mount_points() -> Vec<&'static str> {
         .collect()
 }
 
+/// Lot 2.3b (D5): the window's frozen objects
+/// (`nn_core::anti_tamper::trusted_installer::FROZEN`) as `stat` (an
+/// object's key, `None` when it does not exist) finds them: each existing
+/// object by its inode — one mark per inode, the reaches joined (`/bin` is
+/// `/usr/bin` on a merged-`/usr` host) — and each name of
+/// `frozen_names()` in its existing parent.
 pub fn freeze_plan(stat: &dyn Fn(&Path) -> Option<InodeKey>) -> Vec<FreezeMark> {
     use nn_core::anti_tamper::trusted_installer::{FROZEN, Freeze, frozen_names};
     let reach = |h: Freeze| match h {
@@ -3152,6 +3160,42 @@ fn census_pass(
     Ok(walked)
 }
 
+/// The second re-check of #685 (R1): the grant's refusal when the count of
+/// the shared writable mappings whose second check the kernel could not
+/// record (`TREE_MMAP_LOST`: a mapping of a file opened for writing made
+/// outside a window, whose intent the kernel had no memory for) moved since
+/// the agent's last answer — answered here, so that asking again opens the
+/// window when no other is lost; or when the count cannot be read (closed:
+/// such a mapping could have been linked after the census, unseen).
+fn mmap_lost(maps: &mut dyn TreeMaps) -> Option<String> {
+    use common::wire::TREE_MMAP_LOST_MAP_NAME;
+    let (counted, answered) = match maps.mmap_lost() {
+        Ok(v) => v,
+        Err(e) => {
+            return Some(format!(
+                "{TREE_MMAP_LOST_MAP_NAME} unread ({e}): the shared writable mappings whose \
+                 second check the kernel could not record cannot be counted"
+            ));
+        }
+    };
+    if !common::window_tree::mmap_lost_refuses(counted, answered) {
+        return None;
+    }
+    let why = format!(
+        "{} shared writable mapping(s) of a file opened for writing since the last grant whose \
+         second check the kernel could not record ({TREE_MMAP_LOST_MAP_NAME}: no memory for the \
+         thread's record) — one could have been linked after the census of the frozen code; \
+         asking again opens the window if no other is lost",
+        counted.wrapping_sub(answered)
+    );
+    Some(match maps.answer_mmap_lost(counted) {
+        Ok(()) => why,
+        Err(e) => {
+            format!("{why} (and the count not answered: {e} — the next grant is refused too)")
+        }
+    })
+}
+
 /// A refused arming's members taken out again; `why`, with what could not
 /// be taken out.
 fn withdrawn(maps: &mut dyn TreeMaps, why: String) -> String {
@@ -3176,6 +3220,14 @@ trait TreeMaps {
     fn read_closed(&mut self) -> std::result::Result<[u64; 2], String>;
     /// `TREE_CLOSED[0] = [0, 0]`.
     fn zero_closed(&mut self) -> std::result::Result<(), String>;
+    /// The second re-check of #685 (R1): `TREE_MMAP_LOST` — every CPU's
+    /// count of the mappings whose second check was lost, summed, and the
+    /// agent's last answer. No default: a map set that cannot read it
+    /// refuses every grant ([`mmap_lost`]).
+    fn mmap_lost(&mut self) -> std::result::Result<(u64, u64), String>;
+    /// The second re-check of #685 (R1): `TREE_MMAP_LOST`'s answer set to
+    /// `counted`.
+    fn answer_mmap_lost(&mut self, counted: u64) -> std::result::Result<(), String>;
     /// The review of #685 (F7): `MOUNT_GUARD_CONF[0]`, PID 1's mount
     /// namespace as the mount guard judges it (0: the guard not armed).
     /// A test's maps: armed.
@@ -3304,6 +3356,13 @@ impl PinnedTreeMaps<'_> {
     /// with the guard's other maps).
     fn guard_conf(&self) -> std::result::Result<AyaArray<MapData, u64>, String> {
         AyaArray::try_from(AyaMap::Array(self.open("MOUNT_GUARD_CONF")?)).map_err(|e| e.to_string())
+    }
+
+    /// The second re-check of #685 (R1): `TREE_MMAP_LOST`.
+    fn lost(&self) -> std::result::Result<aya::maps::PerCpuArray<MapData, u64>, String> {
+        let name = common::wire::TREE_MMAP_LOST_MAP_NAME;
+        aya::maps::PerCpuArray::try_from(AyaMap::PerCpuArray(self.open(name)?))
+            .map_err(|e| e.to_string())
     }
 
     /// The review of #685 (F2): `FROZEN_CENSUS`.
@@ -3463,6 +3522,27 @@ impl TreeMaps for PinnedTreeMaps<'_> {
 
     fn mount_guard_host(&mut self) -> std::result::Result<u64, String> {
         self.guard_conf()?.get(&0, 0).map_err(|e| e.to_string())
+    }
+
+    fn mmap_lost(&mut self) -> std::result::Result<(u64, u64), String> {
+        use common::window_tree::{MMAP_LOST_ACK, MMAP_LOST_COUNT};
+        let m = self.lost()?;
+        // lot 353 (#563 F2): no per-thread read of /sys by path
+        let counted =
+            antitamper_bpf::per_cpu::sum(&m, MMAP_LOST_COUNT).map_err(|e| e.to_string())?;
+        let answered = antitamper_bpf::per_cpu::get(&m, MMAP_LOST_ACK)
+            .map_err(|e| e.to_string())?
+            .first()
+            .copied()
+            .ok_or("no CPU's slot")?;
+        Ok((counted, answered))
+    }
+
+    fn answer_mmap_lost(&mut self, counted: u64) -> std::result::Result<(), String> {
+        // the answer in every CPU's slot (the first one read)
+        let m = self.lost()?;
+        antitamper_bpf::per_cpu::set(&m, common::window_tree::MMAP_LOST_ACK, counted, 0)
+            .map_err(|e| e.to_string())
     }
 
     fn member(&mut self, tgid: u32) -> std::result::Result<Option<TreeMember>, String> {
@@ -3997,11 +4077,41 @@ mod tests {
         closed: [u64; 2],
         refuse_grant: bool,
         guard_unarmed: bool,
+        /// `TREE_MMAP_LOST`: the count and the answer
+        lost: (u64, u64),
+        /// `TREE_MMAP_LOST` unreadable
+        lost_unread: bool,
+        /// `TREE_MMAP_LOST`'s answer not written
+        lost_unanswered: bool,
+        /// the reads of the census's slot and of `TREE_MMAP_LOST`, in
+        /// order, each with how many writes came before it
+        reads: Vec<String>,
     }
 
     impl TreeMaps for FakeMaps {
         fn mount_guard_host(&mut self) -> std::result::Result<u64, String> {
             Ok(u64::from(!self.guard_unarmed))
+        }
+        fn mmap_lost(&mut self) -> std::result::Result<(u64, u64), String> {
+            self.reads.push(format!("lost@{}", self.ops.len()));
+            if self.lost_unread {
+                return Err("EPERM".to_string());
+            }
+            Ok(self.lost)
+        }
+        fn answer_mmap_lost(&mut self, counted: u64) -> std::result::Result<(), String> {
+            if self.lost_unanswered {
+                return Err("EPERM".to_string());
+            }
+            self.ops.push(format!("answer lost {counted}"));
+            self.lost.1 = counted;
+            Ok(())
+        }
+        fn read_census(
+            &mut self,
+        ) -> std::result::Result<[u64; common::window_tree::CENSUS_SLOT_WORDS], String> {
+            self.reads.push(format!("census@{}", self.ops.len()));
+            Ok([0; common::window_tree::CENSUS_SLOT_WORDS])
         }
         fn put_member(&mut self, tgid: u32, m: TreeMember) -> std::result::Result<(), String> {
             self.ops.push(format!(
@@ -4456,6 +4566,151 @@ mod tests {
         assert!(e.contains("one window at a time"), "{e}");
         assert_eq!(maps.ops.len(), before, "nothing written: {:?}", maps.ops);
         assert_eq!(ov.tree_generation(), Some(1));
+    }
+
+    /// The re-check of #685 (N1); its second re-check (P3): the mounts the
+    /// window holds are those of the frozen subtrees and of the objects
+    /// frozen by their own mark (the ancestors) — never a prefix's code
+    /// mark alone (`/boot`, `/opt`: an automount's expiry in a window would
+    /// be refused) nor `/`'s hold. No test failed with the filter taken
+    /// out.
+    #[test]
+    fn the_mounts_held_are_the_subtrees_and_ancestors_never_a_code_prefix_or_the_root() {
+        let points = frozen_mount_points();
+        for p in ["/boot", "/opt", "/lib32", "/libx32", "/"] {
+            assert!(!points.contains(&p), "{p} held: {points:?}");
+        }
+        for p in [
+            "/usr/bin",
+            "/etc/ld.so.preload",
+            "/var/lib/dpkg/info",
+            "/etc/alternatives",
+            "/usr",
+            "/usr/local",
+            "/etc",
+            "/etc/apt",
+            "/var",
+            "/var/lib",
+            "/run",
+            "/run/systemd",
+        ] {
+            assert!(points.contains(&p), "{p} not held: {points:?}");
+        }
+    }
+
+    /// The second re-check of #685 (R1): the count of the shared writable
+    /// mappings whose second check was lost is read once, after the census
+    /// of the frozen code (the grant pending) and before the lift.
+    #[test]
+    fn the_lost_mappings_are_counted_after_the_census_and_before_the_lift() {
+        let ov = tree_override();
+        let mut maps = FakeMaps::default();
+        assert_eq!(arm(&ov, &mut maps, &host(), &[]), Ok(1));
+        let pending = maps
+            .ops
+            .iter()
+            .position(|o| o == "grant gen 1 pending")
+            .expect("pending");
+        let lift = maps
+            .ops
+            .iter()
+            .position(|o| o == "grant gen 1")
+            .expect("lift");
+        let lost: Vec<&String> = maps
+            .reads
+            .iter()
+            .filter(|r| r.starts_with("lost@"))
+            .collect();
+        assert_eq!(lost, [&format!("lost@{}", pending + 1)], "{:?}", maps.reads);
+        assert_eq!(
+            lift,
+            pending + 1,
+            "the lift right after the read: {:?}",
+            maps.ops
+        );
+        let last_census = maps
+            .reads
+            .iter()
+            .rposition(|r| r.starts_with("census@"))
+            .expect("a census ran");
+        let read = maps
+            .reads
+            .iter()
+            .position(|r| r.starts_with("lost@"))
+            .unwrap();
+        assert!(last_census < read, "{:?}", maps.reads);
+        assert_eq!(maps.lost, (0, 0), "nothing lost: nothing answered");
+    }
+
+    /// The second re-check of #685 (R1): one shared writable mapping whose
+    /// second check the kernel could not record since the last grant (an
+    /// idle-thread flood, memory) refuses the window, named, signed by the
+    /// grant's own refusal; the count is answered, so asking again opens
+    /// the window when no other is lost. On main a full intent map refused
+    /// every shared writable mapping on the host, in a window or not.
+    #[test]
+    fn a_lost_mapping_s_check_refuses_the_next_grant_named_and_once() {
+        let ov = tree_override();
+        let mut maps = FakeMaps {
+            lost: (5, 3),
+            ..FakeMaps::default()
+        };
+        let e = arm(&ov, &mut maps, &host(), &[]).unwrap_err();
+        assert!(
+            e.contains("2 shared writable mapping(s)") && e.contains("TREE_MMAP_LOST"),
+            "{e}"
+        );
+        assert!(!ov.tree_window_open());
+        assert!(
+            !maps.ops.iter().any(|o| o == "grant gen 1"),
+            "never lifted: {:?}",
+            maps.ops
+        );
+        let pending = maps
+            .ops
+            .iter()
+            .position(|o| o == "grant gen 1 pending")
+            .unwrap();
+        let answered = maps.ops.iter().position(|o| o == "answer lost 5").unwrap();
+        let zeroed = maps.ops.iter().position(|o| o == "grant gen 0").unwrap();
+        assert!(pending < answered && answered < zeroed, "{:?}", maps.ops);
+        assert_eq!(maps.ops.last().map(String::as_str), Some("clear members"));
+        assert_eq!(maps.lost, (5, 5));
+        // asked again, nothing else lost: the window opens
+        assert!(arm(&ov, &mut maps, &host(), &[]).is_ok());
+        assert!(ov.tree_window_open());
+    }
+
+    /// The second re-check of #685 (R1): a count that cannot be read
+    /// refuses every grant (closed), named; an answer that cannot be
+    /// written says the next grant is refused too — and it is.
+    #[test]
+    fn an_unread_or_unanswered_lost_count_refuses_named() {
+        let ov = tree_override();
+        let mut maps = FakeMaps {
+            lost_unread: true,
+            ..FakeMaps::default()
+        };
+        for _ in 0..2 {
+            let e = arm(&ov, &mut maps, &host(), &[]).unwrap_err();
+            assert!(e.contains("TREE_MMAP_LOST unread"), "{e}");
+            assert!(!ov.tree_window_open());
+        }
+        let mut maps = FakeMaps {
+            lost: (1, 0),
+            lost_unanswered: true,
+            ..FakeMaps::default()
+        };
+        let e = arm(&ov, &mut maps, &host(), &[]).unwrap_err();
+        assert!(
+            e.contains("1 shared writable mapping(s)") && e.contains("not answered"),
+            "{e}"
+        );
+        let e = arm(&ov, &mut maps, &host(), &[]).unwrap_err();
+        assert!(e.contains("1 shared writable mapping(s)"), "{e}");
+        maps.lost_unanswered = false;
+        assert!(arm(&ov, &mut maps, &host(), &[]).is_err(), "answered now");
+        assert!(arm(&ov, &mut maps, &host(), &[]).is_ok());
     }
 
     #[test]
@@ -5724,6 +5979,12 @@ mod tests {
         }
         fn zero_closed(&mut self) -> std::result::Result<(), String> {
             self.base.zero_closed()
+        }
+        fn mmap_lost(&mut self) -> std::result::Result<(u64, u64), String> {
+            self.base.mmap_lost()
+        }
+        fn answer_mmap_lost(&mut self, counted: u64) -> std::result::Result<(), String> {
+            self.base.answer_mmap_lost(counted)
         }
         fn put_frozen_inode(
             &mut self,

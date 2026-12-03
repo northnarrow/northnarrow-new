@@ -222,6 +222,27 @@ def cmd_memfd():
     print("memfd: written, mapped shared writable, stored")
     return 0
 
+def cmd_sharedmap(path):
+    # lot 2.8e (the second re-check of #685, R1): a regular file outside
+    # the system's code opened for writing, mapped shared writable and
+    # stored to — what journald, SQLite's -shm and a database do all day
+    import mmap
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            os.ftruncate(fd, 4096)
+            m = mmap.mmap(fd, 4096, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+            m[0:6] = b"stored"
+            m.flush()
+            m.close()
+        finally:
+            os.close(fd)
+    except OSError as e:
+        print("sharedmap %s: errno=%s" % (path, ename(e.errno)))
+        return 1
+    print("sharedmap %s: opened for writing, mapped shared writable, stored" % path)
+    return 0
+
 def cmd_file(op, path, arg=None):
     try:
         if op == "open-append":
@@ -1828,7 +1849,7 @@ def main(argv):
         "pidfd": (cmd_pidfd, 1), "own": (cmd_own, 3),
         "opath": (cmd_opath, 4), "mountop": (cmd_mountop, 3),
         "holder": (cmd_holder, 5), "cghandle": (cmd_cghandle, 1),
-        "fsattr": (cmd_fsattr, 2),
+        "fsattr": (cmd_fsattr, 2), "sharedmap": (cmd_sharedmap, 1),
     }
     if argv and argv[0] == "file" and len(argv) in (3, 4):
         return cmd_file(*argv[1:])
@@ -5822,6 +5843,208 @@ if selected_any C127a,C127b; then
             fi
             restored C127b "audit.log without the append-only flag" absent "$(post_flag "$ETC/audit.log" a absent >/dev/null 2>&1 && echo absent || echo present)"
         fi
+    fi
+fi
+
+# ── C128: the mapping intents under a flood of idle threads ──────────────
+# (Lot 2.8e, the second re-check of #685, R1.) The freeze judges a shared
+# writable mapping of a file opened for writing twice: where the call
+# starts (mmap_file) and where the kernel places it (mmap_addr), from a
+# record of the first. That record was an entry of a table of 65,536
+# threads, held by a thread until it exited: idle threads of an
+# unprivileged user, each with one failed mapping call, filled it, and
+# every shared writable mapping on the host was refused then (journald's,
+# SQLite's, shared memory's), every window too. It is the thread's own
+# storage now (freed with it): a flood holds nothing anyone else needs; a
+# record the kernel cannot make refuses a mapping only for an outsider in a
+# window (anyone else's is counted, and the next grant is refused, naming
+# the count). The flood: more than 65,536 threads of uid 65534, in a unit
+# of their own with no task limit, each of which made one shared writable
+# mapping call of a memfd that the kernel failed after the hook (a zero
+# length); kernel.threads-max and kernel.pid_max raised for the case when
+# they are below what it needs, and put back after it.
+#   C128   the flood made: more than 65,536 threads, every call made, none
+#          refused by the hook (eperm 0), nothing signed;
+#   C128a  during the flood, outside a window, root's shared writable
+#          mapping of a file of /var/tmp opened for writing: let through,
+#          nothing signed of the helper's own;
+#   C128b  during the flood, a window per process tree opens (its census
+#          maps a memfd shared and writable) — or, were a record lost, it
+#          is refused naming the lost count (TREE_MMAP_LOST), and asked
+#          again it opens;
+#   C128c  during the flood, the agent restarted (restart_agent): the new
+#          agent logs every LSM hook attached, keeps its pins, and its
+#          self-test settles with every sensor's word good;
+#   C128d  the flood ended: a window per process tree opens.
+C128_IDS=C128,C128a,C128b,C128c,C128d
+C128_SRC="$(dirname "$0")/mmap-flood-probe.c"
+C128_BIN=/usr/local/libexec/nn-lab/nn-mmap-flood-probe
+C128_UNIT=nn-lab-c128-flood
+C128_DIR=/run/nn-lab-c128
+C128_MAP=/var/tmp/nn-lab-c128.map
+C128_N=70000
+C128_SYSCTL=()   # "name|value before": put back by c128_cleanup
+c128_flood_stop() {   # bounded: the flood's unit stopped and its threads gone
+    local i
+    systemctl list-units --all --plain --no-legend "$C128_UNIT.service" 2>/dev/null | grep -q . || return 0
+    timeout 180 systemctl stop "$C128_UNIT" >/dev/null 2>&1
+    systemctl reset-failed "$C128_UNIT" >/dev/null 2>&1
+    for i in $(seq 1 120); do
+        systemctl list-units --all --plain --no-legend "$C128_UNIT.service" 2>/dev/null | grep -q . || return 0
+        sleep 1
+    done
+    echo "WARNING: $C128_UNIT still listed after its stop" >&2
+    return 1
+}
+c128_cleanup() {   # idempotent: the flood stopped, the sysctls put back, the files removed
+    local s rc=0
+    c128_flood_stop || rc=1
+    for s in ${C128_SYSCTL[@]+"${C128_SYSCTL[@]}"}; do
+        sysctl -q -w "${s%%|*}=${s#*|}" >/dev/null 2>&1 || { echo "WARNING: ${s%%|*} not put back to ${s#*|}" >&2; rc=1; }
+    done
+    C128_SYSCTL=()
+    rm -rf --one-file-system "$C128_DIR" "$C128_MAP"
+    return $rc
+}
+CLEAN_HOOKS+=(c128_cleanup)
+c128_mem() {   # the agent's unit's memory now, in MiB (or ?)
+    local b; b=$(systemctl show -p MemoryCurrent --value northnarrow-agent 2>/dev/null)
+    [[ $b =~ ^[0-9]+$ ]] && echo $(( b / 1048576 )) || echo "?"
+}
+c128_flood() {   # the flood made (its status line), with the agent's memory before and with it
+    local i need tmax pmax m0
+    m0=$(c128_mem)
+    need=$(( C128_N + $(ps -eLf --no-headers 2>/dev/null | wc -l) + 2000 ))
+    tmax=$(sysctl -n kernel.threads-max 2>/dev/null); pmax=$(sysctl -n kernel.pid_max 2>/dev/null)
+    [[ $tmax =~ ^[0-9]+$ && $pmax =~ ^[0-9]+$ ]] || { echo "setup: kernel.threads-max or kernel.pid_max unread"; return 0; }
+    if (( tmax < need )); then
+        C128_SYSCTL+=("kernel.threads-max|$tmax"); sysctl -q -w "kernel.threads-max=$need" >/dev/null 2>&1 \
+            || { echo "setup: kernel.threads-max not raised to $need"; return 0; }
+    fi
+    if (( pmax < need )); then
+        C128_SYSCTL+=("kernel.pid_max|$pmax"); sysctl -q -w "kernel.pid_max=$need" >/dev/null 2>&1 \
+            || { echo "setup: kernel.pid_max not raised to $need"; return 0; }
+    fi
+    install -d -m 1777 "$C128_DIR" || { echo "setup: $C128_DIR not made"; return 0; }
+    systemd-run --quiet --unit "$C128_UNIT" -p User=nobody -p TasksMax=infinity -p LimitNPROC=infinity \
+        "$C128_BIN" "$C128_N" "$C128_DIR/status" 1500 </dev/null >/dev/null 2>&1 \
+        || { echo "setup: the flood's unit did not start"; return 0; }
+    for i in $(seq 1 300); do [[ -s $C128_DIR/status ]] && break; sleep 1; done
+    [[ -s $C128_DIR/status ]] || { echo "setup: the flood said nothing within 300 s"; return 0; }
+    echo "$(head -1 "$C128_DIR/status") (uid 65534; threads-max $tmax, pid_max $pmax, needed $need; agent memory ${m0} MiB before, $(c128_mem) MiB with the flood)"
+}
+c128_need() {   # the flood is the regression check: more than 65,536 threads made, every one's call made
+    local made einval eperm other
+    read -r _ made _ einval _ eperm _ other _ < "$C128_DIR/status" 2>/dev/null \
+        || { echo "no status of the flood"; return 1; }
+    [[ $made =~ ^[0-9]+$ ]] && (( made > 65536 )) || { echo "the flood made ${made:-no} threads, not more than 65,536"; return 1; }
+    (( einval + eperm + other == made )) || { echo "not every thread made its call ($einval + $eperm + $other of $made)"; return 1; }
+}
+post_c128_flood() {   # none of the flood's calls refused by the hook, each failed by the kernel (a zero length)
+    local made einval eperm other
+    read -r _ made _ einval _ eperm _ other _ < "$C128_DIR/status" 2>/dev/null || { echo "no status of the flood"; return 1; }
+    [[ $eperm == 0 ]] || { echo "$eperm of the flood's calls refused by the hook"; return 1; }
+    [[ $einval == "$made" ]] || { echo "$einval of $made calls failed by the kernel ($other other)"; return 1; }
+}
+c128_flood_on() {   # the flood still runs, every thread with it
+    local p n
+    p=$(systemctl show -p MainPID --value "$C128_UNIT" 2>/dev/null)
+    [[ $p =~ ^[1-9][0-9]*$ ]] || { echo "the flood's unit has no main process"; return 1; }
+    n=$(awk '/^Threads:/ {print $2}' "/proc/$p/status" 2>/dev/null)
+    [[ $n =~ ^[0-9]+$ ]] && (( n > 65536 )) || { echo "the flood holds ${n:-no} threads"; return 1; }
+}
+c128_grant() {   # <dir>: "window opened", or the grant's refusal naming the lost count and, asked again, opened
+    local why
+    if tw_start "$1" 60; then
+        echo "window opened (generation $(cat "$1/generation" 2>/dev/null))"
+    elif why=$(grep -m1 'TREE_MMAP_LOST' "$1/window-run.log" 2>/dev/null); then
+        tw_stop
+        if tw_start "$1" 60; then
+            echo "window refused, naming the lost count ($(tr '|' '/' <<<"$why" | cut -c1-120)); asked again: opened"
+        else
+            tw_stop
+            echo "setup: refused naming the lost count, and refused again: $(tr '\n' ' ' < "$1/window-run.log" | cut -c1-160)"
+        fi
+    else
+        tw_stop
+        echo "setup: the window did not open: $(tr '\n' ' ' < "$1/window-run.log" | cut -c1-160)"
+    fi
+}
+C128_OLD_PINS=
+c128_restart() {   # the agent restarted during the flood: its new pid and its health line
+    local old new i health
+    old=$(agent_pid) || { echo "setup: no agent before the restart"; return 0; }
+    pin_list > "$TMPD/c128c.pins"
+    restart_agent >/dev/null 2>&1
+    new=$(agent_pid 30)
+    [[ -n $new && $new != "$old" ]] || { echo "setup: the agent was not restarted (pid $old -> ${new:-none})"; return 0; }
+    echo "$new" > "$TMPD/c128c.pid"
+    for i in $(seq 1 90); do
+        health=$(jentry northnarrow-agent "$new" INFO "anti-tamper: all LSM hooks attached " | tail -1)
+        [[ -n $health ]] && break
+        sleep 1
+    done
+    echo "agent restarted (pid $old -> $new): ${health:-no health line within 90 s}"
+}
+post_agent_whole() {   # the restarted agent: every deny hook attached, its pins kept, its self-test settled and good
+    local pid health caps i
+    pid=$(cat "$TMPD/c128c.pid" 2>/dev/null)
+    [[ -n $pid ]] || { echo "no restarted agent"; return 1; }
+    health=$(jentry northnarrow-agent "$pid" INFO "anti-tamper: all LSM hooks attached " | tail -1)
+    [[ $health =~ deny_attached=([0-9]+)\ deny_expected=([0-9]+)$ ]] && (( BASH_REMATCH[1] == BASH_REMATCH[2] )) \
+        || { echo "no health line with every deny hook attached (${health:-none})"; return 1; }
+    post_pins_kept "$TMPD/c128c.pins" || return 1
+    for i in $(seq 1 30); do
+        caps=$("$NNADMIN" capabilities --key "$ADMIN_KEY" --json 2>/dev/null | python3 -I -c 'import json, sys
+m = json.load(sys.stdin)["manifest"]
+bad = [s["source"] for s in m["sources"] if s["state"] != "standby" and s.get("probe") in ("missed", "gap", "stale", "pending", None)]
+print("settled" if m["settled"] else "unsettled", len(m["sources"]), " ".join(bad) or "-")' 2>/dev/null)
+        [[ $caps == settled* ]] && break
+        sleep 5
+    done
+    [[ $caps =~ ^settled\ [0-9]+\ -$ ]] || { echo "the self-test: ${caps:-unread}"; return 1; }
+}
+if selected_any "$C128_IDS"; then
+    if [[ -z "$ADMIN_KEY" ]] || ! "$NNADMIN" window-run --help >/dev/null 2>&1; then
+        skipped_case "$C128_IDS" "no lab admin key, or an nn-admin without window-run" 0
+    elif ! wait_no_window 90; then
+        skipped_case "$C128_IDS" "a trusted-installer window still open after 90 s" 0
+    elif ! id -u nobody >/dev/null 2>&1 || ! command -v systemd-run >/dev/null 2>&1; then
+        skipped_case "$C128_IDS" "no user nobody, or no systemd-run" 0
+    elif (( $(awk '/^MemAvailable:/ {print int($2 / 1048576)}' /proc/meminfo) < 4 )); then
+        skipped_case "$C128_IDS" "under 4 GiB of memory available for the flood (about 3 GiB)" 0
+    elif ! { [[ -f "$C128_SRC" ]] && mkdir -p "$(dirname "$C128_BIN")" \
+            && cc -O2 -pthread -o "$C128_BIN" "$C128_SRC" 2>"$TMPD/c128-cc.log"; }; then
+        skipped_case "$C128_IDS" "cannot build the flood probe: $(head -1 "$TMPD/c128-cc.log" 2>/dev/null)" 0
+    else
+        c128_flood_stop >/dev/null 2>&1
+        EV_FORBID='shared_map_unfollowed' NEED=$(post c128_need) POST=$(post post_c128_flood) \
+            run_case C128 "a flood of more than 65,536 idle threads of uid 65534, each after one failed shared writable mapping call of a memfd" allowed "" 0 -- \
+            c128_flood
+        if ! c128_flood_on >/dev/null 2>&1; then
+            skipped_case C128a,C128b,C128c "the flood is not running: $(c128_flood_on 2>&1)" 0
+        else
+            OWN=c128a EV_FORBID='shared_map_unfollowed' NEED=$(post c128_flood_on) POST=$(post post_own_none c128a) \
+                run_case C128a "during the flood, outside a window: a shared writable mapping of a file of /var/tmp opened for writing" allowed "" 0 -- \
+                own_helper c128a sharedmap "$C128_MAP"
+            EV_FORBID='shared_map_unfollowed' NEED=$(post c128_flood_on) \
+                run_case C128b "during the flood: a window per process tree opens (or, a record lost, is refused naming the count and opens asked again)" allowed "trusted_installer_tree_window_open" 0 -- \
+                c128_grant "$TMPD/c128b"
+            tw_adopt "$TMPD/c128b"; tw_stop
+            wait_no_window 90 || echo "C128c: an earlier window not seen ended within 90 s" >&2
+            EV_FORBID='shared_map_unfollowed' NEED=$(post c128_flood_on) POST=$(post post_agent_whole) \
+                run_case C128c "during the flood: the agent restarted keeps every deny hook, its pins and a good self-test" allowed "" 0 -- \
+                c128_restart
+            wait_no_window 120 || echo "C128c: the restart's window not seen ended within 120 s" >&2
+        fi
+        c128_flood_stop
+        if selected C128d; then
+            EV_FORBID='shared_map_unfollowed' \
+                run_case C128d "the flood ended: a window per process tree opens" allowed "trusted_installer_tree_window_open" 0 -- \
+                c128_grant "$TMPD/c128d"
+            tw_adopt "$TMPD/c128d"; tw_stop
+        fi
+        c128_cleanup
     fi
 fi
 

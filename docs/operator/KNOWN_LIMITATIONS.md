@@ -652,10 +652,13 @@ not cause as an incident.
   a member rebuilds them (a kernel upgrade); a symbolic link in a checked
   hook directory whose target lies outside the frozen directories: the
   check vouches for the link by its target, which stays writable during
-  the window; a lazy unmount, in a mount namespace of its own, of a tree
-  of more mounts than the kernel's check reads (32) whose first mounts are
+  the window; a lazy unmount, in a mount namespace the mount guard does
+  not judge, of a tree of more mounts than the kernel's check reads (32),
+  or nested deeper than it reads (8 levels), whose first mounts are
   private — what lies past them is not read (the mount guard's own rule,
-  which lets a container runtime's old root through).
+  which lets a container runtime's old root through), so a mount of PID
+  1's namespace that the frozen code lies on, reached from there by
+  propagation, can be taken with no refusal and no record.
   While a window is open, a file opened through its handle (other than
   `O_PATH`) by a process outside the tree is refused and signed High; a
   cgroup's (systemd opens its directories that way) is let through, as it
@@ -675,9 +678,14 @@ not cause as an incident.
   do are refused too, signed as an impairment (never COMBAT on their
   own): a lazy unmount or a move of a copy of `/` by a process outside the
   tree (a backup's or a chroot helper's), a lazy unmount in PID 1's mount
-  namespace of a tree of more than 32 mounts, and — in a window or not —
-  a shared writable mapping whose second check cannot be recorded (the
-  kernel's table of such calls in flight full: 65,536). An unmount, in a
+  namespace of a tree of more than 32 mounts, and a shared writable
+  mapping, by a process outside the tree, of a file opened for writing
+  whose second check the kernel cannot record (no memory for the thread's
+  own record). Outside a window such a mapping is never refused: it is
+  counted, and the next window's grant is refused, naming the count
+  (asked again, the window opens when no other was lost); one whose
+  mapping call is still under way after that refusal, and completes after
+  the next grant's check of the frozen code, is not seen. An unmount, in a
   mount namespace whose mounts are peers of PID 1's (`unshare -m
   --propagation unchanged`, not made slave), of a mount at the place of
   one the frozen code lies on is refused as a tamper even when the kernel
@@ -686,7 +694,9 @@ not cause as an incident.
   directories or `/usr` (`findmnt`), keep windows short, and treat root's
   activity during a window as you would outside it. *Evidence:*
   `deploy/lab/adversarial/anti-tamper.sh` C120–C126i (C125, a cgroup's
-  handle, holds since lot 2.8f); `deploy/lab/adversarial/benign-in-window.sh`;
+  handle, holds since lot 2.8f) and C128;
+  `deploy/lab/adversarial/benign-in-window.sh`;
+  `a_lost_mapping_s_check_refuses_the_next_grant_named_and_once`;
   lots 2.8d, 2.8e.
 - **A refused use of a held program is signed once.** When a program
   held from a window is used again, the use is refused; repeats by the same
@@ -818,7 +828,10 @@ not cause as an incident.
     High);
   - a mount namespace of its own (a container's, one made with `unshare`)
     is judged where it reaches the host's mounts; what it changes in its
-    own copies only is its own;
+    own copies only is its own; but a lazy unmount there of a tree wider
+    (32 mounts) or deeper (8 levels) than the check reads, whose first
+    mounts are private, is not read past them, and what it reaches by
+    propagation is neither refused nor signed;
   - on a kernel where the mount guard is not attached, every such mount is
     a signed degradation, and the mount watch (`mount_over_protected`)
     remains;
