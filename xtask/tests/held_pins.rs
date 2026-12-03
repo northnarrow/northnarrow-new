@@ -157,6 +157,29 @@ fn the_purge_releases_before_the_unlink() {
     assert!(pin_fd.find("obj_pin(fd, path)").unwrap() < pin_fd.find("Holder::Own(own)").unwrap());
 }
 
+/// Lot 2.8f (the lab of the review of #684): the lab's deny self-test
+/// check detaches a hook on purpose (`debug-deny-detach`, debug-trigger
+/// builds) by removing its link's pin. Since the agent holds a descriptor
+/// of every link it pins, the pin removed alone left the hook attached
+/// (the integrity round pinned it again) and the check's detached hook was
+/// never missed: the detach goes through `purge_stale_pin`, which drops
+/// the descriptor first, and removes no pin of its own.
+#[test]
+fn the_lab_s_detach_on_purpose_releases_the_held_link() {
+    let code = strip_comments(
+        &std::fs::read_to_string(repo_root().join("crates/nn-linux/src/telemetry_probe.rs"))
+            .unwrap(),
+    );
+    let at = code.find("fn debug_detach(").expect("debug_detach");
+    let open = at + code[at..].find('{').unwrap();
+    let body = &code[open..open + matching_brace(&code[open..])];
+    assert!(
+        body.contains("antitamper_bpf::purge_stale_pin(&link);"),
+        "the held descriptor released with the pin"
+    );
+    assert!(!body.contains("remove_file("), "a pin removed alone");
+}
+
 /// The pins `held.rs` makes outside a `pin_registered(` call — every
 /// `obj_pin(` and `.pin(` call but `obj_pin`'s own definition and the
 /// maps' `pin_map_fd` (the load's maps are registered by the census).

@@ -2204,8 +2204,12 @@ fn debug_skip() -> bool {
 /// while `/run/northnarrow/debug-deny-detach` names deny hooks
 /// ([`deny::HookTest::hook`]; whitespace between several), each round
 /// starts by unpinning their `link_<hook>` from the pin root — the hook
-/// really detached (the agent holds no other reference to it) until the
-/// next start re-attaches it.
+/// really detached until the next start re-attaches it. Through
+/// [`antitamper_bpf::purge_stale_pin`], which drops the descriptor the
+/// agent holds of every link it pins (fix round 3 of #567) before the
+/// unlink: the pin removed alone left the hook attached — the integrity
+/// round pinned it again — and the lab check's detach proved nothing (lot
+/// 2.8f, the lab of the review of #684).
 #[cfg(feature = "debug-trigger")]
 fn debug_detach(pin_root: Option<&Path>) {
     let (Some(root), Some(dir)) = (pin_root, Path::new(PROBE_DIR).parent()) else {
@@ -2220,13 +2224,16 @@ fn debug_detach(pin_root: Option<&Path>) {
         if antitamper_bpf::kernel_roots::symlink_metadata(&link).is_err() {
             continue;
         }
-        match std::fs::remove_file(&link) {
-            Ok(()) => warn!(
+        antitamper_bpf::purge_stale_pin(&link);
+        if antitamper_bpf::kernel_roots::symlink_metadata(&link).is_err() {
+            warn!(
                 hook,
                 pin = %link.display(),
-                "debug-trigger: a deny hook's link unpinned on purpose — the hook is detached"
-            ),
-            Err(e) => warn!(hook, error = %e, "debug-trigger: the deny hook's link not unpinned"),
+                "debug-trigger: a deny hook's link unpinned on purpose, its descriptor released \
+                 — the hook is detached"
+            );
+        } else {
+            warn!(hook, pin = %link.display(), "debug-trigger: the deny hook's link not unpinned");
         }
     }
 }
