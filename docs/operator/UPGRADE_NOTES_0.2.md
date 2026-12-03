@@ -991,4 +991,10 @@ kernel cannot record (no memory for the thread's own record) or, before
 Linux 6.2, read back, is refused and signed (`shared_map_unfollowed`);
 outside a window such a mapping is
 never refused: it is counted, and the next grant is refused, naming the
-count — ask again, and the window opens when no other was lost.
+count and its causes — ask again, and the window opens when no other was
+lost. The record of a mapping call lives only while the call runs, at
+most 32,768 at once (past that, a mapping is counted as above, the cause
+named), so the agent's memory does not grow with idle threads. The first
+grant after an upgrade to this version (or any later one) is refused
+once, naming one lost mapping: the new agent does not carry the old
+one's records of the calls in flight — ask again.

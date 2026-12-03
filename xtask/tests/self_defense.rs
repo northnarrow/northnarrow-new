@@ -1705,6 +1705,26 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
         );
         assert!(w.contains(&end), "{prog}: not the end of {function}'s intent");
     }
+    // the third re-check of #685 (NEW-2): whether the intents' map is
+    // pinned already is read before the load pins a fresh one, and the
+    // tree's attach counts what a start did not carry over
+    in_order(
+        &code("crates/nn-linux/src/sensors/multiplexer.rs"),
+        &[
+            "crate::anti_tamper::window_tree::note_intents_before_load(pin_root);",
+            ".load(EBPF_BYTES)",
+        ],
+    )
+    .unwrap();
+    let wt = code("crates/nn-linux/src/anti_tamper/window_tree.rs");
+    in_order(
+        body(&wt, "attach"),
+        &[
+            "count_intents_not_carried(pin_root, INTENTS_BEFORE.get().copied())",
+            "missing.push(format!(",
+        ],
+    )
+    .unwrap();
     // and a freed task's reservation given back (its value the kernel
     // frees right after `task_free`)
     in_order(

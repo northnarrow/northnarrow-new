@@ -16786,8 +16786,11 @@ no level changed.
       guard's own), more than 65,536 aliases. Forty-four mutants of the
       round's code, each caught (the eBPF ones by the ratchets).
       Lab of the re-check, as measured (2026-12-03, our own guests, this
-      head's agent code in every round): 152 programs load on 5.15, 6.8,
-      7.0 and 5.14 el9, none failing; the benign harness passes whole
+      head's agent code in every round): of the object's 152 programs,
+      144 load on 5.15, 148 on 6.8, 147 on 7.0 and 149 on 5.14 el9 (the
+      8, 4, 5 and 3 others skipped by design on that kernel: optional
+      hooks it lacks, the variants built for another), none failing; the
+      benign harness passes whole
       (23 of 23 cases on each Ubuntu, 21 of 21 on AlmaLinux 9, which
       gains an rpm path, `dnf reinstall` and B05; new: a copy of `/run`
       lazily unmounted, `/run` alone made a slave, a copy of `/` deeper
@@ -16818,8 +16821,9 @@ no level changed.
       of the round's code, each caught by a named test (the eBPF ones by
       the ratchets).
       Lab of the second re-check, as measured (2026-12-03, our own guests,
-      this head's agent code in every round): 152 programs
-      load on 5.15, 6.8, 7.0 and 5.14 el9, none failing, the task-storage
+      this head's agent code in every round): of the 152 programs, 144
+      load on 5.15, 148 on 6.8, 147 on 7.0 and 149 on 5.14 el9 (the rest
+      skipped by design on that kernel), none failing, the task-storage
       map with them. C128 (new: 70,000 idle threads of uid 65534, each
       after one shared writable mapping call the kernel fails after the
       first check): no mapping refused on any guest (70,000 calls EINVAL,

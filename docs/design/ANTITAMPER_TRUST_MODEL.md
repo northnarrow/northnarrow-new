@@ -3645,9 +3645,32 @@ has no capacity anyone can fill and goes with the thread. Its layout is
 written out in `agent-ebpf` (aya-ebpf's BTF map layout), and the loader
 allows the one map aya hands out as `Map::Unsupported`
 (`ebpf_object::TASK_STORAGE_MAPS`; every other map stays one aya
-types). Each value is charged to the agent's memory cgroup while its
-thread lives: a few hundred bytes for each live thread that made such a
-mapping, bounded by the host's thread limit. When the kernel cannot make
+types). Each value is charged to the agent's memory cgroup. Since the
+third re-check of #685 (NEW-1) a value lives only while its mapping call
+does: an fexit program at the return of each caller of
+`security_mmap_file` (`vm_mmap_pgoff`, `vm_mmap`, `do_shmat`, the 64-bit
+and 32-bit `remap_file_pages` entries) deletes it, whatever the call's
+outcome, so an idle thread holds nothing. At most `MMAP_INTENT_LIVE_MAX`
+(32,768) live at once: a value is made only under a reservation in a
+pinned hash of that capacity keyed by the task (`TREE_MMAP_LIVE`; the
+kernel keeps its count, the eBPF crate has no atomics), given back with
+the value or, at the latest, by `task_free`. The agent's memory cgroup
+pays at most the cap's values and entries (a few MiB), whatever the
+number of threads. Past the cap the value is not made, and the call is
+treated as one whose value the kernel could not make (below, counted
+apart: the grant's refusal names the cause). Before 6.2 a delete that
+comes while the lock below is held on the CPU, or an end program's run
+skipped by the trampoline's recursion guard on a fully preemptible
+5.12–6.1 kernel, leaves the value and its reservation to the thread's
+next mapping call (whose `mmap_file` ends what its thread kept) or its
+exit. Both maps are pinned with the window's other maps (NEW-2): an
+agent restart reuses them, and a call between its two hooks keeps its
+value. An upgrade's first start (a fresh pin root, its predecessor's set
+in the handover) or a pin gone while the set that records is pinned
+does not carry the earlier values: the start counts one as lost (the
+answer of `TREE_MMAP_LOST` one short of its count, and a count of such
+starts), so the next grant is refused once, named; a start that cannot
+count it refuses tree windows. When the kernel cannot make
 the value (memory; before 6.2 also while the kernel's lock of task
 storage is held on that CPU, by a task preempted inside a task-storage
 call on a fully preemptible kernel), the call is refused, signed
@@ -3659,9 +3682,13 @@ refuses the next grant, named, and answers the count. A call that stays
 under way from before that refused grant until after the next grant's
 census is not seen (declared). Before 6.2 that lock also makes a
 look-up on `mmap_addr` answer nothing: where the call may carry an intent
-(`mmap`, `shmat`, `remap_file_pages`) and the freeze judges the caller,
-the kernel's delete tells none (`-ENOENT`) from none readable, and a call
-whose intent cannot be read is refused, signed, with no file named.
+(`mmap`, `shmat`, `remap_file_pages`; since NEW-3 read in the call's own
+ABI's table — the 32-bit `mmap2`, `old_mmap`, `ipc` and `shmat` and
+`remap_file_pages`, x32's by the x32 bit, as the kernel dispatches the
+low 32 bits; `TS_COMPAT` unread, either table) and the freeze judges the
+caller, the kernel's delete tells none (`-ENOENT`) from none readable,
+and a call whose intent cannot be read is refused, signed, with no file
+named.
 
 ### 2. PID 1 is no deputy
 

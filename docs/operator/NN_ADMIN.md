@@ -249,12 +249,18 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
   is refused through its frozen path (through one of its other names it
   is let through: the file stays judged by its inode under every name).
   A shared writable mapping, by a process outside the tree, whose second
-  check the kernel cannot record (no memory for the thread's own record)
-  or, before Linux 6.2, read back, is refused and signed as an
-  impairment; outside a window such a mapping
+  check the kernel cannot record (no memory for the thread's own record,
+  or 32,768 mapping calls already between their two checks) is refused
+  and signed as an impairment; so is, before Linux 6.2 on a fully
+  preemptible kernel, any mapping call of such a process (`mmap`,
+  `shmat`, `remap_file_pages`, 32-bit and x32 ones too, an anonymous
+  mapping included) whose record cannot be read back at that instant.
+  Outside a window such a mapping
   is let through and counted, and the next grant is refused, naming the
-  count (`TREE_MMAP_LOST`; asked again, the window opens when no other
-  was lost). Any other file with several names is not judged: a
+  count and its causes (`TREE_MMAP_LOST`; asked again, the window opens
+  when no other was lost). The first grant after an upgrade is refused
+  so once, named: the new agent's first start does not carry the old
+  one's records of the mapping calls in flight. Any other file with several names is not judged: a
   container runtime's image layers, a backup's link tree (`rsync
   --link-dest`, `rsnapshot`, `cp -al`), knfsd. An outsider's shared
   writable mapping of a frozen file (`mmap` with `MAP_SHARED` of a

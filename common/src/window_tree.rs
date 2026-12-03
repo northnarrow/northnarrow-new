@@ -2955,7 +2955,8 @@ mod tests {
         assert!(!intent_end_releases(-EBUSY), "not deleted: still counted");
         // the cap bounds the agent's memory: about 500 bytes an intent
         assert_eq!(MMAP_INTENT_LIVE_MAX, 32_768);
-        const { assert!(MMAP_INTENT_LIVE_MAX as u64 * 512 <= 16 << 20) };
+        let bound = u64::from(MMAP_INTENT_LIVE_MAX) * 512;
+        assert!(bound <= 16 << 20, "{bound} bytes at most");
     }
 
     /// The second re-check of #685 (R1): an intent the kernel could not

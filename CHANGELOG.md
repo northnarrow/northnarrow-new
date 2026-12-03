@@ -1083,7 +1083,14 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   only for an outsider in a window: elsewhere it is counted, and the next
   grant is refused, naming the count; an outsider's mapping call whose
   record cannot be read back (before Linux 6.2, the kernel's lock of that
-  storage held on its CPU) is refused in a window too. A copy of
+  storage held on its CPU) is refused in a window too. Its third re-check
+  bounds that record's memory: it lives only while its mapping call does
+  (deleted at the call's end, success or failure, so idle threads hold
+  none), at most 32,768 at once (past that, a mapping is treated as one
+  whose record could not be made: counted, the cause named); the records
+  survive an agent restart (pinned), and an upgrade's first start counts
+  its predecessor's as one lost; a 32-bit or x32 mapping call whose
+  record cannot be read back is judged as a 64-bit one is. A copy of
   `/` lazily unmounted or moved in a window, a lazy unmount the check
   cannot read whole, are signed as an impairment, never COMBAT on their
   own. What it still does not see: `KNOWN_LIMITATIONS.md`; what changes
