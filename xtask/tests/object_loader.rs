@@ -121,7 +121,8 @@ fn object_loader_refuses_a_target_btf() {
 /// maps aya 0.16 hands out as `Map::Unsupported` — the object's BPF task
 /// storage (the mapping intents), which the programs alone use; without it
 /// aya refuses the whole object on every kernel (lab PR 219). The maps it
-/// allows are named (`TASK_STORAGE_MAPS`), and nn-linux's
+/// allows are named (`TASK_STORAGE_MAPS`, a test-only list: no user space
+/// takes one, so the production view blanks it), and nn-linux's
 /// `every_map_is_one_the_agents_aya_loads` holds every other map of the
 /// object to the types aya hands out.
 #[test]
@@ -137,8 +138,11 @@ fn object_loader_allows_its_task_storage_and_names_it() {
         body.contains("loader.allow_unsupported_maps();"),
         "object_loader no longer allows the task storage: {body}"
     );
+    let whole = std::fs::read_to_string(repo_root().join(LOADER)).expect("the loader's module");
     assert!(
-        loader.contains("pub(crate) const TASK_STORAGE_MAPS: &[&str] = &[\"TREE_MMAP_INTENT\"];"),
+        whole.contains(
+            "#[cfg(test)]\npub(crate) const TASK_STORAGE_MAPS: &[&str] = &[\"TREE_MMAP_INTENT\"];"
+        ),
         "the task storage the loader allows is not named"
     );
 }
