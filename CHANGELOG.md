@@ -1090,7 +1090,9 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   whose record could not be made: counted, the cause named); the records
   survive an agent restart (pinned), and an upgrade's first start counts
   its predecessor's as one lost; a 32-bit or x32 mapping call whose
-  record cannot be read back is judged as a 64-bit one is. A copy of
+  record cannot be read back is judged as a 64-bit one is, and the
+  window's refusal of `open_by_handle_at` reads the call as the kernel
+  dispatches it (the low 32 bits of its number). A copy of
   `/` lazily unmounted or moved in a window, a lazy unmount the check
   cannot read whole, are signed as an impairment, never COMBAT on their
   own. What it still does not see: `KNOWN_LIMITATIONS.md`; what changes

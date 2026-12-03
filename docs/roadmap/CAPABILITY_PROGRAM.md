@@ -16844,3 +16844,49 @@ no level changed.
       again holds the cgroup guard's refusal of PID 1 during B03's `dnf`
       transaction (the re-check's R3, outside this lot), so the harness's
       verdict there is FAILED, as in the re-check's round.
+    - The third re-check of #685 (2026-12-03). Each thread's mapping
+      intent stayed in its BPF task storage, charged to the agent's memory
+      cgroup, until the thread exited: idle threads after one failed
+      mapping call cost the agent 20 to 27 MiB per 70,000. An intent now
+      lives only while its mapping call runs: a program at the return of
+      each kernel path that checks a mapping (`vm_mmap_pgoff`, `vm_mmap`,
+      `do_shmat`, both `remap_file_pages` entries) deletes it, whatever the
+      call's outcome, and at most 32,768 live at once (the bound of a
+      pinned map of the threads inside such a call). Past the bound a call
+      is treated as one whose record the kernel could not make: outside a
+      window counted, and the next grant refused once, naming the bound;
+      inside one an outsider's call refused, signed. The intents' maps are
+      pinned, so an agent restart keeps a call's record; an upgrade's first
+      start, whose predecessor recorded into its own maps, counts one
+      mapping lost (the first grant refused once, named). The look-up of a
+      record that cannot be read judges the call as the kernel dispatches
+      it: a 32-bit call (`mmap2`, `old_mmap`, `ipc`, `shmat`,
+      `remap_file_pages`) by the 32-bit table, an x32 call by x86_64's, the
+      register's upper half ignored; the window's refusal of
+      `open_by_handle_at` now reads the call the same way (found by the
+      round's mini-hunt). Forty-eight mutants of the round's code, each
+      caught by a named test (the eBPF ones by the ratchets).
+      Lab of the third re-check, as measured (2026-12-03, our own guests;
+      Ubuntu 24.04 and 26.04 on this head's agent code, Ubuntu 22.04 and
+      AlmaLinux 9 on the code before the mini-hunt's change and again, for
+      the verifier, the C114 group, the handle cases, the 32-bit cases and
+      C128, on this head's): of the 157 programs, 149 load on 5.15, 153 on
+      6.8, 152 on 7.0 and 154 on 5.14 el9 (the rest skipped by design on
+      that kernel), none failing, the five ends of the mapping calls among
+      them on each. A 32-bit `mmap2` or `old_mmap` shared writable mapping
+      of frozen code by an outsider in a window is refused, signed
+      `shared_map`, and a 32-bit control mapping of a file of `/var/tmp` is
+      allowed, on each kernel (C123e–C123g, new). With 70,000 idle threads
+      of uid 65534 after one failed mapping call each (C128), the agent's
+      memory cgroup stays flat (286 → 289 MiB on 5.15, 474 → 443 on 6.8,
+      510 → 478 on 7.0, 198 → 197 on 5.14 el9; it grew 20 to 27 MiB in the
+      second re-check's round), and its slice's unreclaimable slab grows by
+      2 to 155 KiB with the flood, within 171 KiB of a control flood of the
+      same threads without the call. No mapping is refused, windows open during
+      and after the flood, and the agent restarted during it attaches every
+      deny hook, keeps the intents' maps (the same pinned objects) and
+      passes its self-test. The benign harness, the C114 group and
+      C120–C127 give every case as the second re-check's round. Every
+      signed refusal in the records is a case's own or a known kind;
+      AlmaLinux 9's again holds the cgroup guard's refusal of PID 1 during
+      B03's `dnf` transaction (R3, outside this lot).
