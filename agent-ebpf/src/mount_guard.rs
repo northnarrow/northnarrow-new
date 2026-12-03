@@ -53,7 +53,7 @@ use northnarrow_common::mount_guard::{
     MG_NOTE, MG_OP_MOUNT, MG_OP_MOVE_MOUNT, MG_OP_MOVE_OLD, MG_OP_PASS, MG_OP_PIVOT, MG_OP_REMOUNT,
     MG_OP_REMOUNT_BIND, MG_OP_UMOUNT, MG_OWN, MG_SB, MG_VIEW, MG_KEPT, MS_NOEXEC, MS_RDONLY,
     umount_spread, umount_takes_held, Spread, HELD_UNDER, PLACE_ANY_GROUP, REACH_OTHER_NS,
-    below_of, below_takes_held, umount_below, Tree,
+    below_of, below_takes_held, umount_below, Tree, BELOW_TAKES,
     lock_bind, lock_maker, lock_shutdown_step, lock_step_at, lock_touched, lock_verdict,
     BindShape, MG_LOCK, MG_LOCK_ABOVE, MG_OP_PROPAGATE,
     copy_move_verdict, held_root, moves_held_copy, CopyMove, propagation_counts, sb_mount_route, vacates,
@@ -61,6 +61,11 @@ use northnarrow_common::mount_guard::{
     STAGE_POINT, STAGE_PROPAGATE, STAGE_SLOTS,
 };
 use northnarrow_common::wire::{InodeKey, FS_OP_MOUNT, FS_OP_MOUNT_NOTED, FS_OP_MOUNT_WINDOW};
+use northnarrow_common::window_tree::{
+    frozen_below, frozen_below_of, frozen_mount, regroup_shape, tree_detached, FROZEN_MOUNT_TAKES,
+    FROZEN_MOUNT_UNREAD,
+};
+use crate::window_maps::FROZEN_MOUNTS;
 
 use crate::btf_offsets::{
     BTRFS_INODE_ROOT_OFFSET, BTRFS_INODE_VFS_INODE_OFFSET, BTRFS_ROOT_ANON_DEV_OFFSET,
@@ -783,13 +788,15 @@ pub(crate) fn tree_umount_reaches_members(mnt: u64) -> u64 {
 
 /// The review of #685 (F9): whether the mount `mnt` (a `struct vfsmount
 /// *`, a scalar) is its tree's root, its own parent — a detached
-/// `open_tree` clone (a namespace's root, which the kernel never moves) —
-/// for the freeze's move judge: 1 when it is. An offset unknown, or the
-/// mount unread: 0 (attached: held, never let through).
+/// `open_tree` clone — for the freeze's move judge: 1 when it is. Its
+/// re-check (N1): in no guarded namespace (`common::window_tree::
+/// tree_detached`) — PID 1's `/` is its own parent too, and the source of
+/// a `MOVE_MOUNT_SET_GROUP`. An offset unknown, or the mount unread: 0
+/// (attached: held, never let through).
 #[inline(never)]
 pub(crate) fn tree_mount_detached(mnt: u64) -> u64 {
-    // SAFETY: the mount is read through `bpf_probe_read_kernel` only (a
-    // fault reads zeros)
+    // SAFETY: the mount and its namespace are read through
+    // `bpf_probe_read_kernel` only (a fault reads zeros)
     unsafe {
         let Some(o) = Offs::load() else {
             return 0;
@@ -800,7 +807,145 @@ pub(crate) fn tree_mount_detached(mnt: u64) -> u64 {
         }
         let real = real_mount(o, m);
         let parent = peek_ptr(real.add(o.mnt_parent as usize));
-        (!parent.is_null() && parent == real) as u64
+        tree_detached(!parent.is_null() && parent == real, guard_of(o, real) != 0) as u64
+    }
+}
+
+/// The re-check of #685 (N1): what an unmount of the mount `mnt` (a
+/// `struct vfsmount *`, a scalar) takes, for the freeze's window
+/// `generation` (`common::window_tree::FROZEN_MOUNT_TAKES`,
+/// `FROZEN_MOUNT_UNREAD`, or 0): a mount that holds the frozen code
+/// (`FROZEN_MOUNTS`) — itself, by its id; one at its place, when it sits at
+/// such a mount's place under a parent in a peer group (the kernel takes
+/// the mount at that place under every peer and slave of the parent,
+/// whatever mount it is, with no LSM call: an unmarked mount laid there
+/// under a regrouped mount before the window takes the cover); or —
+/// `lazy` (`MNT_DETACH`) — one of either below it ([`FrozenSubtree`],
+/// every mount up to `SUBTREE_MAX`: past them, unread). Wherever the mount
+/// is: a mount below one in no member's namespace can be in a group that
+/// reaches theirs. An offset unknown or the mount unread: unread (refused,
+/// an impairment). Out of line, as [`subtree_takes`].
+#[inline(never)]
+pub(crate) fn tree_umount_frozen(mnt: u64, generation: u64, lazy: u64) -> u64 {
+    // the mount and its subtree are read through `bpf_probe_read_kernel`
+    // only (a fault reads zeros); the map is this object's
+    let Some(o) = Offs::load() else {
+        return FROZEN_MOUNT_UNREAD;
+    };
+    let m = mnt as *const u8;
+    if m.is_null() {
+        return FROZEN_MOUNT_UNREAD;
+    }
+    let real = real_mount(o, m);
+    let t = FrozenSubtree { o, generation };
+    if t.below(real) & BELOW_TAKES != 0 {
+        return FROZEN_MOUNT_TAKES;
+    }
+    if lazy == 0 {
+        return 0;
+    }
+    frozen_below(umount_below(&t, real))
+}
+
+/// The re-check of #685 (N1): the mounts below an unmounted one, each
+/// asked what its unmount takes for the freeze (`common::window_tree::
+/// frozen_below_of`): a mount of `FROZEN_MOUNTS` by its id, or one at such
+/// a mount's place (any group: [`frozen_at`]) under a parent in a peer
+/// group.
+struct FrozenSubtree<'a> {
+    o: &'a Offs,
+    generation: u64,
+}
+
+impl Tree for FrozenSubtree<'_> {
+    type M = *const u8;
+    #[inline(always)]
+    fn first_child(&self, m: *const u8) -> Option<*const u8> {
+        Subtree { o: self.o, by_id: 0 }.first_child(m)
+    }
+    #[inline(always)]
+    fn next_sibling(&self, m: *const u8) -> Option<*const u8> {
+        Subtree { o: self.o, by_id: 0 }.next_sibling(m)
+    }
+    #[inline(always)]
+    fn parent(&self, m: *const u8) -> *const u8 {
+        unsafe { peek_ptr(m.add(self.o.mnt_parent as usize)) }
+    }
+    #[inline(always)]
+    fn below(&self, m: *const u8) -> u64 {
+        let o = self.o;
+        let generation = self.generation;
+        let parent = self.parent(m);
+        // a namespace's root (its own parent) sits at no place
+        let group = if parent.is_null() || parent == m {
+            0
+        } else {
+            unsafe { peek_u32(parent.add(o.mnt_group_id as usize)) }
+        };
+        frozen_below_of(
+            || unsafe {
+                let (dev, ino) = held_by_id(peek_u32(m.add(o.mnt_id as usize)));
+                frozen_mount(FROZEN_MOUNTS.get(&InodeKey { dev, ino }), generation)
+            },
+            group,
+            || unsafe { frozen_at(o, m, generation) != 0 },
+        )
+    }
+}
+
+/// The re-check of #685 (N1): a mount that holds the frozen code sits at
+/// the mount `m`'s place, under any group (`FROZEN_MOUNTS`' key
+/// `held_by_place(PLACE_ANY_GROUP, …)`): 1, else 0. Out of line, as
+/// [`held_at`]: the place's name buffer lives in its own frame.
+#[inline(never)]
+unsafe fn frozen_at(o: &Offs, m: *const u8, generation: u64) -> u64 {
+    // SAFETY: the place's dentries are read through `bpf_probe_read_kernel` (`place_key`); the
+    // map look-up takes the key by value
+    unsafe {
+        let (dev, ino) = place_key(o, m, PLACE_ANY_GROUP);
+        frozen_mount(FROZEN_MOUNTS.get(&InodeKey { dev, ino }), generation) as u64
+    }
+}
+
+/// The re-check of #685 (N1): whether `move_mount(from, to)` (two `struct
+/// path *`, scalars) has `MOVE_MOUNT_SET_GROUP`'s shape
+/// (`common::window_tree::regroup_shape`: the hook does not see the flag)
+/// — both paths a mount's root, one super block, the target in no peer
+/// group, the source in one: 1, else 0. Where either mount lands is the
+/// caller's ([`tree_mount_reaches_members`]). A path or an offset unread:
+/// 1 (judged: fails closed).
+#[inline(never)]
+pub(crate) fn tree_move_regroups(from: u64, to: u64) -> u64 {
+    // SAFETY: the paths, their mounts, roots and super blocks are read
+    // through `bpf_probe_read_kernel` only (a fault reads zeros)
+    unsafe {
+        let Some(o) = Offs::load() else {
+            return 1;
+        };
+        let (fp, tp) = (from as *const u8, to as *const u8);
+        if fp.is_null() || tp.is_null() {
+            return 1;
+        }
+        let fm = peek_ptr(fp.add(o.path_mnt as usize));
+        let tm = peek_ptr(tp.add(o.path_mnt as usize));
+        if fm.is_null() || tm.is_null() {
+            return 1;
+        }
+        let fd = peek_ptr(fp.add(o.path_dentry as usize));
+        let td = peek_ptr(tp.add(o.path_dentry as usize));
+        let froot = peek_ptr(fm.add(o.mnt_root as usize));
+        let troot = peek_ptr(tm.add(o.mnt_root as usize));
+        let fsb = peek_ptr(peek_ptr(froot.add(o.d_inode as usize)).add(o.i_sb as usize));
+        let tsb = peek_ptr(peek_ptr(troot.add(o.d_inode as usize)).add(o.i_sb as usize));
+        let fg = peek_u32(real_mount(o, fm).add(o.mnt_group_id as usize));
+        let tg = peek_u32(real_mount(o, tm).add(o.mnt_group_id as usize));
+        regroup_shape(
+            !fd.is_null() && fd == froot,
+            !td.is_null() && td == troot,
+            !fsb.is_null() && fsb == tsb,
+            fg,
+            tg,
+        ) as u64
     }
 }
 

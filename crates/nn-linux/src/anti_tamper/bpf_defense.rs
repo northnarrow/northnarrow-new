@@ -3282,6 +3282,19 @@ pub(crate) fn zero_window_maps(ebpf: &mut Ebpf) -> std::result::Result<u64, Stri
             h.remove(&k).map_err(|e| e.to_string())?;
         }
     }
+    // the re-check of #685 (N1): the mounts an earlier window held
+    {
+        let m = ebpf
+            .map_mut(common::wire::FROZEN_MOUNTS_MAP_NAME)
+            .ok_or_else(|| format!("{} missing", common::wire::FROZEN_MOUNTS_MAP_NAME))?;
+        let mut h: HashMap<&mut MapData, super::filesystem::AyaInodeKey, u64> =
+            HashMap::try_from(m).map_err(|e| e.to_string())?;
+        let keys: Vec<super::filesystem::AyaInodeKey> =
+            h.keys().filter_map(std::result::Result::ok).collect();
+        for k in keys {
+            h.remove(&k).map_err(|e| e.to_string())?;
+        }
+    }
     {
         let m = ebpf
             .map_mut(common::wire::FROZEN_CENSUS_MAP_NAME)

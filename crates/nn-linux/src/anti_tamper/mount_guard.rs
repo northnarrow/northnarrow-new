@@ -722,6 +722,80 @@ pub(crate) fn held_in(
     out
 }
 
+/// The re-check of #685 (N1): the keys of the mounts of a namespace's
+/// table (`t`: PID 1's) that hold the frozen code — every mount a lookup of
+/// one of `points` crosses ([`chain`]), the namespace's root aside (it sits
+/// at no place) — by their id (`held_by_id`), and by their place under any
+/// peer group (`held_by_place(PLACE_ANY_GROUP, …)`: the mountpoint's
+/// parent directory as `dir_key` reads it, and its name), as the freeze's
+/// unmount judge reads them (`tree_frz_umount`: the kernel's propagation of
+/// an unmount takes the mount at the same place under every peer and slave
+/// of the parent, whatever mount it is). A mount whose place cannot be read
+/// refuses, named: under a FUSE (its daemon could stall the read), stacked
+/// on another (its place is the root of the one below, which a lookup of
+/// the point does not find), its directory unread.
+pub(crate) fn frozen_mount_keys(
+    t: &[MountEntry],
+    points: &[&str],
+    dir_key: &dyn Fn(&Path) -> Option<(u64, u64)>,
+) -> std::result::Result<Vec<InodeKey>, String> {
+    let mut held: Vec<&MountEntry> = Vec::new();
+    for p in points {
+        for m in chain(t, Path::new(p)).into_iter().skip(1) {
+            if !held.iter().any(|h| h.id == m.id) {
+                held.push(m);
+            }
+        }
+    }
+    let named = |m: &MountEntry| {
+        format!(
+            "{} ({}, mount {})",
+            m.mount_point.display(),
+            m.fstype.to_string_lossy(),
+            m.id
+        )
+    };
+    let mut out: Vec<InodeKey> = Vec::new();
+    for m in held {
+        let (dev, ino) = held_by_id(m.id as u32);
+        out.push(InodeKey { dev, ino });
+        let parent = t
+            .iter()
+            .find(|p| p.id == m.parent && p.id != m.id)
+            .ok_or_else(|| format!("the mount {} has no parent in the table", named(m)))?;
+        if crate::mountinfo::is_fuse(&parent.fstype) {
+            return Err(format!("the mount {} sits on a FUSE", named(m)));
+        }
+        if m.mount_point == parent.mount_point {
+            return Err(format!("the mount {} is stacked on another", named(m)));
+        }
+        let (Some(name), Some(dir)) = (m.mount_point.file_name(), m.mount_point.parent()) else {
+            return Err(format!("the mount {} sits at no place", named(m)));
+        };
+        let Some((ddev, dino)) = dir_key(dir) else {
+            return Err(format!("the directory of the mount {} unread", named(m)));
+        };
+        let (dev, ino) = held_by_place(
+            PLACE_ANY_GROUP,
+            ddev,
+            dino,
+            &NameKey::of_bytes(name.as_bytes()),
+        );
+        let k = InodeKey { dev, ino };
+        if !out.contains(&k) {
+            out.push(k);
+        }
+    }
+    Ok(out)
+}
+
+/// The re-check of #685 (N1): [`frozen_mount_keys`] of PID 1's namespace,
+/// its directories read in PID 1's root.
+pub fn frozen_mounts(points: &[&str]) -> std::result::Result<Vec<InodeKey>, String> {
+    let (t, _) = table_of("1").map_err(|e| format!("PID 1's mount table: {e:#}"))?;
+    frozen_mount_keys(&t, points, &|d| dir_key_in("/proc/1/root", d))
+}
+
 /// The key of a directory, read in the namespace whose root `prefix` names
 /// (`/proc/<pid>/root`, or "" for the caller's own): `O_PATH | O_NOFOLLOW
 /// | O_DIRECTORY`, its device as the hooks read a dentry's (a btrfs
@@ -2032,6 +2106,77 @@ mod tests {
             .collect();
         v.sort_unstable();
         v
+    }
+
+    /// Named test (the re-check of #685, N1): the mounts that hold the
+    /// frozen code — every mount a lookup of a frozen path crosses, the
+    /// namespace's root aside — keyed by their id and by their place under
+    /// any group (the parent directory as read, and the name): a cover at
+    /// an ancestor of a hook directory (`/etc/apt`), a `/usr` of its own;
+    /// never a mount off those paths (`/mnt/snap`, `/proc`). A place that
+    /// cannot be read refuses, named: a stack, a FUSE parent, a directory
+    /// unread. Failed on main: no such keys.
+    #[test]
+    fn the_mounts_that_hold_the_frozen_code_are_keyed_by_id_and_place() {
+        let text = format!(
+            "{HOST}50 1 8:2 / /usr rw shared:9 - ext4 /dev/sda2 rw\n\
+             51 1 8:1 /root/apt /etc/apt rw shared:1 - ext4 /dev/sda1 rw\n"
+        );
+        let t = table(&text);
+        let dir = |d: &Path| Some((0x801, d.as_os_str().len() as u64));
+        let keys = frozen_mount_keys(
+            &t,
+            &["/usr/lib", "/etc/apt/apt.conf.d", "/run/systemd", "/"],
+            &dir,
+        )
+        .unwrap();
+        let place = |at: &str, name: &str| {
+            let (dev, ino) = held_by_place(
+                PLACE_ANY_GROUP,
+                0x801,
+                at.len() as u64,
+                &NameKey::of_bytes(name.as_bytes()),
+            );
+            InodeKey { dev, ino }
+        };
+        let id = |n: u32| {
+            let (dev, ino) = held_by_id(n);
+            InodeKey { dev, ino }
+        };
+        for k in [
+            id(50),
+            place("/", "usr"),
+            id(51),
+            place("/etc", "apt"),
+            id(22),
+            place("/", "run"),
+        ] {
+            assert!(keys.contains(&k), "{k:?}");
+        }
+        assert_eq!(keys.len(), 6, "{keys:?}");
+        for off in [1, 23, 24, 40] {
+            assert!(!keys.contains(&id(off)), "{off}");
+        }
+        // a stack over the cover, a FUSE under one, a directory unread
+        let stacked = table(&format!(
+            "{text}52 51 0:40 / /etc/apt rw - tmpfs tmpfs rw\n"
+        ));
+        let e = frozen_mount_keys(&stacked, &["/etc/apt/apt.conf.d"], &dir).unwrap_err();
+        assert!(e.contains("/etc/apt (tmpfs, mount 52) is stacked"), "{e}");
+        let fuse = table(&format!(
+            "{HOST}60 1 0:41 / /etc rw shared:20 - fuse.sshfs host:/etc rw\n\
+             61 60 0:42 / /etc/apt rw - tmpfs tmpfs rw\n"
+        ));
+        let e = frozen_mount_keys(&fuse, &["/etc/apt/apt.conf.d"], &dir).unwrap_err();
+        assert!(
+            e.contains("/etc/apt (tmpfs, mount 61) sits on a FUSE"),
+            "{e}"
+        );
+        let e = frozen_mount_keys(&t, &["/usr/lib"], &|_| None).unwrap_err();
+        assert!(
+            e.contains("the directory of the mount /usr (ext4, mount 50) unread"),
+            "{e}"
+        );
     }
 
     /// Named test (lot 1.1, the review of #569, F2): each held mount in a

@@ -704,15 +704,15 @@ const SITES: &[(&str, &str, usize, Route)] = &[
         "tree_frz_umount",
         1,
         Enforced(
-            "while a tree window is open, an outsider's unmount of a mount whose root is frozen: a cover laid over the code before the window keeps covering it, a copy of / does not reach the originals by propagation (lot 2.8e, A1)",
+            "while a tree window is open, an outsider's unmount of a mount whose root is frozen: a cover laid over the code before the window keeps covering it, a copy of / does not reach the originals by propagation (lot 2.8e, A1); and (its re-check, N1) one that would take a mount that holds the code — itself, by the kernel's propagation of an unmount at its place, or below a lazy unmount",
         ),
     ),
     (
         "window_tree.rs",
         "tree_frz_move",
-        1,
+        2,
         Enforced(
-            "while a tree window is open, an outsider's move of a mount whose root is frozen away from where it lies (lot 2.8e, A1)",
+            "while a tree window is open, an outsider's move of a mount whose root is frozen away from where it lies (lot 2.8e, A1); and (its re-check, N1) a move of MOVE_MOUNT_SET_GROUP's shape into the members' propagation",
         ),
     ),
     // the fix round of #654 (P2-2, decision 6): a write itself, through a

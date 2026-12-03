@@ -688,6 +688,21 @@ impl Rule for NnLAt001AntiTamperDenial {
                  tells where it is — from outside a trusted-installer window's tree while the \
                  window is open (knfsd writing an export through a cold handle meets it too)"
             ),
+            // Its re-check (N5, N2): what the freeze refused as an
+            // impairment.
+            FsProtectOperation::FreezeHold => format!(
+                "to unmount or move, from outside a trusted-installer window's tree while the \
+                 window is open, a mount the freeze cannot tell from what holds the system code \
+                 (a second view of the root, or a lazy unmount of more mounts than are read; its \
+                 root inode {target_dev}:{target_ino}) — refused as an impairment: a backup's or \
+                 a chroot helper's copy of `/` meets it"
+            ),
+            FsProtectOperation::SharedMapUnfollowed => format!(
+                "to map a file (inode {target_dev}:{target_ino}) shared and writable when the \
+                 freeze could not follow the mapping to its end (its table full) — refused: \
+                 unfollowed, one made before a trusted-installer window could store into the \
+                 frozen system code"
+            ),
             // Lot 2.3: the ancestors of the agent's paths, the block devices
             // under its files.
             FsProtectOperation::AncestorRename => format!(
@@ -1866,6 +1881,9 @@ mod tests {
             // the review of #685
             FsProtectOperation::FreezeMount,
             FsProtectOperation::FreezeHandle,
+            // its re-check
+            FsProtectOperation::FreezeHold,
+            FsProtectOperation::SharedMapUnfollowed,
         ] {
             let v = NnLAt001AntiTamperDenial
                 .evaluate(&denial(op))
@@ -2405,6 +2423,12 @@ mod tests {
                 "the freeze of the system code, not the mount guard",
             ),
             (FsProtectOperation::FreezeHandle, "reached through a handle"),
+            // its re-check (N5, N2)
+            (FsProtectOperation::FreezeHold, "refused as an impairment"),
+            (
+                FsProtectOperation::SharedMapUnfollowed,
+                "could not follow the mapping",
+            ),
         ] {
             let v = r(&denial(op));
             assert_eq!(v.severity, Severity::High, "{op}");

@@ -939,6 +939,19 @@ impl<H: DecisionHost> TriggerDetector<H> {
                     // through a cold handle too: refused and signed, ENGAGED,
                     // never a COMBAT lock on its own.
                     TriggerType::DefenseImpairment
+                } else if matches!(
+                    *operation,
+                    nn_model::FsProtectOperation::FreezeHold
+                        | nn_model::FsProtectOperation::SharedMapUnfollowed
+                ) {
+                    // Its re-check (N5, N2): a second view of `/` unmounted
+                    // lazily or moved in a window (a backup's, a chroot
+                    // helper's), a lazy unmount the hook could not read
+                    // whole, a shared mapping the freeze could not follow —
+                    // refused and signed, ENGAGED, never a COMBAT lock on its
+                    // own: benign work meets them; what would take a mount
+                    // that holds the frozen code is `FreezeMount`.
+                    TriggerType::DefenseImpairment
                 } else if *pid == 1 {
                     TriggerType::RelayedTamperAttempt
                 } else if is_package_file_operation(*operation)
@@ -5297,8 +5310,10 @@ mod tests {
         // more; the review of #647: a block device's raw write and command
         // let through and recorded, two more (the command refused under the
         // option is decisive); the review of #685: the freeze's refusal of a
-        // change through a handle, one more (its mount refusal is decisive)
-        assert_eq!((minor, sole), (30, 7));
+        // change through a handle, one more (its mount refusal is decisive);
+        // its re-check: a second view of `/` and a mapping the freeze could
+        // not follow, two more
+        assert_eq!((minor, sole), (32, 7));
         use common::wire as w;
         for decisive in [
             w::FS_OP_UNLINK,
@@ -5344,6 +5359,10 @@ mod tests {
             // the review of #685: the freeze's refusal of a change through
             // a handle (an impairment: knfsd's cold handles meet it)
             w::FS_OP_FREEZE_HANDLE,
+            // its re-check (N5, N2): a second view of `/`, a mapping not
+            // followed
+            w::FS_OP_FREEZE_HOLD,
+            w::FS_OP_SHARED_MAP_UNFOLLOWED,
             w::FS_OP_KPROBES,
             w::FS_OP_LOCKDOWN,
             w::FS_OP_NICE,
@@ -5627,6 +5646,15 @@ mod tests {
                 vec![TriggerType::DefenseImpairment],
                 "{pid}"
             );
+            // its re-check (N5, N2): a second view of `/`, a mapping the
+            // freeze could not follow — never COMBAT on their own
+            for op in [Op::FreezeHold, Op::SharedMapUnfollowed] {
+                assert_eq!(
+                    det.detect(&ev(pid, op), &[]),
+                    vec![TriggerType::DefenseImpairment],
+                    "{pid} {op}"
+                );
+            }
         }
         for pid in [1, 9999] {
             // the review of #647: nor a block device's raw write or command

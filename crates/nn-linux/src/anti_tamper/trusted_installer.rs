@@ -1085,6 +1085,15 @@ impl TrustedInstallerOverride {
             Ok(c) => c,
             Err(e) => return Err(withdrawn(maps, e)),
         };
+        // 1c''. (the re-check of #685, N1) the mounts that hold the frozen
+        // code, by their id and their place, before the grant is pending:
+        // an outsider's unmount that would take one — itself, or by the
+        // kernel's propagation of an unmount at its place, whatever mount
+        // sits there — is refused from the pending grant on
+        let held_mounts = match frozen_mounts_marked(maps, reader, generation) {
+            Ok(k) => k,
+            Err(e) => return Err(withdrawn(maps, e)),
+        };
         // 1d. (lot 2.3b, D5) PID 1's environment, watched: detected, not
         // refused (no file holds it). The fix round of #654 (decision 5):
         // tried again after a wait; still unread, the window opens degraded
@@ -1149,6 +1158,13 @@ impl TrustedInstallerOverride {
         // the place of one between the first look and the freeze would be
         // free, its predecessor marked
         if let Some(why) = plan_moved(&plan, reader.freeze_plan()) {
+            let _ = maps.write_grant(FsGrantV2::default());
+            return Err(withdrawn(maps, why));
+        }
+        // 3b'. (the re-check of #685, N1) and the mounts that hold it: one
+        // laid or taken between their first read and the pending grant
+        // would be held by nothing
+        if let Some(why) = mounts_moved(&held_mounts, reader.frozen_mounts()) {
             let _ = maps.write_grant(FsGrantV2::default());
             return Err(withdrawn(maps, why));
         }
@@ -2015,6 +2031,13 @@ pub trait LineReader {
     fn census(&self) -> Option<Arc<dyn super::census::CensusHost>> {
         None
     }
+    /// The re-check of #685 (N1): the keys of the mounts of PID 1's
+    /// namespace that hold the frozen code (`mount_guard::frozen_mounts` of
+    /// [`frozen_mount_points`]: by id, by place under any group). A test's
+    /// reader: none.
+    fn frozen_mounts(&self) -> std::result::Result<Vec<InodeKey>, String> {
+        Ok(Vec::new())
+    }
     /// The fix round of #654 (decision 5): wait `d` before a read is tried
     /// again (tests: no wait).
     fn pause(&self, _d: Duration) {}
@@ -2167,6 +2190,9 @@ impl LineReader for PeerPinned<'_> {
     fn census(&self) -> Option<Arc<dyn super::census::CensusHost>> {
         self.inner.census()
     }
+    fn frozen_mounts(&self) -> std::result::Result<Vec<InodeKey>, String> {
+        self.inner.frozen_mounts()
+    }
     fn pid1_env(&self) -> std::result::Result<Vec<String>, String> {
         self.inner.pid1_env()
     }
@@ -2206,6 +2232,57 @@ pub enum FreezeMark {
 /// (once the freeze is in force) are not those the window marked
 /// (`armed`) — an object replaced, made or removed in between, or not
 /// found again; `None` when they are the same.
+/// The re-check of #685 (N1): the mounts that hold the frozen code
+/// (`reader.frozen_mounts()`), each key written into `FROZEN_MOUNTS` for
+/// the window `generation`; unread, too many
+/// (`common::wire::FROZEN_MOUNTS_MAX`) or a key not written refuses, named.
+fn frozen_mounts_marked(
+    maps: &mut dyn TreeMaps,
+    reader: &dyn LineReader,
+    generation: u64,
+) -> std::result::Result<Vec<InodeKey>, String> {
+    let keys = reader
+        .frozen_mounts()
+        .map_err(|e| format!("the mounts that hold the frozen code: {e}"))?;
+    if keys.len() > common::wire::FROZEN_MOUNTS_MAX as usize {
+        return Err(format!(
+            "the mounts that hold the frozen code: {} keys, more than the {}",
+            keys.len(),
+            common::wire::FROZEN_MOUNTS_MAX
+        ));
+    }
+    for k in &keys {
+        maps.put_frozen_mount(*k, generation)
+            .map_err(|e| format!("a mount that holds the frozen code not written: {e}"))?;
+    }
+    Ok(keys)
+}
+
+/// The re-check of #685 (N1): the mounts that hold the frozen code read
+/// again once the grant is pending (`now`), against those marked before
+/// (`marked`): another set — a cover laid or taken in between, a mount
+/// moved — or a read that fails withdraws the window, named.
+pub fn mounts_moved(
+    marked: &[InodeKey],
+    now: std::result::Result<Vec<InodeKey>, String>,
+) -> Option<String> {
+    match now {
+        Err(e) => Some(format!(
+            "the mounts that hold the frozen code, read again while the grant was pending: {e}"
+        )),
+        Ok(now) => {
+            let gone = marked.iter().filter(|k| !now.contains(k)).count();
+            let new = now.iter().filter(|k| !marked.contains(k)).count();
+            (gone + new > 0).then(|| {
+                format!(
+                    "the mounts that hold the frozen code changed while the window was armed \
+                     ({gone} keys gone, {new} new)"
+                )
+            })
+        }
+    }
+}
+
 pub fn plan_moved(
     armed: &[FreezeMark],
     again: std::result::Result<Vec<FreezeMark>, String>,
@@ -2246,6 +2323,21 @@ pub fn plan_moved(
 /// object by its inode — one mark per inode, the reaches joined (`/bin` is
 /// `/usr/bin` on a merged-`/usr` host) — and each name of
 /// `frozen_names()` in its existing parent.
+/// The re-check of #685 (N1): the paths whose mounts hold the frozen code
+/// (`mount_guard::frozen_mount_keys`) — every frozen subtree and every
+/// object frozen by its own mark (the ancestors): a mount any of their
+/// lookups crosses (a cover laid at `/etc/apt`, a `/usr` or `/var` of its
+/// own). A prefix's code mark alone holds no mount (`/boot`, `/opt`: an
+/// automount's expiry), nor `/`'s hold (it sits at no place).
+pub fn frozen_mount_points() -> Vec<&'static str> {
+    use nn_core::anti_tamper::trusted_installer::{FROZEN, Freeze};
+    FROZEN
+        .iter()
+        .filter(|(_, how)| matches!(how, Freeze::Subtree | Freeze::SelfOnly))
+        .map(|(p, _)| *p)
+        .collect()
+}
+
 pub fn freeze_plan(stat: &dyn Fn(&Path) -> Option<InodeKey>) -> Vec<FreezeMark> {
     use nn_core::anti_tamper::trusted_installer::{FROZEN, Freeze, frozen_names};
     let reach = |h: Freeze| match h {
@@ -2458,6 +2550,10 @@ impl LineReader for ProcFs<'_> {
 
     fn census(&self) -> Option<Arc<dyn super::census::CensusHost>> {
         Some(Arc::new(super::census::HostCensus))
+    }
+
+    fn frozen_mounts(&self) -> std::result::Result<Vec<InodeKey>, String> {
+        super::mount_guard::frozen_mounts(&frozen_mount_points())
     }
 
     fn pause(&self, d: Duration) {
@@ -3124,6 +3220,15 @@ trait TreeMaps {
     ) -> std::result::Result<(), String> {
         Ok(())
     }
+    /// The re-check of #685 (N1): `FROZEN_MOUNTS[key] = generation`
+    /// (emptied with the other frozen maps, [`Self::clear_frozen`]).
+    fn put_frozen_mount(
+        &mut self,
+        _key: InodeKey,
+        _generation: u64,
+    ) -> std::result::Result<(), String> {
+        Ok(())
+    }
     /// The review of #685 (F2): `FROZEN_CENSUS[0] = slot`.
     fn write_census(
         &mut self,
@@ -3183,6 +3288,15 @@ impl PinnedTreeMaps<'_> {
     ) -> std::result::Result<aya::maps::HashMap<MapData, super::filesystem::AyaInodeKey, u64>, String>
     {
         let name = common::wire::FROZEN_ALIASES_MAP_NAME;
+        aya::maps::HashMap::try_from(AyaMap::HashMap(self.open(name)?)).map_err(|e| e.to_string())
+    }
+
+    /// The re-check of #685 (N1): `FROZEN_MOUNTS`.
+    fn frozen_mounts(
+        &self,
+    ) -> std::result::Result<aya::maps::HashMap<MapData, super::filesystem::AyaInodeKey, u64>, String>
+    {
+        let name = common::wire::FROZEN_MOUNTS_MAP_NAME;
         aya::maps::HashMap::try_from(AyaMap::HashMap(self.open(name)?)).map_err(|e| e.to_string())
     }
 
@@ -3302,6 +3416,13 @@ impl TreeMaps for PinnedTreeMaps<'_> {
         for k in &keys {
             a.remove(k).map_err(|e| e.to_string())?;
         }
+        // the re-check of #685 (N1): the mounts that held it
+        let mut m = self.frozen_mounts()?;
+        let keys: Vec<super::filesystem::AyaInodeKey> =
+            m.keys().filter_map(std::result::Result::ok).collect();
+        for k in &keys {
+            m.remove(k).map_err(|e| e.to_string())?;
+        }
         Ok(())
     }
 
@@ -3311,6 +3432,16 @@ impl TreeMaps for PinnedTreeMaps<'_> {
         generation: u64,
     ) -> std::result::Result<(), String> {
         self.aliases()?
+            .insert(&super::filesystem::AyaInodeKey(key), &generation, 0)
+            .map_err(|e| e.to_string())
+    }
+
+    fn put_frozen_mount(
+        &mut self,
+        key: InodeKey,
+        generation: u64,
+    ) -> std::result::Result<(), String> {
+        self.frozen_mounts()?
             .insert(&super::filesystem::AyaInodeKey(key), &generation, 0)
             .map_err(|e| e.to_string())
     }
@@ -3928,6 +4059,15 @@ mod tests {
             self.ops.push(format!("alias {} gen {generation}", key.ino));
             Ok(())
         }
+        fn put_frozen_mount(
+            &mut self,
+            key: InodeKey,
+            generation: u64,
+        ) -> std::result::Result<(), String> {
+            self.ops
+                .push(format!("frozen mount {} gen {generation}", key.ino));
+            Ok(())
+        }
     }
 
     /// A census host whose walks of the subtrees' region find the frozen
@@ -4470,6 +4610,122 @@ mod tests {
             serde_json::Value::Null,
             gate,
         )
+    }
+
+    /// A host whose mounts that hold the frozen code read as `reads`, one
+    /// read after the other (the last one again).
+    struct Mounted {
+        inner: FakeProc,
+        reads: std::sync::Mutex<Vec<std::result::Result<Vec<InodeKey>, String>>>,
+    }
+
+    impl LineReader for Mounted {
+        fn census(&self) -> Option<std::sync::Arc<dyn crate::anti_tamper::census::CensusHost>> {
+            self.inner.census()
+        }
+        fn hop(&self, pid: u32) -> std::result::Result<ProcHop, String> {
+            self.inner.hop(pid)
+        }
+        fn guards(&self, pid: u32) -> std::result::Result<(u32, u32), String> {
+            self.inner.guards(pid)
+        }
+        fn frozen_mounts(&self) -> std::result::Result<Vec<InodeKey>, String> {
+            let mut r = self.reads.lock().unwrap();
+            if r.len() > 1 {
+                r.remove(0)
+            } else {
+                r[0].clone()
+            }
+        }
+    }
+
+    fn mounted(
+        reads: Vec<std::result::Result<Vec<InodeKey>, String>>,
+        maps: &mut FakeMaps,
+    ) -> std::result::Result<u64, String> {
+        let ov = tree_override();
+        let mut gate = TestGate {
+            before: Ok(serde_json::Value::Null),
+            pending: Ok(serde_json::Value::Null),
+            asked: Vec::new(),
+        };
+        let reader = Mounted {
+            inner: host(),
+            reads: std::sync::Mutex::new(reads),
+        };
+        ov.arm_tree_gated(
+            Some(maps),
+            &reader,
+            &[],
+            NOW,
+            (120, (501, 9_000), &line()),
+            serde_json::Value::Null,
+            &mut gate,
+        )
+    }
+
+    /// Named test (the re-check of #685, N1): the mounts that hold the
+    /// frozen code are marked (`FROZEN_MOUNTS`) before the grant is pending
+    /// — the kernel holds them from then on — and read again once it is:
+    /// another set (a cover laid or taken in between), a read that fails,
+    /// too many keys refuse the window, named, and nothing is lifted.
+    /// Failed on main: no such marks.
+    #[test]
+    fn the_mounts_that_hold_the_frozen_code_are_marked_before_pending_and_read_again() {
+        let k = |ino: u64| InodeKey { dev: 1, ino };
+        let mut maps = FakeMaps::default();
+        mounted(vec![Ok(vec![k(1), k(2)])], &mut maps).unwrap();
+        let at = |op: &str, maps: &FakeMaps| maps.ops.iter().position(|o| o == op);
+        let pending = at("grant gen 1 pending", &maps).expect("pending");
+        for op in ["frozen mount 1 gen 1", "frozen mount 2 gen 1"] {
+            assert!(at(op, &maps).expect(op) < pending, "{:?}", maps.ops);
+        }
+        for (reads, why) in [
+            (
+                vec![Ok(vec![k(1)]), Ok(vec![k(1), k(3)])],
+                "changed while the window was armed (0 keys gone, 1 new)",
+            ),
+            (
+                vec![Ok(vec![k(1), k(2)]), Ok(vec![k(2)])],
+                "changed while the window was armed (1 keys gone, 0 new)",
+            ),
+            (
+                vec![Ok(vec![k(1)]), Err("EIO".to_string())],
+                "read again while the grant was pending: EIO",
+            ),
+        ] {
+            let mut maps = FakeMaps::default();
+            let e = mounted(reads, &mut maps).unwrap_err();
+            assert!(e.contains(why), "{e}");
+            assert!(at("grant gen 1 pending", &maps).is_some(), "{:?}", maps.ops);
+            assert!(
+                !maps
+                    .ops
+                    .iter()
+                    .any(|o| o.starts_with("grant gen 1") && !o.ends_with("pending")),
+                "lifted: {:?}",
+                maps.ops
+            );
+        }
+        let many: Vec<InodeKey> = (0..=u64::from(common::wire::FROZEN_MOUNTS_MAX))
+            .map(k)
+            .collect();
+        for (reads, why) in [
+            (
+                vec![Err("EIO".to_string())],
+                "the mounts that hold the frozen code: EIO",
+            ),
+            (vec![Ok(many)], "keys, more than the 1024"),
+        ] {
+            let mut maps = FakeMaps::default();
+            let e = mounted(reads, &mut maps).unwrap_err();
+            assert!(e.contains(why), "{e}");
+            assert!(
+                !maps.ops.iter().any(|o| o.starts_with("grant gen 1")),
+                "{:?}",
+                maps.ops
+            );
+        }
     }
 
     /// The fix round of #654 (decisions 3 and 4): the gate is asked before

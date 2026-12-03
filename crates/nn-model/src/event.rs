@@ -1537,6 +1537,16 @@ pub enum FsProtectOperation {
     /// a handle (no path places it), refused while a tree window is open.
     /// The target the file's inode.
     FreezeHandle,
+    /// The re-check of #685 (N5, lot 2.8e): an outsider's unmount or move in
+    /// a tree window the freeze cannot tell from a change of what holds the
+    /// frozen code (a second view of `/`, a lazy unmount of more mounts
+    /// than the hook reads), refused — an impairment. The target the
+    /// mount's root.
+    FreezeHold,
+    /// The re-check of #685 (N2, lot 2.8e): a shared writable mapping whose
+    /// second judgement could not be recorded (its map full), refused — an
+    /// impairment. The target the file's inode.
+    SharedMapUnfollowed,
     /// Wire byte the agent does not recognise (forward-compatible
     /// safety net).
     Unknown(u8),
@@ -1614,6 +1624,8 @@ impl FsProtectOperation {
             crate::wire::FS_OP_BDEV_PASSTHROUGH_NOTED => Self::BdevPassthroughNoted,
             crate::wire::FS_OP_FREEZE_MOUNT => Self::FreezeMount,
             crate::wire::FS_OP_FREEZE_HANDLE => Self::FreezeHandle,
+            crate::wire::FS_OP_FREEZE_HOLD => Self::FreezeHold,
+            crate::wire::FS_OP_SHARED_MAP_UNFOLLOWED => Self::SharedMapUnfollowed,
             other => Self::Unknown(other),
         }
     }
@@ -1689,6 +1701,8 @@ impl FsProtectOperation {
             Self::BdevPassthroughNoted => "bdev_passthrough_noted",
             Self::FreezeMount => "freeze_mount",
             Self::FreezeHandle => "freeze_handle",
+            Self::FreezeHold => "freeze_hold",
+            Self::SharedMapUnfollowed => "shared_map_unfollowed",
             Self::Unknown(_) => "unknown",
         }
     }
@@ -2711,6 +2725,18 @@ mod tests {
                 FsProtectOperation::FreezeHandle,
                 "freeze_handle",
             ),
+            // its re-check (N5, N2): a second view of `/`, a mapping not
+            // followed
+            (
+                crate::wire::FS_OP_FREEZE_HOLD,
+                FsProtectOperation::FreezeHold,
+                "freeze_hold",
+            ),
+            (
+                crate::wire::FS_OP_SHARED_MAP_UNFOLLOWED,
+                FsProtectOperation::SharedMapUnfollowed,
+                "shared_map_unfollowed",
+            ),
         ];
         for (byte, op, name) in cases {
             assert_eq!(FsProtectOperation::from_wire(byte), op);
@@ -2741,8 +2767,9 @@ mod tests {
         // lot 2.2's five and lot 2.3a's eight (the review of #647: three
         // more, the block devices' records let through and their commands);
         // the review of #685 two more (the freeze's mount and handle
-        // refusals)
-        assert_eq!(landed, 15);
+        // refusals); its re-check two more (a second view of `/`, a mapping
+        // the freeze could not follow)
+        assert_eq!(landed, 17);
     }
 
     /// Lot 2.3a: the window record's kinds and classes are the wire's, byte

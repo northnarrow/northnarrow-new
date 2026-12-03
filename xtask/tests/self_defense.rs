@@ -1638,13 +1638,17 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
             "frozen_now(dentry as u64, u64::from(FS_OP_SHARED_MAP), 0, 0)",
             "return -EPERM;",
             "intent = file;",
-            "TREE_MMAP_INTENT.insert(&tid, &intent, 0).is_err() && outsider_in_window().is_some()",
+            // the re-check of #685 (N2): the call's number kept with it; a
+            // full map refused and signed, in a window or not
+            "TREE_MMAP_INTENT.insert(&tid, &[intent, syscall_nr()], 0).is_err()",
+            "emit_attempt(FS_OP_SHARED_MAP_UNFOLLOWED, file_key(intent))",
             "return -EPERM;",
             "TREE_MMAP_INTENT.remove(&tid)",
             "TREE_MEMBERS.get(&tgid)",
         ],
     )
     .unwrap();
+    assert!(!body(&w, "tree_mmap_file").contains("outsider_in_window().is_some()"));
     // its adversarial pass (B1): judged again where `do_mmap` links it,
     // under the mm's lock (one that waited for it past the window's start)
     in_order(
@@ -1652,8 +1656,33 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
         &[
             "TREE_MMAP_INTENT.get(&tid).copied()",
             "TREE_MMAP_INTENT.remove(&tid)",
+            // the re-check of #685 (N2): only in the call that set it
+            "if !intent_follows(intent[1], syscall_nr()) {",
+            "return 0;",
+            "let f = intent[0] as *const u8;",
             "frozen_now(dentry as u64, u64::from(FS_OP_SHARED_MAP), 0, 0)",
             "return -EPERM;",
+        ],
+    )
+    .unwrap();
+    // and dropped with its thread (never a reused id's, never a full map
+    // of the exited)
+    in_order(
+        body(&w, "tree_exit"),
+        &[
+            "let tid = bpf_get_current_pid_tgid() as u32;",
+            "TREE_MMAP_INTENT.remove(&tid)",
+            "TREE_MEMBERS.get(&tgid)",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&w, "syscall_nr"),
+        &[
+            "off_opt!(PT_REGS_ORIG_AX_OFFSET)",
+            "return MMAP_INTENT_NR_UNKNOWN;",
+            "bpf_task_pt_regs(generated::bpf_get_current_task_btf())",
+            "read_u64(regs.add(ax)).unwrap_or(MMAP_INTENT_NR_UNKNOWN)",
         ],
     )
     .unwrap();
@@ -1685,24 +1714,92 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
     in_order(
         body(&w, "tree_frz_move"),
         &[
-            "held_mount(mnt as u64, false, true)",
+            "held_mount(mnt as u64, false, true) != 0",
+            "return -EPERM;",
+            // the re-check of #685 (N1): a move of `MOVE_MOUNT_SET_GROUP`'s
+            // shape, whatever the marks
+            "regroup_refused(raw_arg(&ctx, 0), raw_arg(&ctx, 1))",
+            "return -EPERM;",
             "frozen_path(raw_arg(&ctx, 1))",
         ],
     )
     .unwrap();
+    in_order(
+        body(&w, "regroup_refused"),
+        &[
+            "outsider_in_window().is_none()",
+            "tree_move_regroups(from, to)",
+            "tree_mount_reaches_members(from)",
+            "tree_mount_reaches_members(to)",
+            "emit_attempt(FS_OP_FREEZE_MOUNT, key)",
+            "true",
+        ],
+    )
+    .unwrap();
+    // the re-check of #685 (N1, N5): an unmount judged by what it takes
+    // too (whatever its root, wherever it is), signed by the pure sign
     in_order(
         body(&w, "held_mount"),
         &[
             "outsider_in_window()",
             "off!(VFSMOUNT_MNT_ROOT_OFFSET)",
             "held_verdict(value, generation, true, false, false)",
-            "tree_mount_detached(mnt)",
+            "moving && opaque(crate::mount_guard::tree_mount_detached(mnt)) != 0",
             "held_verdict(value, generation, lazy, moving, detached)",
             "tree_umount_reaches_members(mnt)",
-            "emit_attempt(FS_OP_FREEZE_MOUNT, key)",
+            "root = held_sign(value);",
+            "let sign = if moving {",
+            "frozen_umount_sign(",
+            "tree_umount_frozen(mnt, generation, lazy as u64)",
+            "emit_attempt(sign, key)",
         ],
     )
     .unwrap();
+    {
+        let mg = code("agent-ebpf/src/mount_guard.rs");
+        in_order(
+            body(&mg, "tree_umount_frozen"),
+            &[
+                "return FROZEN_MOUNT_UNREAD;",
+                "let t = FrozenSubtree { o, generation };",
+                "t.below(real) & BELOW_TAKES != 0",
+                "return FROZEN_MOUNT_TAKES;",
+                "if lazy == 0 {",
+                "frozen_below(umount_below(&t, real))",
+            ],
+        )
+        .unwrap();
+        let fz = &mg[mg
+            .find("impl Tree for FrozenSubtree")
+            .expect("FrozenSubtree")..];
+        in_order(
+            fz,
+            &[
+                "fn below(",
+                "parent.is_null() || parent == m",
+                "frozen_below_of(",
+                "frozen_at(o, m, generation) != 0",
+            ],
+        )
+        .unwrap();
+        assert!(mg.contains("frozen_mount(FROZEN_MOUNTS.get(&InodeKey { dev, ino }), generation)"));
+        in_order(
+            body(&mg, "frozen_at"),
+            &[
+                "place_key(o, m, PLACE_ANY_GROUP)",
+                "frozen_mount(FROZEN_MOUNTS.get(&InodeKey { dev, ino }), generation) as u64",
+            ],
+        )
+        .unwrap();
+        in_order(
+            body(&mg, "tree_move_regroups"),
+            &["return 1;", "regroup_shape("],
+        )
+        .unwrap();
+        assert!(body(&mg, "tree_mount_detached").contains(
+            "tree_detached(!parent.is_null() && parent == real, guard_of(o, real) != 0)"
+        ));
+    }
     // the review of #685 (F1): a change of propagation alone passes every
     // mark, before any walk (a fresh mount namespace's first call)
     in_order(
@@ -1772,13 +1869,14 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
     )
     .unwrap();
     // the review of #685 (F9): a detached tree's read fails closed
-    // (unread: attached, held)
+    // (unread: attached, held); its re-check (N1): in no guarded namespace
+    // (PID 1's `/` is its own parent too)
     in_order(
         body(&mg, "tree_mount_detached"),
         &[
             "let Some(o) = Offs::load() else {",
             "return 0;",
-            "(!parent.is_null() && parent == real) as u64",
+            "tree_detached(!parent.is_null() && parent == real, guard_of(o, real) != 0) as u64",
         ],
     )
     .unwrap();

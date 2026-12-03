@@ -1067,12 +1067,17 @@ pub const fn alias_frozen(value: Option<&u64>, generation: u64) -> bool {
 /// moving it reveals nothing any attached namespace sees); a root carrying
 /// only the root's hold ([`crate::wire::FROZEN_HOLD`]: a copy of `/`, a
 /// second mount of the root device) only for a lazy unmount — which takes
-/// the copies of other mounts with it, and reaches PID 1's by propagation.
-/// Whatever submounts it has when the hook runs: the hook runs before the
+/// the copies of other mounts with it, and reaches PID 1's by propagation —
+/// and (the re-check of #685, N1) for the move of an attached one: `/`
+/// itself, which the kernel never moves, is the source of a
+/// `MOVE_MOUNT_SET_GROUP` (the hook cannot tell the flag), the regroup
+/// that lets an unmount elsewhere propagate onto a cover. Whatever
+/// submounts it has when the hook runs: the hook runs before the
 /// kernel locks the namespace, and a submount added meanwhile would be
 /// taken too (the review's adversarial pass, A7); a plain unmount of a
 /// mount with submounts fails (`EBUSY`) under that lock. Where the mount
-/// sits is the caller's (`mount_guard::tree_umount_reaches_members`).
+/// sits is the caller's (`mount_guard::tree_umount_reaches_members`); what
+/// a hold of `/` alone is signed as, [`held_sign`].
 #[inline(always)]
 pub const fn held_verdict(
     value: Option<&[u64; 2]>,
@@ -1091,7 +1096,147 @@ pub const fn held_verdict(
     if v[1] & (crate::wire::FROZEN_SUBTREE | crate::wire::FROZEN_SELF) != 0 {
         return true;
     }
-    v[1] & crate::wire::FROZEN_HOLD != 0 && !moving && lazy
+    v[1] & crate::wire::FROZEN_HOLD != 0 && (lazy || moving)
+}
+
+/// The re-check of #685 (N5): what a mount [`held_verdict`] holds is signed
+/// as — a cover's root (a subtree's or an object's own mark)
+/// [`crate::wire::FS_OP_FREEZE_MOUNT`], decisive; the root's hold alone (a
+/// second view of `/`: a backup's bind, a chroot helper's) an impairment,
+/// [`crate::wire::FS_OP_FREEZE_HOLD`] — refused all the same, never a
+/// COMBAT lock on its own.
+#[inline(always)]
+pub const fn held_sign(value: Option<&[u64; 2]>) -> u8 {
+    match value {
+        Some(v) if v[1] & (crate::wire::FROZEN_SUBTREE | crate::wire::FROZEN_SELF) != 0 => {
+            crate::wire::FS_OP_FREEZE_MOUNT
+        }
+        _ => crate::wire::FS_OP_FREEZE_HOLD,
+    }
+}
+
+/// The re-check of #685 (N1): `mount_guard::tree_umount_frozen` — the
+/// unmount takes a mount that holds the frozen code (`FROZEN_MOUNTS`): the
+/// mount itself, one at its place by propagation, or one of either below
+/// it (a lazy unmount).
+pub const FROZEN_MOUNT_TAKES: u64 = 1;
+/// … or a lazy unmount's subtree was not read whole
+/// (`mount_guard::SUBTREE_MAX`): what lies past the mounts read is not
+/// known.
+pub const FROZEN_MOUNT_UNREAD: u64 = 2;
+
+/// The re-check of #685 (N1, N5): what an outsider's unmount in a window
+/// is refused and signed as (0: let through) — `root` the sign of its
+/// root's hold ([`held_sign`], 0 when [`held_verdict`] holds nothing or the
+/// mount reaches no member), `takes` what `tree_umount_frozen` found. One
+/// that takes a mount holding the frozen code is decisive
+/// ([`crate::wire::FS_OP_FREEZE_MOUNT`]), whatever its root; a subtree not
+/// read whole an impairment ([`crate::wire::FS_OP_FREEZE_HOLD`]: refused,
+/// fails closed — more than `SUBTREE_MAX` mounts lazily unmounted in a
+/// window).
+#[inline(always)]
+pub const fn frozen_umount_sign(root: u8, takes: u64) -> u8 {
+    if takes == FROZEN_MOUNT_TAKES {
+        return crate::wire::FS_OP_FREEZE_MOUNT;
+    }
+    if root != 0 {
+        return root;
+    }
+    if takes == FROZEN_MOUNT_UNREAD {
+        return crate::wire::FS_OP_FREEZE_HOLD;
+    }
+    0
+}
+
+/// The re-check of #685 (N1): whether a `FROZEN_MOUNTS` entry (its value:
+/// the generation that wrote it) is the window's.
+#[inline(always)]
+pub const fn frozen_mount(value: Option<&u64>, generation: u64) -> bool {
+    match value {
+        Some(g) => generation != 0 && *g == generation,
+        None => false,
+    }
+}
+
+/// The re-check of #685 (N1): what the unmount of one mount takes, for the
+/// freeze (`mount_guard::Tree::below`, read only as far as needed): it is a
+/// mount that holds the frozen code (`by_id`: its id in `FROZEN_MOUNTS`),
+/// or it sits at such a mount's place (`at_place`: its place under any
+/// group) under a parent in a peer group (`group`, 0: none) — the kernel
+/// takes the mount at that place under every peer and slave of the parent,
+/// whatever mount it is ([`crate::mount_guard::BELOW_TAKES`]); else the
+/// parent's group.
+#[inline(always)]
+pub fn frozen_below_of(
+    by_id: impl FnOnce() -> bool,
+    group: u32,
+    at_place: impl FnOnce() -> bool,
+) -> u64 {
+    if by_id() || (group != 0 && at_place()) {
+        return crate::mount_guard::BELOW_TAKES;
+    }
+    group as u64
+}
+
+/// The re-check of #685 (N1): a lazy unmount's subtree as the freeze
+/// judges it (`mount_guard::umount_below` with [`frozen_below_of`]):
+/// [`FROZEN_MOUNT_TAKES`], [`FROZEN_MOUNT_UNREAD`] — whatever groups the
+/// mounts read are in (a subtree whose first mounts are private hides
+/// nothing past them) — or 0.
+#[inline(always)]
+pub const fn frozen_below(b: crate::mount_guard::Below) -> u64 {
+    match b {
+        crate::mount_guard::Below::Takes => FROZEN_MOUNT_TAKES,
+        crate::mount_guard::Below::Unread { .. } => FROZEN_MOUNT_UNREAD,
+        crate::mount_guard::Below::Clear => 0,
+    }
+}
+
+/// The re-check of #685 (N1): a `move_mount` the kernel could take as
+/// `MOVE_MOUNT_SET_GROUP` (`do_set_group`: both paths a mount's root, one
+/// super block, the target private, the source in a peer group; the hook
+/// does not see the flag) — the regroup that makes an unmount at a place
+/// below the target propagate onto the source's peers: a cover there taken
+/// with no LSM call. A source only a slave (`from_group` 0) makes the
+/// target a slave: nothing propagates back. A plain move of that shape
+/// (onto a mount's root) is refused with it, in a window, by an outsider.
+#[inline(always)]
+pub const fn regroup_shape(
+    from_root: bool,
+    to_root: bool,
+    same_sb: bool,
+    from_group: u32,
+    to_group: u32,
+) -> bool {
+    from_root && to_root && same_sb && from_group != 0 && to_group == 0
+}
+
+/// The re-check of #685 (N1): a detached tree, for the move judge — a
+/// mount its own parent (its namespace's root) in no guarded namespace: an
+/// `open_tree` clone's anonymous one, whose move reveals nothing. PID 1's
+/// `/` (the guard's `GUARD_HOST`), the agent's and the watchdog's roots
+/// are never detached: their move is the source of a regroup.
+#[inline(always)]
+pub const fn tree_detached(parent_is_self: bool, guarded: bool) -> bool {
+    parent_is_self && !guarded
+}
+
+/// The re-check of #685 (N2): `TREE_MMAP_INTENT`'s value — the file
+/// `mmap_file` judged and the number of the system call it ran in
+/// ([`MMAP_INTENT_NR_UNKNOWN`] where the registers cannot be read).
+pub const MMAP_INTENT_WORDS: usize = 2;
+/// The system call's number where it cannot be read (no
+/// `pt_regs.orig_ax` offset: x86_64 only).
+pub const MMAP_INTENT_NR_UNKNOWN: u64 = u64::MAX;
+
+/// The re-check of #685 (N2): whether `mmap_addr` judges the thread's
+/// intent again — only in the system call that set it (`set_nr`, `now_nr`
+/// the current one): a stale intent (a call that failed between the two
+/// hooks) is never judged by a later `brk`, `mremap`, `shmat` or stack
+/// growth on a file that may be gone; dropped there.
+#[inline(always)]
+pub const fn intent_follows(set_nr: u64, now_nr: u64) -> bool {
+    set_nr == now_nr
 }
 
 // ── the review of #685 (F2): the census of the frozen code ─────────────
@@ -2266,10 +2411,16 @@ mod tests {
             !held_verdict(Some(&root), 7, false, false, false),
             "plain: EBUSY or nothing"
         );
-        assert!(!held_verdict(Some(&root), 7, false, true, false), "moved");
+        // the re-check of #685 (N1): stricter — `/` (or an attached copy
+        // of it) moved is the source of a regroup the hook cannot tell
+        assert!(held_verdict(Some(&root), 7, false, true, false), "moved");
         assert!(
-            !held_verdict(Some(&root), 7, true, true, false),
-            "a move is never the hold's"
+            held_verdict(Some(&root), 7, true, true, false),
+            "a move of an attached `/` is the hold's"
+        );
+        assert!(
+            !held_verdict(Some(&root), 7, false, true, true),
+            "a detached clone of `/` moved"
         );
         for bits in [FROZEN_CODE, FROZEN_DEVICE] {
             assert!(
@@ -2288,6 +2439,192 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The re-check of #685 (N5): a cover's root is signed decisive, the
+    /// root's hold alone an impairment; what an unmount takes decides first
+    /// — a mount that holds the frozen code is decisive whatever its root,
+    /// a subtree not read whole an impairment, nothing found and no hold
+    /// let through.
+    #[test]
+    fn a_hold_of_the_root_alone_is_an_impairment_what_takes_a_cover_is_decisive() {
+        use crate::wire::{
+            FROZEN_HOLD, FROZEN_SELF, FROZEN_SUBTREE, FS_OP_FREEZE_HOLD, FS_OP_FREEZE_MOUNT,
+        };
+        for bits in [FROZEN_SELF, FROZEN_SUBTREE, FROZEN_SELF | FROZEN_HOLD] {
+            assert_eq!(held_sign(Some(&[7, bits])), FS_OP_FREEZE_MOUNT, "{bits}");
+        }
+        assert_eq!(held_sign(Some(&[7, FROZEN_HOLD])), FS_OP_FREEZE_HOLD);
+        for root in [0, FS_OP_FREEZE_HOLD, FS_OP_FREEZE_MOUNT] {
+            assert_eq!(
+                frozen_umount_sign(root, FROZEN_MOUNT_TAKES),
+                FS_OP_FREEZE_MOUNT,
+                "{root}: takes"
+            );
+        }
+        assert_eq!(
+            frozen_umount_sign(FS_OP_FREEZE_MOUNT, 0),
+            FS_OP_FREEZE_MOUNT
+        );
+        assert_eq!(
+            frozen_umount_sign(FS_OP_FREEZE_MOUNT, FROZEN_MOUNT_UNREAD),
+            FS_OP_FREEZE_MOUNT
+        );
+        assert_eq!(frozen_umount_sign(FS_OP_FREEZE_HOLD, 0), FS_OP_FREEZE_HOLD);
+        assert_eq!(
+            frozen_umount_sign(0, FROZEN_MOUNT_UNREAD),
+            FS_OP_FREEZE_HOLD
+        );
+        assert_eq!(frozen_umount_sign(0, 0), 0, "nothing found, no hold");
+        assert!(frozen_mount(Some(&7), 7));
+        assert!(!frozen_mount(Some(&7), 8), "another window's");
+        assert!(!frozen_mount(Some(&0), 0), "no window");
+        assert!(!frozen_mount(None, 7));
+    }
+
+    /// A tree of mounts for [`crate::mount_guard::umount_below`]: each
+    /// mount's parent and children (in the kernel's order), and what its
+    /// unmount takes ([`frozen_below_of`] of its id's entry, its parent's
+    /// group, its place's entry).
+    struct Mounts {
+        parent: Vec<usize>,
+        kids: Vec<Vec<usize>>,
+        // (by id, the parent's group, at a held mount's place)
+        what: Vec<(bool, u32, bool)>,
+    }
+
+    impl Mounts {
+        fn new() -> Self {
+            Self {
+                parent: vec![0],
+                kids: vec![Vec::new()],
+                what: vec![(false, 0, false)],
+            }
+        }
+        fn add(&mut self, parent: usize, by_id: bool, at_place: bool) -> usize {
+            let n = self.parent.len();
+            self.parent.push(parent);
+            self.kids.push(Vec::new());
+            self.kids[parent].push(n);
+            self.what.push((by_id, 0, at_place));
+            n
+        }
+        fn group(&mut self, m: usize, group: u32) {
+            for k in self.kids[m].clone() {
+                self.what[k].1 = group;
+            }
+        }
+    }
+
+    impl crate::mount_guard::Tree for Mounts {
+        type M = usize;
+        fn first_child(&self, m: usize) -> Option<usize> {
+            self.kids[m].first().copied()
+        }
+        fn next_sibling(&self, m: usize) -> Option<usize> {
+            let up = &self.kids[self.parent[m]];
+            let i = up.iter().position(|k| *k == m)?;
+            up.get(i + 1).copied()
+        }
+        fn parent(&self, m: usize) -> usize {
+            self.parent[m]
+        }
+        fn below(&self, m: usize) -> u64 {
+            let (by_id, group, at_place) = self.what[m];
+            frozen_below_of(|| by_id, group, || at_place)
+        }
+    }
+
+    fn takes(t: &Mounts) -> u64 {
+        frozen_below(crate::mount_guard::umount_below(t, 0))
+    }
+
+    /// The re-check of #685 (N1): an unmount propagates by place — the
+    /// kernel takes the mount at the unmounted one's place under every peer
+    /// and slave of its parent, whatever mount it is. A mount at a held
+    /// mount's place under a parent in a peer group is taken (a regroup
+    /// made it a peer of the cover's parent: `MOVE_MOUNT_SET_GROUP`); under
+    /// a private parent it takes nothing; a held mount itself, below the
+    /// unmounted one, is taken whatever its parent; past the mounts read,
+    /// nothing is known — however private the mounts read are.
+    #[test]
+    fn an_unmount_takes_what_sits_at_a_held_mount_s_place_under_a_peer_group() {
+        use crate::mount_guard::{BELOW_TAKES, SUBTREE_MAX};
+        assert_eq!(frozen_below_of(|| false, 9, || true), BELOW_TAKES);
+        assert_eq!(frozen_below_of(|| false, 0, || true), 0, "a private parent");
+        assert_eq!(frozen_below_of(|| true, 0, || false), BELOW_TAKES, "by id");
+        assert_eq!(frozen_below_of(|| false, 9, || false), 9);
+        let mut t = Mounts::new();
+        assert_eq!(takes(&t), 0, "no submounts");
+        let q = t.add(0, false, false);
+        let m = t.add(q, false, true);
+        assert_eq!(takes(&t), 0, "the place's mount under a private parent");
+        t.group(q, 9);
+        assert_eq!(
+            takes(&t),
+            FROZEN_MOUNT_TAKES,
+            "under a peer of the cover's parent"
+        );
+        t.what[m].2 = false;
+        assert_eq!(takes(&t), 0, "elsewhere under that group");
+        t.what[m].0 = true;
+        assert_eq!(takes(&t), FROZEN_MOUNT_TAKES, "a held mount below");
+        // more mounts than read, all private: what lies past them is not known
+        let mut t = Mounts::new();
+        for _ in 0..SUBTREE_MAX + 1 {
+            t.add(0, false, false);
+        }
+        let q = t.add(0, false, false);
+        t.add(q, false, true);
+        t.group(q, 9);
+        assert_eq!(takes(&t), FROZEN_MOUNT_UNREAD);
+        let mut t = Mounts::new();
+        for _ in 0..SUBTREE_MAX - 2 {
+            t.add(0, false, false);
+        }
+        let q = t.add(0, false, false);
+        t.add(q, false, true);
+        t.group(q, 9);
+        assert_eq!(takes(&t), FROZEN_MOUNT_TAKES, "within the mounts read");
+    }
+
+    /// The re-check of #685 (N1): `MOVE_MOUNT_SET_GROUP`'s shape — each
+    /// condition the kernel needs, one at a time — and a detached tree,
+    /// which never PID 1's `/` is.
+    #[test]
+    fn a_regroup_is_told_by_its_shape_and_pid_1_s_root_is_never_detached() {
+        assert!(regroup_shape(true, true, true, 9, 0));
+        assert!(
+            !regroup_shape(false, true, true, 9, 0),
+            "the source no root"
+        );
+        assert!(
+            !regroup_shape(true, false, true, 9, 0),
+            "the target no root"
+        );
+        assert!(!regroup_shape(true, true, false, 9, 0), "two super blocks");
+        assert!(
+            !regroup_shape(true, true, true, 0, 0),
+            "a private or slave source"
+        );
+        assert!(!regroup_shape(true, true, true, 9, 4), "a shared target");
+        assert!(tree_detached(true, false), "an open_tree clone");
+        assert!(!tree_detached(true, true), "PID 1's root");
+        assert!(!tree_detached(false, false), "attached");
+        assert!(!tree_detached(false, true));
+    }
+
+    /// The re-check of #685 (N2): the intent is judged again only in the
+    /// system call that set it — never a stale one by a later `brk`.
+    #[test]
+    fn an_intent_is_judged_again_only_in_the_call_that_set_it() {
+        assert!(intent_follows(9, 9));
+        assert!(!intent_follows(9, 12), "a later brk");
+        assert!(intent_follows(
+            MMAP_INTENT_NR_UNKNOWN,
+            MMAP_INTENT_NR_UNKNOWN
+        ));
+        assert!(!intent_follows(9, MMAP_INTENT_NR_UNKNOWN));
     }
 
     /// The review of #685's adversarial pass (B4): the census counts what
