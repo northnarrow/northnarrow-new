@@ -6427,8 +6427,11 @@ fi
 #   C129r /etc/selinux/semanage.conf (the programs semodule runs);
 #   C129s /run/kernel (kernel-install's run-time plugins and install.conf);
 #   C129t a frozen directory's inode generation set by an outsider
-#         (FS_IOC_SETVERSION, to the value it has).
-C129_IDS=C129a,C129b,C129c,C129d,C129e,C129f,C129g,C129h,C129i,C129j,C129k,C129l,C129m,C129n,C129o,C129p,C129q,C129r,C129s,C129t
+#         (FS_IOC_SETVERSION, to the value it has);
+#   C129u dpkg's /var/lib/dpkg/tmp.ci, where it extracts a package's
+#         maintainer scripts and runs its preinst from (C131's inventory:
+#         made and removed by dpkg inside the window, its name frozen).
+C129_IDS=C129a,C129b,C129c,C129d,C129e,C129f,C129g,C129h,C129i,C129j,C129k,C129l,C129m,C129n,C129o,C129p,C129q,C129r,C129s,C129t,C129u
 BCV=$'# nn-lab c129\n'
 BCD=/root/nn-lab-c129
 BC_HOST=()   # "<path>|<size>|<hash>": the host's files a case may append to, cut back after the window
@@ -6579,6 +6582,11 @@ if selected_any "$C129_IDS"; then
                     skipped_case C129r "no /etc/selinux here" 1
                 fi
                 bc_frozen C129s /run/kernel "kernel-install's run-time directory"
+                if [[ -d /var/lib/dpkg ]]; then
+                    bc_frozen C129u /var/lib/dpkg/tmp.ci "dpkg's maintainer scripts before they are installed"
+                else
+                    skipped_case C129u "no /var/lib/dpkg here" 1
+                fi
                 c129=/etc/default; [[ -d /etc/kernel ]] && c129=/etc/kernel
                 bc_case C129t "$c129's inode generation set (FS_IOC_SETVERSION, to its own value)" setversion "$c129"
                 tw_stop

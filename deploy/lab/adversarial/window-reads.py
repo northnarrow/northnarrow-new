@@ -235,7 +235,12 @@ def classify(out, src, declared):
     block = text[text.index("pub const FROZEN: &[(&str, Freeze)] = &["):]
     block = block[: block.index("\n];")]
     frozen = re.findall(r'\(\s*"(/[^"]*)",\s*Freeze::(\w+)\s*\)', block)
-    subtrees = sorted({os.path.realpath(p) for p, h in frozen if h == "Subtree" and os.path.lexists(p)})
+    # a frozen subtree absent after the window is frozen by its name in its
+    # directory (nn-core's frozen_names): what the members made at that name
+    # in the window and ran from it (dpkg's tmp.ci, its maintainer scripts
+    # before they are installed, made and removed by dpkg) was frozen, and
+    # is judged so rather than "gone"
+    subtrees = sorted({os.path.realpath(p) for p, h in frozen if h == "Subtree"})
     codes = sorted({os.path.realpath(p) for p, h in frozen if h == "Code" and os.path.lexists(p)})
     below = lambda p, r: p == r or p.startswith(r.rstrip("/") + "/")
 
