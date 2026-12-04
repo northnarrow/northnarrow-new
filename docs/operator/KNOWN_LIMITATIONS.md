@@ -697,7 +697,9 @@ not cause as an incident.
   `/usr/share/p11-kit/modules`, read by `trust` in EL's `update-ca-trust`),
   Kerberos' plugin configuration (`/etc/krb5.conf`, `krb5.conf.d`), sudo's
   policy and its own PAM stack (`sudoers`, `sudoers.d`, `/etc/pam.d/sudo`
-  and `sudo-i`, Debian's `common-session-noninteractive`), the accounts
+  and `sudo-i`, Debian's `common-session-noninteractive`), the PAM stacks
+  of the other services a member may run (`passwd`, `chpasswd`, `chsh`,
+  `chfn`, `newusers`; what they include is frozen), the accounts
   database (an account's shell, which `su` and `runuser` start), the
   start-up files in an account's own home a login shell sources (root's
   `.profile`, `.bash_profile`, `.bashrc` among them), the locale file

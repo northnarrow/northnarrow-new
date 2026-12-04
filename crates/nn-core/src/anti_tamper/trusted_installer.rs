@@ -1238,6 +1238,8 @@ mod window_flow_tests {
             "/etc/pam.d/sshd",
             "/etc/pam.d/sudo",
             "/etc/pam.d/sudo-i",
+            "/etc/pam.d/passwd",
+            "/etc/pam.d/chpasswd",
             "/etc/pam.d/common-session-noninteractive",
             "/etc/pam.d/password-auth",
             "/etc/authselect/password-auth",
