@@ -516,6 +516,39 @@ pub const FROZEN: &[(&str, Freeze)] = &[
     // `/run/kernel` too (systemd's own search path): no host keeps one
     // there, an outsider cannot make it inside a window
     ("/run/kernel", Freeze::Subtree),
+    // the fix round's inventory of what members run and read in a real
+    // boot-chain upgrade (lab case C131), each read as code or naming
+    // code: debconf's configuration (its Perl loads the frontend and the
+    // database drivers it names); the kernel's `kernel-img.conf` (read by
+    // the kernel's maintainer scripts and linux-update-symlinks); OpenSSL's
+    // configuration, which can name a module the library loads into a
+    // member that imports it (Python's `ssl`, `hashlib`), with EL's
+    // crypto policies it includes; EL's `/etc/sysconfig/kernel` and
+    // `kdump` (sourced by kernel-install's plugins) and the copy of
+    // `/etc/selinux/config` selinux-policy's scriptlets keep and read back
+    ("/etc/debconf.conf", Freeze::Subtree),
+    ("/etc/kernel-img.conf", Freeze::Subtree),
+    ("/etc/ssl", Freeze::SelfOnly),
+    ("/etc/ssl/openssl.cnf", Freeze::Subtree),
+    ("/etc/pki", Freeze::SelfOnly),
+    ("/etc/pki/tls", Freeze::SelfOnly),
+    ("/etc/pki/tls/openssl.cnf", Freeze::Subtree),
+    ("/etc/crypto-policies", Freeze::Subtree),
+    ("/usr/share/crypto-policies", Freeze::Subtree),
+    ("/etc/sysconfig", Freeze::SelfOnly),
+    ("/etc/sysconfig/kernel", Freeze::Subtree),
+    ("/etc/sysconfig/kdump", Freeze::Subtree),
+    ("/etc/selinux/.config_backup", Freeze::Subtree),
+    // the files of `/etc/default` an initramfs hook sources that only their
+    // own package writes (the others — `keyboard`, `console-setup`,
+    // `locale` — system daemons write: declared)
+    ("/etc/default/mdadm", Freeze::Subtree),
+    ("/etc/default/intel-microcode", Freeze::Subtree),
+    ("/etc/default/amd64-microcode", Freeze::Subtree),
+    // where dpkg extracts a package's maintainer scripts and runs its
+    // `preinst` from, before they reach `/var/lib/dpkg/info` (only dpkg
+    // writes it, and no other dpkg runs beside a window's: its lock)
+    ("/var/lib/dpkg/tmp.ci", Freeze::Subtree),
 ];
 
 /// The frozen objects whose name is frozen in their parent directory
@@ -1017,6 +1050,19 @@ mod window_flow_tests {
             "/etc/selinux/config",
             "/etc/selinux/semanage.conf",
             "/run/kernel",
+            "/etc/debconf.conf",
+            "/etc/kernel-img.conf",
+            "/etc/ssl/openssl.cnf",
+            "/etc/pki/tls/openssl.cnf",
+            "/etc/crypto-policies",
+            "/usr/share/crypto-policies",
+            "/etc/sysconfig/kernel",
+            "/etc/sysconfig/kdump",
+            "/etc/selinux/.config_backup",
+            "/etc/default/mdadm",
+            "/etc/default/intel-microcode",
+            "/etc/default/amd64-microcode",
+            "/var/lib/dpkg/tmp.ci",
         ] {
             assert!(FROZEN.contains(&(p, Freeze::Subtree)), "{p}");
         }
@@ -1033,14 +1079,35 @@ mod window_flow_tests {
             ("/etc/selinux", "config"),
             ("/etc/selinux", "semanage.conf"),
             ("/run", "kernel"),
+            ("/etc", "debconf.conf"),
+            ("/etc", "kernel-img.conf"),
+            ("/etc/ssl", "openssl.cnf"),
+            ("/etc/pki/tls", "openssl.cnf"),
+            ("/etc", "crypto-policies"),
+            ("/usr/share", "crypto-policies"),
+            ("/etc/sysconfig", "kernel"),
+            ("/etc/sysconfig", "kdump"),
+            ("/etc/selinux", ".config_backup"),
+            ("/var/lib/dpkg", "tmp.ci"),
         ] {
             assert!(
                 names.iter().any(|(pd, pn, _)| *pd == d && *pn == n),
                 "{d}/{n}: absent, it cannot be created; present, it cannot be replaced"
             );
         }
-        // localed writes these outside any package operation: declared, never frozen
-        for p in ["/etc/vconsole.conf", "/etc/locale.conf"] {
+        // localed writes these outside any package operation, tuned its
+        // boot command line, semanage and setsebool the policy store: declared,
+        // never frozen
+        for p in [
+            "/etc/default/keyboard",
+            "/etc/default/console-setup",
+            "/etc/default/locale",
+            "/etc/vconsole.conf",
+            "/etc/locale.conf",
+            "/etc/tuned/bootcmdline",
+            "/etc/tuned",
+            "/etc/selinux/targeted",
+        ] {
             assert!(!FROZEN.iter().any(|(f, _)| *f == p), "{p}");
         }
     }

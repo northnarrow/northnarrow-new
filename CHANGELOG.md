@@ -1047,7 +1047,11 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   declared in KNOWN_LIMITATIONS, not closed. Newly frozen: Debian 13's
   `/usr/share/kernel`, `/etc/initramfs`, `/etc/cryptsetup-initramfs`,
   `/etc/ucf.conf`, `/etc/needrestart`, EL's `/etc/selinux/config` and
-  `semanage.conf`, `/run/kernel` (the hook directories and links judged);
+  `semanage.conf`, `/run/kernel` (the hook directories and links judged),
+  and from the inventory `/etc/debconf.conf`, `/etc/kernel-img.conf`,
+  OpenSSL's configuration (EL's crypto policies with it), the files of
+  `/etc/default` only their package writes that an initramfs hook sources,
+  dpkg's `/var/lib/dpkg/tmp.ci`, EL's `/etc/sysconfig/kernel` and `kdump`;
   the kernel's frozen-name map raised to 128, a plan past either map
   refused before any mark is written. A pre-existing fault of the freeze:
   a frozen file a member replaced inside the window (ldconfig's

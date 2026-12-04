@@ -6854,7 +6854,25 @@ fi
 # or declared (KNOWN_LIMITATIONS); any other is a DEVIATION, named.
 SUITE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)
 REPO_DIR=$(cd "$SUITE_DIR/../../.." 2>/dev/null && pwd)
-C131_DECLARED=(/etc/vconsole.conf /etc/locale.conf /etc/default/keyboard /etc/default/console-setup /etc/default/locale)
+# what KNOWN_LIMITATIONS declares ("Some routes root prepares before a
+# window"): settings system daemons write (localed's, tuned's boot command
+# line, the SELinux policy store semanage and setsebool -P write), the
+# system's own databases every program reads (accounts, name service,
+# hosts, locale aliases, the machine id), the package managers' sources,
+# keys, trust store and settings (what a later operation fetches, under the
+# package manager's signature checks), the module loader's configuration,
+# what the boot image only copies (crypttab and its keyscripts, fstab, udev's
+# rules: the image is not frozen)
+C131_DECLARED=(/etc/vconsole.conf /etc/locale.conf /etc/default/keyboard /etc/default/console-setup /etc/default/locale
+    /etc/tuned /etc/selinux/targeted /etc/selinux/default /etc/selinux/mls
+    /etc/passwd /etc/group /etc/shadow /etc/gshadow /etc/nsswitch.conf /etc/host.conf /etc/hosts /etc/resolv.conf
+    /etc/gai.conf /etc/locale.alias /etc/machine-id /etc/localtime /etc/timezone
+    /etc/apt/sources.list /etc/apt/sources.list.d /etc/apt/trusted.gpg /etc/apt/trusted.gpg.d /etc/apt/keyrings
+    /etc/apt/listchanges.conf /etc/apt/listchanges.conf.d /etc/apt/preferences /etc/apt/preferences.d
+    /etc/yum.repos.d /etc/dnf/vars /etc/dnf/protected.d
+    /etc/crypttab /etc/fstab /etc/udev
+    /etc/pki/ca-trust /etc/pki/rpm-gpg /etc/ssl/certs /etc/ca-certificates.conf
+    /etc/modprobe.d /etc/depmod.d /etc/dkms)
 if selected C131; then
     C131D=$TMPD/c131
     if [[ -z "$ADMIN_KEY" ]] || ! "$NNADMIN" window-run --help >/dev/null 2>&1; then

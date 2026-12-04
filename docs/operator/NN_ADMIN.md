@@ -226,8 +226,20 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
     `/etc/default/grub` sources); since its fix round also what other
     members source or evaluate in every window: `/etc/ucf.conf`,
     needrestart's configuration (`/etc/needrestart`, Perl, evaluated after
-    every apt operation) and on EL `/etc/selinux/config` and
-    `/etc/selinux/semanage.conf` (the selinux-policy scriptlets). The
+    every apt operation), debconf's `/etc/debconf.conf`, the kernel's
+    `/etc/kernel-img.conf`, OpenSSL's configuration (`/etc/ssl/openssl.cnf`,
+    EL's `/etc/pki/tls/openssl.cnf` and the crypto policies it includes,
+    `/etc/crypto-policies`, `/usr/share/crypto-policies`: it can name a
+    module the library loads into a Python member), the files of
+    `/etc/default` an initramfs hook sources that only their package writes
+    (`mdadm`, `intel-microcode`, `amd64-microcode`), the directory dpkg
+    extracts a package's maintainer scripts to (`/var/lib/dpkg/tmp.ci`),
+    and on EL
+    `/etc/sysconfig/kernel` and `kdump` (sourced by kernel-install's
+    plugins), `/etc/selinux/config`, its scriptlets' copy
+    `/etc/selinux/.config_backup` and `/etc/selinux/semanage.conf` (the
+    selinux-policy scriptlets). Running `update-crypto-policies` while
+    someone's window is open is refused: run it outside windows. The
     window's own tree rebuilds and edits them freely, and outside a window
     you edit them as before; while a window is open, edit them inside it
     (`nn-admin window-run`) or after it — and run or pause configuration

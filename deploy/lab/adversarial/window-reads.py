@@ -80,22 +80,20 @@ def dir_map(roots):
     return out
 
 
-def resolve_late(handles, known):
-    """The directories made during the watch, by their handles (the windows ended)."""
-    mfd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
-    for h in handles:
-        if h in known:
-            continue
+def resolve(h, known, mfd):
+    """A directory made during the watch, by its handle, at once (an O_PATH
+    open: no file is opened, nothing a window refuses); None once gone."""
+    if h not in known or known[h] is None:
         buf = ctypes.create_string_buffer(h, len(h))
         fd = libc.open_by_handle_at(mfd, buf, O_PATH)
         if fd < 0:
-            known[h] = None
-            continue
+            known.setdefault(h, None)
+            return known[h]
         try:
             known[h] = os.readlink("/proc/self/fd/%d" % fd)
         finally:
             os.close(fd)
-    os.close(mfd)
+    return known[h]
 
 
 def watch(out, stop, root_re):
@@ -121,6 +119,7 @@ def watch(out, stop, root_re):
     cn = struct.pack("=IIIIHH", 1, 1, 0, 0, len(listen), 0) + listen
     nl.send(struct.pack("=IHHII", 16 + len(cn), 3, 0, 0, os.getpid()) + cn)
     known = dir_map(["/etc", "/usr", "/var/lib", "/opt", "/root"])
+    mfd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
     parent, roots, events, lost = {}, set(), [], {"queue": 0, "proc": 0}
     open(out + ".ready", "w").close()
 
@@ -172,6 +171,8 @@ def watch(out, stop, root_re):
                         n = struct.unpack_from("=I", buf, p + 12)[0]
                         h = bytes(buf[p + 12: p + 20 + n])
                         name = bytes(buf[p + 20 + n: p + il]).split(b"\0", 1)[0].decode(errors="replace")
+                        if h not in known:
+                            resolve(h, known, mfd)
                         events.append(("exec" if mask & FAN_OPEN_EXEC else "open", pid, h, name))
                     p += max(il, 4)
             off += max(ln, 24)
@@ -185,7 +186,9 @@ def watch(out, stop, root_re):
     time.sleep(1)
     proc_events()
     fan_events()
-    resolve_late({h for _, _, h, _ in events}, known)
+    for h in {h for _, _, h, _ in events}:
+        if known.get(h) is None:
+            resolve(h, known, mfd)
 
     def member(pid):
         for _ in range(128):

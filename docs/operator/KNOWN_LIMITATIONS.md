@@ -648,12 +648,14 @@ not cause as an incident.
   what the tools that rebuild the boot image and the boot menu read inside
   a window (their own configuration is frozen since lot 2.8g), the files
   of `/etc/default` other than grub's that some initramfs hooks source
-  (`keyboard`, `console-setup`, `locale`: system daemons write them outside
-  any package operation; `intel-microcode` and `amd64-microcode`: only
-  their own packages write them, and nothing freezes them either), the
-  console and locale settings `localed` writes (`/etc/vconsole.conf`,
-  `/etc/locale.conf`, which dracut's i18n module reads: freezing them
-  would refuse `localectl` during someone's window), dkms's configuration
+  and system daemons write outside any package operation (`keyboard`,
+  `console-setup`, `locale`; those only their own packages write —
+  `mdadm`, `intel-microcode`, `amd64-microcode` — are frozen since the fix
+  round of lot 2.8g), the console and locale settings `localed` writes
+  (`/etc/vconsole.conf`, `/etc/locale.conf`, which dracut's i18n module
+  reads: freezing them would refuse `localectl` during someone's window),
+  tuned's boot command line (`/etc/tuned/bootcmdline`, which its
+  kernel-install plugin reads: the tuned daemon writes it), dkms's configuration
   and the module sources it
   builds from (`/etc/dkms`, `/usr/src`), the module loader's configuration
   (`/etc/modprobe.d`, copied into the image, read by a member's
@@ -664,11 +666,21 @@ not cause as an incident.
   packages' tools a maintainer script runs (`/etc/ca-certificates/update.d`,
   run by `update-ca-certificates`: the lab's inventory of what members run
   and read covers the boot chain's upgrade, needrestart and EL's SELinux
-  policy), and the package managers' sources and keys
-  (`/etc/apt/sources.list*`, `/etc/apt/trusted.gpg.d`, `/etc/apt/keyrings`,
-  `/etc/yum.repos.d`, `/etc/pki/rpm-gpg`), which choose what a later
-  operation of the same window fetches, under the package manager's own
-  signature checks; what was in the boot chain's frozen
+  policy), and what members read as data: the system's own databases
+  (accounts, name service, hosts, locale aliases, the machine id), the
+  SELinux policy store (`semanage` and `setsebool -P` write it), the
+  package managers' sources, preferences, keys, trust store and settings
+  (`/etc/apt/sources.list*`, `preferences.d`, `trusted.gpg.d`, `keyrings`,
+  `/etc/yum.repos.d`, `/etc/dnf/vars`, `protected.d`, `/etc/pki/ca-trust`,
+  `/etc/pki/rpm-gpg`), which choose what a later operation of the same
+  window fetches under the package manager's own signature checks, and
+  what the boot image only copies (`/etc/crypttab` and its key scripts,
+  `/etc/fstab`, udev's rules: the image in `/boot` is not frozen), and
+  the copy of each scriptlet `rpm` writes to a temporary file of
+  `/var/tmp` just before its shell reads it (a member's temporary file in
+  a directory every process writes: dpkg's maintainer scripts, extracted
+  to `/var/lib/dpkg/tmp.ci`, are frozen); what
+  was in the boot chain's frozen
   directories before the window (a file root put there, as a custom grub
   entry or a cloud image's drop-in, or an executable in a hook
   directory) is frozen as it was, never compared

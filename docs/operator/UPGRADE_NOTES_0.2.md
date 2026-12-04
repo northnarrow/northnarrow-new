@@ -1044,7 +1044,16 @@ Since the fix round of lot 2.8g (the review of #688):
   `/etc/ucf.conf`, `/etc/needrestart` (needrestart's configuration,
   evaluated after every apt operation), EL's `/etc/selinux/config` and
   `/etc/selinux/semanage.conf` (`/etc/selinux` itself against a rename
-  only) and `/run/kernel`. A configuration-management run (Ansible,
+  only), `/run/kernel`, and what the lab's inventory of a real boot-chain
+  upgrade found members read as code or naming code: `/etc/debconf.conf`,
+  `/etc/kernel-img.conf`, OpenSSL's configuration (`/etc/ssl/openssl.cnf`,
+  EL's `/etc/pki/tls/openssl.cnf`, `/etc/crypto-policies` and
+  `/usr/share/crypto-policies`), `/etc/default/mdadm`, `intel-microcode`
+  and `amd64-microcode`, dpkg's `/var/lib/dpkg/tmp.ci` (a package's
+  maintainer scripts before they are installed), EL's
+  `/etc/sysconfig/kernel` and `kdump` and
+  `/etc/selinux/.config_backup`. `update-crypto-policies` is refused while
+  someone's window is open. A configuration-management run (Ansible,
   Puppet, Salt, a cloud-init module) that edits any frozen file during
   someone's window is refused, signed; run it outside windows, or inside
   one of its own.

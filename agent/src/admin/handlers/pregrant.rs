@@ -112,6 +112,20 @@ pub(in crate::admin) const LINKS_CHECKED: &[&str] = &[
     // (the adversarial pass of the fix round, F4, F2)
     "etc/selinux/semanage.conf",
     "run/kernel",
+    // (the fix round's inventory of a real boot-chain upgrade, lab case
+    // C131: what members read as code or naming code)
+    "etc/debconf.conf",
+    "etc/kernel-img.conf",
+    "etc/ssl/openssl.cnf",
+    "etc/pki/tls/openssl.cnf",
+    "etc/crypto-policies",
+    "usr/share/crypto-policies",
+    "etc/sysconfig/kernel",
+    "etc/sysconfig/kdump",
+    "etc/selinux/.config_backup",
+    "etc/default/mdadm",
+    "etc/default/intel-microcode",
+    "etc/default/amd64-microcode",
     // frozen since lot 2.8e, their links were not judged: what
     // `mkinitramfs` and the maintainer scripts source and run
     "usr/share/initramfs-tools",
