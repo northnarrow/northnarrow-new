@@ -627,7 +627,7 @@ pub fn in_flight_not_carried(
 /// in the handover record (`mapping_intents`), and named by the next
 /// grant's refusal when anything was counted.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct IntentsCheck {
+pub struct MappingIntentsCheck {
     /// The earlier set checked: "none", "handover", "root".
     pub earlier: &'static str,
     /// It followed its mapping calls to their second check.
@@ -646,7 +646,7 @@ pub struct IntentsCheck {
     pub waited_ms: u64,
 }
 
-impl IntentsCheck {
+impl MappingIntentsCheck {
     /// The mappings counted.
     pub fn counted(&self) -> u64 {
         self.in_flight
@@ -691,8 +691,8 @@ impl IntentsCheck {
     }
 }
 
-/// This start's [`IntentsCheck`], for the handover record.
-static INTENTS_CHECK: OnceLock<IntentsCheck> = OnceLock::new();
+/// This start's [`MappingIntentsCheck`], for the handover record.
+static INTENTS_CHECK: OnceLock<MappingIntentsCheck> = OnceLock::new();
 
 /// The fourth re-check of #685 (NEW-A): the handover record's
 /// `mapping_intents` field — what this start counted of the predecessor's
@@ -700,7 +700,7 @@ static INTENTS_CHECK: OnceLock<IntentsCheck> = OnceLock::new();
 pub fn intents_check_fields() -> serde_json::Value {
     INTENTS_CHECK
         .get()
-        .map_or(serde_json::Value::Null, IntentsCheck::fields)
+        .map_or(serde_json::Value::Null, MappingIntentsCheck::fields)
 }
 
 fn pinned_live(dir: &Path) -> Result<aya::maps::HashMap<MapData, u64, u8>, String> {
@@ -775,13 +775,13 @@ fn count_intents_not_carried(
     pin_root: Option<&Path>,
     before: Option<IntentsBefore>,
     devices: Option<&[u64]>,
-) -> Result<IntentsCheck, String> {
+) -> Result<MappingIntentsCheck, String> {
     use antitamper_bpf::per_cpu;
     use common::window_tree::MMAP_LOST_HANDOVER;
     let before = before.ok_or("the pin root not read before the object's load")?;
-    let mut check = IntentsCheck {
+    let mut check = MappingIntentsCheck {
         earlier: "none",
-        ..IntentsCheck::default()
+        ..MappingIntentsCheck::default()
     };
     let Some(root) = pin_root.filter(|_| before.pinned) else {
         return Ok(check);
@@ -1275,9 +1275,9 @@ mod tests {
         use common::window_tree::{
             LOST_BY_CARRIED, LOST_BY_DEVICES, LOST_BY_IN_FLIGHT, LOST_BY_UNREAD,
         };
-        let none = IntentsCheck::default();
+        let none = MappingIntentsCheck::default();
         assert_eq!((none.counted(), none.causes()), (0, 0));
-        let c = IntentsCheck {
+        let c = MappingIntentsCheck {
             earlier: "handover",
             followed: true,
             in_flight: 2,
@@ -1295,15 +1295,15 @@ mod tests {
         assert_eq!(f["counted"], 7);
         assert_eq!(f["in_flight"], 2);
         assert_eq!(f["earlier"], "handover");
-        let idle = IntentsCheck {
+        let idle = MappingIntentsCheck {
             earlier: "handover",
             followed: true,
-            ..IntentsCheck::default()
+            ..MappingIntentsCheck::default()
         };
         assert_eq!((idle.counted(), idle.causes()), (0, 0), "an idle upgrade");
-        let old = IntentsCheck {
+        let old = MappingIntentsCheck {
             earlier: "handover",
-            ..IntentsCheck::default()
+            ..MappingIntentsCheck::default()
         };
         assert_eq!(old.counted(), 0, "a predecessor that followed none");
     }

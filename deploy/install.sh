@@ -1398,6 +1398,8 @@ txn_restore() {
     while IFS= read -r p; do
         [[ -n "$p" ]] || continue
         rm -f "$p.nn-new"
+        # the new role binaries moved aside by the take-down (txn_new_roles_aside)
+        rm -f -- "$p.nn-down"
         # lot 2.4b: a role binary back by its own inode (`.nn-prev`), the
         # one the old set knows
         if (( ${HANDOVER:-0} || ${PKG_HANDOVER:-0} )) && handover_restore_role "$p"; then continue; fi
@@ -1509,6 +1511,26 @@ txn_lost_count_refusal() {   # <exit status> <the refusal's text> <try>
     logger -p auth.notice -t northnarrow-install -- "upgrade rollback: the new agent's window refused for its lost-mapping count, asked once more" 2>/dev/null || true
     return 0
 }
+# The fourth re-check of #685 (its lab, alma9): the watchdog's unit
+# restarts it forever (Restart=always) — every RestartSec=2s where systemd
+# is older than 254 and ignores RestartSteps= — and each of its starts pulls
+# the agent's (Wants=). A new watchdog that does not start kept restarting
+# through the rollback: once the take-down had dropped the new set's pins,
+# the agent it pulled started again, attached anew and kept the files
+# (ROLLBACK INCOMPLETE). Inside the window, before the pins go, the new role
+# binaries are moved aside (<path>.nn-down): a start before the files are
+# back finds no binary and attaches nothing; txn_restore puts the previous
+# ones back and removes these. Said when one cannot be moved: the take-down's
+# own check still finds a unit started again.
+txn_new_roles_aside() {
+    local r
+    for r in northnarrow-agent northnarrow-watchdog; do
+        [[ -e "$BIN_DIR/$r" ]] || continue
+        mv -fT -- "$BIN_DIR/$r" "$BIN_DIR/$r.nn-down" \
+            || echo "install.sh: the new $r could not be moved aside ($BIN_DIR/$r.nn-down): a start before the files are back could run it" >&2
+    done
+    return 0
+}
 # The new units down, through the new agent's own window: the files are
 # its protected inodes until its hooks are gone.
 # Lot 2.4a: the window this run had was the replaced agent's. A copy of this
@@ -1531,7 +1553,7 @@ txn_new_window() {
         return 1
     fi
     if nn_admin_knows window-run && ! under_our_scriptlet && ! script_is_packaged; then
-        code="$(declare -p BIN_DIR BPFFS_ROOT; declare -f nn_unit_has_procs rm_pin_root)
+        code="$(declare -p BIN_DIR BPFFS_ROOT; declare -f nn_unit_has_procs rm_pin_root txn_new_roles_aside)
 set -u
 \"\$BIN_DIR/nn-admin\" window-stop || exit 1
 for ((i = 0; i < 20; i++)); do
@@ -1539,6 +1561,7 @@ for ((i = 0; i < 20; i++)); do
     sleep 0.5
 done
 for u in northnarrow-watchdog northnarrow-agent; do systemctl reset-failed \"\$u.service\" 2>/dev/null || true; done
+txn_new_roles_aside
 rm_pin_root
 [[ ! -d \"\$BPFFS_ROOT\" ]]"
         echo "install.sh: taking the new units down inside nn-admin window-run (the new agent's window)"
@@ -1591,6 +1614,8 @@ txn_take_down_new() {
                 fi
             done ;;
     esac
+    # (the window-run path moved them inside its command)
+    txn_new_roles_aside
     purge_pin_root || return 1
     wait_own_programs_unloaded "$ids" || return 1
     ! nn_unit_has_procs northnarrow-agent && ! nn_unit_has_procs northnarrow-watchdog

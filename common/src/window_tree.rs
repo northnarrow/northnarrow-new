@@ -3126,7 +3126,10 @@ mod tests {
             !intent_device_judged(true, 41, false),
             "a FUSE or tmpfs device: never a slot"
         );
-        assert!(intent_device_judged(false, 41, false), "not written: every file");
+        assert!(
+            intent_device_judged(false, 41, false),
+            "not written: every file"
+        );
         assert!(intent_device_judged(true, 0, false), "unread: closed");
         assert_eq!(CODE_DEVS_WRITTEN, 0, "no super block's device");
     }
@@ -3204,7 +3207,10 @@ mod tests {
         for (counted, answered) in [(0, 0), (1, 1), (7, 5), (0, u64::MAX), (u64::MAX, 3)] {
             for n in [1u64, 2, 40] {
                 let lowered = mmap_lost_lowered(answered, n);
-                assert!(mmap_lost_refuses(counted, lowered), "{counted}/{answered}/{n}");
+                assert!(
+                    mmap_lost_refuses(counted, lowered),
+                    "{counted}/{answered}/{n}"
+                );
                 assert_eq!(
                     counted.wrapping_sub(lowered),
                     counted.wrapping_sub(answered).wrapping_add(n),

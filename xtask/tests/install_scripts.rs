@@ -2344,9 +2344,14 @@ case "$cmd" in
         if [ -n "$exe" ] && "$exe" __nn_test_boot "$pid"; then
             echo active > "$T/state.$u"; echo "$pid" > "$T/cg/$u/cgroup.procs"; echo "$pid" > "$T/mainpid.$u"
             echo "started $u $("$exe" --version)" >> "$T/calls"
+            if [ "$u" = northnarrow-watchdog ]; then /bin/rm -f "$T/watchdog-looping"; fi
         else
             echo failed > "$T/state.$u"; : > "$T/cg/$u/cgroup.procs"; echo 0 > "$T/mainpid.$u"
             echo "start failed $u" >> "$T/calls"
+            # the fourth re-check of #685 (its lab): when the case asks, a
+            # watchdog whose start failed restarts forever (Restart=always),
+            # each start pulling the agent's (Wants=: see bpftool)
+            if [ "$u" = northnarrow-watchdog ] && [ -e "$T/restart-loop" ]; then : > "$T/watchdog-looping"; fi
             exit 1
         fi ;;
     kill)
@@ -2388,6 +2393,8 @@ exit 0"#,
         write_exec(
             &stub.join("bpftool"),
             r#"if [ "$2" = show ] && [ "${3:-}" = id ]; then
+    # the watchdog's restart loop pulls the agent's start (its binary, if any)
+    if [ -e "$NN_TEST_DIR/watchdog-looping" ]; then systemctl start northnarrow-agent.service >/dev/null 2>&1; fi
     if [ -e "$NN_TEST_DIR/progs-stuck" ]; then echo "$4: lsm  name x"; exit 0; fi
     echo "Error: get by id ($4): No such file or directory" >&2; exit 255
 fi
@@ -8202,7 +8209,8 @@ fn the_rollback_s_window_is_asked_once_more_only_for_the_lost_mapping_count() {
         .join("\n");
     let mark_line = format!("NN_LOST_COUNT_MARK='{mark}'");
     let lost = format!("{mark} 1 shared writable mapping(s) of a file opened for writing");
-    let other = "the census of the frozen code: a shared writable mapping of /usr/lib/x.so".to_string();
+    let other =
+        "the census of the frozen code: a shared writable mapping of /usr/lib/x.so".to_string();
     for (path, refusals, why, code, asks, ok) in [
         ("window-run", 1, lost.clone(), 9, 2, true),
         ("window-run", 2, lost.clone(), 9, 2, false),
@@ -8226,7 +8234,10 @@ fn the_rollback_s_window_is_asked_once_more_only_for_the_lost_mapping_count() {
              echo \"$1: the agent refused the window (ActionFailed), nothing armed: $(cat {d}/why)\" >&2; exit {code}; fi",
             d = dir.display()
         );
-        write_exec(&bin.join("nn-admin"), &format!("{refuse}\necho \"window-run ran\"; exit 0"));
+        write_exec(
+            &bin.join("nn-admin"),
+            &format!("{refuse}\necho \"window-run ran\"; exit 0"),
+        );
         let stubs = format!(
             "nn_admin_knows() {{ [[ $1 == window-run && {wr} == 1 ]]; }}\n\
              under_our_scriptlet() {{ return 1; }}\n\
@@ -8285,7 +8296,10 @@ fn the_tree_window_block_keeps_the_agent_s_refusal_for_its_caller() {
     for script in ["deploy/install.sh", "deploy/uninstall.sh"] {
         let f = shell_fn(script, "open_trusted_installer_window");
         for (code, ok) in [(9, false), (0, true)] {
-            let dir = case_dir(&format!("tree-window-refusal-{}-{code}", script.replace('/', "-")));
+            let dir = case_dir(&format!(
+                "tree-window-refusal-{}-{code}",
+                script.replace('/', "-")
+            ));
             let bin = dir.join("bin");
             fs::create_dir_all(&bin).unwrap();
             fs::write(dir.join("key"), "k").unwrap();
@@ -8313,10 +8327,19 @@ fn the_tree_window_block_keeps_the_agent_s_refusal_for_its_caller() {
                 .expect("bash runs");
             let stdout = String::from_utf8_lossy(&out.stdout).to_string();
             if ok {
-                assert!(stdout.contains("rc=0 kept_rc=0 kept=[]"), "{script}: {stdout}");
+                assert!(
+                    stdout.contains("rc=0 kept_rc=0 kept=[]"),
+                    "{script}: {stdout}"
+                );
             } else {
-                assert!(stdout.contains("rc=1 kept_rc=9 kept=["), "{script}: {stdout}");
-                assert!(stdout.contains(&mark), "{script}: the refusal's words kept: {stdout}");
+                assert!(
+                    stdout.contains("rc=1 kept_rc=9 kept=["),
+                    "{script}: {stdout}"
+                );
+                assert!(
+                    stdout.contains(&mark),
+                    "{script}: the refusal's words kept: {stdout}"
+                );
             }
         }
     }
@@ -8335,7 +8358,12 @@ fn a_rollback_asks_once_more_after_a_refusal_for_the_lost_mapping_count() {
     for (case, refusals, why, completes) in [
         ("once", 1, lost.clone(), true),
         ("twice", 2, lost.clone(), false),
-        ("other", 1, "the census of the frozen code: refused".to_string(), false),
+        (
+            "other",
+            1,
+            "the census of the frozen code: refused".to_string(),
+            false,
+        ),
     ] {
         let lab = tree_lab(
             &format!("tree-rollback-lost-{case}"),
@@ -8376,6 +8404,103 @@ fn a_rollback_asks_once_more_after_a_refusal_for_the_lost_mapping_count() {
             );
         }
     }
+}
+
+/// The fourth re-check of #685 (its lab, alma9, systemd 252): a new
+/// watchdog that does not start restarts forever (Restart=always, every
+/// 2 s where systemd ignores RestartSteps=), each start pulling the agent's
+/// (Wants=). The rollback's take-down moves the new role binaries aside
+/// inside the window, before the pins go: the agent the loop pulls once
+/// they are gone finds no binary and attaches nothing — the rollback
+/// completes, the previous binaries back, nothing moved aside left.
+#[test]
+fn a_watchdog_restarting_forever_does_not_bring_the_new_agent_back_in_a_rollback() {
+    let lab = tree_lab(
+        "tree-rollback-restart-loop",
+        true,
+        Build {
+            watchdog_fail: "start",
+            ..NEW
+        },
+    );
+    fs::write(lab.root.join("restart-loop"), "").unwrap();
+    let r = lab.upgrade();
+    assert_eq!(r.status, 3, "{r:#?}");
+    assert!(r.stderr.contains("UPGRADE FAILED"), "{r:#?}");
+    assert!(!r.stderr.contains("ROLLBACK INCOMPLETE"), "{r:#?}");
+    let calls = fs::read_to_string(lab.root.join("calls")).unwrap();
+    let pulled = calls
+        .find("start failed northnarrow-agent")
+        .unwrap_or_else(|| panic!("the loop pulled the agent: {calls}"));
+    let window_run = calls.find("nn-admin window-run").unwrap();
+    assert!(window_run < pulled, "{calls}");
+    assert_eq!(lab.state("northnarrow-agent"), "active");
+    assert_eq!(lab.state("northnarrow-watchdog"), "active");
+    for b in ["northnarrow-agent", "northnarrow-watchdog"] {
+        assert_eq!(
+            fs::read(lab.root.join("bin").join(b)).unwrap(),
+            fs::read(lab.case.join("old/target/release").join(b)).unwrap(),
+            "{b}"
+        );
+        assert!(
+            !lab.root.join("bin").join(format!("{b}.nn-down")).exists(),
+            "{b}: left aside"
+        );
+    }
+    assert!(lab.txn_entries().is_empty(), "{r:#?}");
+}
+
+/// The same on the take-down's other paths (a package's scriptlet: the
+/// window of this script's tree): the new role binaries go aside between
+/// the units' stop and the pins' removal, and the agent the loop pulls
+/// after it finds none.
+#[test]
+fn the_take_down_moves_the_new_role_binaries_aside_before_the_pins_go() {
+    let dir = case_dir("take-down-aside");
+    fs::create_dir_all(dir.join("bin")).unwrap();
+    fs::create_dir_all(dir.join("pins")).unwrap();
+    for b in ["northnarrow-agent", "northnarrow-watchdog", "nn-admin"] {
+        fs::write(dir.join("bin").join(b), b).unwrap();
+    }
+    for u in ["northnarrow-agent", "northnarrow-watchdog"] {
+        fs::write(dir.join(format!("up.{u}")), "").unwrap();
+    }
+    let script = format!(
+        "set -uo pipefail\nT=$1\nBIN_DIR=$T/bin\nBPFFS_ROOT=$T/pins\nWINDOW_PATH=\n\
+         c() {{ echo \"$*\" >> \"$T/calls\"; }}\n\
+         systemctl() {{ [ \"$1\" = is-active ] && [ -e \"$T/up.northnarrow-agent\" ]; }}\n\
+         read_own_prog_ids() {{ echo 17; }}\n\
+         txn_new_window() {{ c window; WINDOW_PATH=tree; }}\n\
+         nn_unit_has_procs() {{ [ -e \"$T/up.$1\" ]; }}\n\
+         stop_nn_units() {{ c stop; rm -f \"$T\"/up.*; }}\n\
+         purge_pin_root() {{ c purge $(cd \"$BIN_DIR\" && echo *); rm -rf -- \"$BPFFS_ROOT\"; }}\n\
+         wait_own_programs_unloaded() {{ c wait; [ -e \"$BIN_DIR/northnarrow-agent\" ] && : > \"$T/up.northnarrow-agent\"; return 0; }}\n\
+         {}\n{}\ntxn_take_down_new; echo rc=$?\n",
+        shell_fn("deploy/install.sh", "txn_new_roles_aside"),
+        shell_fn("deploy/install.sh", "txn_take_down_new"),
+    );
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .arg("bash")
+        .arg(&dir)
+        .output()
+        .unwrap();
+    let out =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(out.contains("rc=0"), "{out}");
+    let calls = fs::read_to_string(dir.join("calls")).unwrap();
+    assert_eq!(
+        calls.lines().collect::<Vec<_>>(),
+        [
+            "window",
+            "stop",
+            "purge nn-admin northnarrow-agent.nn-down northnarrow-watchdog.nn-down",
+            "wait"
+        ],
+        "{out}"
+    );
+    assert!(!dir.join("up.northnarrow-agent").exists(), "{out}");
 }
 
 /// Named (row 1, the fallback, the whole run): an upgrade from a release

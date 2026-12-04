@@ -1085,7 +1085,10 @@ impl TrustedInstallerOverride {
         let devices = match reader.code_devices(&plan) {
             Ok(d) => d,
             Err(e) => {
-                return Err(withdrawn(maps, format!("the devices of the frozen code: {e}")));
+                return Err(withdrawn(
+                    maps,
+                    format!("the devices of the frozen code: {e}"),
+                ));
             }
         };
         match maps.add_code_devices(&devices) {
@@ -1094,7 +1097,9 @@ impl TrustedInstallerOverride {
                 if let Err(e) = maps.count_agent_lost(1, common::window_tree::LOST_BY_DEVICES) {
                     return Err(withdrawn(
                         maps,
-                        format!("a device added to the devices of the frozen code, not counted: {e}"),
+                        format!(
+                            "a device added to the devices of the frozen code, not counted: {e}"
+                        ),
                     ));
                 }
             }
@@ -3298,7 +3303,10 @@ fn mmap_lost_causes(lost: &MmapLost) -> String {
     let agent = lost.agent.wrapping_sub(lost.agent_answered).min(total);
     let programs = total - agent;
     let capped = lost.capped.wrapping_sub(lost.capped_answered).min(programs);
-    let errs = lost.errs.wrapping_sub(lost.errs_answered).min(programs - capped);
+    let errs = lost
+        .errs
+        .wrapping_sub(lost.errs_answered)
+        .min(programs - capped);
     let unmade = programs - capped - errs;
     let mut causes = Vec::new();
     if capped > 0 {
@@ -3929,7 +3937,8 @@ impl TreeMaps for PinnedTreeMaps<'_> {
             added += 1;
         }
         if !written {
-            h.insert(&CODE_DEVS_WRITTEN, &1, 0).map_err(|e| e.to_string())?;
+            h.insert(&CODE_DEVS_WRITTEN, &1, 0)
+                .map_err(|e| e.to_string())?;
             return Ok(0);
         }
         Ok(added)
@@ -5116,7 +5125,10 @@ mod tests {
         assert!(pending < answered && answered < zeroed, "{:?}", maps.ops);
         assert_eq!(maps.ops.last().map(String::as_str), Some("clear members"));
         assert_eq!(maps.lost, (5, 5));
-        assert!(e.contains("2 whose record the kernel did not make (no memory"), "{e}");
+        assert!(
+            e.contains("2 whose record the kernel did not make (no memory"),
+            "{e}"
+        );
         assert!(
             !e.contains("past the cap") && !e.contains("counted by the agent"),
             "{e}"
@@ -5154,7 +5166,10 @@ mod tests {
             "{e}"
         );
         assert!(e.contains("3 whose record the kernel did not make"), "{e}");
-        assert!(!e.contains("counted by the agent") && !e.contains("errno"), "{e}");
+        assert!(
+            !e.contains("counted by the agent") && !e.contains("errno"),
+            "{e}"
+        );
         assert!(arm(&ov, &mut maps, &host(), &[]).is_ok(), "refused once");
         ov.close_tree_with(&mut maps, "test");
         // more lost since: one more past the cap, two refused with another
@@ -5181,14 +5196,28 @@ mod tests {
         let e = arm(&ov, &mut maps, &host(), &[]).unwrap_err();
         assert!(e.contains("2 shared writable mapping(s)"), "{e}");
         assert!(
-            e.contains("2 counted by the agent: a mapping call between its two checks across a \
-                        change of the agent's programs"),
+            e.contains(
+                "2 counted by the agent: a mapping call between its two checks across a \
+                        change of the agent's programs"
+            ),
             "{e}"
         );
-        assert!(e.contains("the predecessor's own count, not answered"), "{e}");
+        assert!(
+            e.contains("the predecessor's own count, not answered"),
+            "{e}"
+        );
         assert!(!e.contains("past the cap") && !e.contains("errno"), "{e}");
         assert_eq!(maps.lost_rest.agent_causes, 0, "the causes answered");
         assert_eq!(maps.lost_rest.agent_answered, 2);
+        assert!(arm(&ov, &mut maps, &host(), &[]).is_ok(), "refused once");
+        ov.close_tree_with(&mut maps, "test");
+        // one more lost by the programs with no cause of its own counted:
+        // the record not made — not the errnos answered two refusals ago
+        maps.lost.0 += 1;
+        let e = arm(&ov, &mut maps, &host(), &[]).unwrap_err();
+        assert!(e.contains("1 shared writable mapping(s)"), "{e}");
+        assert!(e.contains("1 whose record the kernel did not make"), "{e}");
+        assert!(!e.contains("errno") && !e.contains("past the cap"), "{e}");
         assert!(arm(&ov, &mut maps, &host(), &[]).is_ok(), "refused once");
     }
 
@@ -5267,16 +5296,31 @@ mod tests {
             ..FakeMaps::default()
         };
         let e = ov
-            .arm_tree_with(Some(&mut maps), &reader, &[], NOW, 120, (501, 9_000), &line())
+            .arm_tree_with(
+                Some(&mut maps),
+                &reader,
+                &[],
+                NOW,
+                120,
+                (501, 9_000),
+                &line(),
+            )
             .unwrap_err();
-        assert!(e.starts_with(common::window_tree::MMAP_LOST_REFUSAL_MARK), "{e}");
+        assert!(
+            e.starts_with(common::window_tree::MMAP_LOST_REFUSAL_MARK),
+            "{e}"
+        );
         assert!(e.contains("1 shared writable mapping(s)"), "{e}");
         assert!(
             e.contains("1 counted by the agent: a device added to the devices of the frozen code"),
             "{e}"
         );
         assert_eq!(maps.code_devs, (vec![7, 9], true));
-        let added = maps.ops.iter().position(|o| o == "code devices +1").unwrap();
+        let added = maps
+            .ops
+            .iter()
+            .position(|o| o == "code devices +1")
+            .unwrap();
         let counted = maps
             .ops
             .iter()
@@ -5290,18 +5334,38 @@ mod tests {
         assert!(added < counted && counted < pending, "{:?}", maps.ops);
         // asked again: nothing added, nothing lost — the window opens
         assert!(
-            ov.arm_tree_with(Some(&mut maps), &reader, &[], NOW, 120, (501, 9_000), &line())
-                .is_ok()
+            ov.arm_tree_with(
+                Some(&mut maps),
+                &reader,
+                &[],
+                NOW,
+                120,
+                (501, 9_000),
+                &line()
+            )
+            .is_ok()
         );
         ov.close_tree_with(&mut maps, "test");
         // a set never written: every file recorded until now, nothing lost
         let mut maps = FakeMaps::default();
         assert!(
-            ov.arm_tree_with(Some(&mut maps), &reader, &[], NOW, 120, (501, 9_000), &line())
-                .is_ok()
+            ov.arm_tree_with(
+                Some(&mut maps),
+                &reader,
+                &[],
+                NOW,
+                120,
+                (501, 9_000),
+                &line()
+            )
+            .is_ok()
         );
         assert_eq!(maps.code_devs, (vec![7, 9], true));
-        assert!(!maps.ops.iter().any(|o| o.starts_with("agent lost")), "{:?}", maps.ops);
+        assert!(
+            !maps.ops.iter().any(|o| o.starts_with("agent lost")),
+            "{:?}",
+            maps.ops
+        );
         ov.close_tree_with(&mut maps, "test");
         // unread, or not written: refused, named
         let unread = Devices {
@@ -5309,17 +5373,39 @@ mod tests {
             devs: Err("PID 1's mount table: EACCES".to_string()),
         };
         let e = ov
-            .arm_tree_with(Some(&mut maps), &unread, &[], NOW, 120, (501, 9_000), &line())
+            .arm_tree_with(
+                Some(&mut maps),
+                &unread,
+                &[],
+                NOW,
+                120,
+                (501, 9_000),
+                &line(),
+            )
             .unwrap_err();
-        assert!(e.contains("the devices of the frozen code: PID 1's mount table"), "{e}");
+        assert!(
+            e.contains("the devices of the frozen code: PID 1's mount table"),
+            "{e}"
+        );
         let mut maps = FakeMaps {
             code_devs_refused: true,
             ..FakeMaps::default()
         };
         let e = ov
-            .arm_tree_with(Some(&mut maps), &reader, &[], NOW, 120, (501, 9_000), &line())
+            .arm_tree_with(
+                Some(&mut maps),
+                &reader,
+                &[],
+                NOW,
+                120,
+                (501, 9_000),
+                &line(),
+            )
             .unwrap_err();
-        assert!(e.contains("the devices of the frozen code not written"), "{e}");
+        assert!(
+            e.contains("the devices of the frozen code not written"),
+            "{e}"
+        );
         assert!(!ov.tree_window_open());
     }
 
