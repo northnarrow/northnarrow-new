@@ -306,7 +306,8 @@ static int serve(const char *mnt, long secs)
 static int target = -1, memfd = -1;
 static char *page; /* the FUSE page the reader faults */
 static atomic_long ready, entered, returned, mapped, failed;
-static atomic_int go_read;
+static atomic_int go_read, read_done;
+static atomic_long read_rc, read_errno;
 static pthread_barrier_t gate;
 static char line[256];
 
@@ -334,7 +335,9 @@ static void *reader(void *a)
     while (!atomic_load(&go_read))
         nap(10);
     ssize_t r = pread(memfd, &b, 1, (off_t)(uintptr_t)page);
-    (void)r;
+    atomic_store(&read_rc, (long)r);
+    atomic_store(&read_errno, r < 0 ? (long)errno : 0);
+    atomic_store(&read_done, 1);
     for (;;)
         pause();
     return NULL;
@@ -403,6 +406,13 @@ static int hold(const char *file, long want, long secs)
         return 1;
     }
     nap(200);
+    /* the reader's read must still wait in its fault: else nothing holds the lock */
+    if (atomic_load(&read_done)) {
+        snprintf(line, sizeof line, "setup: the reader's fault did not wait (pread %ld, errno %ld)\n",
+                 atomic_load(&read_rc), atomic_load(&read_errno));
+        put("held", line);
+        return 1;
+    }
     pthread_barrier_wait(&gate);
     /* held until the release (the file system's), then every call returns */
     double t0 = now();
