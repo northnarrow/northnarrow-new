@@ -924,6 +924,7 @@ pub(crate) fn process_event(
             class,
             operation,
             detail,
+            target_dev,
             seq,
             cpu,
             ..
@@ -937,6 +938,7 @@ pub(crate) fn process_event(
                 class = %class,
                 op = operation.map_or("-", |o| o.as_str()),
                 detail,
+                dev = target_dev,
                 seq,
                 cpu,
                 "TRUSTED-INSTALLER WINDOW RECORD"
