@@ -96,6 +96,8 @@ Refreshed as work lands. Stages are in the [roadmap after the alpha](ROADMAP.md#
   - done: the watchdog and systemd round ([#669](https://github.com/northnarrow/northnarrow-new/pull/669)), integrity signals ([#668](https://github.com/northnarrow/northnarrow-new/pull/668)), and the judgment of loader preloads, systemd drop-ins and units ([#666](https://github.com/northnarrow/northnarrow-new/pull/666));
   - done: an anonymous feedback report that the operator reads in full and sends by hand, never by itself ([#672](https://github.com/northnarrow/northnarrow-new/pull/672));
   - done along the way: the flaky tests and lab hangs root-caused, and every wait in the privileged tests bounded ([#676](https://github.com/northnarrow/northnarrow-new/pull/676));
+  - done: changing the attributes of NorthNarrow's files (`file_setattr(2)`, kernels 6.17 and 7.0) is refused and signed; a cgroup's handle is no longer refused by mistake during an installer window; the self-test now really notices a detached `file_ioctl` hook ([#684](https://github.com/northnarrow/northnarrow-new/pull/684));
+  - done: during an installer window, system code is frozen for outsiders by what the file is, not by the name it is opened under, and the mounts that carry the code are held too; upgrades and rollbacks are not refused by it ([#685](https://github.com/northnarrow/northnarrow-new/pull/685));
   - in progress: the handover's leftovers (an interrupted upgrade, the restart order of the BPF guard) and the agent's robustness after a power loss, both in review; then the stage's lab round.
 <!-- working-on:end -->
 
