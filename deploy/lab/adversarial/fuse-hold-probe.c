@@ -28,7 +28,8 @@
  *       then waits <seconds> and exits. It writes nothing on its standard
  *       output (journald would read its command line, behind the same lock)
  *       and allocates nothing once the lock is held (a fault in new memory
- *       would wait behind the queued calls on kernels before 6.4).
+ *       would wait behind the queued calls on kernels before 6.4; the
+ *       vDSO's time page too, on 6.8: read once before the calls go).
  *
  * build: cc -O2 -pthread -o nn-fuse-hold-probe fuse-hold-probe.c
  */
@@ -413,9 +414,15 @@ static int hold(const char *file, long want, long secs)
         put("held", line);
         return 1;
     }
+    /* the loop below faults nothing in once the calls are queued: its
+     * first clock_gettime() would fault in the vDSO's time page, and that
+     * fault waits behind the queued calls (the rev5 lab: the holder stuck
+     * in lock_mm_and_find_vma on 6.8, its status unwritten until the file
+     * system's own timer answered the READ and every call returned) */
+    double t0 = now();
     pthread_barrier_wait(&gate);
     /* held until the release (the file system's), then every call returns */
-    double t0 = now();
+    t0 = now();
     while (now() - t0 < 600) {
         status("held", made);
         if (atomic_load(&returned) == made)
