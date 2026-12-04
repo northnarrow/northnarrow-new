@@ -16647,3 +16647,301 @@ no level changed.
     `NN-L-BPF-002` at the start after the check's restart gap. Each
     round ended with the agent uninstalled under a tty, nothing left, the
     guest powered off.
+
+- **Lot 2.8e — the D5 alias model (stage S2, lane K; no level change).**
+  While a window per process tree was open, a root process outside the
+  tree reached the frozen system code by routes the freeze's path walk
+  did not see (lot 2.8d's known gaps): a file handle or an `O_PATH`
+  descriptor reopened for writing or given a new name, a hard link made
+  before the window outside the frozen directories, a writable shared
+  mapping (made in the window of a descriptor opened before it, or taken
+  before it), a mount laid over a frozen file or a hook directory before
+  the window, a mount stacked on one. The freeze now marks each file
+  system that holds the code (`FROZEN_DEVICE`, per generation) and judges
+  a root-owned regular file there by its inode where its path cannot tell
+  (`nn_tree_inode_rule`: disconnected, its writes, attributes, extended
+  attributes, shared writable mappings and new names; several names, its
+  content and attributes); an outsider's shared writable mapping is
+  judged as a write; an outsider's unmount or move of a mount whose root
+  is frozen, and a mount on a cover's stack, are refused; `/`, `/etc`,
+  `/var` and `/run` are frozen themselves. At the grant, the freeze in
+  force, the agent refuses the window when a mount covers a frozen or
+  checked directory, an overlay writes to one, a process holds a writable
+  shared mapping of the code (one ascending pass over `/proc`, a 20 s
+  deadline, a pid wrap refused, a process it cannot place named), or the
+  frozen objects changed since the plan; the alternatives' links and
+  databases, `/usr/share/debconf` and `/usr/share/initramfs-tools` are
+  frozen. Twenty-five mutants of the new code, each caught by a named
+  test; a ratchet holds the eBPF's order.
+  - Lab, as measured (2026-12-03, our own guests; the suite of #683 with
+    this lot's changes; each refusal signed once, `NN-L-AT-001` +
+    `NN-L-AT-002`, by the case's own pid):
+
+    | case (outsider, window open unless said) | `main` (lot 2.8d's round: 22.04, 24.04, 26.04) | Ubuntu 22.04 (5.15) | Ubuntu 24.04 (6.8) | Ubuntu 26.04 (7.0) |
+    |---|---|---|---|---|
+    | C120b `O_PATH` by handle, reopened for writing | known gap: written, nothing signed | refused, `deny=write` | refused | refused |
+    | C120c that descriptor given a name (`linkat AT_EMPTY_PATH`) | known gap: linked | refused, `deny=link` | refused | refused |
+    | C122a, C122b write through a hard link made before the window | known gap: written | refused, `deny=write` | refused | refused |
+    | C122f truncate through that link (new) | — | refused, `deny=setattr` | refused | refused |
+    | C122e unlink of that link (control, new) | — | allowed, nothing signed | the same | the same |
+    | C123b `MAP_SHARED` writable of a pre-window descriptor | known gap: stored | refused, `deny=shared_map` | refused | refused |
+    | C123c a mapping taken before the window | known gap: the window opened, stored | window refused, named | the same | the same |
+    | C123d a memfd mapped shared and written (control, new) | — | allowed, nothing signed | the same | the same |
+    | C121a an overlay whose upper layer is frozen, made before | write refused | window refused, named | the same | the same |
+    | C124b a bind covering a frozen file, made before | known gap: bound over | window refused, named | the same | the same |
+    | C126a a clean copy bound over a planted hook directory | known gap: window opened | window refused, the cover named | the same | the same |
+    | C126b–d inside a window over that cover | C126b, C126c known gaps (unmounted, created); C126d refused | N/A (no window opens) | N/A | N/A |
+    | C126e a copy of `/etc/apt` bound over it, unmounted (new) | — | refused, `deny=mount` | refused | refused |
+    | C126f a bind of `/`, unmounted (new) | — | refused, `deny=mount` | refused | refused |
+    | C120a, C120d, C121b, C122c, C122d, C123a, C124a, C126 | OK | OK | OK | OK |
+    | C125 (lot 2.8f's) | known gap | known gap | known gap | known gap |
+    | verifier (`nn-lab.sh verifier-check`) | | 149 programs: 142 loaded, 7 not counted, 0 failing | 149: 146, 3, 0 | 149: 144, 5, 0 |
+
+    On AlmaLinux 9 (5.14, xfs, SELinux enforcing): the C114 group 11 of
+    11 OK (no regression of lot 2.8c); the D5 cases as above, the apt ones
+    N/A (its overlay file system is a module the agent refuses to load
+    outside a window: the suite now loads it in a window of its own
+    first); the verifier, 149 programs, 147 loaded, 2 not counted, 0
+    failing. After the last change of the grant's reads, the D5 and C126
+    groups again on Ubuntu 24.04 with the suite as merged: every case as
+    above, C126a refused naming its cover by its mount id. The whole
+    suite once, on Ubuntu 24.04: 225 cases OK, C106c
+    measured, the known gaps C27 (no lockdown on the guest), C57c and C125,
+    N/A where the kernel lacks the feature, and one deviation, C64 (the
+    enumeration from the agent's link ids ends `ENOENT`), as on `main`
+    (lot 2.8b's round on the same guest). Each guest ended with the agent
+    uninstalled under a tty, no unit, pin root or `.local` left, the guest
+    powered off.
+  - The review round of #685 (no level change). Three findings changed
+    the design. The mark on `/` refused, inside every window, the first
+    call of every fresh mount namespace (`MS_SLAVE|MS_REC`: systemd's
+    sandboxed units, containers, `unshare -m`, `ip netns exec`): a change
+    of propagation alone now passes every mark, and `/` holds only the
+    lazy unmount of a copy of it (`FROZEN_HOLD`). The pass over `/proc`
+    is replaced by a census the kernel vouches for: while the grant is
+    pending, two agent threads `stat` every frozen regular file and an
+    `inode_getattr` program reads, for each, the kernel's own count of
+    shared writable mappings (`i_mmap_writable`, its offset from BTF),
+    proved first on the census's own `memfd` mapped twice; an `mmap` that
+    waited for its memory lock is judged again on `mmap_addr`. The
+    multi-name rule judges only the frozen files with other names, found
+    and marked before the grant is pending (`FROZEN_ALIASES`); one that
+    gains a name while the window is armed refuses it. No window opens
+    while the mount guard is not armed. Seventeen mutants of the new code,
+    each caught by a named test (one after a new assertion); a ratchet
+    holds the arming's order and that a census thread reads no file of
+    its own.
+    - Lab of the review round, as measured (2026-12-03, our own guests;
+      a new harness of benign work beside an open window,
+      `deploy/lab/adversarial/benign-in-window.sh`, then the suite's
+      C120–C127 with this round's changes; after each run the whole
+      signed record was read):
+
+      | | Ubuntu 22.04 (5.15) | Ubuntu 24.04 (6.8) | Ubuntu 26.04 (7.0) | AlmaLinux 9 (5.14) |
+      |---|---|---|---|---|
+      | B01–B16: a package installed, upgraded, reinstalled and purged in windows, its scripts restarting sandboxed units; `systemctl restart` of three; a transient sandboxed unit; `unshare -m` four ways; `ip netns`; `rsync --link-dest`, `cp -al` and writes through multi-name files under `/var`; shared writable mappings outside the code; `podman pull` | 16 of 16 passed: no refusal, no signed deny, no COMBAT | the same | the same | 10 passed; B01–B03, B05, B15, B16 not run (no dpkg, apt or container runtime, none of the units B05 restarts) |
+      | C120b, C120c by handle | refused, signed `freeze_handle` | the same | the same | the same |
+      | C124a, C126e; C126f a bind of `/` lazily unmounted | refused, signed `freeze_mount` | the same | the same | C124a, C126f the same; C126e N/A |
+      | C126g that bind unmounted, not lazily (control, new) | allowed, nothing signed | the same | the same | the same |
+      | the rest of C120–C126 | as the first round | the same | the same | the same; C114 11 of 11 |
+      | C125; C127a, C127b | known gap; N/A | known gap; N/A | known gap; known gap | known gap; N/A |
+
+      The first run of the harness, on 24.04, refused every window: the
+      census thread's own read of `/proc/self/mountinfo` sized its buffer
+      with a `stat` the kernel counted, one file more than the walk (fixed:
+      the mount points are read on the caller's thread). The census: about
+      27,000 files and 120,000 names in 0.9 s on 24.04 (3.8 s cold). Every
+      refusal in the records is a case's own, signed once; besides, two
+      kinds an agent without this lot signs too (lot 2.8d's rounds show
+      both): the agent's own deny self-test, when its round falls inside a
+      window, signed as an outsider's refusals, and needrestart's read of
+      the agent's process refused by its self-protection. Measured before lot 2.8f merged,
+      which closes C125 and C127.
+    - The re-check of #685 (2026-12-03). The kernel carries an unmount
+      to the mount at the same place under every peer and slave of the
+      unmounted mount's parent, with no LSM call for them: a mount at
+      the place of a cover, in a view of `/` joined to `/`'s peer group,
+      took the cover, and `MOVE_MOUNT_SET_GROUP` from `/` passed unjudged
+      (PID 1's `/`, its own parent, was taken for a detached mount). The
+      mounts the frozen paths lie on in PID 1's namespace are now keyed
+      by identity and by place (`FROZEN_MOUNTS`, written before the grant
+      is pending, read again after it; a FUSE parent, a stacked mount, an
+      unread directory or more than 1,024 keys refuse the grant, named);
+      an unmount that would take one — itself, the mount at its place
+      under a parent in a peer group, one below a lazy unmount — is
+      refused, a walk too deep to read only where the mount guard's is
+      (a container runtime's old root passes); a move of
+      `MOVE_MOUNT_SET_GROUP`'s shape reaching the members' propagation is
+      refused before the root's hold. The walk is a global BPF function
+      (6.8's verifier rejected it inlined: 1,000,001 instructions; now at
+      most 36.6% of the gate on the four lab kernels; 152 programs). A
+      hold of `/` alone is signed as an impairment (`freeze_hold`, 70),
+      never COMBAT on its own; a mapping whose second check cannot be
+      recorded is refused and signed (`shared_map_unfollowed`, 71); the
+      intent is judged only in the call that set it and removed at the
+      thread's exit. Declared: a mount whose check ran before the window
+      and that attaches inside it (backlog), the boot tools' shell
+      configuration and a hook directory's link vouched by its target
+      (pre-existing), the padding variant of the deep walk (the mount
+      guard's own), more than 65,536 aliases. Forty-four mutants of the
+      round's code, each caught (the eBPF ones by the ratchets).
+      Lab of the re-check, as measured (2026-12-03, our own guests, this
+      head's agent code in every round): of the object's 152 programs,
+      144 load on 5.15, 148 on 6.8, 147 on 7.0 and 149 on 5.14 el9 (the
+      8, 4, 5 and 3 others skipped by design on that kernel: optional
+      hooks it lacks, the variants built for another), none failing; the
+      benign harness passes whole
+      (23 of 23 cases on each Ubuntu, 21 of 21 on AlmaLinux 9, which
+      gains an rpm path, `dnf reinstall` and B05; new: a copy of `/run`
+      lazily unmounted, `/run` alone made a slave, a copy of `/` deeper
+      than the kernel's check reads); C126h (a mount at the place of a
+      cover, in a view of `/` joined to `/`'s peer group, unmounted) and
+      C126i (`MOVE_MOUNT_SET_GROUP` of `/`'s group) refused, signed
+      `freeze_mount`, on the three Ubuntu kernels (N/A on 5.14 el9,
+      whose kernel answers EINVAL); C126f signed `freeze_hold`. In
+      AlmaLinux 9's record one more refusal, outside this lot: PID 1's
+      write of a cgroup limit during B03's `dnf` transaction, refused
+      by the cgroup guard and signed High — reported for a later lot.
+    - The second re-check of #685 (2026-12-03). The re-check's table of
+      mapping intents (65,536 threads, an entry held until the thread
+      exits) could be filled by any user's idle threads, each after one
+      failed shared writable mapping call, and the full table then refused
+      every shared writable mapping on the host. The intent is now the
+      thread's own BPF task storage (no capacity to fill, freed with the
+      thread, charged to the agent's memory cgroup). A record the kernel
+      cannot make or read back is refused, signed (`shared_map_unfollowed`),
+      only for an outsider in a window; outside one it is counted in a
+      pinned per-CPU counter (`TREE_MMAP_LOST`), and the next grant is
+      refused, naming the count, once (the agent answers it; a count it
+      cannot read refuses). Declared: a call under way from before that
+      refused grant until after the next grant's census; the padding
+      variant of the deep walk with both its bounds (32 mounts, 8 levels)
+      and its consequence. The mounts the frozen code lies on are pinned
+      by a test of the filter (`Subtree | SelfOnly`). Forty-seven mutants
+      of the round's code, each caught by a named test (the eBPF ones by
+      the ratchets).
+      Lab of the second re-check, as measured (2026-12-03, our own guests,
+      this head's agent code in every round): of the 152 programs, 144
+      load on 5.15, 148 on 6.8, 147 on 7.0 and 149 on 5.14 el9 (the rest
+      skipped by design on that kernel), none failing, the task-storage
+      map with them. C128 (new: 70,000 idle threads of uid 65534, each
+      after one shared writable mapping call the kernel fails after the
+      first check): no mapping refused on any guest (70,000 calls EINVAL,
+      none EPERM); outside a window a shared writable mapping of a file
+      opened for writing is allowed; a window opens during the flood (no
+      record lost, so none counted) and after it; the agent restarted
+      during the flood attaches every deny hook (26 of 26 on 5.15, 28 on
+      6.8 and 5.14 el9, 29 on 7.0), keeps its pins and passes its
+      self-test. The agent's memory cgroup grows by 20 to 27 MiB with the
+      flood. The benign harness's cases all succeed (23 of 23 on each
+      Ubuntu, nothing refused; 21 of 21 on AlmaLinux 9, B15 N/A), and the
+      C114 group and C120–C127
+      give every case as the re-check's round (C126h, C126i refused,
+      `freeze_mount`, on the three Ubuntu kernels). Every signed refusal
+      in the four records is a case's own or a known kind; the harness's
+      own `ps -eLf` (procps 4, on 24.04 and 26.04) is refused its reads of
+      the agent's memory views, as needrestart's are. AlmaLinux 9's record
+      again holds the cgroup guard's refusal of PID 1 during B03's `dnf`
+      transaction (the re-check's R3, outside this lot), so the harness's
+      verdict there is FAILED, as in the re-check's round.
+    - The third re-check of #685 (2026-12-03). Each thread's mapping
+      intent stayed in its BPF task storage, charged to the agent's memory
+      cgroup, until the thread exited: idle threads after one failed
+      mapping call cost the agent 20 to 27 MiB per 70,000. An intent now
+      lives only while its mapping call runs: a program at the return of
+      each kernel path that checks a mapping (`vm_mmap_pgoff`, `vm_mmap`,
+      `do_shmat`, both `remap_file_pages` entries) deletes it, whatever the
+      call's outcome, and at most 32,768 live at once (the bound of a
+      pinned map of the threads inside such a call). Past the bound a call
+      is treated as one whose record the kernel could not make: outside a
+      window counted, and the next grant refused once, naming the bound;
+      inside one an outsider's call refused, signed. The intents' maps are
+      pinned, so an agent restart keeps a call's record; an upgrade's first
+      start, whose predecessor recorded into its own maps, counts one
+      mapping lost (the first grant refused once, named). The look-up of a
+      record that cannot be read judges the call as the kernel dispatches
+      it: a 32-bit call (`mmap2`, `old_mmap`, `ipc`, `shmat`,
+      `remap_file_pages`) by the 32-bit table, an x32 call by x86_64's, the
+      register's upper half ignored; the window's refusal of
+      `open_by_handle_at` now reads the call the same way (found by the
+      round's mini-hunt). Forty-eight mutants of the round's code, each
+      caught by a named test (the eBPF ones by the ratchets).
+      Lab of the third re-check, as measured (2026-12-03, our own guests;
+      Ubuntu 24.04 and 26.04 on this head's agent code, Ubuntu 22.04 and
+      AlmaLinux 9 on the code before the mini-hunt's change and again, for
+      the verifier, the C114 group, the handle cases, the 32-bit cases and
+      C128, on this head's): of the 157 programs, 149 load on 5.15, 153 on
+      6.8, 152 on 7.0 and 154 on 5.14 el9 (the rest skipped by design on
+      that kernel), none failing, the five ends of the mapping calls among
+      them on each. A 32-bit `mmap2` or `old_mmap` shared writable mapping
+      of frozen code by an outsider in a window is refused, signed
+      `shared_map`, and a 32-bit control mapping of a file of `/var/tmp` is
+      allowed, on each kernel (C123e–C123g, new). With 70,000 idle threads
+      of uid 65534 after one failed mapping call each (C128), the agent's
+      memory cgroup stays flat (286 → 289 MiB on 5.15, 474 → 443 on 6.8,
+      510 → 478 on 7.0, 198 → 197 on 5.14 el9; it grew 20 to 27 MiB in the
+      second re-check's round), and its slice's unreclaimable slab grows by
+      2 to 155 KiB with the flood, within 171 KiB of a control flood of the
+      same threads without the call. No mapping is refused, windows open during
+      and after the flood, and the agent restarted during it attaches every
+      deny hook, keeps the intents' maps (the same pinned objects) and
+      passes its self-test. The benign harness, the C114 group and
+      C120–C127 give every case as the second re-check's round. Every
+      signed refusal in the records is a case's own or a known kind;
+      AlmaLinux 9's again holds the cgroup guard's refusal of PID 1 during
+      B03's `dnf` transaction (R3, outside this lot).
+    - The fourth re-check of #685 (2026-12-04). An upgrade's first start
+      counted one mapping lost because its predecessor had recorded into
+      maps of its own, so the first grant after every upgrade was refused
+      once, and a rollback refused that grant ended INCOMPLETE. The new
+      agent now counts only its predecessor's calls really in flight
+      (present at every poll for up to a second, and absent from its own
+      map) and the counts its predecessor had not answered, and signs what
+      it counted and why (`mapping_intents`, in both handover records); a
+      rollback refused for the lost-mapping count asks once more. An
+      intent is recorded only for a file on a device of the frozen code
+      (`TREE_CODE_DEVS`, 64 devices, written at the agent's start and at
+      each grant), so a user's FUSE, tmpfs, SysV or memfd mappings take
+      none of the 32,768 slots; the lost count keeps a slot per cause
+      (11). The round's lab found two
+      faults of the upgrade's rollback, fixed here: on a systemd older than
+      254 (AlmaLinux 9's 252) a watchdog that does not start is restarted
+      every 2 s and pulls the agent, which started and attached once the
+      new set's pins were gone (the take-down now moves the new role
+      binaries aside inside its window first); and a failed package upgrade
+      put its kept files back after the restored agent had started, whose
+      set refused the renames of the units, signed High against our own
+      installer, the units left the new version's (they now go back before
+      the units start). Forty-six mutants of the round's code, each caught
+      by a named test (the eBPF ones by the ratchets).
+      Lab of the fourth re-check, as measured (2026-12-04, our own guests):
+      of the 157 programs, 149 load on 5.15, 153 on 6.8, 152 on 7.0 and
+      154 on 5.14 el9 (the rest skipped by design on that kernel), none
+      failing, and the agent restarted during C128's flood attaches every
+      deny hook (26 of 26 on 5.15, 28 on 6.8 and 5.14 el9, 29 on 7.0). On
+      each guest an upgrade with a handover through install.sh completes,
+      counting nothing in flight (every handover record: `mapping_intents`
+      counted 0); the operator's package upgrades that follow are granted
+      their windows at the first ask; and a forced failed upgrade after
+      the predecessor's release rolls back completely, both units active,
+      through install.sh and through the package (on AlmaLinux 9 once the
+      take-down's fix was in). The package's units came back by their own
+      inodes, with no refused rename, where the package's failed upgrade
+      (U3) ran after the kept files' fix: on Ubuntu 26.04 and AlmaLinux 9
+      only. The U3 of 22.04 and 24.04 ran before that fix, and shows the
+      refused renames below; it was not run again after it.
+      C128e (new): a user's 33,000 shared writable mapping calls of a FUSE
+      file, held between their two checks, take no slot: the window opens at
+      the first ask, none of the calls returns before the release, and all
+      33,000 map after it, on each kernel. With C128's 70,000 idle threads
+      the agent's memory cgroup stays flat (353 → 354 MiB on 5.15, 323 →
+      323 on 6.8, 508 → 508 on 7.0, 257 → 260 on 5.14 el9), and
+      `remap_file_pages`, through either entry, gives every slot back
+      (C128f, C128g). The benign harness, the C114 group and C120–C127
+      give every case as the third re-check's round. Every signed refusal
+      in the records is a case's own or a known kind, except two: the four
+      refused renames of the units by our own installer in U3 (fixed in
+      this round), and, on AlmaLinux 9, the wtmp rule's High record of
+      `utempter`, the login-record helper of the harness's tty sessions (a
+      false positive outside this lot). AlmaLinux 9's record again holds
+      R3 (outside this lot).

@@ -607,23 +607,170 @@ not cause as an incident.
   `a_held_program_is_refused_at_every_run_and_attach`;
   `a_held_program_still_loaded_after_its_window_is_signed_once`; lot 356;
   internal check Phase 3 §7.1.
-- **Some routes root prepares before a window reach the frozen system
-  code during it.** While a window per process tree is open, the system's
-  code is frozen against every root process outside the tree. Some routes
-  that root prepares before the window reach frozen files other than by
-  their path and are not yet refused, and leave no record: a second name
-  made outside the frozen directories, a file handle, a writable shared
-  mapping, a mount stacked on an earlier one. A mount over a package
-  manager's hook directory, made before the window, blinds the check that
-  refuses the window, and is not held during it. While a window is open, a
-  file opened through its handle (other than `O_PATH`) by a process
-  outside the tree is refused and signed High; a cgroup's (systemd opens
-  its directories that way) is let through, as it holds no code. *For
-  you:* before an upgrade, check that nothing is mounted over the package
-  manager's directories or `/usr` (`findmnt`), keep windows short, and
-  treat root's activity during a window as you would outside it.
-  *Evidence:* `deploy/lab/adversarial/anti-tamper.sh` C120–C126 (the known
-  gaps; C125, a cgroup's handle, holds since lot 2.8f); lot 2.8d.
+- **A few routes root prepares before a window still reach the frozen
+  system code during it.** While a window per process tree is open, the
+  system's code is frozen against every root process outside the tree, by
+  its path and, where the path cannot tell, by its inode (lot 2.8e): a file
+  handle or an `O_PATH` descriptor reopened, a hard link made before the
+  window (found by the census before the grant takes effect), a new
+  writable shared mapping, an unmount or a stack on a mount that covers
+  the code are refused and signed — and, since the re-check of lot 2.8e,
+  an unmount that would take a mount the frozen code lies on in PID 1's
+  namespace (the mount itself; the mount at its place under a mount in a
+  peer group, which the kernel's propagation of an unmount reaches with
+  no check of its own; one below a lazy unmount), and a change of a
+  mount's peer group (`MOVE_MOUNT_SET_GROUP`) that would join the
+  members' mounts; a mount covering a frozen or checked
+  directory, an overlay writing to one, a writable shared mapping of the
+  code (the kernel's own count of each frozen file), or a frozen directory
+  replaced while the window is armed refuses the window itself. Not yet
+  refused, and not recorded: a descriptor opened for writing before the
+  window through an overlay or a FUSE passthrough file whose file
+  underneath is a hard link of the code, mapped shared inside the window
+  (the kernel shows the hook the overlay's file); a shared writable
+  mapping whose own `mmap` call was past the kernel's last check of it when
+  the window was armed (the call's own work, under its process's memory
+  lock: microseconds, or the time it takes to unmap a large range it
+  replaces); on kernels before 6.5 (Ubuntu 22.04's 5.15, the el9 5.14), a
+  page of the code pinned for a device's writes before the window (RDMA,
+  `io_uring` registered buffers), which no mapping count shows; a change by
+  `ioctl` (a reflink or a range dedupe into a descriptor opened before the
+  window), by the block device or a loop device's direct I/O; a rename,
+  removal or cover of a directory the freeze does not name below `/usr`,
+  `/opt` or `/boot` (their code is frozen file by file), or a file system
+  mounted below one (`/boot/efi`, a separate `/opt`: neither frozen nor
+  counted); a change of a mount's attributes (`mount_setattr`); the package
+  database, which the pre-window check trusts, prepared with the files; a
+  mount whose own kernel check ran before the window was armed and that
+  the kernel attaches while it is open (a bind whose source's lookup is
+  held across the grant: neither judged nor seen — backlog: refuse the
+  grant while a process outside the tree is inside a mount call); the
+  shell configuration the tools that rebuild the boot image and the boot
+  menu read (`/etc/initramfs-tools`, `/etc/dracut.conf` and
+  `/etc/dracut.conf.d`, `/etc/default/grub` and `/etc/default/grub.d`):
+  not frozen, so a change of it outside the tree during a window runs when
+  a member rebuilds them (a kernel upgrade); a symbolic link in a checked
+  hook directory whose target lies outside the frozen directories: the
+  check vouches for the link by its target, which stays writable during
+  the window; a lazy unmount, in a mount namespace the mount guard does
+  not judge, of a tree of more mounts than the kernel's check reads (32),
+  or nested deeper than it reads (8 levels), whose first mounts are
+  private — what lies past them is not read (the mount guard's own rule,
+  which lets a container runtime's old root through), so a mount of PID
+  1's namespace that the frozen code lies on, reached from there by
+  propagation, can be taken with no refusal and no record.
+  While a window is open, a file opened through its handle (other than
+  `O_PATH`) by a process outside the tree is refused and signed High; a
+  cgroup's (systemd opens its directories that way) is let through, as it
+  holds no code (lot 2.8f); on the file system that holds the system code, the kernel NFS
+  server's write through a cold handle to a root-owned file of a
+  `no_root_squash` export is refused too (signed as an impairment). A host
+  whose `/usr` is merged by `systemd-sysext` (an overlay) cannot open a
+  window while it is merged: the census refuses; so does a host whose
+  system code has more than 65,536 frozen files with other names (an
+  all-hard-linked `/usr`, as an ostree deployment's), named. A layout
+  that mounts
+  below the code refuses every window as a cover (WSL2's `/usr/lib/wsl`, a
+  live system's `/usr/lib/live/mount`, an NFS `/usr/local/bin`), and so
+  does, while it is mounted, an overlay whose upper directory the mount
+  table gives as a relative path (container runtimes do for images with
+  very many layers). While a window is open, a few things benign work can
+  do are refused too, signed as an impairment (never COMBAT on their
+  own): a lazy unmount or a move of a copy of `/` by a process outside the
+  tree (a backup's or a chroot helper's), a lazy unmount in PID 1's mount
+  namespace of a tree of more than 32 mounts, and a shared writable
+  mapping, by a process outside the tree, of a file opened for writing
+  whose second check the kernel cannot record (no memory for the thread's
+  own record, or 32,768 mapping calls already between their two checks:
+  the bound below), and, before Linux 6.2 on a fully preemptible kernel,
+  any mapping call (`mmap`, `shmat`, `remap_file_pages`, in 64-bit, x32 or
+  32-bit form; an anonymous mapping's too) by such a process that comes
+  while the kernel's lock of per-thread BPF storage is held on its CPU
+  (its second check cannot be read back). Outside a window such a mapping is never refused: it is
+  counted, and the next window's grant is refused, naming the count and
+  its causes (asked again, the window opens when no other was lost); one
+  whose mapping call is still under way after that refusal, and completes
+  after the next grant's check of the frozen code, is not seen. Root can
+  make that refusal at will where the kernel has fault injection (a record
+  failed on purpose): it costs one refused grant, named, never a mapping
+  let through unjudged. The record a mapping call keeps for its second
+  check is made only for a file on a device that holds the frozen code (a
+  file of a FUSE file system, of `/dev/shm`, of a tmpfs `/tmp` or of
+  `/run/user` is never recorded: the freeze has nothing to judge there)
+  and lives only until that check, or the call's end whatever its
+  outcome; at most 32,768 live at once, so idle threads hold none and the
+  agent's memory cgroup pays 16 MiB at most, whatever the number of
+  threads; past that bound a mapping is treated as one whose record the
+  kernel could not make (above). What does not hold: a local user who
+  keeps many mapping calls in flight at once, of a file of their own on a
+  file system that holds part of what the window freezes (`/var/tmp`
+  lies on one in every layout, and so does a `/tmp` that is not a
+  tmpfs), delays the trusted-installer window for as long as they keep
+  them: meanwhile every grant is refused — your package operations', and
+  both asks of a failed upgrade's rollback, which then stops at exit 4 —
+  and, inside a window, an outsider's shared writable mapping of a file
+  opened for writing on such a file system is refused too (journald's
+  files among them). What holds: no mapping is let through unjudged; each
+  refusal is signed and names its cause ("… past the cap of … mapping
+  calls between their two checks"); the files never recorded (above)
+  take no part of the bound; and once those calls end, a grant asked
+  again opens (as above). *For you:* on such a
+  refusal, find the process holding an unusual number of threads (`ps -eo
+  pid,user,nlwp,comm --sort=-nlwp | head`), end it, and ask again; a
+  rollback stopped at exit 4 is finished as `INSTALL_UPGRADE_UNINSTALL.md`
+  §2 says. A per-user bound on calls in flight, and status naming the
+  largest holders, are planned. A call's end can be skipped — before Linux
+  6.2 while the same lock is held on its CPU, and on any kernel that can
+  preempt a BPF program (fully preemptible or real-time; lazy preemption
+  not verified) while another run of the same end program is preempted
+  on that CPU (the fexit trampoline's guard against recursion, kept on
+  every kernel) — and then keeps the record until the thread's next
+  mapping call or its exit (within the bound). The records survive an
+  agent restart (pinned). At an upgrade's handover the new agent counts
+  as lost only its predecessor's mapping calls still between their two
+  checks after a wait of at most a second (a record a skipped end kept
+  on an idle thread counts too) and the losses its predecessor had not
+  answered: then the next grant — your next package operation, or a
+  failed upgrade's rollback, which asks once more — is refused once,
+  named; none, nothing is counted. An upgrade from v0.1.1-alpha counts
+  nothing (its agent records no mapping call); a predecessor's set the
+  new agent cannot read counts one. Each count is signed in the handover
+  record (`mapping_intents`). Before Linux 6.0 a livepatch (kpatch,
+  Canonical Livepatch) of `vm_mmap_pgoff`, `vm_mmap`, `do_shmat` or a
+  `remap_file_pages` entry cannot apply while the agent's ends are
+  attached there (ftrace takes either a patch or a BPF trampoline on one
+  function), and an agent started after such a patch cannot attach that
+  end: tree windows are refused, signed at its start (not measured in
+  the lab). An unmount, in a
+  mount namespace whose mounts are peers of PID 1's (`unshare -m
+  --propagation unchanged`, not made slave), of a mount at the place of
+  one the frozen code lies on is refused as a tamper even when the kernel
+  would not take the original (it has submounts). *For you:* before an
+  upgrade, check that nothing is mounted over the package manager's
+  directories or `/usr` (`findmnt`), keep windows short, and treat root's
+  activity during a window as you would outside it. *Evidence:*
+  `deploy/lab/adversarial/anti-tamper.sh` C120–C126i (C125, a cgroup's
+  handle, holds since lot 2.8f) and C128;
+  `deploy/lab/adversarial/benign-in-window.sh`;
+  `a_lost_mapping_s_check_refuses_the_next_grant_named_and_once`;
+  `a_rollback_asks_once_more_after_a_refusal_for_the_lost_mapping_count`;
+  lots 2.8d, 2.8e.
+- **A watchdog that keeps failing to start, on a systemd older than
+  254.** Its unit restarts it for ever (`Restart=always`); the growing
+  backoff (`RestartSteps=`, `RestartMaxDelaySec=`) is systemd 254's, so on
+  RHEL 9, Ubuntu 22.04 or Debian 12 it is restarted every 2 s, and each
+  start pulls the agent's (`Wants=`). A failed upgrade's rollback moves
+  the new role binaries aside in its window before it drops their pins
+  (lot 2.8e); an uninstall, or a package operation that stops the agent
+  for its unpack, does not: once the pins are gone, the agent the loop
+  pulls starts again and attaches, and the operation stops. *For you:* on
+  such a host, boot once with both units masked (the procedure
+  `INSTALL_UPGRADE_UNINSTALL.md` §2 gives for an unfinished rollback),
+  then uninstall or install. *Evidence:*
+  `a_watchdog_restarting_forever_does_not_bring_the_new_agent_back_in_a_rollback`;
+  the lab's alma9 (lot 2.8e): the rollbacks of U2 and U3 complete; the
+  removal of a release whose watchdog exits at its start left the agent
+  active.
 - **A refused use of a held program is signed once.** When a program
   held from a window is used again, the use is refused; repeats by the same
   caller are coalesced into one signed record per program and caller, so
@@ -754,7 +901,10 @@ not cause as an incident.
     High);
   - a mount namespace of its own (a container's, one made with `unshare`)
     is judged where it reaches the host's mounts; what it changes in its
-    own copies only is its own;
+    own copies only is its own; but a lazy unmount there of a tree wider
+    (32 mounts) or deeper (8 levels) than the check reads, whose first
+    mounts are private, is not read past them, and what it reaches by
+    propagation is neither refused nor signed;
   - on a kernel where the mount guard is not attached, every such mount is
     a signed degradation, and the mount watch (`mount_over_protected`)
     remains;

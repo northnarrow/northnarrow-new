@@ -1016,6 +1016,101 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   the deadline cuts every time (a `debug-trigger` build's slow sweep,
   `NN_DEBUG_EXECQ_SLOW_SWEEP_US`).
 
+#### Security
+- Lot 2.8e: **the window's freeze of the system code judges a file by its
+  inode where its path cannot tell, and holds what root prepared before
+  the window.** While a window per process tree is open, a root process
+  outside the tree could reach frozen code other than by its path (lot
+  2.8d's lab cases C120–C126, its known gaps): a file handle or an `O_PATH`
+  descriptor reopened for writing or given a new name
+  (`linkat(AT_EMPTY_PATH)`), a hard link made before the window outside the
+  frozen directories, a writable shared mapping (made in the window of a
+  descriptor opened before it, or taken before it), a mount laid over a
+  frozen file or a hook directory before the window (hiding a planted hook
+  from the check that refuses the window), a mount stacked on such a cover.
+  Now the kernel marks each file system that holds the system code, and a
+  root-owned regular file there is judged by its inode: reached through a
+  handle (its place unreadable), its writes, attributes, extended
+  attributes, shared writable mappings and new names are refused; with
+  several names, its content and attributes (its names stay free). An
+  outsider's shared writable mapping of a frozen file is refused as a write
+  is; so are its unmount or move of a mount whose root is frozen, and a
+  mount stacked on a cover of a frozen object; `/etc`, `/var` and `/run`
+  are frozen themselves, and `/` holds the lazy unmount of a copy of it.
+  Before the window opens (its freeze already in force), the agent refuses
+  it, signed and named, when a mount covers a frozen or checked directory,
+  an overlay writes to one, a frozen file is mapped shared and writable
+  (the census: each frozen regular file `stat`ed, the kernel reading its
+  own count of such mappings — no process list, which a holder could
+  outrun), or a frozen directory was replaced since its first look. The
+  review of #685 changed three things before release: a change of
+  propagation alone (`mount --make-rslave /`, every fresh mount
+  namespace's first call: systemd's sandboxed units, containers, `unshare
+  -m`, `ip netns exec`) is never refused — it was, on `/`; the multi-name
+  rule judges only the frozen files the census found with other names —
+  it judged every root-owned file with several names on the system's
+  disk (a container's image layers, a backup's link tree); and a change
+  through a handle is signed as an impairment, not a tamper (knfsd). Its
+  own adversarial pass then closed four more: the frozen files with other
+  names are found and marked before the grant takes effect (a file that
+  gains a name meanwhile refuses the window); the census proves the
+  kernel's count first on its own file, a `memfd` mapped twice (a kernel
+  whose count it cannot prove refuses every window rather than trusting a
+  0); a shared writable mapping is judged again where the kernel links it
+  (one that passed its first check before the window and waited for its
+  process's memory lock); and `/` holds any lazy unmount of a copy of it,
+  whatever submounts the hook sees before the kernel locks the namespace;
+  a frozen root that cannot be read refuses rather than being passed
+  over. No window opens while the mount guard is not armed (its reach
+  would take every mount namespace for the window's). The freeze also covers the
+  alternatives' links and databases and the shell libraries maintainer
+  scripts source (`/usr/share/debconf`, `/usr/share/initramfs-tools`). A
+  memfd, a file of another file system, a hard link's own name, a
+  container's writable mappings and any file outside the frozen code with
+  several names stay free. Its re-check closed two more before release:
+  the kernel carries an unmount to the mount at the same place under
+  every peer of the unmounted mount's parent, with no check of its own —
+  the mounts the frozen paths lie on (a separate `/usr` or `/run`, a cover
+  laid before the window) are now held by their identity and by their
+  place, written before the grant takes effect and read again after (a
+  change refuses the window), and a change of a mount's peer group
+  (`MOVE_MOUNT_SET_GROUP`) into the members' mounts is refused; a shared
+  writable mapping is judged again only in the call that made it, and one
+  whose second check cannot be recorded is refused and signed. Its second
+  re-check moved that record into each thread's own storage (BPF task
+  storage: no table an unprivileged user can fill — a full one refused
+  every shared writable mapping of the host) and refuses such a mapping
+  only for an outsider in a window: elsewhere it is counted, and the next
+  grant is refused, naming the count; an outsider's mapping call whose
+  record cannot be read back (before Linux 6.2, the kernel's lock of that
+  storage held on its CPU) is refused in a window too. Its third re-check
+  bounds that record's memory: it lives only while its mapping call does
+  (deleted at the call's end, success or failure, so idle threads hold
+  none), at most 32,768 at once (past that, a mapping is treated as one
+  whose record could not be made: counted, the cause named); the records
+  survive an agent restart (pinned); a 32-bit or x32 mapping call whose
+  record cannot be read back is judged as a 64-bit one is, and the
+  window's refusal of `open_by_handle_at` reads the call as the kernel
+  dispatches it (the low 32 bits of its number). Its fourth re-check
+  counts at an upgrade's handover only the predecessor's mapping calls
+  still in flight after a wait of at most a second (none, nothing: the
+  operator's next package operation and a failed upgrade's rollback are
+  no longer refused for calls that had ended; install.sh's rollback asks
+  once more after that refusal, and moves the new role binaries aside
+  inside its window before the pins go, so a watchdog restarted for ever
+  on a systemd older than 254 no longer brings the new agent back before
+  the files are; a failed package upgrade puts its kept files, the units
+  among them, back by their own inodes before the restored agent starts,
+  where they were moved after it and refused, signed High against our
+  own installer, and the units stayed the new version's), keeps a call's record only until its
+  second check and only for a file on a device of the frozen code (a
+  user's FUSE or tmpfs files take none of the 32,768 slots), and names
+  each cause of a lost mapping, a refused reservation by its errno. A copy of
+  `/` lazily unmounted or moved in a window, a lazy unmount the check
+  cannot read whole, are signed as an impairment, never COMBAT on their
+  own. What it still does not see: `KNOWN_LIMITATIONS.md`; what changes
+  for you: `UPGRADE_NOTES_0.2.md` §23.
+
 ## [0.1.1-alpha] - 2026-11-27
 
 Tag `v0.1.1-alpha`: the second alpha, everything merged since

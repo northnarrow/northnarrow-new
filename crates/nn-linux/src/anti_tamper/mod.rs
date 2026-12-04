@@ -42,6 +42,9 @@ pub mod bpf_defense;
 /// BUG-036: boot-time revalidation of the compiled-in kernel struct
 /// offsets against the running kernel's BTF (refuse-to-start on drift).
 pub mod btf_revalidate;
+/// The review of #685 (lot 2.8e, F2, F3): the census of the frozen code at
+/// a tree grant.
+pub mod census;
 /// Lot 273: the protected units' cgroups (kill, freeze, moves).
 pub mod cgroup_guard;
 /// R07 shim (lab PR 247; plan §4.1 rule 2, removed in R17): the COMBAT

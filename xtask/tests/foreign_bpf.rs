@@ -484,7 +484,8 @@ fn the_own_ids_map_holds_every_object_of_the_agent() {
     let (mut maps, mut progs) = (0usize, 0usize);
     for e in fs::read_dir(&dir).unwrap().flatten() {
         let src = strip_comments(&fs::read_to_string(e.path()).unwrap());
-        maps += src.matches("#[map]").count();
+        // lot 2.8e: and the BTF maps (`.maps`: the task storage)
+        maps += src.matches("#[map]").count() + src.matches("#[btf_map]").count();
         progs += src
             .lines()
             .filter(|l| {

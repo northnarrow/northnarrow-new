@@ -3623,9 +3623,9 @@ process's.
 | a process PID 1 starts (`systemctl start`, a unit the scriptlet restarts) | not a member: its parent is PID 1 |
 | the root's exit, or the root leaving the tree | the window ends for every member (section 5) |
 
-**Task-local storage (aya 0.16).** This is not used now. aya-ebpf 0.3
-defines no task-storage map: its BTF maps are inode, socket and cgroup
-storage. aya 0.16 loads `BPF_MAP_TYPE_TASK_STORAGE` only as
+**Task-local storage (aya 0.16).** The membership does not use it.
+aya-ebpf 0.3 defines no task-storage map: its BTF maps are inode, socket
+and cgroup storage. aya 0.16 loads `BPF_MAP_TYPE_TASK_STORAGE` only as
 `Map::Unsupported`, so there is no typed access from the agent, and the
 root's entry would need a raw `bpf(BPF_MAP_UPDATE_ELEM)` keyed by a
 pidfd. Task storage would also be per thread, not per process. A pinned
@@ -3634,6 +3634,103 @@ pinned maps use. Its capacity and its full-map behaviour are explicit
 (section 5), and the agent can read it back for `nn-admin status`. Look
 at this again when aya grows a task-storage map: a root keyed by its
 pidfd is the attractive part.
+
+One map is task storage since lot 2.8e (the second re-check of #685,
+R1): the shared writable mapping a thread has between its `mmap_file`
+and `mmap_addr` hooks (`TREE_MMAP_INTENT`), which only the programs read
+and write. A hash keyed by thread before it held 65,536 threads; idle
+threads, each with one failed mapping call, filled it, and the full map
+refused every shared writable mapping of the host. The thread's own value
+has no capacity anyone can fill and goes with the thread. Its layout is
+written out in `agent-ebpf` (aya-ebpf's BTF map layout), and the loader
+allows the one map aya hands out as `Map::Unsupported`
+(`ebpf_object::TASK_STORAGE_MAPS`; every other map stays one aya
+types). Each value is charged to the agent's memory cgroup. Since the
+third re-check of #685 (NEW-1) a value lives only while its mapping call
+does: an fexit program at the return of each caller of
+`security_mmap_file` (`vm_mmap_pgoff`, `vm_mmap`, `do_shmat`, the 64-bit
+and 32-bit `remap_file_pages` entries) deletes it, whatever the call's
+outcome, so an idle thread holds nothing; since the fourth (NEW-B) the
+`mmap_addr` program deletes it as soon as it has judged it (a populate
+that then waits on a FUSE page holds none). At most
+`MMAP_INTENT_LIVE_MAX` (32,768) live at once: a value is made only under
+a reservation in a pinned hash of that capacity keyed by the task
+(`TREE_MMAP_LIVE`; the kernel keeps its count, the eBPF crate has no
+atomics), given back with the value or, at the latest, by `task_free`.
+The agent's memory cgroup pays at most the cap's values and entries (16
+MiB: 32,768 × 512 bytes), whatever the number of threads. Past the cap
+the value is not made, and the call is treated as one whose value the
+kernel could not make (below, counted apart: `TREE_MMAP_LOST` keeps a
+slot per cause — past the cap, a reservation the kernel refused and its
+errno, a value not made, the agent's own counts — and a refusal names
+the causes since the last answer). A value is made only for a file on a
+device of the frozen code (NEW-B): `TREE_CODE_DEVS`, pinned, at most 64
+devices, written by the agent at its start and at each grant (the
+devices of every mark of the plan, and the super-block devices the
+frozen paths lie on: a btrfs subvolume's file carries its subvolume's
+device, its inode the super block's, and either listed is enough). The
+freeze judges a file only by marks on its own device; a file elsewhere
+(FUSE, `/dev/shm`, a tmpfs, SysV shm, a memfd) has nothing it can judge,
+and its mapping call takes no slot. The set only grows: a device added
+to a written set counts one lost mapping (calls on it before were not
+recorded); a full set is removed whole (every file recorded). The
+second check of a call made before the window no longer applies the
+walk's inconclusive rule (a code-class file on a device with no mark) to
+such a file: no mark there, no frozen code to reach. Mapping calls a
+local user keeps in flight, of a file of their own on a code device
+(`/var/tmp` lies on one in every layout), still hold a slot each: enough
+of them reach the cap, and every grant is refused, named, while they last
+(declared in KNOWN_LIMITATIONS, with the operator's action). A delete
+can be skipped: before 6.2 one that comes while the lock below is held
+on the CPU, and on every kernel an end's
+run skipped by the trampoline's recursion guard (fexit keeps it:
+271de525e1d7, 6.2, removed it for LSM and iterator programs only) when
+another run of the same end program is preempted on that CPU (a kernel
+that can preempt a BPF program: full or real-time preemption; lazy
+preemption not verified). The value and its reservation then wait for
+the thread's next mapping call (whose `mmap_file` ends what its thread
+kept), its `mmap_addr`, or its exit. Before 6.0 ftrace takes either a
+livepatch (IPMODIFY) or a BPF trampoline (DIRECT) on one function: a
+livepatch of one of the five ends' functions cannot apply while the end
+is attached, and an end that cannot attach refuses tree windows
+(`manifest_missing`), signed at the start. Both maps are pinned with the
+window's other maps (NEW-2): an agent restart reuses them, and a call
+between its two hooks keeps its value. A start that does not carry the
+earlier values — an upgrade's first start (a fresh pin root, its
+predecessor's set in the handover), or a pin gone while the set that
+records is pinned — counts as lost only the earlier set's calls really
+in flight (NEW-A): its `TREE_MMAP_LIVE` keys not in this set's, read
+once every program of this set is attached (a call that starts later is
+this set's too) and polled every 20 ms for up to a second; a key there
+at every poll is counted (a call still between its two checks, or a
+value a skipped delete kept on an idle thread: an over-count, one
+refused grant). With them: the predecessor's own counts not answered,
+and a device this start writes that the predecessor's written set
+lacks. A set that cannot be read (another layout) counts one; a
+predecessor with no second check (v0.1.1-alpha: no `mmap_addr` program
+pinned) counts nothing. The count lowers the answer of `TREE_MMAP_LOST`
+by its number, with its causes, and is signed in the handover record
+(`mapping_intents`); a start that cannot count it refuses tree windows.
+install.sh's rollback, refused its window for that count, asks once
+more (the agent answered the count with the refusal). When the kernel cannot make
+the value (memory; before 6.2 also while the kernel's lock of task
+storage is held on that CPU, by a task preempted inside a task-storage
+call on a fully preemptible kernel), the call is refused, signed
+(`shared_map_unfollowed`), only for a caller the freeze judges (an
+outsider in a window); anyone else's but the agent's family's is let
+through and counted in the pinned per-CPU `TREE_MMAP_LOST`, and the
+agent, which reads the count after the census of the frozen code,
+refuses the next grant, named, and answers the count. A call that stays
+under way from before that refused grant until after the next grant's
+census is not seen (declared). Before 6.2 that lock also makes a
+look-up on `mmap_addr` answer nothing: where the call may carry an intent
+(`mmap`, `shmat`, `remap_file_pages`; since NEW-3 read in the call's own
+ABI's table — the 32-bit `mmap2`, `old_mmap`, `ipc` and `shmat` and
+`remap_file_pages`, x32's by the x32 bit, as the kernel dispatches the
+low 32 bits; `TS_COMPAT` unread, either table) and the freeze judges the
+caller, the kernel's delete tells none (`-ENOENT`) from none readable,
+and a call whose intent cannot be read is refused, signed, with no file
+named.
 
 ### 2. PID 1 is no deputy
 

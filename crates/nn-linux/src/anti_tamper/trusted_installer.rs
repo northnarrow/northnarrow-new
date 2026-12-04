@@ -92,6 +92,7 @@
 //!   judges by who acted).
 //! - Each grant, refusal and close appends to the audit log.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1041,13 +1042,35 @@ impl TrustedInstallerOverride {
                 ));
             }
         }
+        // 1b'. (the review of #685, F7) no window while the mount guard is
+        // not armed: its reach would answer "the members' namespace" for
+        // every mount namespace, and a unit's sandbox or a container's
+        // setup would meet the marks
+        match maps.mount_guard_host() {
+            Ok(0) => {
+                return Err(withdrawn(
+                    maps,
+                    "the mount guard is not armed (an offset it needs unknown on this kernel, or \
+                     not attached): the freeze could not tell the window's mount namespace from \
+                     another's"
+                        .to_string(),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return Err(withdrawn(
+                    maps,
+                    format!("the mount guard's state unread: {e}"),
+                ));
+            }
+        }
         // 1c. (lot 2.3b, D5) the system code frozen against outsiders
         let plan = match reader.freeze_plan() {
             Ok(p) => p,
             Err(e) => return Err(withdrawn(maps, format!("the frozen objects: {e}"))),
         };
-        for mark in plan {
-            let written = match mark {
+        for mark in &plan {
+            let written = match *mark {
                 FreezeMark::Inode(key, reach) => maps.put_frozen_inode(key, [generation, reach]),
                 FreezeMark::Name(name, reach) => maps.put_frozen_name(name, [generation, reach]),
             };
@@ -1055,6 +1078,54 @@ impl TrustedInstallerOverride {
                 return Err(withdrawn(maps, format!("a frozen object not written: {e}")));
             }
         }
+        // 1c+. (the fourth re-check of #685, NEW-B) the devices that hold
+        // the marks, on which alone a shared mapping records its intent: one
+        // added since the last write (a call on it was not followed before)
+        // counts one lost mapping, which this grant's own check refuses (3c')
+        let devices = match reader.code_devices(&plan) {
+            Ok(d) => d,
+            Err(e) => {
+                return Err(withdrawn(
+                    maps,
+                    format!("the devices of the frozen code: {e}"),
+                ));
+            }
+        };
+        match maps.add_code_devices(&devices) {
+            Ok(0) => {}
+            Ok(_) => {
+                if let Err(e) = maps.count_agent_lost(1, common::window_tree::LOST_BY_DEVICES) {
+                    return Err(withdrawn(
+                        maps,
+                        format!(
+                            "a device added to the devices of the frozen code, not counted: {e}"
+                        ),
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err(withdrawn(
+                    maps,
+                    format!("the devices of the frozen code not written: {e}"),
+                ));
+            }
+        }
+        // 1c'. (the review of #685's adversarial pass, C1) the frozen files
+        // with other names, marked by their inode before the grant is
+        // pending: a write through one is judged from the pending grant on
+        let census = match aliases_before(maps, reader.census(), generation) {
+            Ok(c) => c,
+            Err(e) => return Err(withdrawn(maps, e)),
+        };
+        // 1c''. (the re-check of #685, N1) the mounts that hold the frozen
+        // code, by their id and their place, before the grant is pending:
+        // an outsider's unmount that would take one — itself, or by the
+        // kernel's propagation of an unmount at its place, whatever mount
+        // sits there — is refused from the pending grant on
+        let held_mounts = match frozen_mounts_marked(maps, reader, generation) {
+            Ok(k) => k,
+            Err(e) => return Err(withdrawn(maps, e)),
+        };
         // 1d. (lot 2.3b, D5) PID 1's environment, watched: detected, not
         // refused (no file holds it). The fix round of #654 (decision 5):
         // tried again after a wait; still unread, the window opens degraded
@@ -1114,10 +1185,33 @@ impl TrustedInstallerOverride {
                 format!("{FS_GRANT_V2_MAP_NAME} not written: {e}"),
             ));
         }
-        // 3b. the code planted before the window, checked while no outsider
-        // can change it any more
-        match gate.while_pending() {
-            Ok(n) => merge_notes(&mut gate_notes, n),
+        // 3b. (lot 2.8e, the adversarial pass) the frozen objects found
+        // again, now that no outsider can rename one: a directory put in
+        // the place of one between the first look and the freeze would be
+        // free, its predecessor marked
+        if let Some(why) = plan_moved(&plan, reader.freeze_plan()) {
+            let _ = maps.write_grant(FsGrantV2::default());
+            return Err(withdrawn(maps, why));
+        }
+        // 3b'. (the re-check of #685, N1) and the mounts that hold it: one
+        // laid or taken between their first read and the pending grant
+        // would be held by nothing
+        if let Some(why) = mounts_moved(&held_mounts, reader.frozen_mounts()) {
+            let _ = maps.write_grant(FsGrantV2::default());
+            return Err(withdrawn(maps, why));
+        }
+        // 3c. the code planted before the window, checked while no outsider
+        // can change it any more; then (the review of #685, F2, F3) the
+        // census of the frozen code: no shared writable mapping of it, by
+        // the kernel's own count of each frozen file, and its other names
+        // marked by the inode
+        let checked = gate.while_pending();
+        let pending_checks = checked.and_then(|n| census_of(maps, &census).map(|c| (n, c)));
+        match pending_checks {
+            Ok((n, c)) => {
+                merge_notes(&mut gate_notes, n);
+                merge_notes(&mut gate_notes, c);
+            }
             Err(why) => {
                 let zeroed = maps.write_grant(FsGrantV2::default());
                 let why = withdrawn(maps, why);
@@ -1130,7 +1224,15 @@ impl TrustedInstallerOverride {
                 });
             }
         }
-        // 3c. whole: the lift
+        // 3c'. (the second re-check of #685, R1) the shared writable
+        // mappings whose second check the kernel could not record since
+        // the last grant, read once the census has run: one may have been
+        // linked after it
+        if let Some(why) = mmap_lost(maps) {
+            let _ = maps.write_grant(FsGrantV2::default());
+            return Err(withdrawn(maps, why));
+        }
+        // 3d. whole: the lift
         if let Err(e) = maps.write_grant(grant) {
             let _ = maps.write_grant(FsGrantV2::default());
             return Err(withdrawn(
@@ -1958,9 +2060,29 @@ pub trait LineReader {
     fn freeze_plan(&self) -> std::result::Result<Vec<FreezeMark>, String> {
         Ok(Vec::new())
     }
+    /// The fourth re-check of #685 (NEW-B): the devices on which a file
+    /// records a mapping intent — `plan`'s ([`plan_devices`]) and, on the
+    /// host, their file systems' ([`frozen_sb_devices`]). A test's reader:
+    /// the plan's.
+    fn code_devices(&self, plan: &[FreezeMark]) -> std::result::Result<Vec<u64>, String> {
+        Ok(plan_devices(plan))
+    }
     /// Lot 2.3b (D5): PID 1's manager environment (systemd's
     /// `Environment`, what `systemctl set-environment` changes).
     fn pid1_env(&self) -> std::result::Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+    /// The review of #685 (F2, F3): the census of the frozen code's host
+    /// (`super::census`). None: no census can be taken, and no tree grant
+    /// opens.
+    fn census(&self) -> Option<Arc<dyn super::census::CensusHost>> {
+        None
+    }
+    /// The re-check of #685 (N1): the keys of the mounts of PID 1's
+    /// namespace that hold the frozen code (`mount_guard::frozen_mounts` of
+    /// [`frozen_mount_points`]: by id, by place under any group). A test's
+    /// reader: none.
+    fn frozen_mounts(&self) -> std::result::Result<Vec<InodeKey>, String> {
         Ok(Vec::new())
     }
     /// The fix round of #654 (decision 5): wait `d` before a read is tried
@@ -2112,6 +2234,15 @@ impl LineReader for PeerPinned<'_> {
     fn freeze_plan(&self) -> std::result::Result<Vec<FreezeMark>, String> {
         self.inner.freeze_plan()
     }
+    fn code_devices(&self, plan: &[FreezeMark]) -> std::result::Result<Vec<u64>, String> {
+        self.inner.code_devices(plan)
+    }
+    fn census(&self) -> Option<Arc<dyn super::census::CensusHost>> {
+        self.inner.census()
+    }
+    fn frozen_mounts(&self) -> std::result::Result<Vec<InodeKey>, String> {
+        self.inner.frozen_mounts()
+    }
     fn pid1_env(&self) -> std::result::Result<Vec<String>, String> {
         self.inner.pid1_env()
     }
@@ -2147,6 +2278,110 @@ pub enum FreezeMark {
     Name(common::wire::FrozenName, u64),
 }
 
+/// The re-check of #685 (N1): the mounts that hold the frozen code
+/// (`reader.frozen_mounts()`), each key written into `FROZEN_MOUNTS` for
+/// the window `generation`; unread, too many
+/// (`common::wire::FROZEN_MOUNTS_MAX`) or a key not written refuses, named.
+fn frozen_mounts_marked(
+    maps: &mut dyn TreeMaps,
+    reader: &dyn LineReader,
+    generation: u64,
+) -> std::result::Result<Vec<InodeKey>, String> {
+    let keys = reader
+        .frozen_mounts()
+        .map_err(|e| format!("the mounts that hold the frozen code: {e}"))?;
+    if keys.len() > common::wire::FROZEN_MOUNTS_MAX as usize {
+        return Err(format!(
+            "the mounts that hold the frozen code: {} keys, more than the {}",
+            keys.len(),
+            common::wire::FROZEN_MOUNTS_MAX
+        ));
+    }
+    for k in &keys {
+        maps.put_frozen_mount(*k, generation)
+            .map_err(|e| format!("a mount that holds the frozen code not written: {e}"))?;
+    }
+    Ok(keys)
+}
+
+/// The re-check of #685 (N1): the mounts that hold the frozen code read
+/// again once the grant is pending (`now`), against those marked before
+/// (`marked`): another set — a cover laid or taken in between, a mount
+/// moved — or a read that fails withdraws the window, named.
+pub fn mounts_moved(
+    marked: &[InodeKey],
+    now: std::result::Result<Vec<InodeKey>, String>,
+) -> Option<String> {
+    match now {
+        Err(e) => Some(format!(
+            "the mounts that hold the frozen code, read again while the grant was pending: {e}"
+        )),
+        Ok(now) => {
+            let gone = marked.iter().filter(|k| !now.contains(k)).count();
+            let new = now.iter().filter(|k| !marked.contains(k)).count();
+            (gone + new > 0).then(|| {
+                format!(
+                    "the mounts that hold the frozen code changed while the window was armed \
+                     ({gone} keys gone, {new} new)"
+                )
+            })
+        }
+    }
+}
+
+/// Lot 2.8e (the adversarial pass): why the frozen objects found `again`
+/// (once the freeze is in force) are not those the window marked
+/// (`armed`) — an object replaced, made or removed in between, or not
+/// found again; `None` when they are the same.
+pub fn plan_moved(
+    armed: &[FreezeMark],
+    again: std::result::Result<Vec<FreezeMark>, String>,
+) -> Option<String> {
+    let again = match again {
+        Ok(a) => a,
+        Err(e) => return Some(format!("the frozen objects not found again: {e}")),
+    };
+    let name = |m: &FreezeMark| match m {
+        FreezeMark::Inode(k, r) => format!("inode {}:{} (reach {r})", k.dev, k.ino),
+        FreezeMark::Name(n, r) => format!(
+            "a name in directory {}:{} (reach {r})",
+            n.dir.dev, n.dir.ino
+        ),
+    };
+    let gone = armed.iter().find(|m| !again.contains(m));
+    let new = again.iter().find(|m| !armed.contains(m));
+    match (gone, new) {
+        (None, None) => None,
+        (g, n) => Some(format!(
+            "the frozen objects changed while the window was armed (a directory replaced in \
+             between?): {}{}",
+            g.map(|m| format!("marked {}, no longer found", name(m)))
+                .unwrap_or_default(),
+            n.map(|m| format!(
+                "{}found {}, not marked",
+                if g.is_some() { "; " } else { "" },
+                name(m)
+            ))
+            .unwrap_or_default()
+        )),
+    }
+}
+
+/// The re-check of #685 (N1): the paths whose mounts hold the frozen code
+/// (`mount_guard::frozen_mount_keys`) — every frozen subtree and every
+/// object frozen by its own mark (the ancestors): a mount any of their
+/// lookups crosses (a cover laid at `/etc/apt`, a `/usr` or `/var` of its
+/// own). A prefix's code mark alone holds no mount (`/boot`, `/opt`: an
+/// automount's expiry), nor `/`'s hold (it sits at no place).
+pub fn frozen_mount_points() -> Vec<&'static str> {
+    use nn_core::anti_tamper::trusted_installer::{FROZEN, Freeze};
+    FROZEN
+        .iter()
+        .filter(|(_, how)| matches!(how, Freeze::Subtree | Freeze::SelfOnly))
+        .map(|(p, _)| *p)
+        .collect()
+}
+
 /// Lot 2.3b (D5): the window's frozen objects
 /// (`nn_core::anti_tamper::trusted_installer::FROZEN`) as `stat` (an
 /// object's key, `None` when it does not exist) finds them: each existing
@@ -2159,6 +2394,7 @@ pub fn freeze_plan(stat: &dyn Fn(&Path) -> Option<InodeKey>) -> Vec<FreezeMark> 
         Freeze::Subtree => common::wire::FROZEN_SUBTREE,
         Freeze::SelfOnly => common::wire::FROZEN_SELF,
         Freeze::Code => common::wire::FROZEN_CODE,
+        Freeze::Held => common::wire::FROZEN_HOLD,
     };
     let mut inodes: Vec<(InodeKey, u64)> = Vec::new();
     for (path, how) in FROZEN {
@@ -2169,10 +2405,26 @@ pub fn freeze_plan(stat: &dyn Fn(&Path) -> Option<InodeKey>) -> Vec<FreezeMark> 
             }
         }
     }
+    // Lot 2.8e (D5's alias model): each device holding a subtree's or a
+    // prefix's mark, once (`{dev, ino: 0}`): what the inode's own rule reads
+    // for an object no walk can place, or placed by another of its names
+    let mut devices: Vec<u64> = Vec::new();
+    for (k, f) in &inodes {
+        let content = f & (common::wire::FROZEN_SUBTREE | common::wire::FROZEN_CODE) != 0;
+        if content && !devices.contains(&k.dev) {
+            devices.push(k.dev);
+        }
+    }
     let mut out: Vec<FreezeMark> = inodes
         .into_iter()
         .map(|(k, f)| FreezeMark::Inode(k, f))
         .collect();
+    out.extend(devices.into_iter().map(|d| {
+        FreezeMark::Inode(
+            common::window_tree::device_mark_key(d),
+            common::wire::FROZEN_DEVICE,
+        )
+    }));
     for (parent, name, how) in frozen_names() {
         if let Some(dir) = stat(Path::new(parent)) {
             out.push(FreezeMark::Name(
@@ -2344,6 +2596,24 @@ impl LineReader for ProcFs<'_> {
 
     fn freeze_plan(&self) -> std::result::Result<Vec<FreezeMark>, String> {
         Ok(freeze_plan(&stat_key))
+    }
+
+    fn code_devices(&self, plan: &[FreezeMark]) -> std::result::Result<Vec<u64>, String> {
+        let mut devs = plan_devices(plan);
+        for d in frozen_sb_devices()? {
+            if !devs.contains(&d) {
+                devs.push(d);
+            }
+        }
+        Ok(devs)
+    }
+
+    fn census(&self) -> Option<Arc<dyn super::census::CensusHost>> {
+        Some(Arc::new(super::census::HostCensus))
+    }
+
+    fn frozen_mounts(&self) -> std::result::Result<Vec<InodeKey>, String> {
+        super::mount_guard::frozen_mounts(&frozen_mount_points())
     }
 
     fn pause(&self, d: Duration) {
@@ -2751,6 +3021,482 @@ fn merge_notes(notes: &mut serde_json::Value, more: serde_json::Value) {
     }
 }
 
+/// The census of the frozen code as armed: its host, its roots, the
+/// frozen files with other names marked before the grant was pending
+/// ([`aliases_before`]), and how long that took.
+struct Census {
+    host: Arc<dyn super::census::CensusHost>,
+    roots: Vec<super::census::Root>,
+    known: HashSet<InodeKey>,
+    millis: u64,
+}
+
+/// The census's two walks (`super::census::run`'s jobs): the subtrees'
+/// roots, every regular file; the prefixes', their code-class files, the
+/// subtrees passed over. The mount points are read here, on the caller's
+/// thread (`host.points()`): a census thread's own read of a file would be
+/// a `stat` the kernel counts.
+fn census_jobs(
+    host: &Arc<dyn super::census::CensusHost>,
+    roots: &[super::census::Root],
+    deadline: Instant,
+) -> [Option<super::census::Job>; 2] {
+    use common::window_tree::{CENSUS_CODE, CENSUS_SUBTREE};
+    let of = |region: u64| -> Vec<PathBuf> {
+        roots
+            .iter()
+            .filter(|(_, r)| *r == region)
+            .map(|(p, _)| p.clone())
+            .collect()
+    };
+    let (sub, code, skip) = (of(CENSUS_SUBTREE), of(CENSUS_CODE), of(CENSUS_SUBTREE));
+    let points = Arc::new(host.points());
+    let p2 = Arc::clone(&points);
+    [
+        Some(Box::new(move |h| {
+            h.walk(&sub, CENSUS_SUBTREE, &[], &points, deadline)
+        })),
+        Some(Box::new(move |h| {
+            h.walk(&code, CENSUS_CODE, &skip, &p2, deadline)
+        })),
+    ]
+}
+
+/// The walks' frozen files with other names, each inode once.
+fn census_aliases(walked: &[super::census::Walked; 2]) -> Vec<(InodeKey, PathBuf)> {
+    let mut aliases: Vec<(InodeKey, PathBuf)> = Vec::new();
+    for (k, p) in walked.iter().flat_map(|w| w.aliases.iter()) {
+        if !aliases.iter().any(|(a, _)| a == k) {
+            aliases.push((*k, p.clone()));
+        }
+    }
+    aliases
+}
+
+/// The review of #685 (F3) and its adversarial pass (C1): before the grant
+/// is pending — the frozen marks written, nobody lifted — the frozen
+/// regular files with other names (a hard link made before the window, in
+/// a directory no mark covers), each marked by its inode
+/// (`FROZEN_ALIASES`, the window's `generation`): from the pending grant
+/// on, a write, a mode, an attribute or a shared writable mapping through
+/// any of its names is judged as through its frozen one, and no new name
+/// can be made for it. A walk of its own on the reader's census `host` (no
+/// count: the kernel's slot is not written); the census ([`census_of`])
+/// refuses a grant whose walk finds one more (a name made between the two
+/// walks).
+fn aliases_before(
+    maps: &mut dyn TreeMaps,
+    host: Option<Arc<dyn super::census::CensusHost>>,
+    generation: u64,
+) -> std::result::Result<Census, String> {
+    use super::census::CENSUS_DEADLINE;
+    let Some(host) = host else {
+        return Err("the census of the frozen code cannot be taken on this host".to_string());
+    };
+    let t0 = Instant::now();
+    let roots = host
+        .roots()
+        .map_err(|e| format!("the census of the frozen code: a root unread: {e}"))?;
+    let deadline = t0 + CENSUS_DEADLINE;
+    let walked = super::census::run(
+        &host,
+        census_jobs(&host, &roots, deadline),
+        None,
+        &mut |_| Ok(()),
+        deadline,
+    )
+    .map_err(|e| {
+        format!("the census of the frozen code (its other names, before the window): {e}")
+    })?;
+    let aliases = census_aliases(&walked);
+    if aliases.len() > common::wire::FROZEN_ALIASES_MAX as usize {
+        return Err(format!(
+            "the census of the frozen code: {} frozen files have other names, more than the {} \
+             the kernel holds",
+            aliases.len(),
+            common::wire::FROZEN_ALIASES_MAX
+        ));
+    }
+    for (k, _) in &aliases {
+        maps.put_frozen_alias(*k, generation)
+            .map_err(|e| format!("a frozen file's other names not marked: {e}"))?;
+    }
+    Ok(Census {
+        host,
+        roots,
+        known: aliases.iter().map(|(k, _)| *k).collect(),
+        millis: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+    })
+}
+
+/// The review of #685 (F2): the census of the frozen code while the grant
+/// is pending (`super::census`): each frozen regular file `stat`ed on the
+/// census's threads and its shared writable mappings counted by the
+/// kernel, the census's own file first (its adversarial pass, B5); a
+/// frozen file with another name [`aliases_before`] did not mark refuses
+/// (its adversarial pass, C1). Its notes, or the refusal.
+fn census_of(
+    maps: &mut dyn TreeMaps,
+    census: &Census,
+) -> std::result::Result<serde_json::Value, String> {
+    use super::census::{CENSUS_DEADLINE, Refusal};
+    let t0 = Instant::now();
+    let deadline = t0 + CENSUS_DEADLINE;
+    let named = |r: Refusal| match r {
+        Refusal::Other(why) => format!("the census of the frozen code: {why}"),
+        Refusal::Hits { count, keys } => {
+            let (h, roots, keys2) = (Arc::clone(&census.host), census.roots.clone(), keys.clone());
+            let until = Instant::now() + CENSUS_DEADLINE;
+            let found = super::census::bounded(move || h.find(&roots, &keys2, until), until);
+            super::census::hits_message(count, &keys, &found.unwrap_or_default())
+        }
+    };
+    let walked = census_pass(
+        maps,
+        &census.host,
+        census_jobs(&census.host, &census.roots, deadline),
+        deadline,
+    )
+    .map_err(named)?;
+    let aliases = census_aliases(&walked);
+    let late: Vec<String> = aliases
+        .iter()
+        .filter(|(k, _)| !census.known.contains(k))
+        .map(|(_, p)| p.display().to_string())
+        .collect();
+    if !late.is_empty() {
+        return Err(format!(
+            "the census of the frozen code: {} frozen file(s) gained another name while the window \
+             was armed ({}): find the other name with `find / -xdev -samefile <file>`, remove it, \
+             and ask for the window again",
+            late.len(),
+            late.iter().take(4).cloned().collect::<Vec<_>>().join("; ")
+        ));
+    }
+    Ok(serde_json::json!({ "census": {
+        "files": walked[0].files + walked[1].files,
+        "names": walked[0].names + walked[1].names,
+        "aliases": aliases.len(),
+        "millis": census.millis.saturating_add(u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX)),
+    } }))
+}
+
+/// One census pass (`super::census::run`), with the census's own file:
+/// the kernel's slot read, then emptied whatever the pass answered, and
+/// judged against the walks.
+fn census_pass(
+    maps: &mut dyn TreeMaps,
+    host: &Arc<dyn super::census::CensusHost>,
+    jobs: [Option<super::census::Job>; 2],
+    deadline: Instant,
+) -> std::result::Result<[super::census::Walked; 2], super::census::Refusal> {
+    use super::census::Refusal;
+    use common::window_tree::CENSUS_SLOT_WORDS;
+    let name = common::wire::FROZEN_CENSUS_MAP_NAME;
+    let canary = host.canary().map_err(Refusal::Other)?;
+    let ran = super::census::run(
+        host,
+        jobs,
+        canary.as_ref(),
+        &mut |s| maps.write_census(s),
+        deadline,
+    );
+    let slot = maps.read_census();
+    let emptied = maps.write_census([0; CENSUS_SLOT_WORDS]);
+    let given = canary.is_some();
+    drop(canary);
+    let walked = ran.map_err(Refusal::Other)?;
+    let slot = slot.map_err(|e| Refusal::Other(format!("{name} unread: {e}")))?;
+    emptied.map_err(|e| Refusal::Other(format!("{name} not emptied: {e}")))?;
+    super::census::judge([walked[0].files, walked[1].files], &slot, given)?;
+    Ok(walked)
+}
+
+/// The second re-check of #685 (R1): `TREE_MMAP_LOST` read
+/// ([`TreeMaps::mmap_lost`]). Its fourth re-check (P3-1): each cause's
+/// count beside its count at the agent's last answer, so that a refusal
+/// names its own causes, never an earlier one's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MmapLost {
+    /// Every CPU's count of the mappings whose second check was lost,
+    /// summed (`MMAP_LOST_COUNT`).
+    pub counted: u64,
+    /// The agent's last answer, lowered by what it counted itself since
+    /// (`MMAP_LOST_ACK`, one CPU's slot).
+    pub answered: u64,
+    /// The third re-check of #685 (NEW-1): of the count, those past the cap
+    /// of live intents, summed (`MMAP_LOST_CAP`) — and (P3-1) that sum at
+    /// the last answer (`MMAP_LOST_CAP_ACK`).
+    pub capped: u64,
+    pub capped_answered: u64,
+    /// The fourth re-check (P3-1): those whose reservation the kernel
+    /// refused with another errno, summed (`MMAP_LOST_ERR`), at the last
+    /// answer (`MMAP_LOST_ERR_ACK`), and the errnos the CPUs last saw
+    /// (`MMAP_LOST_ERRNO`: three distinct at most, 0 none).
+    pub errs: u64,
+    pub errs_answered: u64,
+    pub errnos: [u64; 3],
+    /// The fourth re-check (NEW-A, NEW-B): the agent's own count
+    /// (`MMAP_LOST_AGENT`), at the last answer (`MMAP_LOST_AGENT_ACK`), and
+    /// its causes since (`MMAP_LOST_AGENT_CAUSES`, `LOST_BY_*` bits).
+    pub agent: u64,
+    pub agent_answered: u64,
+    pub agent_causes: u64,
+}
+
+/// The second re-check of #685 (R1): the grant's refusal when the count of
+/// the shared writable mappings whose second check was not followed
+/// (`TREE_MMAP_LOST`: a mapping of a file opened for writing made outside a
+/// window whose intent the kernel could not record; its fourth re-check: or
+/// one the agent counted, a call between its two checks across a change of
+/// its programs) moved since the agent's last answer — answered here, so
+/// that asking again opens the window when no other is lost; or when the
+/// count cannot be read (closed: such a mapping could have been linked
+/// after the census, unseen). Its fourth re-check (NEW-A, b): the refusal
+/// begins with `MMAP_LOST_REFUSAL_MARK`, which the installer's rollback
+/// reads to ask once more.
+fn mmap_lost(maps: &mut dyn TreeMaps) -> Option<String> {
+    use common::window_tree::MMAP_LOST_REFUSAL_MARK;
+    use common::wire::TREE_MMAP_LOST_MAP_NAME;
+    let lost = match maps.mmap_lost() {
+        Ok(v) => v,
+        Err(e) => {
+            return Some(format!(
+                "{TREE_MMAP_LOST_MAP_NAME} unread ({e}): the shared writable mappings whose \
+                 second check was not followed cannot be counted"
+            ));
+        }
+    };
+    if !common::window_tree::mmap_lost_refuses(lost.counted, lost.answered) {
+        return None;
+    }
+    let why = format!(
+        "{MMAP_LOST_REFUSAL_MARK} {} shared writable mapping(s) of a file opened for writing \
+         since the last grant whose second check was not followed ({TREE_MMAP_LOST_MAP_NAME}: {}) \
+         — one could have been linked after the census of the frozen code; asking again opens \
+         the window if no other is lost",
+        lost.counted.wrapping_sub(lost.answered),
+        mmap_lost_causes(&lost)
+    );
+    Some(match maps.answer_mmap_lost(&lost) {
+        Ok(()) => why,
+        Err(e) => {
+            format!("{why} (and the count not answered: {e} — the next grant is refused too)")
+        }
+    })
+}
+
+/// The third re-check of #685: the causes of the lost mappings' count. Its
+/// fourth re-check (P3-1): this refusal's own — each cause's count since
+/// the last answer (`lost`), named as what it is: past the cap of live
+/// intents (`-E2BIG`), a reservation the kernel refused with another errno
+/// (named), the agent's own counts (their causes), and the rest: the
+/// thread's record not made (no memory; before 6.2, the kernel's lock of
+/// task storage busy on that CPU — the helper cannot tell which). Counts
+/// read while the programs count are cut to the total: a label may lag by
+/// a call, never the refusal.
+fn mmap_lost_causes(lost: &MmapLost) -> String {
+    use common::window_tree::{
+        LOST_BY_CARRIED, LOST_BY_DEVICES, LOST_BY_IN_FLIGHT, LOST_BY_UNREAD, MMAP_INTENT_LIVE_MAX,
+    };
+    let total = lost.counted.wrapping_sub(lost.answered);
+    let agent = lost.agent.wrapping_sub(lost.agent_answered).min(total);
+    let programs = total - agent;
+    let capped = lost.capped.wrapping_sub(lost.capped_answered).min(programs);
+    let errs = lost
+        .errs
+        .wrapping_sub(lost.errs_answered)
+        .min(programs - capped);
+    let unmade = programs - capped - errs;
+    let mut causes = Vec::new();
+    if capped > 0 {
+        causes.push(format!(
+            "{capped} past the cap of {MMAP_INTENT_LIVE_MAX} mapping calls between their two \
+             checks (E2BIG)"
+        ));
+    }
+    if errs > 0 {
+        let named: Vec<String> = lost
+            .errnos
+            .iter()
+            .filter(|e| **e != 0)
+            .map(|e| format!("errno {e}"))
+            .collect();
+        causes.push(format!(
+            "{errs} whose reservation the kernel refused ({})",
+            if named.is_empty() {
+                "errno unread".to_string()
+            } else {
+                named.join(", ")
+            }
+        ));
+    }
+    if unmade > 0 {
+        causes.push(format!(
+            "{unmade} whose record the kernel did not make (no memory; before 6.2, the kernel's \
+             lock of task storage busy on that CPU)"
+        ));
+    }
+    if agent > 0 {
+        let mut by = Vec::new();
+        if lost.agent_causes & LOST_BY_IN_FLIGHT != 0 {
+            by.push(
+                "a mapping call between its two checks across a change of the agent's programs \
+                 (an upgrade's handover, or the intents' pin gone)",
+            );
+        }
+        if lost.agent_causes & LOST_BY_CARRIED != 0 {
+            by.push("the predecessor's own count, not answered by a grant before its upgrade");
+        }
+        if lost.agent_causes & LOST_BY_UNREAD != 0 {
+            by.push("an earlier set's intents that could not be read (one counted: closed)");
+        }
+        if lost.agent_causes & LOST_BY_DEVICES != 0 {
+            by.push(
+                "a device added to the devices of the frozen code (a call on it was not followed \
+                 before)",
+            );
+        }
+        if by.is_empty() {
+            by.push("no cause recorded");
+        }
+        causes.push(format!("{agent} counted by the agent: {}", by.join("; ")));
+    }
+    causes.join(", ")
+}
+
+/// The fourth re-check of #685 (NEW-A, NEW-B): the agent's own count of
+/// `n` mappings whose second check no set followed (`causes`: `LOST_BY_*`
+/// bits) — its answer lowered first (`mmap_lost_lowered`: the next grant
+/// refused), then its own count and causes (the refusal's words). Its own
+/// writes, the same in every CPU's slot.
+pub(crate) fn count_agent_lost(
+    lost: &aya::maps::PerCpuArray<MapData, u64>,
+    n: u64,
+    causes: u64,
+) -> std::result::Result<(), String> {
+    use antitamper_bpf::per_cpu;
+    use common::window_tree::{
+        MMAP_LOST_ACK, MMAP_LOST_AGENT, MMAP_LOST_AGENT_CAUSES, mmap_lost_lowered,
+    };
+    if n == 0 {
+        return Ok(());
+    }
+    let first = |slot| {
+        per_cpu::get(lost, slot)
+            .map_err(|e| e.to_string())?
+            .first()
+            .copied()
+            .ok_or_else(|| "no CPU's slot".to_string())
+    };
+    let answered = first(MMAP_LOST_ACK)?;
+    let agent = first(MMAP_LOST_AGENT)?;
+    let bits = first(MMAP_LOST_AGENT_CAUSES)?;
+    per_cpu::set(lost, MMAP_LOST_ACK, mmap_lost_lowered(answered, n), 0)
+        .map_err(|e| e.to_string())?;
+    per_cpu::set(lost, MMAP_LOST_AGENT, agent.wrapping_add(n), 0).map_err(|e| e.to_string())?;
+    per_cpu::set(lost, MMAP_LOST_AGENT_CAUSES, bits | causes, 0).map_err(|e| e.to_string())
+}
+
+/// The fourth re-check of #685 (NEW-B): the devices of `plan`'s marks —
+/// each inode's (a device's own mark too) and each name's directory's —
+/// on which the freeze judges a file (`common::window_tree::
+/// intent_device_judged`).
+pub fn plan_devices(plan: &[FreezeMark]) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    for m in plan {
+        let dev = match m {
+            FreezeMark::Inode(k, _) => k.dev,
+            FreezeMark::Name(n, _) => n.dir.dev,
+        };
+        if dev != common::window_tree::CODE_DEVS_WRITTEN && !out.contains(&dev) {
+            out.push(dev);
+        }
+    }
+    out
+}
+
+/// The fourth re-check of #685 (NEW-B): the devices of the file systems
+/// (super blocks) that hold the frozen objects — each existing path of
+/// `FROZEN` and each directory of `frozen_names()`, opened `O_PATH`
+/// beneath its view (a last link followed, as [`stat_key`]), its mount
+/// found by `statx`'s mount id in the agent's table or PID 1's, its
+/// `major:minor` in the kernel's form: a btrfs file system's own device,
+/// which its subvolumes' files carry beside their subvolume's (the freeze's
+/// walk crosses them). An object that does not exist holds no mark. `Err`
+/// when one cannot be placed: every file records then (closed).
+pub fn frozen_sb_devices() -> std::result::Result<Vec<u64>, String> {
+    use nn_core::anti_tamper::trusted_installer::{FROZEN, frozen_names};
+    let mut paths: Vec<&str> = FROZEN.iter().map(|(p, _)| *p).collect();
+    for (parent, _, _) in frozen_names() {
+        paths.push(parent);
+    }
+    let mut tables: Vec<crate::mountinfo::MountTable> = Vec::new();
+    let mut out: Vec<u64> = Vec::new();
+    for p in paths {
+        let f = match antitamper_bpf::kernel_roots::open(
+            Path::new(p),
+            libc::O_PATH | libc::O_CLOEXEC,
+        ) {
+            Ok(f) => f,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(libc::ENOTDIR) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(format!("{p}: {e}")),
+        };
+        let c = antitamper_bpf::kernel_roots::cached(&f).map_err(|e| format!("{p}: {e}"))?;
+        if c.mnt_id == 0 {
+            return Err(format!("{p}: no mount id (statx)"));
+        }
+        if tables.is_empty() {
+            for t in ["/proc/self/mountinfo", "/proc/1/mountinfo"] {
+                let text = crate::mountinfo::read_bytes(Path::new(t))
+                    .map_err(|e| format!("{t}: {e:#}"))?;
+                tables.push(crate::mountinfo::parse(&text));
+            }
+        }
+        let dev = tables
+            .iter()
+            .find_map(|t| t.entries.iter().find(|m| m.id == c.mnt_id))
+            .map(|m| m.kernel_dev())
+            .ok_or_else(|| format!("{p}: mount {} in neither table", c.mnt_id))?;
+        if dev != common::window_tree::CODE_DEVS_WRITTEN && !out.contains(&dev) {
+            out.push(dev);
+        }
+    }
+    Ok(out)
+}
+
+/// The fourth re-check of #685 (NEW-B): the devices on which a file
+/// records a mapping intent now — the marks' ([`plan_devices`] of
+/// [`freeze_plan`]) and their file systems' ([`frozen_sb_devices`]).
+pub fn code_devices_now() -> std::result::Result<Vec<u64>, String> {
+    let mut devs = plan_devices(&freeze_plan(&stat_key));
+    for d in frozen_sb_devices()? {
+        if !devs.contains(&d) {
+            devs.push(d);
+        }
+    }
+    Ok(devs)
+}
+
+/// The fourth re-check of #685 (NEW-B): `devs` written into the pin
+/// root's `TREE_CODE_DEVS` ([`TreeMaps::add_code_devices`]); how many were
+/// added to a set written before (each start and grant: a call on one was
+/// not followed before — the caller counts one).
+pub fn write_code_devices(root: &Path, devs: &[u64]) -> std::result::Result<usize, String> {
+    PinnedTreeMaps(root).add_code_devices(devs)
+}
+
+/// The fourth re-check of #685 (NEW-A, NEW-B): [`count_agent_lost`] into
+/// the pin root's `TREE_MMAP_LOST`.
+pub fn count_agent_lost_at(root: &Path, n: u64, causes: u64) -> std::result::Result<(), String> {
+    count_agent_lost(&PinnedTreeMaps(root).lost()?, n, causes)
+}
+
 /// A refused arming's members taken out again; `why`, with what could not
 /// be taken out.
 fn withdrawn(maps: &mut dyn TreeMaps, why: String) -> String {
@@ -2775,6 +3521,38 @@ trait TreeMaps {
     fn read_closed(&mut self) -> std::result::Result<[u64; 2], String>;
     /// `TREE_CLOSED[0] = [0, 0]`.
     fn zero_closed(&mut self) -> std::result::Result<(), String>;
+    /// The second re-check of #685 (R1): `TREE_MMAP_LOST` — every CPU's
+    /// count of the mappings whose second check was lost, summed, and the
+    /// agent's last answer; its third and fourth re-checks: and their
+    /// causes counted, with their counts at the last answer ([`MmapLost`]).
+    /// No default: a map set that cannot read it refuses every grant
+    /// ([`mmap_lost`]).
+    fn mmap_lost(&mut self) -> std::result::Result<MmapLost, String>;
+    /// The second re-check of #685 (R1): `TREE_MMAP_LOST` answered — its
+    /// answer set to `read.counted`; its fourth re-check (P3-1): each
+    /// cause's count at this answer, the agent's causes emptied. The causes
+    /// first, the answer last: an answer not written refuses the next grant
+    /// too.
+    fn answer_mmap_lost(&mut self, read: &MmapLost) -> std::result::Result<(), String>;
+    /// The fourth re-check of #685 (NEW-B): `devs` added to
+    /// `TREE_CODE_DEVS` (devices only added, never removed: a device
+    /// recorded for nothing costs nothing), then its word that the set is
+    /// written. How many were added to a set written before (a call on one
+    /// was not followed before them: the caller counts one lost mapping).
+    /// A set that cannot take one more: its word removed (every file
+    /// records, closed), counted as one added. A test's maps: none.
+    fn add_code_devices(&mut self, _devs: &[u64]) -> std::result::Result<usize, String> {
+        Ok(0)
+    }
+    /// The fourth re-check of #685 (NEW-A, NEW-B): the agent's own count of
+    /// `n` lost mappings, by `causes` ([`count_agent_lost`]).
+    fn count_agent_lost(&mut self, n: u64, causes: u64) -> std::result::Result<(), String>;
+    /// The review of #685 (F7): `MOUNT_GUARD_CONF[0]`, PID 1's mount
+    /// namespace as the mount guard judges it (0: the guard not armed).
+    /// A test's maps: armed.
+    fn mount_guard_host(&mut self) -> std::result::Result<u64, String> {
+        Ok(1)
+    }
     /// Lot 2.3a (D7): `TREE_CGROUP_FILES[key] = value` (`[generation,
     /// operation]`). Emptied with the members ([`Self::clear_members`]).
     fn put_cgroup_file(
@@ -2800,9 +3578,40 @@ trait TreeMaps {
     ) -> std::result::Result<(), String> {
         Ok(())
     }
-    /// Lot 2.3b (D5): both frozen maps emptied.
+    /// Lot 2.3b (D5): both frozen maps emptied (the review of #685: and
+    /// `FROZEN_ALIASES`).
     fn clear_frozen(&mut self) -> std::result::Result<(), String> {
         Ok(())
+    }
+    /// The review of #685 (F3): `FROZEN_ALIASES[key] = generation`.
+    fn put_frozen_alias(
+        &mut self,
+        _key: InodeKey,
+        _generation: u64,
+    ) -> std::result::Result<(), String> {
+        Ok(())
+    }
+    /// The re-check of #685 (N1): `FROZEN_MOUNTS[key] = generation`
+    /// (emptied with the other frozen maps, [`Self::clear_frozen`]).
+    fn put_frozen_mount(
+        &mut self,
+        _key: InodeKey,
+        _generation: u64,
+    ) -> std::result::Result<(), String> {
+        Ok(())
+    }
+    /// The review of #685 (F2): `FROZEN_CENSUS[0] = slot`.
+    fn write_census(
+        &mut self,
+        _slot: [u64; common::window_tree::CENSUS_SLOT_WORDS],
+    ) -> std::result::Result<(), String> {
+        Ok(())
+    }
+    /// The review of #685 (F2): `FROZEN_CENSUS[0]`.
+    fn read_census(
+        &mut self,
+    ) -> std::result::Result<[u64; common::window_tree::CENSUS_SLOT_WORDS], String> {
+        Ok([0; common::window_tree::CENSUS_SLOT_WORDS])
     }
     /// Lot 2.3b: `TREE_MEMBERS[tgid]`.
     fn member(&mut self, _tgid: u32) -> std::result::Result<Option<TreeMember>, String> {
@@ -2841,6 +3650,52 @@ impl PinnedTreeMaps<'_> {
 
     fn closed(&self) -> std::result::Result<AyaArray<MapData, [u64; 2]>, String> {
         let name = super::window_tree::TREE_CLOSED_MAP_NAME;
+        AyaArray::try_from(AyaMap::Array(self.open(name)?)).map_err(|e| e.to_string())
+    }
+
+    /// The review of #685 (F3): `FROZEN_ALIASES`.
+    fn aliases(
+        &self,
+    ) -> std::result::Result<aya::maps::HashMap<MapData, super::filesystem::AyaInodeKey, u64>, String>
+    {
+        let name = common::wire::FROZEN_ALIASES_MAP_NAME;
+        aya::maps::HashMap::try_from(AyaMap::HashMap(self.open(name)?)).map_err(|e| e.to_string())
+    }
+
+    /// The re-check of #685 (N1): `FROZEN_MOUNTS`.
+    fn frozen_mounts(
+        &self,
+    ) -> std::result::Result<aya::maps::HashMap<MapData, super::filesystem::AyaInodeKey, u64>, String>
+    {
+        let name = common::wire::FROZEN_MOUNTS_MAP_NAME;
+        aya::maps::HashMap::try_from(AyaMap::HashMap(self.open(name)?)).map_err(|e| e.to_string())
+    }
+
+    /// The review of #685 (F7): `MOUNT_GUARD_CONF` (pinned at each start
+    /// with the guard's other maps).
+    fn guard_conf(&self) -> std::result::Result<AyaArray<MapData, u64>, String> {
+        AyaArray::try_from(AyaMap::Array(self.open("MOUNT_GUARD_CONF")?)).map_err(|e| e.to_string())
+    }
+
+    /// The second re-check of #685 (R1): `TREE_MMAP_LOST`.
+    fn lost(&self) -> std::result::Result<aya::maps::PerCpuArray<MapData, u64>, String> {
+        let name = common::wire::TREE_MMAP_LOST_MAP_NAME;
+        aya::maps::PerCpuArray::try_from(AyaMap::PerCpuArray(self.open(name)?))
+            .map_err(|e| e.to_string())
+    }
+
+    /// The fourth re-check of #685 (NEW-B): `TREE_CODE_DEVS`.
+    fn code_devs(&self) -> std::result::Result<aya::maps::HashMap<MapData, u64, u64>, String> {
+        let name = common::wire::TREE_CODE_DEVS_MAP_NAME;
+        aya::maps::HashMap::try_from(AyaMap::HashMap(self.open(name)?)).map_err(|e| e.to_string())
+    }
+
+    /// The review of #685 (F2): `FROZEN_CENSUS`.
+    fn census_slot(
+        &self,
+    ) -> std::result::Result<AyaArray<MapData, [u64; common::window_tree::CENSUS_SLOT_WORDS]>, String>
+    {
+        let name = common::wire::FROZEN_CENSUS_MAP_NAME;
         AyaArray::try_from(AyaMap::Array(self.open(name)?)).map_err(|e| e.to_string())
     }
 }
@@ -2939,7 +3794,158 @@ impl TreeMaps for PinnedTreeMaps<'_> {
         for k in &names {
             n.remove(k).map_err(|e| e.to_string())?;
         }
+        let mut a = self.aliases()?;
+        let keys: Vec<super::filesystem::AyaInodeKey> =
+            a.keys().filter_map(std::result::Result::ok).collect();
+        for k in &keys {
+            a.remove(k).map_err(|e| e.to_string())?;
+        }
+        // the re-check of #685 (N1): the mounts that held it
+        let mut m = self.frozen_mounts()?;
+        let keys: Vec<super::filesystem::AyaInodeKey> =
+            m.keys().filter_map(std::result::Result::ok).collect();
+        for k in &keys {
+            m.remove(k).map_err(|e| e.to_string())?;
+        }
         Ok(())
+    }
+
+    fn put_frozen_alias(
+        &mut self,
+        key: InodeKey,
+        generation: u64,
+    ) -> std::result::Result<(), String> {
+        self.aliases()?
+            .insert(&super::filesystem::AyaInodeKey(key), &generation, 0)
+            .map_err(|e| e.to_string())
+    }
+
+    fn put_frozen_mount(
+        &mut self,
+        key: InodeKey,
+        generation: u64,
+    ) -> std::result::Result<(), String> {
+        self.frozen_mounts()?
+            .insert(&super::filesystem::AyaInodeKey(key), &generation, 0)
+            .map_err(|e| e.to_string())
+    }
+
+    fn write_census(
+        &mut self,
+        slot: [u64; common::window_tree::CENSUS_SLOT_WORDS],
+    ) -> std::result::Result<(), String> {
+        self.census_slot()?
+            .set(0, &slot, 0)
+            .map_err(|e| e.to_string())
+    }
+
+    fn read_census(
+        &mut self,
+    ) -> std::result::Result<[u64; common::window_tree::CENSUS_SLOT_WORDS], String> {
+        self.census_slot()?.get(&0, 0).map_err(|e| e.to_string())
+    }
+
+    fn mount_guard_host(&mut self) -> std::result::Result<u64, String> {
+        self.guard_conf()?.get(&0, 0).map_err(|e| e.to_string())
+    }
+
+    fn mmap_lost(&mut self) -> std::result::Result<MmapLost, String> {
+        use common::window_tree::{
+            MMAP_LOST_ACK, MMAP_LOST_AGENT, MMAP_LOST_AGENT_ACK, MMAP_LOST_AGENT_CAUSES,
+            MMAP_LOST_CAP, MMAP_LOST_CAP_ACK, MMAP_LOST_COUNT, MMAP_LOST_ERR, MMAP_LOST_ERR_ACK,
+            MMAP_LOST_ERRNO,
+        };
+        let m = self.lost()?;
+        // lot 353 (#563 F2): no per-thread read of /sys by path
+        let sum = |slot| antitamper_bpf::per_cpu::sum(&m, slot).map_err(|e| e.to_string());
+        let first = |slot| {
+            antitamper_bpf::per_cpu::get(&m, slot)
+                .map_err(|e| e.to_string())?
+                .first()
+                .copied()
+                .ok_or_else(|| "no CPU's slot".to_string())
+        };
+        // the count first: a cause read after it holds every loss it holds
+        let counted = sum(MMAP_LOST_COUNT)?;
+        let mut errnos = [0u64; 3];
+        let mut n = 0;
+        for e in antitamper_bpf::per_cpu::get(&m, MMAP_LOST_ERRNO).map_err(|e| e.to_string())? {
+            if e != 0 && n < errnos.len() && !errnos.contains(&e) {
+                errnos[n] = e;
+                n += 1;
+            }
+        }
+        Ok(MmapLost {
+            counted,
+            answered: first(MMAP_LOST_ACK)?,
+            capped: sum(MMAP_LOST_CAP)?,
+            capped_answered: first(MMAP_LOST_CAP_ACK)?,
+            errs: sum(MMAP_LOST_ERR)?,
+            errs_answered: first(MMAP_LOST_ERR_ACK)?,
+            errnos,
+            agent: first(MMAP_LOST_AGENT)?,
+            agent_answered: first(MMAP_LOST_AGENT_ACK)?,
+            agent_causes: first(MMAP_LOST_AGENT_CAUSES)?,
+        })
+    }
+
+    fn answer_mmap_lost(&mut self, read: &MmapLost) -> std::result::Result<(), String> {
+        use common::window_tree::{
+            MMAP_LOST_ACK, MMAP_LOST_AGENT_ACK, MMAP_LOST_AGENT_CAUSES, MMAP_LOST_CAP_ACK,
+            MMAP_LOST_ERR_ACK,
+        };
+        // each in every CPU's slot (the first one read); the answer last
+        let m = self.lost()?;
+        for (slot, v) in [
+            (MMAP_LOST_CAP_ACK, read.capped),
+            (MMAP_LOST_ERR_ACK, read.errs),
+            (MMAP_LOST_AGENT_ACK, read.agent),
+            (MMAP_LOST_AGENT_CAUSES, 0),
+            (MMAP_LOST_ACK, read.counted),
+        ] {
+            antitamper_bpf::per_cpu::set(&m, slot, v, 0).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn add_code_devices(&mut self, devs: &[u64]) -> std::result::Result<usize, String> {
+        use common::window_tree::CODE_DEVS_WRITTEN;
+        let mut h = self.code_devs()?;
+        let present = |h: &aya::maps::HashMap<MapData, u64, u64>, k: u64| match h.get(&k, 0) {
+            Ok(_) => Ok(true),
+            Err(aya::maps::MapError::KeyNotFound) => Ok(false),
+            Err(e) => Err(e.to_string()),
+        };
+        let written = present(&h, CODE_DEVS_WRITTEN)?;
+        let mut added = 0usize;
+        for &d in devs.iter().filter(|d| **d != CODE_DEVS_WRITTEN) {
+            if present(&h, d)? {
+                continue;
+            }
+            if let Err(e) = h.insert(&d, &1, 0) {
+                // full (or refused): every file records from now on
+                if !written {
+                    return Ok(0);
+                }
+                return match h.remove(&CODE_DEVS_WRITTEN) {
+                    Ok(()) | Err(aya::maps::MapError::KeyNotFound) => Ok(added + 1),
+                    Err(r) => Err(format!(
+                        "device {d} not added ({e}) and the filter not lifted ({r})"
+                    )),
+                };
+            }
+            added += 1;
+        }
+        if !written {
+            h.insert(&CODE_DEVS_WRITTEN, &1, 0)
+                .map_err(|e| e.to_string())?;
+            return Ok(0);
+        }
+        Ok(added)
+    }
+
+    fn count_agent_lost(&mut self, n: u64, causes: u64) -> std::result::Result<(), String> {
+        count_agent_lost(&self.lost()?, n, causes)
     }
 
     fn member(&mut self, tgid: u32) -> std::result::Result<Option<TreeMember>, String> {
@@ -3473,9 +4479,83 @@ mod tests {
         grant: FsGrantV2,
         closed: [u64; 2],
         refuse_grant: bool,
+        guard_unarmed: bool,
+        /// `TREE_MMAP_LOST`: the count and the answer
+        lost: (u64, u64),
+        /// `TREE_MMAP_LOST`: the rest of what it holds (the causes, their
+        /// answers, the agent's own count)
+        lost_rest: MmapLost,
+        /// `TREE_MMAP_LOST` unreadable
+        lost_unread: bool,
+        /// `TREE_MMAP_LOST`'s answer not written
+        lost_unanswered: bool,
+        /// `TREE_CODE_DEVS`: the devices, and whether the set is written
+        code_devs: (Vec<u64>, bool),
+        /// `TREE_CODE_DEVS` refuses a write
+        code_devs_refused: bool,
+        /// the reads of the census's slot and of `TREE_MMAP_LOST`, in
+        /// order, each with how many writes came before it
+        reads: Vec<String>,
     }
 
     impl TreeMaps for FakeMaps {
+        fn mount_guard_host(&mut self) -> std::result::Result<u64, String> {
+            Ok(u64::from(!self.guard_unarmed))
+        }
+        fn mmap_lost(&mut self) -> std::result::Result<MmapLost, String> {
+            self.reads.push(format!("lost@{}", self.ops.len()));
+            if self.lost_unread {
+                return Err("EPERM".to_string());
+            }
+            Ok(MmapLost {
+                counted: self.lost.0,
+                answered: self.lost.1,
+                ..self.lost_rest
+            })
+        }
+        fn answer_mmap_lost(&mut self, read: &MmapLost) -> std::result::Result<(), String> {
+            if self.lost_unanswered {
+                return Err("EPERM".to_string());
+            }
+            self.ops.push(format!("answer lost {}", read.counted));
+            self.lost.1 = read.counted;
+            self.lost_rest.capped_answered = read.capped;
+            self.lost_rest.errs_answered = read.errs;
+            self.lost_rest.agent_answered = read.agent;
+            self.lost_rest.agent_causes = 0;
+            Ok(())
+        }
+        fn add_code_devices(&mut self, devs: &[u64]) -> std::result::Result<usize, String> {
+            if self.code_devs_refused {
+                return Err("EPERM".to_string());
+            }
+            let before = self.code_devs.0.len();
+            for d in devs {
+                if !self.code_devs.0.contains(d) {
+                    self.code_devs.0.push(*d);
+                }
+            }
+            let added = self.code_devs.0.len() - before;
+            // (a host without frozen objects writes none: no write)
+            if !devs.is_empty() {
+                self.ops.push(format!("code devices +{added}"));
+            }
+            let written = std::mem::replace(&mut self.code_devs.1, true);
+            Ok(if written { added } else { 0 })
+        }
+        fn count_agent_lost(&mut self, n: u64, causes: u64) -> std::result::Result<(), String> {
+            self.ops.push(format!("agent lost {n} causes {causes}"));
+            self.lost.1 = common::window_tree::mmap_lost_lowered(self.lost.1, n);
+            self.lost_rest.agent = self.lost_rest.agent.wrapping_add(n);
+            self.lost_rest.agent_causes |= causes;
+            Ok(())
+        }
+        fn read_census(
+            &mut self,
+        ) -> std::result::Result<[u64; common::window_tree::CENSUS_SLOT_WORDS], String> {
+            self.reads.push(format!("census@{}", self.ops.len()));
+            Ok([0; common::window_tree::CENSUS_SLOT_WORDS])
+        }
         fn put_member(&mut self, tgid: u32, m: TreeMember) -> std::result::Result<(), String> {
             self.ops.push(format!(
                 "member {tgid} gen {} flags {}",
@@ -3524,6 +4604,217 @@ mod tests {
             self.cgroup_files.push((key, value));
             Ok(())
         }
+        fn put_frozen_alias(
+            &mut self,
+            key: InodeKey,
+            generation: u64,
+        ) -> std::result::Result<(), String> {
+            self.ops.push(format!("alias {} gen {generation}", key.ino));
+            Ok(())
+        }
+        fn put_frozen_mount(
+            &mut self,
+            key: InodeKey,
+            generation: u64,
+        ) -> std::result::Result<(), String> {
+            self.ops
+                .push(format!("frozen mount {} gen {generation}", key.ino));
+            Ok(())
+        }
+    }
+
+    /// A census host whose walks of the subtrees' region find the frozen
+    /// files with other names `first`, then `then` at every later walk.
+    struct AliasHost {
+        walks: std::sync::Mutex<u32>,
+        first: Vec<(InodeKey, PathBuf)>,
+        then: Vec<(InodeKey, PathBuf)>,
+    }
+
+    impl crate::anti_tamper::census::CensusHost for AliasHost {
+        fn tid(&self) -> u64 {
+            crate::anti_tamper::census::HostCensus.tid()
+        }
+        fn points(&self) -> std::collections::HashSet<PathBuf> {
+            std::collections::HashSet::new()
+        }
+        fn walk(
+            &self,
+            _: &[PathBuf],
+            region: u64,
+            _: &[PathBuf],
+            _: &std::collections::HashSet<PathBuf>,
+            _: Instant,
+        ) -> std::result::Result<crate::anti_tamper::census::Walked, String> {
+            let mut w = crate::anti_tamper::census::Walked::default();
+            if region == common::window_tree::CENSUS_SUBTREE {
+                let mut n = self.walks.lock().unwrap();
+                *n += 1;
+                w.aliases = if *n == 1 {
+                    self.first.clone()
+                } else {
+                    self.then.clone()
+                };
+            }
+            Ok(w)
+        }
+        fn find(
+            &self,
+            _: &[crate::anti_tamper::census::Root],
+            _: &[InodeKey],
+            _: Instant,
+        ) -> Vec<(InodeKey, PathBuf)> {
+            Vec::new()
+        }
+        fn roots(&self) -> std::result::Result<Vec<crate::anti_tamper::census::Root>, String> {
+            Ok(Vec::new())
+        }
+        fn canary(
+            &self,
+        ) -> std::result::Result<Option<crate::anti_tamper::census::Canary>, String> {
+            Ok(None)
+        }
+    }
+
+    /// The lab of the review round: every window was refused — the census
+    /// thread's own read of `/proc/self/mountinfo` was a `stat` the kernel
+    /// counted, one file more than the walk. The mount points are read once,
+    /// on the caller's thread, and handed to both walks.
+    #[test]
+    fn the_mount_points_are_read_on_the_callers_thread_never_a_census_thread() {
+        use crate::anti_tamper::census::{CensusHost, Walked};
+        use std::collections::HashSet;
+        use std::thread::ThreadId;
+        #[derive(Default)]
+        struct Threads {
+            points: std::sync::Mutex<Vec<ThreadId>>,
+            walks: std::sync::Mutex<Vec<(ThreadId, bool)>>,
+        }
+        impl CensusHost for Threads {
+            fn tid(&self) -> u64 {
+                crate::anti_tamper::census::HostCensus.tid()
+            }
+            fn points(&self) -> HashSet<PathBuf> {
+                self.points
+                    .lock()
+                    .unwrap()
+                    .push(std::thread::current().id());
+                HashSet::from([PathBuf::from("/usr/lib/a-mount")])
+            }
+            fn walk(
+                &self,
+                _: &[PathBuf],
+                _: u64,
+                _: &[PathBuf],
+                points: &HashSet<PathBuf>,
+                _: Instant,
+            ) -> std::result::Result<Walked, String> {
+                let seen = points.contains(Path::new("/usr/lib/a-mount"));
+                self.walks
+                    .lock()
+                    .unwrap()
+                    .push((std::thread::current().id(), seen));
+                Ok(Walked::default())
+            }
+            fn find(
+                &self,
+                _: &[crate::anti_tamper::census::Root],
+                _: &[InodeKey],
+                _: Instant,
+            ) -> Vec<(InodeKey, PathBuf)> {
+                Vec::new()
+            }
+            fn roots(&self) -> std::result::Result<Vec<crate::anti_tamper::census::Root>, String> {
+                Ok(Vec::new())
+            }
+            fn canary(
+                &self,
+            ) -> std::result::Result<Option<crate::anti_tamper::census::Canary>, String>
+            {
+                Ok(None)
+            }
+        }
+        let threads = Arc::new(Threads::default());
+        let host: Arc<dyn CensusHost> = threads.clone();
+        let roots = vec![
+            (
+                PathBuf::from("/usr/lib/x"),
+                common::window_tree::CENSUS_SUBTREE,
+            ),
+            (PathBuf::from("/usr"), common::window_tree::CENSUS_CODE),
+        ];
+        let deadline = Instant::now() + crate::anti_tamper::census::CENSUS_DEADLINE;
+        let me = std::thread::current().id();
+        let jobs = census_jobs(&host, &roots, deadline);
+        assert_eq!(
+            *threads.points.lock().unwrap(),
+            vec![me],
+            "read once, on the caller's thread"
+        );
+        let ran = crate::anti_tamper::census::run(&host, jobs, None, &mut |_| Ok(()), deadline);
+        assert!(ran.is_ok());
+        let walks = threads.walks.lock().unwrap().clone();
+        assert_eq!(walks.len(), 2, "{walks:?}");
+        assert!(walks.iter().all(|(t, seen)| *t != me && *seen), "{walks:?}");
+        assert_eq!(
+            threads.points.lock().unwrap().len(),
+            1,
+            "never again, on a census thread"
+        );
+    }
+
+    /// The review of #685's adversarial pass (C1): the frozen files with
+    /// other names are found and marked by their own walk before the grant
+    /// is pending; the census refuses one it finds that this walk did not
+    /// (a name made between the two), naming it, and takes the window when
+    /// it finds the same names. No census on the host: refused.
+    #[test]
+    fn the_other_names_are_marked_before_the_grant_and_a_new_one_refuses() {
+        let a = (
+            InodeKey {
+                dev: 8 << 20 | 1,
+                ino: 10,
+            },
+            PathBuf::from("/root/alias-of-ls"),
+        );
+        let b = (
+            InodeKey {
+                dev: 8 << 20 | 1,
+                ino: 11,
+            },
+            PathBuf::from("/var/tmp/alias-of-sudo"),
+        );
+        let host = |first: Vec<(InodeKey, PathBuf)>, then: Vec<(InodeKey, PathBuf)>| {
+            let h: Arc<dyn crate::anti_tamper::census::CensusHost> = Arc::new(AliasHost {
+                walks: std::sync::Mutex::new(0),
+                first,
+                then,
+            });
+            Some(h)
+        };
+        let mut maps = FakeMaps::default();
+        let census = aliases_before(&mut maps, host(vec![a.clone()], vec![a.clone()]), 7).unwrap();
+        assert_eq!(maps.ops, ["alias 10 gen 7"]);
+        let notes = census_of(&mut maps, &census).unwrap();
+        assert_eq!(notes["census"]["aliases"], 1);
+        assert_eq!(maps.ops, ["alias 10 gen 7"], "marked once, before");
+        let mut maps = FakeMaps::default();
+        let census = aliases_before(
+            &mut maps,
+            host(vec![a.clone()], vec![a.clone(), b.clone()]),
+            7,
+        )
+        .unwrap();
+        let e = census_of(&mut maps, &census).unwrap_err();
+        assert!(
+            e.contains("gained another name") && e.contains("/var/tmp/alias-of-sudo"),
+            "{e}"
+        );
+        assert!(!e.contains("alias-of-ls"), "{e}");
+        let e = aliases_before(&mut FakeMaps::default(), None, 7)
+            .err()
+            .unwrap();
+        assert!(e.contains("cannot be taken"), "{e}");
     }
 
     /// A `/proc`: per pid its parent, start, kind, tracer and seccomp mode.
@@ -3547,6 +4838,11 @@ mod tests {
     }
 
     impl LineReader for FakeProc {
+        fn census(&self) -> Option<std::sync::Arc<dyn crate::anti_tamper::census::CensusHost>> {
+            Some(std::sync::Arc::new(
+                crate::anti_tamper::census::NothingFrozen,
+            ))
+        }
         fn hop(&self, pid: u32) -> std::result::Result<ProcHop, String> {
             self.0
                 .get(&pid)
@@ -3715,6 +5011,441 @@ mod tests {
         assert_eq!(ov.tree_generation(), Some(1));
     }
 
+    /// The re-check of #685 (N1); its second re-check (P3): the mounts the
+    /// window holds are those of the frozen subtrees and of the objects
+    /// frozen by their own mark (the ancestors) — never a prefix's code
+    /// mark alone (`/boot`, `/opt`: an automount's expiry in a window would
+    /// be refused) nor `/`'s hold. No test failed with the filter taken
+    /// out.
+    #[test]
+    fn the_mounts_held_are_the_subtrees_and_ancestors_never_a_code_prefix_or_the_root() {
+        let points = frozen_mount_points();
+        for p in ["/boot", "/opt", "/lib32", "/libx32", "/"] {
+            assert!(!points.contains(&p), "{p} held: {points:?}");
+        }
+        for p in [
+            "/usr/bin",
+            "/etc/ld.so.preload",
+            "/var/lib/dpkg/info",
+            "/etc/alternatives",
+            "/usr",
+            "/usr/local",
+            "/etc",
+            "/etc/apt",
+            "/var",
+            "/var/lib",
+            "/run",
+            "/run/systemd",
+        ] {
+            assert!(points.contains(&p), "{p} not held: {points:?}");
+        }
+    }
+
+    /// The second re-check of #685 (R1): the count of the shared writable
+    /// mappings whose second check was lost is read once, after the census
+    /// of the frozen code (the grant pending) and before the lift.
+    #[test]
+    fn the_lost_mappings_are_counted_after_the_census_and_before_the_lift() {
+        let ov = tree_override();
+        let mut maps = FakeMaps::default();
+        assert_eq!(arm(&ov, &mut maps, &host(), &[]), Ok(1));
+        let pending = maps
+            .ops
+            .iter()
+            .position(|o| o == "grant gen 1 pending")
+            .expect("pending");
+        let lift = maps
+            .ops
+            .iter()
+            .position(|o| o == "grant gen 1")
+            .expect("lift");
+        let lost: Vec<&String> = maps
+            .reads
+            .iter()
+            .filter(|r| r.starts_with("lost@"))
+            .collect();
+        assert_eq!(lost, [&format!("lost@{}", pending + 1)], "{:?}", maps.reads);
+        assert_eq!(
+            lift,
+            pending + 1,
+            "the lift right after the read: {:?}",
+            maps.ops
+        );
+        let last_census = maps
+            .reads
+            .iter()
+            .rposition(|r| r.starts_with("census@"))
+            .expect("a census ran");
+        let read = maps
+            .reads
+            .iter()
+            .position(|r| r.starts_with("lost@"))
+            .unwrap();
+        assert!(last_census < read, "{:?}", maps.reads);
+        assert_eq!(maps.lost, (0, 0), "nothing lost: nothing answered");
+    }
+
+    /// The second re-check of #685 (R1): one shared writable mapping whose
+    /// second check the kernel could not record since the last grant (an
+    /// idle-thread flood, memory) refuses the window, named, signed by the
+    /// grant's own refusal; the count is answered, so asking again opens
+    /// the window when no other is lost. On main a full intent map refused
+    /// every shared writable mapping on the host, in a window or not. Its
+    /// fourth re-check (NEW-A, b): the refusal carries the words the
+    /// installer's rollback reads to ask once more.
+    #[test]
+    fn a_lost_mapping_s_check_refuses_the_next_grant_named_and_once() {
+        let ov = tree_override();
+        let mut maps = FakeMaps {
+            lost: (5, 3),
+            ..FakeMaps::default()
+        };
+        let e = arm(&ov, &mut maps, &host(), &[]).unwrap_err();
+        assert!(
+            e.starts_with(common::window_tree::MMAP_LOST_REFUSAL_MARK),
+            "the installer's words first: {e}"
+        );
+        assert!(
+            e.contains("2 shared writable mapping(s)") && e.contains("TREE_MMAP_LOST"),
+            "{e}"
+        );
+        assert!(!ov.tree_window_open());
+        assert!(
+            !maps.ops.iter().any(|o| o == "grant gen 1"),
+            "never lifted: {:?}",
+            maps.ops
+        );
+        let pending = maps
+            .ops
+            .iter()
+            .position(|o| o == "grant gen 1 pending")
+            .unwrap();
+        let answered = maps.ops.iter().position(|o| o == "answer lost 5").unwrap();
+        let zeroed = maps.ops.iter().position(|o| o == "grant gen 0").unwrap();
+        assert!(pending < answered && answered < zeroed, "{:?}", maps.ops);
+        assert_eq!(maps.ops.last().map(String::as_str), Some("clear members"));
+        assert_eq!(maps.lost, (5, 5));
+        assert!(
+            e.contains("2 whose record the kernel did not make (no memory"),
+            "{e}"
+        );
+        assert!(
+            !e.contains("past the cap") && !e.contains("counted by the agent"),
+            "{e}"
+        );
+        // asked again, nothing else lost: the window opens
+        assert!(arm(&ov, &mut maps, &host(), &[]).is_ok());
+        assert!(ov.tree_window_open());
+    }
+
+    /// The third re-check of #685: a grant refused for lost mappings names
+    /// their causes. Its fourth re-check (P3-1): this refusal's own — the
+    /// counts since the last answer, never an earlier refusal's — each
+    /// named as what it is: past the cap (E2BIG), a reservation refused
+    /// with another errno (named), the agent's own count (its causes), the
+    /// record the kernel did not make.
+    #[test]
+    fn a_lost_mapping_s_refusal_names_this_refusal_s_own_causes() {
+        use common::window_tree::{LOST_BY_CARRIED, LOST_BY_IN_FLIGHT, MMAP_INTENT_LIVE_MAX};
+        let ov = tree_override();
+        let mut maps = FakeMaps {
+            lost: (9, 2),
+            lost_rest: MmapLost {
+                capped: 4,
+                ..MmapLost::default()
+            },
+            ..FakeMaps::default()
+        };
+        let e = arm(&ov, &mut maps, &host(), &[]).unwrap_err();
+        assert!(e.contains("7 shared writable mapping(s)"), "{e}");
+        assert!(
+            e.contains(&format!(
+                "4 past the cap of {MMAP_INTENT_LIVE_MAX} mapping calls between their two checks \
+                 (E2BIG)"
+            )),
+            "{e}"
+        );
+        assert!(e.contains("3 whose record the kernel did not make"), "{e}");
+        assert!(
+            !e.contains("counted by the agent") && !e.contains("errno"),
+            "{e}"
+        );
+        assert!(arm(&ov, &mut maps, &host(), &[]).is_ok(), "refused once");
+        ov.close_tree_with(&mut maps, "test");
+        // more lost since: one more past the cap, two refused with another
+        // errno — this refusal names its own, not the 4 answered before
+        maps.lost.0 = 12;
+        maps.lost_rest.capped = 5;
+        maps.lost_rest.errs = 2;
+        maps.lost_rest.errnos = [12, 16, 0];
+        let e = arm(&ov, &mut maps, &host(), &[]).unwrap_err();
+        assert!(e.contains("3 shared writable mapping(s)"), "{e}");
+        assert!(e.contains("1 past the cap"), "{e}");
+        assert!(!e.contains("4 past the cap"), "an earlier refusal's: {e}");
+        assert!(
+            e.contains("2 whose reservation the kernel refused (errno 12, errno 16)"),
+            "{e}"
+        );
+        assert!(!e.contains("did not make"), "{e}");
+        assert!(arm(&ov, &mut maps, &host(), &[]).is_ok(), "refused once");
+        ov.close_tree_with(&mut maps, "test");
+        // the agent's own count (an upgrade's start): named by its causes,
+        // emptied with the answer
+        maps.count_agent_lost(2, LOST_BY_IN_FLIGHT | LOST_BY_CARRIED)
+            .unwrap();
+        let e = arm(&ov, &mut maps, &host(), &[]).unwrap_err();
+        assert!(e.contains("2 shared writable mapping(s)"), "{e}");
+        assert!(
+            e.contains(
+                "2 counted by the agent: a mapping call between its two checks across a \
+                        change of the agent's programs"
+            ),
+            "{e}"
+        );
+        assert!(
+            e.contains("the predecessor's own count, not answered"),
+            "{e}"
+        );
+        assert!(!e.contains("past the cap") && !e.contains("errno"), "{e}");
+        assert_eq!(maps.lost_rest.agent_causes, 0, "the causes answered");
+        assert_eq!(maps.lost_rest.agent_answered, 2);
+        assert!(arm(&ov, &mut maps, &host(), &[]).is_ok(), "refused once");
+        ov.close_tree_with(&mut maps, "test");
+        // one more lost by the programs with no cause of its own counted:
+        // the record not made — not the errnos answered two refusals ago
+        maps.lost.0 += 1;
+        let e = arm(&ov, &mut maps, &host(), &[]).unwrap_err();
+        assert!(e.contains("1 shared writable mapping(s)"), "{e}");
+        assert!(e.contains("1 whose record the kernel did not make"), "{e}");
+        assert!(!e.contains("errno") && !e.contains("past the cap"), "{e}");
+        assert!(arm(&ov, &mut maps, &host(), &[]).is_ok(), "refused once");
+    }
+
+    /// The second re-check of #685 (R1): a count that cannot be read
+    /// refuses every grant (closed), named; an answer that cannot be
+    /// written says the next grant is refused too — and it is.
+    #[test]
+    fn an_unread_or_unanswered_lost_count_refuses_named() {
+        let ov = tree_override();
+        let mut maps = FakeMaps {
+            lost_unread: true,
+            ..FakeMaps::default()
+        };
+        for _ in 0..2 {
+            let e = arm(&ov, &mut maps, &host(), &[]).unwrap_err();
+            assert!(e.contains("TREE_MMAP_LOST unread"), "{e}");
+            assert!(
+                !e.contains(common::window_tree::MMAP_LOST_REFUSAL_MARK),
+                "asking again would not open it: {e}"
+            );
+            assert!(!ov.tree_window_open());
+        }
+        let mut maps = FakeMaps {
+            lost: (1, 0),
+            lost_unanswered: true,
+            ..FakeMaps::default()
+        };
+        let e = arm(&ov, &mut maps, &host(), &[]).unwrap_err();
+        assert!(
+            e.contains("1 shared writable mapping(s)") && e.contains("not answered"),
+            "{e}"
+        );
+        let e = arm(&ov, &mut maps, &host(), &[]).unwrap_err();
+        assert!(e.contains("1 shared writable mapping(s)"), "{e}");
+        maps.lost_unanswered = false;
+        assert!(arm(&ov, &mut maps, &host(), &[]).is_err(), "answered now");
+        assert!(arm(&ov, &mut maps, &host(), &[]).is_ok());
+    }
+
+    /// A host whose devices of the frozen code read as `devs`.
+    struct Devices {
+        inner: FakeProc,
+        devs: std::result::Result<Vec<u64>, String>,
+    }
+
+    impl LineReader for Devices {
+        fn census(&self) -> Option<std::sync::Arc<dyn crate::anti_tamper::census::CensusHost>> {
+            self.inner.census()
+        }
+        fn hop(&self, pid: u32) -> std::result::Result<ProcHop, String> {
+            self.inner.hop(pid)
+        }
+        fn guards(&self, pid: u32) -> std::result::Result<(u32, u32), String> {
+            self.inner.guards(pid)
+        }
+        fn code_devices(&self, _plan: &[FreezeMark]) -> std::result::Result<Vec<u64>, String> {
+            self.devs.clone()
+        }
+    }
+
+    /// The fourth re-check of #685 (NEW-B): each grant writes the devices
+    /// of the frozen code before its grant is pending; one added to a set
+    /// written before (a call on it was not followed before) counts one
+    /// lost mapping, which this grant's own check refuses — once, named;
+    /// the first write of the set counts nothing (every file recorded until
+    /// then); devices that cannot be read or written refuse the grant.
+    #[test]
+    fn a_device_added_to_the_code_s_devices_refuses_this_grant_once() {
+        let ov = tree_override();
+        let reader = Devices {
+            inner: host(),
+            devs: Ok(vec![7, 9]),
+        };
+        let mut maps = FakeMaps {
+            code_devs: (vec![7], true),
+            ..FakeMaps::default()
+        };
+        let e = ov
+            .arm_tree_with(
+                Some(&mut maps),
+                &reader,
+                &[],
+                NOW,
+                120,
+                (501, 9_000),
+                &line(),
+            )
+            .unwrap_err();
+        assert!(
+            e.starts_with(common::window_tree::MMAP_LOST_REFUSAL_MARK),
+            "{e}"
+        );
+        assert!(e.contains("1 shared writable mapping(s)"), "{e}");
+        assert!(
+            e.contains("1 counted by the agent: a device added to the devices of the frozen code"),
+            "{e}"
+        );
+        assert_eq!(maps.code_devs, (vec![7, 9], true));
+        let added = maps
+            .ops
+            .iter()
+            .position(|o| o == "code devices +1")
+            .unwrap();
+        let counted = maps
+            .ops
+            .iter()
+            .position(|o| o.starts_with("agent lost 1 causes"))
+            .unwrap();
+        let pending = maps
+            .ops
+            .iter()
+            .position(|o| o == "grant gen 1 pending")
+            .unwrap();
+        assert!(added < counted && counted < pending, "{:?}", maps.ops);
+        // asked again: nothing added, nothing lost — the window opens
+        assert!(
+            ov.arm_tree_with(
+                Some(&mut maps),
+                &reader,
+                &[],
+                NOW,
+                120,
+                (501, 9_000),
+                &line()
+            )
+            .is_ok()
+        );
+        ov.close_tree_with(&mut maps, "test");
+        // a set never written: every file recorded until now, nothing lost
+        let mut maps = FakeMaps::default();
+        assert!(
+            ov.arm_tree_with(
+                Some(&mut maps),
+                &reader,
+                &[],
+                NOW,
+                120,
+                (501, 9_000),
+                &line()
+            )
+            .is_ok()
+        );
+        assert_eq!(maps.code_devs, (vec![7, 9], true));
+        assert!(
+            !maps.ops.iter().any(|o| o.starts_with("agent lost")),
+            "{:?}",
+            maps.ops
+        );
+        ov.close_tree_with(&mut maps, "test");
+        // unread, or not written: refused, named
+        let unread = Devices {
+            inner: host(),
+            devs: Err("PID 1's mount table: EACCES".to_string()),
+        };
+        let e = ov
+            .arm_tree_with(
+                Some(&mut maps),
+                &unread,
+                &[],
+                NOW,
+                120,
+                (501, 9_000),
+                &line(),
+            )
+            .unwrap_err();
+        assert!(
+            e.contains("the devices of the frozen code: PID 1's mount table"),
+            "{e}"
+        );
+        let mut maps = FakeMaps {
+            code_devs_refused: true,
+            ..FakeMaps::default()
+        };
+        let e = ov
+            .arm_tree_with(
+                Some(&mut maps),
+                &reader,
+                &[],
+                NOW,
+                120,
+                (501, 9_000),
+                &line(),
+            )
+            .unwrap_err();
+        assert!(
+            e.contains("the devices of the frozen code not written"),
+            "{e}"
+        );
+        assert!(!ov.tree_window_open());
+    }
+
+    /// The fourth re-check of #685 (NEW-B): the devices of a plan — each
+    /// inode mark's (a device's own mark too), each name's directory's —
+    /// once each, never the set's own word (0).
+    #[test]
+    fn the_code_s_devices_are_those_of_every_mark() {
+        let k = |dev, ino| InodeKey { dev, ino };
+        let plan = [
+            FreezeMark::Inode(k(8, 2), common::wire::FROZEN_SUBTREE),
+            FreezeMark::Inode(k(8, 5), common::wire::FROZEN_SELF),
+            FreezeMark::Inode(
+                common::window_tree::device_mark_key(41),
+                common::wire::FROZEN_DEVICE,
+            ),
+            FreezeMark::Name(
+                common::wire::FrozenName {
+                    dir: k(25, 7),
+                    name: [0; 4],
+                },
+                common::wire::FROZEN_SELF,
+            ),
+            FreezeMark::Inode(k(0, 3), common::wire::FROZEN_SELF),
+        ];
+        assert_eq!(plan_devices(&plan), vec![8, 41, 25]);
+        // the host's reader adds the file systems' own; a forwarding reader
+        // asks its inner one
+        let devices = Devices {
+            inner: host(),
+            devs: Ok(vec![3, 4]),
+        };
+        let peer = PeerPinned {
+            inner: &devices,
+            pid: 1,
+            pidfd: None,
+        };
+        assert_eq!(peer.code_devices(&plan), Ok(vec![3, 4]));
+    }
+
     #[test]
     fn a_tree_grant_is_refused_when_the_kernel_manifest_misses_anything() {
         let ov = tree_override();
@@ -3869,11 +5600,161 @@ mod tests {
         )
     }
 
+    /// A host whose mounts that hold the frozen code read as `reads`, one
+    /// read after the other (the last one again).
+    struct Mounted {
+        inner: FakeProc,
+        reads: std::sync::Mutex<Vec<std::result::Result<Vec<InodeKey>, String>>>,
+    }
+
+    impl LineReader for Mounted {
+        fn census(&self) -> Option<std::sync::Arc<dyn crate::anti_tamper::census::CensusHost>> {
+            self.inner.census()
+        }
+        fn hop(&self, pid: u32) -> std::result::Result<ProcHop, String> {
+            self.inner.hop(pid)
+        }
+        fn guards(&self, pid: u32) -> std::result::Result<(u32, u32), String> {
+            self.inner.guards(pid)
+        }
+        fn frozen_mounts(&self) -> std::result::Result<Vec<InodeKey>, String> {
+            let mut r = self.reads.lock().unwrap();
+            if r.len() > 1 {
+                r.remove(0)
+            } else {
+                r[0].clone()
+            }
+        }
+    }
+
+    fn mounted(
+        reads: Vec<std::result::Result<Vec<InodeKey>, String>>,
+        maps: &mut FakeMaps,
+    ) -> std::result::Result<u64, String> {
+        let ov = tree_override();
+        let mut gate = TestGate {
+            before: Ok(serde_json::Value::Null),
+            pending: Ok(serde_json::Value::Null),
+            asked: Vec::new(),
+        };
+        let reader = Mounted {
+            inner: host(),
+            reads: std::sync::Mutex::new(reads),
+        };
+        ov.arm_tree_gated(
+            Some(maps),
+            &reader,
+            &[],
+            NOW,
+            (120, (501, 9_000), &line()),
+            serde_json::Value::Null,
+            &mut gate,
+        )
+    }
+
+    /// Named test (the re-check of #685, N1): the mounts that hold the
+    /// frozen code are marked (`FROZEN_MOUNTS`) before the grant is pending
+    /// — the kernel holds them from then on — and read again once it is:
+    /// another set (a cover laid or taken in between), a read that fails,
+    /// too many keys refuse the window, named, and nothing is lifted.
+    /// Failed on main: no such marks.
+    #[test]
+    fn the_mounts_that_hold_the_frozen_code_are_marked_before_pending_and_read_again() {
+        let k = |ino: u64| InodeKey { dev: 1, ino };
+        let mut maps = FakeMaps::default();
+        mounted(vec![Ok(vec![k(1), k(2)])], &mut maps).unwrap();
+        let at = |op: &str, maps: &FakeMaps| maps.ops.iter().position(|o| o == op);
+        let pending = at("grant gen 1 pending", &maps).expect("pending");
+        for op in ["frozen mount 1 gen 1", "frozen mount 2 gen 1"] {
+            assert!(at(op, &maps).expect(op) < pending, "{:?}", maps.ops);
+        }
+        for (reads, why) in [
+            (
+                vec![Ok(vec![k(1)]), Ok(vec![k(1), k(3)])],
+                "changed while the window was armed (0 keys gone, 1 new)",
+            ),
+            (
+                vec![Ok(vec![k(1), k(2)]), Ok(vec![k(2)])],
+                "changed while the window was armed (1 keys gone, 0 new)",
+            ),
+            (
+                vec![Ok(vec![k(1)]), Err("EIO".to_string())],
+                "read again while the grant was pending: EIO",
+            ),
+        ] {
+            let mut maps = FakeMaps::default();
+            let e = mounted(reads, &mut maps).unwrap_err();
+            assert!(e.contains(why), "{e}");
+            assert!(at("grant gen 1 pending", &maps).is_some(), "{:?}", maps.ops);
+            assert!(
+                !maps
+                    .ops
+                    .iter()
+                    .any(|o| o.starts_with("grant gen 1") && !o.ends_with("pending")),
+                "lifted: {:?}",
+                maps.ops
+            );
+        }
+        let many: Vec<InodeKey> = (0..=u64::from(common::wire::FROZEN_MOUNTS_MAX))
+            .map(k)
+            .collect();
+        for (reads, why) in [
+            (
+                vec![Err("EIO".to_string())],
+                "the mounts that hold the frozen code: EIO",
+            ),
+            (vec![Ok(many)], "keys, more than the 1024"),
+        ] {
+            let mut maps = FakeMaps::default();
+            let e = mounted(reads, &mut maps).unwrap_err();
+            assert!(e.contains(why), "{e}");
+            assert!(
+                !maps.ops.iter().any(|o| o.starts_with("grant gen 1")),
+                "{:?}",
+                maps.ops
+            );
+        }
+    }
+
     /// The fix round of #654 (decisions 3 and 4): the gate is asked before
     /// anything is written — its refusal writes nothing and spends no
     /// number — and while the grant is pending (written, nobody lifted):
     /// its refusal then zeroes the grant and takes the members and marks
     /// out; its notes go into the open record.
+    #[test]
+    fn no_window_opens_while_the_mount_guard_is_not_armed() {
+        // the review of #685 (F7): unarmed, its reach answers "the
+        // members'" for every namespace — the freeze would refuse a unit's
+        // sandbox or a container's setup: no window, nothing frozen
+        let ov = tree_override();
+        let mut maps = FakeMaps {
+            guard_unarmed: true,
+            ..FakeMaps::default()
+        };
+        let mut gate = TestGate {
+            before: Ok(serde_json::Value::Null),
+            pending: Ok(serde_json::Value::Null),
+            asked: Vec::new(),
+        };
+        let e = gated(&ov, &mut maps, &mut gate).unwrap_err();
+        assert!(e.contains("mount guard is not armed"), "{e}");
+        assert!(
+            !maps.ops.iter().any(|o| o.starts_with("grant gen 1")),
+            "{:?}",
+            maps.ops
+        );
+        assert!(
+            !maps.ops.iter().any(|o| o.starts_with("alias")),
+            "{:?}",
+            maps.ops
+        );
+        assert_eq!(maps.ops.last().map(String::as_str), Some("clear members"));
+        assert!(maps.members.is_empty() && !ov.tree_window_open());
+        // armed: the same arming opens
+        let mut maps = FakeMaps::default();
+        assert!(gated(&ov, &mut maps, &mut gate).is_ok());
+    }
+
     #[test]
     fn the_gate_refuses_before_the_freeze_or_while_the_window_is_pending() {
         let ov = tree_override();
@@ -4286,6 +6167,11 @@ mod tests {
     struct CgroupReader(FakeProc, std::result::Result<Vec<(InodeKey, u8)>, String>);
 
     impl LineReader for CgroupReader {
+        fn census(&self) -> Option<std::sync::Arc<dyn crate::anti_tamper::census::CensusHost>> {
+            Some(std::sync::Arc::new(
+                crate::anti_tamper::census::NothingFrozen,
+            ))
+        }
         fn hop(&self, pid: u32) -> std::result::Result<ProcHop, String> {
             self.0.hop(pid)
         }
@@ -4385,6 +6271,10 @@ mod tests {
         foreign_ns: Vec<u32>,
         dies: Vec<u32>,
         freeze: Vec<FreezeMark>,
+        /// Lot 2.8e: what the frozen objects are found to be from the
+        /// second look on (`None`: as at the first).
+        freeze_later: Option<Vec<FreezeMark>>,
+        plan_reads: Cell<usize>,
         pid1_env: RefCell<std::result::Result<Vec<String>, String>>,
         /// The fix round of #654: how many times PID 1's environment was read.
         pid1_reads: RefCell<usize>,
@@ -4403,6 +6293,8 @@ mod tests {
                 foreign_ns: Vec::new(),
                 dies: Vec::new(),
                 freeze: Vec::new(),
+                freeze_later: None,
+                plan_reads: Cell::new(0),
                 pid1_env: RefCell::new(Ok(Vec::new())),
                 pid1_reads: RefCell::new(0),
                 pins: Cell::new(0),
@@ -4418,6 +6310,11 @@ mod tests {
     }
 
     impl LineReader for FlowProc {
+        fn census(&self) -> Option<std::sync::Arc<dyn crate::anti_tamper::census::CensusHost>> {
+            Some(std::sync::Arc::new(
+                crate::anti_tamper::census::NothingFrozen,
+            ))
+        }
         fn hop(&self, pid: u32) -> std::result::Result<ProcHop, String> {
             self.base.hop(pid)
         }
@@ -4450,7 +6347,11 @@ mod tests {
             self.args.get(&(pid, arg.to_string())).copied()
         }
         fn freeze_plan(&self) -> std::result::Result<Vec<FreezeMark>, String> {
-            Ok(self.freeze.clone())
+            self.plan_reads.set(self.plan_reads.get() + 1);
+            match &self.freeze_later {
+                Some(later) if self.plan_reads.get() > 1 => Ok(later.clone()),
+                _ => Ok(self.freeze.clone()),
+            }
         }
         fn pid1_env(&self) -> std::result::Result<Vec<String>, String> {
             *self.pid1_reads.borrow_mut() += 1;
@@ -4724,6 +6625,13 @@ mod tests {
                 "/usr/local/lib" | "/usr/local" => Some(key(40)),
                 "/usr" => Some(key(2)),
                 "/etc" => Some(key(3)),
+                // lot 2.8e: the prefix of code alone is `/opt` here (`/etc`
+                // is rename-only too since 2.8e)
+                "/opt" => Some(key(5)),
+                // lot 2.8e: a file system of its own — `/boot` a prefix
+                // (its device holds code), `/var` rename-only (it holds none)
+                "/boot" => Some(InodeKey { dev: 9, ino: 2 }),
+                "/var" => Some(InodeKey { dev: 7, ino: 2 }),
                 "/etc/ld.so.preload" => None,
                 "/etc/ld.so.cache" => Some(key(30)),
                 "/" => Some(key(1)),
@@ -4743,7 +6651,23 @@ mod tests {
         // the fix round of #654: `/usr` is rename-only and a system
         // prefix (its code at any depth), `/etc` a prefix only
         assert!(inodes.contains(&(key(2), FROZEN_SELF | common::wire::FROZEN_CODE)));
-        assert!(inodes.contains(&(key(3), common::wire::FROZEN_CODE)));
+        assert!(inodes.contains(&(key(5), common::wire::FROZEN_CODE)));
+        // lot 2.8e (A1): `/etc` rename-only too — a mount covering it has a
+        // marked root
+        assert!(inodes.contains(&(key(3), FROZEN_SELF | common::wire::FROZEN_CODE)));
+        // lot 2.8e (A2, A3): one device mark per device that holds code
+        // (a subtree's or a prefix's), none for a rename-only one
+        let dev = |d| common::window_tree::device_mark_key(d);
+        for d in [8, 9] {
+            assert_eq!(
+                inodes.iter().filter(|(k, _)| *k == dev(d)).count(),
+                1,
+                "{d}: {inodes:?}"
+            );
+            assert!(inodes.contains(&(dev(d), common::wire::FROZEN_DEVICE)));
+        }
+        assert!(!inodes.iter().any(|(k, _)| *k == dev(7)), "{inodes:?}");
+        assert!(inodes.contains(&(InodeKey { dev: 7, ino: 2 }, FROZEN_SELF)));
         assert!(inodes.contains(&(key(30), FROZEN_SUBTREE)));
         assert!(
             inodes.contains(&(key(40), FROZEN_SUBTREE | FROZEN_SELF)),
@@ -4788,6 +6712,18 @@ mod tests {
         }
         fn zero_closed(&mut self) -> std::result::Result<(), String> {
             self.base.zero_closed()
+        }
+        fn mmap_lost(&mut self) -> std::result::Result<MmapLost, String> {
+            self.base.mmap_lost()
+        }
+        fn answer_mmap_lost(&mut self, read: &MmapLost) -> std::result::Result<(), String> {
+            self.base.answer_mmap_lost(read)
+        }
+        fn add_code_devices(&mut self, devs: &[u64]) -> std::result::Result<usize, String> {
+            self.base.add_code_devices(devs)
+        }
+        fn count_agent_lost(&mut self, n: u64, causes: u64) -> std::result::Result<(), String> {
+            self.base.count_agent_lost(n, causes)
         }
         fn put_frozen_inode(
             &mut self,
@@ -4857,6 +6793,51 @@ mod tests {
             serde_json::json!({ "root_kind": "window-run" }),
         )
         .expect("armed")
+    }
+
+    /// Lot 2.8e (the adversarial pass): a frozen directory replaced between
+    /// the first look and the freeze (its predecessor marked, itself free)
+    /// withdraws the window once the freeze is in force, named; found the
+    /// same again, the window opens.
+    #[test]
+    fn a_frozen_directory_replaced_while_the_window_is_armed_withdraws_it() {
+        let old = InodeKey { dev: 8, ino: 10 };
+        let new = InodeKey { dev: 8, ino: 11 };
+        let mut host = window_run_host();
+        host.freeze = vec![FreezeMark::Inode(old, common::wire::FROZEN_SUBTREE)];
+        host.freeze_later = Some(vec![FreezeMark::Inode(new, common::wire::FROZEN_SUBTREE)]);
+        let ov = flow_override();
+        let mut maps = FlowMaps::default();
+        let e = ov
+            .arm_tree_noted(
+                Some(&mut maps),
+                &host,
+                &[],
+                NOW,
+                (120, (700, 7_000), &[(700, 7_000)]),
+                serde_json::Value::Null,
+            )
+            .unwrap_err();
+        assert!(
+            e.contains("changed while the window was armed")
+                && e.contains("8:10")
+                && e.contains("8:11"),
+            "{e}"
+        );
+        assert!(
+            !maps.base.ops.iter().any(|o| o == "grant gen 1"),
+            "{:?}",
+            maps.base.ops
+        );
+        assert!(maps.frozen.is_empty() && maps.frozen_cleared >= 1);
+        assert_eq!(host.plan_reads.get(), 2);
+        // the same again: opens
+        assert_eq!(plan_moved(&host.freeze, Ok(host.freeze.clone())), None);
+        assert!(
+            plan_moved(&host.freeze, Err("stat".into()))
+                .unwrap()
+                .contains("not found again")
+        );
     }
 
     /// Lot 2.3b (D5): the frozen marks are written with the members, before

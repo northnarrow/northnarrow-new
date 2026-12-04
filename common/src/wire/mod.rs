@@ -1461,6 +1461,53 @@ pub const FROZEN_SELF: u64 = 2;
 /// The fix round of #654 (P2-2): the code-class objects below it, at any
 /// depth (`window_tree::code_object`; a system prefix: `/usr`, `/etc` …).
 pub const FROZEN_CODE: u64 = 4;
+/// Lot 2.8e (D5's alias model): a device holding the window's code — the
+/// device of a subtree's or a prefix's mark, keyed `{dev, ino: 0}`
+/// (`window_tree::device_mark_key`). It freezes no object by itself: the
+/// inode's own rule (`window_tree::inode_rule_refuses`) reads it for an
+/// object the walk cannot place (a handle's dentry) or placed by another
+/// of its names (a hard link).
+pub const FROZEN_DEVICE: u64 = 8;
+/// The review of #685 (F1): the root of the root file system (`/`) —
+/// read only by the unmount and move judge (`window_tree::held_verdict`),
+/// never by the freeze's walk: a mount over `/`, a change of its
+/// propagation, change no running process's view. A mount whose root
+/// carries only this bit (a copy of `/`, a second mount of the root
+/// device) is held only for a lazy unmount (which takes its submounts: the
+/// copies of covers, whose unmount propagates to PID 1's) and — the
+/// re-check of #685 (N1) — for the move of an attached one (`/` itself is
+/// the source of a `MOVE_MOUNT_SET_GROUP`): signed as an impairment
+/// ([`FS_OP_FREEZE_HOLD`]) unless what it takes holds the frozen code.
+pub const FROZEN_HOLD: u64 = 16;
+
+/// The review of #685 (F3): the pinned map of the frozen regular files that
+/// had other names when the window was armed (`InodeKey` → generation),
+/// found by the census (`window_tree::census_*`): an outsider is refused
+/// a change of their content or attributes by any name. Written while the
+/// grant is pending, emptied at the close.
+pub const FROZEN_ALIASES_MAP_NAME: &str = "FROZEN_ALIASES";
+/// Its size: more refuses the window, named.
+pub const FROZEN_ALIASES_MAX: u32 = 65_536;
+/// The re-check of #685 (N1): the pinned map of the mounts of PID 1's
+/// namespace that hold the frozen code — every mount a lookup of a frozen
+/// subtree or object crosses, its namespace's root aside (a cover laid at
+/// an ancestor before the window, a `/usr` or a `/var` of their own) — by
+/// their id (`mount_guard::held_by_id`) and by their place under any peer
+/// group (`mount_guard::held_by_place(PLACE_ANY_GROUP, …)`) → the
+/// generation that wrote them. An outsider's unmount that would take one —
+/// itself, or by the kernel's propagation of an unmount at its place
+/// (`propagate_umount`: the mount at the same place under every peer and
+/// slave of the parent, whatever mount it is) — is refused in the window
+/// (`tree_frz_umount`). Written before the grant is pending, emptied at
+/// the close.
+pub const FROZEN_MOUNTS_MAP_NAME: &str = "FROZEN_MOUNTS";
+/// Its size (two keys a mount): more refuses the window, named.
+pub const FROZEN_MOUNTS_MAX: u32 = 1_024;
+/// The review of #685 (F2): the pinned slot of the census of the frozen
+/// code (one `[u64; CENSUS_SLOT_WORDS]`, `window_tree::CENSUS_*`): the
+/// arming thread's id and region, written by the agent; what the kernel
+/// counted, written by `tree_census` (`inode_getattr`).
+pub const FROZEN_CENSUS_MAP_NAME: &str = "FROZEN_CENSUS";
 
 /// A name frozen in its directory: the directory's inode and the name's
 /// first 31 bytes as four little-endian words
@@ -2191,7 +2238,7 @@ pub const FS_OP_SYSRQ: u8 = 53;
 pub const FS_OP_SYSRQ_WINDOW: u8 = 54;
 
 /// Lot 280b: the last denial code (the tests' loops).
-pub const FS_OP_LAST: u8 = FS_OP_BDEV_PASSTHROUGH_NOTED;
+pub const FS_OP_LAST: u8 = FS_OP_SHARED_MAP_UNFOLLOWED;
 
 // Lot 2.1 (S2 scaffold): the denial codes stage S2's lots will emit,
 // reserved here in their lots' order, so that two lots never take the same
@@ -2257,6 +2304,89 @@ pub const FS_OP_BDEV_PASSTHROUGH: u8 = 66;
 /// through and recorded by default (High; minor, as
 /// [`FS_OP_BDEV_WRITE_NOTED`]).
 pub const FS_OP_BDEV_PASSTHROUGH_NOTED: u8 = 67;
+/// The review of #685 (F1, lot 2.8e): an outsider's mount, unmount or move
+/// that would change what holds the system code a tree window freezes (a
+/// mount over a frozen object, the unmount or move of a mount whose root
+/// is one: a cover laid before the window), refused while the window is
+/// open — the freeze's own record, not the mount guard's (`target_dev`/
+/// `target_ino` = the frozen object's inode). Its re-check (N1): also an
+/// unmount that would take a mount the frozen paths lie on (itself, one
+/// at its place the kernel's propagation would reach, one below a lazy
+/// unmount), and a move of `MOVE_MOUNT_SET_GROUP`'s shape into the
+/// members' propagation — the target then the unmounted or moved mount's
+/// root. Decisive.
+pub const FS_OP_FREEZE_MOUNT: u8 = 68;
+/// The review of #685 (F3, lot 2.8e): an outsider's change (a write, a
+/// setattr, an extended attribute, a shared writable mapping, a new name)
+/// of a root-owned regular file on a device that holds the frozen code,
+/// reached through a handle (a disconnected dentry: no path places it),
+/// refused while a tree window is open. Weighs an impairment, not a
+/// decisive tamper: knfsd writes an export's file through a cold handle
+/// too (`target_dev`/`target_ino` = the file's inode). Minor in the
+/// kernel's budget ([`is_minor_denial`]).
+pub const FS_OP_FREEZE_HANDLE: u8 = 69;
+/// The re-check of #685 (N5, lot 2.8e): an outsider's unmount or move, in
+/// a tree window, the freeze cannot tell from a change of what holds the
+/// frozen code — a copy of `/` lazily unmounted or moved (a backup's or a
+/// chroot helper's second view of the root meets it), a lazy unmount of
+/// more mounts than the hook reads — refused while the window is open.
+/// An impairment, never a COMBAT lock on its own; what would take a mount
+/// that holds the frozen code is [`FS_OP_FREEZE_MOUNT`] (`target_dev`/
+/// `target_ino` = the unmounted or moved mount's root). Minor in the
+/// kernel's budget ([`is_minor_denial`]).
+pub const FS_OP_FREEZE_HOLD: u8 = 70;
+/// The re-check of #685 (N2, lot 2.8e): a shared mapping of a descriptor
+/// opened for writing whose second judgement (`mmap_addr`, the
+/// adversarial pass's B1) cannot be recorded — the kernel did not make the
+/// thread's record (its second re-check, R1: BPF task storage, no table to
+/// fill) — refused for a process the freeze judges in a window (pending or
+/// open: an outsider; neither the agent's family nor a lifted member of the
+/// window's tree). Anyone else's but the family's is let through and
+/// counted ([`TREE_MMAP_LOST_MAP_NAME`]), and the next window's grant is
+/// refused, named: unfollowed, a mapping made before a window opened
+/// could be linked after its census. Its third re-check (NEW-1): or not
+/// recorded because `window_tree::MMAP_INTENT_LIVE_MAX` intents were live
+/// (mapping calls between their two hooks), the same way. Also, at
+/// `mmap_addr`, a mapping call of such an outsider (`mmap`, `shmat`,
+/// `remap_file_pages`, in any ABI's table: the third re-check, NEW-3) whose
+/// record cannot be read back (before 6.2, the kernel's lock of task
+/// storage held on that CPU), `target_dev`/`target_ino` 0. An impairment
+/// (`target_dev`/`target_ino` = the file's inode). Minor
+/// ([`is_minor_denial`]).
+pub const FS_OP_SHARED_MAP_UNFOLLOWED: u8 = 71;
+
+/// The second re-check of #685 (R1, lot 2.8e): the pinned per-CPU count of
+/// the shared writable mappings made outside a window whose second check
+/// could not be recorded (`window_tree::INTENT_UNRECORDED_COUNT`): summed
+/// by the agent at each grant, once its census has run — any since the
+/// last grant refuses the window, named. Never zeroed by the agent.
+pub const TREE_MMAP_LOST_MAP_NAME: &str = "TREE_MMAP_LOST";
+
+/// The third re-check of #685 (NEW-2, lot 2.8e): the intents' map (BPF task
+/// storage), pinned by this name in the pin root: a later start in the
+/// same root reuses it, so a call between its two hooks across a restart
+/// keeps its value.
+pub const TREE_MMAP_INTENT_MAP_NAME: &str = "TREE_MMAP_INTENT";
+
+/// The fourth re-check of #685 (NEW-A, lot 2.8e): the threads between the
+/// two checks of a mapping call (`window_tree::MMAP_INTENT_LIVE_MAX` at
+/// most), pinned by this name: an upgrade's start reads its predecessor's
+/// in the handover directory, and counts only the calls still in flight
+/// there once its own set is attached.
+pub const TREE_MMAP_LIVE_MAP_NAME: &str = "TREE_MMAP_LIVE";
+
+/// The fourth re-check of #685 (NEW-B, lot 2.8e): the devices that hold a
+/// mark of the freeze (`window_tree::intent_device_judged`), keyed by the
+/// inode key's `dev`, with `window_tree::CODE_DEVS_WRITTEN` once the agent
+/// wrote them — only a file on one of them records a mapping intent.
+/// Pinned, never zeroed: written at the agent's start and at each grant,
+/// devices only added (a device added to a written set is counted as one
+/// lost mapping: calls on it were not recorded before).
+pub const TREE_CODE_DEVS_MAP_NAME: &str = "TREE_CODE_DEVS";
+/// Its capacity: the sentinel and the devices of the frozen paths (a host
+/// whose code spans more is filtered no more: every file records, as
+/// before the filter).
+pub const TREE_CODE_DEVS_MAX: u32 = 64;
 
 /// Lot 2.3a: the pinned map of the block devices that back the agent's
 /// files, keyed by the kernel's `dev_t` (`MKDEV`: major << 20 | minor), as
@@ -2271,7 +2401,7 @@ pub const PROTECTED_BDEVS_MAX: u32 = 64;
 
 /// The S2 codes, with the name their records carry and the lot that emits
 /// them; those of a lot that has landed are at or below [`FS_OP_LAST`].
-pub const S2_RESERVED_FS_OPS: [(u8, &str, &str); 13] = [
+pub const S2_RESERVED_FS_OPS: [(u8, &str, &str); 17] = [
     (FS_OP_ROLE_UNMARKED, "role_unmarked", "2.2"),
     (FS_OP_BPF_CGROUP_ATTACH, "bpf_cgroup_attach", "2.2"),
     (FS_OP_KERNEL_READ, "kernel_read", "2.2"),
@@ -2289,6 +2419,10 @@ pub const S2_RESERVED_FS_OPS: [(u8, &str, &str); 13] = [
         "bdev_passthrough_noted",
         "2.3",
     ),
+    (FS_OP_FREEZE_MOUNT, "freeze_mount", "2.8e"),
+    (FS_OP_FREEZE_HANDLE, "freeze_handle", "2.8e"),
+    (FS_OP_FREEZE_HOLD, "freeze_hold", "2.8e"),
+    (FS_OP_SHARED_MAP_UNFOLLOWED, "shared_map_unfollowed", "2.8e"),
 ];
 
 /// Lot 318 (the review of #545, F1 and F7; its re-check, R1 and R2): the
@@ -2372,6 +2506,15 @@ pub const fn is_minor_denial(operation: u8) -> bool {
             // through and recorded (High by its rule; a tool's opens are many)
             | FS_OP_BDEV_WRITE_NOTED
             | FS_OP_BDEV_PASSTHROUGH_NOTED
+            // the review of #685 (F3): a change through a handle the freeze
+            // refused — an impairment (knfsd's cold handles meet it), its
+            // flood never a decisive record's room
+            | FS_OP_FREEZE_HANDLE
+            // its re-check (N5, N2): what the freeze could not tell from a
+            // change of what holds the frozen code (a second view of `/`),
+            // and a shared mapping it could not follow — impairments
+            | FS_OP_FREEZE_HOLD
+            | FS_OP_SHARED_MAP_UNFOLLOWED
     )
 }
 
@@ -3880,8 +4023,9 @@ mod tests {
                 usize::from(FS_OP_SYSRQ_WINDOW) + 1 + i,
                 "{name}"
             );
-            assert!(*lot == "2.2" || *lot == "2.3", "{name}");
-            // lot 2.2's and lot 2.3a's codes are emitted (named, classed)
+            assert!(*lot == "2.2" || *lot == "2.3" || *lot == "2.8e", "{name}");
+            // lot 2.2's, lot 2.3a's and lot 2.8e's codes are emitted (named,
+            // classed)
             assert!(*code <= FS_OP_LAST, "{name}");
             assert_eq!(
                 S2_RESERVED_FS_OPS
@@ -3892,9 +4036,26 @@ mod tests {
                 "{name}"
             );
         }
-        // the last code emitted is lot 2.3a's last (the review of #647: a
-        // block device's passthrough command let through and recorded)
-        assert_eq!(FS_OP_LAST, FS_OP_BDEV_PASSTHROUGH_NOTED);
+        // the last code emitted is lot 2.8e's last (the re-check of #685:
+        // a shared mapping the freeze could not follow)
+        assert_eq!(FS_OP_LAST, FS_OP_SHARED_MAP_UNFOLLOWED);
+        // the review of #685: the freeze's mount refusal is decisive (never
+        // minor), its refusal through a handle an impairment (minor: its
+        // flood never takes a decisive record's room); neither a sole trace
+        assert!(!is_minor_denial(FS_OP_FREEZE_MOUNT));
+        assert!(is_minor_denial(FS_OP_FREEZE_HANDLE));
+        // its re-check (N5, N2): a second view of `/`, a mapping not
+        // followed — impairments
+        assert!(is_minor_denial(FS_OP_FREEZE_HOLD));
+        assert!(is_minor_denial(FS_OP_SHARED_MAP_UNFOLLOWED));
+        for c in [
+            FS_OP_FREEZE_MOUNT,
+            FS_OP_FREEZE_HANDLE,
+            FS_OP_FREEZE_HOLD,
+            FS_OP_SHARED_MAP_UNFOLLOWED,
+        ] {
+            assert!(!is_sole_trace(c), "{c}");
+        }
         // lot 2.3a: what refuses nothing, and the read under the option, are
         // minor; the refusals that move or write the agent's files are not
         for c in [
@@ -4529,6 +4690,10 @@ mod tests {
             FS_OP_BDEV_WRITE_NOTED,
             FS_OP_BDEV_PASSTHROUGH,
             FS_OP_BDEV_PASSTHROUGH_NOTED,
+            FS_OP_FREEZE_MOUNT,
+            FS_OP_FREEZE_HANDLE,
+            FS_OP_FREEZE_HOLD,
+            FS_OP_SHARED_MAP_UNFOLLOWED,
         ];
         assert_eq!(ops.len(), FS_OP_LAST as usize);
         // lot 349 (the review of #558, F1): a held program's fields go and

@@ -924,3 +924,89 @@ the value holds.
   `cgroup.freeze` keep their refusals. *For you:* nothing to do; fewer
   `NN-L-AT-001` / `NN-L-AT-002` records during an upgrade on a busy
   systemd host.
+
+## 23. The window's freeze judges by inode, and refuses what root prepared before it (lot 2.8e)
+
+A window per process tree (`nn-admin window-run`, `install.sh`,
+`uninstall.sh`, the package hooks) can now be **refused before it opens**,
+signed (`trusted_installer_tree_grant_refused`), with what it found named:
+
+- a mount on or below a frozen directory or a directory the pre-grant
+  check reads (`findmnt` shows it): unmount it, then ask again. A mount
+  above them (`/usr`, `/var`, `/boot` or `/home` on a file system of
+  their own, a container's) is a host's layout and refuses nothing;
+- an overlay whose upper layer or work directory lies in one, in any
+  mount namespace (a namespace that cannot be read refuses too, named);
+- a shared writable mapping of a frozen file, found by the kernel's own
+  count of each frozen file (the census): `fuser -v <file>` names its
+  holder; stop it, then ask again;
+- a census that cannot be taken whole: a frozen directory that cannot be
+  read, a frozen root on an overlay or a FUSE file system (`systemd-sysext`
+  merged over `/usr`), more than 4 million names or 20 s, or a kernel on
+  which the census cannot prove its count on its own file;
+- a frozen file that gained a hard link while the window was being
+  opened, or a frozen directory replaced then;
+- the mount guard not armed on this kernel (`nn-admin status` lists it
+  among the degradations).
+
+The census adds a moment to each grant: two walks of the frozen code (the
+window's signed open record notes the files, their names, the frozen files
+with other names and the milliseconds, `census`) and a read of the mount
+namespaces (`holds`).
+
+**Inside a window**, a process outside its tree is now also refused, and
+each refusal signed: a write, truncation, change of attributes or shared
+writable mapping of a frozen file through any of its names (a hard link
+made before the window), a new hard link to a frozen file; a rename of
+`/etc`, `/var` or `/run`, a mount over them, an unmount or a move of a
+mount laid over the frozen code, a lazy unmount (`umount -l`) of a copy of
+`/`; a change under `/etc/alternatives`, the alternatives databases,
+`/usr/share/debconf` and `/usr/share/initramfs-tools` (an
+`update-alternatives` run outside the window's tree). On the file system
+that holds the system code, a write to a root-owned file through a file
+handle (`open_by_handle_at`, the kernel NFS server's cold handles) is
+refused too, signed as an impairment rather than an attack. A fresh mount
+namespace that only changes how its mounts propagate (`unshare -m`, `ip
+netns exec`, a unit with `PrivateTmp=` or `ProtectSystem=`, a container)
+and a write to a file with several names that is not the system code (a
+container's image layers, `rsync --link-dest`, `rsnapshot`) are not
+judged. *For you:* run such work inside the window's command, or after
+the window.
+
+Since its re-check, the grant also writes the mounts the frozen paths lie
+on in PID 1's namespace (a separate `/usr`, `/var` or `/run`, a cover)
+before it takes effect and reads them again after: a mount laid or taken
+meanwhile refuses the window, named (`the mounts that hold the frozen
+code changed while the window was armed`), as does a frozen path that
+lies on a FUSE file system's mount or on a stack of mounts. Inside the
+window, an outsider's unmount that would take one of these mounts —
+through the kernel's propagation from a copy at its place too — and a
+`move_mount` with `MOVE_MOUNT_SET_GROUP` into the members' mounts are
+refused, signed as a tamper. A copy of `/` lazily unmounted or moved by
+an outsider, and a lazy unmount in PID 1's namespace of more than 32
+mounts, are refused and signed as an impairment (`freeze_hold`): run a
+backup's or a chroot helper's `umount -l` after the window. A shared
+writable mapping, by a process outside the tree, whose second check the
+kernel cannot record (no memory for the thread's own record) or, before
+Linux 6.2, read back, is refused and signed (`shared_map_unfollowed`);
+outside a window such a mapping is
+never refused: it is counted, and the next grant is refused, naming the
+count and its causes — ask again, and the window opens when no other was
+lost. The record of a mapping call lives only until its second check (or
+the call's end), at most 32,768 at once (16 MiB; past that, a mapping is
+counted as above, the cause named), and only for a file on a device of
+the frozen code (a FUSE or tmpfs file is never recorded), so the agent's
+memory does not grow with idle threads. An upgrade from v0.1.1-alpha to
+this version counts nothing. From this version on, at every upgrade's
+handover the new agent counts as lost only its predecessor's mapping
+calls still between their two checks after a wait of at most a second,
+and what the predecessor counted without answering: then, and only
+then, the next grant — your next package operation, or a failed
+upgrade's rollback — is refused once, named, and the count is signed in
+the handover record (`mapping_intents`); ask again (install.sh's
+rollback asks again by itself, once). A failed upgrade's rollback also
+moves the new `northnarrow-agent` and `northnarrow-watchdog` aside in its
+window before it drops their pins: on a systemd older than 254 (RHEL 9,
+Ubuntu 22.04, Debian 12), a new watchdog that does not start is
+restarted every 2 s and pulled the new agent back before the previous
+files were, and the rollback ended unfinished (exit 4).

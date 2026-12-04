@@ -1398,6 +1398,8 @@ txn_restore() {
     while IFS= read -r p; do
         [[ -n "$p" ]] || continue
         rm -f "$p.nn-new"
+        # the new role binaries moved aside by the take-down (txn_new_roles_aside)
+        rm -f -- "$p.nn-down"
         # lot 2.4b: a role binary back by its own inode (`.nn-prev`), the
         # one the old set knows
         if (( ${HANDOVER:-0} || ${PKG_HANDOVER:-0} )) && handover_restore_role "$p"; then continue; fi
@@ -1410,6 +1412,10 @@ txn_restore() {
             bad=1
         fi
     done < "$TXN_DIR/targets"
+    # the fourth re-check of #685 (rev5 lab, U3): the package's other files
+    # (its units, its data tree) back by their own inodes here, before the
+    # restored agent starts (pkg_keep_restore_all)
+    if (( ${PKG_HANDOVER:-0} )); then pkg_keep_restore_all || bad=1; fi
     while IFS= read -r p; do
         [[ -n "$p" ]] || continue
         if [[ -e "$p" || -L "$p" ]] && ! rm -f "$p"; then
@@ -1492,14 +1498,53 @@ txn_on_exit() {
     trap '' INT TERM HUP
     txn_rollback "$rc"
 }
+# The fourth re-check of #685 (NEW-A, b): the words the agent's refusal of a
+# window for its lost-mapping count begins with
+# (common::window_tree::MMAP_LOST_REFUSAL_MARK; xtask/tests/install_scripts.rs
+# keeps the two equal). The agent answers the count with the refusal: asked
+# once more, the window opens when no other mapping was lost since.
+NN_LOST_COUNT_MARK='the lost-mapping count moved:'
+# Whether the rollback asks the new agent for its window once more: the
+# first refusal (`try` 1) was the agent's (exit 9) for its lost-mapping
+# count — said, the refusal stays signed in the agent's journal. Never for
+# another reason, never a third time.
+txn_lost_count_refusal() {   # <exit status> <the refusal's text> <try>
+    (( $1 == 9 && $3 == 1 )) || return 1
+    [[ $2 == *"$NN_LOST_COUNT_MARK"* ]] || return 1
+    echo "install.sh: the new agent refused the rollback's window for its lost-mapping count (answered with the refusal, signed in its journal): asking once more" >&2
+    logger -p auth.notice -t northnarrow-install -- "upgrade rollback: the new agent's window refused for its lost-mapping count, asked once more" 2>/dev/null || true
+    return 0
+}
+# The fourth re-check of #685 (its lab, alma9): the watchdog's unit
+# restarts it forever (Restart=always) — every RestartSec=2s where systemd
+# is older than 254 and ignores RestartSteps= — and each of its starts pulls
+# the agent's (Wants=). A new watchdog that does not start kept restarting
+# through the rollback: once the take-down had dropped the new set's pins,
+# the agent it pulled started again, attached anew and kept the files
+# (ROLLBACK INCOMPLETE). Inside the window, before the pins go, the new role
+# binaries are moved aside (<path>.nn-down): a start before the files are
+# back finds no binary and attaches nothing; txn_restore puts the previous
+# ones back and removes these. Said when one cannot be moved: the take-down's
+# own check still finds a unit started again.
+txn_new_roles_aside() {
+    local r
+    for r in northnarrow-agent northnarrow-watchdog; do
+        [[ -e "$BIN_DIR/$r" ]] || continue
+        mv -fT -- "$BIN_DIR/$r" "$BIN_DIR/$r.nn-down" \
+            || echo "install.sh: the new $r could not be moved aside ($BIN_DIR/$r.nn-down): a start before the files are back could run it" >&2
+    done
+    return 0
+}
 # The new units down, through the new agent's own window: the files are
 # its protected inodes until its hooks are gone.
 # Lot 2.4a: the window this run had was the replaced agent's. A copy of this
 # script no package vouches for (a release tarball, a source tree) gets the
 # new agent's window from `nn-admin window-run`: the controlled stop and the
 # pin root's removal run inside it, as its command.
+# The fourth re-check of #685 (NEW-A, b): a refusal for the lost-mapping
+# count is asked once more (txn_lost_count_refusal), on either path.
 txn_new_window() {
-    local code
+    local code out rc try
     WINDOW_PATH=""
     NN_WINDOW_INHERITED=0
     # the fix round of #658 (item 7): the window this run inherited was the
@@ -1512,7 +1557,7 @@ txn_new_window() {
         return 1
     fi
     if nn_admin_knows window-run && ! under_our_scriptlet && ! script_is_packaged; then
-        code="$(declare -p BIN_DIR BPFFS_ROOT; declare -f nn_unit_has_procs rm_pin_root)
+        code="$(declare -p BIN_DIR BPFFS_ROOT; declare -f nn_unit_has_procs rm_pin_root txn_new_roles_aside)
 set -u
 \"\$BIN_DIR/nn-admin\" window-stop || exit 1
 for ((i = 0; i < 20; i++)); do
@@ -1520,15 +1565,29 @@ for ((i = 0; i < 20; i++)); do
     sleep 0.5
 done
 for u in northnarrow-watchdog northnarrow-agent; do systemctl reset-failed \"\$u.service\" 2>/dev/null || true; done
+txn_new_roles_aside
 rm_pin_root
 [[ ! -d \"\$BPFFS_ROOT\" ]]"
         echo "install.sh: taking the new units down inside nn-admin window-run (the new agent's window)"
-        "$BIN_DIR/nn-admin" window-run --key "$GRANT_KEY" --window-secs 120 -- /bin/bash -c "$code" || return 1
-        nn_record_window window-run "the new agent's take-down"
-        return 0
+        for try in 1 2; do
+            rc=0
+            # (its output read whole, then said: a refusal's words are read)
+            out=$("$BIN_DIR/nn-admin" window-run --key "$GRANT_KEY" --window-secs 120 -- /bin/bash -c "$code" 2>&1) || rc=$?
+            [[ -n $out ]] && printf '%s\n' "$out" >&2
+            if (( rc == 0 )); then
+                nn_record_window window-run "the new agent's take-down"
+                return 0
+            fi
+            txn_lost_count_refusal "$rc" "$out" "$try" || return 1
+        done
+        return 1
     fi
     NN_REEXEC_OK=0
-    open_trusted_installer_window "$GRANT_KEY"
+    for try in 1 2; do
+        open_trusted_installer_window "$GRANT_KEY" && return 0
+        txn_lost_count_refusal "${NN_WINDOW_REFUSAL_RC:-0}" "${NN_WINDOW_REFUSAL:-}" "$try" || return 1
+    done
+    return 1
 }
 txn_take_down_new() {
     local ids u
@@ -1559,6 +1618,8 @@ txn_take_down_new() {
                 fi
             done ;;
     esac
+    # (the window-run path moved them inside its command)
+    txn_new_roles_aside
     purge_pin_root || return 1
     wait_own_programs_unloaded "$ids" || return 1
     ! nn_unit_has_procs northnarrow-agent && ! nn_unit_has_procs northnarrow-watchdog
@@ -2926,6 +2987,10 @@ nn_window_refused_advice() {   # <exit status> <the refusal's text>
 open_trusted_installer_window() {
     local key=$1 out gen rc=0 at=0 v
     local -a root=()
+    # the fourth re-check of #685 (NEW-A): the agent's refusal kept for the
+    # caller (install.sh's rollback asks once more for one reason only)
+    NN_WINDOW_REFUSAL=""
+    NN_WINDOW_REFUSAL_RC=0
     if (( NN_WINDOW_INHERITED )) && [[ -z $WINDOW_PATH ]]; then
         echo "$NN_SELF: inside the trusted-installer window $NN_WINDOW_GENERATION (nn-admin window-run): no grant of its own"
         nn_record_window inherited "window $NN_WINDOW_GENERATION"
@@ -2983,6 +3048,8 @@ open_trusted_installer_window() {
     # (stdout and stderr read whole: no temporary file)
     out=$("$BIN_DIR/nn-admin" installer-window --key "$key" --window-secs 600 "${root[@]}" ${NN_ACCEPT[@]+"${NN_ACCEPT[@]}"} 2>&1) || rc=$?
     if (( rc != 0 )); then
+        NN_WINDOW_REFUSAL=$out
+        NN_WINDOW_REFUSAL_RC=$rc
         printf '%s\n' "$out" >&2
         echo "$NN_SELF: the window was REFUSED (exit $rc)." >&2
         nn_window_refused_advice "$rc" "$out"
@@ -3549,6 +3616,28 @@ pkg_keep_restore() {   # <path>: back by its own inode
     local k
     k=$(pkg_keep_of "$1")
     [[ -f $k && ! -L $k ]] && mv -fT -- "$k" "$1"
+}
+# The fourth re-check of #685 (rev5 lab, U3: a package upgrade that failed
+# after the predecessor's release, on Ubuntu 24.04 and AlmaLinux 9): the
+# kept files were put back after the restored agent had started, and its
+# set protects the inodes in place at its start (the new package's units):
+# the four moves were refused, signed High against our own installer, and
+# the units stayed the new version's. Every kept file goes back by its own
+# inode in txn_restore, before the units start (the set of the restored
+# agent then names those); 1 when one could not.
+pkg_keep_restore_all() {
+    local f k bad=0
+    [[ -n ${TXN_DIR:-} && -f $TXN_DIR/keep ]] || return 0
+    while IFS= read -r f; do
+        [[ -n $f ]] || continue
+        k=$(pkg_keep_of "$f")
+        [[ -f $k && ! -L $k ]] || continue
+        if ! mv -fT -- "$k" "$f"; then
+            echo "$NN_SELF: could not put $f back by its own inode ($k)" >&2
+            bad=1
+        fi
+    done < "$TXN_DIR/keep"
+    return "$bad"
 }
 pkg_keep_drop() {
     local f
@@ -4192,14 +4281,8 @@ pkg_handover_done() {
 # manager records the new one — said where the package manager's next run
 # reads it.
 pkg_handover_rolled_back() {   # <stage> <reason>
-    local f
-    # the package's other files back by their own inodes too (the data
-    # tree): the restored set protects those, never a reused number
-    if [[ -n ${TXN_DIR:-} && -f $TXN_DIR/keep ]]; then
-        while IFS= read -r f; do
-            [[ -n $f ]] && { pkg_keep_restore "$f" || true; }
-        done < "$TXN_DIR/keep"
-    fi
+    # the package's other files went back by their own inodes in
+    # txn_restore, before the restored agent started (pkg_keep_restore_all)
     rm -f -- "$PKG_HANDOVER_FILE"
     # lot 2.4d: the files are the previous version's again
     rm -f -- "$(pkg_pending_file)" || pending_name_left

@@ -440,6 +440,11 @@ mod tests {
     struct AptReader<'a>(&'a Apt);
 
     impl LineReader for AptReader<'_> {
+        fn census(&self) -> Option<std::sync::Arc<dyn crate::anti_tamper::census::CensusHost>> {
+            Some(std::sync::Arc::new(
+                crate::anti_tamper::census::NothingFrozen,
+            ))
+        }
         fn hop(&self, pid: u32) -> std::result::Result<ProcHop, String> {
             Ok(ProcHop {
                 ppid: if pid == 700 {

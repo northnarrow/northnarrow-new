@@ -356,6 +356,14 @@ pub enum Freeze {
     /// `common::window_tree::code_object`). Nothing else below it, and not
     /// the prefix itself: never a name mark.
     Code,
+    /// The review of #685 (F1): `/` alone — never the freeze's walk (a
+    /// fresh mount namespace's `mount --make-rslave /`, a mount over it, a
+    /// rename: none changes the code a running process reaches), only the
+    /// unmount judge's: a lazy unmount of a copy of it (an rbind made
+    /// before the window) that takes the copies of the covers with it, and
+    /// reaches the originals by propagation (`common::wire::FROZEN_HOLD`).
+    /// Never a name mark.
+    Held,
 }
 
 /// How many directories the kernel walks up from the object an outsider
@@ -429,6 +437,30 @@ pub const FROZEN: &[(&str, Freeze)] = &[
     ("/etc/yum", Freeze::SelfOnly),
     ("/etc/systemd", Freeze::SelfOnly),
     ("/run/systemd", Freeze::SelfOnly),
+    // Lot 2.8e (A1): every ancestor of a frozen subtree or of a hook
+    // directory carries a mark, so that a mount covering one at any height
+    // has a marked root (`stat` follows it) and an outsider's unmount or
+    // move of it is refused in a window (`tree_frz_umount`). `/` itself
+    // needs none: a mount over it changes no running process's view.
+    ("/etc", Freeze::SelfOnly),
+    ("/var", Freeze::SelfOnly),
+    ("/run", Freeze::SelfOnly),
+    // Lot 2.8e (A1, the adversarial pass): `/` too — a copy of it (a bind
+    // or an rbind, made before the window) holds copies of every mount;
+    // its lazy unmount reaches the originals by propagation. The review of
+    // #685 (F1): only that — its own mark, read by the unmount judge alone:
+    // as an object's own mark it refused every fresh mount namespace's
+    // first call (systemd's sandboxed units, containers, `unshare -m`)
+    ("/", Freeze::Held),
+    // Lot 2.8e (the adversarial pass): the code reached by another name —
+    // the alternatives' links (`/usr/bin/awk` → `/etc/alternatives/awk`)
+    // and their databases — and the shell code every maintainer script
+    // and `update-initramfs` source, with no exec bit nor code name
+    ("/etc/alternatives", Freeze::Subtree),
+    ("/var/lib/dpkg/alternatives", Freeze::Subtree),
+    ("/var/lib/alternatives", Freeze::Subtree),
+    ("/usr/share/debconf", Freeze::Subtree),
+    ("/usr/share/initramfs-tools", Freeze::Subtree),
 ];
 
 /// The frozen objects whose name is frozen in their parent directory
@@ -454,7 +486,7 @@ fn frozen_names_of(frozen: &[(&'static str, Freeze)]) -> Vec<(&'static str, &'st
                 .any(|(p, h)| *h == Freeze::Subtree && std::path::Path::new(parent).starts_with(p));
             // a prefix's code mark is never a name's (a mount on `/boot`,
             // systemd's automount, is no change of code)
-            (!under_subtree && !name.is_empty() && *how != Freeze::Code)
+            (!under_subtree && !name.is_empty() && !matches!(how, Freeze::Code | Freeze::Held))
                 .then_some((parent, name, *how))
         })
         .collect()
@@ -770,6 +802,80 @@ mod window_flow_tests {
             below.contains(&("/usr", "lib64", Freeze::Subtree)),
             "not below /usr/lib: {below:?}"
         );
+    }
+
+    /// Lot 2.8e (A1): every ancestor (but `/`) of a frozen subtree and of
+    /// the pre-grant check's directories carries a subtree's or an object's
+    /// own mark — a mount covering one at any height has a marked root (the
+    /// grant's `stat` follows it), so an outsider's unmount or move of it is
+    /// refused while a window is open; a prefix's code mark alone (`/boot`,
+    /// `/opt`) holds nothing (an automount's expiry stays free).
+    #[test]
+    fn every_ancestor_of_the_frozen_code_holds_a_cover_in_place() {
+        let held = |p: &str| {
+            FROZEN
+                .iter()
+                .any(|(f, h)| *f == p && matches!(h, Freeze::Subtree | Freeze::SelfOnly))
+        };
+        let hook_dirs = [
+            "/etc/apt/apt.conf.d",
+            "/etc/dpkg/dpkg.cfg.d",
+            "/etc/ld.so.conf.d",
+            "/etc/dnf/plugins",
+            "/etc/yum/pluginconf.d",
+            "/etc/rpm",
+            "/usr/lib/rpm/macros.d",
+            "/var/lib/rpm/filetriggers",
+            "/etc/perl",
+            "/etc/python3",
+            "/usr/lib/python3/dist-packages",
+            "/usr/local/lib/python3/dist-packages",
+        ];
+        let subtrees = FROZEN
+            .iter()
+            .filter(|(_, h)| *h == Freeze::Subtree)
+            .map(|(p, _)| *p);
+        for p in subtrees.chain(hook_dirs) {
+            let mut cur = p;
+            while let Some((parent, _)) = cur.rsplit_once('/') {
+                if parent.is_empty() {
+                    break;
+                }
+                // below a subtree, the subtree's mark is the walk's
+                if !FROZEN
+                    .iter()
+                    .any(|(f, h)| *h == Freeze::Subtree && parent.starts_with(&format!("{f}/")))
+                {
+                    assert!(held(parent), "{parent} (above {p}) holds no mark");
+                }
+                cur = parent;
+            }
+        }
+        for p in ["/etc", "/var", "/run"] {
+            assert!(FROZEN.contains(&(p, Freeze::SelfOnly)), "{p}");
+        }
+        // the review of #685 (F1): `/` holds its copies' lazy unmount, by a
+        // mark of its own that no walk reads (an object's own mark there
+        // refused every fresh mount namespace's `--make-rslave /`)
+        assert!(FROZEN.contains(&("/", Freeze::Held)));
+        assert!(!FROZEN.contains(&("/", Freeze::SelfOnly)));
+        assert!(
+            FROZEN.iter().all(|(p, h)| *h != Freeze::Held || *p == "/"),
+            "the hold is the root's alone"
+        );
+        for p in ["/boot", "/opt"] {
+            assert!(!held(p), "{p}");
+        }
+        // the code reached by another name, and the sourced shell code
+        for p in [
+            "/etc/alternatives",
+            "/var/lib/dpkg/alternatives",
+            "/var/lib/alternatives",
+            "/usr/share/debconf",
+            "/usr/share/initramfs-tools",
+        ] {
+            assert!(FROZEN.contains(&(p, Freeze::Subtree)), "{p}");
+        }
     }
 
     /// The fix round of #654 (P2-2, P2-4, decision 6): the system prefixes

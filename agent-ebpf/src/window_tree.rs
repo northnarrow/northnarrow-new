@@ -64,10 +64,12 @@ use aya_ebpf::{
         bpf_get_current_pid_tgid, bpf_get_current_task, bpf_ktime_get_boot_ns, bpf_ktime_get_ns,
         bpf_probe_read_kernel, generated,
     },
-    macros::{btf_tracepoint, lsm, map},
+    bindings::BPF_NOEXIST,
+    macros::{btf_tracepoint, fexit, lsm, map},
     maps::{Array, PerCpuArray},
-    programs::{BtfTracePointContext, LsmContext},
+    programs::{BtfTracePointContext, FExitContext, LsmContext},
 };
+use northnarrow_common::epg::TS_COMPAT;
 use northnarrow_common::exec_marks::CODE_ANONYMOUS;
 use northnarrow_common::window_tree::{
     caller_state_verdict, child_joins, denial_class, entry_is_process, env_head_dangerous, exec_verdict,
@@ -76,39 +78,57 @@ use northnarrow_common::window_tree::{
     EVICT_FULL, EVICT_MAP, EVICT_TRACED, MEMBER_LIFT, MEMBER_NONE,
 };
 use northnarrow_common::window_tree::{
-    code_name_tail, code_object, freeze_refuses, frozen_verdict, is_handle_open, kernel_object_fs, lease_applies,
-    pseudo_file, BINFMTFS_MAGIC, FREEZE_WALK,
+    alias_frozen, canary_word, census_block, census_counts, code_name_tail, code_object, device_frozen, device_mark_key,
+    freeze_refuses,
+    frozen_umount_sign, frozen_verdict, held_sign, held_verdict, inode_rule_judges, intent_follows, inode_rule_refuses, inode_rule_signs, is_handle_open,
+    kernel_object_fs, lease_applies, pseudo_file, shared_mapping, BINFMTFS_MAGIC, CENSUS_BLOCK_WORDS,
+    CENSUS_CANARY, CENSUS_CANARY_READ, CENSUS_CODE, CENSUS_HIT, CENSUS_HITS, CENSUS_SEEN, CENSUS_SUBTREE,
+    CENSUS_TID_CODE, CENSUS_TID_SUBTREE, CENSUS_UNREAD, FREEZE_WALK, MMAP_INTENT_NR_UNKNOWN,
+};
+use northnarrow_common::window_tree::{
+    intent_device_judged, intent_end_releases, intent_may_follow, intent_reserved, intent_unrecorded,
+    intent_unreserved, lost_cause, CODE_DEVS_WRITTEN, INTENT_RESERVED_NEW, INTENT_UNRECORDED_COUNT,
+    INTENT_UNRECORDED_REFUSE, LOST_CAUSE_CAP, LOST_CAUSE_ERR, MMAP_LOST_CAP, MMAP_LOST_COUNT, MMAP_LOST_ERR,
+    MMAP_LOST_ERRNO,
 };
 use northnarrow_common::wire::{
     start_ticks, FrozenName, FsGrantV2, InodeKey, TreeMember, DENIAL_WINDOW_EXEC_EVICTED, DENIAL_WINDOW_PID1_LEASE,
-    FS_OP_CGROUP_FREEZE, FS_OP_MOUNT, LEASE_REMOVE, WINDOW_EVENT_LEASE_USED, WINDOW_LEASES_MAX,
-    FS_OP_CGROUP_KILL, FS_OP_READ, FS_OP_WRITE,
+    FS_OP_CGROUP_FREEZE, FS_OP_FREEZE_MOUNT, LEASE_REMOVE, WINDOW_EVENT_LEASE_USED, WINDOW_LEASES_MAX,
+    FS_OP_CGROUP_KILL, FS_OP_READ, FS_OP_SHARED_MAP, FS_OP_SHARED_MAP_UNFOLLOWED, FS_OP_WRITE,
     DENIAL_WINDOW_NONE, DENIAL_WINDOW_OUTSIDER, FS_OP_FD_RECEIVE, FS_OP_PTRACE,
     WINDOW_EVENT_CLOSE, WINDOW_EVENT_EVICTION, WINDOW_EVENT_OUTSIDER_REFUSED,
 };
 
 use crate::btf_offsets::{
     CRED_USER_NS_OFFSET, DENTRY_D_INODE_OFFSET, DENTRY_D_NAME_OFFSET, DENTRY_D_PARENT_OFFSET,
-    FILE_F_INODE_OFFSET, FILE_F_PATH_OFFSET, INODE_I_MODE_OFFSET, LINUX_BINPRM_FILE_OFFSET,
+    FILE_F_INODE_OFFSET, FILE_F_MODE_OFFSET, FILE_F_PATH_OFFSET, INODE_I_MODE_OFFSET,
+    LINUX_BINPRM_FILE_OFFSET,
     MM_STRUCT_ENV_END_OFFSET, MM_STRUCT_ENV_START_OFFSET, NSPROXY_PID_NS_FOR_CHILDREN_OFFSET,
-    PATH_DENTRY_OFFSET, PF_IO_WORKER, PID_NAMESPACE_INUM_OFFSET, QSTR_LEN_OFFSET, QSTR_NAME_OFFSET,
+    PATH_DENTRY_OFFSET, PATH_MNT_OFFSET, PF_IO_WORKER, PID_NAMESPACE_INUM_OFFSET, QSTR_LEN_OFFSET, QSTR_NAME_OFFSET,
     INODE_I_SB_OFFSET, INODE_I_UID_OFFSET, PT_REGS_ORIG_AX_OFFSET, SUPER_BLOCK_S_MAGIC_OFFSET,
     SIGNAL_STRUCT_LIVE_OFFSET, TASK_STRUCT_CRED_OFFSET, TASK_STRUCT_FLAGS_OFFSET,
     TASK_STRUCT_GROUP_LEADER_OFFSET, TASK_STRUCT_MM_OFFSET, TASK_STRUCT_NSPROXY_OFFSET,
     TASK_STRUCT_PTRACE_OFFSET, TASK_STRUCT_REAL_PARENT_OFFSET, TASK_STRUCT_SECCOMP_MODE_OFFSET,
     TASK_STRUCT_SIGNAL_OFFSET, TASK_STRUCT_START_BOOTTIME_OFFSET, TASK_STRUCT_STATE_OFFSET,
-    TASK_STRUCT_TGID_OFFSET, USER_NAMESPACE_INUM_OFFSET,
+    TASK_STRUCT_TGID_OFFSET, TASK_STRUCT_TI_STATUS_OFFSET, USER_NAMESPACE_INUM_OFFSET, VFSMOUNT_MNT_ROOT_OFFSET,
     VM_AREA_STRUCT_VM_FILE_OFFSET, VM_AREA_STRUCT_VM_FLAGS_OFFSET,
 };
 use crate::window_maps::{
-    emit_window_event, FROZEN_INODES, FROZEN_NAMES, FS_GRANT_V2, TREE_CGROUP_FILES, TREE_MEMBERS, TREE_PENDING,
-    WINDOW_LEASES,
+    emit_window_event, FROZEN_ALIASES, FROZEN_CENSUS, FROZEN_INODES, FROZEN_NAMES, FS_GRANT_V2, TREE_MMAP_INTENT, TREE_CGROUP_FILES, TREE_MEMBERS, TREE_PENDING,
+    TREE_CODE_DEVS, TREE_MMAP_LIVE, TREE_MMAP_LOST, WINDOW_LEASES,
 };
 
 const EPERM: c_int = 1;
+/// `ENOENT`: no value for the task (the kernel's delete).
+const ENOENT: i64 = 2;
 /// `PROT_EXEC`, `VM_EXEC`.
 const PROT_EXEC: u64 = 0x4;
 const VM_EXEC: u64 = 0x4;
+/// Lot 2.8e (A6): `PROT_WRITE`, `VM_SHARED` (include/linux/mm.h),
+/// `FMODE_WRITE` (include/linux/fs.h).
+const PROT_WRITE: u64 = 0x2;
+const VM_SHARED: u64 = 0x8;
+const FMODE_WRITE: u32 = 0x2;
 /// `PTRACE_MODE_ATTACH`, `PTRACE_MODE_NOAUDIT` (include/linux/ptrace.h).
 const PTRACE_MODE_ATTACH: u32 = 0x02;
 const PTRACE_MODE_NOAUDIT: u32 = 0x04;
@@ -843,6 +863,7 @@ unsafe fn walk_body(dentry: u64, operation: u64, request: u64) -> u64 {
         let mut d = dentry;
         let mut level: u32 = 0;
         let mut inconclusive = true;
+        let mut disconnected = false;
         while level < FREEZE_WALK {
             let r = opaque(nn_tree_freeze_step(d, generation, u64::from(level), u64::from(code), operation));
             if r == STEP_FROZEN {
@@ -856,6 +877,9 @@ unsafe fn walk_body(dentry: u64, operation: u64, request: u64) -> u64 {
                 // disconnected dentry (`open_by_handle_at` of a cold inode),
                 // a pseudo file aside (a memfd)
                 inconclusive = level == 0 && disconnected_file(d0);
+                // lot 2.8e: a pseudo file too — the inode's rule reads its
+                // device (a memfd's internal mount holds no mark)
+                disconnected = level == 0;
                 break;
             }
             d = r;
@@ -869,7 +893,60 @@ unsafe fn walk_body(dentry: u64, operation: u64, request: u64) -> u64 {
             crate::inode_protect::emit_attempt(op, key0);
             return 1;
         }
+        // Lot 2.8e (D5's alias model): no mark met — the inode's own rule,
+        // for an object the walk could not place (its own parent: a
+        // handle's dentry) or placed by one of several names (a hard link)
+        if opaque(nn_tree_inode_rule(dentry, generation, operation, u64::from(disconnected))) != 0 {
+            return 1;
+        }
         0
+    }
+}
+
+/// Lot 2.8e (D5's alias model, A3, A2): the inode's own rule, once the
+/// freeze's walk from `dentry` (a scalar) met no mark of `generation`
+/// (`window_tree::inode_rule_refuses`). The review of #685 (F3): a frozen
+/// regular file the census found with other names ([`FROZEN_ALIASES`]: a
+/// hard link made before the window, in a directory no mark covers) is
+/// refused a change of its content or attributes by any name, signed with
+/// the hook's `operation`; a root-owned regular file on a device that
+/// holds the window's code ([`FROZEN_INODES`]' device mark) reached
+/// through a handle (`disconnected`: the dentry is its own parent, named
+/// "/": an `O_PATH` handle's reopen through `/proc/self/fd`, a
+/// `linkat(AT_EMPTY_PATH)`, knfsd's cold handle) is refused a write, a
+/// setattr, an extended attribute, a shared mapping and a new name, signed
+/// `FS_OP_FREEZE_HANDLE` (`window_tree::inode_rule_signs`: an impairment —
+/// no path tells which file it is). 1 when refused. A global function: one
+/// call at the end of a walk.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nn_tree_inode_rule(dentry: u64, generation: u64, operation: u64, disconnected: u64) -> u64 {
+    // SAFETY: the dentry and its inode are read through the helper only;
+    // the maps are this object's.
+    unsafe {
+        let d0 = dentry as *const u8;
+        let op = operation as u8;
+        let disc = disconnected != 0;
+        // an operation the rule never judges (an unlink, a rename, a mount,
+        // a link by a name …): nothing read
+        if d0.is_null() || !inode_rule_judges(op, disc, true) {
+            return 0;
+        }
+        let Some(inode) = read_ptr(d0.add(off!(DENTRY_D_INODE_OFFSET))) else {
+            return 0;
+        };
+        let Some(key) = crate::inode_protect::read_inode_key(inode as *const c_void) else {
+            return 0;
+        };
+        let alias = alias_frozen(FROZEN_ALIASES.get(&key), generation);
+        let (mode, uid, _) = inode_class(inode);
+        let marked = disc && device_frozen(FROZEN_INODES.get(&device_mark_key(key.dev)), generation);
+        if !inode_rule_refuses(op, disc, alias, mode, uid, marked) {
+            return 0;
+        }
+        let signed = inode_rule_signs(op, alias);
+        crate::inode_protect::emit_attempt(signed, key);
+        1
     }
 }
 
@@ -993,14 +1070,276 @@ pub extern "C" fn nn_tree_handle_open(inode: u64, write: u64) -> u64 {
 #[lsm(hook = "sb_mount")]
 pub fn tree_frz_mount(ctx: LsmContext) -> i32 {
     // SAFETY: the path is read through the helper only.
-    unsafe { frozen_path(raw_arg(&ctx, 1)) }
+    unsafe {
+        // the review of #685 (F1): a change of propagation alone (`mount
+        // --make-rslave /`: the first call of every fresh mount namespace —
+        // a unit's sandbox, runc, `unshare -m`, `ip netns exec`) changes no
+        // mount's root, place or children, nothing a member sees: let
+        // through on every mark, in every namespace (`mount_guard::
+        // regroups`, `path_mount`'s order)
+        if northnarrow_common::mount_guard::regroups(raw_arg(&ctx, 3)) {
+            return 0;
+        }
+        frozen_path(raw_arg(&ctx, 1))
+    }
 }
 
-/// Lot 2.3b (D5): `move_mount`'s target (argument 1).
+/// Lot 2.3b (D5): `move_mount`'s target (argument 1). Lot 2.8e (A1): and
+/// the mount it moves away (argument 0, [`held_mount`]; the review of
+/// #685: a detached tree — an `open_tree` clone — moved reveals nothing).
+/// Its re-check (N1): and a move of `MOVE_MOUNT_SET_GROUP`'s shape
+/// ([`regroup_refused`]).
 #[lsm(hook = "move_mount")]
 pub fn tree_frz_move(ctx: LsmContext) -> i32 {
     // SAFETY: as above.
-    unsafe { frozen_path(raw_arg(&ctx, 1)) }
+    unsafe {
+        // the re-check of #685 (N1): a regroup first — signed as what it is
+        // (decisive), even from `/`, whose hold of a move is an impairment
+        if regroup_refused(raw_arg(&ctx, 0), raw_arg(&ctx, 1)) {
+            return -EPERM;
+        }
+        let from = raw_arg(&ctx, 0) as *const u8;
+        if !from.is_null() {
+            if let Some(mnt) = read_ptr(from.add(off!(PATH_MNT_OFFSET))) {
+                if held_mount(mnt as u64, false, true) != 0 {
+                    return -EPERM;
+                }
+            }
+        }
+        frozen_path(raw_arg(&ctx, 1))
+    }
+}
+
+/// The re-check of #685 (N1): an outsider's `move_mount` while a window is
+/// open whose shape is `MOVE_MOUNT_SET_GROUP`'s (`mount_guard::
+/// tree_move_regroups`: the hook does not see the flag) and whose source or
+/// target is in PID 1's namespace or propagates there — the regroup that
+/// makes an unmount below the target propagate onto the source's peers (a
+/// cover at a place below taken with no LSM call; nothing benign regroups
+/// into the members' groups during an upgrade). Signed
+/// `FS_OP_FREEZE_MOUNT` (the source's root), decisive.
+#[inline(always)]
+unsafe fn regroup_refused(from: u64, to: u64) -> bool {
+    // SAFETY: the paths are read through the helpers only.
+    unsafe {
+        if outsider_in_window().is_none() {
+            return false;
+        }
+        if opaque(crate::mount_guard::tree_move_regroups(from, to)) == 0 {
+            return false;
+        }
+        if opaque(crate::mount_guard::tree_mount_reaches_members(from)) == 0
+            && opaque(crate::mount_guard::tree_mount_reaches_members(to)) == 0
+        {
+            return false;
+        }
+        let f = from as *const u8;
+        let key = match read_ptr(f.add(off!(PATH_DENTRY_OFFSET)))
+            .and_then(|d| read_ptr(d.add(off!(DENTRY_D_INODE_OFFSET))))
+            .and_then(|i| crate::inode_protect::read_inode_key(i as *const c_void))
+        {
+            Some(k) => k,
+            None => InodeKey { dev: 0, ino: 0 },
+        };
+        crate::inode_protect::emit_attempt(FS_OP_FREEZE_MOUNT, key);
+        true
+    }
+}
+
+/// `MNT_DETACH` (include/linux/fs.h): a lazy unmount, its submounts with it.
+const MNT_DETACH: u64 = 0x2;
+
+/// Lot 2.8e (A1): `sb_umount(struct vfsmount *mnt, int flags)` — an
+/// outsider's unmount of a mount that holds the frozen code
+/// ([`held_mount`]; lazy or not, `flags`) while a window is open: what it
+/// covers would show through (a copy bound over a hook directory before
+/// the window, hiding a planted hook from the pre-grant check). Its own
+/// program beside the mount guard's.
+#[lsm(hook = "sb_umount")]
+pub fn tree_frz_umount(ctx: LsmContext) -> i32 {
+    // SAFETY: the mount is read through the helper only.
+    unsafe {
+        if held_mount(raw_arg(&ctx, 0), raw_arg(&ctx, 1) & MNT_DETACH != 0, false) != 0 {
+            -EPERM
+        } else {
+            0
+        }
+    }
+}
+
+/// Lot 2.8e (A1): whether the mount `mnt` (a `struct vfsmount *`, a
+/// scalar), unmounted (`lazy`: `MNT_DETACH`) or moved away (`moving`) by
+/// the caller, holds the frozen code — an outsider while a window is open,
+/// the mount's root carrying a subtree's or an object's own mark of the
+/// window (`stat` followed the mount at the grant: a cover's root is what
+/// was marked; every ancestor of a frozen subtree or hook directory is
+/// marked, `/etc`, `/var`, `/run` included), and the mount in PID 1's
+/// namespace or propagating there (`mount_guard::tree_umount_reaches_members`).
+/// The review of #685 (`window_tree::held_verdict`): a detached tree moved
+/// is not held; `/`'s hold alone (a copy of the root, a second mount of the
+/// root device) only for a lazy unmount, and (its re-check, N1) the move of
+/// an attached one. A prefix's
+/// code mark alone (`/boot`, `/opt`: an automount's expiry) holds nothing.
+/// Its re-check (N1): an unmount is judged by what it takes, too
+/// (`mount_guard::tree_umount_frozen`: a mount of `FROZEN_MOUNTS` — itself,
+/// one the kernel's propagation by place takes, one below a lazy unmount),
+/// wherever it is and whatever its root. Signed as `window_tree::
+/// frozen_umount_sign` decides (N5: `/`'s hold alone an impairment,
+/// `FS_OP_FREEZE_HOLD`; what takes a mount that holds the frozen code
+/// `FS_OP_FREEZE_MOUNT`), the root's key; the sign returned (0: let
+/// through).
+#[inline(always)]
+unsafe fn held_mount(mnt: u64, lazy: bool, moving: bool) -> u8 {
+    // SAFETY: the mount, its root and the root's inode are read through
+    // the helper only; the maps are this object's.
+    unsafe {
+        let m = mnt as *const u8;
+        if m.is_null() {
+            return 0;
+        }
+        let Some(generation) = outsider_in_window() else {
+            return 0;
+        };
+        // the root's key (unread: none, and no mark — what the unmount
+        // takes is judged all the same)
+        let key = match read_ptr(m.add(off!(VFSMOUNT_MNT_ROOT_OFFSET)))
+            .and_then(|r| read_ptr(r.add(off!(DENTRY_D_INODE_OFFSET))))
+            .and_then(|i| crate::inode_protect::read_inode_key(i as *const c_void))
+        {
+            Some(k) => k,
+            None => InodeKey { dev: 0, ino: 0 },
+        };
+        let value = FROZEN_INODES.get(&key);
+        let mut root = 0u8;
+        // something of the window's on its root: its shape and reach read
+        if held_verdict(value, generation, true, false, false) {
+            let detached = moving && opaque(crate::mount_guard::tree_mount_detached(mnt)) != 0;
+            if held_verdict(value, generation, lazy, moving, detached)
+                && opaque(crate::mount_guard::tree_umount_reaches_members(mnt)) != 0
+            {
+                root = held_sign(value);
+            }
+        }
+        let sign = if moving {
+            root
+        } else {
+            frozen_umount_sign(
+                root,
+                opaque(crate::mount_guard::tree_umount_frozen(mnt, generation, lazy as u64)),
+            )
+        };
+        if sign != 0 {
+            crate::inode_protect::emit_attempt(sign, key);
+        }
+        sign
+    }
+}
+
+/// The review of #685 (F2): the census of the frozen code. While a tree
+/// grant is pending, the agent's thread named in [`FROZEN_CENSUS`] `stat`s
+/// every frozen regular file; each of its `stat`s that reads one
+/// (`window_tree::census_counts`, by the region the agent's walk is in) is
+/// counted, and the file's own count of the shared mappings of a
+/// descriptor opened for writing (`address_space.i_mmap_writable`, kept by
+/// the kernel at every map, unmap, fork and exit — no process list read
+/// twice) read: above 0, a process can store into the frozen code's pages
+/// past every hook, and the grant is refused. Any other thread, or no
+/// census: nothing read. Never refuses.
+#[lsm(hook = "inode_getattr")]
+pub fn tree_census(ctx: LsmContext) -> i32 {
+    // SAFETY: the path, its dentry and its inode are read through the
+    // helper only; the slot is this object's.
+    unsafe { census(raw_arg(&ctx, 0)) };
+    0
+}
+
+/// [`tree_census`]'s body: the region is the thread's (one walks the
+/// subtrees, the other the prefixes), its counts in that region's block.
+#[inline(always)]
+unsafe fn census(path: u64) {
+    // SAFETY: as above; a block is written by its own thread alone (a
+    // thread runs one system call at a time).
+    unsafe {
+        let Some(slot) = FROZEN_CENSUS.get_ptr_mut(0) else {
+            return;
+        };
+        let words = slot as *mut u64;
+        let me = bpf_get_current_pid_tgid() & 0xffff_ffff;
+        let sub = *words.add(CENSUS_TID_SUBTREE as usize);
+        let code = *words.add(CENSUS_TID_CODE as usize);
+        let region = if sub != 0 && sub == me {
+            CENSUS_SUBTREE
+        } else if code != 0 && code == me {
+            CENSUS_CODE
+        } else {
+            return;
+        };
+        let p = path as *const u8;
+        if p.is_null() {
+            return;
+        }
+        let Some(dentry) = read_ptr(p.add(off!(PATH_DENTRY_OFFSET))) else {
+            return;
+        };
+        let Some(inode) = read_ptr(dentry.add(off!(DENTRY_D_INODE_OFFSET))) else {
+            return;
+        };
+        // the review's adversarial pass (B5): the census's own file, its
+        // count written as read, not counted
+        let canary = *words.add(CENSUS_CANARY as usize + 1);
+        if canary != 0 {
+            if let Some(key) = crate::inode_protect::read_inode_key(inode as *const c_void) {
+                if key.ino == canary && key.dev == *words.add(CENSUS_CANARY as usize) {
+                    *words.add(CENSUS_CANARY_READ as usize) = canary_word(mapping_count(inode));
+                    return;
+                }
+            }
+        }
+        let (mode, uid, _) = inode_class(inode);
+        let named = region == CENSUS_CODE && name_is_code(dentry);
+        if !census_counts(region, mode, uid, named) {
+            return;
+        }
+        let b = &mut *(words.add(census_block(region)) as *mut [u64; CENSUS_BLOCK_WORDS as usize]);
+        b[CENSUS_SEEN as usize] += 1;
+        let Some(count) = mapping_count(inode) else {
+            b[CENSUS_UNREAD as usize] += 1;
+            return;
+        };
+        if count as i32 <= 0 {
+            return;
+        }
+        let n = b[CENSUS_HITS as usize];
+        b[CENSUS_HITS as usize] = n + 1;
+        let Some(key) = crate::inode_protect::read_inode_key(inode as *const c_void) else {
+            return;
+        };
+        // each key's two words at a constant place (no index the verifier
+        // must bound); `CENSUS_HIT_KEYS` of them
+        const H: usize = CENSUS_HIT as usize;
+        match n {
+            0 => (b[H], b[H + 1]) = (key.dev, key.ino),
+            1 => (b[H + 2], b[H + 3]) = (key.dev, key.ino),
+            2 => (b[H + 4], b[H + 5]) = (key.dev, key.ino),
+            3 => (b[H + 6], b[H + 7]) = (key.dev, key.ino),
+            _ => {}
+        }
+    }
+}
+
+/// The inode's (a scalar) count of the shared mappings of a descriptor
+/// opened for writing (`address_space.i_mmap_writable`, an `atomic_t`:
+/// above 0 such mappings, below 0 a write denied — a sealed memfd);
+/// `None` with its offset unknown or the inode unread.
+#[inline(always)]
+unsafe fn mapping_count(inode: *const u8) -> Option<u32> {
+    // SAFETY: read through the helper only.
+    unsafe {
+        match crate::btf_offsets::rt_armed(crate::btf_offsets::slot::INODE_I_MMAP_WRITABLE_OFFSET) {
+            Some(off) => read_u32(inode.add(off & 0xffff)),
+            None => None,
+        }
+    }
 }
 
 /// The mount freeze of a `struct path *` (`path`, a scalar): its dentry.
@@ -1026,13 +1365,31 @@ unsafe fn frozen_path(path: u64) -> i32 {
         let Some(dentry) = read_ptr(p.add(off!(PATH_DENTRY_OFFSET))) else {
             return 0;
         };
-        if frozen_now(dentry as u64, u64::from(FS_OP_MOUNT), 0, 0) {
-            -EPERM
-        } else {
-            0
+        if frozen_now(dentry as u64, u64::from(FS_OP_FREEZE_MOUNT), 0, 0) {
+            return -EPERM;
         }
+        // Lot 2.8e (F3): a mount on a stack — the mount points beneath its
+        // top judged too (a mount a member made over a frozen object, an
+        // object kernel or pseudo file bound there): the frozen object at
+        // the bottom is what changes view
+        let mut depth: u32 = 0;
+        while depth < MOUNT_STACK {
+            let below = opaque(crate::mount_guard::tree_mount_beneath(path, u64::from(depth)));
+            if below == 0 {
+                break;
+            }
+            if frozen_now(below, u64::from(FS_OP_FREEZE_MOUNT), 0, 0) {
+                return -EPERM;
+            }
+            depth += 1;
+        }
+        0
     }
 }
+
+/// Lot 2.8e (F3): how many mounts stacked at one point the mount freeze
+/// looks beneath (`common::mount_guard::MAX_STACK`'s).
+const MOUNT_STACK: u32 = northnarrow_common::mount_guard::MAX_STACK;
 
 // ── lot 2.3b: the single-use leases (the design's section 2) ────────────
 
@@ -1336,7 +1693,10 @@ unsafe fn forget(tgid: u32, task: *const u8) {
 }
 
 /// `sched_process_exit(struct task_struct *p)`: the entry leaves with its
-/// thread group (the last thread's exit: `signal->live` is 0 by then).
+/// thread group (the last thread's exit: `signal->live` is 0 by then). A
+/// thread's mapping intent leaves with the thread itself (the second
+/// re-check of #685, R1: `TREE_MMAP_INTENT` is the thread's own storage,
+/// freed with it; never a reused id's).
 #[btf_tracepoint(function = "sched_process_exit")]
 pub fn tree_exit(_ctx: BtfTracePointContext) -> i32 {
     unsafe {
@@ -1367,6 +1727,12 @@ pub fn tree_task_free(ctx: LsmContext) -> i32 {
         let task = ctx.arg::<*const c_void>(0) as *const u8;
         if task.is_null() {
             return 0;
+        }
+        // the third re-check of #685 (NEW-1): a task freed with an intent's
+        // reservation (its value the kernel frees right after this hook: a
+        // call whose end could not delete it) gives it back
+        if TREE_MMAP_LIVE.get(&(task as u64)).is_some() {
+            let _ = TREE_MMAP_LIVE.remove(&(task as u64));
         }
         // a fork that failed after `task_alloc` (or a task freed before its
         // confirmation): its span goes, while a tree grant is armed
@@ -1578,11 +1944,255 @@ unsafe fn env_clean(task: *const u8) -> bool {
     }
 }
 
+/// The re-check of #685 (N2): the number of the system call the current
+/// thread is in (`pt_regs.orig_ax`, x86_64 only:
+/// `window_tree::MMAP_INTENT_NR_UNKNOWN` elsewhere, or unread).
+#[inline(always)]
+unsafe fn syscall_nr() -> u64 {
+    // SAFETY: the registers are read through the helper only.
+    unsafe {
+        let Some(ax) = off_opt!(PT_REGS_ORIG_AX_OFFSET) else {
+            return MMAP_INTENT_NR_UNKNOWN;
+        };
+        if ax > 0xff {
+            return MMAP_INTENT_NR_UNKNOWN;
+        }
+        let regs = generated::bpf_task_pt_regs(generated::bpf_get_current_task_btf()) as *const u8;
+        if regs.is_null() {
+            return MMAP_INTENT_NR_UNKNOWN;
+        }
+        read_u64(regs.add(ax)).unwrap_or(MMAP_INTENT_NR_UNKNOWN)
+    }
+}
+
+/// The inode key of a `struct file *` (a scalar) by its path's dentry;
+/// unread: (0, 0).
+#[inline(always)]
+unsafe fn file_key(file: u64) -> InodeKey {
+    // SAFETY: the file, its dentry and inode are read through the helper
+    // only.
+    unsafe {
+        let f = file as *const u8;
+        match read_ptr(f.add(off!(FILE_F_PATH_OFFSET) + off!(PATH_DENTRY_OFFSET)))
+            .and_then(|d| read_ptr(d.add(off!(DENTRY_D_INODE_OFFSET))))
+            .and_then(|i| crate::inode_protect::read_inode_key(i as *const c_void))
+        {
+            Some(k) => k,
+            None => InodeKey { dev: 0, ino: 0 },
+        }
+    }
+}
+
+/// The second re-check of #685 (R1): a shared writable mapping whose intent
+/// the kernel could not record (`TREE_MMAP_INTENT` not made: memory; its
+/// third re-check, NEW-1: or not reserved — the cap of live intents
+/// reached, or, its fourth re-check (P3-1), the reservation refused with
+/// another errno) — refused, signed, when the freeze judges the caller now
+/// (an outsider in a window, pending or open: [`outsider_in_window`]);
+/// otherwise counted (`TREE_MMAP_LOST`, and apart the losses past the cap
+/// and those refused with another errno, that errno kept) and let through,
+/// and the next window's grant is refused, named — for any process but the
+/// agent's family, which the freeze never judges. `rc`: [`intent_record`]'s
+/// answer. Counted before the window is read again: a grant made pending in
+/// between either reads the count once its census has run (the agent's
+/// read comes after its census, milliseconds later), or this call sees the
+/// grant and is refused.
+#[inline(always)]
+fn intent_unrecorded_refuses(rc: i64) -> bool {
+    let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
+    let family = crate::task_kill::is_exempt_pid(tgid);
+    let mut v = intent_unrecorded(family, outsider_in_window().is_some());
+    if v == INTENT_UNRECORDED_COUNT {
+        if let Some(p) = TREE_MMAP_LOST.get_ptr_mut(MMAP_LOST_COUNT) {
+            // SAFETY: this CPU's slot, increments only (an increment an
+            // interleaved run loses still moves the count)
+            unsafe { *p += 1 };
+        }
+        let cause = lost_cause(rc);
+        if cause == LOST_CAUSE_CAP {
+            if let Some(p) = TREE_MMAP_LOST.get_ptr_mut(MMAP_LOST_CAP) {
+                // SAFETY: as above
+                unsafe { *p += 1 };
+            }
+        }
+        if cause == LOST_CAUSE_ERR {
+            if let Some(p) = TREE_MMAP_LOST.get_ptr_mut(MMAP_LOST_ERR) {
+                // SAFETY: as above
+                unsafe { *p += 1 };
+            }
+            if let Some(p) = TREE_MMAP_LOST.get_ptr_mut(MMAP_LOST_ERRNO) {
+                // SAFETY: this CPU's slot: the last errno seen on it
+                unsafe { *p = rc.unsigned_abs() };
+            }
+        }
+        v = intent_unrecorded(family, outsider_in_window().is_some());
+    }
+    v == INTENT_UNRECORDED_REFUSE
+}
+
+/// The third re-check of #685 (NEW-1): the thread's intent recorded for
+/// `mmap_addr` — under the cap of live intents first (its task reserved in
+/// `TREE_MMAP_LIVE`: made now, or already the thread's), then in its own
+/// value. `None`: recorded; `Some(rc)`: not — the reservation refused (the
+/// kernel's errno: `-E2BIG` past the cap, its fourth re-check (P3-1): or
+/// another one), or `Some(0)`: the value not made (memory; before 6.2, the
+/// kernel's lock of task storage held on this CPU), a reservation made for
+/// it given back.
+#[inline(always)]
+unsafe fn intent_record(intent: u64) -> Option<i64> {
+    // SAFETY: the running thread's own value and its own task's entry.
+    unsafe {
+        let task = bpf_get_current_task();
+        let rc = match TREE_MMAP_LIVE.insert(&task, &0u8, u64::from(BPF_NOEXIST)) {
+            Ok(()) => 0,
+            Err(e) => e as i64,
+        };
+        let reserved = intent_reserved(rc);
+        if intent_unreserved(reserved) {
+            return Some(rc);
+        }
+        match TREE_MMAP_INTENT.current(true) {
+            Some(p) => {
+                *p = [intent, syscall_nr()];
+                None
+            }
+            None => {
+                if reserved == INTENT_RESERVED_NEW {
+                    let _ = TREE_MMAP_LIVE.remove(&task);
+                }
+                Some(0)
+            }
+        }
+    }
+}
+
+/// The fourth re-check of #685 (NEW-B): whether a shared mapping of `file`
+/// (a scalar), opened for writing, records an intent — only on a device the
+/// freeze can judge (`TREE_CODE_DEVS`, written by the agent:
+/// `window_tree::intent_device_judged`), by the file's device or its super
+/// block's (a btrfs subvolume's file below another subvolume's mark: the
+/// walk crosses them); every file until the agent wrote the devices, and a
+/// file whose device cannot be read (closed).
+#[inline(always)]
+unsafe fn intent_device_now(file: u64) -> bool {
+    // SAFETY: the map's values are only tested for presence; the file, its
+    // dentry and inode are read through the helper only.
+    unsafe {
+        let written = TREE_CODE_DEVS.get(&CODE_DEVS_WRITTEN).is_some();
+        if !written {
+            return true;
+        }
+        let devs = read_ptr((file as *const u8).add(off!(FILE_F_PATH_OFFSET) + off!(PATH_DENTRY_OFFSET)))
+            .and_then(|d| read_ptr(d.add(off!(DENTRY_D_INODE_OFFSET))))
+            .and_then(|i| crate::inode_protect::read_inode_devs(i as *const c_void));
+        let (dev, raw) = devs.unwrap_or((0, 0));
+        let listed = (dev != 0 && TREE_CODE_DEVS.get(&dev).is_some())
+            || (raw != 0 && TREE_CODE_DEVS.get(&raw).is_some());
+        intent_device_judged(written, dev, listed)
+    }
+}
+
+/// The third re-check of #685 (NEW-1): the end of the thread's intent —
+/// its value deleted and, for a value deleted now
+/// ([`intent_end_releases`]), its reservation given back; the kernel's
+/// answer to the delete returned (`-ENOENT`: none; before 6.2, `-EBUSY`:
+/// the value and its reservation stay, counted, until the thread's next
+/// mapping call ends or it is freed). Run at the second check
+/// ([`tree_mmap_addr`]: the fourth re-check, NEW-B — the intent's purpose
+/// ends there), at the end of every call that can record one, whatever its
+/// outcome ([`tree_mmap_end`], [`tree_vmmap_end`], [`tree_shmat_end`],
+/// [`tree_remap_end`], [`tree_remap_ia32`]: a call that fails before its
+/// second check), and by a mapping call that records none: an idle thread
+/// holds nothing.
+#[inline(always)]
+fn intent_end() -> i64 {
+    let rc = TREE_MMAP_INTENT.delete();
+    if intent_end_releases(rc) {
+        // SAFETY: a helper call with no argument.
+        let task = unsafe { bpf_get_current_task() };
+        let _ = TREE_MMAP_LIVE.remove(&task);
+    }
+    rc
+}
+
+/// The third re-check of #685 (NEW-3): whether the current call is a
+/// 32-bit one (`TS_COMPAT` in `thread_info.status`, set while an `int
+/// 0x80` or `sysenter` call runs); `None` unread.
+#[inline(always)]
+unsafe fn compat_now() -> Option<bool> {
+    // SAFETY: the running task's field, read through the helper only.
+    unsafe {
+        let ti = off_opt!(TASK_STRUCT_TI_STATUS_OFFSET)?;
+        let task = bpf_get_current_task() as *const u8;
+        read_u32(task.add(ti)).map(|status| status & TS_COMPAT != 0)
+    }
+}
+
+/// The second re-check of #685 (R1): a look-up of the thread's intent on
+/// `mmap_addr` that answered nothing, where the kernel cannot tell none
+/// from none readable (before 6.2, its lock of task storage held on this
+/// CPU): refused when the call may carry an intent
+/// ([`intent_may_follow`]: its third re-check, NEW-3, by the call's ABI —
+/// a 32-bit or an x32 call in its own table), the freeze judges the caller
+/// (an outsider in a window) and the kernel's delete does not answer that
+/// there is none (a value found is deleted, its reservation given back:
+/// [`intent_end`]) — a call whose intent cannot be read is never let
+/// through unjudged there.
+#[inline(always)]
+fn intent_unreadable_refuses(nr: u64) -> bool {
+    // SAFETY: the running task's field, read through the helper only.
+    let compat = unsafe { compat_now() };
+    intent_may_follow(nr, compat) && outsider_in_window().is_some() && intent_end() != -ENOENT
+}
+
 /// `mmap_file(struct file *file, unsigned long reqprot, unsigned long prot,
-/// unsigned long flags)`: an executable mapping by a member.
+/// unsigned long flags)`: an executable mapping by a member. Lot 2.8e
+/// (A6): an outsider's shared mapping of the frozen code, of a descriptor
+/// opened for writing — whatever its protection (an `mprotect` would make
+/// it writable), as the agent's own files' (`role_maps`) — refused while a
+/// window is open: no hook sees a store through it.
 #[lsm(hook = "mmap_file")]
 pub fn tree_mmap_file(ctx: LsmContext) -> i32 {
     unsafe {
+        let file = raw_arg(&ctx, 0);
+        let mut intent = 0u64;
+        if file != 0 && shared_mapping(raw_arg(&ctx, 3)) {
+            let f = file as *const u8;
+            // unread: judged (fails closed)
+            let fmode = read_u32(f.add(off!(FILE_F_MODE_OFFSET))).unwrap_or(FMODE_WRITE);
+            if fmode & FMODE_WRITE != 0 {
+                if let Some(dentry) = read_ptr(f.add(off!(FILE_F_PATH_OFFSET) + off!(PATH_DENTRY_OFFSET))) {
+                    if frozen_now(dentry as u64, u64::from(FS_OP_SHARED_MAP), 0, 0) {
+                        return -EPERM;
+                    }
+                }
+                // the fourth re-check of #685 (NEW-B): followed only where
+                // the freeze can judge it (a user's FUSE or tmpfs file
+                // never takes one of the live intents' slots)
+                if intent_device_now(file) {
+                    intent = file;
+                }
+            }
+        }
+        // the review of #685's adversarial pass (B1): this thread's latest
+        // call, judged again at `mmap_addr` ([`tree_mmap_addr`]) — its
+        // re-check (N2): in this system call only; its second re-check
+        // (R1): in the thread's own storage, no table to fill; its third
+        // (NEW-1): under the cap of live intents, until the call's end
+        if intent != 0 {
+            if let Some(rc) = intent_record(intent) {
+                // not followed to its end: refused and signed inside a
+                // window only; outside one, counted for the next grant
+                if intent_unrecorded_refuses(rc) {
+                    crate::inode_protect::emit_attempt(FS_OP_SHARED_MAP_UNFOLLOWED, file_key(intent));
+                    return -EPERM;
+                }
+            }
+        } else {
+            // a call that records none: an intent its thread kept (an
+            // earlier call's end could not delete it) goes now
+            let _ = intent_end();
+        }
         let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
         if TREE_MEMBERS.get(&tgid).is_none() {
             return 0;
@@ -1591,6 +2201,128 @@ pub fn tree_mmap_file(ctx: LsmContext) -> i32 {
             let _ = nn_tree_judge_file(raw_arg(&ctx, 0), EVICT_MAP);
         }
     }
+    0
+}
+
+/// The review of #685's adversarial pass (B1): `mmap_addr(unsigned long
+/// addr)` — called by `do_mmap` under the mm's lock, before the mapping is
+/// linked (and counted in its file's `i_mmap_writable`). A shared mapping
+/// of a descriptor opened for writing that passed `mmap_file`
+/// ([`tree_mmap_file`]: this thread's latest call, `TREE_MMAP_INTENT`) is
+/// judged again here: one that passed before a window opened and waited
+/// for the lock (held by another thread of its process) would be linked
+/// after the census read its file's count, and store into the frozen code
+/// past every hook. Refused as at `mmap_file` (an outsider, a window open,
+/// the file frozen — and a mark written since, an alias's, counts). The
+/// re-check of #685 (N2): only in the system call that set it
+/// (`window_tree::intent_follows`) — a stale intent (a call that failed
+/// before this hook) is dropped by the thread's next `get_unmapped_area`
+/// of another call (`brk`, a moving `mremap`, `shmat`), never judged on a
+/// file that may be gone; and with the thread (its own storage). Its third
+/// re-check (NEW-1): the call's end deletes it ([`intent_end`]): a stale
+/// intent is one whose end the kernel could not delete (before 6.2). Its
+/// fourth (NEW-B): this check itself ends it, whatever it decides — the
+/// intent's purpose ends here, and a populate or a fault the call waits on
+/// after it holds no slot.
+#[lsm(hook = "mmap_addr")]
+pub fn tree_mmap_addr(_ctx: LsmContext) -> i32 {
+    // SAFETY: the file (held by the system call for its length) is read
+    // through the helper only; the value is the running thread's own.
+    unsafe {
+        let nr = syscall_nr();
+        let Some(p) = TREE_MMAP_INTENT.current(false) else {
+            // none made (most calls) — or, before 6.2, none readable (the
+            // kernel's lock of task storage held on this CPU): such a call
+            // is refused, signed, where the freeze judges the caller and the
+            // call may carry an intent (the second re-check of #685, R1)
+            if intent_unreadable_refuses(nr) {
+                crate::inode_protect::emit_attempt(FS_OP_SHARED_MAP_UNFOLLOWED, InodeKey { dev: 0, ino: 0 });
+                return -EPERM;
+            }
+            return 0;
+        };
+        let intent = *p;
+        if intent[0] == 0 {
+            let _ = intent_end();
+            return 0;
+        }
+        (*p)[0] = 0;
+        // the fourth re-check of #685 (NEW-B): the second check is the
+        // intent's end — its value and its slot go now (a populate, a fault
+        // the call then waits on, holds none); the call's end deletes
+        // nothing more (or what a busy delete left, before 6.2)
+        let _ = intent_end();
+        if !intent_follows(intent[1], nr) {
+            return 0;
+        }
+        let f = intent[0] as *const u8;
+        if let Some(dentry) = read_ptr(f.add(off!(FILE_F_PATH_OFFSET) + off!(PATH_DENTRY_OFFSET))) {
+            if frozen_now(dentry as u64, u64::from(FS_OP_SHARED_MAP), 0, 0) {
+                return -EPERM;
+            }
+        }
+    }
+    0
+}
+
+// ── the third re-check of #685 (NEW-1): an intent ends with its call ────
+//
+// Each call that can record an intent (`security_mmap_file`'s callers) has
+// its end here, success or failure: the thread's value and its reservation
+// go ([`intent_end`]). A call the kernel fails between `mmap_file` and
+// `mmap_addr` (a zero length, `shmat` over a mapping without `SHM_REMAP`, a
+// lock wait cut by a fatal signal, `remap_file_pages` whose mapping changed
+// or whose range runs past it) leaves nothing on an idle thread: the values
+// live only while their calls are between their two checks (the fourth
+// re-check of #685, NEW-B: `mmap_addr` ends them), at most
+// `MMAP_INTENT_LIVE_MAX` of them (`TREE_MMAP_LIVE`).
+
+/// `unsigned long vm_mmap_pgoff(struct file *, unsigned long addr, unsigned
+/// long len, unsigned long prot, unsigned long flag, unsigned long pgoff)`
+/// returned: the end of an `mmap` of every ABI (`mmap`, `mmap2`,
+/// `old_mmap`, x32's).
+#[fexit(function = "vm_mmap_pgoff")]
+pub fn tree_mmap_end(_ctx: FExitContext) -> i32 {
+    let _ = intent_end();
+    0
+}
+
+/// `unsigned long vm_mmap(struct file *, unsigned long addr, unsigned long
+/// len, unsigned long prot, unsigned long flag, unsigned long offset)`
+/// returned: the end of the kernel's own mappings for a caller (the ELF
+/// loader, a driver's mapping ioctl) — where the compiler made
+/// `vm_mmap_pgoff` part of it.
+#[fexit(function = "vm_mmap")]
+pub fn tree_vmmap_end(_ctx: FExitContext) -> i32 {
+    let _ = intent_end();
+    0
+}
+
+/// `long do_shmat(int shmid, char __user *shmaddr, int shmflg, ulong
+/// *raddr, unsigned long shmlba)` returned: the end of a `shmat` (and of
+/// the 32-bit `ipc`'s `SHMAT`).
+#[fexit(function = "do_shmat")]
+pub fn tree_shmat_end(_ctx: FExitContext) -> i32 {
+    let _ = intent_end();
+    0
+}
+
+/// `long __x64_sys_remap_file_pages(const struct pt_regs *)` returned: the
+/// end of a `remap_file_pages` (x86_64's and x32's), which calls
+/// `security_mmap_file` since 6.12 (and where a stable kernel took that
+/// fix).
+#[fexit(function = "__x64_sys_remap_file_pages")]
+pub fn tree_remap_end(_ctx: FExitContext) -> i32 {
+    let _ = intent_end();
+    0
+}
+
+/// `long __ia32_sys_remap_file_pages(const struct pt_regs *)` returned: the
+/// end of a 32-bit `remap_file_pages` (absent from a kernel without 32-bit
+/// calls: nothing to end there).
+#[fexit(function = "__ia32_sys_remap_file_pages")]
+pub fn tree_remap_ia32(_ctx: FExitContext) -> i32 {
+    let _ = intent_end();
     0
 }
 
@@ -1617,10 +2349,15 @@ pub fn tree_shmat(ctx: LsmContext) -> i32 {
 /// `file_mprotect(struct vm_area_struct *vma, unsigned long reqprot,
 /// unsigned long prot)`: an `mprotect` that makes a mapping executable,
 /// judged on its file (a mapping already executable was judged at its
-/// `mmap`).
+/// `mmap`). Lot 2.8e (A6): an outsider's `PROT_WRITE` on a shared mapping
+/// of the frozen code (one made read-only before the window, of a
+/// descriptor opened for writing) refused while a window is open.
 #[lsm(hook = "file_mprotect")]
 pub fn tree_mprotect(ctx: LsmContext) -> i32 {
     unsafe {
+        if (raw_arg(&ctx, 1) | raw_arg(&ctx, 2)) & PROT_WRITE != 0 && shared_write_frozen(raw_arg(&ctx, 0)) {
+            return -EPERM;
+        }
         let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
         if TREE_MEMBERS.get(&tgid).is_none() {
             return 0;
@@ -1646,6 +2383,38 @@ pub fn tree_mprotect(ctx: LsmContext) -> i32 {
         let _ = nn_tree_judge_file(file, EVICT_MAP);
     }
     0
+}
+
+/// Lot 2.8e (A6): whether the shared mapping `vma` (a scalar) is of the
+/// frozen code, for an outsider while a window is open
+/// ([`frozen_now`], `FS_OP_SHARED_MAP`, signed there). A private or an
+/// anonymous mapping is not; the vma's fields unknown: not judged (no tree
+/// window opens without them, `REQUIRED_FIELDS`).
+#[inline(always)]
+unsafe fn shared_write_frozen(vma: u64) -> bool {
+    // SAFETY: the vma, its file and its path are read through the helper only.
+    unsafe {
+        let v = vma as *const u8;
+        if v.is_null() {
+            return false;
+        }
+        let (Some(o_flags), Some(o_file)) =
+            (off_opt!(VM_AREA_STRUCT_VM_FLAGS_OFFSET), off_opt!(VM_AREA_STRUCT_VM_FILE_OFFSET))
+        else {
+            return false;
+        };
+        // unread: judged (fails closed)
+        if read_u64(v.add(o_flags)).unwrap_or(VM_SHARED) & VM_SHARED == 0 {
+            return false;
+        }
+        let Some(file) = read_ptr(v.add(o_file)) else {
+            return false;
+        };
+        match read_ptr(file.add(off!(FILE_F_PATH_OFFSET) + off!(PATH_DENTRY_OFFSET))) {
+            Some(dentry) => frozen_now(dentry as u64, u64::from(FS_OP_SHARED_MAP), 0, 0),
+            None => false,
+        }
+    }
 }
 
 // ── the members protected (D7) ──────────────────────────────────────────

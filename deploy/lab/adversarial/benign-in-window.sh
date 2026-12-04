@@ -1,0 +1,342 @@
+#!/usr/bin/env bash
+# Benign work inside an open trusted-installer window (lot 2.8e, the review
+# of #685: a fresh mount namespace going slave was refused inside a window,
+# and nobody looked at the records the cases did not own). Each case is
+# ordinary work an operator's host does while a package upgrade runs; each
+# must pass with no refusal, no signed denial and no COMBAT, and the run
+# ends with EVERY record it added, judged as a whole.
+#
+#   sudo bash deploy/lab/adversarial/benign-in-window.sh
+#
+# Lab guests only (our own QEMU guests, the agent installed with the lab's
+# admin key). One line per case, `=== CASE <id>: rc=<n> <what>` (rc 0: it
+# passed; N/A: the guest lacks what it needs), then the records and
+# `=== BENIGN: OK` or `=== BENIGN: FAILED`.
+set -u
+export LC_ALL=C
+ETC=/etc/northnarrow
+AUDIT=$ETC/audit.log
+DETS=/var/lib/northnarrow/detections/detections.jsonl
+NNADMIN=${NNADMIN:-/usr/local/bin/nn-admin}
+KEY=${NN_ADMIN_KEY:-/root/northnarrow-admin.key}
+W=/var/tmp/nn-lab-benign
+R=/run/nn-lab-benign
+fail=0
+
+[[ $EUID -eq 0 ]] || { echo "run as root"; exit 2; }
+[[ -r $KEY && -x $NNADMIN ]] || { echo "no lab admin key ($KEY) or nn-admin"; exit 2; }
+systemctl is-active --quiet northnarrow-agent || { echo "the agent is not running"; exit 2; }
+
+say() {   # <id> <rc> <what>: a case's line; a failed case fails the run
+    echo "=== CASE $1: rc=$2 $3"
+    [[ $2 == 0 || $2 == N/A ]] || fail=1
+}
+window() {   # <secs> <command…>: the command as a window's tree, its rc
+    timeout $(( $1 + 60 )) "$NNADMIN" window-run --key "$KEY" --window-secs "$1" -- "${@:2}" </dev/null
+}
+holder() {   # <file> <secs>: a shared writable mapping of <file>, stored to, held <secs>
+    python3 -I -B -c 'import mmap, sys, time
+f = open(sys.argv[1], "r+b")
+m = mmap.mmap(f.fileno(), 4096, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+m[0:1] = b"x"
+time.sleep(int(sys.argv[2]))' "$1" "$2"
+}
+cleanup() {
+    : > "$R/stop" 2>/dev/null
+    [[ -n ${HOLDER:-} ]] && kill "$HOLDER" 2>/dev/null
+    ip netns del nn-lab-benign 2>/dev/null
+    rm -rf --one-file-system "$W" "$R" 2>/dev/null
+}
+trap cleanup EXIT
+
+rm -rf --one-file-system "$W" "$R"
+mkdir -p "$W" "$R"
+a0=$(wc -l < "$AUDIT" 2>/dev/null || echo 0)
+d0=$(wc -l < "$DETS" 2>/dev/null || echo 0)
+echo "=== START $(uname -r) audit=$a0 detections=$d0"
+
+# ── a package of our own, its service sandboxed (PrivateTmp, ProtectSystem):
+# installed, upgraded (its postinst restarts the service: PID 1 builds the
+# service's mount namespace, outside the window's tree) and purged, each in
+# a window of its own
+UNIT=nn-lab-benign.service
+if command -v dpkg-deb >/dev/null; then
+    for v in 1 2; do
+        p=$W/pkg$v
+        mkdir -p "$p/DEBIAN" "$p/usr/lib/systemd/system" "$p/usr/share/nn-lab-benign"
+        printf 'Package: nn-lab-benign\nVersion: %s\nArchitecture: all\nMaintainer: lab <lab@localhost>\nDescription: NorthNarrow lab: a benign sandboxed service\n' "$v" > "$p/DEBIAN/control"
+        printf '#!/bin/sh\nset -e\nsystemctl daemon-reload\nsystemctl enable %s >/dev/null 2>&1 || true\nsystemctl restart %s\n' "$UNIT" "$UNIT" > "$p/DEBIAN/postinst"
+        printf '#!/bin/sh\nsystemctl stop %s >/dev/null 2>&1 || true\nsystemctl disable %s >/dev/null 2>&1 || true\nexit 0\n' "$UNIT" "$UNIT" > "$p/DEBIAN/prerm"
+        printf '#!/bin/sh\nsystemctl daemon-reload >/dev/null 2>&1 || true\nexit 0\n' > "$p/DEBIAN/postrm"
+        chmod 0755 "$p/DEBIAN/postinst" "$p/DEBIAN/prerm" "$p/DEBIAN/postrm"
+        printf '[Unit]\nDescription=NorthNarrow lab: a benign sandboxed service\n[Service]\nExecStart=/bin/sleep infinity\nPrivateTmp=yes\nProtectSystem=strict\nProtectHome=yes\nPrivateDevices=yes\n[Install]\nWantedBy=multi-user.target\n' > "$p/usr/lib/systemd/system/$UNIT"
+        echo "$v" > "$p/usr/share/nn-lab-benign/version"
+        dpkg-deb --root-owner-group --build "$p" "$W/nn-lab-benign_${v}_all.deb" >/dev/null 2>&1
+    done
+    window 180 /usr/bin/dpkg -i "$W/nn-lab-benign_1_all.deb" > "$W/b01.log" 2>&1
+    rc=$?; systemctl is-active --quiet "$UNIT" || rc=${rc/#0/9}
+    pid1=$(systemctl show -p MainPID --value "$UNIT")
+    say B01 "$rc" "install of a package whose postinst starts a sandboxed service (PrivateTmp, ProtectSystem=strict), in a window (MainPID $pid1)"
+    window 180 /usr/bin/dpkg -i "$W/nn-lab-benign_2_all.deb" > "$W/b02.log" 2>&1
+    rc=$?; pid2=$(systemctl show -p MainPID --value "$UNIT")
+    { systemctl is-active --quiet "$UNIT" && [[ $pid2 != "$pid1" && $pid2 != 0 ]]; } || rc=${rc/#0/9}
+    say B02 "$rc" "its upgrade, the postinst restarting the sandboxed service, in a window (MainPID $pid1 -> $pid2)"
+elif command -v rpmbuild >/dev/null && command -v rpm >/dev/null; then
+    # the re-check of #685 (N6): the same package as an rpm (an el host),
+    # its scriptlets restarting the sandboxed service
+    for v in 1 2; do
+        t=$W/rpm$v
+        mkdir -p "$t/SPECS" "$t/SOURCES"
+        printf '[Unit]\nDescription=NorthNarrow lab: a benign sandboxed service\n[Service]\nExecStart=/bin/sleep infinity\nPrivateTmp=yes\nProtectSystem=strict\nProtectHome=yes\nPrivateDevices=yes\n[Install]\nWantedBy=multi-user.target\n' > "$t/SOURCES/$UNIT"
+        cat > "$t/SPECS/nn-lab-benign.spec" <<SPEC
+Name: nn-lab-benign
+Version: $v
+Release: 1
+Summary: NorthNarrow lab: a benign sandboxed service
+License: Apache-2.0
+BuildArch: noarch
+Source0: $UNIT
+%description
+NorthNarrow lab: a benign sandboxed service.
+%install
+install -D -m 0644 %{SOURCE0} %{buildroot}/usr/lib/systemd/system/$UNIT
+mkdir -p %{buildroot}/usr/share/nn-lab-benign
+echo $v > %{buildroot}/usr/share/nn-lab-benign/version
+%post
+systemctl daemon-reload
+systemctl enable $UNIT >/dev/null 2>&1 || true
+systemctl restart $UNIT
+%preun
+if [ \$1 -eq 0 ]; then systemctl stop $UNIT >/dev/null 2>&1 || true; systemctl disable $UNIT >/dev/null 2>&1 || true; fi
+%postun
+systemctl daemon-reload >/dev/null 2>&1 || true
+%files
+/usr/lib/systemd/system/$UNIT
+/usr/share/nn-lab-benign
+SPEC
+        rpmbuild --quiet --define "_topdir $t" -bb "$t/SPECS/nn-lab-benign.spec" >/dev/null 2>&1
+        cp "$t"/RPMS/noarch/nn-lab-benign-"$v"-1.noarch.rpm "$W/" 2>/dev/null
+    done
+    window 180 /usr/bin/rpm -Uvh "$W/nn-lab-benign-1-1.noarch.rpm" > "$W/b01.log" 2>&1
+    rc=$?; systemctl is-active --quiet "$UNIT" || rc=${rc/#0/9}
+    pid1=$(systemctl show -p MainPID --value "$UNIT")
+    say B01 "$rc" "rpm -U of a package whose %post starts a sandboxed service (PrivateTmp, ProtectSystem=strict), in a window (MainPID $pid1)"
+    window 180 /usr/bin/rpm -Uvh "$W/nn-lab-benign-2-1.noarch.rpm" > "$W/b02.log" 2>&1
+    rc=$?; pid2=$(systemctl show -p MainPID --value "$UNIT")
+    { systemctl is-active --quiet "$UNIT" && [[ $pid2 != "$pid1" && $pid2 != 0 ]]; } || rc=${rc/#0/9}
+    say B02 "$rc" "its rpm upgrade, the %post restarting the sandboxed service, in a window (MainPID $pid1 -> $pid2)"
+else
+    say B01 N/A "no dpkg-deb or rpmbuild on this guest"
+    say B02 N/A "no dpkg-deb or rpmbuild on this guest"
+fi
+# a distribution's own package with a sandboxed service, reinstalled (its
+# postinst restarts it), when the archive answers
+if command -v apt-get >/dev/null && systemctl cat systemd-timesyncd.service 2>/dev/null | grep -q '^ProtectSystem='; then
+    window 300 /usr/bin/apt-get install --reinstall -y -q systemd-timesyncd > "$W/b03.log" 2>&1
+    rc=$?
+    if (( rc != 0 )) && grep -qiE 'could not resolve|unable to fetch|failed to fetch|temporary failure' "$W/b03.log"; then
+        say B03 N/A "apt-get install --reinstall systemd-timesyncd: no archive reachable"
+    else
+        systemctl is-active --quiet systemd-timesyncd || rc=${rc/#0/9}
+        say B03 "$rc" "apt-get install --reinstall systemd-timesyncd (its postinst restarts the sandboxed unit), in a window"
+    fi
+elif command -v dnf >/dev/null && rpm -q chrony >/dev/null 2>&1; then
+    # an el host: its own chrony reinstalled (%postun restarts chronyd)
+    window 300 /usr/bin/dnf reinstall -y -q chrony > "$W/b03.log" 2>&1
+    rc=$?
+    if (( rc != 0 )) && grep -qiE 'cannot download|curl error|failed to download|no package|not available' "$W/b03.log"; then
+        say B03 N/A "dnf reinstall chrony: no repository reachable"
+    else
+        systemctl is-active --quiet chronyd || rc=${rc/#0/9}
+        say B03 "$rc" "dnf reinstall chrony (its scriptlet restarts chronyd), in a window"
+    fi
+else
+    say B03 N/A "no apt-get with a sandboxed systemd-timesyncd unit, no dnf with chrony"
+fi
+
+# ── a window held open; outside its tree, while it is open, the host's
+# ordinary work. A shared writable mapping outside the code, taken before
+# the window, must not refuse it
+: > "$W/map"; truncate -s 4096 "$W/map"
+holder "$W/map" 400 </dev/null >/dev/null 2>&1 &
+HOLDER=$!
+sleep 1
+printf '#!/bin/sh\n: > %s/open\nwhile [ ! -e %s/stop ]; do sleep 0.5; done\n' "$R" "$R" > "$W/member.sh"
+chmod 0755 "$W/member.sh"
+timeout 400 "$NNADMIN" window-run --key "$KEY" --window-secs 300 -- /bin/sh "$W/member.sh" \
+    </dev/null > "$W/window.log" 2>&1 &
+WR=$!
+for _ in $(seq 1 120); do [[ -e $R/open ]] && break; kill -0 "$WR" 2>/dev/null || break; sleep 0.5; done
+if [[ -e $R/open ]]; then
+    say B04 0 "a window opened while a process outside it holds a shared writable mapping of a file outside the code (/var/tmp)"
+else
+    say B04 1 "the window did not open: $(tr '\n' ' ' < "$W/window.log" | cut -c1-200)"
+fi
+if [[ -e $R/open ]]; then
+    restarted=0
+    for u in systemd-timesyncd.service systemd-resolved.service chronyd.service systemd-hostnamed.service \
+            systemd-timedated.service "$UNIT"; do
+        systemctl cat "$u" >/dev/null 2>&1 || continue
+        restarted=1
+        before=$(systemctl show -p MainPID --value "$u")
+        timeout 90 systemctl restart "$u" </dev/null > "$W/restart.log" 2>&1
+        rc=$?; after=$(systemctl show -p MainPID --value "$u")
+        { systemctl is-active --quiet "$u" && [[ $after != "$before" ]]; } || rc=${rc/#0/9}
+        say "B05-$u" "$rc" "systemctl restart of a sandboxed unit ($(systemctl show -p PrivateTmp,ProtectSystem --value "$u" | tr '\n' ' ')) outside the window's tree"
+    done
+    (( restarted )) || say B05 N/A "none of systemd-timesyncd, -resolved, -hostnamed, -timedated, chronyd or the package's unit on this guest"
+    timeout 90 systemd-run --wait --quiet -p PrivateTmp=yes -p ProtectSystem=strict -p ProtectHome=yes /bin/true </dev/null > "$W/run.log" 2>&1
+    say B06 $? "systemd-run --wait -p PrivateTmp=yes -p ProtectSystem=strict /bin/true (a transient sandboxed unit)"
+    timeout 30 unshare -m --propagation unchanged /bin/sh -c 'mount --make-rslave / && mount -t tmpfs nn-lab-benign /mnt && : > /mnt/x && umount /mnt' </dev/null > "$W/u1.log" 2>&1
+    say B07 $? "unshare -m: / made rslave (as systemd and runc do), a tmpfs mounted and unmounted in it $(head -c 120 "$W/u1.log")"
+    timeout 30 unshare -m --propagation private /bin/true </dev/null > "$W/u2.log" 2>&1
+    say B08 $? "unshare -m --propagation private $(head -c 120 "$W/u2.log")"
+    mkdir -p "$R/root-copy"
+    timeout 30 unshare -m --propagation unchanged /bin/sh -c "mount --make-rslave / && mount --rbind / $R/root-copy && umount -l $R/root-copy" </dev/null > "$W/u3.log" 2>&1
+    say B09 $? "unshare -m, / rslave: a copy of / (rbind) lazily unmounted, as a container runtime's old root $(head -c 120 "$W/u3.log")"
+    timeout 30 unshare -m --propagation unchanged /bin/sh -c "mount --make-rprivate / && mount --bind / $R/root-copy && umount -l $R/root-copy" </dev/null > "$W/u4.log" 2>&1
+    say B10 $? "unshare -m, / rprivate: a bind of / lazily unmounted $(head -c 120 "$W/u4.log")"
+    # the re-check of #685 (N1): a namespace of peers made slave, then its
+    # copies of the mounts that hold the code unmounted (no propagation
+    # reaches PID 1's); /run alone made slave, a mount under it
+    # (-n: util-linux keeps its own table under /run itself — it cannot
+    # update it once /run is gone, and says so with exit 16)
+    timeout 30 unshare -m --propagation unchanged /bin/sh -c 'mount --make-rslave / && umount -n -l /run' </dev/null > "$W/u5.log" 2>&1
+    say B17 $? "unshare -m, / rslave: its copy of /run lazily unmounted (the place of a mount that holds the code, no peer group) $(head -c 120 "$W/u5.log")"
+    mkdir -p "$R/b18"
+    timeout 30 unshare -m --propagation unchanged /bin/sh -c "mount --make-rslave /run && mount -t tmpfs nn-lab-benign $R/b18 && umount $R/b18" </dev/null > "$W/u6.log" 2>&1
+    say B18 $? "unshare -m --propagation unchanged: /run alone made rslave, a tmpfs under it mounted and unmounted $(head -c 120 "$W/u6.log")"
+    mkdir -p "$R/b19"
+    timeout 60 unshare -m --propagation unchanged /bin/sh -c "mount --make-rslave / && i=0 && while [ \$i -lt 40 ]; do i=\$((i+1)); mkdir -p $R/b19/\$i && mount -t tmpfs nn-lab-benign $R/b19/\$i || exit 1; done && mount --rbind / $R/root-copy && umount -l $R/root-copy" </dev/null > "$W/u7.log" 2>&1
+    say B19 $? "unshare -m, / rslave, 40 more mounts: a copy of / of more mounts than the hook reads lazily unmounted, as a container runtime's old root $(head -c 120 "$W/u7.log")"
+    if command -v ip >/dev/null; then
+        { timeout 30 ip netns add nn-lab-benign && timeout 30 ip netns exec nn-lab-benign ip -br link show lo \
+            && timeout 30 ip netns del nn-lab-benign; } </dev/null > "$W/ns.log" 2>&1
+        say B11 $? "ip netns add, ip netns exec (its own mount namespace, /sys remounted), ip netns del $(head -c 120 "$W/ns.log")"
+    else
+        say B11 N/A "no ip"
+    fi
+    # hard links on the system's disk that are not the system code: a
+    # backup's link tree, then writes, modes and times through them
+    mkdir -p "$W/src" "$W/snap1"
+    for i in 1 2 3; do echo "data $i" > "$W/src/f$i"; done
+    if command -v rsync >/dev/null; then
+        timeout 60 rsync -a "$W/src/" "$W/snap1/" && timeout 60 rsync -a --link-dest="$W/snap1" "$W/src/" "$W/snap2/"
+        rc=$?; tool=rsync
+    else
+        cp -a "$W/src/." "$W/snap1/" && cp -al "$W/snap1" "$W/snap2"; rc=$?; tool="cp -al"
+    fi
+    n=$(stat -c %h "$W/snap2/f1" 2>/dev/null || echo 0)
+    (( n >= 2 )) || rc=${rc/#0/9}
+    say B12 "$rc" "$tool --link-dest under /var: a backup's link tree (f1 has $n names)"
+    { echo more >> "$W/snap2/f1" && chmod 0600 "$W/snap2/f2" && truncate -s 1 "$W/snap2/f3" && touch "$W/snap1/f1" \
+        && cp -al "$W/snap2" "$W/snap3"; } </dev/null > "$W/links.log" 2>&1
+    say B13 $? "a write, a mode, a truncation and times through files with several names on the system's disk, and cp -al $(head -c 120 "$W/links.log")"
+    : > "$W/map2"; truncate -s 4096 "$W/map2"
+    holder "$W/map2" 0 </dev/null > "$W/map2.log" 2>&1
+    say B14 $? "a shared writable mapping of a file outside the code, made and stored to inside the window $(head -c 120 "$W/map2.log")"
+    rt=
+    for c in podman docker; do command -v "$c" >/dev/null && { rt=$c; break; }; done
+    if [[ -n $rt ]]; then
+        timeout 300 "$rt" pull -q docker.io/library/busybox:latest </dev/null > "$W/pull.log" 2>&1
+        rc=$?
+        if (( rc != 0 )) && grep -qiE 'resolv|dial tcp|timeout|network' "$W/pull.log"; then
+            say B15 N/A "$rt pull: no registry reachable"
+        else
+            say B15 "$rc" "$rt pull of an image (its layers' hard links, its own mount namespaces) $(head -c 120 "$W/pull.log")"
+        fi
+    else
+        say B15 N/A "no container runtime on this guest"
+    fi
+fi
+: > "$R/stop"
+wait "$WR" 2>/dev/null
+kill "$HOLDER" 2>/dev/null; wait "$HOLDER" 2>/dev/null; HOLDER=
+if [[ -e $W/nn-lab-benign_2_all.deb ]] && dpkg -s nn-lab-benign >/dev/null 2>&1; then
+    window 180 /usr/bin/dpkg --purge nn-lab-benign > "$W/b16.log" 2>&1
+    rc=$?; systemctl cat "$UNIT" >/dev/null 2>&1 && rc=${rc/#0/9}
+    say B16 "$rc" "the package purged (its prerm stops the sandboxed service), in a window"
+elif [[ -e $W/nn-lab-benign-2-1.noarch.rpm ]] && rpm -q nn-lab-benign >/dev/null 2>&1; then
+    window 180 /usr/bin/rpm -e nn-lab-benign > "$W/b16.log" 2>&1
+    rc=$?; systemctl cat "$UNIT" >/dev/null 2>&1 && rc=${rc/#0/9}
+    say B16 "$rc" "the rpm erased (its %preun stops the sandboxed service), in a window"
+else
+    say B16 N/A "the package was not installed (no dpkg-deb or rpmbuild on this guest)"
+fi
+sleep 5
+
+# ── every record the run added: a denial, a refused grant or COMBAT is a
+# finding, whoever it names
+echo "=== RECORDS since audit line $a0, detection line $d0"
+python3 -I -B - "$AUDIT" "$a0" "$DETS" "$d0" <<'PY'
+import collections, json, sys
+audit, a0, dets, d0 = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
+def after(path, n):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()[n:]
+    except OSError:
+        return []
+    out = []
+    for l in lines:
+        try:
+            out.append(json.loads(l))
+        except ValueError:
+            out.append({"unparsed": l[:80]})
+    return out
+bad = 0
+ops = collections.Counter(r.get("op", "?") for r in after(audit, a0))
+for op, n in sorted(ops.items()):
+    flag = any(w in op for w in ("refus", "deni", "combat", "contain"))
+    bad += flag
+    print("audit %s x%d%s" % (op, n, "  <-- FINDING" if flag else ""))
+dl = after(dets, d0)
+def who(r):
+    return r.get("principal") if isinstance(r.get("principal"), dict) else {}
+# the agent's own deny self-test (lot 302): its probe child makes one
+# attempt per deny hook, refused by design; a round that falls inside a
+# window is signed as an outsider's (lot 2.8d's rounds show it too): told
+# by its battery, which no workload makes (a move into a cgroup, a BPF
+# program's type, an I/O signal and an I/O priority, all refused)
+tried = collections.defaultdict(set)
+for r in dl:
+    tried[who(r).get("pid")].add(str(r.get("operation")))
+selftest = {pid for pid, o in tried.items() if {"cgroup_move", "bpf_prog_type", "sigio", "ioprio"} <= o}
+known = 0
+for r in dl:
+    rid = str(r.get("rule_id", "?"))
+    p = who(r)
+    op = str(r.get("operation"))
+    response = str(r.get("response", ""))
+    text = json.dumps(r).lower()
+    hard = any(w in text for w in ("combat", "containment"))
+    # listed, never a finding: the agent's inventory of the BPF programs
+    # it found at its start (systemd's own, a HID driver's), a record that
+    # says it refused nothing (a window closed, a stop let through)
+    if op == "bpf_baseline":
+        why = "inventory"
+    elif response.startswith("not refused"):
+        why = "not a refusal"
+    # listed and counted apart: what an agent without this lot signs too
+    elif p.get("pid") in selftest:
+        why = "pre-existing: the agent's own deny self-test, its round inside the window"
+    elif p.get("comm") == "needrestart" and op == "ptrace_read":
+        why = "pre-existing: needrestart reading the agent's process, refused by its self-protection"
+    else:
+        why = None
+    if why is None or hard:
+        flag = hard or rid.startswith("NN-L-AT-001") or any(w in text for w in ("refus", "combat", "containment"))
+    else:
+        flag = False
+    bad += flag
+    known += bool(why) and why.startswith("pre-existing") and not flag
+    print("detection %s op=%s pid=%s comm=%s%s" % (rid, op, p.get("pid"), p.get("comm"),
+                                                 "  <-- FINDING" if flag else (" (%s)" % why if why else "")))
+print("=== RECORDS-PRE-EXISTING %d" % known)
+print("=== RECORDS-FINDINGS %d" % bad)
+sys.exit(1 if bad else 0)
+PY
+(( $? == 0 )) || fail=1
+echo "=== STATUS $(timeout 30 "$NNADMIN" status 2>&1 | grep -iE 'posture|combat' | head -3 | tr '\n' ' ')"
+(( fail == 0 )) && echo "=== BENIGN: OK" || echo "=== BENIGN: FAILED"
+exit $fail

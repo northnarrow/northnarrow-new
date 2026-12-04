@@ -2344,9 +2344,14 @@ case "$cmd" in
         if [ -n "$exe" ] && "$exe" __nn_test_boot "$pid"; then
             echo active > "$T/state.$u"; echo "$pid" > "$T/cg/$u/cgroup.procs"; echo "$pid" > "$T/mainpid.$u"
             echo "started $u $("$exe" --version)" >> "$T/calls"
+            if [ "$u" = northnarrow-watchdog ]; then /bin/rm -f "$T/watchdog-looping"; fi
         else
             echo failed > "$T/state.$u"; : > "$T/cg/$u/cgroup.procs"; echo 0 > "$T/mainpid.$u"
             echo "start failed $u" >> "$T/calls"
+            # the fourth re-check of #685 (its lab): when the case asks, a
+            # watchdog whose start failed restarts forever (Restart=always),
+            # each start pulling the agent's (Wants=: see bpftool)
+            if [ "$u" = northnarrow-watchdog ] && [ -e "$T/restart-loop" ]; then : > "$T/watchdog-looping"; fi
             exit 1
         fi ;;
     kill)
@@ -2388,6 +2393,8 @@ exit 0"#,
         write_exec(
             &stub.join("bpftool"),
             r#"if [ "$2" = show ] && [ "${3:-}" = id ]; then
+    # the watchdog's restart loop pulls the agent's start (its binary, if any)
+    if [ -e "$NN_TEST_DIR/watchdog-looping" ]; then systemctl start northnarrow-agent.service >/dev/null 2>&1; fi
     if [ -e "$NN_TEST_DIR/progs-stuck" ]; then echo "$4: lsm  name x"; exit 0; fi
     echo "Error: get by id ($4): No such file or directory" >&2; exit 255
 fi
@@ -2629,6 +2636,12 @@ case "${{1:-}}" in
         echo "host-wide {v}" >> "$T/windows" ;;
     installer-window)
         [ "$TW" = 1 ] || exit 2
+        # the fourth re-check of #685 (NEW-A): the new agent's refusals, as
+        # many as $T/refuse-new says, with the words of $T/refuse-why
+        if [ "{v}" = 0.0.2 ] && [ -s "$T/refuse-new" ] && [ "$(cat "$T/refuse-new")" -gt 0 ]; then
+            echo $(( $(cat "$T/refuse-new") - 1 )) > "$T/refuse-new"; echo "nn-admin $1 refused" >> "$T/windows"
+            echo "$1: the agent refused the window (ActionFailed), nothing armed: $(cat "$T/refuse-why")" >&2; exit 9
+        fi
         grep -q trusted-installer "$3" && [ -e "$T/sock-up" ] || exit 9
         : > "$T/window"; : > "$T/tree-window"; echo "installer-window {v} $*" >> "$T/windows"
         echo NN_WINDOW_GENERATION=5 ;;
@@ -2636,6 +2649,10 @@ case "${{1:-}}" in
         # the command as its child, in a rebuilt environment (the test's own
         # plumbing and PATH kept); the window ends with it
         [ "$TW" = 1 ] || exit 2
+        if [ "{v}" = 0.0.2 ] && [ -s "$T/refuse-new" ] && [ "$(cat "$T/refuse-new")" -gt 0 ]; then
+            echo $(( $(cat "$T/refuse-new") - 1 )) > "$T/refuse-new"; echo "nn-admin $1 refused" >> "$T/windows"
+            echo "$1: the agent refused the window (ActionFailed), nothing armed: $(cat "$T/refuse-why")" >&2; exit 9
+        fi
         shift; k=
         while [ "$1" != -- ]; do [ "$1" = --key ] && k=$2; shift; done; shift
         grep -q trusted-installer "$k" && [ -e "$T/sock-up" ] || exit 9
@@ -2643,6 +2660,8 @@ case "${{1:-}}" in
         echo "$*" >> "$T/window-run.args"
         env -i PATH="$PATH" NN_TEST_DIR="$T" NN_TEST_SANDBOX="$NN_TEST_SANDBOX" TMPDIR="$TMPDIR" NN_WINDOW_GENERATION=7 "$@"
         rc=$?
+        # the watchdog's restart loop pulls the agent's start as the command ends
+        if [ -e "$T/watchdog-looping" ]; then systemctl start northnarrow-agent.service >/dev/null 2>&1; fi
         /bin/rm -f "$T/window" "$T/tree-window"
         exit $rc ;;
     window-stop)
@@ -8153,6 +8172,339 @@ fn a_rollback_takes_the_new_agent_down_inside_its_own_window_run() {
     assert!(lab.txn_entries().is_empty(), "{r:#?}");
 }
 
+/// The fourth re-check of #685 (NEW-A, b): the words of the agent's
+/// refusal for its lost-mapping count (`common::window_tree::
+/// MMAP_LOST_REFUSAL_MARK`), as the common crate spells them.
+fn lost_count_mark() -> String {
+    let src = read("common/src/window_tree.rs");
+    let at = src
+        .find("pub const MMAP_LOST_REFUSAL_MARK: &str = \"")
+        .expect("the mark")
+        + "pub const MMAP_LOST_REFUSAL_MARK: &str = \"".len();
+    src[at..at + src[at..].find('"').unwrap()].to_string()
+}
+
+/// The fourth re-check of #685 (NEW-A, b): install.sh reads the agent's
+/// own words — its constant is the common crate's.
+#[test]
+fn the_rollback_reads_the_agent_s_words_for_the_lost_mapping_count() {
+    let mark = lost_count_mark();
+    assert!(mark.ends_with(':') && !mark.contains('\''), "{mark}");
+    let text = read("deploy/install.sh");
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("NN_LOST_COUNT_MARK="))
+        .collect();
+    assert_eq!(lines, [format!("NN_LOST_COUNT_MARK='{mark}'")]);
+}
+
+/// The fourth re-check of #685 (NEW-A, b): the rollback's window is asked
+/// once more — on either path (window-run for a copy no package vouches
+/// for, installer-window for the package's) — only after the agent's
+/// refusal (exit 9) for its lost-mapping count, and only once: refused
+/// twice, for another reason, or by another exit, it stops as before.
+#[test]
+fn the_rollback_s_window_is_asked_once_more_only_for_the_lost_mapping_count() {
+    let mark = lost_count_mark();
+    let fns = ["txn_lost_count_refusal", "txn_new_window"]
+        .map(|f| shell_fn("deploy/install.sh", f))
+        .join("\n");
+    let mark_line = format!("NN_LOST_COUNT_MARK='{mark}'");
+    let lost = format!("{mark} 1 shared writable mapping(s) of a file opened for writing");
+    let other =
+        "the census of the frozen code: a shared writable mapping of /usr/lib/x.so".to_string();
+    for (path, refusals, why, code, asks, ok) in [
+        ("window-run", 1, lost.clone(), 9, 2, true),
+        ("window-run", 2, lost.clone(), 9, 2, false),
+        ("window-run", 1, other.clone(), 9, 1, false),
+        ("window-run", 1, lost.clone(), 3, 1, false),
+        ("installer-window", 1, lost.clone(), 9, 2, true),
+        ("installer-window", 2, lost.clone(), 9, 2, false),
+        ("installer-window", 1, other.clone(), 9, 1, false),
+        ("installer-window", 1, lost.clone(), 1, 1, false),
+    ] {
+        let case = format!("rollback-ask-{path}-{refusals}-{code}-{asks}");
+        let dir = case_dir(&case);
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(dir.join("left"), refusals.to_string()).unwrap();
+        fs::write(dir.join("why"), &why).unwrap();
+        // the agent's refusal, `left` times, then the window
+        let refuse = format!(
+            "n=$(cat {d}/left); echo asked >> {d}/asked\n\
+             if [ \"$n\" -gt 0 ]; then echo $((n - 1)) > {d}/left\n\
+             echo \"$1: the agent refused the window (ActionFailed), nothing armed: $(cat {d}/why)\" >&2; exit {code}; fi",
+            d = dir.display()
+        );
+        write_exec(
+            &bin.join("nn-admin"),
+            &format!("{refuse}\necho \"window-run ran\"; exit 0"),
+        );
+        let stubs = format!(
+            "nn_admin_knows() {{ [[ $1 == window-run && {wr} == 1 ]]; }}\n\
+             under_our_scriptlet() {{ return 1; }}\n\
+             script_is_packaged() {{ return {packaged}; }}\n\
+             nn_record_window() {{ echo \"recorded $*\"; }}\n\
+             logger() {{ :; }}\n\
+             open_trusted_installer_window() {{\n\
+                 NN_WINDOW_REFUSAL=\"\"; NN_WINDOW_REFUSAL_RC=0\n\
+                 local out rc=0\n\
+                 out=$(\"$BIN_DIR/nn-admin\" installer-window 2>&1) || rc=$?\n\
+                 if (( rc != 0 )); then NN_WINDOW_REFUSAL=$out; NN_WINDOW_REFUSAL_RC=$rc; printf '%s\\n' \"$out\" >&2; return 1; fi\n\
+                 echo opened\n\
+             }}",
+            wr = u8::from(path == "window-run"),
+            packaged = u8::from(path == "window-run"),
+        );
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                "set -uo pipefail\nBIN_DIR={bin}\nGRANT_KEY={d}/key\nBPFFS_ROOT={d}/pins\n\
+                 WINDOW_PATH=\"\"; NN_WINDOW_INHERITED=0\n{mark_line}\n{stubs}\n{fns}\n\
+                 txn_new_window; echo \"rc=$?\"",
+                bin = bin.display(),
+                d = dir.display()
+            ))
+            .output()
+            .expect("bash runs");
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        let asked = fs::read_to_string(dir.join("asked")).unwrap_or_default();
+        assert_eq!(asked.lines().count(), asks, "{case}: {stdout}{stderr}");
+        assert_eq!(stdout.contains("rc=0"), ok, "{case}: {stdout}{stderr}");
+        // said once, and only before the second ask (never a third)
+        assert_eq!(
+            stderr.matches("asking once more").count(),
+            usize::from(asks == 2),
+            "{case}: {stderr}"
+        );
+        // the refusal said, every time
+        assert!(stderr.contains("nothing armed"), "{case}: {stderr}");
+        if ok && path == "window-run" {
+            assert!(stdout.contains("recorded window-run"), "{case}: {stdout}");
+        }
+        if ok && path == "installer-window" {
+            assert!(stdout.contains("opened"), "{case}: {stdout}");
+        }
+    }
+}
+
+/// The fourth re-check of #685 (NEW-A, b): the shared tree_window block
+/// keeps the agent's refusal (its words and its exit status) for its caller
+/// — what the rollback reads to ask once more — and clears it on a grant.
+#[test]
+fn the_tree_window_block_keeps_the_agent_s_refusal_for_its_caller() {
+    let mark = lost_count_mark();
+    for script in ["deploy/install.sh", "deploy/uninstall.sh"] {
+        let f = shell_fn(script, "open_trusted_installer_window");
+        for (code, ok) in [(9, false), (0, true)] {
+            let dir = case_dir(&format!(
+                "tree-window-refusal-{}-{code}",
+                script.replace('/', "-")
+            ));
+            let bin = dir.join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            fs::write(dir.join("key"), "k").unwrap();
+            write_exec(
+                &bin.join("nn-admin"),
+                &format!(
+                    "if [ {code} = 0 ]; then echo NN_WINDOW_GENERATION=7; exit 0; fi\n\
+                     echo \"installer-window: the agent refused the window (ActionFailed), nothing armed: {mark} 1 shared writable mapping(s)\" >&2; exit {code}"
+                ),
+            );
+            let stubs = "systemctl() { return 0; }\nnn_admin_help() { :; }\nagent_tree_window() { return 0; }\n\
+                 nn_admin_knows() { :; }\nnn_accept_foreign() { :; }\nunder_our_scriptlet() { return 1; }\n\
+                 script_is_packaged() { return 0; }\nclean_env_before_grant() { :; }\n\
+                 nn_window_refused_advice() { :; }\nnn_record_window() { :; }";
+            let out = Command::new("bash")
+                .arg("-c")
+                .arg(format!(
+                    "set -uo pipefail\nBIN_DIR={bin}\nNN_SELF=t\nNN_SCRIPT_PATH=/x\nNN_WINDOW_INHERITED=0\nWINDOW_PATH=\"\"\n\
+                     BPFFS_ROOT=/nonexistent\nNN_WINDOW_REFUSAL=stale; NN_WINDOW_REFUSAL_RC=5\n{stubs}\n{f}\n\
+                     open_trusted_installer_window {d}/key; echo \"rc=$? kept_rc=$NN_WINDOW_REFUSAL_RC kept=[$NN_WINDOW_REFUSAL]\"",
+                    bin = bin.display(),
+                    d = dir.display()
+                ))
+                .output()
+                .expect("bash runs");
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            if ok {
+                assert!(
+                    stdout.contains("rc=0 kept_rc=0 kept=[]"),
+                    "{script}: {stdout}"
+                );
+            } else {
+                assert!(
+                    stdout.contains("rc=1 kept_rc=9 kept=["),
+                    "{script}: {stdout}"
+                );
+                assert!(
+                    stdout.contains(&mark),
+                    "{script}: the refusal's words kept: {stdout}"
+                );
+            }
+        }
+    }
+}
+
+/// The fourth re-check of #685 (NEW-A, b), the whole run: an upgrade whose
+/// new agent fails its health check and refuses the rollback's window once
+/// for its lost-mapping count (a mapping call held across the handover)
+/// asks once more and rolls back — never ROLLBACK INCOMPLETE for that
+/// count; refused twice, or for another reason, it stops as before
+/// (exit 4).
+#[test]
+fn a_rollback_asks_once_more_after_a_refusal_for_the_lost_mapping_count() {
+    let mark = lost_count_mark();
+    let lost = format!("{mark} 1 shared writable mapping(s) of a file opened for writing");
+    for (case, refusals, why, completes) in [
+        ("once", 1, lost.clone(), true),
+        ("twice", 2, lost.clone(), false),
+        (
+            "other",
+            1,
+            "the census of the frozen code: refused".to_string(),
+            false,
+        ),
+    ] {
+        let lab = tree_lab(
+            &format!("tree-rollback-lost-{case}"),
+            true,
+            Build {
+                agent_fail: "health",
+                ..NEW
+            },
+        );
+        fs::write(lab.root.join("refuse-new"), refusals.to_string()).unwrap();
+        fs::write(lab.root.join("refuse-why"), &why).unwrap();
+        let r = lab.upgrade();
+        assert_ne!(r.status, 0, "{case}: {r:#?}");
+        assert!(r.stderr.contains("UPGRADE FAILED"), "{case}: {r:#?}");
+        let w = lab.windows();
+        let refused = w.matches("nn-admin window-run refused").count();
+        if completes {
+            assert_ne!(r.status, 4, "{case}: {r:#?}");
+            assert!(!r.stderr.contains("ROLLBACK INCOMPLETE"), "{case}: {r:#?}");
+            assert!(r.stderr.contains("asking once more"), "{case}: {r:#?}");
+            assert!(r.stderr.contains(&why), "the refusal said: {r:#?}");
+            assert_eq!(refused, 1, "{case}: {w}");
+            assert!(w.contains("window-run 0.0.2 /bin/bash -c"), "{case}: {w}");
+            assert_eq!(lab.state("northnarrow-agent"), "active");
+            assert_eq!(
+                fs::read(lab.root.join("bin/northnarrow-agent")).unwrap(),
+                fs::read(lab.case.join("old/target/release/northnarrow-agent")).unwrap()
+            );
+            assert!(lab.txn_entries().is_empty(), "{case}: {r:#?}");
+        } else {
+            assert_eq!(r.status, 4, "{case}: {r:#?}");
+            assert!(r.stderr.contains("ROLLBACK INCOMPLETE"), "{case}: {r:#?}");
+            assert_eq!(refused, if case == "twice" { 2 } else { 1 }, "{case}: {w}");
+            assert_eq!(
+                r.stderr.contains("asking once more"),
+                case == "twice",
+                "{case}: {r:#?}"
+            );
+        }
+    }
+}
+
+/// The fourth re-check of #685 (its lab, alma9, systemd 252): a new
+/// watchdog that does not start restarts forever (Restart=always, every
+/// 2 s where systemd ignores RestartSteps=), each start pulling the agent's
+/// (Wants=). The rollback's take-down moves the new role binaries aside
+/// inside the window, before the pins go: the agent the loop pulls once
+/// they are gone finds no binary and attaches nothing — the rollback
+/// completes, the previous binaries back, nothing moved aside left.
+#[test]
+fn a_watchdog_restarting_forever_does_not_bring_the_new_agent_back_in_a_rollback() {
+    let lab = tree_lab(
+        "tree-rollback-restart-loop",
+        true,
+        Build {
+            watchdog_fail: "start",
+            ..NEW
+        },
+    );
+    fs::write(lab.root.join("restart-loop"), "").unwrap();
+    let r = lab.upgrade();
+    assert_eq!(r.status, 3, "{r:#?}");
+    assert!(r.stderr.contains("UPGRADE FAILED"), "{r:#?}");
+    assert!(!r.stderr.contains("ROLLBACK INCOMPLETE"), "{r:#?}");
+    let calls = fs::read_to_string(lab.root.join("calls")).unwrap();
+    let pulled = calls
+        .find("start failed northnarrow-agent")
+        .unwrap_or_else(|| panic!("the loop pulled the agent: {calls}"));
+    let window_run = calls.find("nn-admin window-run").unwrap();
+    assert!(window_run < pulled, "{calls}");
+    assert_eq!(lab.state("northnarrow-agent"), "active");
+    assert_eq!(lab.state("northnarrow-watchdog"), "active");
+    for b in ["northnarrow-agent", "northnarrow-watchdog"] {
+        assert_eq!(
+            fs::read(lab.root.join("bin").join(b)).unwrap(),
+            fs::read(lab.case.join("old/target/release").join(b)).unwrap(),
+            "{b}"
+        );
+        assert!(
+            !lab.root.join("bin").join(format!("{b}.nn-down")).exists(),
+            "{b}: left aside"
+        );
+    }
+    assert!(lab.txn_entries().is_empty(), "{r:#?}");
+}
+
+/// The same on the take-down's other paths (a package's scriptlet: the
+/// window of this script's tree): the new role binaries go aside between
+/// the units' stop and the pins' removal, and the agent the loop pulls
+/// after it finds none.
+#[test]
+fn the_take_down_moves_the_new_role_binaries_aside_before_the_pins_go() {
+    let dir = case_dir("take-down-aside");
+    fs::create_dir_all(dir.join("bin")).unwrap();
+    fs::create_dir_all(dir.join("pins")).unwrap();
+    for b in ["northnarrow-agent", "northnarrow-watchdog", "nn-admin"] {
+        fs::write(dir.join("bin").join(b), b).unwrap();
+    }
+    for u in ["northnarrow-agent", "northnarrow-watchdog"] {
+        fs::write(dir.join(format!("up.{u}")), "").unwrap();
+    }
+    let script = format!(
+        "set -uo pipefail\nT=$1\nBIN_DIR=$T/bin\nBPFFS_ROOT=$T/pins\nWINDOW_PATH=\n\
+         c() {{ echo \"$*\" >> \"$T/calls\"; }}\n\
+         systemctl() {{ [ \"$1\" = is-active ] && [ -e \"$T/up.northnarrow-agent\" ]; }}\n\
+         read_own_prog_ids() {{ echo 17; }}\n\
+         txn_new_window() {{ c window; WINDOW_PATH=tree; }}\n\
+         nn_unit_has_procs() {{ [ -e \"$T/up.$1\" ]; }}\n\
+         stop_nn_units() {{ c stop; rm -f \"$T\"/up.*; }}\n\
+         purge_pin_root() {{ c purge $(cd \"$BIN_DIR\" && echo *); rm -rf -- \"$BPFFS_ROOT\"; }}\n\
+         wait_own_programs_unloaded() {{ c wait; [ -e \"$BIN_DIR/northnarrow-agent\" ] && : > \"$T/up.northnarrow-agent\"; return 0; }}\n\
+         {}\n{}\ntxn_take_down_new; echo rc=$?\n",
+        shell_fn("deploy/install.sh", "txn_new_roles_aside"),
+        shell_fn("deploy/install.sh", "txn_take_down_new"),
+    );
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .arg("bash")
+        .arg(&dir)
+        .output()
+        .unwrap();
+    let out =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(out.contains("rc=0"), "{out}");
+    let calls = fs::read_to_string(dir.join("calls")).unwrap();
+    assert_eq!(
+        calls.lines().collect::<Vec<_>>(),
+        [
+            "window",
+            "stop",
+            "purge nn-admin northnarrow-agent.nn-down northnarrow-watchdog.nn-down",
+            "wait"
+        ],
+        "{out}"
+    );
+    assert!(!dir.join("up.northnarrow-agent").exists(), "{out}");
+}
+
 /// Named (row 1, the fallback, the whole run): an upgrade from a release
 /// whose nn-admin predates the window per process tree (v0.1.1-alpha's
 /// kind) uses its deprecated host-wide window, says so once, records it,
@@ -11506,10 +11858,11 @@ fn the_package_s_files_are_kept_by_their_inodes_until_the_previous_set_is_gone()
         &dir,
         &prelude,
         &format!(
-            "TXN_DIR={txn}; PKG_HANDOVER=1; new_ver=n; pkg_handover_rolled_back start x 2>/dev/null; echo rc=$?"
+            "TXN_DIR={txn}; PKG_HANDOVER=1; new_ver=n; pkg_keep_restore_all; echo rc=$?; \
+             pkg_handover_rolled_back start x 2>/dev/null; echo rc2=$?"
         ),
     );
-    assert!(out.contains("rc=0"), "{out}{err}");
+    assert!(out.contains("rc=0\nrc2=0"), "{out}{err}");
     assert_eq!(
         ino(&dir.join("bin/nn-admin")),
         admin0,
@@ -11551,6 +11904,108 @@ fn the_package_s_files_are_kept_by_their_inodes_until_the_previous_set_is_gone()
         "        if (( ${HANDOVER:-0} || ${PKG_HANDOVER:-0} )) && handover_restore_role \"$p\"; then continue; fi"
     ));
     assert!(read("deploy/release/pkg/postrm.sh").contains("rm -f \"${f%/*}/.${f##*/}.nn-keep\""));
+}
+
+/// Named test (the fourth re-check of #685, rev5 lab U3 on Ubuntu 24.04
+/// and AlmaLinux 9): a package upgrade that failed after the predecessor's
+/// release put its kept files back after the restored agent had started;
+/// that agent's set protects the inodes in place at its start (the new
+/// package's units), so the four moves were refused — signed High against
+/// our own installer — and the units stayed the new version's. Every kept
+/// file now goes back by its own inode in txn_restore, before the units
+/// start; a file that cannot go back fails the restore (said), and nothing
+/// moves a kept file once the restored agent runs.
+#[test]
+fn the_package_s_kept_files_go_back_before_the_restored_agent_starts() {
+    use std::os::unix::fs::MetadataExt;
+    let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+    let dir = pkg_case("pkg-keep-before-start");
+    let t = dir.display().to_string();
+    fs::create_dir_all(dir.join("units")).unwrap();
+    fs::create_dir_all(dir.join("ktxn")).unwrap();
+    // the previous package's files, kept by their inodes; the unpack put
+    // new ones in place
+    let mut kept = Vec::new();
+    for f in ["units/northnarrow-agent.service", "units/northnarrow.slice"] {
+        let k = dir.join(f.replace('/', "/.") + ".nn-keep");
+        fs::write(&k, format!("old {f}")).unwrap();
+        fs::write(dir.join(f), format!("new {f}")).unwrap();
+        kept.push((f, ino(&k)));
+    }
+    fs::write(
+        dir.join("ktxn/keep"),
+        format!("{t}/units/northnarrow-agent.service\n\n{t}/units/northnarrow.slice\n{t}/units/never-kept\n"),
+    )
+    .unwrap();
+    let (_, out, err) = pkg_run(
+        &dir,
+        "",
+        "TXN_DIR=$T/ktxn; pkg_keep_restore_all; echo rc=$?",
+    );
+    assert!(out.contains("rc=0"), "{out}{err}");
+    for (f, i) in &kept {
+        assert_eq!(ino(&dir.join(f)), *i, "{f}: back by its own inode");
+        assert!(fs::read_to_string(dir.join(f)).unwrap().starts_with("old "));
+    }
+    assert!(!dir.join("units/.northnarrow.slice.nn-keep").exists());
+    // a kept file that cannot go back (here a directory in its place):
+    // said, and the restore fails; the others still go back
+    fs::write(dir.join("units/.northnarrow.slice.nn-keep"), "old").unwrap();
+    fs::remove_file(dir.join("units/northnarrow.slice")).unwrap();
+    fs::create_dir_all(dir.join("units/northnarrow.slice/x")).unwrap();
+    fs::write(dir.join("units/.northnarrow-agent.service.nn-keep"), "old").unwrap();
+    let (_, out, err) = pkg_run(
+        &dir,
+        "",
+        "TXN_DIR=$T/ktxn; pkg_keep_restore_all; echo rc=$?",
+    );
+    assert!(out.contains("rc=1"), "{out}{err}");
+    assert!(
+        err.contains(&format!(
+            "could not put {t}/units/northnarrow.slice back by its own inode"
+        )),
+        "{err}"
+    );
+    assert!(
+        !dir.join("units/.northnarrow-agent.service.nn-keep")
+            .exists(),
+        "{err}"
+    );
+    // no list: nothing to do
+    let (_, out, err) = pkg_run(
+        &dir,
+        "",
+        "TXN_DIR=$T/none; pkg_keep_restore_all; echo rc=$?",
+    );
+    assert!(out.contains("rc=0"), "{out}{err}");
+    // the source: txn_restore puts them back (a failure fails it), the
+    // restored agent starts after txn_restore, and the record of the
+    // rollback moves nothing
+    let restore = shell_fn("deploy/install.sh", "txn_restore");
+    let targets = restore.find("    done < \"$TXN_DIR/targets\"\n").unwrap();
+    let call = restore
+        .find("    if (( ${PKG_HANDOVER:-0} )); then pkg_keep_restore_all || bad=1; fi\n")
+        .expect("txn_restore puts the kept files back, a failure fails it");
+    assert!(targets < call);
+    let rollback = shell_fn("deploy/install.sh", "txn_rollback");
+    let r = rollback.find("    txn_restore || txn_stuck").unwrap();
+    let st = rollback
+        .find("        start_units \"${UNITS_TO_RESTART[@]}\"")
+        .unwrap();
+    let rb = rollback
+        .find("then pkg_handover_rolled_back \"$stage\" \"$reason\"; fi")
+        .unwrap();
+    assert!(r < st && st < rb);
+    let said = shell_fn("deploy/install.sh", "pkg_handover_rolled_back");
+    let code: String = said
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !code.contains("pkg_keep_restore") && !code.contains("mv ") && !code.contains(".nn-keep"),
+        "{said}"
+    );
 }
 
 /// Lot 2.4d: `NN_PKG_PENDING` as mk-packages renders it into the

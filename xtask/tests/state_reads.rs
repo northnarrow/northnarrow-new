@@ -185,6 +185,25 @@ const KNOWN: &[(&str, &str, &str)] = &[
         "read_state(format!(\"/proc/{pid}/status\"))",
         HELD_STATE,
     ),
+    // lot 2.8e: a process's /proc entries read at a tree grant (its
+    // mappings, its mounts, PID 1's mounts)
+    (
+        "agent/src/admin/handlers/grant_holds.rs",
+        "read_all(path)",
+        "lot 2.8e: a process's mappings or mounts read at a tree grant: gone (ENOENT, ESRCH) \
+         holds nothing; any other failure is returned, names the process and refuses the window \
+         — never a process or a namespace taken for clean",
+    ),
+    // the review of #685 (F6): each process's mount table, read for the
+    // namespaces an overlay writes from
+    (
+        "agent/src/admin/handlers/grant_holds.rs",
+        "read_all(format!(\"/proc/{pid}/mountinfo\"))",
+        "the review of #685 (F6): a process's mount table read at a tree grant: a process that \
+         ended while read (ENOENT, ESRCH) is passed over, its namespace read through another \
+         member or gone with it; any other failure is returned, names the namespace and refuses \
+         the window",
+    ),
     // lot 2.3b: the window per process tree's inputs, each failing closed
     (
         "agent/src/admin/handlers/installer.rs",

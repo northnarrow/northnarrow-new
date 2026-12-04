@@ -334,6 +334,22 @@ const STATICS: &[Kept] = &[
          them) and armed into the one eBPF object; immutable after",
     ),
     kept(
+        "crates/nn-linux/src/anti_tamper/window_tree.rs",
+        "INTENTS_BEFORE",
+        HostFact,
+        "what the pin root held of the mapping intents before the one eBPF object's load \
+         (the third re-check of #685, NEW-2), read once before that load and kept: a second \
+         read after a load that pinned the maps would hide an earlier set's intents",
+    ),
+    kept(
+        "crates/nn-linux/src/anti_tamper/window_tree.rs",
+        "INTENTS_CHECK",
+        Kernel,
+        "the fourth re-check of #685 (NEW-A): what the one eBPF object's start counted of an \
+         earlier set's mapping calls still in flight at its attach (and the count it carried), \
+         set once there and read by that start's handover records",
+    ),
+    kept(
         "crates/nn-linux/src/anti_tamper/fail_open.rs",
         "TOTALS",
         Kernel,
@@ -1229,6 +1245,12 @@ const START_CALLS: &[(&str, &str)] = &[
         "ring_drops::snapshot",
         "lot 2.4b: the denials' kernel ring's drop total READ (never written) by the handover's \
          release thread, for what a late or missing proof says; the totals are one per process",
+    ),
+    (
+        "window_tree::intents_check_fields",
+        "the fourth re-check of #685 (NEW-A): what the one eBPF object's start counted of the \
+         predecessor's mapping calls still in flight, READ (never written) by the handover's \
+         release thread for both its records",
     ),
     (
         "handover::install_signer",

@@ -298,6 +298,27 @@ pub(crate) unsafe fn read_inode_key(inode: *const c_void) -> Option<InodeKey> {
     }
 }
 
+/// The fourth re-check of #685 (NEW-B, lot 2.8e): an inode's device as
+/// [`read_inode_key`] reads it (a btrfs subvolume's own) and its super
+/// block's own (`s_dev`: one per file system, whatever the subvolume) —
+/// the freeze's walk crosses a btrfs file system's subvolumes, so a device
+/// filter asks both. `None` when the super block cannot be read.
+#[inline(always)]
+pub(crate) unsafe fn read_inode_devs(inode: *const c_void) -> Option<(u64, u64)> {
+    // SAFETY: the body's 2021 unsafe context, made explicit (main.rs, "Unsafe code").
+    unsafe {
+        let sb_slot = (inode as *const u8).add(off!(INODE_I_SB_OFFSET)) as *const *const c_void;
+        let sb_ptr = bpf_probe_read_kernel::<*const c_void>(sb_slot).ok()?;
+        if sb_ptr.is_null() {
+            return None;
+        }
+        let dev_slot = (sb_ptr as *const u8).add(off!(SUPER_BLOCK_S_DEV_OFFSET)) as *const u32;
+        let raw = bpf_probe_read_kernel::<u32>(dev_slot).ok()?;
+        let dev = crate::inode_dev::stat_dev(inode as *const u8, sb_ptr as *const u8, raw);
+        Some((dev as u64, raw as u64))
+    }
+}
+
 /// FIM-009 self-upgrade (§15.1): the trusted-installer FS-pin override
 /// is active while [`FS_GRANT`]`[0]` carries this boot's session nonce
 /// ([`crate::task_kill::AGENT_SESSION`]`[0]`) and its deadline has not

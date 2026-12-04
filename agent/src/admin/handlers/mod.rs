@@ -5,6 +5,7 @@ pub(in crate::admin) mod canary;
 pub(in crate::admin) mod config;
 pub(in crate::admin) mod detections;
 pub(in crate::admin) mod fim;
+pub(in crate::admin) mod grant_holds;
 pub(in crate::admin) mod installer;
 pub(in crate::admin) mod integrity;
 pub(in crate::admin) mod keys;

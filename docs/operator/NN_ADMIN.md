@@ -199,12 +199,81 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
     `/etc/dpkg/dpkg.cfg.d`, `/var/lib/dpkg/info`, `/etc/dnf/dnf.conf`,
     `/etc/dnf/plugins`, `/etc/yum.conf`, `/etc/yum/pluginconf.d`,
     `/etc/rpm`); systemd's `system.conf` and `system.conf.d`;
+  - since lot 2.8e: the alternatives' links and databases
+    (`/etc/alternatives`, `/var/lib/dpkg/alternatives`,
+    `/var/lib/alternatives`), the shell libraries maintainer scripts and
+    `update-initramfs` source (`/usr/share/debconf`,
+    `/usr/share/initramfs-tools`), `/etc`, `/var` and `/run` themselves
+    (a rename, a mount over them, an unmount or a move of a mount laid
+    over them), and `/` for one thing only: the lazy unmount or the move
+    of a copy of it (a bind or an rbind of the root, seen by the window's
+    tree: `umount -l` of it takes the copies of other mounts with it and
+    reaches the originals by propagation — a plain `umount` of it is not
+    judged), signed as an impairment since the re-check of lot 2.8e (a
+    backup's or a chroot helper's copy meets it; never COMBAT on its
+    own);
+  - since the re-check of lot 2.8e: the mounts the frozen paths lie on in
+    PID 1's namespace (a separate `/usr`, `/var` or `/run`, a cover laid
+    before the window), held by their identity and by their place: an
+    unmount that would take one — itself, the mount at its place under a
+    mount in a peer group (the kernel's propagation of an unmount reaches
+    it with no check of its own), one below a lazy unmount — and a change
+    of a mount's peer group of `MOVE_MOUNT_SET_GROUP`'s shape that would
+    join the members' mounts are refused and signed High as a tamper. The
+    grant writes these mounts before it takes effect and reads them again
+    after: a mount laid or taken meanwhile refuses the window, named. A
+    namespace made slave (a unit's sandbox, a container, `ip netns
+    exec`) and its own mounts are never judged; a lazy unmount of a tree
+    the kernel's check cannot read whole (more than 32 mounts) is refused
+    as an impairment in PID 1's namespace, or past a mount in a peer
+    group;
   - every `binfmt_misc` file system, wherever it is mounted.
 
   Each attempt is refused and signed High. Two more are refused to an
   outsider while a window is open: `open_by_handle_at` (x86_64), and a
   write to a file whose place the kernel cannot read (a handle's
-  disconnected entry) when it is code. A file of the kernel's own file
+  disconnected entry) when it is code. Since lot 2.8e the freeze also
+  judges a file by its inode where its path cannot tell: every file
+  system that holds the system code is marked, and on one, a root-owned
+  regular file reached through a handle or an `O_PATH` descriptor reopened
+  (its place unreadable) is refused a write, a change of its attributes or
+  extended attributes, a shared writable mapping and a new name
+  (`linkat(AT_EMPTY_PATH)`) — signed as an impairment, not as a tamper
+  (no path tells which file it is; knfsd writing a `no_root_squash`
+  export's file through a cold handle meets it: see the known
+  limitations). A frozen file that had other names when the window
+  opened (a hard link made before it, in a directory the freeze does not
+  cover: the census below finds each one, before the grant takes effect)
+  is refused a change of its content or attributes through any of them —
+  its names stay free (an unlink, a rename); a new name for a frozen file
+  is refused through its frozen path (through one of its other names it
+  is let through: the file stays judged by its inode under every name).
+  A shared writable mapping, by a process outside the tree, whose second
+  check the kernel cannot record (no memory for the thread's own record,
+  or 32,768 mapping calls already between their two checks) is refused
+  and signed as an impairment; so is, before Linux 6.2 on a fully
+  preemptible kernel, any mapping call of such a process (`mmap`,
+  `shmat`, `remap_file_pages`, 32-bit and x32 ones too, an anonymous
+  mapping included) whose record cannot be read back at that instant.
+  Outside a window such a mapping
+  is let through and counted, and the next grant is refused, naming the
+  count and its causes (`TREE_MMAP_LOST`; asked again, the window opens
+  when no other was lost). After an upgrade's handover the new agent
+  counts its predecessor's mapping calls still in flight (none, nothing
+  counted; signed in the handover record): the next grant is then
+  refused so once, named. A file on a device without frozen code (FUSE,
+  a tmpfs) is never recorded. Any other file with several names is not judged: a
+  container runtime's image layers, a backup's link tree (`rsync
+  --link-dest`, `rsnapshot`, `cp -al`), knfsd. An outsider's shared
+  writable mapping of a frozen file (`mmap` with `MAP_SHARED` of a
+  descriptor open for writing, `mprotect` adding `PROT_WRITE` to one) is
+  refused as a write is — judged again where the kernel links the
+  mapping, so a call that passed its first check before the window and
+  waited for its process's memory lock is judged too — and so are its unmount or
+  move of a mount whose root is frozen (a cover laid over the code before
+  the window keeps covering it) and a mount stacked on one that covers a
+  frozen object. A memfd, a file of another file system, a container's
+  own files stay free. A file of the kernel's own file
   systems of kernel objects is never the system's code and is not judged:
   a pidfd (pidfs), a namespace file (nsfs), an anonymous inode (an
   eventfd, a timerfd, an io_uring …), a socket, a pipe, a dma-buf, an aio
@@ -216,13 +285,17 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
   gets outside any window (the kernel's own answer, such as AlmaLinux 9's
   `EPERM` for a pidfd's read-write reopen). A mount is judged only in PID 1's
   mount namespace, where the window's processes run (and a mount whose
-  propagation reaches it): systemd's sandboxes for its units
-  (`ProtectSystem=`, `ProtectKernelModules=`, `PrivateTmp=`) and
-  containers mount what they need, so a unit restarted inside a window
-  starts normally. Not covered: a shared writable mapping of a code file
-  made before the window keeps writing through its pages (a write through
-  a descriptor is judged at each write; a new shared writable mapping of
-  one of the agent's protected files is refused, inside a window too).
+  propagation reaches it); a change of propagation alone is never judged
+  (`mount --make-rslave /`, `--make-private`: the first call of every
+  fresh mount namespace — systemd's sandboxes for its units, with
+  `PrivateTmp=`, `ProtectSystem=`, `ProtectHome=` …, containers, `unshare
+  -m`, `ip netns exec`). Before lot 2.8e's review it was refused on `/`,
+  and such a unit restarted inside a window failed (`226/NAMESPACE`).
+  A shared writable mapping of the frozen code made
+  before the window refuses the window (below); one made inside it by an
+  outsider is refused. Not covered: a descriptor opened for writing through
+  an overlay or a FUSE passthrough file before the window, mapped inside
+  it (the kernel shows the mapping the overlay's file only).
   systemd's global environment (`systemctl set-environment`) cannot be
   refused: a change closes the window, signed High. PID 1's environment is read with retries (a manager slow after a
   `daemon-reload`); one that still cannot be read is recorded as degraded,
@@ -248,7 +321,45 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
   transaction) fails at its first write to a frozen file, before it
   changes anything, and is retried later.
 - **What is checked first.** While the window is being opened (its freeze
-  already in force, nothing lifted yet), the agent compares the files of
+  already in force, nothing lifted yet), the agent first looks up the
+  frozen objects again (one replaced since its first look withdraws the
+  window) and refuses the window, signed
+  (`trusted_installer_tree_grant_refused`) and named, when (lot 2.8e):
+  - a mount lies on or below a frozen directory or one of the files and
+    directories checked below (a cover: the check would read the cover,
+    not what it hides), or an overlay writes to one (its upper layer or work
+    directory there), in PID 1's mount namespace or any other
+    (another namespace's is read through a process of it: best effort, a
+    namespace no process is in is not met; a process that ends while it is
+    read is passed over);
+  - a frozen file is mapped shared and writable by some process (the
+    census, since lot 2.8e's review: every frozen regular file is
+    `stat`ed by two threads of the agent and the kernel reads, for each,
+    its own count of the shared mappings of a descriptor opened for
+    writing — kept at every map, unmap, fork and exit, so no process list
+    is read and none can be missed). The refusal names the file: find its
+    holder with `fuser -v <file>`, stop it, then ask again. The census
+    also refuses when it cannot be whole: the kernel counted fewer (or
+    more) frozen files than the agent read, a count it could not read, a
+    frozen directory that cannot be read, a frozen root on an overlay or a
+    FUSE file system (`systemd-sysext` merges one over `/usr`: no window
+    while it is merged), more than 4 million names or 20 s. No window
+    opens either while the mount guard is not armed (an offset it needs
+    unknown on the kernel, or not attached): the freeze could not tell the
+    window's mount namespace from a sandboxed unit's or a container's.
+    Before its
+    counts, the kernel must read the census's own file — a `memfd` the
+    agent maps shared and writable twice — as mapped twice: a kernel whose
+    count the agent cannot prove that way (an offset that reads another
+    field, an accounting this build does not know) refuses every window,
+    named, rather than trusting a count of 0. The frozen files with other
+    names are found by a walk of their own before the grant takes effect,
+    and marked by their inode (above); a frozen file the census finds with
+    a name that walk did not see (a hard link made while the window was
+    being opened) refuses the window. Its figures are noted in the open
+    record (`census`: files, names, aliases, milliseconds of both walks).
+
+  Then it compares the files of
   those hook directories, the loader's configuration and the interpreters'
   start-up files with the package database (dpkg's digests, rpm's):
   - a file no package owns, or one that differs from it, that holds code

@@ -944,8 +944,14 @@ pub const NR_OPEN_BY_HANDLE_AT_X32: u64 = 304 | 0x4000_0000;
 pub const NR_OPEN_BY_HANDLE_AT_I386: u64 = 342;
 
 /// Whether the system call `nr` (`pt_regs.orig_ax`) is `open_by_handle_at`.
+/// Lot 2.8e (the mini-hunt of the third re-check of #685, NEW-3's
+/// sibling): read as the kernel dispatches it — its low 32 bits (a 64-bit
+/// call's upper bits are ignored by the entry, a 32-bit call's are zero);
+/// the whole register compared let a call with upper bits set through
+/// unjudged.
 #[inline(always)]
 pub const fn is_handle_open(nr: u64) -> bool {
+    let nr = nr as u32 as u64;
     nr == NR_OPEN_BY_HANDLE_AT || nr == NR_OPEN_BY_HANDLE_AT_X32 || nr == NR_OPEN_BY_HANDLE_AT_I386
 }
 
@@ -972,6 +978,666 @@ pub const fn frozen_verdict(
         && (v[1] & crate::wire::FROZEN_SUBTREE != 0
             || (level == 0 && v[1] & crate::wire::FROZEN_SELF != 0)
             || (code && v[1] & crate::wire::FROZEN_CODE != 0))
+}
+
+// ── lot 2.8e: the freeze by the inode (D5's alias model) ───────────────
+
+/// Whether `op` changes a file's content or attributes — a write, a
+/// setattr, an extended attribute, a shared mapping of a descriptor opened
+/// for writing — what the inode's own rule judges by the inode.
+#[inline(always)]
+pub const fn inode_content_op(op: u8) -> bool {
+    matches!(
+        op,
+        crate::wire::FS_OP_WRITE
+            | crate::wire::FS_OP_SETATTR
+            | crate::wire::FS_OP_XATTR
+            | crate::wire::FS_OP_SHARED_MAP
+    )
+}
+
+/// Lot 2.8e (D5's alias model): the operations of `op` the inode's own
+/// rule ([`inode_rule_refuses`]) judges once the walk has met no mark —
+/// for a frozen file the census found with other names (`alias`, the
+/// review of #685: [`alias_frozen`]: a hard link made before the window,
+/// in a directory no mark covers) a change of its content or attributes
+/// ([`inode_content_op`]) — removing, moving or linking one of its names
+/// changes no frozen file; for a dentry that is its own parent
+/// (`disconnected`: a handle's, named "/", whose place no walk reads) a
+/// new name too (`linkat(AT_EMPTY_PATH)`).
+#[inline(always)]
+pub const fn inode_rule_judges(op: u8, disconnected: bool, alias: bool) -> bool {
+    let content = inode_content_op(op);
+    (alias && content) || (disconnected && (content || op == crate::wire::FS_OP_LINK))
+}
+
+/// Lot 2.8e: the inode's own rule. The review of #685 (F3): a frozen
+/// regular file the census found with other names (`alias`) is judged by
+/// its inode alone, whatever its owner, mode or device — the exact set,
+/// no longer every root-owned file with several names on a device that
+/// holds code (a container's layers, a backup's link tree, stay free). A
+/// handle's dentry (`disconnected`), whose file no path can tell, falls
+/// back to the owner and the device: a regular file (`mode`) owned by root
+/// (`uid`) on a device that holds the window's code (`device_marked`:
+/// [`device_frozen`]) — the system's code is root's, and a device with no
+/// mark of the window has nothing frozen to reach (a memfd, a SysV
+/// segment, a secret area: the kernel's internal mounts hold no mark).
+#[inline(always)]
+pub const fn inode_rule_refuses(
+    op: u8,
+    disconnected: bool,
+    alias: bool,
+    mode: u16,
+    uid: u32,
+    device_marked: bool,
+) -> bool {
+    (alias && inode_content_op(op))
+        || (disconnected
+            && device_marked
+            && mode & S_IFMT == S_IFREG
+            && uid == 0
+            && inode_rule_judges(op, true, false))
+}
+
+/// The review of #685 (F3): the operation the inode's rule signs a
+/// refusal with — the hook's own for a frozen file the census named
+/// (`alias`: its change is a tamper of the code); for a handle's file, of
+/// a class only (no path tells which file), its own code
+/// ([`crate::wire::FS_OP_FREEZE_HANDLE`]: an impairment, never a COMBAT
+/// lock on its own — knfsd writes an export through a cold handle too).
+#[inline(always)]
+pub const fn inode_rule_signs(op: u8, alias: bool) -> u8 {
+    if alias && inode_content_op(op) {
+        op
+    } else {
+        crate::wire::FS_OP_FREEZE_HANDLE
+    }
+}
+
+/// The review of #685 (F3): whether an alias mark (`FROZEN_ALIASES`'
+/// value: the generation that wrote it) is the window's.
+#[inline(always)]
+pub const fn alias_frozen(value: Option<&u64>, generation: u64) -> bool {
+    match value {
+        Some(g) => generation != 0 && *g == generation,
+        None => false,
+    }
+}
+
+/// The review of #685 (F1, F9): whether an outsider's unmount (`lazy`:
+/// `MNT_DETACH`) or move (`moving`) of a mount whose root's mark is
+/// `value` changes what holds the frozen code, for the window
+/// `generation`: a root carrying a subtree's or an object's own mark (a
+/// cover laid over a frozen or held path before the window, or a copy of
+/// one) — except a `detached` tree that is moved (an `open_tree` clone:
+/// moving it reveals nothing any attached namespace sees); a root carrying
+/// only the root's hold ([`crate::wire::FROZEN_HOLD`]: a copy of `/`, a
+/// second mount of the root device) only for a lazy unmount — which takes
+/// the copies of other mounts with it, and reaches PID 1's by propagation —
+/// and (the re-check of #685, N1) for the move of an attached one: `/`
+/// itself, which the kernel never moves, is the source of a
+/// `MOVE_MOUNT_SET_GROUP` (the hook cannot tell the flag), the regroup
+/// that lets an unmount elsewhere propagate onto a cover. Whatever
+/// submounts it has when the hook runs: the hook runs before the
+/// kernel locks the namespace, and a submount added meanwhile would be
+/// taken too (the review's adversarial pass, A7); a plain unmount of a
+/// mount with submounts fails (`EBUSY`) under that lock. Where the mount
+/// sits is the caller's (`mount_guard::tree_umount_reaches_members`); what
+/// a hold of `/` alone is signed as, [`held_sign`].
+#[inline(always)]
+pub const fn held_verdict(
+    value: Option<&[u64; 2]>,
+    generation: u64,
+    lazy: bool,
+    moving: bool,
+    detached: bool,
+) -> bool {
+    let v = match value {
+        Some(v) => v,
+        None => return false,
+    };
+    if generation == 0 || v[0] != generation || (moving && detached) {
+        return false;
+    }
+    if v[1] & (crate::wire::FROZEN_SUBTREE | crate::wire::FROZEN_SELF) != 0 {
+        return true;
+    }
+    v[1] & crate::wire::FROZEN_HOLD != 0 && (lazy || moving)
+}
+
+/// The re-check of #685 (N5): what a mount [`held_verdict`] holds is signed
+/// as — a cover's root (a subtree's or an object's own mark)
+/// [`crate::wire::FS_OP_FREEZE_MOUNT`], decisive; the root's hold alone (a
+/// second view of `/`: a backup's bind, a chroot helper's) an impairment,
+/// [`crate::wire::FS_OP_FREEZE_HOLD`] — refused all the same, never a
+/// COMBAT lock on its own.
+#[inline(always)]
+pub const fn held_sign(value: Option<&[u64; 2]>) -> u8 {
+    match value {
+        Some(v) if v[1] & (crate::wire::FROZEN_SUBTREE | crate::wire::FROZEN_SELF) != 0 => {
+            crate::wire::FS_OP_FREEZE_MOUNT
+        }
+        _ => crate::wire::FS_OP_FREEZE_HOLD,
+    }
+}
+
+/// The re-check of #685 (N1): `mount_guard::tree_umount_frozen` — the
+/// unmount takes a mount that holds the frozen code (`FROZEN_MOUNTS`): the
+/// mount itself, one at its place by propagation, or one of either below
+/// it (a lazy unmount).
+pub const FROZEN_MOUNT_TAKES: u64 = 1;
+/// … or a lazy unmount's subtree was not read whole
+/// (`mount_guard::SUBTREE_MAX`) where what lies past the mounts read can
+/// reach a held mount ([`frozen_below`]).
+pub const FROZEN_MOUNT_UNREAD: u64 = 2;
+
+/// The re-check of #685 (N1, N5): what an outsider's unmount in a window
+/// is refused and signed as (0: let through) — `root` the sign of its
+/// root's hold ([`held_sign`], 0 when [`held_verdict`] holds nothing or the
+/// mount reaches no member), `takes` what `tree_umount_frozen` found. One
+/// that takes a mount holding the frozen code is decisive
+/// ([`crate::wire::FS_OP_FREEZE_MOUNT`]), whatever its root; a subtree not
+/// read whole that can reach one an impairment
+/// ([`crate::wire::FS_OP_FREEZE_HOLD`]: refused, fails closed — more than
+/// `SUBTREE_MAX` mounts lazily unmounted in a window, [`frozen_below`]).
+#[inline(always)]
+pub const fn frozen_umount_sign(root: u8, takes: u64) -> u8 {
+    if takes == FROZEN_MOUNT_TAKES {
+        return crate::wire::FS_OP_FREEZE_MOUNT;
+    }
+    if root != 0 {
+        return root;
+    }
+    if takes == FROZEN_MOUNT_UNREAD {
+        return crate::wire::FS_OP_FREEZE_HOLD;
+    }
+    0
+}
+
+/// The re-check of #685 (N1): whether a `FROZEN_MOUNTS` entry (its value:
+/// the generation that wrote it) is the window's.
+#[inline(always)]
+pub const fn frozen_mount(value: Option<&u64>, generation: u64) -> bool {
+    match value {
+        Some(g) => generation != 0 && *g == generation,
+        None => false,
+    }
+}
+
+/// The re-check of #685 (N1): what the unmount of one mount takes, for the
+/// freeze (`mount_guard::Tree::below`, read only as far as needed): it is a
+/// mount that holds the frozen code (`by_id`: its id in `FROZEN_MOUNTS`),
+/// or it sits at such a mount's place (`at_place`: its place under any
+/// group) under a parent in a peer group (`group`, 0: none) — the kernel
+/// takes the mount at that place under every peer and slave of the parent,
+/// whatever mount it is ([`crate::mount_guard::BELOW_TAKES`]); else the
+/// parent's group.
+#[inline(always)]
+pub fn frozen_below_of(
+    by_id: impl FnOnce() -> bool,
+    group: u32,
+    at_place: impl FnOnce() -> bool,
+) -> u64 {
+    if by_id() || (group != 0 && at_place()) {
+        return crate::mount_guard::BELOW_TAKES;
+    }
+    group as u64
+}
+
+/// The re-check of #685 (N1): a lazy unmount's subtree as the freeze
+/// judges it (`mount_guard::umount_below` with [`frozen_below_of`]):
+/// [`FROZEN_MOUNT_TAKES`]; [`FROZEN_MOUNT_UNREAD`] when it was not read
+/// whole and can reach a held mount — the mount guard's rule
+/// (`mount_guard::below_takes_held`): in a guarded namespace (`guarded`:
+/// PID 1's, where a copy may lie behind private mounts), or past a mount
+/// read under a parent in a peer group; or 0. A container runtime's old
+/// root (`pivot_root`, then `umount2(MNT_DETACH)`: every mount a slave or
+/// private, in a namespace of its own) is let through, however many
+/// mounts it has — and so is a subtree whose first `SUBTREE_MAX` mounts
+/// are private in a namespace the guard does not watch (declared: the
+/// known limitations).
+#[inline(always)]
+pub const fn frozen_below(b: crate::mount_guard::Below, guarded: bool) -> u64 {
+    match b {
+        crate::mount_guard::Below::Takes => FROZEN_MOUNT_TAKES,
+        crate::mount_guard::Below::Unread { reaches } if guarded || reaches => FROZEN_MOUNT_UNREAD,
+        crate::mount_guard::Below::Unread { .. } | crate::mount_guard::Below::Clear => 0,
+    }
+}
+
+/// The re-check of #685 (N1): a `move_mount` the kernel could take as
+/// `MOVE_MOUNT_SET_GROUP` (`do_set_group`: both paths a mount's root, one
+/// super block, the target private, the source in a peer group; the hook
+/// does not see the flag) — the regroup that makes an unmount at a place
+/// below the target propagate onto the source's peers: a cover there taken
+/// with no LSM call. A source only a slave (`from_group` 0) makes the
+/// target a slave: nothing propagates back. A plain move of that shape
+/// (onto a mount's root) is refused with it, in a window, by an outsider.
+#[inline(always)]
+pub const fn regroup_shape(
+    from_root: bool,
+    to_root: bool,
+    same_sb: bool,
+    from_group: u32,
+    to_group: u32,
+) -> bool {
+    from_root && to_root && same_sb && from_group != 0 && to_group == 0
+}
+
+/// The re-check of #685 (N1): a detached tree, for the move judge — a
+/// mount its own parent (its namespace's root) in no guarded namespace: an
+/// `open_tree` clone's anonymous one, whose move reveals nothing. PID 1's
+/// `/` (the guard's `GUARD_HOST`), the agent's and the watchdog's roots
+/// are never detached: their move is the source of a regroup.
+#[inline(always)]
+pub const fn tree_detached(parent_is_self: bool, guarded: bool) -> bool {
+    parent_is_self && !guarded
+}
+
+/// The re-check of #685 (N2): `TREE_MMAP_INTENT`'s value — the file
+/// `mmap_file` judged (0: none) and the number of the system call it ran
+/// in ([`MMAP_INTENT_NR_UNKNOWN`] where the registers cannot be read). Its
+/// second re-check (R1): the thread's own value (BPF task storage).
+pub const MMAP_INTENT_WORDS: usize = 2;
+/// The system call's number where it cannot be read (no
+/// `pt_regs.orig_ax` offset: x86_64 only).
+pub const MMAP_INTENT_NR_UNKNOWN: u64 = u64::MAX;
+
+/// The re-check of #685 (N2): whether `mmap_addr` judges the thread's
+/// intent again — only in the system call that set it (`set_nr`, `now_nr`
+/// the current one): a stale intent (a call that failed between the two
+/// hooks) is never judged by a later `brk`, `mremap`, `shmat` or stack
+/// growth on a file that may be gone; dropped there.
+#[inline(always)]
+pub const fn intent_follows(set_nr: u64, now_nr: u64) -> bool {
+    set_nr == now_nr
+}
+
+/// The system calls whose `mmap_file` can record an intent, in x86_64's
+/// table (x32's are the same numbers with `epg::X32_SYSCALL_BIT`):
+/// `mmap`, `shmat` and `remap_file_pages` (which calls the hook since 6.12,
+/// and where a stable kernel took that fix).
+pub const MMAP_INTENT_CALLS: [u64; 3] = [9, 30, 216];
+
+/// The third re-check of #685 (NEW-3): the same calls in the 32-bit table
+/// (`int 0x80`, `sysenter`: `TS_COMPAT` set while one runs) — `old_mmap`
+/// (90), `mmap2` (192), `ipc` (117: its `SHMAT`), `remap_file_pages` (257)
+/// and `shmat` (397, a call of its own since 5.1)
+/// (arch/x86/entry/syscalls/syscall_32.tbl).
+pub const MMAP_INTENT_CALLS_IA32: [u64; 5] = [90, 117, 192, 257, 397];
+
+#[inline(always)]
+const fn x64_intent_call(nr: u64) -> bool {
+    nr == MMAP_INTENT_CALLS[0] || nr == MMAP_INTENT_CALLS[1] || nr == MMAP_INTENT_CALLS[2]
+}
+
+#[inline(always)]
+const fn ia32_intent_call(nr: u64) -> bool {
+    nr == MMAP_INTENT_CALLS_IA32[0]
+        || nr == MMAP_INTENT_CALLS_IA32[1]
+        || nr == MMAP_INTENT_CALLS_IA32[2]
+        || nr == MMAP_INTENT_CALLS_IA32[3]
+        || nr == MMAP_INTENT_CALLS_IA32[4]
+}
+
+/// The second re-check of #685 (R1): whether the current system call may
+/// carry an intent to judge on `mmap_addr` — `now_nr`, the thread's
+/// `pt_regs.orig_ax` ([`MMAP_INTENT_NR_UNKNOWN`]: unread, any call:
+/// closed); `compat`, `TS_COMPAT` (`None`: unread — a call of either table
+/// may). Its third re-check (NEW-3): by the call's ABI, as the kernel
+/// dispatches it (`epg::split_abi` on the number's low 32 bits — the
+/// kernel's `(int)orig_ax`, whatever a 64-bit caller left in the high
+/// ones): a 32-bit call's numbers ([`MMAP_INTENT_CALLS_IA32`]), an x32
+/// call's (the x86_64 ones with the x32 bit), x86_64's
+/// ([`MMAP_INTENT_CALLS`]). A call that cannot (`mremap`, `brk`, an exec's
+/// own mappings, in any table) is never refused for an intent that could
+/// not be read.
+#[inline(always)]
+pub const fn intent_may_follow(now_nr: u64, compat: Option<bool>) -> bool {
+    if now_nr == MMAP_INTENT_NR_UNKNOWN {
+        return true;
+    }
+    let raw = now_nr as u32;
+    match compat {
+        None => {
+            let (_, nr) = crate::epg::split_abi(raw, false);
+            x64_intent_call(nr as u64) || ia32_intent_call(raw as u64)
+        }
+        Some(compat) => {
+            let (abi_, nr) = crate::epg::split_abi(raw, compat);
+            if abi_ == crate::epg::abi::IA32 {
+                ia32_intent_call(nr as u64)
+            } else {
+                x64_intent_call(nr as u64)
+            }
+        }
+    }
+}
+
+/// The third re-check of #685 (NEW-1): at most this many intents live at
+/// once on the host — the threads in a mapping call between its
+/// `mmap_file` and its second check (`TREE_MMAP_LIVE`, a hash of their
+/// tasks whose entry count the kernel keeps: the cap is its
+/// `max_entries`). Each costs the agent's memory cgroup its task-storage
+/// value and its entry (at most 512 bytes): at most 16 MiB, whatever the
+/// number of threads. Past it no intent is recorded: as a record the
+/// kernel could not make ([`intent_unrecorded`]). Its fourth re-check
+/// (NEW-B): an intent lives from `mmap_file` to `mmap_addr` only (the
+/// second check ends it; the call's end, for a call that fails before),
+/// and only for a file on a device the freeze can judge
+/// ([`intent_device_judged`]).
+pub const MMAP_INTENT_LIVE_MAX: u32 = 32_768;
+
+/// The third re-check of #685 (NEW-1): a thread's reservation of one of
+/// the [`MMAP_INTENT_LIVE_MAX`] live intents, from the kernel's answer to
+/// the insert of its task (`BPF_NOEXIST`): made now ([`INTENT_RESERVED_NEW`]:
+/// 0), already the thread's ([`INTENT_RESERVED_HELD`]: `-EEXIST`), or none
+/// — no record then: the cap reached ([`INTENT_RESERVE_FULL`]: `-E2BIG`),
+/// or (its fourth re-check, P3-1) the entry not made for another reason
+/// ([`INTENT_RESERVE_FAILED`]: `-ENOMEM`, a bucket busy on that CPU — named
+/// by its errno, never as the cap).
+pub const INTENT_RESERVED_NEW: u8 = 0;
+pub const INTENT_RESERVED_HELD: u8 = 1;
+pub const INTENT_RESERVE_FULL: u8 = 2;
+pub const INTENT_RESERVE_FAILED: u8 = 3;
+/// `EEXIST` (include/uapi/asm-generic/errno-base.h).
+pub const EEXIST: i64 = 17;
+/// `E2BIG`: a hash map's insert past its `max_entries`.
+pub const E2BIG: i64 = 7;
+
+#[inline(always)]
+pub const fn intent_reserved(insert_rc: i64) -> u8 {
+    if insert_rc == 0 {
+        INTENT_RESERVED_NEW
+    } else if insert_rc == -EEXIST {
+        INTENT_RESERVED_HELD
+    } else if insert_rc == -E2BIG {
+        INTENT_RESERVE_FULL
+    } else {
+        INTENT_RESERVE_FAILED
+    }
+}
+
+/// The fourth re-check of #685 (P3-1): whether a reservation's answer
+/// ([`intent_reserved`]) leaves the call without a record.
+#[inline(always)]
+pub const fn intent_unreserved(reserved: u8) -> bool {
+    reserved == INTENT_RESERVE_FULL || reserved == INTENT_RESERVE_FAILED
+}
+
+/// The third re-check of #685 (NEW-1): whether the end of a mapping call
+/// gives the thread's reservation back, from the kernel's answer to the
+/// delete of its intent — only for a value deleted now (0): none
+/// (`-ENOENT`) means nothing of it was reserved by this call, and a value
+/// the kernel could not delete (before 6.2, its lock of task storage held
+/// on this CPU: `-EBUSY`) stays reserved, counted, until the thread's next
+/// mapping call ends or the thread is freed.
+#[inline(always)]
+pub const fn intent_end_releases(delete_rc: i64) -> bool {
+    delete_rc == 0
+}
+
+/// The fourth re-check of #685 (NEW-B): the key of `TREE_CODE_DEVS` that
+/// says the agent wrote the set (0 is no super block's device: the
+/// kernel's anonymous devices start at minor 1).
+pub const CODE_DEVS_WRITTEN: u64 = 0;
+
+/// The fourth re-check of #685 (NEW-B): whether a shared mapping of a file
+/// opened for writing records an intent — only where the freeze could
+/// judge it at `mmap_addr`: a file on a device that holds a mark of the
+/// freeze (`TREE_CODE_DEVS`, the devices of every mark of the plan: the
+/// walk's marks, the names' directories, the devices' own and the census's
+/// aliases all sit on the file's own device). `written`: the agent wrote
+/// the set (until then every file records one: closed); `dev`: the file's
+/// device as the inode key reads it (0: unread — closed); `listed`: the
+/// device is in the set. A user's FUSE file, a tmpfs of `/dev/shm`,
+/// `/run/user` or `/tmp`, a SysV segment or a memfd never takes one of the
+/// [`MMAP_INTENT_LIVE_MAX`] slots.
+#[inline(always)]
+pub const fn intent_device_judged(written: bool, dev: u64, listed: bool) -> bool {
+    !written || dev == 0 || listed
+}
+
+/// The second re-check of #685 (R1): an intent the kernel could not record
+/// — the thread's own value (`TREE_MMAP_INTENT`, BPF task storage, freed
+/// with the thread: no table any process can fill) not made (memory); its
+/// third re-check (NEW-1): or not reserved, [`MMAP_INTENT_LIVE_MAX`]
+/// intents live — for the agent's own family: nothing, the freeze never
+/// judges it.
+pub const INTENT_UNRECORDED_PASS: u8 = 0;
+/// Anyone else the freeze does not judge now (outside a window, or a
+/// member the window lifts for): the mapping let through and counted
+/// (`TREE_MMAP_LOST`); the next window's grant is refused, named — the
+/// fail-closed point is the window, never a mapping made outside one.
+pub const INTENT_UNRECORDED_COUNT: u8 = 1;
+/// A caller the freeze judges now (an outsider in a window, pending or
+/// open): this call refused, signed `FS_OP_SHARED_MAP_UNFOLLOWED`.
+pub const INTENT_UNRECORDED_REFUSE: u8 = 2;
+
+/// The second re-check of #685 (R1): what a shared writable mapping whose
+/// intent could not be recorded gets ([`INTENT_UNRECORDED_PASS`],
+/// [`INTENT_UNRECORDED_COUNT`], [`INTENT_UNRECORDED_REFUSE`]): `family`,
+/// the caller one of the agent's own processes; `judged`, the freeze judges
+/// the caller now (an outsider in a window: never the family).
+#[inline(always)]
+pub const fn intent_unrecorded(family: bool, judged: bool) -> u8 {
+    if family {
+        INTENT_UNRECORDED_PASS
+    } else if judged {
+        INTENT_UNRECORDED_REFUSE
+    } else {
+        INTENT_UNRECORDED_COUNT
+    }
+}
+
+/// The fourth re-check of #685 (P3-1): why an intent was not recorded,
+/// from `intent_record`'s answer (the reservation's insert errno, or 0
+/// when the reservation was made and the thread's value was not): the
+/// value not made ([`LOST_CAUSE_VALUE`]: no memory; before 6.2, the
+/// kernel's lock of task storage busy on that CPU — the helper cannot tell
+/// which), the cap ([`LOST_CAUSE_CAP`]: `-E2BIG`), or another errno
+/// ([`LOST_CAUSE_ERR`]: counted with it, the errno kept).
+pub const LOST_CAUSE_VALUE: u8 = 0;
+pub const LOST_CAUSE_CAP: u8 = 1;
+pub const LOST_CAUSE_ERR: u8 = 2;
+
+#[inline(always)]
+pub const fn lost_cause(rc: i64) -> u8 {
+    if rc == 0 {
+        LOST_CAUSE_VALUE
+    } else if rc == -E2BIG {
+        LOST_CAUSE_CAP
+    } else {
+        LOST_CAUSE_ERR
+    }
+}
+
+/// The second re-check of #685 (R1): `TREE_MMAP_LOST`'s slots. The
+/// programs' (per CPU, increments only): [`MMAP_LOST_COUNT`], the mappings
+/// counted ([`INTENT_UNRECORDED_COUNT`]); of them (its third and fourth
+/// re-checks) [`MMAP_LOST_CAP`], past the cap, and [`MMAP_LOST_ERR`],
+/// whose reservation the kernel refused with another errno (the last one
+/// at [`MMAP_LOST_ERRNO`]). The agent's (its own writes, the same in every
+/// CPU's slot): [`MMAP_LOST_ACK`], the count it last answered;
+/// [`MMAP_LOST_AGENT`], the mappings it counted itself
+/// ([`mmap_lost_lowered`]: at a start that did not carry an earlier set's
+/// intents over, at a change of the code's devices) with their causes'
+/// bits at [`MMAP_LOST_AGENT_CAUSES`] ([`LOST_BY_IN_FLIGHT`] …) since its
+/// last answer; the causes' counts at its last answer
+/// ([`MMAP_LOST_CAP_ACK`], [`MMAP_LOST_ERR_ACK`], [`MMAP_LOST_AGENT_ACK`]:
+/// a refusal names its own causes, never an earlier one's); and
+/// [`MMAP_LOST_HANDOVER`], 1 once a start of this pin root checked its
+/// predecessor's intents (a restart in it does not count them again).
+pub const MMAP_LOST_SLOTS: u32 = 11;
+/// The programs' count.
+pub const MMAP_LOST_COUNT: u32 = 0;
+/// The agent's answer.
+pub const MMAP_LOST_ACK: u32 = 1;
+/// The programs' count of the losses past the cap.
+pub const MMAP_LOST_CAP: u32 = 2;
+/// The agent's own count.
+pub const MMAP_LOST_AGENT: u32 = 3;
+/// The programs' count of the reservations refused with another errno.
+pub const MMAP_LOST_ERR: u32 = 4;
+/// The last such errno (positive), per CPU.
+pub const MMAP_LOST_ERRNO: u32 = 5;
+/// [`MMAP_LOST_CAP`]'s sum at the agent's last answer.
+pub const MMAP_LOST_CAP_ACK: u32 = 6;
+/// [`MMAP_LOST_ERR`]'s sum at the agent's last answer.
+pub const MMAP_LOST_ERR_ACK: u32 = 7;
+/// [`MMAP_LOST_AGENT`] at the agent's last answer.
+pub const MMAP_LOST_AGENT_ACK: u32 = 8;
+/// The causes of the agent's own counts since its last answer (bits).
+pub const MMAP_LOST_AGENT_CAUSES: u32 = 9;
+/// 1: a start of this pin root checked its predecessor's intents.
+pub const MMAP_LOST_HANDOVER: u32 = 10;
+
+/// The fourth re-check of #685: the causes of the agent's own counts
+/// ([`MMAP_LOST_AGENT_CAUSES`]) — a mapping call still between its two
+/// checks across a change of sets (NEW-A: an upgrade's handover, or the
+/// intents' pin gone), the predecessor's own count not yet answered by a
+/// grant (carried over), an earlier set's count that could not be read
+/// (one counted: closed), a device added to the code's devices (NEW-B:
+/// calls on it were not recorded before).
+pub const LOST_BY_IN_FLIGHT: u64 = 1;
+pub const LOST_BY_CARRIED: u64 = 2;
+pub const LOST_BY_UNREAD: u64 = 4;
+pub const LOST_BY_DEVICES: u64 = 8;
+
+/// The fourth re-check of #685 (NEW-A): the answer that makes the next
+/// grant refuse `n` more mappings ([`mmap_lost_refuses`]) — the agent's own
+/// count, lowered from its last answer (`answered`), so that what the
+/// programs counted since stays counted too.
+#[inline(always)]
+pub const fn mmap_lost_lowered(answered: u64, n: u64) -> u64 {
+    answered.wrapping_sub(n)
+}
+
+/// The fourth re-check of #685 (NEW-A, b): the words every refusal for the
+/// lost mappings' count begins with (`mmap_lost` in the agent): what the
+/// installer's rollback reads to ask for its window once more — the count
+/// is answered with the refusal, so asking again opens the window when no
+/// other mapping is lost (deploy/install.sh `txn_new_window`;
+/// xtask/tests/install_scripts.rs keeps the two equal).
+pub const MMAP_LOST_REFUSAL_MARK: &str = "the lost-mapping count moved:";
+
+/// The second re-check of #685 (R1): whether a grant is refused for the
+/// shared writable mappings whose second check was lost — `counted`, the
+/// programs' sum (every CPU's [`MMAP_LOST_COUNT`]) read once the grant's
+/// census has run; `answered`, the agent's ([`MMAP_LOST_ACK`], one CPU's
+/// slot). Any
+/// difference (a wrapped sum included) refuses: one such mapping since the
+/// last refusal could have been linked after the census.
+#[inline(always)]
+pub const fn mmap_lost_refuses(counted: u64, answered: u64) -> bool {
+    counted != answered
+}
+
+// ── the review of #685 (F2): the census of the frozen code ─────────────
+
+/// `FROZEN_CENSUS`' words (`[u64; CENSUS_SLOT_WORDS]`, one slot): the
+/// two threads whose `stat`s the kernel counts, written by the agent (0:
+/// none) — one walks the subtrees' regions ([`CENSUS_SUBTREE`]), the
+/// other the prefixes' ([`CENSUS_CODE`]): the region is the thread's, no
+/// word changed during a walk — then one block of
+/// [`CENSUS_BLOCK_WORDS`] per region ([`census_block`]) of what
+/// `tree_census` counted there: the frozen regular files seen, those
+/// whose count could not be read, those with a shared mapping of a
+/// descriptor opened for writing (`address_space.i_mmap_writable` above
+/// 0), and the first [`CENSUS_HIT_KEYS`] of these by `(dev, ino)`. Then
+/// (the review's adversarial pass, B5) the census's own file by `(dev,
+/// ino)` ([`CENSUS_CANARY`], the agent's: a `memfd` it maps shared and
+/// writable [`CENSUS_CANARY_MAPS`] times) and what the kernel read of its
+/// count ([`CENSUS_CANARY_READ`], [`canary_word`]): the count, its offset
+/// and this kernel's accounting proved on a file whose count is known.
+pub const CENSUS_TID_SUBTREE: u32 = 0;
+pub const CENSUS_TID_CODE: u32 = 1;
+pub const CENSUS_SEEN: u32 = 0;
+pub const CENSUS_UNREAD: u32 = 1;
+pub const CENSUS_HITS: u32 = 2;
+pub const CENSUS_HIT: u32 = 3;
+pub const CENSUS_HIT_KEYS: u32 = 4;
+pub const CENSUS_BLOCK_WORDS: u32 = CENSUS_HIT + 2 * CENSUS_HIT_KEYS;
+pub const CENSUS_CANARY: u32 = 2 + 2 * CENSUS_BLOCK_WORDS;
+pub const CENSUS_CANARY_READ: u32 = CENSUS_CANARY + 2;
+pub const CENSUS_SLOT_WORDS: usize = (CENSUS_CANARY_READ + 1) as usize;
+pub const CENSUS_CANARY_MAPS: u32 = 2;
+
+/// What the kernel writes of the census's own file's count
+/// ([`CENSUS_CANARY_READ`]): the count plus one (0: the file not seen),
+/// all ones when it could not be read.
+#[inline(always)]
+pub const fn canary_word(count: Option<u32>) -> u64 {
+    match count {
+        Some(c) => c as u64 + 1,
+        None => u64::MAX,
+    }
+}
+
+/// The first word of `region`'s block in the census's slot.
+#[inline(always)]
+pub const fn census_block(region: u64) -> usize {
+    if region == CENSUS_CODE {
+        (2 + CENSUS_BLOCK_WORDS) as usize
+    } else {
+        2
+    }
+}
+
+/// The census's regions: below a subtree's mark (every regular file is
+/// frozen), below a prefix's mark only (the code-class objects,
+/// [`code_object`]).
+pub const CENSUS_NONE: u64 = 0;
+pub const CENSUS_SUBTREE: u64 = 1;
+pub const CENSUS_CODE: u64 = 2;
+
+/// The review of #685 (F2): whether the census counts the object of
+/// `mode`, `uid` and code name (`name_code`) its walk `stat`ed in
+/// `region` — a frozen regular file, as the freeze's marks freeze it. The
+/// kernel's count and the agent's are the same function of the same
+/// object: they differ only when the kernel did not see a `stat` (the
+/// program not attached) or read another object (an unread field: a mode
+/// read 0 is no regular file).
+#[inline(always)]
+pub const fn census_counts(region: u64, mode: u16, uid: u32, name_code: bool) -> bool {
+    if mode & S_IFMT != S_IFREG {
+        return false;
+    }
+    match region {
+        CENSUS_SUBTREE => true,
+        CENSUS_CODE => code_object(mode, uid, name_code),
+        _ => false,
+    }
+}
+
+/// Lot 2.8e: the `FROZEN_INODES` key of a device's mark (`ino` 0: no file
+/// system gives it to a file).
+#[inline(always)]
+pub const fn device_mark_key(dev: u64) -> crate::wire::InodeKey {
+    crate::wire::InodeKey { dev, ino: 0 }
+}
+
+/// Lot 2.8e: whether a device's mark (`value`, [`device_mark_key`]'s) is
+/// the window's (`generation`): the device holds the code it freezes.
+#[inline(always)]
+pub const fn device_frozen(value: Option<&[u64; 2]>, generation: u64) -> bool {
+    match value {
+        Some(v) => generation != 0 && v[0] == generation && v[1] & crate::wire::FROZEN_DEVICE != 0,
+        None => false,
+    }
+}
+
+/// `MAP_TYPE`, `MAP_SHARED`, `MAP_SHARED_VALIDATE` (include/uapi/linux/mman.h).
+pub const MAP_TYPE: u64 = 0x0f;
+pub const MAP_SHARED: u64 = 0x01;
+pub const MAP_SHARED_VALIDATE: u64 = 0x03;
+
+/// Lot 2.8e (A6): whether an `mmap` of `flags` is a shared mapping — its
+/// stores reach the file, and no hook sees one: judged at the `mmap` (a
+/// descriptor opened for writing) and at an `mprotect` adding `PROT_WRITE`.
+#[inline(always)]
+pub const fn shared_mapping(flags: u64) -> bool {
+    matches!(flags & MAP_TYPE, MAP_SHARED | MAP_SHARED_VALIDATE)
 }
 
 // ── records ────────────────────────────────────────────────────────────
@@ -1886,6 +2552,790 @@ mod tests {
         assert!(!frozen_verdict(Some(&code), 4, 3, true), "another window's");
     }
 
+    /// Lot 2.8e (A3): a handle's dentry (no name, no place) of a root-owned
+    /// regular file on the code's device is judged by its inode — a write,
+    /// a setattr, an extended attribute, a shared mapping and a new name
+    /// (`linkat(AT_EMPTY_PATH)`) — whatever its mode: a 0644 library was
+    /// writable through an `O_PATH` handle's reopen.
+    #[test]
+    fn a_disconnected_root_file_on_the_codes_device_is_judged_by_its_inode() {
+        use crate::wire::{
+            FS_OP_FREEZE_HANDLE, FS_OP_LINK, FS_OP_MOUNT, FS_OP_RENAME, FS_OP_SETATTR,
+            FS_OP_SHARED_MAP, FS_OP_UNLINK, FS_OP_WRITE, FS_OP_XATTR,
+        };
+        for op in [
+            FS_OP_WRITE,
+            FS_OP_SETATTR,
+            FS_OP_XATTR,
+            FS_OP_SHARED_MAP,
+            FS_OP_LINK,
+        ] {
+            assert!(
+                inode_rule_refuses(op, true, false, 0o100644, 0, true),
+                "{op}"
+            );
+            // the review of #685 (F3): signed as a handle's, an impairment
+            assert_eq!(inode_rule_signs(op, false), FS_OP_FREEZE_HANDLE, "{op}");
+        }
+        // the device holds no code of the window: a memfd, a data disk
+        assert!(!inode_rule_refuses(
+            FS_OP_WRITE,
+            true,
+            false,
+            0o100644,
+            0,
+            false
+        ));
+        // not root's, not a regular file
+        assert!(!inode_rule_refuses(
+            FS_OP_WRITE,
+            true,
+            false,
+            0o100644,
+            1000,
+            true
+        ));
+        assert!(!inode_rule_refuses(
+            FS_OP_WRITE,
+            true,
+            false,
+            0o040755,
+            0,
+            true
+        ));
+        // what moves or unmounts no file's content
+        for op in [FS_OP_UNLINK, FS_OP_RENAME, FS_OP_MOUNT] {
+            assert!(
+                !inode_rule_refuses(op, true, false, 0o100644, 0, true),
+                "{op}"
+            );
+        }
+    }
+
+    /// Lot 2.8e (A2): a frozen file with other names (a hard link made
+    /// before the window) is judged by its inode for its content and
+    /// attributes; removing, moving or linking a name is free. The review
+    /// of #685 (F3): "with other names" is now the census's exact set (an
+    /// alias mark of the window: [`alias_frozen`]), no longer every
+    /// root-owned file with several names on a device that holds code — so
+    /// the input of the old cases is the mark, and the mark alone decides:
+    /// an aliased frozen file is refused whatever its owner, mode or device,
+    /// and a root-owned file with several names that the census did not
+    /// mark (a container's layer, a backup's link tree) is free.
+    #[test]
+    fn an_aliased_root_file_is_judged_for_its_content_and_its_names_stay_free() {
+        use crate::wire::{
+            FS_OP_LINK, FS_OP_RENAME, FS_OP_SETATTR, FS_OP_SHARED_MAP, FS_OP_UNLINK, FS_OP_WRITE,
+            FS_OP_XATTR,
+        };
+        for op in [FS_OP_WRITE, FS_OP_SETATTR, FS_OP_XATTR, FS_OP_SHARED_MAP] {
+            assert!(
+                inode_rule_refuses(op, false, true, 0o100644, 0, true),
+                "{op}"
+            );
+            assert!(
+                inode_rule_refuses(op, false, true, 0o100755, 33, false),
+                "{op}: the mark alone decides"
+            );
+            assert!(
+                !inode_rule_refuses(op, false, false, 0o100644, 0, true),
+                "{op}: not marked (a layer's link, a backup's tree)"
+            );
+            // signed as the hook's own operation: a tamper of the code
+            assert_eq!(inode_rule_signs(op, true), op, "{op}");
+        }
+        for op in [FS_OP_UNLINK, FS_OP_RENAME, FS_OP_LINK] {
+            assert!(
+                !inode_rule_refuses(op, false, true, 0o100644, 0, true),
+                "{op}"
+            );
+        }
+        // an alias mark is its window's only
+        assert!(alias_frozen(Some(&7), 7));
+        assert!(!alias_frozen(Some(&7), 8), "another window's");
+        assert!(!alias_frozen(Some(&0), 0), "no window");
+        assert!(!alias_frozen(None, 7));
+    }
+
+    /// The review of #685 (F1, F9): the unmount and move judge — a cover's
+    /// root (a subtree's or an object's own mark) is held, unless a detached
+    /// tree is moved; the root's hold alone only for a lazy unmount (with
+    /// or without submounts at the hook: one added before the namespace's
+    /// lock would be taken too — its adversarial pass, A7); another
+    /// window's mark, or none, holds nothing.
+    #[test]
+    fn a_mount_is_held_by_its_root_s_mark_and_the_root_s_hold_by_a_lazy_unmount() {
+        use crate::wire::{FROZEN_CODE, FROZEN_DEVICE, FROZEN_HOLD, FROZEN_SELF, FROZEN_SUBTREE};
+        for bits in [FROZEN_SELF, FROZEN_SUBTREE, FROZEN_SELF | FROZEN_HOLD] {
+            let v = [7, bits];
+            for lazy in [false, true] {
+                assert!(
+                    held_verdict(Some(&v), 7, lazy, false, false),
+                    "{bits} {lazy}"
+                );
+                assert!(
+                    held_verdict(Some(&v), 7, lazy, false, true),
+                    "{bits}: an unmount"
+                );
+            }
+            assert!(
+                held_verdict(Some(&v), 7, false, true, false),
+                "{bits}: an attached move"
+            );
+            assert!(
+                !held_verdict(Some(&v), 7, false, true, true),
+                "{bits}: a clone moved"
+            );
+            assert!(
+                !held_verdict(Some(&v), 8, true, false, false),
+                "{bits}: another window"
+            );
+            assert!(
+                !held_verdict(Some(&v), 0, true, false, false),
+                "{bits}: no window"
+            );
+        }
+        let root = [7, FROZEN_HOLD];
+        assert!(held_verdict(Some(&root), 7, true, false, false), "lazy");
+        assert!(
+            held_verdict(Some(&root), 7, true, false, true),
+            "lazy, detached"
+        );
+        assert!(
+            !held_verdict(Some(&root), 7, false, false, false),
+            "plain: EBUSY or nothing"
+        );
+        // the re-check of #685 (N1): stricter — `/` (or an attached copy
+        // of it) moved is the source of a regroup the hook cannot tell
+        assert!(held_verdict(Some(&root), 7, false, true, false), "moved");
+        assert!(
+            held_verdict(Some(&root), 7, true, true, false),
+            "a move of an attached `/` is the hold's"
+        );
+        assert!(
+            !held_verdict(Some(&root), 7, false, true, true),
+            "a detached clone of `/` moved"
+        );
+        for bits in [FROZEN_CODE, FROZEN_DEVICE] {
+            assert!(
+                !held_verdict(Some(&[7, bits]), 7, true, false, false),
+                "{bits}"
+            );
+        }
+        assert!(!held_verdict(None, 7, true, false, false));
+        // the root's hold is never the walk's: a mount over `/`, a change of
+        // its propagation, are not the freeze's
+        for level in [0, 1, FREEZE_WALK - 1] {
+            for code in [false, true] {
+                assert!(
+                    !frozen_verdict(Some(&root), 7, level, code),
+                    "{level} {code}"
+                );
+            }
+        }
+    }
+
+    /// The re-check of #685 (N5): a cover's root is signed decisive, the
+    /// root's hold alone an impairment; what an unmount takes decides first
+    /// — a mount that holds the frozen code is decisive whatever its root,
+    /// a subtree not read whole an impairment, nothing found and no hold
+    /// let through.
+    #[test]
+    fn a_hold_of_the_root_alone_is_an_impairment_what_takes_a_cover_is_decisive() {
+        use crate::wire::{
+            FROZEN_HOLD, FROZEN_SELF, FROZEN_SUBTREE, FS_OP_FREEZE_HOLD, FS_OP_FREEZE_MOUNT,
+        };
+        for bits in [FROZEN_SELF, FROZEN_SUBTREE, FROZEN_SELF | FROZEN_HOLD] {
+            assert_eq!(held_sign(Some(&[7, bits])), FS_OP_FREEZE_MOUNT, "{bits}");
+        }
+        assert_eq!(held_sign(Some(&[7, FROZEN_HOLD])), FS_OP_FREEZE_HOLD);
+        for root in [0, FS_OP_FREEZE_HOLD, FS_OP_FREEZE_MOUNT] {
+            assert_eq!(
+                frozen_umount_sign(root, FROZEN_MOUNT_TAKES),
+                FS_OP_FREEZE_MOUNT,
+                "{root}: takes"
+            );
+        }
+        assert_eq!(
+            frozen_umount_sign(FS_OP_FREEZE_MOUNT, 0),
+            FS_OP_FREEZE_MOUNT
+        );
+        assert_eq!(
+            frozen_umount_sign(FS_OP_FREEZE_MOUNT, FROZEN_MOUNT_UNREAD),
+            FS_OP_FREEZE_MOUNT
+        );
+        assert_eq!(frozen_umount_sign(FS_OP_FREEZE_HOLD, 0), FS_OP_FREEZE_HOLD);
+        assert_eq!(
+            frozen_umount_sign(0, FROZEN_MOUNT_UNREAD),
+            FS_OP_FREEZE_HOLD
+        );
+        assert_eq!(frozen_umount_sign(0, 0), 0, "nothing found, no hold");
+        assert!(frozen_mount(Some(&7), 7));
+        assert!(!frozen_mount(Some(&7), 8), "another window's");
+        assert!(!frozen_mount(Some(&0), 0), "no window");
+        assert!(!frozen_mount(None, 7));
+    }
+
+    /// A tree of mounts for [`crate::mount_guard::umount_below`]: each
+    /// mount's parent and children (in the kernel's order), and what its
+    /// unmount takes ([`frozen_below_of`] of its id's entry, its parent's
+    /// group, its place's entry).
+    struct Mounts {
+        parent: Vec<usize>,
+        kids: Vec<Vec<usize>>,
+        // (by id, the parent's group, at a held mount's place)
+        what: Vec<(bool, u32, bool)>,
+    }
+
+    impl Mounts {
+        fn new() -> Self {
+            Self {
+                parent: vec![0],
+                kids: vec![Vec::new()],
+                what: vec![(false, 0, false)],
+            }
+        }
+        fn add(&mut self, parent: usize, by_id: bool, at_place: bool) -> usize {
+            let n = self.parent.len();
+            self.parent.push(parent);
+            self.kids.push(Vec::new());
+            self.kids[parent].push(n);
+            self.what.push((by_id, 0, at_place));
+            n
+        }
+        fn group(&mut self, m: usize, group: u32) {
+            for k in self.kids[m].clone() {
+                self.what[k].1 = group;
+            }
+        }
+    }
+
+    impl crate::mount_guard::Tree for Mounts {
+        type M = usize;
+        fn first_child(&self, m: usize) -> Option<usize> {
+            self.kids[m].first().copied()
+        }
+        fn next_sibling(&self, m: usize) -> Option<usize> {
+            let up = &self.kids[self.parent[m]];
+            let i = up.iter().position(|k| *k == m)?;
+            up.get(i + 1).copied()
+        }
+        fn parent(&self, m: usize) -> usize {
+            self.parent[m]
+        }
+        fn below(&self, m: usize) -> u64 {
+            let (by_id, group, at_place) = self.what[m];
+            frozen_below_of(|| by_id, group, || at_place)
+        }
+    }
+
+    fn takes(t: &Mounts) -> u64 {
+        frozen_below(crate::mount_guard::umount_below(t, 0), false)
+    }
+
+    fn takes_guarded(t: &Mounts) -> u64 {
+        frozen_below(crate::mount_guard::umount_below(t, 0), true)
+    }
+
+    /// The re-check of #685 (N1): an unmount propagates by place — the
+    /// kernel takes the mount at the unmounted one's place under every peer
+    /// and slave of its parent, whatever mount it is. A mount at a held
+    /// mount's place under a parent in a peer group is taken (a regroup
+    /// made it a peer of the cover's parent: `MOVE_MOUNT_SET_GROUP`); under
+    /// a private parent it takes nothing; a held mount itself, below the
+    /// unmounted one, is taken whatever its parent; past the mounts read,
+    /// nothing is known: refused in a guarded namespace, or past a mount
+    /// under a peer group; let through past private mounts in a namespace
+    /// of its own (a container runtime's old root).
+    #[test]
+    fn an_unmount_takes_what_sits_at_a_held_mount_s_place_under_a_peer_group() {
+        use crate::mount_guard::{BELOW_TAKES, SUBTREE_MAX};
+        assert_eq!(frozen_below_of(|| false, 9, || true), BELOW_TAKES);
+        assert_eq!(frozen_below_of(|| false, 0, || true), 0, "a private parent");
+        assert_eq!(frozen_below_of(|| true, 0, || false), BELOW_TAKES, "by id");
+        assert_eq!(frozen_below_of(|| false, 9, || false), 9);
+        let mut t = Mounts::new();
+        assert_eq!(takes(&t), 0, "no submounts");
+        let q = t.add(0, false, false);
+        let m = t.add(q, false, true);
+        assert_eq!(takes(&t), 0, "the place's mount under a private parent");
+        t.group(q, 9);
+        assert_eq!(
+            takes(&t),
+            FROZEN_MOUNT_TAKES,
+            "under a peer of the cover's parent"
+        );
+        t.what[m].2 = false;
+        assert_eq!(takes(&t), 0, "elsewhere under that group");
+        t.what[m].0 = true;
+        assert_eq!(takes(&t), FROZEN_MOUNT_TAKES, "a held mount below");
+        assert_eq!(takes_guarded(&t), FROZEN_MOUNT_TAKES, "guarded");
+        // more mounts than read: what lies past them is not known
+        let mut t = Mounts::new();
+        for _ in 0..SUBTREE_MAX + 1 {
+            t.add(0, false, false);
+        }
+        let q = t.add(0, false, false);
+        t.add(q, false, true);
+        t.group(q, 9);
+        assert_eq!(
+            takes_guarded(&t),
+            FROZEN_MOUNT_UNREAD,
+            "in a guarded namespace"
+        );
+        assert_eq!(
+            takes(&t),
+            0,
+            "past private mounts, in a namespace of its own"
+        );
+        t.group(0, 9);
+        assert_eq!(
+            takes(&t),
+            FROZEN_MOUNT_UNREAD,
+            "past mounts under a peer group"
+        );
+        t.group(0, 0);
+        let mut c = Mounts::new();
+        for _ in 0..SUBTREE_MAX + 1 {
+            c.add(0, false, false);
+        }
+        assert_eq!(takes(&c), 0, "a container runtime's old root");
+        assert_eq!(takes_guarded(&c), FROZEN_MOUNT_UNREAD);
+        assert_eq!(
+            frozen_below(crate::mount_guard::Below::Clear, true),
+            0,
+            "read whole"
+        );
+        let mut t = Mounts::new();
+        for _ in 0..SUBTREE_MAX - 2 {
+            t.add(0, false, false);
+        }
+        let q = t.add(0, false, false);
+        t.add(q, false, true);
+        t.group(q, 9);
+        assert_eq!(takes(&t), FROZEN_MOUNT_TAKES, "within the mounts read");
+    }
+
+    /// The re-check of #685 (N1): `MOVE_MOUNT_SET_GROUP`'s shape — each
+    /// condition the kernel needs, one at a time — and a detached tree,
+    /// which never PID 1's `/` is.
+    #[test]
+    fn a_regroup_is_told_by_its_shape_and_pid_1_s_root_is_never_detached() {
+        assert!(regroup_shape(true, true, true, 9, 0));
+        assert!(
+            !regroup_shape(false, true, true, 9, 0),
+            "the source no root"
+        );
+        assert!(
+            !regroup_shape(true, false, true, 9, 0),
+            "the target no root"
+        );
+        assert!(!regroup_shape(true, true, false, 9, 0), "two super blocks");
+        assert!(
+            !regroup_shape(true, true, true, 0, 0),
+            "a private or slave source"
+        );
+        assert!(!regroup_shape(true, true, true, 9, 4), "a shared target");
+        assert!(tree_detached(true, false), "an open_tree clone");
+        assert!(!tree_detached(true, true), "PID 1's root");
+        assert!(!tree_detached(false, false), "attached");
+        assert!(!tree_detached(false, true));
+    }
+
+    /// The re-check of #685 (N2): the intent is judged again only in the
+    /// system call that set it — never a stale one by a later `brk`.
+    #[test]
+    fn an_intent_is_judged_again_only_in_the_call_that_set_it() {
+        assert!(intent_follows(9, 9));
+        assert!(!intent_follows(9, 12), "a later brk");
+        assert!(intent_follows(
+            MMAP_INTENT_NR_UNKNOWN,
+            MMAP_INTENT_NR_UNKNOWN
+        ));
+        assert!(!intent_follows(9, MMAP_INTENT_NR_UNKNOWN));
+    }
+
+    /// The second re-check of #685 (R1): an intent that cannot be read on
+    /// `mmap_addr` (before 6.2, the kernel's lock of task storage held on
+    /// that CPU) is judged only in a call that may carry one — `mmap`,
+    /// `shmat`, `remap_file_pages` (x86_64's numbers), or a number unread.
+    /// Its third re-check (NEW-3): in each ABI's own table, as the kernel
+    /// dispatches the call.
+    #[test]
+    fn an_unreadable_intent_is_judged_only_in_a_call_that_may_carry_one() {
+        // x86_64's system call table (arch/x86/entry/syscalls/syscall_64.tbl)
+        let (mmap, shmat, remap_file_pages) = (9u64, 30u64, 216u64);
+        let (munmap, brk, mremap, execve, mprotect) = (11u64, 12u64, 25u64, 59u64, 10u64);
+        assert_eq!(MMAP_INTENT_CALLS, [mmap, shmat, remap_file_pages]);
+        for nr in [mmap, shmat, remap_file_pages, MMAP_INTENT_NR_UNKNOWN] {
+            assert!(intent_may_follow(nr, Some(false)), "{nr}");
+        }
+        for nr in [
+            munmap, brk, mremap, execve, mprotect, 0, 8, 10, 29, 31, 215, 217,
+        ] {
+            assert!(!intent_may_follow(nr, Some(false)), "{nr}");
+        }
+    }
+
+    /// The third re-check of #685 (NEW-3): a 32-bit call (`int 0x80`,
+    /// `TS_COMPAT`) is judged by the 32-bit table — `old_mmap`, `mmap2`,
+    /// `ipc` (its `SHMAT`), `remap_file_pages`, `shmat` — and never by
+    /// x86_64's numbers (its 9 is `link`, its 30 `utime`).
+    #[test]
+    fn a_32_bit_call_is_judged_by_the_32_bit_table() {
+        // arch/x86/entry/syscalls/syscall_32.tbl
+        let (old_mmap, ipc, mmap2, remap_file_pages, shmat) =
+            (90u64, 117u64, 192u64, 257u64, 397u64);
+        assert_eq!(
+            MMAP_INTENT_CALLS_IA32,
+            [old_mmap, ipc, mmap2, remap_file_pages, shmat]
+        );
+        for nr in [old_mmap, ipc, mmap2, remap_file_pages, shmat] {
+            assert!(intent_may_follow(nr, Some(true)), "ia32 {nr}");
+            assert!(!intent_may_follow(nr, Some(false)), "x86_64 {nr}");
+        }
+        // ia32's munmap, brk, mremap, execve, mprotect, link, utime
+        let (munmap, brk, mremap, execve, mprotect, link, utime) =
+            (91u64, 45u64, 163u64, 11u64, 125u64, 9u64, 30u64);
+        for nr in [
+            munmap, brk, mremap, execve, mprotect, link, utime, 216, 0, 89, 118, 191, 193, 256,
+            258, 396, 398,
+        ] {
+            assert!(!intent_may_follow(nr, Some(true)), "ia32 {nr}");
+        }
+        assert!(intent_may_follow(MMAP_INTENT_NR_UNKNOWN, Some(true)));
+    }
+
+    /// The third re-check of #685 (NEW-3): an x32 call carries the x32 bit
+    /// over x86_64's numbers; the high 32 bits of `orig_ax` (what a 64-bit
+    /// caller leaves there, which the kernel's `(int)` drops) change
+    /// nothing; `TS_COMPAT` unread: a call of either table may follow.
+    #[test]
+    fn an_x32_call_and_the_high_bits_are_judged_as_the_kernel_dispatches() {
+        use crate::epg::X32_SYSCALL_BIT;
+        let x32 = |nr: u64| nr | u64::from(X32_SYSCALL_BIT);
+        for nr in [9u64, 30, 216] {
+            assert!(intent_may_follow(x32(nr), Some(false)), "x32 {nr}");
+            assert!(
+                intent_may_follow(nr | (0xdead_u64 << 32), Some(false)),
+                "high bits {nr}"
+            );
+            assert!(intent_may_follow(nr, None), "unread compat {nr}");
+            // an x32 call where `TS_COMPAT` cannot be read: still split
+            assert!(intent_may_follow(x32(nr), None), "x32, unread compat {nr}");
+        }
+        for nr in [11u64, 12, 25, 59, 520, 545] {
+            assert!(!intent_may_follow(x32(nr), Some(false)), "x32 {nr}");
+            assert!(!intent_may_follow(x32(nr), None), "x32, unread compat {nr}");
+        }
+        for nr in [90u64, 117, 192, 257, 397] {
+            assert!(intent_may_follow(nr, None), "unread compat, ia32 {nr}");
+            assert!(
+                intent_may_follow(nr | (1u64 << 40), Some(true)),
+                "high bits, ia32 {nr}"
+            );
+        }
+        for nr in [12u64, 25, 45, 163] {
+            assert!(!intent_may_follow(nr, None), "unread compat {nr}");
+        }
+        // no call (an exception entry: orig_ax -1) reads as unread: closed
+        assert_eq!(MMAP_INTENT_NR_UNKNOWN, u64::MAX);
+        assert!(intent_may_follow(u64::MAX, None));
+    }
+
+    /// The third re-check of #685 (NEW-1): a thread reserves one of the
+    /// live intents with the insert of its task — made, already its own,
+    /// or refused: no record then; the end of its call gives it back only
+    /// for a value deleted then. Its fourth re-check (P3-1): refused by the
+    /// cap (`-E2BIG`) apart from any other errno (memory, a bucket busy),
+    /// each named as what it is.
+    #[test]
+    fn an_intent_is_reserved_under_the_cap_and_given_back_at_the_call_s_end() {
+        const ENOMEM: i64 = 12;
+        const EBUSY: i64 = 16;
+        const ENOENT: i64 = 2;
+        assert_eq!(intent_reserved(0), INTENT_RESERVED_NEW);
+        assert_eq!(intent_reserved(-EEXIST), INTENT_RESERVED_HELD);
+        assert_eq!(intent_reserved(-E2BIG), INTENT_RESERVE_FULL);
+        for rc in [-ENOMEM, -EBUSY, -ENOENT, -1, 1, EEXIST, E2BIG] {
+            assert_eq!(intent_reserved(rc), INTENT_RESERVE_FAILED, "{rc}");
+        }
+        let all = [
+            INTENT_RESERVED_NEW,
+            INTENT_RESERVED_HELD,
+            INTENT_RESERVE_FULL,
+            INTENT_RESERVE_FAILED,
+        ];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a, b);
+            }
+            assert_eq!(
+                intent_unreserved(*a),
+                *a == INTENT_RESERVE_FULL || *a == INTENT_RESERVE_FAILED,
+                "{a}"
+            );
+        }
+        assert!(intent_end_releases(0), "a value deleted now");
+        assert!(
+            !intent_end_releases(-ENOENT),
+            "none: nothing of this call reserved"
+        );
+        assert!(!intent_end_releases(-EBUSY), "not deleted: still counted");
+        // the cap bounds the agent's memory: at most 512 bytes an intent
+        assert_eq!(MMAP_INTENT_LIVE_MAX, 32_768);
+        let bound = u64::from(MMAP_INTENT_LIVE_MAX) * 512;
+        assert_eq!(bound, 16 << 20, "{bound} bytes at most: 16 MiB");
+    }
+
+    /// The fourth re-check of #685 (P3-1): a record not made is named by
+    /// its cause — the thread's value (no errno: memory, or before 6.2 the
+    /// task-storage lock), the cap (`-E2BIG`), any other errno.
+    #[test]
+    fn a_record_not_made_is_named_by_its_cause() {
+        assert_eq!(lost_cause(0), LOST_CAUSE_VALUE);
+        assert_eq!(lost_cause(-E2BIG), LOST_CAUSE_CAP);
+        for rc in [-12i64, -16, -1, -2, E2BIG] {
+            assert_eq!(lost_cause(rc), LOST_CAUSE_ERR, "{rc}");
+        }
+        assert_ne!(LOST_CAUSE_VALUE, LOST_CAUSE_CAP);
+        assert_ne!(LOST_CAUSE_CAP, LOST_CAUSE_ERR);
+        assert_ne!(LOST_CAUSE_VALUE, LOST_CAUSE_ERR);
+        let bits = [
+            LOST_BY_IN_FLIGHT,
+            LOST_BY_CARRIED,
+            LOST_BY_UNREAD,
+            LOST_BY_DEVICES,
+        ];
+        let mut all = 0;
+        for b in bits {
+            assert_eq!(b.count_ones(), 1, "{b}: one bit");
+            assert_eq!(all & b, 0, "{b}: its own bit");
+            all |= b;
+        }
+    }
+
+    /// The fourth re-check of #685 (NEW-B): an intent is recorded only for
+    /// a file on a device that holds a mark of the freeze — once the agent
+    /// wrote the devices; before that, and for a device it could not read,
+    /// every file (closed).
+    #[test]
+    fn an_intent_is_recorded_only_on_a_device_the_freeze_can_judge() {
+        assert!(intent_device_judged(true, 2049, true), "a code device");
+        assert!(
+            !intent_device_judged(true, 41, false),
+            "a FUSE or tmpfs device: never a slot"
+        );
+        assert!(
+            intent_device_judged(false, 41, false),
+            "not written: every file"
+        );
+        assert!(intent_device_judged(true, 0, false), "unread: closed");
+        assert_eq!(CODE_DEVS_WRITTEN, 0, "no super block's device");
+    }
+
+    /// The second re-check of #685 (R1): an intent the kernel could not
+    /// record never refuses a mapping the freeze does not judge — it is
+    /// counted, and the next grant refuses — refuses the call of one it
+    /// judges (an outsider in a window), and is nothing for the agent's own
+    /// family, whatever the window.
+    #[test]
+    fn an_unrecorded_intent_is_counted_unless_judged_and_refused_only_when_judged() {
+        assert_eq!(
+            intent_unrecorded(false, false),
+            INTENT_UNRECORDED_COUNT,
+            "not judged (outside a window, a lifted member): never refused"
+        );
+        assert_eq!(
+            intent_unrecorded(false, true),
+            INTENT_UNRECORDED_REFUSE,
+            "an outsider in a window: this call refused"
+        );
+        assert_eq!(intent_unrecorded(true, true), INTENT_UNRECORDED_PASS);
+        assert_eq!(intent_unrecorded(true, false), INTENT_UNRECORDED_PASS);
+        let all = [
+            INTENT_UNRECORDED_PASS,
+            INTENT_UNRECORDED_COUNT,
+            INTENT_UNRECORDED_REFUSE,
+        ];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
+    /// The second re-check of #685 (R1): a grant is refused when the lost
+    /// mappings' count moved past the agent's last answer — by one, by
+    /// many, or wrapped — and only then.
+    #[test]
+    fn a_grant_is_refused_when_the_lost_mappings_count_moved() {
+        assert!(!mmap_lost_refuses(0, 0), "nothing lost");
+        assert!(!mmap_lost_refuses(7, 7), "all answered");
+        assert!(mmap_lost_refuses(1, 0), "one lost since");
+        assert!(mmap_lost_refuses(8, 7));
+        assert!(mmap_lost_refuses(0, u64::MAX), "a wrapped sum");
+        assert!(mmap_lost_refuses(3, 5), "an answer past the count");
+        let slots = [
+            MMAP_LOST_COUNT,
+            MMAP_LOST_ACK,
+            MMAP_LOST_CAP,
+            MMAP_LOST_AGENT,
+            MMAP_LOST_ERR,
+            MMAP_LOST_ERRNO,
+            MMAP_LOST_CAP_ACK,
+            MMAP_LOST_ERR_ACK,
+            MMAP_LOST_AGENT_ACK,
+            MMAP_LOST_AGENT_CAUSES,
+            MMAP_LOST_HANDOVER,
+        ];
+        for (i, a) in slots.iter().enumerate() {
+            assert!(*a < MMAP_LOST_SLOTS, "slot {a} inside the map");
+            for b in &slots[i + 1..] {
+                assert_ne!(a, b, "one slot each");
+            }
+        }
+        assert_eq!(MMAP_LOST_SLOTS as usize, slots.len());
+    }
+
+    /// The fourth re-check of #685 (NEW-A): the agent's own count lowers
+    /// its last answer by what it counted — the next grant is refused for
+    /// exactly those mappings and the programs' unanswered ones, at any
+    /// count (a wrapped one included); answering it opens the next one.
+    #[test]
+    fn the_agent_s_own_count_refuses_one_grant_for_what_it_counted() {
+        for (counted, answered) in [(0, 0), (1, 1), (7, 5), (0, u64::MAX), (u64::MAX, 3)] {
+            for n in [1u64, 2, 40] {
+                let lowered = mmap_lost_lowered(answered, n);
+                assert!(
+                    mmap_lost_refuses(counted, lowered),
+                    "{counted}/{answered}/{n}"
+                );
+                assert_eq!(
+                    counted.wrapping_sub(lowered),
+                    counted.wrapping_sub(answered).wrapping_add(n),
+                    "{counted}/{answered}/{n}: the programs' and the agent's"
+                );
+                assert!(!mmap_lost_refuses(counted, counted), "answered: open");
+            }
+            assert_eq!(mmap_lost_lowered(answered, 0), answered, "nothing counted");
+        }
+        // the installer's rollback reads these words (deploy/install.sh)
+        assert!(MMAP_LOST_REFUSAL_MARK.ends_with(':'));
+        assert!(!MMAP_LOST_REFUSAL_MARK.contains('"'));
+    }
+
+    /// The review of #685's adversarial pass (B4): the census counts what
+    /// the freeze's walk refuses, by the same functions — for every class
+    /// of regular file, below a subtree's mark every one, below a prefix's
+    /// the code-class ones (at any height of the walk), and nothing that
+    /// is not a regular file.
+    #[test]
+    fn the_census_counts_exactly_what_the_walk_freezes() {
+        use crate::wire::{FROZEN_CODE, FROZEN_SUBTREE};
+        let names: [&[u8]; 4] = [b"libx.so.6", b"tool", b"README", b"x.py"];
+        for mode in [
+            0o100644u16,
+            0o100755,
+            0o104755,
+            0o100600,
+            0o040755,
+            0o120777,
+            0,
+        ] {
+            for uid in [0u32, 1000] {
+                for name in names {
+                    let (l, p, k) = name_words_from_end(name);
+                    let named = code_name_tail(l, p, k);
+                    let code = code_object(mode, uid, named);
+                    let regular = mode & 0o170000 == 0o100000;
+                    for level in [1, FREEZE_WALK - 1] {
+                        let sub = frozen_verdict(Some(&[7, FROZEN_SUBTREE]), 7, level, code);
+                        let pre = frozen_verdict(Some(&[7, FROZEN_CODE]), 7, level, code);
+                        assert_eq!(
+                            census_counts(CENSUS_SUBTREE, mode, uid, named),
+                            regular && sub
+                        );
+                        assert_eq!(census_counts(CENSUS_CODE, mode, uid, named), regular && pre);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The review of #685 (F2): the census counts a frozen regular file as
+    /// the marks freeze it — every one below a subtree, the code-class ones
+    /// below a prefix — and nothing else (a directory, a link, a data file
+    /// below a prefix, a mode left unread).
+    #[test]
+    fn the_census_counts_the_frozen_regular_files_as_the_marks_freeze_them() {
+        assert!(census_counts(CENSUS_SUBTREE, 0o100644, 1000, false));
+        assert!(census_counts(CENSUS_CODE, 0o100755, 0, false));
+        assert!(census_counts(CENSUS_CODE, 0o100644, 0, true));
+        assert!(
+            !census_counts(CENSUS_CODE, 0o100644, 0, false),
+            "a data file"
+        );
+        assert!(
+            !census_counts(CENSUS_CODE, 0o100755, 1000, false),
+            "not root's"
+        );
+        for region in [CENSUS_SUBTREE, CENSUS_CODE] {
+            assert!(!census_counts(region, 0o040755, 0, true), "a directory");
+            assert!(!census_counts(region, 0o120777, 0, true), "a link");
+            assert!(!census_counts(region, 0, 0, true), "a mode unread");
+        }
+        assert!(!census_counts(CENSUS_NONE, 0o100755, 0, true));
+        // two tids, two blocks of seen, unread, hits and four keys, the
+        // census's own file and its count as read
+        assert_eq!(CENSUS_SLOT_WORDS, 27);
+        assert_eq!(census_block(CENSUS_SUBTREE), 2);
+        assert_eq!(census_block(CENSUS_CODE), 13);
+        assert_eq!(
+            census_block(CENSUS_CODE) + CENSUS_BLOCK_WORDS as usize,
+            CENSUS_CANARY as usize
+        );
+        assert_eq!(CENSUS_CANARY_READ as usize + 1, CENSUS_SLOT_WORDS);
+        // the count plus one; unseen 0; unread all ones
+        assert_eq!(canary_word(Some(CENSUS_CANARY_MAPS)), 3);
+        assert_eq!(canary_word(Some(0)), 1);
+        assert_eq!(canary_word(None), u64::MAX);
+    }
+
+    /// Lot 2.8e: a device's mark is the window's only, and no object's.
+    #[test]
+    fn a_device_mark_binds_its_generation_and_freezes_no_object() {
+        use crate::wire::{FROZEN_CODE, FROZEN_DEVICE};
+        let dev = [7u64, FROZEN_DEVICE];
+        assert!(device_frozen(Some(&dev), 7));
+        assert!(!device_frozen(Some(&dev), 8), "another window's");
+        assert!(!device_frozen(Some(&[0, FROZEN_DEVICE]), 0), "no window");
+        assert!(
+            !device_frozen(Some(&[7, FROZEN_CODE]), 7),
+            "a prefix's mark"
+        );
+        assert!(!device_frozen(None, 7));
+        for level in [0, 1, FREEZE_WALK - 1] {
+            for code in [false, true] {
+                assert!(
+                    !frozen_verdict(Some(&dev), 7, level, code),
+                    "{level} {code}"
+                );
+            }
+        }
+        assert_eq!(device_mark_key(9).ino, 0);
+    }
+
+    /// Lot 2.8e (A6): shared mappings, validated or not, are told from
+    /// private ones.
+    #[test]
+    fn shared_mappings_are_told_by_their_type() {
+        assert!(shared_mapping(MAP_SHARED) && shared_mapping(MAP_SHARED_VALIDATE));
+        assert!(shared_mapping(MAP_SHARED | 0x20), "MAP_ANONYMOUS aside");
+        assert!(!shared_mapping(0x02), "MAP_PRIVATE");
+        assert!(!shared_mapping(0x02 | 0x20));
+    }
+
     fn words(name: &str) -> (u64, u64, usize) {
         name_words_from_end(name.as_bytes())
     }
@@ -1981,6 +3431,20 @@ mod tests {
         );
         assert!(is_handle_open(304) && is_handle_open(342) && is_handle_open(304 | 0x4000_0000));
         assert!(!is_handle_open(257) && !is_handle_open(303) && !is_handle_open(2));
+    }
+
+    /// Lot 2.8e (the mini-hunt of the third re-check of #685, NEW-3's
+    /// sibling): `open_by_handle_at` is read as the kernel dispatches it,
+    /// on the low 32 bits of `orig_ax` — a 64-bit call with the register's
+    /// upper half set runs `open_by_handle_at` all the same, and was let
+    /// through unjudged by an outsider in a window.
+    #[test]
+    fn a_handle_open_is_read_as_the_kernel_dispatches_it() {
+        for high in [1u64 << 32, 0xffff_ffff_0000_0000, 0x8000_0000_0000_0000] {
+            assert!(is_handle_open(304 | high), "{high:#x}");
+            assert!(is_handle_open(304 | 0x4000_0000 | high), "x32 {high:#x}");
+            assert!(!is_handle_open(257 | high), "{high:#x}");
+        }
     }
 
     /// The kernel's own file systems of kernel objects, by their magic.

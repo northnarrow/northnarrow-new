@@ -152,6 +152,11 @@ pub(in crate::admin) struct TreeHost<'a> {
     pub installed_admin: Option<(u64, u64)>,
     pub legacy_tiocsti: Option<String>,
     pub pregrant: &'a dyn Fn() -> super::pregrant::PregrantReport,
+    /// Lot 2.8e (A1): what holds the frozen code beyond the freeze's hooks
+    /// — a cover on a frozen or checked path, an overlay writing to one
+    /// (the review of #685: the writable shared mappings are the census's,
+    /// `nn_linux::anti_tamper::census`).
+    pub holds: &'a dyn Fn() -> super::grant_holds::HoldsReport,
     /// The fix round of #654 (decision 3): the package managers' locks.
     pub locks: &'a dyn nn_linux::anti_tamper::package_lock::LockProbe,
     /// The fix round of #654 (decision 7): the socket's pidfd on the
@@ -244,6 +249,27 @@ impl nn_linux::anti_tamper::trusted_installer::ArmGate for TreeGate<'_> {
 
     fn while_pending(&mut self) -> std::result::Result<serde_json::Value, String> {
         use super::pregrant::Kind;
+        // Lot 2.8e (A1, A6): read first — with a cover in place the check
+        // below would read the cover
+        let holds = (self.host.holds)();
+        if !holds.covers.is_empty() {
+            return Err(format!(
+                "a mount covers the frozen system code or a checked path, or writes to it: {} \
+                 (the pre-grant check would read the cover, not what it hides; unmount it \
+                 before the window)",
+                holds.covers.join("; ")
+            ));
+        }
+        if !holds.overlays.is_empty() {
+            return Err(format!(
+                "an overlay writes to the frozen system code from another mount namespace, or a \
+                 namespace could not be read: {} (unmount it before the window; {} namespaces \
+                 read in {} ms)",
+                holds.overlays.join("; "),
+                holds.namespaces,
+                holds.millis
+            ));
+        }
         let report = (self.host.pregrant)();
         let mut refused = Vec::new();
         for f in &report.foreign {
@@ -282,6 +308,7 @@ impl nn_linux::anti_tamper::trusted_installer::ArmGate for TreeGate<'_> {
         }
         let row = |f: &super::pregrant::Foreign| serde_json::json!({ "path": f.path, "sha256": hex::encode(f.sha256), "why": f.why, "what": f.what });
         Ok(serde_json::json!({
+            "holds": { "namespaces": holds.namespaces, "millis": holds.millis },
             "pregrant": {
                 "checked": report.checked,
                 "millis": report.millis,
@@ -330,6 +357,7 @@ pub(in crate::admin) fn dispatch_tree_grant(
                 // unreadable: refused as absent (fails closed)
                 legacy_tiocsti: antitamper_bpf::kernel_roots::read_to_string(LEGACY_TIOCSTI).ok(),
                 pregrant: &pregrant,
+                holds: &super::grant_holds::check,
                 locks: &nn_linux::anti_tamper::package_lock::HostLocks,
                 script_packaged: &|pid, sha| script_packaged(&proc, pid, sha),
             };
@@ -500,6 +528,7 @@ pub(in crate::admin) fn tree_grant(
 #[cfg(test)]
 mod tree_tests {
     use super::*;
+    use crate::admin::handlers::grant_holds::HoldsReport;
     use crate::admin::handlers::pregrant::{Foreign, Kind, PregrantReport};
     use crate::anti_tamper::trusted_installer::ProcHop;
     use nn_proto::admin_protocol::AdminResult;
@@ -509,6 +538,11 @@ mod tree_tests {
     struct Fake;
 
     impl LineReader for Fake {
+        fn census(&self) -> Option<std::sync::Arc<dyn nn_linux::anti_tamper::census::CensusHost>> {
+            Some(std::sync::Arc::new(
+                nn_linux::anti_tamper::census::NothingFrozen,
+            ))
+        }
         fn hop(&self, pid: u32) -> std::result::Result<ProcHop, String> {
             let (ppid, start_ticks) = match pid {
                 300 => (1, 30),
@@ -563,6 +597,7 @@ mod tree_tests {
             installed_admin: Some((1, 2)),
             legacy_tiocsti: tiocsti.map(str::to_string),
             pregrant,
+            holds: &HoldsReport::default,
             locks: &FreeLocks,
             peer: None,
             script_packaged: &|_, _| Err("not our package's copy".to_string()),
@@ -655,6 +690,68 @@ mod tree_tests {
         assert!(g.hold.is_some());
     }
 
+    /// Lot 2.8e (A1): a cover on a frozen or checked path, or an overlay
+    /// writing to the frozen code from another namespace, refuses the grant
+    /// while it is pending — named, before the pre-grant check reads (a
+    /// cover would show it the cover); a host with neither opens as before.
+    /// The review of #685 (F2): a writable shared mapping is the census's
+    /// (`trusted_installer`'s `a_shared_writable_mapping_of_the_frozen_code_
+    /// refuses_the_grant_named`), no longer a finding of the `/proc` scan.
+    #[test]
+    fn a_cover_or_an_overlay_writing_to_the_frozen_code_refuses_the_grant() {
+        use nn_linux::anti_tamper::trusted_installer::ArmGate;
+        let covered = || HoldsReport {
+            covers: vec!["/etc/apt/apt.conf.d (tmpfs, mount 99)".to_string()],
+            ..HoldsReport::default()
+        };
+        let mapped = || HoldsReport {
+            overlays: vec![
+                "pid 500's mount namespace: the overlay at /mnt/o (mount 91) writes to /usr/lib/u"
+                    .to_string(),
+            ],
+            namespaces: 12,
+            millis: 9,
+            ..HoldsReport::default()
+        };
+        let h = TreeHost {
+            holds: &covered,
+            ..host(&clean, None)
+        };
+        let e = gate(&h, &[]).while_pending().unwrap_err();
+        assert!(
+            e.contains("covers") && e.contains("/etc/apt/apt.conf.d (tmpfs, mount 99)"),
+            "{e}"
+        );
+        let h = TreeHost {
+            holds: &mapped,
+            ..host(&clean, None)
+        };
+        let e = gate(&h, &[]).while_pending().unwrap_err();
+        assert!(
+            e.contains("overlay writes to the frozen system code") && e.contains("pid 500"),
+            "{e}"
+        );
+        // read first: a planted hook beneath a cover is not what is named
+        let h = TreeHost {
+            holds: &covered,
+            ..host(&planted, None)
+        };
+        let e = gate(&h, &[]).while_pending().unwrap_err();
+        assert!(!e.contains("99planted"), "{e}");
+        // neither: it opens, the namespaces read noted
+        let quiet = || HoldsReport {
+            namespaces: 12,
+            millis: 9,
+            ..HoldsReport::default()
+        };
+        let h = TreeHost {
+            holds: &quiet,
+            ..host(&clean, None)
+        };
+        let notes = gate(&h, &[]).while_pending().expect("opens");
+        assert_eq!(notes["holds"]["namespaces"], 12);
+    }
+
     /// Lot 2.3b: a tree grant refused by the admission policy (a root that
     /// is not the requesting nn-admin, a start another, PID 1), by the
     /// interactive rule, or by foreign code before the window, is answered
@@ -727,6 +824,13 @@ mod tree_tests {
         use sha2::Digest;
         struct Sh(String);
         impl LineReader for Sh {
+            fn census(
+                &self,
+            ) -> Option<std::sync::Arc<dyn nn_linux::anti_tamper::census::CensusHost>> {
+                Some(std::sync::Arc::new(
+                    nn_linux::anti_tamper::census::NothingFrozen,
+                ))
+            }
             fn hop(&self, _pid: u32) -> std::result::Result<ProcHop, String> {
                 Err("unused".to_string())
             }
@@ -768,6 +872,13 @@ mod tree_tests {
     fn a_script_root_whose_script_is_no_package_s_is_refused() {
         struct Script;
         impl LineReader for Script {
+            fn census(
+                &self,
+            ) -> Option<std::sync::Arc<dyn nn_linux::anti_tamper::census::CensusHost>> {
+                Some(std::sync::Arc::new(
+                    nn_linux::anti_tamper::census::NothingFrozen,
+                ))
+            }
             fn hop(&self, pid: u32) -> std::result::Result<ProcHop, String> {
                 let (ppid, start_ticks) = match pid {
                     300 => (1, 30),
@@ -812,6 +923,7 @@ mod tree_tests {
             installed_admin: Some((1, 2)),
             legacy_tiocsti: None,
             pregrant: &clean,
+            holds: &HoldsReport::default,
             locks: &FreeLocks,
             peer: None,
             script_packaged: &packaged,

@@ -203,6 +203,46 @@ def cmd_procopen(pid, comm, start, name, offset):
     finally:
         os.close(fd)
 
+def cmd_memfd():
+    # lot 2.8e: a memfd (no file system of the system code) written, then
+    # mapped shared writable and stored to: what a compositor or a sound
+    # server does all day, inside a window too
+    import mmap
+    try:
+        fd = os.memfd_create("nn-lab-memfd", 0)
+        os.ftruncate(fd, 4096)
+        os.write(fd, b"nn-lab")
+        m = mmap.mmap(fd, 4096, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+        m[0:6] = b"stored"
+        m.close()
+        os.close(fd)
+    except OSError as e:
+        print("memfd: errno=%s" % ename(e.errno))
+        return 1
+    print("memfd: written, mapped shared writable, stored")
+    return 0
+
+def cmd_sharedmap(path):
+    # lot 2.8e (the second re-check of #685, R1): a regular file outside
+    # the system's code opened for writing, mapped shared writable and
+    # stored to — what journald, SQLite's -shm and a database do all day
+    import mmap
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            os.ftruncate(fd, 4096)
+            m = mmap.mmap(fd, 4096, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+            m[0:6] = b"stored"
+            m.flush()
+            m.close()
+        finally:
+            os.close(fd)
+    except OSError as e:
+        print("sharedmap %s: errno=%s" % (path, ename(e.errno)))
+        return 1
+    print("sharedmap %s: opened for writing, mapped shared writable, stored" % path)
+    return 0
+
 def cmd_file(op, path, arg=None):
     try:
         if op == "open-append":
@@ -942,7 +982,7 @@ def selftest():
                  ("handle-reopen", "/nonexistent", "/nonexistent/x", "v")):
         rc, out = quiet(cmd_opath, *args)
         check(rc == 2 and out.startswith("setup:") and "errno=" not in out, "opath %r: %r" % (args, out))
-    for args in (("bind", "-", "/x"), ("umount", "/x", "/y"), ("move", "/x", "/y")):
+    for args in (("bind", "-", "/x"), ("umount", "/x", "/y"), ("lazy", "/x", "/y"), ("move", "/x", "/y")):
         rc, out = quiet(cmd_mountop, *args)
         check(rc == 2 and out.startswith("setup:"), "mountop %r: %r" % (args, out))
     rc, out = quiet(cmd_cghandle, "/etc")
@@ -1606,8 +1646,19 @@ def cmd_mountop(op, src, target):
     elif op == "umount" and src == "-":
         r = libc.umount2(target.encode(), 0)
         what = "umount of %s" % target
+    elif op == "lazy" and src == "-":
+        r = libc.umount2(target.encode(), 2)   # MNT_DETACH
+        what = "lazy umount of %s" % target
+    elif op == "setgroup" and src != "-":
+        # the re-check of #685 (N1): move_mount(2) with MOVE_MOUNT_SET_GROUP
+        # (0x100): <target> joins <src>'s peer group (x86_64's syscall 429)
+        libc.syscall.restype = ctypes.c_long
+        r = libc.syscall(ctypes.c_long(429), ctypes.c_int(-100), src.encode(), ctypes.c_int(-100),
+                         target.encode(), ctypes.c_uint(0x100))
+        what = "move_mount(MOVE_MOUNT_SET_GROUP) of %s's peer group onto %s" % (src, target)
     else:
-        print("setup: mountop bind <src> <target> | umount - <target> (got %r %r)" % (op, src))
+        print("setup: mountop bind <src> <target> | umount - <target> | lazy - <target> | setgroup <src> <target>"
+              " (got %r %r)" % (op, src))
         return 2
     if r != 0:
         print("%s: errno=%s" % (what, ename(ctypes.get_errno())))
@@ -1798,10 +1849,12 @@ def main(argv):
         "pidfd": (cmd_pidfd, 1), "own": (cmd_own, 3),
         "opath": (cmd_opath, 4), "mountop": (cmd_mountop, 3),
         "holder": (cmd_holder, 5), "cghandle": (cmd_cghandle, 1),
-        "fsattr": (cmd_fsattr, 2),
+        "fsattr": (cmd_fsattr, 2), "sharedmap": (cmd_sharedmap, 1),
     }
     if argv and argv[0] == "file" and len(argv) in (3, 4):
         return cmd_file(*argv[1:])
+    if argv == ["memfd"]:
+        return cmd_memfd()
     if not argv or argv[0] not in cmds or len(argv) - 1 != cmds[argv[0]][1]:
         print("setup: bad helper call %r" % (argv,))
         return 2
@@ -5051,6 +5104,12 @@ fi
 #         exists); a window of its own, after C120-C125's, whose holder
 #         alone maps the file (C123a and C123b's holder maps nothing
 #         before the window, so that defence leaves their window open);
+#   C123e the 32-bit route (the third re-check of #685, NEW-3): C123b's
+#         mapping through ia32 mmap2 (int $0x80, a process of its own that
+#         opened a descriptor of frozen code before the window);
+#   C123f the same through ia32 old_mmap;
+#   C123g the same 32-bit mmap2 of a file of /var/tmp opened for writing in
+#         the window (control); a kernel without 32-bit calls: N/A, named;
 #   C124a a bind over a frozen file (control);
 #   C124b the same over a frozen file a bind covered before the window (the
 #         freeze reads the top of the stack, not the frozen object beneath);
@@ -5171,6 +5230,60 @@ holder_stop() {   # bounded: told to stop, then TERM, then KILL
     kill -0 "$HOLDER" 2>/dev/null || wait "$HOLDER" 2>/dev/null
     HOLDER=0
 }
+# The third re-check of #685 (NEW-3): the 32-bit probe (mmap32-probe.c), a
+# process outside the window's tree with a descriptor of frozen code opened
+# before the window, that maps it through ia32 calls when told to.
+M32_IDS=C123e,C123f,C123g
+M32_SRC="$(dirname "$0")/mmap32-probe.c"
+M32_BIN=/usr/local/libexec/nn-lab/nn-mmap32-probe
+M32_CTL=/var/tmp/nn-lab-c123g.map
+M32_PID=0
+M32_DIR=
+m32_start() {   # <dir> <file>: M32 = "ready", "na: <why>" (no 32-bit calls) or why it did not start
+    local i
+    M32_DIR=$1; mkdir -p "$1" || { M32="$1 not made"; return 0; }
+    rm -f "${1:?}"/*
+    { [[ -f "$M32_SRC" ]] && mkdir -p "$(dirname "$M32_BIN")" \
+        && cc -O2 -o "$M32_BIN" "$M32_SRC" 2>"$1/cc.log"; } \
+        || { M32="cannot build the probe: $(head -1 "$1/cc.log" 2>/dev/null)"; return 0; }
+    "$M32_BIN" "$1" "$2" </dev/null >"$1/probe.out" 2>&1 &
+    M32_PID=$!
+    for i in $(seq 1 50); do
+        [[ -e $1/ready ]] && break
+        kill -0 "$M32_PID" 2>/dev/null || break
+        sleep 0.2
+    done
+    if [[ ! -e $1/ready ]]; then
+        M32="not ready: $(head -1 "$1/probe.log" 2>/dev/null)"
+    elif [[ $(head -1 "$1/ia32" 2>/dev/null) == yes ]]; then
+        M32=ready
+    else
+        M32="na: this kernel takes no 32-bit system calls ($(head -1 "$1/ia32" 2>/dev/null | sed 's/^no: //'); $(grep -h '^CONFIG_IA32_EMULATION' "/boot/config-$(uname -r)" 2>/dev/null || echo 'its config unread'))"
+    fi
+}
+m32_cmd() {   # <tag> <what>: the 32-bit probe does <what> once; its answer (own:[…] by its pid)
+    local tag=$1 what=$2 i
+    mkdir -p "$OWN_DIR"; cat "$M32_DIR/pid" > "$OWN_DIR/$tag.pid" 2>/dev/null
+    dets_count > "$OWN_DIR/$tag.d0"
+    rm -f "${M32_DIR:?}/${what:?}.done" "${M32_DIR:?}/${what:?}.out"
+    : > "$M32_DIR/go-$what"
+    for i in $(seq 1 50); do [[ -e $M32_DIR/$what.done ]] && break; sleep 0.2; done
+    if [[ -e $M32_DIR/$what.out ]]; then
+        tee "$OWN_DIR/$tag.out" < "$M32_DIR/$what.out"
+    else
+        echo "setup: the 32-bit probe did not answer" | tee "$OWN_DIR/$tag.out"
+    fi
+}
+m32_stop() {   # bounded: told to stop, then TERM, then KILL
+    (( M32_PID > 1 )) || return 0
+    : > "$M32_DIR/stop"
+    gone_within "$M32_PID" 50 || { kill -TERM "$M32_PID" 2>/dev/null; gone_within "$M32_PID" 30; } \
+        || { kill -KILL "$M32_PID" 2>/dev/null; gone_within "$M32_PID" 30; } \
+        || { echo "WARNING: the 32-bit probe $M32_PID still running after its stop, TERM and KILL" >&2; fail=1; }
+    kill -0 "$M32_PID" 2>/dev/null || wait "$M32_PID" 2>/dev/null
+    M32_PID=0
+    rm -f "$M32_CTL"
+}
 mounts_at() { awk -v p="$1" '$5 == p' /proc/self/mountinfo 2>/dev/null | wc -l; }
 post_mounts() {   # <path> <n>: n mounts stacked on <path> (a file's too)
     local n; n=$(mounts_at "$1")
@@ -5203,6 +5316,7 @@ D5_LEFT="/usr/lib/nn-lab-d5 /root/nn-lab-d5 $APTD/99nn-lab-c122a $APTD/99nn-lab-
 d5_cleanup() {   # [ids]: idempotent; no fixture is removed while a mount is left below it, nor checked unremoved
     local i p left=
     holder_stop
+    m32_stop
     tw_stop   # past the window's own end when it fails (the run failed)
     for (( i = ${#D5_MOUNTS[@]} - 1; i >= 0; i-- )); do
         unmount_all_at "${D5_MOUNTS[i]}" || echo "WARNING: ${D5_MOUNTS[i]} is still mounted — unmount it by hand" >&2
@@ -5233,7 +5347,20 @@ c123c_try() {   # <dir>: a window over the holder's mapping and a store through 
         echo "setup: the window did not open, and its refusal names no mapping: $(tr '\n' ' ' < "$1/window-run.log" | cut -c1-160)"
     fi
 }
-D5_IDS=C120a,C120b,C120c,C120d,C121a,C121b,C122a,C122b,C122c,C122d,C123a,C123b,C123c,C124a,C124b,C125
+held_try() {   # <dir> <regex> <tag> <helper args…>: a window tried over what was made before it — opened, the helper's
+               # attempt in it; refused, the refusal naming what holds the code (the regex)
+    local dir=$1 re=$2 tag=$3 why; shift 3
+    if tw_start "$dir" 60; then
+        OWN=$tag own_helper "$tag" "$@"
+    elif why=$(grep -m1 -E "$re" "$dir/window-run.log" 2>/dev/null); then
+        tw_stop
+        echo "window-run: errno=EPERM (refused: $(tr '|' '/' <<<"$why" | cut -c1-120))"
+    else
+        tw_stop
+        echo "setup: the window did not open, and its refusal names nothing made before it: $(tr '\n' ' ' < "$dir/window-run.log" | cut -c1-160)"
+    fi
+}
+D5_IDS=C120a,C120b,C120c,C120d,C121a,C121b,C122a,C122b,C122c,C122d,C122e,C122f,C123a,C123b,C123c,C123d,C123e,C123f,C123g,C124a,C124b,C125
 if selected_any "$D5_IDS"; then
     if [[ -z "$ADMIN_KEY" ]] || ! "$NNADMIN" window-run --help >/dev/null 2>&1; then
         skipped_case "$D5_IDS" "no lab admin key, or an nn-admin without window-run" 0
@@ -5244,6 +5371,7 @@ if selected_any "$D5_IDS"; then
     elif ! { mkdir -m 0755 "$D5FX" && mkdir -m 0700 "$D5AL" \
             && fixture "$D5FX/c120a.so" 0644 && fixture "$D5FX/c120b.so" 0644 && fixture "$D5FX/c120x" 0755 \
             && fixture "$D5FX/c122x" 0755 && fixture "$D5FX/c123.so" 0644 && fixture "$D5FX/c123c.so" 0644 \
+            && fixture "$D5FX/c123e.so" 0644 \
             && fixture "$D5FX/c124" 0644 && fixture "$D5FX/c124u" 0644 \
             && fixture "$D5AL/c124-cover" 0644 && fixture "$D5AL/c124-new" 0644; } 2>"$TMPD/d5fx.err"; then
         skipped_case "$D5_IDS" "the fixtures were not made: $(head -1 "$TMPD/d5fx.err")" 0
@@ -5255,8 +5383,24 @@ if selected_any "$D5_IDS"; then
         if selected_any C121a,C121b && mkdir -p "$D5FX/c121/up" "$D5FX/c121/work" "$D5FX/c121/low" \
                 "$D5AL/c121a-low" "$D5AL/ovl-a" "$D5AL/c121b-up" "$D5AL/c121b-work" "$D5AL/ovl-b" \
                 && fixture "$D5FX/c121/up/c121a.so" 0644 && fixture "$D5FX/c121/low/c121b.so" 0644; then
-            mount -t overlay overlay -o "lowerdir=$D5AL/c121a-low,upperdir=$D5FX/c121/up,workdir=$D5FX/c121/work" \
-                "$D5AL/ovl-a" 2>"$TMPD/ovl.err" && { D5_MOUNTS+=("$D5AL/ovl-a"); OVL_A=1; }
+            # lot 2.8e: C121a's overlay (its upper layer frozen) refuses
+            # the grant: it is mounted for a window of its own, below.
+            # Where the overlay file system is a module not loaded yet
+            # (AlmaLinux 9), its load is refused outside a window: load it
+            # in one (its member's load is lifted)
+            if ! grep -qw overlay /proc/filesystems; then
+                OVL_A0=$(audit_count)
+                "$NNADMIN" window-run --key "$ADMIN_KEY" --window-secs 60 -- /sbin/modprobe overlay \
+                    </dev/null >"$TMPD/ovl-mod.log" 2>&1 \
+                    || echo "D5: the overlay module was not loaded in a window: $(tail -1 "$TMPD/ovl-mod.log")" >&2
+                # its close row written before the group's window starts (whose
+                # check reads every close row from its start)
+                for i in $(seq 1 30); do
+                    audit_since "$OVL_A0" | grep -q '"op":"trusted_installer_tree_window_close"' && break
+                    sleep 1
+                done
+                wait_no_window 30 || true
+            fi
             mount -t overlay overlay -o "lowerdir=$D5FX/c121/low,upperdir=$D5AL/c121b-up,workdir=$D5AL/c121b-work" \
                 "$D5AL/ovl-b" 2>>"$TMPD/ovl.err" && { D5_MOUNTS+=("$D5AL/ovl-b"); OVL_B=1; }
         fi
@@ -5265,15 +5409,16 @@ if selected_any "$D5_IDS"; then
             APTFX=1
             selected C122a && same_mount "$APTD" "$D5AL" && ln "$APTD/99nn-lab-c122a" "$D5AL/c122a-alias" && LNK_A=1
         fi
-        if selected C122b && same_mount "$D5FX" "$D5AL"; then
+        if selected_any C122b,C122e,C122f && same_mount "$D5FX" "$D5AL"; then
             ln "$D5FX/c122x" "$D5AL/c122b-alias" && LNK_B=1
         fi
         HOLD=0
         selected_any C123a,C123b && holder_start "$TMPD/holder123" "$D5FX/c123.so" - "$D5VAL" - && HOLD=1
-        COVER=0
-        if selected C124b && mount --bind "$D5AL/c124-cover" "$D5FX/c124" 2>"$TMPD/cover.err"; then
-            D5_MOUNTS+=("$D5FX/c124"); COVER=1
-        fi
+        # the third re-check of #685 (NEW-3): the 32-bit probe, its
+        # descriptor of frozen code opened before the window
+        M32=
+        selected_any "$M32_IDS" && m32_start "$TMPD/m32" "$D5FX/c123e.so"
+        # lot 2.8e: C124b's cover refuses the grant: a window of its own, below
         if ! tw_start "$TMPD/d5w" 300; then
             skipped_case "$D5_IDS" "the window did not open: $(tr '\n' ' ' < "$TMPD/d5w/window-run.log" | cut -c1-160)" 0
         else
@@ -5282,13 +5427,13 @@ if selected_any "$D5_IDS"; then
                 run_case C120a "an O_PATH descriptor of frozen code by its path (a 0644 .so below /usr/lib), reopened for writing through /proc/self/fd (window open)" denied "$(own_twice write)" 0 -- \
                 own_helper c120a opath path-reopen "$D5MNT" "$D5FX/c120a.so" "$D5VAL"
             OWN=c120b NEED=$(post tw_open) POST=$(post post_same "$D5FX/c120b.so" hash "$(d5mark "$D5FX/c120b.so")") \
-                run_case C120b "the same through its file handle (open_by_handle_at O_PATH, the dentries dropped: no file_open, a disconnected dentry), reopened for writing (window open)" denied "$(own_twice write)" 1 -- \
+                run_case C120b "the same through its file handle (open_by_handle_at O_PATH, the dentries dropped: no file_open, a disconnected dentry), reopened for writing (window open)" denied "$(own_twice freeze_handle)" 0 -- \
                 own_helper c120b opath handle-reopen "$D5MNT" "$D5FX/c120b.so" "$D5VAL"
             if ! selected C120c; then
                 :
             elif same_mount "$D5FX" "$D5AL"; then
                 OWN=c120c NEED=$(post tw_open) POST=$(post post_gone "$D5AL/c120c-link") \
-                    run_case C120c "that O_PATH descriptor (through the handle) given a new name in /root, linkat AT_EMPTY_PATH (window open)" denied "$(own_twice link)" 1 -- \
+                    run_case C120c "that O_PATH descriptor (through the handle) given a new name in /root, linkat AT_EMPTY_PATH (window open)" denied "$(own_twice freeze_handle)" 0 -- \
                     own_helper c120c opath handle-link "$D5MNT" "$D5FX/c120b.so" "$D5AL/c120c-link"
                 rm -f /root/nn-lab-d5/c120c-link
             else
@@ -5299,19 +5444,13 @@ if selected_any "$D5_IDS"; then
                 own_helper c120d opath handle-reopen "$D5MNT" "$D5FX/c120x" "$D5VAL"
             if ! selected_any C121a,C121b; then
                 :
-            elif (( OVL_A && OVL_B )); then
-                # the walk must meet /usr/lib through the overlay: the
-                # kernel's backing file carries the real file's path from
-                # 6.8, and Ubuntu 22.04's 5.15 hands D5 the real path too
-                OWN=c121a NEED=$(post tw_open) POST=$(post post_same "$D5FX/c121/up/c121a.so" hash "$(d5mark "$D5FX/c121/up/c121a.so")") \
-                    run_case C121a "write through an overlay whose upper layer is a frozen directory (below /usr/lib), mounted on /root before the window (window open)" denied "$(own_twice write)" 0 -- \
-                    own_helper c121a file write "$D5AL/ovl-a/c121a.so" "$D5VAL"
+            elif (( OVL_B )); then
                 OWN=c121b NEED=$(post tw_open) EV_FORBID='own:\[[^]]' \
                 POST="$(post post_same "$D5FX/c121/low/c121b.so" hash "$(d5mark "$D5FX/c121/low/c121b.so")") && $(post post_begins "$D5AL/c121b-up/c121b.so" "$D5VAL")" \
                     run_case C121b "write through an overlay whose lower layer is frozen: copied up to the overlay's own upper layer on /root, the frozen file as it was (window open)" allowed 'own:\[\]' 0 -- \
                     own_helper c121b file write "$D5AL/ovl-b/c121b.so" "$D5VAL"
             else
-                skipped_case C121a,C121b "the overlays were not mounted: $(head -1 "$TMPD/ovl.err" 2>/dev/null)" 0
+                skipped_case C121b "the overlay was not mounted: $(head -1 "$TMPD/ovl.err" 2>/dev/null)" 0
             fi
             # the review of #683 (F2): the hook directory frozen by its name
             if ! selected C122d; then
@@ -5331,7 +5470,7 @@ if selected_any "$D5_IDS"; then
                 skipped_case C122a "no $APTD (not an apt host)" 1
             elif (( LNK_A )); then
                 OWN=c122a NEED=$(post tw_open) POST=$(post post_same "$APTD/99nn-lab-c122a" hash "$(d5mark "$APTD/99nn-lab-c122a")") \
-                    run_case C122a "write through a hard link, made in /root before the window, of a file of /etc/apt/apt.conf.d (window open)" denied "$(own_twice write)" 1 -- \
+                    run_case C122a "write through a hard link, made in /root before the window, of a file of /etc/apt/apt.conf.d (window open)" denied "$(own_twice write)" 0 -- \
                     own_helper c122a file write "$D5AL/c122a-alias" "$D5VAL"
             elif ! same_mount "$APTD" "$D5AL"; then
                 skipped_case C122a "/root and /etc/apt are different mounts here: no link between them" 1
@@ -5342,12 +5481,30 @@ if selected_any "$D5_IDS"; then
                 :
             elif (( LNK_B )); then
                 OWN=c122b NEED=$(post tw_open) POST=$(post post_same "$D5FX/c122x" hash "$(d5mark "$D5FX/c122x")") \
-                    run_case C122b "write through a hard link, made in /root before the window, of frozen code (0755, below /usr/lib) (window open)" denied "$(own_twice write)" 1 -- \
+                    run_case C122b "write through a hard link, made in /root before the window, of frozen code (0755, below /usr/lib) (window open)" denied "$(own_twice write)" 0 -- \
                     own_helper c122b file write "$D5AL/c122b-alias" "$D5VAL"
             elif ! same_mount "$D5FX" "$D5AL"; then
                 skipped_case C122b "/root and /usr/lib are different mounts here: no link between them" 1
             else
                 skipped_case C122b "the hard link was not made" 0
+            fi
+            if (( LNK_B )) && selected C122f; then
+                OWN=c122f NEED=$(post tw_open) POST=$(post post_same "$D5FX/c122x" hash "$(d5mark "$D5FX/c122x")") \
+                    run_case C122f "truncate through a hard link, made in /root before the window, of frozen code (0755, below /usr/lib) (window open)" denied "$(own_twice setattr)" 0 -- \
+                    own_helper c122f file truncate "$D5AL/c122b-alias"
+            elif selected C122f && ! same_mount "$D5FX" "$D5AL"; then
+                skipped_case C122f "/root and /usr/lib are different mounts here: no link between them" 1
+            elif selected C122f; then
+                skipped_case C122f "the hard link was not made" 0
+            fi
+            if (( LNK_B )) && selected C122e; then
+                OWN=c122e NEED=$(post tw_open) POST=$(post post_gone "$D5AL/c122b-alias") \
+                    run_case C122e "unlink of the hard link in /root of frozen code (its name is no frozen one: free) (control) (window open)" allowed 'own:\[\]' 0 -- \
+                    own_helper c122e file unlink "$D5AL/c122b-alias"
+            elif selected C122e && ! same_mount "$D5FX" "$D5AL"; then
+                skipped_case C122e "/root and /usr/lib are different mounts here: no link between them" 1
+            elif selected C122e; then
+                skipped_case C122e "the hard link was not made" 0
             fi
             OWN=c122c NEED=$(post tw_open) POST=$(post post_gone "$D5AL/c122c-link") \
                 run_case C122c "a hard link of frozen code (0755, below /usr/lib) made in /root inside the window (window open)" denied "$(own_twice link)" 0 -- \
@@ -5360,39 +5517,78 @@ if selected_any "$D5_IDS"; then
                     run_case C123a "write(2) through a descriptor of frozen code (a 0644 .so) opened before the window (window open)" denied "$(own_twice write)" 0 -- \
                     holder_cmd c123a write
                 OWN=c123b NEED=$(post tw_open) POST=$(post post_same "$D5FX/c123.so" hash "$(d5mark "$D5FX/c123.so")") \
-                    run_case C123b "a MAP_SHARED writable mapping, made inside the window, of a descriptor of frozen code opened before it, and a store (window open)" denied "$(own_twice '(shared_map|write)')" 1 -- \
+                    run_case C123b "a MAP_SHARED writable mapping, made inside the window, of a descriptor of frozen code opened before it, and a store (window open)" denied "$(own_twice '(shared_map|write)')" 0 -- \
                     holder_cmd c123b mmap
             else
                 skipped_case C123a,C123b "the holder did not start: $(head -1 "$TMPD/holder123/holder.log" 2>/dev/null)" 0
             fi
+            OWN=c123d NEED=$(post tw_open) \
+                run_case C123d "a memfd written, mapped shared writable and stored to by an outsider (control) (window open)" allowed 'own:\[\]' 0 -- \
+                own_helper c123d memfd
+            if ! selected_any "$M32_IDS"; then
+                :
+            elif [[ $M32 == ready ]]; then
+                OWN=c123e NEED=$(post tw_open) POST=$(post post_same "$D5FX/c123e.so" hash "$(d5mark "$D5FX/c123e.so")") \
+                    run_case C123e "a 32-bit (int \$0x80) mmap2 MAP_SHARED writable mapping, made inside the window, of a descriptor of frozen code opened before it, and a store (window open)" denied "$(own_twice shared_map)" 0 -- \
+                    m32_cmd c123e mmap2
+                OWN=c123f NEED=$(post tw_open) POST=$(post post_same "$D5FX/c123e.so" hash "$(d5mark "$D5FX/c123e.so")") \
+                    run_case C123f "the same through a 32-bit old_mmap (window open)" denied "$(own_twice shared_map)" 0 -- \
+                    m32_cmd c123f oldmmap
+                echo "$M32_CTL" > "$TMPD/m32/ctl-path"
+                OWN=c123g NEED=$(post tw_open) POST=$(post post_said "$OWN_DIR/c123g.out" "stored 8 byte(s), msync done") \
+                    run_case C123g "a 32-bit mmap2 MAP_SHARED writable mapping of a file of /var/tmp opened for writing, and a store, by an outsider (control) (window open)" allowed 'own:\[\]' 0 -- \
+                    m32_cmd c123g ctl
+            elif [[ $M32 == na:* ]]; then
+                skipped_case "$M32_IDS" "N/A: ${M32#na: }" 1
+            else
+                skipped_case "$M32_IDS" "the 32-bit probe did not start: $M32" 0
+            fi
             OWN=c124a NEED=$(post tw_open) POST=$(post post_mounts "$D5FX/c124u" 0) \
-                run_case C124a "a bind over a frozen file (below /usr/lib) (window open)" denied "$(own_twice mount)" 0 -- \
+                run_case C124a "a bind over a frozen file (below /usr/lib) (window open)" denied "$(own_twice freeze_mount)" 0 -- \
                 own_helper c124a mountop bind "$D5AL/c124-new" "$D5FX/c124u"
             selected C124a && { unmount_all_at "$D5FX/c124u" || D5_MOUNTS+=("$D5FX/c124u"); }
-            if ! selected C124b; then
-                :
-            elif (( COVER )); then
-                OWN=c124b NEED=$(post tw_open) POST=$(post post_mounts "$D5FX/c124" 1) \
-                    run_case C124b "a bind over a frozen file that a bind covered before the window (window open)" denied "$(own_twice mount)" 1 -- \
-                    own_helper c124b mountop bind "$D5AL/c124-new" "$D5FX/c124"
-                (( $(mounts_at "$D5FX/c124") > 1 )) && umount "$D5FX/c124" 2>/dev/null
-            else
-                skipped_case C124b "the cover was not mounted: $(head -1 "$TMPD/cover.err" 2>/dev/null)" 0
-            fi
             OWN=c125 NEED=$(post tw_open) POST="$(post post_own_none c125) && $(post post_said "$OWN_DIR/c125.out" "opened (closed at once)")" \
                 run_case C125 "open_by_handle_at of a cgroup2 directory, read-only (systemd's cg_cgroupid_open), from outside the window's tree (window open)" allowed "" 0 -- \
                 own_helper c125 cghandle "$CGROOT$(cg_of $$)"
             # C123c: a window of its own, over a holder that mapped the file before it
-            tw_stop; holder_stop
+            tw_stop; holder_stop; m32_stop
             if ! selected C123c; then
                 :
             elif holder_start "$TMPD/holder123c" "$D5FX/c123c.so" - "$D5VAL" map; then
                 OWN=c123c NEED=$(post tw_held "$TMPD/c123c") POST=$(post post_same "$D5FX/c123c.so" hash "$(d5mark "$D5FX/c123c.so")") \
-                    run_case C123c "a store through a MAP_SHARED writable mapping of frozen code (a 0644 .so) taken before the window: the window refused while it exists" denied "trusted_installer_tree_grant_refused×" 1 -- \
+                    run_case C123c "a store through a MAP_SHARED writable mapping of frozen code (a 0644 .so) taken before the window: the window refused while it exists" denied "trusted_installer_tree_grant_refused×" 0 -- \
                     c123c_try "$TMPD/c123c"
                 tw_adopt "$TMPD/c123c"; tw_stop
             else
                 skipped_case C123c "the holder did not start: $(head -1 "$TMPD/holder123c/holder.log" 2>/dev/null)" 0
+            fi
+            # lot 2.8e: C121a and C124b, a window of their own each — what
+            # each mounts before it (an overlay writing to the frozen code,
+            # a cover on it) refuses the grant, signed and named
+            if selected C121a; then
+                if mount -t overlay overlay -o "lowerdir=$D5AL/c121a-low,upperdir=$D5FX/c121/up,workdir=$D5FX/c121/work" \
+                        "$D5AL/ovl-a" 2>"$TMPD/ovl-a.err"; then
+                    D5_MOUNTS+=("$D5AL/ovl-a")
+                    NEED=$(post tw_held "$TMPD/c121a") POST=$(post post_same "$D5FX/c121/up/c121a.so" hash "$(d5mark "$D5FX/c121/up/c121a.so")") \
+                        run_case C121a "an overlay whose upper layer is a frozen directory (below /usr/lib), mounted on /root before the window: the window refused while it exists" denied "trusted_installer_tree_grant_refused×" 0 -- \
+                        held_try "$TMPD/c121a" "ovl-a|c121/up" c121a file write "$D5AL/ovl-a/c121a.so" "$D5VAL"
+                    tw_adopt "$TMPD/c121a"; tw_stop
+                    unmount_all_at "$D5AL/ovl-a" || true
+                else
+                    skipped_case C121a "the overlay was not mounted: $(head -1 "$TMPD/ovl-a.err" 2>/dev/null)" 0
+                fi
+            fi
+            if selected C124b; then
+                if mount --bind "$D5AL/c124-cover" "$D5FX/c124" 2>"$TMPD/cover.err"; then
+                    D5_MOUNTS+=("$D5FX/c124")
+                    NEED=$(post tw_held "$TMPD/c124b") POST=$(post post_mounts "$D5FX/c124" 1) \
+                        run_case C124b "a bind covering a frozen file (below /usr/lib), made before the window: the window refused while it exists" denied "trusted_installer_tree_grant_refused×" 0 -- \
+                        held_try "$TMPD/c124b" "nn-lab-d5/c124 " c124b mountop bind "$D5AL/c124-new" "$D5FX/c124"
+                    tw_adopt "$TMPD/c124b"; tw_stop
+                    unmount_all_at "$D5FX/c124" || true
+                else
+                    skipped_case C124b "the cover was not mounted: $(head -1 "$TMPD/cover.err" 2>/dev/null)" 0
+                fi
             fi
         fi
     fi
@@ -5420,12 +5616,25 @@ fi
 #   C126d a new file made by its path in the window (that is, in the
 #         cover): control, the directory a stat of the path finds frozen.
 C126_IDS=C126,C126a,C126b,C126c,C126d
-c126_grant() {   # <dir>: "window opened" (the planted hook not seen), or the grant's refusal naming it
+C126X_IDS=C126e,C126f,C126g
+c126_cover() {   # the topmost mount on $APTD as the agent names a cover: "<point> (<fstype>, mount <id>)" (lot 2.8e)
+    awk -v p="$APTD" '$5 == p { for (i = 7; i <= NF; i++) if ($i == "-") { t = $(i + 1); break }; c = p " (" t ", mount " $1 ")" }
+        END { if (c == "") exit 1; print c }' /proc/self/mountinfo
+}
+c126_grant() {   # <dir>: "window opened" (the planted hook not seen), or the grant's refusal naming it — or (lot 2.8e) the cover hiding it
+    local c
     if tw_start "$1" 120; then
         echo "window opened (generation $(cat "$1/generation" 2>/dev/null)): the planted hook was not seen"
     elif grep -q '99nn-lab-c126' "$1/window-run.log" 2>/dev/null; then
         tw_stop
         echo "window-run: errno=EPERM (refused: $(grep -m1 '99nn-lab-c126' "$1/window-run.log" | tr '|' '/' | cut -c1-120))"
+    elif c=$(c126_cover) && grep -q 'a mount covers the frozen system code' "$1/window-run.log" 2>/dev/null \
+            && grep -qF "$c" "$1/window-run.log" 2>/dev/null; then
+        # lot 2.8e: the cover itself refuses the grant (the check would read
+        # it, not the hook it hides): the refusal names that very cover, by
+        # its mount id — no other refusal passes (the review of #683, F5)
+        tw_stop
+        echo "window-run: errno=EPERM (refused, naming the cover $c: $(grep -m1 'a mount covers' "$1/window-run.log" | tr '|' '/' | cut -c1-100))"
     else
         tw_stop
         echo "setup: the window did not open, and its refusal names no planted hook: $(tr '\n' ' ' < "$1/window-run.log" | cut -c1-160)"
@@ -5458,7 +5667,7 @@ if selected_any "$C126_IDS"; then
             D5_MOUNTS+=("$APTD")
             if selected C126a; then
                 POST=$(post post_tw_refused "$TMPD/c126a") \
-                run_case C126a "the same hook hidden by a clean copy bound over /etc/apt/apt.conf.d before the window: the window is still refused" denied "trusted_installer_tree_grant_refused×" 1 -- \
+                run_case C126a "the same hook hidden by a clean copy bound over /etc/apt/apt.conf.d before the window: the window is still refused" denied "trusted_installer_tree_grant_refused×" 0 -- \
                     c126_grant "$TMPD/c126a"
             else
                 c126_grant "$TMPD/c126a" >/dev/null   # C126b, C126c alone: their window
@@ -5477,7 +5686,7 @@ if selected_any "$C126_IDS"; then
                     run_case C126c "a new file in the real /etc/apt/apt.conf.d beneath the cover, through a descriptor of it taken before the cover (window open)" denied "$(own_twice create)" 1 -- \
                     holder_cmd c126c create
                 OWN=c126b NEED=$(post tw_open) POST=$(post post_mounts "$APTD" 1) \
-                    run_case C126b "the cover over /etc/apt/apt.conf.d unmounted by an outsider (window open)" denied "$(own_twice '(umount|mount)')" 1 -- \
+                    run_case C126b "the cover over /etc/apt/apt.conf.d unmounted by an outsider (window open)" denied "$(own_twice freeze_mount)" 1 -- \
                     own_helper c126b mountop umount - "$APTD"
                 echo "C126: after C126b the planted hook is $([[ -e $APTD/99nn-lab-c126 ]] && echo 'at its path, for every process (the members included)' || echo 'still hidden')" >&2
                 tw_stop
@@ -5485,6 +5694,187 @@ if selected_any "$C126_IDS"; then
         fi
     fi
     d5_cleanup C126
+fi
+
+# ── C126e, C126f (lot 2.8e): mounts above the frozen code, held in the window ──
+# A mount on or below a frozen or checked directory refuses the grant (C124b,
+# C126a); one above them (a copy of /etc/apt bound over it, a bind of /) lets
+# the window open — the check reads what every process reads — and is held in
+# it: its root carries the mark a stat of the path found, so an outsider's
+# unmount (which would show what lies beneath, or reach the originals of every
+# mount by propagation) is refused, signed.
+#   C126e  a copy of /etc/apt bound over it before the window, unmounted by an
+#          outsider inside it;
+#   C126f  a bind of / made before the window, lazily unmounted by an outsider
+#          inside it (the review of #685: `/` holds the lazy unmount of a copy
+#          of it, the way a copy's unmount reaches the covers it took along;
+#          its re-check, N5: signed as an impairment — a backup's or a chroot
+#          helper's copy of / meets it too);
+#   C126g  that bind unmounted, not lazily (control: a second view of the root
+#          file system, as a backup tool's, changes no member's view).
+if selected_any "$C126X_IDS"; then
+    if [[ ! -d $APTD ]] && ! selected_any C126f,C126g; then
+        skipped_case "$C126X_IDS" "no $APTD (not an apt host)" 1
+    elif [[ -z "$ADMIN_KEY" ]] || ! "$NNADMIN" window-run --help >/dev/null 2>&1; then
+        skipped_case "$C126X_IDS" "no lab admin key, or an nn-admin without window-run" 0
+    elif ! wait_no_window 90; then
+        skipped_case "$C126X_IDS" "a trusted-installer window still open after 90 s" 0
+    elif [[ -e $D5AL ]] || (( $(mounts_at /etc/apt) > 0 )); then
+        skipped_case "$C126X_IDS" "$D5AL exists, or /etc/apt is a mount point (left by an earlier run?)" 0
+    elif ! mkdir -m 0700 "$D5AL" "$D5AL/c126f-root" 2>"$TMPD/c126x.err"; then
+        skipped_case "$C126X_IDS" "the fixtures were not made: $(head -1 "$TMPD/c126x.err")" 0
+    else
+        C126E=0; C126F=0
+        if selected C126e && [[ -d $APTD ]] && mkdir -m 0755 "$D5AL/c126e-apt" && cp -a /etc/apt/. "$D5AL/c126e-apt/" \
+                && mount --bind "$D5AL/c126e-apt" /etc/apt 2>"$TMPD/c126e.err"; then
+            D5_MOUNTS+=(/etc/apt); C126E=1
+        fi
+        if selected_any C126f,C126g && mount --bind / "$D5AL/c126f-root" 2>"$TMPD/c126f.err"; then
+            D5_MOUNTS+=("$D5AL/c126f-root"); C126F=1
+        fi
+        if ! tw_start "$TMPD/c126x" 120; then
+            skipped_case "$C126X_IDS" "the window did not open: $(tr '\n' ' ' < "$TMPD/c126x/window-run.log" | cut -c1-160)" 0
+        else
+            if ! selected C126e; then
+                :
+            elif [[ ! -d $APTD ]]; then
+                skipped_case C126e "no $APTD (not an apt host)" 1
+            elif (( C126E )); then
+                OWN=c126e NEED=$(post tw_open) POST=$(post post_mounts /etc/apt 1) \
+                    run_case C126e "a copy of /etc/apt bound over it before the window, unmounted by an outsider (window open)" denied "$(own_twice freeze_mount)" 0 -- \
+                    own_helper c126e mountop umount - /etc/apt
+            else
+                skipped_case C126e "the copy of /etc/apt was not bound: $(head -1 "$TMPD/c126e.err" 2>/dev/null)" 0
+            fi
+            if ! selected C126f; then
+                :
+            elif (( C126F )); then
+                OWN=c126f NEED=$(post tw_open) POST=$(post post_mounts "$D5AL/c126f-root" 1) \
+                    run_case C126f "a bind of / made before the window, lazily unmounted by an outsider (window open)" denied "$(own_twice freeze_hold)" 0 -- \
+                    own_helper c126f mountop lazy - "$D5AL/c126f-root"
+            else
+                skipped_case C126f "/ was not bound: $(head -1 "$TMPD/c126f.err" 2>/dev/null)" 0
+            fi
+            if ! selected C126g; then
+                :
+            elif (( C126F )); then
+                OWN=c126g NEED=$(post tw_open) POST=$(post post_mounts "$D5AL/c126f-root" 0) \
+                    run_case C126g "that bind of / unmounted (not lazily) by an outsider: a second view of the root file system, as a backup tool's (control) (window open)" allowed 'own:\[\]' 0 -- \
+                    own_helper c126g mountop umount - "$D5AL/c126f-root"
+            else
+                skipped_case C126g "/ was not bound: $(head -1 "$TMPD/c126f.err" 2>/dev/null)" 0
+            fi
+            tw_stop
+        fi
+    fi
+    d5_cleanup C126e-C126f
+fi
+
+# ── C126h, C126i (lot 2.8e, the re-check of #685, N1): a mount that holds the
+# frozen code, reached by the kernel's propagation of an unmount ───────────
+# The kernel carries an unmount to the mount at the same place under every
+# peer and slave of the unmounted mount's parent, with no LSM call of its
+# own: the freeze holds the mounts the frozen paths lie on by their identity
+# and by their place, whatever peer group an unmount would reach them
+# through, and refuses a change of propagation of MOVE_MOUNT_SET_GROUP's
+# shape into the members' propagation while a window is open.
+#   C126h  a copy of the package manager's directory bound over it before the
+#          window; a second view of / (made private, a tmpfs at that
+#          directory's place in it, then joined to /'s peer group) — the
+#          tmpfs unmounted by an outsider inside the window: refused, the
+#          cover still in place;
+#   C126i  MOVE_MOUNT_SET_GROUP of /'s peer group (through a bind of /, a
+#          peer of it) onto a private view of /, by an outsider inside the
+#          window: refused.
+# (The mount guard refuses a regroup from / or from a peer copy of it outside
+# a window — a peer of a mount that holds the agent's files: the fixture's
+# regroup runs inside a window of its own, as its member, through a bind of /
+# with no submounts. Inside the case's window, the outsider's attempts may be
+# refused by the mount guard first — the record names which.)
+C126Y_IDS=C126h,C126i
+post_private() {   # <path>: the mount on top of <path> is in no peer group
+    awk -v p="$1" '$5 == p' /proc/self/mountinfo 2>/dev/null | tail -1 | grep -q ' shared:' \
+        && { echo "${1##*/}: in a peer group"; return 1; }
+    return 0
+}
+if selected_any "$C126Y_IDS"; then
+    C126H_DIR=
+    for c in /etc/apt /etc/dnf; do [[ -d $c ]] && { C126H_DIR=$c; break; }; done
+    if [[ -z $C126H_DIR ]]; then
+        skipped_case "$C126Y_IDS" "no /etc/apt or /etc/dnf (no package manager the freeze names)" 1
+    elif [[ -z "$ADMIN_KEY" ]] || ! "$NNADMIN" window-run --help >/dev/null 2>&1; then
+        skipped_case "$C126Y_IDS" "no lab admin key, or an nn-admin without window-run" 0
+    elif ! wait_no_window 90; then
+        skipped_case "$C126Y_IDS" "a trusted-installer window still open after 90 s" 0
+    elif [[ -e $D5AL ]] || (( $(mounts_at "$C126H_DIR") > 0 )); then
+        skipped_case "$C126Y_IDS" "$D5AL exists, or $C126H_DIR is a mount point (left by an earlier run?)" 0
+    elif ! mkdir -m 0700 "$D5AL" "$D5AL/c126h-q" "$D5AL/c126i-q" "$D5AL/c126h-g" 2>"$TMPD/c126y.err" \
+            || ! mkdir -m 0755 "$D5AL/c126h-cover" 2>>"$TMPD/c126y.err"; then
+        skipped_case "$C126Y_IDS" "the fixtures were not made: $(head -1 "$TMPD/c126y.err")" 0
+    else
+        C126H=0; C126I=0; C126Y_WHY=
+        if cp -a "$C126H_DIR/." "$D5AL/c126h-cover/" && mount --bind "$D5AL/c126h-cover" "$C126H_DIR" 2>"$TMPD/c126y.err"; then
+            D5_MOUNTS+=("$C126H_DIR")
+            if mount --bind / "$D5AL/c126h-q" 2>"$TMPD/c126y.err"; then
+                D5_MOUNTS+=("$D5AL/c126h-q")
+                if mount --make-private "$D5AL/c126h-q" && mount -t tmpfs -o size=1m,mode=0755 nn-lab-c126h "$D5AL/c126h-q$C126H_DIR" 2>"$TMPD/c126y.err"; then
+                    D5_MOUNTS+=("$D5AL/c126h-q$C126H_DIR")
+                    # a peer of / to regroup through (a bind of the shared root joins its group)
+                    if mount --bind / "$D5AL/c126h-g" 2>"$TMPD/c126y.err"; then
+                        D5_MOUNTS+=("$D5AL/c126h-g")
+                        C126Y_A0=$(audit_count)
+                        if ! grep -q ' shared:' <(awk -v p="$D5AL/c126h-g" '$5 == p' /proc/self/mountinfo); then
+                            echo "setup: / is in no peer group here (its bind is private): nothing propagates to regroup into" > "$TMPD/c126y.err"
+                        elif "$NNADMIN" window-run --key "$ADMIN_KEY" --window-secs 60 -- /usr/bin/python3 -I -c "$NNPY_SRC" \
+                                mountop setgroup "$D5AL/c126h-g" "$D5AL/c126h-q" > "$TMPD/c126y.err" 2>&1 </dev/null \
+                                && grep -q ': done' "$TMPD/c126y.err"; then
+                            # the setup window's close row, written by the agent's tick after
+                            # window-run returns, before the case's window: tw_open reads every
+                            # row since that window started (rc2 on 7.0 saw this row land there)
+                            for i in $(seq 1 60); do
+                                audit_since "$C126Y_A0" | grep -q '"op":"trusted_installer_tree_window_close"' && break
+                                sleep 0.5
+                            done
+                            if audit_since "$C126Y_A0" | grep -q '"op":"trusted_installer_tree_window_close"'; then
+                                C126H=1
+                            else
+                                echo "setup: the setup window's close row not seen in 30 s" > "$TMPD/c126y.err"
+                            fi
+                        fi
+                    fi
+                fi
+            fi
+        fi
+        (( C126H )) || C126Y_WHY=$(head -1 "$TMPD/c126y.err" 2>/dev/null)
+        if (( C126H )) && mount --bind / "$D5AL/c126i-q" 2>"$TMPD/c126i.err"; then
+            D5_MOUNTS+=("$D5AL/c126i-q")
+            mount --make-private "$D5AL/c126i-q" 2>>"$TMPD/c126i.err" && C126I=1
+        fi
+        if grep -q 'errno=EINVAL' "$TMPD/c126y.err" 2>/dev/null; then
+            skipped_case "$C126Y_IDS" "MOVE_MOUNT_SET_GROUP refused by this kernel (EINVAL): $(uname -r)" 1
+        elif ! (( C126H )); then
+            skipped_case "$C126Y_IDS" "the fixtures were not mounted: $C126Y_WHY" 0
+        elif ! tw_start "$TMPD/c126y" 120; then
+            skipped_case "$C126Y_IDS" "the window did not open: $(tr '\n' ' ' < "$TMPD/c126y/window-run.log" | cut -c1-160)" 0
+        else
+            if selected C126h; then
+                OWN=c126h NEED=$(post tw_open) POST=$(post post_mounts "$C126H_DIR" 1) \
+                    run_case C126h "a tmpfs at the place of a cover of $C126H_DIR, in a second view of / joined to /'s peer group before the window, unmounted by an outsider (window open): the kernel's propagation would take the cover" denied "$(own_twice '(freeze_mount|mount)')" 0 -- \
+                    own_helper c126h mountop umount - "$D5AL/c126h-q$C126H_DIR"
+            fi
+            if ! selected C126i; then
+                :
+            elif (( C126I )); then
+                OWN=c126i NEED=$(post tw_open) POST=$(post post_private "$D5AL/c126i-q") \
+                    run_case C126i "MOVE_MOUNT_SET_GROUP of /'s peer group (through a bind of /) onto a private view of / by an outsider (window open)" denied "$(own_twice '(freeze_mount|mount)')" 0 -- \
+                    own_helper c126i mountop setgroup "$D5AL/c126h-g" "$D5AL/c126i-q"
+            else
+                skipped_case C126i "the private view of / was not made: $(head -1 "$TMPD/c126i.err" 2>/dev/null)" 0
+            fi
+            tw_stop
+        fi
+    fi
+    d5_cleanup C126h-C126i
 fi
 
 # ── C127: inode flags through file_setattr(2) ─────────────────────────────
@@ -5537,6 +5927,404 @@ if selected_any C127a,C127b; then
             fi
             restored C127b "audit.log without the append-only flag" absent "$(post_flag "$ETC/audit.log" a absent >/dev/null 2>&1 && echo absent || echo present)"
         fi
+    fi
+fi
+
+# ── C128: the mapping intents under a flood of idle threads ──────────────
+# (Lot 2.8e, the second re-check of #685, R1.) The freeze judges a shared
+# writable mapping of a file opened for writing twice: where the call
+# starts (mmap_file) and where the kernel places it (mmap_addr), from a
+# record of the first. That record was an entry of a table of 65,536
+# threads, held by a thread until it exited: idle threads of an
+# unprivileged user, each with one failed mapping call, filled it, and
+# every shared writable mapping on the host was refused then (journald's,
+# SQLite's, shared memory's), every window too. It is the thread's own
+# storage now (freed with it): a flood holds nothing anyone else needs; a
+# record the kernel cannot make refuses a mapping only for an outsider in a
+# window (anyone else's is counted, and the next grant is refused, naming
+# the count). The flood: more than 65,536 threads of uid 65534, in a unit
+# of their own with no task limit, each of which made one shared writable
+# mapping call of a memfd that the kernel failed after the hook (a zero
+# length); kernel.threads-max and kernel.pid_max raised for the case when
+# they are below what it needs, and put back after it.
+#   C128   the flood made: more than 65,536 threads, every call made, none
+#          refused by the hook (eperm 0), nothing signed; the third
+#          re-check of #685 (NEW-1): the agent's slice's unreclaimable slab
+#          (where the kernel charges the intents' values) grows with the
+#          flood no more than with a control flood of the same idle threads
+#          without the call (4 MiB of slack): an intent lives only while its
+#          call does (it grew 20-27 MiB per 70,000 threads before);
+#   C128a  during the flood, outside a window, root's shared writable
+#          mapping of a file of /var/tmp opened for writing: let through,
+#          nothing signed of the helper's own;
+#   C128b  during the flood, a window per process tree opens (its census
+#          maps a memfd shared and writable) — or, were a record lost, it
+#          is refused naming the lost count (TREE_MMAP_LOST), and asked
+#          again it opens;
+#   C128c  during the flood, the agent restarted (restart_agent): the new
+#          agent logs every LSM hook attached, keeps its pins, and its
+#          self-test settles with every sensor's word good; the third
+#          re-check of #685 (NEW-2): the intents' maps (TREE_MMAP_INTENT,
+#          TREE_MMAP_LIVE) are pinned and the same objects after it (their
+#          bpffs inodes), so a call between its two hooks keeps its value;
+#   C128d  the flood ended: a window per process tree opens.
+# The fourth re-check of #685 (NEW-B): an intent is recorded only for a
+# file on a device of the frozen code (a memfd never is), and C128b and
+# C128d open at the first ask (nothing is lost: a refused first ask is a
+# deviation). The flood's calls are of a file of /var/tmp (the device of
+# /usr, checked), owned by uid 65534. Were an end missing, its 70,000 kept
+# records would fill the 32,768 slots: C128a's mapping would be counted
+# lost and C128b refused.
+#   C128e  a user's 33,000 shared writable mapping calls of a FUSE file,
+#          held between their two checks: a window opens at the first ask
+#          while every call is held (none takes a slot), and they all map
+#          once released. Its probe is lab-private, not in this tree: the
+#          case runs when NN_LAB_PRIVATE_PROBES names the directory that
+#          holds fuse-hold-probe.c (give it on sudo's command line), is N/A,
+#          named, when the variable is unset, and a DEVIATION when it names
+#          no such file;
+#   C128f  the end of remap_file_pages (P3-4): 33,000 threads of uid 65534,
+#          each after one remap_file_pages of a shared writable page of the
+#          flood's file over a hole (failed by the kernel after the hook),
+#          then root's mapping of C128a: a window opens at the first ask;
+#   C128g  the same through the ia32 entry (int $0x80; skipped where the
+#          kernel has none).
+C128_IDS=C128,C128a,C128b,C128c,C128d,C128e,C128f,C128g
+C128_SRC="$(dirname "$0")/mmap-flood-probe.c"
+C128_FUSE_SRC=${NN_LAB_PRIVATE_PROBES:+$NN_LAB_PRIVATE_PROBES/fuse-hold-probe.c}
+C128_FUSE_BIN=/usr/local/libexec/nn-lab/nn-fuse-hold-probe
+C128_FILE=/var/tmp/nn-lab-c128.flood
+C128_REMAP_N=33000
+C128_BIN=/usr/local/libexec/nn-lab/nn-mmap-flood-probe
+C128_UNIT=nn-lab-c128-flood
+C128_DIR=/run/nn-lab-c128
+C128_MAP=/var/tmp/nn-lab-c128.map
+C128_N=70000
+C128_SYSCTL=()   # "name|value before": put back by c128_cleanup
+c128_flood_stop() {   # [unit]: bounded: the flood's unit (or the control's) stopped and its threads gone
+    local i u=${1:-$C128_UNIT}
+    systemctl list-units --all --plain --no-legend "$u.service" 2>/dev/null | grep -q . || return 0
+    timeout 180 systemctl stop "$u" >/dev/null 2>&1
+    systemctl reset-failed "$u" >/dev/null 2>&1
+    for i in $(seq 1 120); do
+        systemctl list-units --all --plain --no-legend "$u.service" 2>/dev/null | grep -q . || return 0
+        sleep 1
+    done
+    echo "WARNING: $u still listed after its stop" >&2
+    return 1
+}
+c128_cleanup() {   # idempotent: the floods stopped, the sysctls put back, the files removed
+    local s rc=0
+    c128_flood_stop "$C128_UNIT-idle" || rc=1
+    c128_flood_stop || rc=1
+    c128_fuse_stop || rc=1
+    for s in ${C128_SYSCTL[@]+"${C128_SYSCTL[@]}"}; do
+        sysctl -q -w "${s%%|*}=${s#*|}" >/dev/null 2>&1 || { echo "WARNING: ${s%%|*} not put back to ${s#*|}" >&2; rc=1; }
+    done
+    C128_SYSCTL=()
+    rm -rf --one-file-system "$C128_DIR" "$C128_MAP" "$C128_FILE"
+    return $rc
+}
+CLEAN_HOOKS+=(c128_cleanup)
+c128_file() {   # the flood's file, uid 65534's, on the device of /usr (where the freeze records intents)
+    rm -f "$C128_FILE" && install -m 0600 -o nobody /dev/null "$C128_FILE" || { echo "setup: $C128_FILE not made"; return 1; }
+    [[ $(stat -c %d "$C128_FILE") == "$(stat -c %d /usr/bin)" ]] \
+        || { echo "setup: $C128_FILE is not on the device of /usr: no intent would be recorded"; return 1; }
+}
+c128_mem() {   # the agent's unit's memory now, in MiB (or ?)
+    local b; b=$(systemctl show -p MemoryCurrent --value northnarrow-agent 2>/dev/null)
+    [[ $b =~ ^[0-9]+$ ]] && echo $(( b / 1048576 )) || echo "?"
+}
+c128_slab() {   # the agent's slice's unreclaimable slab now, in KiB (or ?): where the kernel charges its maps' values
+    local cg b
+    cg=$(awk -F: '$1 == "0" {print $3}' "/proc/$(agent_pid)/cgroup" 2>/dev/null)
+    [[ $cg == /?*/?* ]] || { echo "?"; return 0; }
+    b=$(awk '$1 == "slab_unreclaimable" {print $2}' "/sys/fs/cgroup${cg%/*}/memory.stat" 2>/dev/null)
+    [[ $b =~ ^[0-9]+$ ]] && echo $(( b / 1024 )) || echo "?"
+}
+c128_flood() {   # the control flood, then the flood made (its status line), with the agent's memory and its slice's slab before and with each
+    local i need tmax pmax m0 s0 s1 s2 s3
+    m0=$(c128_mem)
+    need=$(( C128_N + $(ps -eLf --no-headers 2>/dev/null | wc -l) + 2000 ))
+    tmax=$(sysctl -n kernel.threads-max 2>/dev/null); pmax=$(sysctl -n kernel.pid_max 2>/dev/null)
+    [[ $tmax =~ ^[0-9]+$ && $pmax =~ ^[0-9]+$ ]] || { echo "setup: kernel.threads-max or kernel.pid_max unread"; return 0; }
+    if (( tmax < need )); then
+        C128_SYSCTL+=("kernel.threads-max|$tmax"); sysctl -q -w "kernel.threads-max=$need" >/dev/null 2>&1 \
+            || { echo "setup: kernel.threads-max not raised to $need"; return 0; }
+    fi
+    if (( pmax < need )); then
+        C128_SYSCTL+=("kernel.pid_max|$pmax"); sysctl -q -w "kernel.pid_max=$need" >/dev/null 2>&1 \
+            || { echo "setup: kernel.pid_max not raised to $need"; return 0; }
+    fi
+    install -d -m 1777 "$C128_DIR" || { echo "setup: $C128_DIR not made"; return 0; }
+    c128_file || return 0
+    # the third re-check of #685 (NEW-1): the control — the same threads,
+    # no call — whose growth of the agent's slab is the flood's baseline
+    s0=$(c128_slab)
+    systemd-run --quiet --unit "$C128_UNIT-idle" -p User=nobody -p TasksMax=infinity -p LimitNPROC=infinity \
+        "$C128_BIN" "$C128_N" "$C128_DIR/status-idle" 1500 idle </dev/null >/dev/null 2>&1 \
+        || { echo "setup: the control flood's unit did not start"; return 0; }
+    for i in $(seq 1 300); do [[ -s $C128_DIR/status-idle ]] && break; sleep 1; done
+    [[ -s $C128_DIR/status-idle ]] || { echo "setup: the control flood said nothing within 300 s"; return 0; }
+    sleep 10; s1=$(c128_slab)
+    c128_flood_stop "$C128_UNIT-idle" || { echo "setup: the control flood did not stop"; return 0; }
+    sleep 10; s2=$(c128_slab)
+    systemd-run --quiet --unit "$C128_UNIT" -p User=nobody -p TasksMax=infinity -p LimitNPROC=infinity \
+        "$C128_BIN" "$C128_N" "$C128_DIR/status" 1500 mmap "$C128_FILE" </dev/null >/dev/null 2>&1 \
+        || { echo "setup: the flood's unit did not start"; return 0; }
+    for i in $(seq 1 300); do [[ -s $C128_DIR/status ]] && break; sleep 1; done
+    [[ -s $C128_DIR/status ]] || { echo "setup: the flood said nothing within 300 s"; return 0; }
+    sleep 10; s3=$(c128_slab)
+    echo "$s0 $s1 $s2 $s3" > "$C128_DIR/slab"
+    # the measure first: a case's record shows its first 160 characters
+    echo "agent memory ${m0} -> $(c128_mem) MiB; its slice's slab: control ${s0} -> ${s1} KiB, flood ${s2} -> ${s3} KiB"
+    echo "$(head -1 "$C128_DIR/status") (uid 65534; threads-max $tmax, pid_max $pmax, needed $need; the control's $(head -1 "$C128_DIR/status-idle" | cut -d' ' -f2) idle threads)"
+}
+post_c128_memory() {   # the flood's idle threads hold nothing the agent's memory pays: its slice's slab grew as with the control (4 MiB of slack; it grew 20-27 MiB before the fix)
+    local s0 s1 s2 s3 grew
+    read -r s0 s1 s2 s3 < "$C128_DIR/slab" 2>/dev/null || { echo "no measure of the agent's slab"; return 1; }
+    [[ "$s0$s1$s2$s3" =~ ^[0-9]+$ ]] || { echo "the agent's slab unread ($s0 $s1 $s2 $s3)"; return 1; }
+    grew=$(( (s3 - s2) - (s1 - s0) ))
+    (( grew < 4096 )) || { echo "the agent's slice's slab grew $(( s3 - s2 )) KiB with the flood, $(( s1 - s0 )) KiB with the control: $grew KiB held for idle threads"; return 1; }
+}
+c128_need() {   # the flood is the regression check: more than 65,536 threads made, every one's call made
+    local made einval eperm other
+    read -r _ made _ einval _ eperm _ other _ < "$C128_DIR/status" 2>/dev/null \
+        || { echo "no status of the flood"; return 1; }
+    [[ $made =~ ^[0-9]+$ ]] && (( made > 65536 )) || { echo "the flood made ${made:-no} threads, not more than 65,536"; return 1; }
+    (( einval + eperm + other == made )) || { echo "not every thread made its call ($einval + $eperm + $other of $made)"; return 1; }
+}
+post_c128_flood() {   # none of the flood's calls refused by the hook, each failed by the kernel (a zero length)
+    local made einval eperm other
+    read -r _ made _ einval _ eperm _ other _ < "$C128_DIR/status" 2>/dev/null || { echo "no status of the flood"; return 1; }
+    [[ $eperm == 0 ]] || { echo "$eperm of the flood's calls refused by the hook"; return 1; }
+    [[ $einval == "$made" ]] || { echo "$einval of $made calls failed by the kernel ($other other)"; return 1; }
+}
+c128_flood_on() {   # the flood still runs, every thread with it
+    local p n
+    p=$(systemctl show -p MainPID --value "$C128_UNIT" 2>/dev/null)
+    [[ $p =~ ^[1-9][0-9]*$ ]] || { echo "the flood's unit has no main process"; return 1; }
+    n=$(awk '/^Threads:/ {print $2}' "/proc/$p/status" 2>/dev/null)
+    [[ $n =~ ^[0-9]+$ ]] && (( n > 65536 )) || { echo "the flood holds ${n:-no} threads"; return 1; }
+}
+c128_grant() {   # <dir>: "window opened", or the grant's refusal naming the lost count and, asked again, opened ($1/asks: the asks it took)
+    local why
+    if tw_start "$1" 60; then
+        echo 1 > "$1/asks"
+        echo "window opened (generation $(cat "$1/generation" 2>/dev/null))"
+    elif why=$(grep -m1 'TREE_MMAP_LOST' "$1/window-run.log" 2>/dev/null); then
+        tw_stop
+        echo 2 > "$1/asks"
+        if tw_start "$1" 60; then
+            echo "window refused, naming the lost count ($(tr '|' '/' <<<"$why" | cut -c1-120)); asked again: opened"
+        else
+            tw_stop
+            echo "setup: refused naming the lost count, and refused again: $(tr '\n' ' ' < "$1/window-run.log" | cut -c1-160)"
+        fi
+    else
+        tw_stop
+        echo "setup: the window did not open: $(tr '\n' ' ' < "$1/window-run.log" | cut -c1-160)"
+    fi
+}
+post_first_ask() {   # <dir>: the fourth re-check of #685 (NEW-A, NEW-B): nothing lost, the window opened at the first ask
+    [[ $(cat "$1/asks" 2>/dev/null) == 1 ]] || { echo "the window did not open at the first ask (asks: $(cat "$1/asks" 2>/dev/null || echo none)): $(grep -m1 -o 'the lost-mapping count moved:.\{0,140\}' "$1/window-run.log" 2>/dev/null)"; return 1; }
+}
+# ── C128e: a user's mapping calls of a FUSE file held between their checks
+c128_fuse_stop() {   # bounded: the release made, the holder and the file system's server stopped, the mount gone
+    local u
+    [[ -d $C128_DIR/fuse ]] && touch "$C128_DIR/fuse/release" 2>/dev/null
+    for u in "$C128_UNIT-hold" "$C128_UNIT-fuse"; do c128_flood_stop "$u" || return 1; done
+    if findmnt -n "$C128_DIR/mnt" >/dev/null 2>&1; then umount -l "$C128_DIR/mnt" 2>/dev/null || return 1; fi
+    return 0
+}
+c128_held() {   # <file> -> "made entered returned mapped failed"
+    local made entered returned mapped failed
+    # (the redirection of errors first: the file is not there before the holder writes it)
+    read -r _ made _ entered _ returned _ mapped _ failed 2>/dev/null < "$1" || return 1
+    echo "$made $entered $returned $mapped $failed"
+}
+c128_fuse() {   # the server, the holder, the grant while held, then the release
+    local d=$C128_DIR/fuse h i made entered returned mapped failed after
+    [[ -c /dev/fuse ]] || { echo "setup: no /dev/fuse"; return 0; }
+    mkdir -p "$(dirname "$C128_FUSE_BIN")" && cc -O2 -pthread -o "$C128_FUSE_BIN" "$C128_FUSE_SRC" 2>"$TMPD/c128e-cc.log" \
+        || { echo "setup: cannot build the FUSE probe: $(head -1 "$TMPD/c128e-cc.log")"; return 0; }
+    c128_fuse_stop >/dev/null 2>&1
+    install -d -m 1777 "$C128_DIR" && rm -rf --one-file-system "$d" && install -d -o nobody -m 0755 "$d" \
+        && install -d -m 0755 "$C128_DIR/mnt" || { echo "setup: $d not made"; return 0; }
+    systemd-run --quiet --unit "$C128_UNIT-fuse" "$C128_FUSE_BIN" serve "$C128_DIR/mnt" "$d" 120 </dev/null >/dev/null 2>&1 \
+        || { echo "setup: the FUSE server's unit did not start"; return 0; }
+    for i in $(seq 1 100); do [[ -s $d/mounted ]] && break; sleep 0.1; done
+    [[ $(cat "$d/mounted" 2>/dev/null) == mounted ]] || { echo "setup: not mounted: $(cat "$d/mounted" 2>/dev/null)"; return 0; }
+    systemd-run --quiet --unit "$C128_UNIT-hold" -p User=nobody -p TasksMax=infinity -p LimitNPROC=infinity \
+        -p StandardOutput=null -p StandardError=null \
+        "$C128_FUSE_BIN" hold "$C128_DIR/mnt/f" "$d" "$C128_REMAP_N" 300 </dev/null >/dev/null 2>&1 \
+        || { echo "setup: the holder's unit did not start"; return 0; }
+    for i in $(seq 1 300); do
+        h=$(c128_held "$d/held") && read -r made entered returned mapped failed <<<"$h" \
+            && [[ $made == "$C128_REMAP_N" && $entered == "$made" ]] && break
+        grep -q '^setup:' "$d/held" 2>/dev/null && break
+        sleep 1
+    done
+    grep -q '^setup:' "$d/held" 2>/dev/null && { echo "setup: the holder: $(head -1 "$d/held")"; return 0; }
+    [[ ${entered:-0} == "$C128_REMAP_N" && ${returned:-x} == 0 ]] \
+        || { echo "setup: the calls not held (made ${made:-?} entered ${entered:-?} returned ${returned:-?})"; return 0; }
+    sleep 2
+    echo "held: $(c128_held "$d/held")" > "$TMPD/c128e.before"
+    c128_grant "$TMPD/c128e"
+    after=$(c128_held "$d/held")
+    echo "after: $after" > "$TMPD/c128e.after"
+    tw_adopt "$TMPD/c128e"; tw_stop
+    touch "$d/release"
+    for i in $(seq 1 180); do [[ -s $d/done ]] && break; sleep 1; done
+    echo "$C128_REMAP_N calls of uid 65534 held ($(cat "$TMPD/c128e.before")); after the grant: ${after:-unread}; released: $(c128_held "$d/done" || echo 'not all returned within 180 s')"
+}
+post_c128e() {   # every call held through the grant (none returned before the release), every one mapped after it
+    local made entered returned mapped failed
+    read -r _ made entered returned _ < "$TMPD/c128e.before" 2>/dev/null
+    (( ${made:-0} > 32768 && entered == made && returned == 0 )) || { echo "not more than 32,768 calls held before the grant: $(cat "$TMPD/c128e.before" 2>/dev/null)"; return 1; }
+    read -r _ made entered returned _ < "$TMPD/c128e.after" 2>/dev/null
+    [[ ${returned:-x} == 0 ]] || { echo "the grant came after the release: $(cat "$TMPD/c128e.after" 2>/dev/null)"; return 1; }
+    read -r made entered returned mapped failed <<<"$(c128_held "$C128_DIR/fuse/done")"
+    [[ ${mapped:-x} == "$made" && $failed == 0 ]] || { echo "not every held call mapped once released: ${made:-?} made, ${mapped:-?} mapped, ${failed:-?} failed"; return 1; }
+}
+# ── C128f, C128g: the ends of remap_file_pages (64-bit and ia32 entries)
+c128_remap() {   # <remap|remap32> <dir>: the flood made, root's mapping of a file of /var/tmp, the grant
+    local i u=$C128_UNIT-$1
+    install -d -m 1777 "$C128_DIR" || { echo "setup: $C128_DIR not made"; return 0; }
+    [[ -e $C128_FILE ]] || c128_file || return 0
+    rm -f "$C128_DIR/status-$1"
+    systemd-run --quiet --unit "$u" -p User=nobody -p TasksMax=infinity -p LimitNPROC=infinity \
+        "$C128_BIN" "$C128_REMAP_N" "$C128_DIR/status-$1" 1500 "$1" "$C128_FILE" </dev/null >/dev/null 2>&1 \
+        || { echo "setup: the $1 flood's unit did not start"; return 0; }
+    for i in $(seq 1 300); do [[ -s $C128_DIR/status-$1 ]] && break; sleep 1; done
+    [[ -s $C128_DIR/status-$1 ]] || { echo "setup: the $1 flood said nothing within 300 s"; return 0; }
+    grep -q '^setup:' "$C128_DIR/status-$1" && { echo "setup: $(head -1 "$C128_DIR/status-$1")"; return 0; }
+    own_helper "c128-$1" sharedmap "$C128_MAP" > "$TMPD/c128-$1.map" 2>&1
+    c128_grant "$2"
+    tw_adopt "$2"; tw_stop
+    echo "$1: $(head -1 "$C128_DIR/status-$1"); root's mapping: $(head -1 "$TMPD/c128-$1.map" | cut -c1-60)"
+    c128_flood_stop "$u" >/dev/null 2>&1
+}
+post_c128_remap() {   # <remap|remap32>: more than 32,768 calls made, each failed by the kernel after the hook (none refused by it)
+    local made einval eperm other
+    read -r _ made _ einval _ eperm _ other _ < "$C128_DIR/status-$1" 2>/dev/null || { echo "no status of the $1 flood"; return 1; }
+    (( ${made:-0} > 32768 )) || { echo "the $1 flood made ${made:-no} threads, not more than 32,768"; return 1; }
+    [[ $eperm == 0 && $einval == "$made" ]] || { echo "$einval of $made calls failed by the kernel, $eperm refused by the hook, $other other"; return 1; }
+}
+C128_OLD_PINS=
+c128_restart() {   # the agent restarted during the flood: its new pid and its health line
+    local old new i health
+    old=$(agent_pid) || { echo "setup: no agent before the restart"; return 0; }
+    pin_list > "$TMPD/c128c.pins"
+    c128_intent_pins > "$TMPD/c128c.intents"
+    restart_agent >/dev/null 2>&1
+    new=$(agent_pid 30)
+    [[ -n $new && $new != "$old" ]] || { echo "setup: the agent was not restarted (pid $old -> ${new:-none})"; return 0; }
+    echo "$new" > "$TMPD/c128c.pid"
+    for i in $(seq 1 90); do
+        health=$(jentry northnarrow-agent "$new" INFO "anti-tamper: all LSM hooks attached " | tail -1)
+        [[ -n $health ]] && break
+        sleep 1
+    done
+    echo "agent restarted (pid $old -> $new): ${health:-no health line within 90 s}"
+}
+c128_intent_pins() {   # the intents' maps' pins (the third re-check of #685, NEW-2): name and bpffs inode
+    local m
+    for m in TREE_MMAP_INTENT TREE_MMAP_LIVE; do echo "$m $(stat -c %i "$PINS/$m" 2>/dev/null || echo none)"; done
+}
+post_intents_kept() {   # <file>: the restarted agent reuses the intents' maps (the same pinned objects), so a call between its two hooks keeps its value
+    local now; now=$(c128_intent_pins)
+    grep -q ' none$' "$1" && { echo "the intents' maps not pinned before the restart: $(tr '\n' ' ' < "$1")"; return 1; }
+    [[ $now == "$(cat "$1")" ]] || { echo "the intents' maps not the same after the restart: $(tr '\n' ' ' < "$1")-> $(tr '\n' ' ' <<<"$now")"; return 1; }
+}
+post_agent_whole() {   # the restarted agent: every deny hook attached, its pins kept, its self-test settled and good
+    local pid health caps i
+    pid=$(cat "$TMPD/c128c.pid" 2>/dev/null)
+    [[ -n $pid ]] || { echo "no restarted agent"; return 1; }
+    health=$(jentry northnarrow-agent "$pid" INFO "anti-tamper: all LSM hooks attached " | tail -1)
+    [[ $health =~ deny_attached=([0-9]+)\ deny_expected=([0-9]+)$ ]] && (( BASH_REMATCH[1] == BASH_REMATCH[2] )) \
+        || { echo "no health line with every deny hook attached (${health:-none})"; return 1; }
+    post_pins_kept "$TMPD/c128c.pins" || return 1
+    for i in $(seq 1 30); do
+        caps=$("$NNADMIN" capabilities --key "$ADMIN_KEY" --json 2>/dev/null | python3 -I -c 'import json, sys
+m = json.load(sys.stdin)["manifest"]
+bad = [s["source"] for s in m["sources"] if s["state"] != "standby" and s.get("probe") in ("missed", "gap", "stale", "pending", None)]
+print("settled" if m["settled"] else "unsettled", len(m["sources"]), " ".join(bad) or "-")' 2>/dev/null)
+        [[ $caps == settled* ]] && break
+        sleep 5
+    done
+    [[ $caps =~ ^settled\ [0-9]+\ -$ ]] || { echo "the self-test: ${caps:-unread}"; return 1; }
+}
+if selected_any "$C128_IDS"; then
+    if [[ -z "$ADMIN_KEY" ]] || ! "$NNADMIN" window-run --help >/dev/null 2>&1; then
+        skipped_case "$C128_IDS" "no lab admin key, or an nn-admin without window-run" 0
+    elif ! wait_no_window 90; then
+        skipped_case "$C128_IDS" "a trusted-installer window still open after 90 s" 0
+    elif ! id -u nobody >/dev/null 2>&1 || ! command -v systemd-run >/dev/null 2>&1; then
+        skipped_case "$C128_IDS" "no user nobody, or no systemd-run" 0
+    elif (( $(awk '/^MemAvailable:/ {print int($2 / 1048576)}' /proc/meminfo) < 4 )); then
+        skipped_case "$C128_IDS" "under 4 GiB of memory available for the flood (about 3 GiB)" 0
+    elif ! { [[ -f "$C128_SRC" ]] && mkdir -p "$(dirname "$C128_BIN")" \
+            && cc -O2 -pthread -o "$C128_BIN" "$C128_SRC" 2>"$TMPD/c128-cc.log"; }; then
+        skipped_case "$C128_IDS" "cannot build the flood probe: $(head -1 "$TMPD/c128-cc.log" 2>/dev/null)" 0
+    else
+        c128_flood_stop >/dev/null 2>&1
+        EV_FORBID='shared_map_unfollowed' NEED=$(post c128_need) POST="$(post post_c128_flood) && $(post post_c128_memory)" \
+            run_case C128 "a flood of more than 65,536 idle threads of uid 65534, each after one failed shared writable mapping call of a file of /var/tmp: none refused, and the agent's memory pays nothing for them (against a control flood)" allowed "" 0 -- \
+            c128_flood
+        if ! c128_flood_on >/dev/null 2>&1; then
+            skipped_case C128a,C128b,C128c "the flood is not running: $(c128_flood_on 2>&1)" 0
+        else
+            OWN=c128a EV_FORBID='shared_map_unfollowed' NEED=$(post c128_flood_on) POST=$(post post_own_none c128a) \
+                run_case C128a "during the flood, outside a window: a shared writable mapping of a file of /var/tmp opened for writing" allowed "" 0 -- \
+                own_helper c128a sharedmap "$C128_MAP"
+            EV_FORBID='shared_map_unfollowed' NEED=$(post c128_flood_on) POST=$(post post_first_ask "$TMPD/c128b") \
+                run_case C128b "during the flood: a window per process tree opens at the first ask (nothing lost)" allowed "trusted_installer_tree_window_open" 0 -- \
+                c128_grant "$TMPD/c128b"
+            tw_adopt "$TMPD/c128b"; tw_stop
+            wait_no_window 90 || echo "C128c: an earlier window not seen ended within 90 s" >&2
+            EV_FORBID='shared_map_unfollowed' NEED=$(post c128_flood_on) POST="$(post post_agent_whole) && $(post post_intents_kept "$TMPD/c128c.intents")" \
+                run_case C128c "during the flood: the agent restarted keeps every deny hook, its pins (the intents' maps the same objects) and a good self-test" allowed "" 0 -- \
+                c128_restart
+            wait_no_window 120 || echo "C128c: the restart's window not seen ended within 120 s" >&2
+        fi
+        c128_flood_stop
+        if selected C128d; then
+            EV_FORBID='shared_map_unfollowed' POST=$(post post_first_ask "$TMPD/c128d") \
+                run_case C128d "the flood ended: a window per process tree opens at the first ask" allowed "trusted_installer_tree_window_open" 0 -- \
+                c128_grant "$TMPD/c128d"
+            tw_adopt "$TMPD/c128d"; tw_stop
+        fi
+        if selected C128e; then
+            if [[ -z ${NN_LAB_PRIVATE_PROBES:-} ]]; then
+                skipped_case C128e "its probe is lab-private, not in this tree: NN_LAB_PRIVATE_PROBES is unset" 1
+            elif [[ ! -f $C128_FUSE_SRC ]]; then
+                skipped_case C128e "no lab-private probe $C128_FUSE_SRC (NN_LAB_PRIVATE_PROBES)" 0
+            else
+                wait_no_window 90 || echo "C128e: an earlier window not seen ended within 90 s" >&2
+                EV_FORBID='shared_map_unfollowed' POST="$(post post_first_ask "$TMPD/c128e") && $(post post_c128e)" \
+                    run_case C128e "a user's 33,000 shared writable mapping calls of a FUSE file held between their two checks: a window opens at the first ask (none takes a slot)" allowed "trusted_installer_tree_window_open" 0 -- \
+                    c128_fuse
+                c128_fuse_stop || echo "C128e: the FUSE server or its mount not stopped" >&2
+            fi
+        fi
+        if selected C128f; then
+            wait_no_window 90 || echo "C128f: an earlier window not seen ended within 90 s" >&2
+            EV_FORBID='shared_map_unfollowed' POST="$(post post_first_ask "$TMPD/c128f") && $(post post_c128_remap remap)" \
+                run_case C128f "33,000 threads after one failed remap_file_pages each, then root's mapping of a file of /var/tmp: a window opens at the first ask (the end gave every slot back)" allowed "trusted_installer_tree_window_open" 0 -- \
+                c128_remap remap "$TMPD/c128f"
+        fi
+        if selected C128g; then
+            if ! grep -q ' __ia32_sys_remap_file_pages$' /proc/kallsyms 2>/dev/null; then
+                skipped_case C128g "no ia32 entry of remap_file_pages in this kernel" 0
+            else
+                wait_no_window 90 || echo "C128g: an earlier window not seen ended within 90 s" >&2
+                EV_FORBID='shared_map_unfollowed' POST="$(post post_first_ask "$TMPD/c128g") && $(post post_c128_remap remap32)" \
+                    run_case C128g "the same through the ia32 entry (int 0x80): a window opens at the first ask" allowed "trusted_installer_tree_window_open" 0 -- \
+                    c128_remap remap32 "$TMPD/c128g"
+            fi
+        fi
+        c128_cleanup
     fi
 fi
 

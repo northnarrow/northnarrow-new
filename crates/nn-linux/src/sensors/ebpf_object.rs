@@ -54,6 +54,17 @@ pub(crate) static EBPF_BYTES: &[u8] =
 /// that one day needs a target BTF fails to load here, with this message,
 /// instead of loading unrelocated. The kernel offsets the programs read
 /// come from this kernel's BTF through `btf_revalidate`, as before.
+///
+/// Lot 2.8e (the second re-check of #685, R1): the object holds one map
+/// aya 0.16 hands out only as `Map::Unsupported` — the mapping intents'
+/// BPF task storage ([`TASK_STORAGE_MAPS`]: no capacity a process could
+/// fill, freed with each thread), which only the programs use. aya refuses
+/// the WHOLE object for such a map unless told to allow it (lab PR 219's
+/// boot failure on Debian 12); `every_map_is_one_the_agents_aya_loads`
+/// holds every other map of the object to the types aya hands out. Its
+/// third re-check (NEW-2): pinned by name in the pin root like the
+/// window's other maps — aya reuses the pin at the next start after
+/// checking its type, sizes and flags against the object's.
 pub(crate) fn object_loader<'a>() -> aya::EbpfLoader<'a> {
     let mut loader = aya::EbpfLoader::new();
     loader.btf_source(|_| {
@@ -63,8 +74,17 @@ pub(crate) fn object_loader<'a>() -> aya::EbpfLoader<'a> {
              relocations or typed kernel symbols it is not built with",
         )))
     });
+    loader.allow_unsupported_maps();
     loader
 }
+
+/// Lot 2.8e (the second re-check of #685, R1): the object's maps of a type
+/// aya 0.16 hands out only as `Map::Unsupported` — BPF task storage
+/// (`BPF_MAP_TYPE_TASK_STORAGE`), read and written by the programs alone:
+/// no user-space code takes one from the object. Held by the tests: the
+/// embedded object's every other map is a type aya 0.16 loads.
+#[cfg(test)]
+pub(crate) const TASK_STORAGE_MAPS: &[&str] = &["TREE_MMAP_INTENT"];
 
 /// `"1"` iff `build.rs` embedded a real, staleness-verified object.
 const EMBEDDED: &str = env!("NN_EBPF_EMBEDDED");
@@ -161,8 +181,9 @@ mod tests {
     /// `BPF_MAP_TYPE_TASK_STORAGE` (29), still a `Map::Unsupported` in
     /// 0.16 — fails `EbpfLoader::load` for the WHOLE object ("Unsupported
     /// map type found N") after the kernel created the map, unless
-    /// `allow_unsupported_maps` is set, which the agent does not do.
-    /// Re-derive the list from that function when aya is upgraded
+    /// `allow_unsupported_maps` is set: lot 2.8e sets it for the task
+    /// storage of [`super::TASK_STORAGE_MAPS`] alone (no user space takes
+    /// it). Re-derive the list from that function when aya is upgraded
     /// ([`aya_is_the_version_the_list_was_read_from`]).
     const AYA_0_16_MAP_TYPES: &[aya_obj::generated::bpf_map_type] = {
         use aya_obj::generated::bpf_map_type::*;
@@ -228,10 +249,35 @@ mod tests {
         let obj = aya_obj::Object::parse(EBPF_BYTES).expect("the eBPF object parses");
         assert!(!obj.maps.is_empty(), "the object declares maps");
         let mut refused: Vec<String> = Vec::new();
+        let mut task_storage: Vec<String> = Vec::new();
         for (name, map) in &obj.maps {
             let t = map.map_type();
             match aya_obj::generated::bpf_map_type::try_from(t) {
                 Ok(ty) if AYA_0_16_MAP_TYPES.contains(&ty) => {}
+                // lot 2.8e: the task storage the loader allows
+                // (`object_loader`), named, as the kernel creates it: a
+                // 32-bit key, no preallocation, no entry count
+                Ok(aya_obj::generated::bpf_map_type::BPF_MAP_TYPE_TASK_STORAGE)
+                    if super::TASK_STORAGE_MAPS.contains(&name.as_str()) =>
+                {
+                    assert_eq!(map.key_size(), 4, "{name}: the key is the task's fd");
+                    assert_eq!(map.max_entries(), 0, "{name}: no entry count");
+                    assert_eq!(
+                        map.map_flags(),
+                        aya_obj::generated::BPF_F_NO_PREALLOC,
+                        "{name}: local storage is never preallocated"
+                    );
+                    assert!(map.value_size() > 0, "{name}: a value");
+                    // the third re-check of #685 (NEW-2): pinned with the
+                    // window's other maps, so a call between its two hooks
+                    // across an agent restart keeps its value
+                    assert_eq!(
+                        map.pinning(),
+                        aya_obj::maps::PinningType::ByName,
+                        "{name}: pinned by name"
+                    );
+                    task_storage.push(name.clone());
+                }
                 Ok(ty) => refused.push(format!("{name}: {ty:?} ({t})")),
                 Err(_) => refused.push(format!("{name}: unknown map type {t}")),
             }
@@ -240,6 +286,16 @@ mod tests {
         assert!(
             refused.is_empty(),
             "maps aya 0.16 cannot load — the agent would refuse to start on every kernel: {refused:?}"
+        );
+        task_storage.sort();
+        let mut named: Vec<String> = super::TASK_STORAGE_MAPS
+            .iter()
+            .map(|n| (*n).to_string())
+            .collect();
+        named.sort();
+        assert_eq!(
+            task_storage, named,
+            "the task storage maps the loader allows are the object's, each of them task storage"
         );
     }
 
