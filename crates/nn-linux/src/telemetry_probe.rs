@@ -436,6 +436,12 @@ struct RoundId {
     /// Lot 302: the refusals the round expects, and the child's other rows
     /// of the deny steps (`None`: no deny attempt this round).
     deny: Option<deny::DenyExpect>,
+    /// Lot 2.8h: the child's start (`/proc/<pid>/stat`'s `starttime`,
+    /// `USER_HZ` ticks of `CLOCK_BOOTTIME`), read after its spawn while it
+    /// waits for its go: what a record of the trusted-installer window's
+    /// ring names it by, with its tgid. `None`: not read — no such record
+    /// is the child's.
+    child_start: Option<u64>,
 }
 
 /// One open round: what has been seen, and taken.
@@ -446,6 +452,11 @@ struct Round {
     /// Lot 302: each deny hook's refusal arrived.
     deny_seen: [bool; deny::HOOK_COUNT],
     taken: [u8; SLOTS],
+    /// Lot 2.8h: the child's refusals the trusted-installer window's ring
+    /// also wrote (a window was open in the kernel), taken as its own; the
+    /// review of #687: one per planned attempt, by slot, as `deny_seen`.
+    window_taken: u32,
+    window_seen: [bool; deny::HOOK_COUNT],
 }
 
 /// Lot 2.8f: by hand — the deny hooks are more than 32, past the arrays
@@ -457,6 +468,8 @@ impl Default for Round {
             seen: [false; SENSORS],
             deny_seen: [false; deny::HOOK_COUNT],
             taken: [0; SLOTS],
+            window_taken: 0,
+            window_seen: [false; deny::HOOK_COUNT],
         }
     }
 }
@@ -654,7 +667,41 @@ impl Round {
     /// before is taken, not counted). Lot 302: a refusal of the child's is
     /// taken when it is one the deny steps expect, not matched yet — the
     /// hook's word, and `fs_protect`'s (the round's refusals arrive).
+    ///
+    /// Lot 2.8h: and the record the trusted-installer window's ring wrote of
+    /// such a refusal while a window was open (an outsider's refusal, which
+    /// NN-L-AT-002 signs High): taken when it names the child by its tgid
+    /// AND its start (the agent's own spawn, no other process's) and an
+    /// attempt the round planned on its own targets, its device compared
+    /// ([`deny::DenyExpect::window_matches`]) — once per planned attempt
+    /// (the review of #687). Any other refusal of the child — an attempt on
+    /// the agent, another target or device, a second record of one
+    /// attempt — stays signed.
     fn take(&mut self, e: &Event, count: bool) -> bool {
+        if let Event::WindowRecord {
+            tgid,
+            start_ticks,
+            kind: nn_model::WindowRecordKind::OutsiderRefused,
+            operation: Some(op),
+            detail,
+            target_dev,
+            ..
+        } = e
+        {
+            // the start is read only once the child is spawned (its pid known)
+            if *tgid != self.id.child.pid || self.id.child_start != Some(*start_ticks) {
+                return false;
+            }
+            let Some(d) = self.id.deny.as_ref() else {
+                return false;
+            };
+            let Some(k) = d.window_matches(*op, *target_dev, *detail, &self.window_seen) else {
+                return false;
+            };
+            self.window_seen[d.records[k].slot] = true;
+            self.window_taken += 1;
+            return true;
+        }
         if let Event::FsProtectDenial {
             pid, timestamp_ns, ..
         } = e
@@ -989,6 +1036,13 @@ impl TelemetryProbe {
         };
         let douts = deny::outcomes(&planned, report, &deny_seen, deny.links.as_deref(), window);
         let deny_notes = st.deny.apply(&douts);
+        if let Some(n) = round.as_ref().map(|r| r.window_taken).filter(|n| *n > 0) {
+            info!(
+                records = n,
+                "deny self-test: its refusals while a trusted-installer window was open, also \
+                 written to the window's ring, taken as its own (not an outsider's)"
+            );
+        }
         st.last = round;
         let attempted: Vec<usize> = (0..deny::HOOK_COUNT)
             .filter(|i| planned[*i].is_ok())
@@ -1098,8 +1152,28 @@ impl TelemetryProbe {
             child,
             target,
             deny,
+            child_start: None,
         }));
         self.tag.open(child);
+    }
+
+    /// Tests only (lot 2.8h): the open round's child's start, as
+    /// [`run_round`] reads it after the spawn.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_child_start_for_tests(&self, start_ticks: u64) {
+        if let Some(r) = self.tracker.lock().round.as_mut() {
+            r.id.child_start = Some(start_ticks);
+        }
+    }
+
+    /// Tests only (lot 2.8h): the window records the open round took.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn window_taken_for_tests(&self) -> u32 {
+        self.tracker
+            .lock()
+            .round
+            .as_ref()
+            .map_or(0, |r| r.window_taken)
     }
 
     /// Tests only: the deny hooks whose refusal the open round has seen.
@@ -1528,6 +1602,7 @@ async fn run_round(
             },
             target: Window::default(),
             deny: None,
+            child_start: None,
         }));
     }
     // Lot 302: the deny self-test's targets and plan (none in a window)
@@ -1571,6 +1646,10 @@ async fn run_round(
         }
     };
     let pid = child.id();
+    // Lot 2.8h: the child's start, while it waits for its go — with its
+    // tgid, what names it in the trusted-installer window's ring
+    let child_start =
+        crate::runtime::off_the_runtime(|| crate::response::proc_ref::proc_start_ticks(pid));
     {
         let w = Window {
             pid,
@@ -1579,6 +1658,7 @@ async fn run_round(
         };
         if let Some(r) = probe.tracker.lock().round.as_mut() {
             r.id.child = w;
+            r.id.child_start = child_start;
         }
         probe.tag.open(w);
     }

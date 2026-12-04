@@ -1344,7 +1344,13 @@ pub struct WindowEventRaw {
     pub class: u8,
     /// The denial code, when the record is a refusal.
     pub operation: u8,
-    pub _pad: [u8; 5],
+    pub _pad: u8,
+    /// Lot 2.8h (the review of #687): a refusal's `target_dev`, its low 32
+    /// bits — an inode's device, a signal's number, a ptrace access mode
+    /// (the memory view's bit, `ptrace_read::VIEW_OPEN`, is above them), a
+    /// BPF object's kind. 0 in a record that refuses nothing, and in one an
+    /// object older than this field wrote (it was padding, zeroed).
+    pub target_dev: u32,
 }
 
 /// [`WindowEventRaw::kind`]: the window's lifecycle and its refusals, by
@@ -3946,6 +3952,10 @@ mod tests {
         assert_eq!(window_event_kind_name(0), None);
         assert_eq!(window_event_kind_name(10), None);
         assert_eq!(core::mem::size_of::<WindowEventRaw>(), 56);
+        // lot 2.8h: the refusal's device took four bytes of the padding —
+        // the size and every older field's place unchanged
+        assert_eq!(core::mem::offset_of!(WindowEventRaw, operation), 50);
+        assert_eq!(core::mem::offset_of!(WindowEventRaw, target_dev), 52);
         assert!(WINDOW_EVENTS_RING_BYTES.is_power_of_two());
         assert_ne!(WINDOW_EVENTS_MAP_NAME, "FS_PROTECT_EVENTS");
     }

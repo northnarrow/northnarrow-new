@@ -635,6 +635,35 @@ impl DenyExpect {
     }
 }
 
+impl DenyExpect {
+    /// Lot 2.8h: the attempt this round planned that a record of the
+    /// trusted-installer window's ring is — an outsider's refusal of
+    /// `operation` on `detail` (the denial's `target_ino`: an inode, the
+    /// target process's tgid, a BPF object's id) and `dev` (its
+    /// `target_dev`'s low 32 bits: the inode's device, the signal, the
+    /// object's kind) — among those whose window record is not taken yet
+    /// (`taken`, by slot): `None`, not one. The review of #687: the device
+    /// compared as the refusal's own record's is ([`Self::matches`]), in the
+    /// 32 bits the ring carries (every planned one fits them), and one
+    /// record per planned attempt (a second is signed). Matched or not, the
+    /// refusal's own record is what proves the hook.
+    pub fn window_matches(
+        &self,
+        operation: Op,
+        dev: u32,
+        detail: u64,
+        taken: &[bool],
+    ) -> Option<usize> {
+        self.records.iter().position(|e| {
+            !taken.get(e.slot).copied().unwrap_or(true)
+                && e.op == operation
+                && e.dev
+                    .is_none_or(|d| d & u64::from(u32::MAX) == u64::from(dev))
+                && e.ino.is_none_or(|i| i == detail)
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The kernel's mark of the child
 // ---------------------------------------------------------------------------

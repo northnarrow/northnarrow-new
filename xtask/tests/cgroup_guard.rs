@@ -288,7 +288,7 @@ fn the_write_deny_judges_the_cgroup_files_in_order() {
         arm.split_whitespace().collect::<Vec<_>>().join(" "),
         "{ if phase == Phase::Open { return false; } let expected = match registered { \
          Some(v) => Some(v), None => default_value(kind), }; \
-         if init_write_lets_through(expected, written_value()) { return false; } }",
+         if init_write_lets_through(kind, expected, written_value()) { return false; } }",
         "PID 1's arm:\n{arm}"
     );
     assert!(body(&c, "caller_may").contains(

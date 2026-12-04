@@ -4007,7 +4007,8 @@ mod tests {
             kind: common::wire::WINDOW_EVENT_CLOSE,
             class: common::wire::DENIAL_WINDOW_NONE,
             operation: 0,
-            _pad: [0; 5],
+            _pad: 0,
+            target_dev: 0,
         };
         let bytes = bytemuck::bytes_of(&raw);
         let decoded = bytemuck::try_from_bytes::<WindowEventRaw>(bytes).expect("decodes");

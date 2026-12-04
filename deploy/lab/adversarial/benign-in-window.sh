@@ -384,9 +384,11 @@ def who(r):
     return r.get("principal") if isinstance(r.get("principal"), dict) else {}
 # the agent's own deny self-test (lot 302): its probe child makes one
 # attempt per deny hook, refused by design; a round that falls inside a
-# window is signed as an outsider's (lot 2.8d's rounds show it too): told
-# by its battery, which no workload makes (a move into a cgroup, a BPF
-# program's type, an I/O signal and an I/O priority, all refused)
+# window is taken as the agent's own (lot 2.8h: its child by its pid and
+# start, the round's planned targets) — none of its refusals is signed, as
+# outside a window. Told by its battery, which no workload makes (a move
+# into a cgroup, a BPF program's type, an I/O signal and an I/O priority,
+# all refused): any record of it is a finding.
 tried = collections.defaultdict(set)
 for r in dl:
     tried[who(r).get("pid")].add(str(r.get("operation")))
@@ -396,6 +398,7 @@ for r in dl:
     rid = str(r.get("rule_id", "?"))
     p = who(r)
     op = str(r.get("operation"))
+    sev = str(r.get("severity", ""))
     response = str(r.get("response", ""))
     text = json.dumps(r).lower()
     hard = any(w in text for w in ("combat", "containment"))
@@ -406,22 +409,28 @@ for r in dl:
         why = "inventory"
     elif response.startswith("not refused"):
         why = "not a refusal"
-    # listed and counted apart: what an agent without this lot signs too
+    # listed and counted apart (lot 2.8h's decision): needrestart, a member
+    # of the window's tree, refused a read of the agent's process (no
+    # window lifts that read, for its own tree either) — signed Low, as
+    # outside a window; at any other severity a finding
     elif p.get("pid") in selftest:
-        why = "pre-existing: the agent's own deny self-test, its round inside the window"
-    elif p.get("comm") == "needrestart" and op == "ptrace_read":
-        why = "pre-existing: needrestart reading the agent's process, refused by its self-protection"
+        why = None
+    elif p.get("comm") == "needrestart" and op == "ptrace_read" and sev == "Low":
+        why = "decided: needrestart's read of the agent's process, refused, signed Low"
     else:
         why = None
     if why is None or hard:
-        flag = hard or rid.startswith("NN-L-AT-001") or any(w in text for w in ("refus", "combat", "containment"))
+        # lot 2.8h: and every outsider's refusal the window's ring signed
+        # (NN-L-AT-002, `denied in kernel`), whatever its severity
+        flag = (hard or rid.startswith("NN-L-AT-001") or response.startswith("denied in kernel")
+                or any(w in text for w in ("refus", "combat", "containment")))
     else:
         flag = False
     bad += flag
-    known += bool(why) and why.startswith("pre-existing") and not flag
+    known += bool(why) and why.startswith("decided") and not flag
     print("detection %s op=%s pid=%s comm=%s%s" % (rid, op, p.get("pid"), p.get("comm"),
                                                  "  <-- FINDING" if flag else (" (%s)" % why if why else "")))
-print("=== RECORDS-PRE-EXISTING %d" % known)
+print("=== RECORDS-DECIDED %d" % known)
 print("=== RECORDS-FINDINGS %d" % bad)
 sys.exit(1 if bad else 0)
 PY

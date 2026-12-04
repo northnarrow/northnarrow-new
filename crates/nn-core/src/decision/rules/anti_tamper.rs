@@ -621,13 +621,17 @@ impl Rule for NnLAt001AntiTamperDenial {
             FsProtectOperation::PtraceRead => {
                 let reasoning = format!(
                     "`{comm}` (pid {pid}) was refused a read-mode access (ptrace mode \
-                     {target_dev:#x}) to the agent's process {target_ino} by the anti-tamper \
-                     hook: for example one of its /proc/<pid>/ entries — ns/* (nsenter, \
+                     {target_dev:#x}) to process {target_ino} by the anti-tamper hook — a \
+                     process the agent protects: the agent's own (the agent, its watchdog, a \
+                     process that runs their binary) or, while a trusted-installer window is \
+                     open, a member of its tree (lot 2.8h: the record does not tell which): \
+                     for example one of its /proc/<pid>/ entries — ns/* (nsenter, \
                      `systemctl bind` or `mount-image` entering its namespace), exe, root, cwd, \
                      fd/, io. The kernel's outcome is not observed: from 6.16 it lets a caller \
                      with CAP_PERFMON or CAP_SYS_ADMIN through some read-mode checks the hook \
-                     refused (the memory views are refused at their open instead, whatever its \
-                     access mode). Recorded once an hour per caller program and process; lsof, \
+                     refused (the agent's own memory views are refused at their open instead, \
+                     whatever its access mode; a window member's are not). Recorded once an \
+                     hour per caller program and process; lsof, \
                      htop and a monitoring agent's process collector are refused the same way, \
                      and journald (its reads of the agent's executable for its log lines) \
                      unrecorded."
@@ -894,7 +898,34 @@ impl Rule for NnLAt002TreeWindowRecord {
             return None;
         };
         let who = format!("process {tgid} (start {start_ticks})");
+        // Lot 2.8h: an outsider's read-mode access of a process the agent
+        // protects, Low as the same read outside a window; the review of
+        // #687: only an outsider's record of the class this build knows (a
+        // class it does not know is never below what it may be), and its
+        // target named as the record knows it — the agent's family or a
+        // member of the window's tree, which one the record does not tell
+        let read_low = *kind == WindowRecordKind::OutsiderRefused
+            && *class == WindowClass::Outsider
+            && read_mode_access(*operation);
         let what = match kind {
+            WindowRecordKind::OutsiderRefused if read_low => format!(
+                "{who}, outside the tree of the open trusted-installer window (generation \
+                 {generation}), was refused {} of process {detail} by the anti-tamper hook: a \
+                 read-mode access (its /proc/<pid>/ links and views: exe, cwd, root, fd/, \
+                 ns/*, environ, maps). Process {detail} is one the agent protects — the \
+                 agent's own (the agent, its watchdog, a process that runs their binary) or a \
+                 member of the window's tree, the installer's; this record does not tell \
+                 which. Low, as the same read of the agent's process outside a window: no \
+                 window lifts that read for its own tree, and a member's read is refused only \
+                 while its window is open, where process monitors meet it (`ps`, `top`, \
+                 `lsof`, `fuser` read every process). An attach-mode access of either, a \
+                 signal and every other refusal of an outsider stay High. The kernel's \
+                 outcome is not observed here (from 6.16 it lets a caller with CAP_PERFMON or \
+                 CAP_SYS_ADMIN through some read-mode checks the hook refused); \
+                 NN-L-AT-001's record of the refusal names its caller, and whether the open \
+                 of a memory view of the agent's process was refused.",
+                operation.map_or_else(|| "an operation".to_string(), |op| format!("`{op}`"))
+            ),
             WindowRecordKind::OutsiderRefused => format!(
                 "{who}, outside the tree of the open trusted-installer window (generation \
                  {generation}), was refused {} (target {detail}: an inode number, or a \
@@ -940,10 +971,33 @@ impl Rule for NnLAt002TreeWindowRecord {
             self,
             event,
             ResponseAction::Log,
-            window_record_severity(*kind, *class),
+            if read_low {
+                Severity::Low
+            } else {
+                window_record_severity(*kind, *class)
+            },
             &reasoning,
         ))
     }
+}
+
+/// Lot 2.8h: whether `operation` is a read-mode access (`ptrace_read`: a
+/// process's `/proc/<pid>/` links and memory views, `exe`, `ns/*`), which
+/// NN-L-AT-002 signs Low in an outsider's record of the window's ring, as
+/// NN-L-AT-001 signs every one. The record's target is a process the agent
+/// protects, and the record does not tell which:
+/// - the agent's own (the agent, the watchdog, a process that runs their
+///   binary): no window lifts that read for its own tree either, so the
+///   refusal inside a window is the one outside it;
+/// - a member of the window's tree (the review of #687, decided): its read
+///   is refused only while the window is open (D7), and process monitors
+///   (`ps`, `top`, `lsof`, `fuser`) read every process, the installer's
+///   too — a High there was a benign tool's every time.
+///
+/// Any other operation — an attach-mode `ptrace` of either, a signal, any
+/// other refusal of an outsider — keeps its High ([`window_record_severity`]).
+pub fn read_mode_access(operation: Option<FsProtectOperation>) -> bool {
+    matches!(operation, Some(FsProtectOperation::PtraceRead))
 }
 
 /// Lot 2.3a: a window record's severity (the design's section 7). A class
@@ -952,7 +1006,9 @@ impl Rule for NnLAt002TreeWindowRecord {
 /// outsider's refusal or an eviction whatever its class says, and a kind
 /// or a class this build does not know (never below what it may be). The
 /// window's close and its other lifecycle records (the in-tree, PID-1-lease
-/// and no-window classes) are Low.
+/// and no-window classes) are Low. Lot 2.8h: the rule signs an outsider's
+/// read-mode access ([`read_mode_access`], of the outsider's class) Low
+/// before it asks.
 pub fn window_record_severity(kind: WindowRecordKind, class: WindowClass) -> Severity {
     let never_softened = class.never_softened()
         || matches!(
@@ -2566,6 +2622,7 @@ mod tests {
             operation: (kind == WindowRecordKind::OutsiderRefused)
                 .then_some(FsProtectOperation::Unlink),
             detail,
+            target_dev: 0,
             seq: 12,
             cpu: 1,
             boot_ns: 5,
@@ -2731,6 +2788,160 @@ mod tests {
                     .expect("verdict");
                 assert_eq!(v.severity, want, "{kind} {class}");
             }
+        }
+    }
+
+    /// Lot 2.8h: `ps -eLf` (procps 4), `fuser` or `needrestart` read the
+    /// agent's process while a window is open — refused as outside one (no
+    /// window lifts that read, for its own tree either), and signed Low as
+    /// outside one, not as an outsider's High. The read's own NN-L-AT-001
+    /// record is Low too, both kinds of it.
+    #[test]
+    fn an_outsider_s_read_of_the_agent_in_a_window_is_low_as_outside_one() {
+        let mut e = window_record(
+            WindowRecordKind::OutsiderRefused,
+            WindowClass::Outsider,
+            4972,
+        );
+        if let Event::WindowRecord { operation, .. } = &mut e {
+            *operation = Some(FsProtectOperation::PtraceRead);
+        }
+        let v = NnLAt002TreeWindowRecord.evaluate(&e).expect("signed");
+        assert_eq!(v.severity, Severity::Low, "{}", v.reasoning);
+        assert!(v.reasoning.contains("no window lifts"), "{}", v.reasoning);
+        for detail in [9, common::ptrace_read::VIEW_OPEN | 9] {
+            let mut d = denial(FsProtectOperation::PtraceRead);
+            if let Event::FsProtectDenial { target_dev, .. } = &mut d {
+                *target_dev = detail;
+            }
+            let v = NnLAt001AntiTamperDenial.evaluate(&d).expect("signed");
+            assert_eq!(v.severity, Severity::Low, "{detail}");
+        }
+    }
+
+    /// The review of #687 (F1, named): `ps -eLf` outside the tree reads
+    /// the window's MEMBERS too (the lab: the installer's root and its
+    /// child, refused by the window's guard of its tree) — the same
+    /// `ptrace_read` record as a read of the agent's. The record names its
+    /// target as it knows it, a process the agent protects (the agent's
+    /// family or a member, it does not tell which), never "the agent's
+    /// process"; the member's case is decided Low, with its reason; the
+    /// read is the hook's verdict, the kernel's outcome not observed.
+    /// NN-L-AT-001's record of the same refusal names it the same way.
+    #[test]
+    fn an_outsider_s_read_of_a_window_member_is_named_as_the_record_knows_it() {
+        let installer = 6580;
+        let mut e = window_record(
+            WindowRecordKind::OutsiderRefused,
+            WindowClass::Outsider,
+            installer,
+        );
+        if let Event::WindowRecord { operation, .. } = &mut e {
+            *operation = Some(FsProtectOperation::PtraceRead);
+        }
+        let v = NnLAt002TreeWindowRecord.evaluate(&e).expect("signed");
+        assert_eq!(v.severity, Severity::Low, "{}", v.reasoning);
+        for words in [
+            "was refused `ptrace_read` of process 6580 by the anti-tamper hook",
+            "Process 6580 is one the agent protects",
+            "a member of the window's tree",
+            "does not tell which",
+            "a member's read is refused only while its window is open",
+            "process monitors",
+            "attach-mode access of either",
+            "outcome is not observed",
+        ] {
+            assert!(v.reasoning.contains(words), "{words}: {}", v.reasoning);
+        }
+        assert!(
+            !v.reasoning.contains("6580: the agent's process"),
+            "{}",
+            v.reasoning
+        );
+        let mut d = denial(FsProtectOperation::PtraceRead);
+        if let Event::FsProtectDenial {
+            target_dev,
+            target_ino,
+            ..
+        } = &mut d
+        {
+            *target_dev = 0x09;
+            *target_ino = installer;
+        }
+        let v = NnLAt001AntiTamperDenial.evaluate(&d).expect("signed");
+        assert_eq!(v.severity, Severity::Low);
+        for words in [
+            "to process 6580",
+            "a member of its tree",
+            "does not tell which",
+        ] {
+            assert!(v.reasoning.contains(words), "{words}: {}", v.reasoning);
+        }
+        assert!(
+            !v.reasoning.contains("the agent's process 6580"),
+            "{}",
+            v.reasoning
+        );
+    }
+
+    /// The review of #687 (F3): the read's Low is an outsider's record of
+    /// the outsider's class only — the same read in a record of any other
+    /// class, one this build does not know above all, is never below what
+    /// it may be (High).
+    #[test]
+    fn a_read_in_a_record_of_another_class_is_never_below_high() {
+        for class in [
+            WindowClass::NoWindow,
+            WindowClass::Kept,
+            WindowClass::InTree,
+            WindowClass::Pid1Lease,
+            WindowClass::ExecEvicted,
+            WindowClass::Unknown(200),
+        ] {
+            let mut e = window_record(WindowRecordKind::OutsiderRefused, class, 709);
+            if let Event::WindowRecord { operation, .. } = &mut e {
+                *operation = Some(FsProtectOperation::PtraceRead);
+            }
+            let v = NnLAt002TreeWindowRecord.evaluate(&e).expect("signed");
+            assert_eq!(v.severity, Severity::High, "{class}: {}", v.reasoning);
+            assert!(!v.reasoning.contains("process monitors"), "{class}");
+        }
+    }
+
+    /// Lot 2.8h: the defence against an outsider holds — every other
+    /// refusal of an outsider while a window is open, an attach-mode
+    /// `ptrace` of the agent first, stays High; and a record of the read
+    /// of another kind or class keeps its own severity.
+    #[test]
+    fn an_outsider_s_other_refusals_in_a_window_stay_high() {
+        for op in [
+            FsProtectOperation::Ptrace,
+            FsProtectOperation::Signal,
+            FsProtectOperation::Write,
+            FsProtectOperation::Unlink,
+            FsProtectOperation::CgroupLimit,
+            FsProtectOperation::CgroupMove,
+        ] {
+            assert!(!read_mode_access(Some(op)), "{op}");
+            let mut e = window_record(WindowRecordKind::OutsiderRefused, WindowClass::Outsider, 1);
+            if let Event::WindowRecord { operation, .. } = &mut e {
+                *operation = Some(op);
+            }
+            let v = NnLAt002TreeWindowRecord.evaluate(&e).expect("signed");
+            assert_eq!(v.severity, Severity::High, "{op}");
+        }
+        assert!(!read_mode_access(None));
+        // an eviction or a kept refusal naming the read is not the outsider's
+        for (kind, class) in [
+            (WindowRecordKind::Eviction, WindowClass::ExecEvicted),
+            (WindowRecordKind::Close, WindowClass::Kept),
+        ] {
+            let mut e = window_record(kind, class, 1);
+            if let Event::WindowRecord { operation, .. } = &mut e {
+                *operation = Some(FsProtectOperation::PtraceRead);
+            }
+            let v = NnLAt002TreeWindowRecord.evaluate(&e).expect("signed");
+            assert_eq!(v.severity, Severity::High, "{kind} {class}");
         }
     }
 
