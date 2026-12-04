@@ -32,7 +32,9 @@
 # of the trusted-installer window per process tree's own ring: an outsider
 # refused, a member evicted — High, never lower — and the window's close,
 # Low; direct like NN-L-AT-001, Log only, out of the sub-gate). No new
-# technique or control row. 91 rows, sub-gate 29.
+# technique or control row. 91 rows, sub-gate 29. Lot 2.8h (no new row): an
+# outsider's read-mode access (`ptrace_read`) during a window is Low, as
+# NN-L-AT-001 signs every one; every other outsider's refusal stays High.
 #
 # One row per rule the agent can record: the 86 rules the production engine
 # loads (decision::rules::default_rules_with_net) and NN-L-AT-001, NN-L-AT-002

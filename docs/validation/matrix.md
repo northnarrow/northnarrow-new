@@ -84,7 +84,10 @@ Change log:
   NN-L-AT-002 (a record of the trusted-installer window per process tree's
   own ring: an outsider refused or a member evicted, High, never lower; the
   window's close, Low; direct like NN-L-AT-001, Log only, out of the
-  sub-gate). No new technique or control row. 91 rows, sub-gate 29.
+  sub-gate). No new technique or control row. 91 rows, sub-gate 29. Lot
+  2.8h (no new row): an outsider's read-mode access (`ptrace_read`) during
+  a window is Low, as NN-L-AT-001 signs every one; every other outsider's
+  refusal stays High.
 
 ## Gate formulas (§13 Q1, as frozen)
 

@@ -453,8 +453,10 @@ struct Round {
     deny_seen: [bool; deny::HOOK_COUNT],
     taken: [u8; SLOTS],
     /// Lot 2.8h: the child's refusals the trusted-installer window's ring
-    /// also wrote (a window was open in the kernel), taken as its own.
+    /// also wrote (a window was open in the kernel), taken as its own; the
+    /// review of #687: one per planned attempt, by slot, as `deny_seen`.
     window_taken: u32,
+    window_seen: [bool; deny::HOOK_COUNT],
 }
 
 /// Lot 2.8f: by hand — the deny hooks are more than 32, past the arrays
@@ -467,6 +469,7 @@ impl Default for Round {
             deny_seen: [false; deny::HOOK_COUNT],
             taken: [0; SLOTS],
             window_taken: 0,
+            window_seen: [false; deny::HOOK_COUNT],
         }
     }
 }
@@ -669,9 +672,11 @@ impl Round {
     /// such a refusal while a window was open (an outsider's refusal, which
     /// NN-L-AT-002 signs High): taken when it names the child by its tgid
     /// AND its start (the agent's own spawn, no other process's) and an
-    /// attempt the round planned on its own targets
-    /// ([`deny::DenyExpect::window_matches`]). Any other refusal of the
-    /// child — an attempt on the agent, another target — stays signed.
+    /// attempt the round planned on its own targets, its device compared
+    /// ([`deny::DenyExpect::window_matches`]) — once per planned attempt
+    /// (the review of #687). Any other refusal of the child — an attempt on
+    /// the agent, another target or device, a second record of one
+    /// attempt — stays signed.
     fn take(&mut self, e: &Event, count: bool) -> bool {
         if let Event::WindowRecord {
             tgid,
@@ -679,21 +684,23 @@ impl Round {
             kind: nn_model::WindowRecordKind::OutsiderRefused,
             operation: Some(op),
             detail,
+            target_dev,
             ..
         } = e
         {
             // the start is read only once the child is spawned (its pid known)
-            let child = *tgid == self.id.child.pid && self.id.child_start == Some(*start_ticks);
-            let planned = self
-                .id
-                .deny
-                .as_ref()
-                .is_some_and(|d| d.window_matches(*op, *detail));
-            if child && planned {
-                self.window_taken += 1;
-                return true;
+            if *tgid != self.id.child.pid || self.id.child_start != Some(*start_ticks) {
+                return false;
             }
-            return false;
+            let Some(d) = self.id.deny.as_ref() else {
+                return false;
+            };
+            let Some(k) = d.window_matches(*op, *target_dev, *detail, &self.window_seen) else {
+                return false;
+            };
+            self.window_seen[d.records[k].slot] = true;
+            self.window_taken += 1;
+            return true;
         }
         if let Event::FsProtectDenial {
             pid, timestamp_ns, ..

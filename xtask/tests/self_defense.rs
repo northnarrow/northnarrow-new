@@ -915,7 +915,7 @@ fn a_key_file_is_kept_and_every_record_carries_its_class() {
     in_order(
         body(&i, "emit_denial"),
         &[
-            "crate::window_tree::nn_window_class(u64::from(operation), key.ino) as u8",
+            "crate::window_tree::nn_window_class(u64::from(operation), key.ino, key.dev) as u8",
             "FS_PROTECT_EVENTS.reserve::<FsProtectDenialRaw>(0)",
             "(*raw_ptr).window = window;",
             "entry.submit(0);",
@@ -929,6 +929,10 @@ fn a_key_file_is_kept_and_every_record_carries_its_class() {
             "denial_class(true, caller_is_member(&g))",
             "if class == DENIAL_WINDOW_OUTSIDER {",
             "WINDOW_EVENT_OUTSIDER_REFUSED",
+            // lot 2.8h: with the target's device (the self-test's take
+            // compares it)
+            "detail,",
+            "dev as u32,",
         ],
     )
     .unwrap();
@@ -1330,7 +1334,7 @@ fn the_fork_span_and_a_traced_caller_are_guarded_and_let_throughs_take_no_class(
         body(&i, "emit_denial"),
         &[
             "if northnarrow_common::window_tree::window_classes(operation) {",
-            "crate::window_tree::nn_window_class(u64::from(operation), key.ino) as u8",
+            "crate::window_tree::nn_window_class(u64::from(operation), key.ino, key.dev) as u8",
             "northnarrow_common::wire::DENIAL_WINDOW_NONE",
             "FS_PROTECT_EVENTS.reserve::<FsProtectDenialRaw>(0)",
         ],

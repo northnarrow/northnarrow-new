@@ -328,7 +328,7 @@ unsafe fn caller_facts(task: *const u8) -> CallerFacts {
 
 #[inline(always)]
 fn record(kind: u8, class: u8, operation: u8, generation: u64, tgid: u32, start: u64, detail: u64) {
-    emit_window_event(kind, class, operation, generation, tgid, start, detail);
+    emit_window_event(kind, class, operation, generation, tgid, start, detail, 0);
 }
 
 /// The kernel closes the window `g` (`why`: `CLOSE_ROOT_*`), signed.
@@ -507,12 +507,13 @@ unsafe fn caller_is_member(g: &FsGrantV2) -> bool {
 
 /// A refusal's context class (`window_tree::denial_class`) for the calling
 /// process; an outsider's refusal while the window is open is also written
-/// to the window's ring (`operation`, `detail`: the denial's code and its
-/// target), High in the agent. The denial record's `window` byte. A global
-/// function: the denial emitter is inlined into every deny program.
+/// to the window's ring (`operation`, `detail`, `dev`: the denial's code,
+/// its target and the target's device — lot 2.8h, its low 32 bits), High in
+/// the agent (a read-mode access Low). The denial record's `window` byte. A
+/// global function: the denial emitter is inlined into every deny program.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub extern "C" fn nn_window_class(operation: u64, detail: u64) -> u64 {
+pub extern "C" fn nn_window_class(operation: u64, detail: u64, dev: u64) -> u64 {
     // SAFETY: as above.
     unsafe {
         let s = session();
@@ -526,7 +527,7 @@ pub extern "C" fn nn_window_class(operation: u64, detail: u64) -> u64 {
         if class == DENIAL_WINDOW_OUTSIDER {
             let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
             let start = process_start(bpf_get_current_task() as *const u8).unwrap_or(0);
-            record(
+            emit_window_event(
                 WINDOW_EVENT_OUTSIDER_REFUSED,
                 class,
                 operation as u8,
@@ -534,6 +535,7 @@ pub extern "C" fn nn_window_class(operation: u64, detail: u64) -> u64 {
                 tgid,
                 start,
                 detail,
+                dev as u32,
             );
         }
         u64::from(class)

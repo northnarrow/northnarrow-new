@@ -283,9 +283,11 @@ pub static WINDOW_EVENT_DROPS: PerCpuArray<u64> = PerCpuArray::pinned(1, 0);
 /// or, when the ring is full, a drop counted on this CPU (the number is
 /// spent all the same, so the gap is visible). The caller's decision never
 /// depends on the record (a refusal whose record is lost is still a
-/// refusal). Lot 2.3's hooks call it (`crate::window_tree`).
+/// refusal). Lot 2.3's hooks call it (`crate::window_tree`). Lot 2.8h:
+/// `dev`, a refusal's device (`WindowEventRaw::target_dev`), 0 for a
+/// record that refuses nothing.
 #[inline(always)]
-pub fn emit_window_event(kind: u8, class: u8, operation: u8, generation: u64, tgid: u32, start_ticks: u64, detail: u64) {
+pub fn emit_window_event(kind: u8, class: u8, operation: u8, generation: u64, tgid: u32, start_ticks: u64, detail: u64, dev: u32) {
     let seq = match WINDOW_EVENT_SEQ.get_ptr_mut(0) {
         // SAFETY: this CPU's slot of a per-CPU array, written by this
         // program alone while it runs (no preemption inside a BPF program).
@@ -311,7 +313,8 @@ pub fn emit_window_event(kind: u8, class: u8, operation: u8, generation: u64, tg
                 (*ev).kind = kind;
                 (*ev).class = class;
                 (*ev).operation = operation;
-                (*ev)._pad = [0; 5];
+                (*ev)._pad = 0;
+                (*ev).target_dev = dev;
             }
             entry.submit(0);
         }

@@ -909,7 +909,9 @@ pub(crate) fn process_event(
         // the tree, the window closed by the kernel. The kernel acted
         // already, so neither the rule engine nor the executor runs: it is
         // signed by NN-L-AT-002 (its severity by the record's class, High
-        // never lower for an outsider, a kept refusal, an eviction), every
+        // never lower for a kept refusal, an eviction, an outsider's
+        // refusal — lot 2.8h: but an outsider's read-mode access, Low as
+        // NN-L-AT-001 signs every one), every
         // one — bounded in the kernel (an outsider's record is written with
         // its denial, past the denial budgets; an eviction or a close once
         // per member), never coalesced (each carries its CPU's sequence
@@ -952,7 +954,7 @@ pub(crate) fn process_event(
                     "VERDICT (rule)"
                 );
                 if let Some(sink) = detection_sink {
-                    let outcome = window_record_outcome(*kind, *detail);
+                    let outcome = window_record_outcome(*kind, *operation, *detail);
                     sink.record_denial(
                         &event,
                         &verdict,
@@ -1324,10 +1326,22 @@ fn budget_admit_sole_trace(rule: &str, uid: u32) -> Admit {
 }
 
 /// Lot 2.3a: what the kernel did about a window ring's record, as the
-/// signed detection's response names it.
-fn window_record_outcome(kind: nn_model::WindowRecordKind, detail: u64) -> String {
+/// signed detection's response names it. The review of #687: an outsider's
+/// read-mode access is the hook's verdict, as NN-L-AT-001's record of it
+/// says (`ptrace_read::response`): from 6.16 the kernel may let it through.
+fn window_record_outcome(
+    kind: nn_model::WindowRecordKind,
+    operation: Option<nn_model::FsProtectOperation>,
+    detail: u64,
+) -> String {
     use nn_model::WindowRecordKind as K;
     match kind {
+        K::OutsiderRefused if operation == Some(nn_model::FsProtectOperation::PtraceRead) => {
+            "the hook refused (outside the trusted-installer window's tree); the kernel's \
+             outcome not observed (a read-mode access check, which the kernel may let through \
+             past the hook)"
+                .to_string()
+        }
         K::OutsiderRefused => {
             "denied in kernel (outside the trusted-installer window's tree)".to_string()
         }
@@ -1650,6 +1664,29 @@ mod tests {
         );
     }
 
+    /// The review of #687 (F1): an outsider's read-mode access during a
+    /// window is the hook's verdict — the signed response never says the
+    /// kernel denied it (from 6.16 the kernel may let it through), as
+    /// NN-L-AT-001's record of the same refusal does not; every other
+    /// outsider's refusal is still a denial in kernel.
+    #[test]
+    fn an_outsider_s_read_in_a_window_is_the_hook_s_verdict_not_a_kernel_denial() {
+        use nn_model::{FsProtectOperation as Op, WindowRecordKind as K};
+        let read = window_record_outcome(K::OutsiderRefused, Some(Op::PtraceRead), 6580);
+        assert!(read.starts_with("the hook refused"), "{read}");
+        assert!(read.contains("outcome not observed"), "{read}");
+        assert!(!read.contains("denied in kernel"), "{read}");
+        assert_eq!(
+            common::ptrace_read::response(0).split(';').next(),
+            Some("the hook refused"),
+            "NN-L-AT-001's words"
+        );
+        for op in [Op::Ptrace, Op::Signal, Op::Unlink, Op::CgroupLimit] {
+            let o = window_record_outcome(K::OutsiderRefused, Some(op), 6580);
+            assert!(o.starts_with("denied in kernel (outside the trusted"), "{op}: {o}");
+        }
+    }
+
     /// Lot 2.3a (named): a window ring's record is signed by NN-L-AT-002
     /// outside the engine, every one — 300 outsiders refused while a window
     /// is open are 300 records, High, each naming the refused operation and
@@ -1715,6 +1752,7 @@ mod tests {
             class,
             operation: (kind == K::OutsiderRefused).then_some(Op::Unlink),
             detail,
+            target_dev: 0,
             seq: u64::from(tgid),
             cpu: 0,
             boot_ns: 1,
@@ -2285,6 +2323,7 @@ mod tests {
                 },
                 operation: outsider.then_some(Op::Unlink),
                 detail: 0,
+                target_dev: 0,
                 seq: u64::from(pid),
                 cpu: 0,
                 boot_ns: 1,

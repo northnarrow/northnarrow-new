@@ -1130,12 +1130,13 @@ fn the_child_s_window_opens_before_its_spawn() {
 }
 
 /// Lot 2.8h: a record of the trusted-installer window's ring of a refusal
-/// (`kind`), by `tgid` (start `start`), of `op` on `detail`.
+/// (`kind`), by `tgid` (start `start`), of `op` on `detail` and `dev`.
 fn window_record(
     kind: nn_model::WindowRecordKind,
     tgid: u32,
     start: u64,
     op: FsProtectOperation,
+    dev: u32,
     detail: u64,
 ) -> Event {
     Event::WindowRecord {
@@ -1146,6 +1147,7 @@ fn window_record(
         class: nn_model::WindowClass::Outsider,
         operation: Some(op),
         detail,
+        target_dev: dev,
         seq: 1,
         cpu: 0,
         boot_ns: TS,
@@ -1169,19 +1171,104 @@ fn the_child_s_refusals_the_window_s_ring_wrote_are_its_own() {
         records.len() > 20,
         "a deny round plans every hook's attempt"
     );
-    for e in &records {
-        let r = window_record(
+    let of = |e: &deny::Expected| {
+        window_record(
             nn_model::WindowRecordKind::OutsiderRefused,
             CHILD,
             CHILD_START,
             e.op,
+            e.dev.map_or(0, |d| u32::try_from(d).expect("a planned device fits")),
             e.ino.unwrap_or(0),
-        );
-        assert!(probe.observe(&r), "the child's {:?} taken", e.op);
+        )
+    };
+    for e in &records {
+        assert!(probe.observe(&of(e)), "the child's {:?} taken", e.op);
+    }
+    assert_eq!(probe.window_taken_for_tests(), records.len() as u32);
+    // the review of #687: one record per planned attempt — a second of any
+    // is signed
+    for e in &records {
+        assert!(!probe.observe(&of(e)), "a second {:?}", e.op);
     }
     assert_eq!(probe.window_taken_for_tests(), records.len() as u32);
     // the deny hooks' proof is still their own refusals: none is seen yet
     assert!(probe.deny_seen_for_tests().is_empty());
+}
+
+/// The review of #687 (F2): the window record's device is compared as the
+/// refusal's own record's is — another signal to the target, the planned
+/// inode number on another device, a BPF object of a kind no step planned
+/// are signed — and each planned attempt is taken once: a second map or
+/// program handle (the plan cannot name the object's id) is signed.
+#[test]
+fn a_window_record_is_taken_on_its_planned_device_once_per_attempt() {
+    use nn_model::WindowRecordKind as K;
+    let probe = probe_with_round(&make_nonce().unwrap());
+    probe.set_child_start_for_tests(CHILD_START);
+    let rec = |op, dev: u32, detail| window_record(K::OutsiderRefused, CHILD, CHILD_START, op, dev, detail);
+    let plan = deny().records;
+    let of = |op| plan.iter().find(|e| e.op == op).copied().expect("planned");
+    let sig = of(FsProtectOperation::Signal);
+    let target = sig.ino.expect("the signal's target");
+    let signal = deny::SIGNAL as u32;
+    assert!(!probe.observe(&rec(sig.op, libc::SIGTERM as u32, target)), "another signal");
+    let unlink = of(FsProtectOperation::Unlink);
+    let (dev, ino) = (unlink.dev.expect("a device") as u32, unlink.ino.expect("an inode"));
+    assert!(!probe.observe(&rec(unlink.op, dev + 1, ino)), "another device");
+    let handle = FsProtectOperation::BpfHandle;
+    assert!(!probe.observe(&rec(handle, 3, 41)), "a BPF object of another kind");
+    assert_eq!(probe.window_taken_for_tests(), 0);
+    assert!(probe.observe(&rec(sig.op, signal, target)));
+    assert!(!probe.observe(&rec(sig.op, signal, target)), "one per attempt");
+    assert!(probe.observe(&rec(unlink.op, dev, ino)));
+    assert!(!probe.observe(&rec(unlink.op, dev, ino)), "one per attempt");
+    // the map's and the program's step, any id, each once
+    assert!(probe.observe(&rec(handle, 1, 41)));
+    assert!(!probe.observe(&rec(handle, 1, 42)), "a second map");
+    assert!(probe.observe(&rec(handle, 2, 43)));
+    assert!(!probe.observe(&rec(handle, 2, 44)), "a second program");
+    assert_eq!(probe.window_taken_for_tests(), 4);
+}
+
+/// The review of #687 (F2): a window record that arrives after its round
+/// ended is taken by the round kept for its late events, as the refusal's
+/// own record is; once the next round ended too, it is signed.
+#[test]
+fn a_late_window_record_is_taken_by_its_round_until_the_next_one_ends() {
+    use nn_model::WindowRecordKind as K;
+    let _g = degradation::TEST_LOCK.lock();
+    let sig = deny()
+        .records
+        .into_iter()
+        .find(|e| e.op == FsProtectOperation::Signal)
+        .expect("the signal step");
+    let rec = window_record(
+        K::OutsiderRefused,
+        CHILD,
+        CHILD_START,
+        sig.op,
+        deny::SIGNAL as u32,
+        sig.ino.expect("the signal's target"),
+    );
+    let probe = probe_with_round(&make_nonce().unwrap());
+    probe.set_child_start_for_tests(CHILD_START);
+    probe.end_round_for_tests(&full_report(), &checks_ok(), Duration::ZERO, None);
+    let next = Window {
+        pid: CHILD + 7,
+        from_ns: UNTIL + 1,
+        until_ns: u64::MAX,
+    };
+    probe.open_round_for_tests(&make_nonce().unwrap(), AGENT, EXE, next, Some(deny()));
+    assert!(probe.observe(&rec), "late, the round before's");
+    assert!(!probe.observe(&rec), "once");
+    assert_eq!(probe.window_taken_for_tests(), 0, "never the open round's");
+    probe.end_round_for_tests(&full_report(), &checks_ok(), Duration::ZERO, None);
+    let mut again = rec.clone();
+    if let Event::WindowRecord { seq, .. } = &mut again {
+        *seq = 2;
+    }
+    assert!(!probe.observe(&again), "two rounds back: signed");
+    degradation::reset_for_tests();
 }
 
 /// Lot 2.8h: the defence against an outsider holds — a window record is the
@@ -1199,7 +1286,7 @@ fn a_window_record_of_anyone_else_or_of_another_target_stays_signed() {
         .find(|e| e.op == FsProtectOperation::Signal)
         .expect("the signal step");
     let ours = |tgid: u32, start: u64, op: FsProtectOperation, detail: u64| {
-        window_record(K::OutsiderRefused, tgid, start, op, detail)
+        window_record(K::OutsiderRefused, tgid, start, op, deny::SIGNAL as u32, detail)
     };
     let target = e.ino.expect("the signal's target");
     let probe = probe_with_round(&make_nonce().unwrap());
@@ -1222,7 +1309,14 @@ fn a_window_record_of_anyone_else_or_of_another_target_stays_signed() {
     )));
     // a record of the ring that refuses nothing, or an eviction
     for k in [K::Close, K::Eviction] {
-        assert!(!probe.observe(&window_record(k, CHILD, CHILD_START, e.op, target)));
+        assert!(!probe.observe(&window_record(
+            k,
+            CHILD,
+            CHILD_START,
+            e.op,
+            deny::SIGNAL as u32,
+            target
+        )));
     }
     assert_eq!(probe.window_taken_for_tests(), 0);
     // the round planned no deny attempt (a host-wide window): nothing taken
