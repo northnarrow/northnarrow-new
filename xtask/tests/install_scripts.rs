@@ -11858,10 +11858,11 @@ fn the_package_s_files_are_kept_by_their_inodes_until_the_previous_set_is_gone()
         &dir,
         &prelude,
         &format!(
-            "TXN_DIR={txn}; PKG_HANDOVER=1; new_ver=n; pkg_handover_rolled_back start x 2>/dev/null; echo rc=$?"
+            "TXN_DIR={txn}; PKG_HANDOVER=1; new_ver=n; pkg_keep_restore_all; echo rc=$?; \
+             pkg_handover_rolled_back start x 2>/dev/null; echo rc2=$?"
         ),
     );
-    assert!(out.contains("rc=0"), "{out}{err}");
+    assert!(out.contains("rc=0\nrc2=0"), "{out}{err}");
     assert_eq!(
         ino(&dir.join("bin/nn-admin")),
         admin0,
@@ -11903,6 +11904,108 @@ fn the_package_s_files_are_kept_by_their_inodes_until_the_previous_set_is_gone()
         "        if (( ${HANDOVER:-0} || ${PKG_HANDOVER:-0} )) && handover_restore_role \"$p\"; then continue; fi"
     ));
     assert!(read("deploy/release/pkg/postrm.sh").contains("rm -f \"${f%/*}/.${f##*/}.nn-keep\""));
+}
+
+/// Named test (the fourth re-check of #685, rev5 lab U3 on Ubuntu 24.04
+/// and AlmaLinux 9): a package upgrade that failed after the predecessor's
+/// release put its kept files back after the restored agent had started;
+/// that agent's set protects the inodes in place at its start (the new
+/// package's units), so the four moves were refused — signed High against
+/// our own installer — and the units stayed the new version's. Every kept
+/// file now goes back by its own inode in txn_restore, before the units
+/// start; a file that cannot go back fails the restore (said), and nothing
+/// moves a kept file once the restored agent runs.
+#[test]
+fn the_package_s_kept_files_go_back_before_the_restored_agent_starts() {
+    use std::os::unix::fs::MetadataExt;
+    let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+    let dir = pkg_case("pkg-keep-before-start");
+    let t = dir.display().to_string();
+    fs::create_dir_all(dir.join("units")).unwrap();
+    fs::create_dir_all(dir.join("ktxn")).unwrap();
+    // the previous package's files, kept by their inodes; the unpack put
+    // new ones in place
+    let mut kept = Vec::new();
+    for f in ["units/northnarrow-agent.service", "units/northnarrow.slice"] {
+        let k = dir.join(f.replace('/', "/.") + ".nn-keep");
+        fs::write(&k, format!("old {f}")).unwrap();
+        fs::write(dir.join(f), format!("new {f}")).unwrap();
+        kept.push((f, ino(&k)));
+    }
+    fs::write(
+        dir.join("ktxn/keep"),
+        format!("{t}/units/northnarrow-agent.service\n\n{t}/units/northnarrow.slice\n{t}/units/never-kept\n"),
+    )
+    .unwrap();
+    let (_, out, err) = pkg_run(
+        &dir,
+        "",
+        "TXN_DIR=$T/ktxn; pkg_keep_restore_all; echo rc=$?",
+    );
+    assert!(out.contains("rc=0"), "{out}{err}");
+    for (f, i) in &kept {
+        assert_eq!(ino(&dir.join(f)), *i, "{f}: back by its own inode");
+        assert!(fs::read_to_string(dir.join(f)).unwrap().starts_with("old "));
+    }
+    assert!(!dir.join("units/.northnarrow.slice.nn-keep").exists());
+    // a kept file that cannot go back (here a directory in its place):
+    // said, and the restore fails; the others still go back
+    fs::write(dir.join("units/.northnarrow.slice.nn-keep"), "old").unwrap();
+    fs::remove_file(dir.join("units/northnarrow.slice")).unwrap();
+    fs::create_dir_all(dir.join("units/northnarrow.slice/x")).unwrap();
+    fs::write(dir.join("units/.northnarrow-agent.service.nn-keep"), "old").unwrap();
+    let (_, out, err) = pkg_run(
+        &dir,
+        "",
+        "TXN_DIR=$T/ktxn; pkg_keep_restore_all; echo rc=$?",
+    );
+    assert!(out.contains("rc=1"), "{out}{err}");
+    assert!(
+        err.contains(&format!(
+            "could not put {t}/units/northnarrow.slice back by its own inode"
+        )),
+        "{err}"
+    );
+    assert!(
+        !dir.join("units/.northnarrow-agent.service.nn-keep")
+            .exists(),
+        "{err}"
+    );
+    // no list: nothing to do
+    let (_, out, err) = pkg_run(
+        &dir,
+        "",
+        "TXN_DIR=$T/none; pkg_keep_restore_all; echo rc=$?",
+    );
+    assert!(out.contains("rc=0"), "{out}{err}");
+    // the source: txn_restore puts them back (a failure fails it), the
+    // restored agent starts after txn_restore, and the record of the
+    // rollback moves nothing
+    let restore = shell_fn("deploy/install.sh", "txn_restore");
+    let targets = restore.find("    done < \"$TXN_DIR/targets\"\n").unwrap();
+    let call = restore
+        .find("    if (( ${PKG_HANDOVER:-0} )); then pkg_keep_restore_all || bad=1; fi\n")
+        .expect("txn_restore puts the kept files back, a failure fails it");
+    assert!(targets < call);
+    let rollback = shell_fn("deploy/install.sh", "txn_rollback");
+    let r = rollback.find("    txn_restore || txn_stuck").unwrap();
+    let st = rollback
+        .find("        start_units \"${UNITS_TO_RESTART[@]}\"")
+        .unwrap();
+    let rb = rollback
+        .find("then pkg_handover_rolled_back \"$stage\" \"$reason\"; fi")
+        .unwrap();
+    assert!(r < st && st < rb);
+    let said = shell_fn("deploy/install.sh", "pkg_handover_rolled_back");
+    let code: String = said
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !code.contains("pkg_keep_restore") && !code.contains("mv ") && !code.contains(".nn-keep"),
+        "{said}"
+    );
 }
 
 /// Lot 2.4d: `NN_PKG_PENDING` as mk-packages renders it into the

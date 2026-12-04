@@ -1099,7 +1099,10 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   once more after that refusal, and moves the new role binaries aside
   inside its window before the pins go, so a watchdog restarted for ever
   on a systemd older than 254 no longer brings the new agent back before
-  the files are), keeps a call's record only until its
+  the files are; a failed package upgrade puts its kept files, the units
+  among them, back by their own inodes before the restored agent starts,
+  where they were moved after it and refused, signed High against our
+  own installer, and the units stayed the new version's), keeps a call's record only until its
   second check and only for a file on a device of the frozen code (a
   user's FUSE or tmpfs files take none of the 32,768 slots), and names
   each cause of a lost mapping, a refused reservation by its errno. A copy of

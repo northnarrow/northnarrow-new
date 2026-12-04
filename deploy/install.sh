@@ -1412,6 +1412,10 @@ txn_restore() {
             bad=1
         fi
     done < "$TXN_DIR/targets"
+    # the fourth re-check of #685 (rev5 lab, U3): the package's other files
+    # (its units, its data tree) back by their own inodes here, before the
+    # restored agent starts (pkg_keep_restore_all)
+    if (( ${PKG_HANDOVER:-0} )); then pkg_keep_restore_all || bad=1; fi
     while IFS= read -r p; do
         [[ -n "$p" ]] || continue
         if [[ -e "$p" || -L "$p" ]] && ! rm -f "$p"; then
@@ -3613,6 +3617,28 @@ pkg_keep_restore() {   # <path>: back by its own inode
     k=$(pkg_keep_of "$1")
     [[ -f $k && ! -L $k ]] && mv -fT -- "$k" "$1"
 }
+# The fourth re-check of #685 (rev5 lab, U3: a package upgrade that failed
+# after the predecessor's release, on Ubuntu 24.04 and AlmaLinux 9): the
+# kept files were put back after the restored agent had started, and its
+# set protects the inodes in place at its start (the new package's units):
+# the four moves were refused, signed High against our own installer, and
+# the units stayed the new version's. Every kept file goes back by its own
+# inode in txn_restore, before the units start (the set of the restored
+# agent then names those); 1 when one could not.
+pkg_keep_restore_all() {
+    local f k bad=0
+    [[ -n ${TXN_DIR:-} && -f $TXN_DIR/keep ]] || return 0
+    while IFS= read -r f; do
+        [[ -n $f ]] || continue
+        k=$(pkg_keep_of "$f")
+        [[ -f $k && ! -L $k ]] || continue
+        if ! mv -fT -- "$k" "$f"; then
+            echo "$NN_SELF: could not put $f back by its own inode ($k)" >&2
+            bad=1
+        fi
+    done < "$TXN_DIR/keep"
+    return "$bad"
+}
 pkg_keep_drop() {
     local f
     [[ -n ${TXN_DIR:-} && -f $TXN_DIR/keep ]] || return 0
@@ -4255,14 +4281,8 @@ pkg_handover_done() {
 # manager records the new one — said where the package manager's next run
 # reads it.
 pkg_handover_rolled_back() {   # <stage> <reason>
-    local f
-    # the package's other files back by their own inodes too (the data
-    # tree): the restored set protects those, never a reused number
-    if [[ -n ${TXN_DIR:-} && -f $TXN_DIR/keep ]]; then
-        while IFS= read -r f; do
-            [[ -n $f ]] && { pkg_keep_restore "$f" || true; }
-        done < "$TXN_DIR/keep"
-    fi
+    # the package's other files went back by their own inodes in
+    # txn_restore, before the restored agent started (pkg_keep_restore_all)
     rm -f -- "$PKG_HANDOVER_FILE"
     # lot 2.4d: the files are the previous version's again
     rm -f -- "$(pkg_pending_file)" || pending_name_left
