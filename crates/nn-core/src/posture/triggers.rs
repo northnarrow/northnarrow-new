@@ -5675,6 +5675,7 @@ mod tests {
             class: nn_model::WindowClass::Outsider,
             operation: Some(Op::Unlink),
             detail: 8,
+            target_dev: 0,
             seq: 1,
             cpu: 0,
             boot_ns: 1,

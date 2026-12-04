@@ -225,13 +225,18 @@ const KNOWN: &[(&str, usize, &str)] = &[
         // re-check 2 of #563 (R2-4): 36 → 38, no new I/O — two
         // `off_the_runtime(` around the child's spawn and its error path's
         // removal of the probe file
-        38,
+        // lot 2.8h: 38 → 39, the child's start read once a round right after
+        // its spawn (`proc_start_ticks`, its /proc/<pid>/stat), off the
+        // runtime — with its pid, what names it in the trusted-installer
+        // window's ring; `observe` still matches in memory only
+        39,
         "the probe's own task (its marker files, sleeps, child processes; R13, lab PR 271: in \
          debug-trigger builds the lab's `debug-probe-blind` file, read once a round; lot 280c: \
          the attach checks' reads, the child's reap off the runtime; lot 302: the deny \
          self-test's targets, its target process ended off the runtime, the lab's \
-         `debug-deny-*` files) and the probe child's steps (`run_child`, another process); \
-         `observe` matches an event in memory and counts a module load",
+         `debug-deny-*` files; lot 2.8h: the child's start, read off the runtime after its \
+         spawn) and the probe child's steps (`run_child`, another process); `observe` matches \
+         an event in memory and counts a module load",
     ),
     (
         "crates/nn-core/src/canary/detector.rs",

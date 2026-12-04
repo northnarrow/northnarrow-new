@@ -609,6 +609,11 @@ pub enum Event {
         /// `window_tree::EVICT_*`) and file verdict (second byte), a
         /// close's cause (`window_tree::CLOSE_*`).
         detail: u64,
+        /// Lot 2.8h: a refusal's device, the low 32 bits of its denial's
+        /// `target_dev` (`wire::WindowEventRaw::target_dev`); 0 for a record
+        /// that refuses nothing.
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        target_dev: u32,
         /// The ring's per-CPU sequence number, from 1: a gap is a record the
         /// ring could not take (`wire::WINDOW_EVENT_DROPS_MAP_NAME`).
         seq: u64,
@@ -693,7 +698,9 @@ impl core::fmt::Display for WindowRecordKind {
 pub enum WindowClass {
     /// No window was open.
     NoWindow,
-    /// An outsider refused while a window is open (High, never lower).
+    /// An outsider refused while a window is open (High; lot 2.8h: a
+    /// read-mode access Low, as NN-L-AT-001 signs every one — of the
+    /// agent's family or of a member, the record does not tell which).
     Outsider,
     /// A member the window keeps a refusal for (High, never lower).
     Kept,
@@ -2307,6 +2314,7 @@ impl From<&crate::wire::WindowEventRaw> for Event {
             class: WindowClass::from_wire(raw.class),
             operation: (raw.operation != 0).then(|| FsProtectOperation::from_wire(raw.operation)),
             detail: raw.detail,
+            target_dev: raw.target_dev,
             seq: raw.seq,
             cpu: raw.cpu,
             boot_ns: raw.boot_ns,
@@ -2820,7 +2828,8 @@ mod tests {
             kind: crate::wire::WINDOW_EVENT_OUTSIDER_REFUSED,
             class: crate::wire::DENIAL_WINDOW_OUTSIDER,
             operation: crate::wire::FS_OP_FD_RECEIVE,
-            _pad: [0; 5],
+            _pad: 0,
+            target_dev: 0x0803,
         };
         let e = Event::from(&raw);
         match &e {
@@ -2832,6 +2841,7 @@ mod tests {
                 class,
                 operation,
                 detail,
+                target_dev,
                 seq,
                 cpu,
                 boot_ns,
@@ -2848,6 +2858,7 @@ mod tests {
                     ),
                     (4242, 1234, 7, 0xabcd, 41, 3, 9_000)
                 );
+                assert_eq!(*target_dev, 0x0803);
                 assert_eq!(*kind, WindowRecordKind::OutsiderRefused);
                 assert_eq!(*class, WindowClass::Outsider);
                 assert_eq!(*operation, Some(FsProtectOperation::FdReceive));
@@ -2861,15 +2872,17 @@ mod tests {
             Event::WindowRecord {
                 operation: Some(FsProtectOperation::FdReceive),
                 class: WindowClass::Outsider,
+                target_dev: 0x0803,
                 seq: 41,
                 ..
             }
         ));
-        // a close refuses nothing: no operation, none written
+        // a close refuses nothing: no operation, no device, none written
         let close = crate::wire::WindowEventRaw {
             kind: crate::wire::WINDOW_EVENT_CLOSE,
             class: crate::wire::DENIAL_WINDOW_NONE,
             operation: 0,
+            target_dev: 0,
             ..raw
         };
         let e = Event::from(&close);
@@ -2884,6 +2897,7 @@ mod tests {
         ));
         let json = serde_json::to_string(&e).unwrap();
         assert!(!json.contains("operation"), "{json}");
+        assert!(!json.contains("target_dev"), "{json}");
     }
 
     /// Lot 356: the model's sole traces are the wire's, byte for byte.

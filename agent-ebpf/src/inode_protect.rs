@@ -767,7 +767,7 @@ fn emit_denial(operation: u8, key: InodeKey) -> bool {
     // A record of what was let through takes none (the review of #647: the
     // agent's supervision signals are no outsider's refused attempt).
     let window = if northnarrow_common::window_tree::window_classes(operation) {
-        crate::window_tree::nn_window_class(u64::from(operation), key.ino) as u8
+        crate::window_tree::nn_window_class(u64::from(operation), key.ino, key.dev) as u8
     } else {
         northnarrow_common::wire::DENIAL_WINDOW_NONE
     };

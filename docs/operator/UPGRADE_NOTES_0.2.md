@@ -1010,3 +1010,52 @@ window before it drops their pins: on a systemd older than 254 (RHEL 9,
 Ubuntu 22.04, Debian 12), a new watchdog that does not start is
 restarted every 2 s and pulled the new agent back before the previous
 files were, and the rollback ended unfinished (exit 4).
+
+## 24. Fewer records while a window is open: systemd's I/O weight, the deny self-test, reads of protected processes (lot 2.8h)
+
+Nothing to do at the upgrade. What changes in the signed records:
+
+- **PID 1's default I/O weight in the agent's slice or units goes
+  through.** systemd writes `io.bfq.weight` as a bare weight (`100`), the
+  kernel reads it back as `default 100`; on an AlmaLinux 9 host (BFQ
+  registered) a package transaction that made systemd enable the `io`
+  controller had this write refused and signed High (`cgroup_limit` by
+  PID 1, `NN-L-AT-001` and `NN-L-AT-002`), followed by a reload the agent
+  asked systemd for. Both forms of the same weight now go through for
+  PID 1; any other value is still refused and signed, as before.
+- **The deny self-test inside a window is not signed.** About 25 High
+  `NN-L-AT-002` records "outside the trusted-installer window's tree"
+  against a short-lived child of the agent, once a minute while a window
+  was open, no longer appear: the agent takes them as its own. The journal
+  line `deny self-test: its refusals while a trusted-installer window was
+  open ... taken as its own` counts them. Only an attempt the round
+  planned is taken, on its planned target and device, once: a
+  `NN-L-AT-002` record of any other process, of another attempt of the
+  child, or a second record of one attempt stays.
+- **A read of a protected process during a window is Low.** `ps -eLf`,
+  `top` or `lsof` run outside the window's tree are refused a read-mode
+  access of the agent's processes and of the window's members (the
+  installer's processes); the window's copy of each refusal (`NN-L-AT-002`,
+  `ptrace_read`) is now Low instead of High. The record does not tell the
+  agent's processes from a member's, and says so: its target is "a process
+  the agent protects", and its response "the hook refused; the kernel's
+  outcome not observed" (no longer "denied in kernel"). Why Low for a
+  member too: the read is refused only while the window is open, and
+  process monitors read every process, so each such High was a benign
+  tool's. A rule or a SIEM query that alerted on every High `NN-L-AT-002`
+  sees fewer of them; an attach-mode `ptrace`, a signal or any other
+  outsider's refusal during a window, of the agent or of a member, is
+  still High. `NN-L-AT-001`'s record of a read-mode refusal names its
+  target the same way.
+- **The window's ring carries the refused target's device.** Its records
+  keep their size (56 bytes): four bytes of padding now hold the low 32
+  bits of the refusal's `target_dev` (`target_dev` in the event; absent
+  when 0). A consumer that decodes the ring's raw records reads the same
+  fields at the same offsets as before.
+
+Unchanged, and worth knowing: a memory limit of the agent's units in a
+drop-in that is not a multiple of the page size (a byte count such as
+`MemoryMax=1500000000`) is rounded down to the page by the kernel, and
+systemd writes the unrounded bytes again at each later realisation of the
+unit, which the guard refuses as another value. Write memory limits in `M`
+or `G` (systemd's percentages are already page multiples).

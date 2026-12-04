@@ -1085,6 +1085,18 @@ not cause as an incident.
   would apply it. The refusal is signed. *Workaround:* run
   `sudo systemctl daemon-reload` before you restart the agent.
   *Evidence:* lot 273b; internal check Phase 3, appendix A (C100).
+- **A memory limit that is not a page multiple is refused at its next
+  realisation.** PID 1 may write back a limit of the agent's units only as
+  the value the kernel holds (an I/O weight in either of its forms, since
+  lot 2.8h). The kernel rounds a memory limit down to the page; a drop-in
+  that gives one in bytes that are not a page multiple
+  (`MemoryMax=1500000000`) is applied at the unit's start, and systemd's
+  next write of the unrounded bytes (a `daemon-reload`, a package
+  transaction) is refused and signed as a change of the unit. *For you:*
+  write memory limits of our units in `M` or `G` (systemd's percentages
+  are page multiples already). *Evidence:*
+  `init_writes_only_the_value_expected_there`,
+  `another_io_weight_or_another_kind_is_still_refused`; lot 2.8h.
 - **A soft-reboot leaves the units `failed`.** `systemctl soft-reboot`
   (systemd 254 and later) cannot stop the agent: it survives with its
   protection, but the new userspace's systemd marks the units `failed`
@@ -1341,6 +1353,23 @@ not cause as an incident.
   BTF the open refusal is not armed, a signed degradation. *Evidence:*
   `the_memory_views_are_refused_at_their_open_with_the_hooks_decisions`;
   lot 367; internal check Phase 3b (F3b-1).
+- **A window member's memory, on kernels from 6.16.** While a
+  trusted-installer window per process tree is open, the agent refuses a
+  process outside the tree any access to the tree's members (the
+  installer and what it runs). From 6.16 the kernel lets a process with
+  `CAP_PERFMON` or `CAP_SYS_ADMIN` through a read-mode check the agent's
+  hook refused, and the open of the memory views (`environ`, `maps`,
+  `smaps`, `pagemap` and the like) is refused for the agent's own
+  processes only: such a root process outside the tree can read a
+  member's environment and memory map while the window is open. The
+  attempt is recorded Low (`ptrace_read`, "the hook refused; the kernel's
+  outcome not observed"), its target named as a process the agent
+  protects. An attach-mode access of a member (`/proc/<pid>/mem`, a
+  debugger, `process_vm_readv`), a signal, a limit or a move stays
+  refused and High. *For you:* keep secrets out of an installer's
+  environment, as you would outside a window. *Evidence:*
+  `an_outsider_s_read_of_a_window_member_is_named_as_the_record_knows_it`;
+  lots 367 and 2.8h (from the code, not measured in the lab).
 - **A cgroup BPF program on the agent's cgroups can be found after the
   fact.** Outside a trusted-installer window, the kernel refuses a cgroup
   BPF program attached to `northnarrow.slice` or to the agent's unit

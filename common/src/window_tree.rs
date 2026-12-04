@@ -1644,8 +1644,9 @@ pub const fn shared_mapping(flags: u64) -> bool {
 
 /// A refusal's context class (the design's section 7): no tree window in
 /// force ([`DENIAL_WINDOW_NONE`]); one in force, and the caller outside its
-/// tree ([`DENIAL_WINDOW_OUTSIDER`], High, never lower) or a member it
-/// keeps the refusal for ([`DENIAL_WINDOW_KEPT`]).
+/// tree ([`DENIAL_WINDOW_OUTSIDER`], High — lot 2.8h: a read-mode access
+/// Low, as outside a window) or a member it keeps the refusal for
+/// ([`DENIAL_WINDOW_KEPT`]).
 #[inline(always)]
 pub const fn denial_class(tree_in_force: bool, member: bool) -> u8 {
     if !tree_in_force {
