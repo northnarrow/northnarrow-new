@@ -17025,9 +17025,10 @@ no level changed.
   dangling link was skipped) while the target stayed writable in the
   window. The freeze's list now holds the boot chain's configuration
   (`/etc/default` itself rename-only: the services that write its other
-  files are not refused), with no new kernel code and no pinned state
-  changed; two ratchets keep the list within the kernel's maps (frozen
-  names 63 of 64 in the worst case). A link the check reads, one in the
+  files are not refused); in this first round with no new kernel code and
+  no pinned state changed, two ratchets keeping the list within the
+  kernel's maps (frozen names 63 of 64 in the worst case; the fix round
+  below changed both). A link the check reads, one in the
   boot chain's frozen directories, and a frozen path that is itself a link
   are resolved step by step as the kernel resolves them; every place on
   the way must be held by the window, or, past a directory of a system
@@ -17069,10 +17070,120 @@ no level changed.
     both runs of this lot's build, B03 (`dnf reinstall chrony` in a
     window) failed: systemd's restart of `chronyd` was refused a directory
     in its new private `/tmp`; root-caused to a pre-existing behaviour of
-    the freeze (reproduced on `main`'s build, not on B03 there by chance)
-    and reported for a follow-up lot. Outside this lot too, as on
+    the freeze (reproduced on `main`'s build, not on B03 there by chance),
+    fixed in the fix round below. Outside this lot too, as on
     `main`: the file-capability rule's response took the capability
     dracut gives a file of the initramfs it builds in a window (reported).
     Each guest ended with the agent
     uninstalled under a tty, no unit, pin root or `.local` left, the guest
     powered off.
+  - **Fix round (the review of #688).** F4 is closed for the
+    configuration listed and for what the lab's inventory of a real
+    boot-chain upgrade (C131) found the window's members run, or read as
+    code, on each distribution; the rest is declared in KNOWN_LIMITATIONS,
+    not closed. Newly frozen: Debian 13's `/usr/share/kernel`,
+    `/etc/initramfs`, `/etc/cryptsetup-initramfs`, `/etc/ucf.conf`,
+    `/etc/needrestart`, EL's `/etc/selinux/config` and `semanage.conf`,
+    `/run/kernel`, and from the inventory `/etc/debconf.conf`,
+    `/etc/kernel-img.conf`, OpenSSL's configuration with EL's crypto
+    policies, `/etc/default`'s `mdadm`, `intel-microcode` and
+    `amd64-microcode`, dpkg's `/var/lib/dpkg/tmp.ci`, EL's
+    `/etc/sysconfig/kernel` and `kdump` and `/etc/selinux/.config_backup`;
+    the new hook places are read for their links. Pinned state changed:
+    the kernel's map of frozen names holds 128 (was 64; a plan past either
+    map is refused before any mark), and every mark carries its inode's
+    generation (ext4, XFS, Btrfs, F2FS) and applies to that inode only —
+    the pre-existing fault behind AlmaLinux 9's B03, a frozen file a member
+    replaced leaving its mark on the next object the file system gave its
+    number to. Inode local storage was weighed and not used: the freeze's
+    walk is a global function per level whose arguments are scalars on
+    5.14 and 5.15 (the storage helper needs the inode as a trusted
+    pointer), and the storage dies with an evicted inode, which a root
+    outsider can force. An object at a frozen name is frozen whatever its
+    inode; an outsider's change of an inode's generation
+    (`FS_IOC_SETVERSION`, ext4's `SWAP_BOOT`) is refused in a window. The
+    directories an accepted link passes through are held for the window
+    (at most 16), an unreadable checked or frozen place refuses the
+    window, a `/dev/null` mask passes only if it is the null device.
+    Forty-nine mutants of the round, each caught by a named test (two after
+    a mutant fixed and a new test), and one after `main` was merged in (the
+    name check inlined again: caught by its ratchet and the stack gate).
+  - Lab of the fix round, as measured (2026-12-04, our own guests; the
+    round's build before `main`'s #687 was merged in, then Debian 13 and
+    AlmaLinux 9 again with it merged in, then the final head on all five;
+    the whole signed record of each round read):
+
+    | case (outsider, window open unless said) | Ubuntu 22.04 (5.15) | Ubuntu 24.04 (6.8) | Ubuntu 26.04 (7.0) | AlmaLinux 9 (5.14) | Debian 13 (6.12) |
+    |---|---|---|---|---|---|
+    | from `main`'s build: an upgrade failed after the predecessor's release, then an upgrade with a handover; a package operation and `ldconfig`, each in a window, after each | | rolled back (`main`'s agent running again on its own set, signed); the upgrade complete, the old set released by the new agent; every window granted, nothing refused | | | |
+    | C129a–i, n, o (first round) | as before | as before | as before | as before | as before (first round on this guest) |
+    | C129j–s: the new frozen places (a file appended or made, the name made where absent); C129t an inode's generation set | refused, signed | the same | the same | the same | the same |
+    | C130g the directory an accepted link passes through, renamed | refused | refused | refused | refused | refused |
+    | C130i a link out of the code in `/usr/share/kernel/postinst.d` | N/A | N/A | the window refused, the link named | N/A | N/A (no such directory on the guest) |
+    | C131 the inventory (every file the members ran; every non-ELF file their shells, Perl or Python read under `/etc`, `/usr/share/kernel`, `/usr/lib/kernel`, `/run`; a kernel package reinstalled, the initramfs and the boot menu rebuilt, needrestart — EL: `kernel-core`, dracut, `grub2-mkconfig`, `selinux-policy`) | 149 files: 138 frozen, 10 declared, dpkg's `tmp.ci/preinst` | 153: 141, 11, `tmp.ci/preinst` | 111: 98, 12, `tmp.ci/preinst` | 149: 80 frozen, 69 declared (the SELinux policy store, dnf's repositories and protected list, the system databases) | 82: 76, 5, `tmp.ci/preinst` |
+    | C132a an outsider's new object on the number of the `/etc/ld.so.cache` a member replaced | not frozen (allowed) | N/A (the number not handed out again in 3,000 names) | allowed | allowed | N/A (likewise) |
+    | C132b the member's new `/etc/ld.so.cache` | refused, signed | the same | the same | the same | the same |
+    | the whole suite once | 266 OK | 267 OK | 272 OK | 246 OK | 267 OK |
+    | the benign harness, B01–B23 | every case passed | every case passed | every case passed | B03 passed (no refusal in the private `/tmp`); PID 1's I/O weight refused once (below) | every case passed |
+
+    The first round's inventory called dpkg's `tmp.ci/preinst` "gone
+    after the window" (its frozen place absent when judged); judged by its
+    frozen name since, it is counted with the frozen above, as measured
+    again on Debian 13. With `main` merged in: on Debian 13, C129u (an
+    outsider making dpkg's `tmp.ci` in a window) refused, signed, C131 82
+    files (77 frozen, 5 declared, no deviation), C132b refused; on
+    AlmaLinux 9, C132a allowed, C132b refused, and the benign harness
+    passed every case with no refusal (B03 included: PID 1's refusal gone
+    with #687) — its first run there was flagged by the COMBAT that
+    C132b's own refusal had started 10 s before, which ended 4 s into the
+    harness (the lab's sequencing; run alone, nothing refused, no COMBAT).
+    With `main` merged in, `protected_open_deny`'s stack chain was 480
+    bytes, over the verifier headroom's 448 (`nn_tree_frozen`'s frame held
+    the fix round's name check): an object's own name is checked in a
+    global function of its own, `nn_tree_name_frozen_at` (448; every other
+    hook's chain 32 bytes lower). Ubuntu 22.04's verifier (5.15) then
+    refused every hook that asks the freeze: with no generation read, LLVM
+    compared a register it never set in that function (`R1 !read_ok`); a
+    mark's generation is now a defined word on every path, through the
+    barrier, before the pure rule. The final head on all five guests:
+    every program through the guest's verifier, every freeze and deny
+    hook loaded (of 157 programs: Ubuntu 22.04 149, 24.04 153, 26.04 152,
+    AlmaLinux 9 154, Debian 13 152; refused only the variants built for
+    another arity of the same function, another variant loaded, and
+    `nn_calib_override` where the kernel has no `bpf_override_return`;
+    absent only the optional hooks a kernel lacks; stack chains within
+    448, the highest count 51.8% of the 900k gate on 5.15); C129a–u,
+    C130a–f and C132b as expected on every guest (N/A where the distribution
+    lacks the place: dracut's `/etc/dracut.conf` on 22.04, 24.04 and
+    Debian 13, initramfs-tools, dpkg and `grub.d` on AlmaLinux 9), C132a
+    allowed on 22.04 and AlmaLinux 9, N/A on the three others (the number
+    not handed out again); in the records, the cases' refusals (19 a guest, 20 on
+    26.04, 17 on AlmaLinux 9, each case's two records its own) and the
+    COMBAT C129a's refusal starts (INVESTIGATE, then NEUTRALIZE of the
+    suite's helper already gone); otherwise only the known kinds below.
+    The benign harness on the final head, Ubuntu 22.04 and AlmaLinux 9:
+    every case passed (B15 N/A on AlmaLinux 9: no container runtime), no
+    finding, no COMBAT; refused only needrestart's reads of the agent's
+    process on 22.04 (Low).
+    The suite's other verdicts are as on `main` (known gaps C27, C57c,
+    C64's deviation, C106c measured, N/A where a kernel or distribution
+    lacks a feature). Every signed refusal or COMBAT in the records is a
+    case's own or a known kind: the cases' refusals (each window case's two
+    records its own, counted), the COMBAT stages of the cases that attack
+    the agent, the agent's deny self-test inside a window (25 High window
+    records a round, the noise #687 removed, merged since), needrestart's,
+    journald's and the suite's own `ps` reads of the agent's process
+    (Low), the BPF inventory and
+    systemd-networkd's sysctl monitor (Low, not refused), on 26.04 a
+    program type systemd loads at boot (Low), the members `ldd` and
+    man-db's sandboxed helpers evicted from the tree (records, nothing
+    refused; as on `main`), `R011`/`R018` of the kernel's module tooling
+    and of COMBAT's own `nft` load, `CHAIN-008` of the package managers'
+    fetches, and on AlmaLinux 9 the file-capability rule on dracut's
+    `arping` and auditd's write of its own log as the agent starts
+    (`FIM-005`, a detection; as on `main`). One more, on
+    AlmaLinux 9: PID 1's write of `io.bfq.weight` during `dnf reinstall
+    chrony` (B03) refused, signed High — the false refusal #687 fixed in
+    `main`.
+    Each guest ended with the agent uninstalled under a tty, no unit, pin
+    root or `.local` left, the guest powered off.
