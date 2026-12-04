@@ -1040,7 +1040,8 @@ pub extern "C" fn nn_tree_freeze_step(dentry: u64, generation: u64, level: u64, 
                 Some(k) => k,
                 None => InodeKey { dev: 0, ino: 0 },
             };
-            crate::inode_protect::emit_attempt(op as u8, key);
+            let operation = op as u8;
+            crate::inode_protect::emit_attempt(operation, key);
             return STEP_FROZEN;
         }
         p as u64

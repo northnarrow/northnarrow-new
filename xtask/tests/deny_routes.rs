@@ -438,6 +438,15 @@ const SITES: &[(&str, &str, usize, Route)] = &[
             "a content-changing ioctl while an upgrade's successor is registered — an extent swap or move naming its file in the argument (XFS_IOC_SWAPEXT, EXT4_IOC_MOVE_EXT) refused to every caller, the others (a clone into it, a range or space operation, a new generation) on the successor's own descriptor: its code changed after its hash with no write (lot 2.4b, fix round 2 of #662, N1)",
         ),
     ),
+    // lot 2.8g's fix round (the review of #688: a mark dies with its inode)
+    (
+        "inode_protect.rs",
+        "try_file_ioctl",
+        1,
+        Enforced(
+            "while a tree window is open, an outsider's ioctl that gives a file a new inode generation (FS_IOC_SETVERSION, ext4's SETVERSION and SWAP_BOOT), on any file: the freeze's marks are written for their inodes' generations, and a new one would void the mark of a frozen directory, file or name's directory (lot 2.8g, the review of #688)",
+        ),
+    ),
     (
         "inode_protect.rs",
         "try_protected_open_deny",
