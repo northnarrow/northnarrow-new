@@ -3676,12 +3676,13 @@ to a written set counts one lost mapping (calls on it before were not
 recorded); a full set is removed whole (every file recorded). The
 second check of a call made before the window no longer applies the
 walk's inconclusive rule (a code-class file on a device with no mark) to
-such a file: no mark there, no frozen code to reach. Threads stalled
-between their two checks (their process's memory lock held by another
-thread's FUSE fault: `/proc/self/mem`, `process_vm_readv`) on a file of
-their own on a code device still hold a slot each: enough of them reach
-the cap (declared). A delete can be skipped: before 6.2 one that comes
-while the lock below is held on the CPU, and on every kernel an end's
+such a file: no mark there, no frozen code to reach. Mapping calls a
+local user keeps in flight, of a file of their own on a code device
+(`/var/tmp` lies on one in every layout), still hold a slot each: enough
+of them reach the cap, and every grant is refused, named, while they last
+(declared in KNOWN_LIMITATIONS, with the operator's action). A delete
+can be skipped: before 6.2 one that comes while the lock below is held
+on the CPU, and on every kernel an end's
 run skipped by the trampoline's recursion guard (fexit keeps it:
 271de525e1d7, 6.2, removed it for LSM and iterator programs only) when
 another run of the same end program is preempted on that CPU (a kernel

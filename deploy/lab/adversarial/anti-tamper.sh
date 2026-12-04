@@ -5976,10 +5976,13 @@ fi
 # records would fill the 32,768 slots: C128a's mapping would be counted
 # lost and C128b refused.
 #   C128e  a user's 33,000 shared writable mapping calls of a FUSE file,
-#          held between their two checks (the process's memory lock held by
-#          its own read of a FUSE page the file system does not answer): a
-#          window opens at the first ask while every call is held (none
-#          takes a slot), and they all map once released;
+#          held between their two checks: a window opens at the first ask
+#          while every call is held (none takes a slot), and they all map
+#          once released. Its probe is lab-private, not in this tree: the
+#          case runs when NN_LAB_PRIVATE_PROBES names the directory that
+#          holds fuse-hold-probe.c (give it on sudo's command line), is N/A,
+#          named, when the variable is unset, and a DEVIATION when it names
+#          no such file;
 #   C128f  the end of remap_file_pages (P3-4): 33,000 threads of uid 65534,
 #          each after one remap_file_pages of a shared writable page of the
 #          flood's file over a hole (failed by the kernel after the hook),
@@ -5988,7 +5991,7 @@ fi
 #          kernel has none).
 C128_IDS=C128,C128a,C128b,C128c,C128d,C128e,C128f,C128g
 C128_SRC="$(dirname "$0")/mmap-flood-probe.c"
-C128_FUSE_SRC="$(dirname "$0")/fuse-hold-probe.c"
+C128_FUSE_SRC=${NN_LAB_PRIVATE_PROBES:+$NN_LAB_PRIVATE_PROBES/fuse-hold-probe.c}
 C128_FUSE_BIN=/usr/local/libexec/nn-lab/nn-fuse-hold-probe
 C128_FILE=/var/tmp/nn-lab-c128.flood
 C128_REMAP_N=33000
@@ -6293,11 +6296,17 @@ if selected_any "$C128_IDS"; then
             tw_adopt "$TMPD/c128d"; tw_stop
         fi
         if selected C128e; then
-            wait_no_window 90 || echo "C128e: an earlier window not seen ended within 90 s" >&2
-            EV_FORBID='shared_map_unfollowed' POST="$(post post_first_ask "$TMPD/c128e") && $(post post_c128e)" \
-                run_case C128e "a user's 33,000 shared writable mapping calls of a FUSE file held between their two checks: a window opens at the first ask (none takes a slot)" allowed "trusted_installer_tree_window_open" 0 -- \
-                c128_fuse
-            c128_fuse_stop || echo "C128e: the FUSE server or its mount not stopped" >&2
+            if [[ -z ${NN_LAB_PRIVATE_PROBES:-} ]]; then
+                skipped_case C128e "its probe is lab-private, not in this tree: NN_LAB_PRIVATE_PROBES is unset" 1
+            elif [[ ! -f $C128_FUSE_SRC ]]; then
+                skipped_case C128e "no lab-private probe $C128_FUSE_SRC (NN_LAB_PRIVATE_PROBES)" 0
+            else
+                wait_no_window 90 || echo "C128e: an earlier window not seen ended within 90 s" >&2
+                EV_FORBID='shared_map_unfollowed' POST="$(post post_first_ask "$TMPD/c128e") && $(post post_c128e)" \
+                    run_case C128e "a user's 33,000 shared writable mapping calls of a FUSE file held between their two checks: a window opens at the first ask (none takes a slot)" allowed "trusted_installer_tree_window_open" 0 -- \
+                    c128_fuse
+                c128_fuse_stop || echo "C128e: the FUSE server or its mount not stopped" >&2
+            fi
         fi
         if selected C128f; then
             wait_no_window 90 || echo "C128f: an earlier window not seen ended within 90 s" >&2

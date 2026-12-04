@@ -588,6 +588,33 @@ fn anti_tamper_reports_what_only_asked_for() {
     assert_eq!(run("", "report_unreported"), "fail=0\n");
 }
 
+/// The fifth re-check of #685: C128e's probe is lab-private, kept outside
+/// this tree. Without it the case is still a row — N/A, named, when
+/// `NN_LAB_PRIVATE_PROBES` is unset; a DEVIATION when it names a directory
+/// without the probe — never a pass and never a silent omission.
+#[test]
+fn c128e_without_its_lab_private_probe_is_a_named_row() {
+    assert!(
+        !repo_root()
+            .join("deploy/lab/adversarial/fuse-hold-probe.c")
+            .exists(),
+        "C128e's probe is lab-private"
+    );
+    let text = read(ANTI_TAMPER);
+    for l in [
+        "C128_FUSE_SRC=${NN_LAB_PRIVATE_PROBES:+$NN_LAB_PRIVATE_PROBES/fuse-hold-probe.c}",
+        "if [[ -z ${NN_LAB_PRIVATE_PROBES:-} ]]; then",
+        "skipped_case C128e \"its probe is lab-private, not in this tree: NN_LAB_PRIVATE_PROBES is unset\" 1",
+        "elif [[ ! -f $C128_FUSE_SRC ]]; then",
+        "skipped_case C128e \"no lab-private probe $C128_FUSE_SRC (NN_LAB_PRIVATE_PROBES)\" 0",
+    ] {
+        assert!(
+            text.lines().any(|x| x.trim() == l),
+            "anti-tamper.sh: no line `{l}`"
+        );
+    }
+}
+
 /// Lot 273d (the lab's round 13: after a purge the lab's install STARTED the
 /// units without enabling them, an upgrade passed every check, and the next
 /// boot started no agent): the install step enables them as the operator

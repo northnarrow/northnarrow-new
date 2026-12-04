@@ -701,14 +701,25 @@ not cause as an incident.
   outcome; at most 32,768 live at once, so idle threads hold none and the
   agent's memory cgroup pays 16 MiB at most, whatever the number of
   threads; past that bound a mapping is treated as one whose record the
-  kernel could not make (above). Threads whose mapping calls wait
-  between their two checks (for their process's memory lock, held by
-  another of its threads in a fault on a FUSE file system that does not
-  answer) hold one each, for a file of their own on such a device too (a
-  `/tmp` on the root file system): enough of them, where a user's limits
-  allow 32,768 threads, fill the bound, and each mapping past it is
-  counted (the next grant refused, named: past the cap) or, in a window,
-  refused for an outsider. A call's end can be skipped — before Linux
+  kernel could not make (above). What does not hold: a local user who
+  keeps many mapping calls in flight at once, of a file of their own on a
+  file system that holds part of what the window freezes (`/var/tmp`
+  lies on one in every layout, and so does a `/tmp` that is not a
+  tmpfs), delays the trusted-installer window for as long as they keep
+  them: meanwhile every grant is refused — your package operations', and
+  both asks of a failed upgrade's rollback, which then stops at exit 4 —
+  and, inside a window, an outsider's shared writable mapping of a file
+  opened for writing on such a file system is refused too (journald's
+  files among them). What holds: no mapping is let through unjudged; each
+  refusal is signed and names its cause ("… past the cap of … mapping
+  calls between their two checks"); the files never recorded (above)
+  take no part of the bound; and once those calls end, a grant asked
+  again opens (as above). *For you:* on such a
+  refusal, find the process holding an unusual number of threads (`ps -eo
+  pid,user,nlwp,comm --sort=-nlwp | head`), end it, and ask again; a
+  rollback stopped at exit 4 is finished as `INSTALL_UPGRADE_UNINSTALL.md`
+  §2 says. A per-user bound on calls in flight, and status naming the
+  largest holders, are planned. A call's end can be skipped — before Linux
   6.2 while the same lock is held on its CPU, and on any kernel that can
   preempt a BPF program (fully preemptible or real-time; lazy preemption
   not verified) while another run of the same end program is preempted

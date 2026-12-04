@@ -16925,11 +16925,13 @@ no level changed.
       their windows at the first ask; and a forced failed upgrade after
       the predecessor's release rolls back completely, both units active,
       through install.sh and through the package (on AlmaLinux 9 once the
-      take-down's fix was in; the package's units back by their own
-      inodes, with no refused rename, once the kept files' fix was in).
+      take-down's fix was in). The package's units came back by their own
+      inodes, with no refused rename, where the package's failed upgrade
+      (U3) ran after the kept files' fix: on Ubuntu 26.04 and AlmaLinux 9
+      only. The U3 of 22.04 and 24.04 ran before that fix, and shows the
+      refused renames below; it was not run again after it.
       C128e (new): a user's 33,000 shared writable mapping calls of a FUSE
-      file, held between their two checks while the user's own read of
-      that file holds the memory lock, take no slot: the window opens at
+      file, held between their two checks, take no slot: the window opens at
       the first ask, none of the calls returns before the release, and all
       33,000 map after it, on each kernel. With C128's 70,000 idle threads
       the agent's memory cgroup stays flat (353 → 354 MiB on 5.15, 323 →

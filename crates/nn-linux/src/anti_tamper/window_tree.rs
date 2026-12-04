@@ -776,29 +776,120 @@ fn count_intents_not_carried(
     before: Option<IntentsBefore>,
     devices: Option<&[u64]>,
 ) -> Result<MappingIntentsCheck, String> {
-    use antitamper_bpf::per_cpu;
-    use common::window_tree::MMAP_LOST_HANDOVER;
     let before = before.ok_or("the pin root not read before the object's load")?;
+    let Some(root) = pin_root.filter(|_| before.pinned) else {
+        return Ok(MappingIntentsCheck {
+            earlier: "none",
+            ..MappingIntentsCheck::default()
+        });
+    };
+    let mut lost = pinned_lost(root)?;
+    let started = std::time::Instant::now();
+    let polls = (INTENTS_DRAIN.as_millis() / INTENTS_POLL.as_millis()) as u32;
+    let mut wait = || std::thread::sleep(INTENTS_POLL);
+    let mut look = |earlier: EarlierSet, check: &mut MappingIntentsCheck| {
+        look_at_earlier_set(earlier, check, root, devices, polls, &mut wait)?;
+        check.waited_ms = started.elapsed().as_millis() as u64;
+        Ok(())
+    };
+    let (earlier, check) = check_earlier_set(before, &mut lost, &mut look)?;
+    if earlier == EarlierSet::None {
+        return Ok(check);
+    }
+    if check.counted() > 0 {
+        warn!(
+            record = %check.fields(),
+            "trusted-installer window per process tree: mapping calls an earlier set followed \
+             are not carried over by this start — counted as lost, the next tree grant is \
+             refused once, named"
+        );
+    } else {
+        info!(
+            record = %check.fields(),
+            "trusted-installer window per process tree: no mapping call of the earlier set in \
+             flight — nothing counted"
+        );
+    }
+    Ok(check)
+}
+
+/// The fifth re-check of #685 (P3-f): `TREE_MMAP_LOST` as a start's check
+/// of an earlier set uses it ([`check_earlier_set`]) — the agent's own
+/// writes, the same in every CPU's slot.
+pub trait LostSlots {
+    /// The value of `slot` (the first CPU's).
+    fn first(&self, slot: u32) -> Result<u64, String>;
+    /// `slot` set to `v` on every CPU.
+    fn put(&mut self, slot: u32, v: u64) -> Result<(), String>;
+    /// The agent's own count of `n` mappings, with their causes
+    /// (`trusted_installer::count_agent_lost`).
+    fn count(&mut self, n: u64, causes: u64) -> Result<(), String>;
+}
+
+impl LostSlots for aya::maps::PerCpuArray<MapData, u64> {
+    fn first(&self, slot: u32) -> Result<u64, String> {
+        antitamper_bpf::per_cpu::get(self, slot)
+            .map_err(|e| e.to_string())?
+            .first()
+            .copied()
+            .ok_or_else(|| "no CPU's slot".to_string())
+    }
+    fn put(&mut self, slot: u32, v: u64) -> Result<(), String> {
+        antitamper_bpf::per_cpu::set(self, slot, v, 0).map_err(|e| e.to_string())
+    }
+    fn count(&mut self, n: u64, causes: u64) -> Result<(), String> {
+        super::trusted_installer::count_agent_lost(self, n, causes)
+    }
+}
+
+/// The fourth re-check of #685 (NEW-A), its fifth (P3-f): a start's check
+/// of the earlier set ([`earlier_set`]: the predecessor's while
+/// `TREE_MMAP_LOST`'s HANDOVER slot is not set) — what `look` finds of it
+/// counted by the agent, then, for a predecessor, the slot set: a restart
+/// during the handover (the predecessor's set still beside the root) does
+/// not count its calls again. The count first: a start stopped before the
+/// mark is followed by one that counts again (one refusal still). `None`:
+/// nothing looked at, nothing counted.
+pub fn check_earlier_set(
+    before: IntentsBefore,
+    lost: &mut dyn LostSlots,
+    look: &mut dyn FnMut(EarlierSet, &mut MappingIntentsCheck) -> Result<(), String>,
+) -> Result<(EarlierSet, MappingIntentsCheck), String> {
+    use common::window_tree::MMAP_LOST_HANDOVER;
     let mut check = MappingIntentsCheck {
         earlier: "none",
         ..MappingIntentsCheck::default()
     };
-    let Some(root) = pin_root.filter(|_| before.pinned) else {
-        return Ok(check);
-    };
-    let lost = pinned_lost(root)?;
-    let checked = per_cpu::get(&lost, MMAP_LOST_HANDOVER)
-        .map_err(|e| e.to_string())?
-        .first()
-        .copied()
-        .ok_or("no CPU's slot")?
-        != 0;
+    let checked = lost.first(MMAP_LOST_HANDOVER)? != 0;
     let earlier = earlier_set(before, checked);
-    let started = std::time::Instant::now();
-    let polls = (INTENTS_DRAIN.as_millis() / INTENTS_POLL.as_millis()) as u32;
-    let mut wait = || std::thread::sleep(INTENTS_POLL);
+    if earlier == EarlierSet::None {
+        return Ok((earlier, check));
+    }
+    look(earlier, &mut check)?;
+    lost.count(check.counted(), check.causes())?;
+    if matches!(
+        earlier,
+        EarlierSet::Handover | EarlierSet::HandoverUnfollowed
+    ) {
+        lost.put(MMAP_LOST_HANDOVER, 1)?;
+    }
+    Ok((earlier, check))
+}
+
+/// What a start finds of the earlier set it checks
+/// ([`count_intents_not_carried`]): its calls still in flight, and, for a
+/// predecessor, its count not answered and the devices it did not record.
+fn look_at_earlier_set(
+    earlier: EarlierSet,
+    check: &mut MappingIntentsCheck,
+    root: &Path,
+    devices: Option<&[u64]>,
+    polls: u32,
+    wait: &mut dyn FnMut(),
+) -> Result<(), String> {
+    use antitamper_bpf::per_cpu;
     match earlier {
-        EarlierSet::None => return Ok(check),
+        EarlierSet::None => {}
         EarlierSet::HandoverUnfollowed => {
             check.earlier = "handover";
         }
@@ -808,8 +899,7 @@ fn count_intents_not_carried(
             let dir = antitamper_bpf::handover_dir(root).ok_or("no handover directory")?;
             match (pinned_live(&dir), pinned_live(root)) {
                 (Ok(old), Ok(own)) => {
-                    match in_flight_not_carried(&old, Some(&own as &dyn LiveKeys), polls, &mut wait)
-                    {
+                    match in_flight_not_carried(&old, Some(&own as &dyn LiveKeys), polls, wait) {
                         Ok(n) => check.in_flight = n,
                         Err(e) => check.unread.push(format!("the predecessor's calls: {e}")),
                     }
@@ -844,38 +934,14 @@ fn count_intents_not_carried(
         EarlierSet::Root => {
             check.earlier = "root";
             check.followed = true;
-            match pinned_live(root)
-                .and_then(|live| in_flight_not_carried(&live, None, polls, &mut wait))
+            match pinned_live(root).and_then(|live| in_flight_not_carried(&live, None, polls, wait))
             {
                 Ok(n) => check.in_flight = n,
                 Err(e) => check.unread.push(format!("the earlier set's calls: {e}")),
             }
         }
     }
-    check.waited_ms = started.elapsed().as_millis() as u64;
-    let n = check.counted();
-    super::trusted_installer::count_agent_lost(&lost, n, check.causes())?;
-    if matches!(
-        earlier,
-        EarlierSet::Handover | EarlierSet::HandoverUnfollowed
-    ) {
-        per_cpu::set(&lost, MMAP_LOST_HANDOVER, 1, 0).map_err(|e| e.to_string())?;
-    }
-    if n > 0 {
-        warn!(
-            record = %check.fields(),
-            "trusted-installer window per process tree: mapping calls an earlier set followed \
-             are not carried over by this start — counted as lost, the next tree grant is \
-             refused once, named"
-        );
-    } else {
-        info!(
-            record = %check.fields(),
-            "trusted-installer window per process tree: no mapping call of the earlier set in \
-             flight — nothing counted"
-        );
-    }
-    Ok(check)
+    Ok(())
 }
 
 /// The fourth re-check of #685 (NEW-B): this start's devices of the frozen
@@ -1167,6 +1233,132 @@ mod tests {
         assert!(count_intents_not_carried(Some(&root), None, None).is_err());
         let none = count_intents_not_carried(None, Some(IntentsBefore::default()), None).unwrap();
         assert_eq!((none.earlier, none.counted()), ("none", 0));
+    }
+
+    /// `TREE_MMAP_LOST`'s slots for [`check_earlier_set`]: what was written,
+    /// the agent's count, and the order of the writes.
+    #[derive(Default)]
+    struct Slots {
+        slot: std::collections::HashMap<u32, u64>,
+        counted: u64,
+        steps: Vec<&'static str>,
+        count_fails: bool,
+    }
+
+    impl LostSlots for Slots {
+        fn first(&self, slot: u32) -> Result<u64, String> {
+            Ok(self.slot.get(&slot).copied().unwrap_or(0))
+        }
+        fn put(&mut self, slot: u32, v: u64) -> Result<(), String> {
+            self.steps.push("put");
+            self.slot.insert(slot, v);
+            Ok(())
+        }
+        fn count(&mut self, n: u64, _causes: u64) -> Result<(), String> {
+            if self.count_fails {
+                return Err("EPERM".into());
+            }
+            self.steps.push("count");
+            self.counted += n;
+            Ok(())
+        }
+    }
+
+    /// The fifth re-check of #685 (P3-f): the HANDOVER slot. The start that
+    /// checked its predecessor sets it, after its count; a restart during
+    /// the handover (the predecessor's set still beside the root, this
+    /// root's intents' pin carried) reads it and neither looks at nor
+    /// counts the predecessor's calls again — one refused grant per
+    /// upgrade, never one per restart. A start whose count failed sets
+    /// nothing (the next counts again: closed); this root's own earlier
+    /// set never sets it.
+    #[test]
+    fn a_restart_during_the_handover_does_not_count_the_predecessor_again() {
+        use common::window_tree::MMAP_LOST_HANDOVER;
+        let upgrade = IntentsBefore {
+            pinned: true,
+            intent_pin: false,
+            recorder_in_root: false,
+            recorder_in_handover: true,
+            follower_in_handover: true,
+        };
+        let restart = IntentsBefore {
+            intent_pin: true,
+            recorder_in_root: true,
+            ..upgrade
+        };
+        let mut looked = Vec::new();
+        let mut one_held = |e: EarlierSet, c: &mut MappingIntentsCheck| {
+            looked.push(e);
+            c.earlier = "handover";
+            c.followed = true;
+            c.in_flight = 1;
+            Ok(())
+        };
+        let mut lost = Slots::default();
+        let (e, c) = check_earlier_set(upgrade, &mut lost, &mut one_held).unwrap();
+        assert_eq!((e, c.counted()), (EarlierSet::Handover, 1));
+        assert_eq!(
+            lost.slot.get(&MMAP_LOST_HANDOVER).copied(),
+            Some(1),
+            "the slot set by the start that checked the predecessor"
+        );
+        assert_eq!(lost.steps, ["count", "put"], "counted first, then marked");
+        // the restart during the handover: the slot read, nothing again
+        let (e, c) = check_earlier_set(restart, &mut lost, &mut one_held).unwrap();
+        assert_eq!((e, c.earlier, c.counted()), (EarlierSet::None, "none", 0));
+        assert_eq!(lost.counted, 1, "the held call counted once, not per start");
+        assert_eq!(looked, [EarlierSet::Handover], "looked at once");
+        // a start stopped before its mark (none written): the next counts
+        let mut unmarked = Slots::default();
+        let (e, _) = check_earlier_set(restart, &mut unmarked, &mut |_, c| {
+            c.in_flight = 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((e, unmarked.counted), (EarlierSet::Handover, 1));
+        // a predecessor with no second check (0.1.1-alpha): nothing
+        // counted, and checked all the same
+        let mut lost = Slots::default();
+        let unfollowed = IntentsBefore {
+            follower_in_handover: false,
+            ..upgrade
+        };
+        let (e, c) = check_earlier_set(unfollowed, &mut lost, &mut |_, _| Ok(())).unwrap();
+        assert_eq!((e, c.counted()), (EarlierSet::HandoverUnfollowed, 0));
+        assert_eq!(lost.slot.get(&MMAP_LOST_HANDOVER).copied(), Some(1));
+        // the count refused: no mark, the error the start's
+        let mut lost = Slots {
+            count_fails: true,
+            ..Slots::default()
+        };
+        assert!(check_earlier_set(upgrade, &mut lost, &mut |_, _| Ok(())).is_err());
+        assert_eq!(lost.slot.get(&MMAP_LOST_HANDOVER), None);
+        // what could not be looked at: neither counted nor marked here
+        // (the start's tree window refused)
+        let mut lost = Slots::default();
+        assert!(
+            check_earlier_set(upgrade, &mut lost, &mut |_, _| Err(
+                "no handover directory".into()
+            ))
+            .is_err()
+        );
+        assert!(lost.steps.is_empty());
+        // this root's own earlier set (its intents' pin gone): counted,
+        // the slot left as it was
+        let mut lost = Slots::default();
+        let own = IntentsBefore {
+            pinned: true,
+            recorder_in_root: true,
+            ..IntentsBefore::default()
+        };
+        let (e, _) = check_earlier_set(own, &mut lost, &mut |_, c| {
+            c.in_flight = 2;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((e, lost.counted), (EarlierSet::Root, 2));
+        assert_eq!(lost.slot.get(&MMAP_LOST_HANDOVER), None);
     }
 
     /// A set's live intents for [`in_flight_not_carried`]: `looks[i]` the
