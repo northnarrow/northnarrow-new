@@ -8259,9 +8259,10 @@ fn the_rollback_s_window_is_asked_once_more_only_for_the_lost_mapping_count() {
         let asked = fs::read_to_string(dir.join("asked")).unwrap_or_default();
         assert_eq!(asked.lines().count(), asks, "{case}: {stdout}{stderr}");
         assert_eq!(stdout.contains("rc=0"), ok, "{case}: {stdout}{stderr}");
+        // said once, and only before the second ask (never a third)
         assert_eq!(
-            stderr.contains("asking once more"),
-            asks == 2,
+            stderr.matches("asking once more").count(),
+            usize::from(asks == 2),
             "{case}: {stderr}"
         );
         // the refusal said, every time

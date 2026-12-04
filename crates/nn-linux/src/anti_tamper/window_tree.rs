@@ -480,6 +480,11 @@ pub enum EarlierSet {
     None,
     /// The upgrade's predecessor, in the handover beside the root.
     Handover,
+    /// The fourth re-check of #685 (NEW-A): an upgrade's start whose
+    /// predecessor follows no mapping call to its second check
+    /// (0.1.1-alpha and earlier: no `tree_mmap_addr` pinned) — none of its
+    /// calls can be lost: nothing is counted.
+    HandoverUnfollowed,
     /// This root's own earlier set, whose intents' pin is gone.
     Root,
 }
@@ -494,7 +499,11 @@ pub fn earlier_set(before: IntentsBefore, handover_checked: bool) -> EarlierSet 
     if !before.pinned {
         EarlierSet::None
     } else if before.recorder_in_handover && !handover_checked {
-        EarlierSet::Handover
+        if before.follower_in_handover {
+            EarlierSet::Handover
+        } else {
+            EarlierSet::HandoverUnfollowed
+        }
     } else if !before.intent_pin && before.recorder_in_root {
         EarlierSet::Root
     } else {
@@ -726,6 +735,17 @@ fn devices_not_followed(dir: &Path, devices: &[u64]) -> Result<bool, String> {
         Err(aya::maps::MapError::KeyNotFound) => Ok(false),
         Err(e) => Err(format!("{name}: {e}")),
     };
+    device_not_followed(&has, devices)
+}
+
+/// The fourth re-check of #685 (NEW-B): whether a set of devices
+/// (`has`: listed in it) left one of `devices` unrecorded — written (its
+/// sentinel listed: only its devices record) and lacking one. A set not
+/// written recorded every file.
+pub fn device_not_followed(
+    has: &dyn Fn(u64) -> Result<bool, String>,
+    devices: &[u64],
+) -> Result<bool, String> {
     if !has(common::window_tree::CODE_DEVS_WRITTEN)? {
         return Ok(false);
     }
@@ -779,50 +799,54 @@ fn count_intents_not_carried(
     let mut wait = || std::thread::sleep(INTENTS_POLL);
     match earlier {
         EarlierSet::None => return Ok(check),
+        EarlierSet::HandoverUnfollowed => {
+            check.earlier = "handover";
+        }
         EarlierSet::Handover => {
             check.earlier = "handover";
-            check.followed = before.follower_in_handover;
+            check.followed = true;
             let dir = antitamper_bpf::handover_dir(root).ok_or("no handover directory")?;
-            if check.followed {
-                match (pinned_live(&dir), pinned_live(root)) {
-                    (Ok(old), Ok(own)) => {
-                        match in_flight_not_carried(&old, Some(&own as &dyn LiveKeys), polls, &mut wait) {
-                            Ok(n) => check.in_flight = n,
-                            Err(e) => check.unread.push(format!("the predecessor's calls: {e}")),
-                        }
+            match (pinned_live(&dir), pinned_live(root)) {
+                (Ok(old), Ok(own)) => {
+                    match in_flight_not_carried(&old, Some(&own as &dyn LiveKeys), polls, &mut wait)
+                    {
+                        Ok(n) => check.in_flight = n,
+                        Err(e) => check.unread.push(format!("the predecessor's calls: {e}")),
                     }
-                    (Err(e), _) => check.unread.push(format!("the predecessor's {e}")),
-                    (_, Err(e)) => check.unread.push(format!("this start's {e}")),
                 }
-                let carried = pinned_lost(&dir).and_then(|m| {
-                    let count = per_cpu::sum(&m, common::window_tree::MMAP_LOST_COUNT)
-                        .map_err(|e| e.to_string())?;
-                    let answered = per_cpu::get(&m, common::window_tree::MMAP_LOST_ACK)
-                        .map_err(|e| e.to_string())?
-                        .first()
-                        .copied()
-                        .ok_or("no CPU's slot")?;
-                    Ok(count.wrapping_sub(answered))
-                });
-                match carried {
-                    Ok(n) => check.carried = n,
-                    Err(e) => check.unread.push(format!("the predecessor's count: {e}")),
-                }
-                match devices {
-                    Some(d) => match devices_not_followed(&dir, d) {
-                        Ok(added) => check.devices_added = added,
-                        Err(e) => check.unread.push(format!("the predecessor's devices: {e}")),
-                    },
-                    None => check
-                        .unread
-                        .push("this start's devices of the frozen code".to_string()),
-                }
+                (Err(e), _) => check.unread.push(format!("the predecessor's {e}")),
+                (_, Err(e)) => check.unread.push(format!("this start's {e}")),
+            }
+            let carried = pinned_lost(&dir).and_then(|m| {
+                let count = per_cpu::sum(&m, common::window_tree::MMAP_LOST_COUNT)
+                    .map_err(|e| e.to_string())?;
+                let answered = per_cpu::get(&m, common::window_tree::MMAP_LOST_ACK)
+                    .map_err(|e| e.to_string())?
+                    .first()
+                    .copied()
+                    .ok_or("no CPU's slot")?;
+                Ok(count.wrapping_sub(answered))
+            });
+            match carried {
+                Ok(n) => check.carried = n,
+                Err(e) => check.unread.push(format!("the predecessor's count: {e}")),
+            }
+            match devices {
+                Some(d) => match devices_not_followed(&dir, d) {
+                    Ok(added) => check.devices_added = added,
+                    Err(e) => check.unread.push(format!("the predecessor's devices: {e}")),
+                },
+                None => check
+                    .unread
+                    .push("this start's devices of the frozen code".to_string()),
             }
         }
         EarlierSet::Root => {
             check.earlier = "root";
             check.followed = true;
-            match pinned_live(root).and_then(|live| in_flight_not_carried(&live, None, polls, &mut wait)) {
+            match pinned_live(root)
+                .and_then(|live| in_flight_not_carried(&live, None, polls, &mut wait))
+            {
                 Ok(n) => check.in_flight = n,
                 Err(e) => check.unread.push(format!("the earlier set's calls: {e}")),
             }
@@ -831,7 +855,10 @@ fn count_intents_not_carried(
     check.waited_ms = started.elapsed().as_millis() as u64;
     let n = check.counted();
     super::trusted_installer::count_agent_lost(&lost, n, check.causes())?;
-    if earlier == EarlierSet::Handover {
+    if matches!(
+        earlier,
+        EarlierSet::Handover | EarlierSet::HandoverUnfollowed
+    ) {
         per_cpu::set(&lost, MMAP_LOST_HANDOVER, 1, 0).map_err(|e| e.to_string())?;
     }
     if n > 0 {
@@ -1011,6 +1038,23 @@ mod tests {
     /// a boot's first start, at a restart in the same root, or once
     /// checked, none.
     #[test]
+    fn a_device_the_predecessor_did_not_record_is_found() {
+        let set = |listed: &'static [u64]| move |k: u64| Ok::<bool, String>(listed.contains(&k));
+        let written = set(&[common::window_tree::CODE_DEVS_WRITTEN, 2049, 2050]);
+        assert_eq!(device_not_followed(&written, &[2049, 2050]), Ok(false));
+        assert_eq!(
+            device_not_followed(&written, &[2049, 2051]),
+            Ok(true),
+            "2051 lacking"
+        );
+        assert_eq!(device_not_followed(&written, &[]), Ok(false));
+        // a set not written recorded every file
+        assert_eq!(device_not_followed(&set(&[2049]), &[2051]), Ok(false));
+        let unread = |_k: u64| Err::<bool, String>("unread".to_string());
+        assert!(device_not_followed(&unread, &[2049]).is_err());
+    }
+
+    #[test]
     fn the_earlier_set_a_start_checks() {
         let b = |intent_pin, recorder_in_root, recorder_in_handover| IntentsBefore {
             pinned: true,
@@ -1019,10 +1063,26 @@ mod tests {
             recorder_in_handover,
             follower_in_handover: recorder_in_handover,
         };
-        assert_eq!(earlier_set(b(false, false, false), false), EarlierSet::None, "a boot");
-        assert_eq!(earlier_set(b(true, true, false), false), EarlierSet::None, "a restart");
-        assert_eq!(earlier_set(b(false, true, false), false), EarlierSet::Root, "the pin gone");
-        assert_eq!(earlier_set(b(false, true, false), true), EarlierSet::Root, "again");
+        assert_eq!(
+            earlier_set(b(false, false, false), false),
+            EarlierSet::None,
+            "a boot"
+        );
+        assert_eq!(
+            earlier_set(b(true, true, false), false),
+            EarlierSet::None,
+            "a restart"
+        );
+        assert_eq!(
+            earlier_set(b(false, true, false), false),
+            EarlierSet::Root,
+            "the pin gone"
+        );
+        assert_eq!(
+            earlier_set(b(false, true, false), true),
+            EarlierSet::Root,
+            "again"
+        );
         assert_eq!(
             earlier_set(b(false, false, true), false),
             EarlierSet::Handover,
@@ -1033,9 +1093,27 @@ mod tests {
             EarlierSet::Handover,
             "a start stopped before checking"
         );
-        assert_eq!(earlier_set(b(true, true, true), true), EarlierSet::None, "checked");
+        assert_eq!(
+            earlier_set(b(true, true, true), true),
+            EarlierSet::None,
+            "checked"
+        );
         assert_eq!(earlier_set(b(false, false, true), true), EarlierSet::None);
-        assert_eq!(earlier_set(IntentsBefore::default(), false), EarlierSet::None);
+        assert_eq!(
+            earlier_set(IntentsBefore::default(), false),
+            EarlierSet::None
+        );
+        // the fourth re-check of #685 (NEW-A): a predecessor with no second
+        // check (0.1.1-alpha) has no call to lose
+        let unfollowed = IntentsBefore {
+            follower_in_handover: false,
+            ..b(false, false, true)
+        };
+        assert_eq!(
+            earlier_set(unfollowed, false),
+            EarlierSet::HandoverUnfollowed
+        );
+        assert_eq!(earlier_set(unfollowed, true), EarlierSet::None, "checked");
         let unpinned = IntentsBefore {
             pinned: false,
             ..b(false, true, true)
@@ -1055,7 +1133,10 @@ mod tests {
             (common::wire::TREE_CODE_DEVS_MAP_NAME, "HashMap<u64, u64>"),
             (common::wire::TREE_MMAP_LOST_MAP_NAME, "PerCpuArray<u64>"),
         ] {
-            assert!(src.contains(&format!("pub static {name}: {ty} =")), "{name}");
+            assert!(
+                src.contains(&format!("pub static {name}: {ty} =")),
+                "{name}"
+            );
         }
         // read from the pin root
         assert_eq!(intents_before(None), IntentsBefore::default());
@@ -1143,7 +1224,8 @@ mod tests {
                     o.next();
                 }
             };
-            let n = in_flight_not_carried(earlier, own.map(|o| o as &dyn LiveKeys), polls, &mut wait);
+            let n =
+                in_flight_not_carried(earlier, own.map(|o| o as &dyn LiveKeys), polls, &mut wait);
             (n, waits)
         };
         // an idle host: nothing, no wait
@@ -1153,7 +1235,11 @@ mod tests {
         let (n, waits) = run(&Looks::new(&[&[1]]), Some(&Looks::new(&[&[1]])), 50);
         assert_eq!((n, waits), (Ok(0), 0));
         // a call that ends during the wait
-        let (n, waits) = run(&Looks::new(&[&[1], &[1], &[]]), Some(&Looks::new(&[&[]])), 50);
+        let (n, waits) = run(
+            &Looks::new(&[&[1], &[1], &[]]),
+            Some(&Looks::new(&[&[]])),
+            50,
+        );
         assert_eq!((n, waits), (Ok(0), 2));
         // the same thread's next call, this set's too: not the same call
         let (n, _) = run(
@@ -1163,7 +1249,11 @@ mod tests {
         );
         assert_eq!(n, Ok(0));
         // held across the whole wait: counted, each once
-        let (n, waits) = run(&Looks::new(&[&[1, 2, 2], &[1, 2]]), Some(&Looks::new(&[&[]])), 50);
+        let (n, waits) = run(
+            &Looks::new(&[&[1, 2, 2], &[1, 2]]),
+            Some(&Looks::new(&[&[]])),
+            50,
+        );
         assert_eq!((n, waits), (Ok(2), 50));
         // the same map (a restart in the root): whatever stays is counted
         let (n, _) = run(&Looks::new(&[&[4, 5], &[5]]), None, 50);
