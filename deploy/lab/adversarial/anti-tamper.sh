@@ -5968,8 +5968,30 @@ fi
 #          TREE_MMAP_LIVE) are pinned and the same objects after it (their
 #          bpffs inodes), so a call between its two hooks keeps its value;
 #   C128d  the flood ended: a window per process tree opens.
-C128_IDS=C128,C128a,C128b,C128c,C128d
+# The fourth re-check of #685 (NEW-B): an intent is recorded only for a
+# file on a device of the frozen code (a memfd never is), and C128b and
+# C128d open at the first ask (nothing is lost: a refused first ask is a
+# deviation). The flood's calls are of a file of /var/tmp (the device of
+# /usr, checked), owned by uid 65534. Were an end missing, its 70,000 kept
+# records would fill the 32,768 slots: C128a's mapping would be counted
+# lost and C128b refused.
+#   C128e  a user's 33,000 shared writable mapping calls of a FUSE file,
+#          held between their two checks (the process's memory lock held by
+#          its own read of a FUSE page the file system does not answer): a
+#          window opens at the first ask while every call is held (none
+#          takes a slot), and they all map once released;
+#   C128f  the end of remap_file_pages (P3-4): 33,000 threads of uid 65534,
+#          each after one remap_file_pages of a shared writable page of the
+#          flood's file over a hole (failed by the kernel after the hook),
+#          then root's mapping of C128a: a window opens at the first ask;
+#   C128g  the same through the ia32 entry (int $0x80; skipped where the
+#          kernel has none).
+C128_IDS=C128,C128a,C128b,C128c,C128d,C128e,C128f,C128g
 C128_SRC="$(dirname "$0")/mmap-flood-probe.c"
+C128_FUSE_SRC="$(dirname "$0")/fuse-hold-probe.c"
+C128_FUSE_BIN=/usr/local/libexec/nn-lab/nn-fuse-hold-probe
+C128_FILE=/var/tmp/nn-lab-c128.flood
+C128_REMAP_N=33000
 C128_BIN=/usr/local/libexec/nn-lab/nn-mmap-flood-probe
 C128_UNIT=nn-lab-c128-flood
 C128_DIR=/run/nn-lab-c128
@@ -5992,14 +6014,20 @@ c128_cleanup() {   # idempotent: the floods stopped, the sysctls put back, the f
     local s rc=0
     c128_flood_stop "$C128_UNIT-idle" || rc=1
     c128_flood_stop || rc=1
+    c128_fuse_stop || rc=1
     for s in ${C128_SYSCTL[@]+"${C128_SYSCTL[@]}"}; do
         sysctl -q -w "${s%%|*}=${s#*|}" >/dev/null 2>&1 || { echo "WARNING: ${s%%|*} not put back to ${s#*|}" >&2; rc=1; }
     done
     C128_SYSCTL=()
-    rm -rf --one-file-system "$C128_DIR" "$C128_MAP"
+    rm -rf --one-file-system "$C128_DIR" "$C128_MAP" "$C128_FILE"
     return $rc
 }
 CLEAN_HOOKS+=(c128_cleanup)
+c128_file() {   # the flood's file, uid 65534's, on the device of /usr (where the freeze records intents)
+    rm -f "$C128_FILE" && install -m 0600 -o nobody /dev/null "$C128_FILE" || { echo "setup: $C128_FILE not made"; return 1; }
+    [[ $(stat -c %d "$C128_FILE") == "$(stat -c %d /usr/bin)" ]] \
+        || { echo "setup: $C128_FILE is not on the device of /usr: no intent would be recorded"; return 1; }
+}
 c128_mem() {   # the agent's unit's memory now, in MiB (or ?)
     local b; b=$(systemctl show -p MemoryCurrent --value northnarrow-agent 2>/dev/null)
     [[ $b =~ ^[0-9]+$ ]] && echo $(( b / 1048576 )) || echo "?"
@@ -6026,6 +6054,7 @@ c128_flood() {   # the control flood, then the flood made (its status line), wit
             || { echo "setup: kernel.pid_max not raised to $need"; return 0; }
     fi
     install -d -m 1777 "$C128_DIR" || { echo "setup: $C128_DIR not made"; return 0; }
+    c128_file || return 0
     # the third re-check of #685 (NEW-1): the control — the same threads,
     # no call — whose growth of the agent's slab is the flood's baseline
     s0=$(c128_slab)
@@ -6038,7 +6067,7 @@ c128_flood() {   # the control flood, then the flood made (its status line), wit
     c128_flood_stop "$C128_UNIT-idle" || { echo "setup: the control flood did not stop"; return 0; }
     sleep 10; s2=$(c128_slab)
     systemd-run --quiet --unit "$C128_UNIT" -p User=nobody -p TasksMax=infinity -p LimitNPROC=infinity \
-        "$C128_BIN" "$C128_N" "$C128_DIR/status" 1500 </dev/null >/dev/null 2>&1 \
+        "$C128_BIN" "$C128_N" "$C128_DIR/status" 1500 mmap "$C128_FILE" </dev/null >/dev/null 2>&1 \
         || { echo "setup: the flood's unit did not start"; return 0; }
     for i in $(seq 1 300); do [[ -s $C128_DIR/status ]] && break; sleep 1; done
     [[ -s $C128_DIR/status ]] || { echo "setup: the flood said nothing within 300 s"; return 0; }
@@ -6075,12 +6104,14 @@ c128_flood_on() {   # the flood still runs, every thread with it
     n=$(awk '/^Threads:/ {print $2}' "/proc/$p/status" 2>/dev/null)
     [[ $n =~ ^[0-9]+$ ]] && (( n > 65536 )) || { echo "the flood holds ${n:-no} threads"; return 1; }
 }
-c128_grant() {   # <dir>: "window opened", or the grant's refusal naming the lost count and, asked again, opened
+c128_grant() {   # <dir>: "window opened", or the grant's refusal naming the lost count and, asked again, opened ($1/asks: the asks it took)
     local why
     if tw_start "$1" 60; then
+        echo 1 > "$1/asks"
         echo "window opened (generation $(cat "$1/generation" 2>/dev/null))"
     elif why=$(grep -m1 'TREE_MMAP_LOST' "$1/window-run.log" 2>/dev/null); then
         tw_stop
+        echo 2 > "$1/asks"
         if tw_start "$1" 60; then
             echo "window refused, naming the lost count ($(tr '|' '/' <<<"$why" | cut -c1-120)); asked again: opened"
         else
@@ -6091,6 +6122,90 @@ c128_grant() {   # <dir>: "window opened", or the grant's refusal naming the los
         tw_stop
         echo "setup: the window did not open: $(tr '\n' ' ' < "$1/window-run.log" | cut -c1-160)"
     fi
+}
+post_first_ask() {   # <dir>: the fourth re-check of #685 (NEW-A, NEW-B): nothing lost, the window opened at the first ask
+    [[ $(cat "$1/asks" 2>/dev/null) == 1 ]] || { echo "the window did not open at the first ask (asks: $(cat "$1/asks" 2>/dev/null || echo none)): $(grep -m1 -o 'the lost-mapping count moved:.\{0,140\}' "$1/window-run.log" 2>/dev/null)"; return 1; }
+}
+# ── C128e: a user's mapping calls of a FUSE file held between their checks
+c128_fuse_stop() {   # bounded: the release made, the holder and the file system's server stopped, the mount gone
+    local u
+    [[ -d $C128_DIR/fuse ]] && touch "$C128_DIR/fuse/release" 2>/dev/null
+    for u in "$C128_UNIT-hold" "$C128_UNIT-fuse"; do c128_flood_stop "$u" || return 1; done
+    if findmnt -n "$C128_DIR/mnt" >/dev/null 2>&1; then umount -l "$C128_DIR/mnt" 2>/dev/null || return 1; fi
+    return 0
+}
+c128_held() {   # <file> -> "made entered returned mapped failed"
+    local made entered returned mapped failed
+    read -r _ made _ entered _ returned _ mapped _ failed < "$1" 2>/dev/null || return 1
+    echo "$made $entered $returned $mapped $failed"
+}
+c128_fuse() {   # the server, the holder, the grant while held, then the release
+    local d=$C128_DIR/fuse h i made entered returned mapped failed after
+    [[ -c /dev/fuse ]] || { echo "setup: no /dev/fuse"; return 0; }
+    mkdir -p "$(dirname "$C128_FUSE_BIN")" && cc -O2 -pthread -o "$C128_FUSE_BIN" "$C128_FUSE_SRC" 2>"$TMPD/c128e-cc.log" \
+        || { echo "setup: cannot build the FUSE probe: $(head -1 "$TMPD/c128e-cc.log")"; return 0; }
+    c128_fuse_stop >/dev/null 2>&1
+    install -d -m 1777 "$C128_DIR" && rm -rf --one-file-system "$d" && install -d -o nobody -m 0755 "$d" \
+        && install -d -m 0755 "$C128_DIR/mnt" || { echo "setup: $d not made"; return 0; }
+    systemd-run --quiet --unit "$C128_UNIT-fuse" "$C128_FUSE_BIN" serve "$C128_DIR/mnt" "$d" 120 </dev/null >/dev/null 2>&1 \
+        || { echo "setup: the FUSE server's unit did not start"; return 0; }
+    for i in $(seq 1 100); do [[ -s $d/mounted ]] && break; sleep 0.1; done
+    [[ $(cat "$d/mounted" 2>/dev/null) == mounted ]] || { echo "setup: not mounted: $(cat "$d/mounted" 2>/dev/null)"; return 0; }
+    systemd-run --quiet --unit "$C128_UNIT-hold" -p User=nobody -p TasksMax=infinity -p LimitNPROC=infinity \
+        -p StandardOutput=null -p StandardError=null \
+        "$C128_FUSE_BIN" hold "$C128_DIR/mnt/f" "$d" "$C128_REMAP_N" 300 </dev/null >/dev/null 2>&1 \
+        || { echo "setup: the holder's unit did not start"; return 0; }
+    for i in $(seq 1 300); do
+        h=$(c128_held "$d/held") && read -r made entered returned mapped failed <<<"$h" \
+            && [[ $made == "$C128_REMAP_N" && $entered == "$made" ]] && break
+        grep -q '^setup:' "$d/held" 2>/dev/null && break
+        sleep 1
+    done
+    grep -q '^setup:' "$d/held" 2>/dev/null && { echo "setup: the holder: $(head -1 "$d/held")"; return 0; }
+    [[ ${entered:-0} == "$C128_REMAP_N" && ${returned:-x} == 0 ]] \
+        || { echo "setup: the calls not held (made ${made:-?} entered ${entered:-?} returned ${returned:-?})"; return 0; }
+    sleep 2
+    echo "held: $(c128_held "$d/held")" > "$TMPD/c128e.before"
+    c128_grant "$TMPD/c128e"
+    after=$(c128_held "$d/held")
+    echo "after: $after" > "$TMPD/c128e.after"
+    tw_adopt "$TMPD/c128e"; tw_stop
+    touch "$d/release"
+    for i in $(seq 1 180); do [[ -s $d/done ]] && break; sleep 1; done
+    echo "$C128_REMAP_N calls of uid 65534 held ($(cat "$TMPD/c128e.before")); after the grant: ${after:-unread}; released: $(c128_held "$d/done" || echo 'not all returned within 180 s')"
+}
+post_c128e() {   # every call held through the grant (none returned before the release), every one mapped after it
+    local made entered returned mapped failed
+    read -r _ made entered returned _ < "$TMPD/c128e.before" 2>/dev/null
+    (( ${made:-0} > 32768 && entered == made && returned == 0 )) || { echo "not more than 32,768 calls held before the grant: $(cat "$TMPD/c128e.before" 2>/dev/null)"; return 1; }
+    read -r _ made entered returned _ < "$TMPD/c128e.after" 2>/dev/null
+    [[ ${returned:-x} == 0 ]] || { echo "the grant came after the release: $(cat "$TMPD/c128e.after" 2>/dev/null)"; return 1; }
+    read -r made entered returned mapped failed <<<"$(c128_held "$C128_DIR/fuse/done")"
+    [[ ${mapped:-x} == "$made" && $failed == 0 ]] || { echo "not every held call mapped once released: ${made:-?} made, ${mapped:-?} mapped, ${failed:-?} failed"; return 1; }
+}
+# ── C128f, C128g: the ends of remap_file_pages (64-bit and ia32 entries)
+c128_remap() {   # <remap|remap32> <dir>: the flood made, root's mapping of a file of /var/tmp, the grant
+    local i u=$C128_UNIT-$1
+    install -d -m 1777 "$C128_DIR" || { echo "setup: $C128_DIR not made"; return 0; }
+    [[ -e $C128_FILE ]] || c128_file || return 0
+    rm -f "$C128_DIR/status-$1"
+    systemd-run --quiet --unit "$u" -p User=nobody -p TasksMax=infinity -p LimitNPROC=infinity \
+        "$C128_BIN" "$C128_REMAP_N" "$C128_DIR/status-$1" 1500 "$1" "$C128_FILE" </dev/null >/dev/null 2>&1 \
+        || { echo "setup: the $1 flood's unit did not start"; return 0; }
+    for i in $(seq 1 300); do [[ -s $C128_DIR/status-$1 ]] && break; sleep 1; done
+    [[ -s $C128_DIR/status-$1 ]] || { echo "setup: the $1 flood said nothing within 300 s"; return 0; }
+    grep -q '^setup:' "$C128_DIR/status-$1" && { echo "setup: $(head -1 "$C128_DIR/status-$1")"; return 0; }
+    own_helper "c128-$1" sharedmap "$C128_MAP" > "$TMPD/c128-$1.map" 2>&1
+    c128_grant "$2"
+    tw_adopt "$2"; tw_stop
+    echo "$1: $(head -1 "$C128_DIR/status-$1"); root's mapping: $(head -1 "$TMPD/c128-$1.map" | cut -c1-60)"
+    c128_flood_stop "$u" >/dev/null 2>&1
+}
+post_c128_remap() {   # <remap|remap32>: more than 32,768 calls made, each failed by the kernel after the hook (none refused by it)
+    local made einval eperm other
+    read -r _ made _ einval _ eperm _ other _ < "$C128_DIR/status-$1" 2>/dev/null || { echo "no status of the $1 flood"; return 1; }
+    (( ${made:-0} > 32768 )) || { echo "the $1 flood made ${made:-no} threads, not more than 32,768"; return 1; }
+    [[ $eperm == 0 && $einval == "$made" ]] || { echo "$einval of $made calls failed by the kernel, $eperm refused by the hook, $other other"; return 1; }
 }
 C128_OLD_PINS=
 c128_restart() {   # the agent restarted during the flood: its new pid and its health line
@@ -6151,7 +6266,7 @@ if selected_any "$C128_IDS"; then
     else
         c128_flood_stop >/dev/null 2>&1
         EV_FORBID='shared_map_unfollowed' NEED=$(post c128_need) POST="$(post post_c128_flood) && $(post post_c128_memory)" \
-            run_case C128 "a flood of more than 65,536 idle threads of uid 65534, each after one failed shared writable mapping call of a memfd: none refused, and the agent's memory pays nothing for them (against a control flood)" allowed "" 0 -- \
+            run_case C128 "a flood of more than 65,536 idle threads of uid 65534, each after one failed shared writable mapping call of a file of /var/tmp: none refused, and the agent's memory pays nothing for them (against a control flood)" allowed "" 0 -- \
             c128_flood
         if ! c128_flood_on >/dev/null 2>&1; then
             skipped_case C128a,C128b,C128c "the flood is not running: $(c128_flood_on 2>&1)" 0
@@ -6159,8 +6274,8 @@ if selected_any "$C128_IDS"; then
             OWN=c128a EV_FORBID='shared_map_unfollowed' NEED=$(post c128_flood_on) POST=$(post post_own_none c128a) \
                 run_case C128a "during the flood, outside a window: a shared writable mapping of a file of /var/tmp opened for writing" allowed "" 0 -- \
                 own_helper c128a sharedmap "$C128_MAP"
-            EV_FORBID='shared_map_unfollowed' NEED=$(post c128_flood_on) \
-                run_case C128b "during the flood: a window per process tree opens (or, a record lost, is refused naming the count and opens asked again)" allowed "trusted_installer_tree_window_open" 0 -- \
+            EV_FORBID='shared_map_unfollowed' NEED=$(post c128_flood_on) POST=$(post post_first_ask "$TMPD/c128b") \
+                run_case C128b "during the flood: a window per process tree opens at the first ask (nothing lost)" allowed "trusted_installer_tree_window_open" 0 -- \
                 c128_grant "$TMPD/c128b"
             tw_adopt "$TMPD/c128b"; tw_stop
             wait_no_window 90 || echo "C128c: an earlier window not seen ended within 90 s" >&2
@@ -6171,10 +6286,33 @@ if selected_any "$C128_IDS"; then
         fi
         c128_flood_stop
         if selected C128d; then
-            EV_FORBID='shared_map_unfollowed' \
-                run_case C128d "the flood ended: a window per process tree opens" allowed "trusted_installer_tree_window_open" 0 -- \
+            EV_FORBID='shared_map_unfollowed' POST=$(post post_first_ask "$TMPD/c128d") \
+                run_case C128d "the flood ended: a window per process tree opens at the first ask" allowed "trusted_installer_tree_window_open" 0 -- \
                 c128_grant "$TMPD/c128d"
             tw_adopt "$TMPD/c128d"; tw_stop
+        fi
+        if selected C128e; then
+            wait_no_window 90 || echo "C128e: an earlier window not seen ended within 90 s" >&2
+            EV_FORBID='shared_map_unfollowed' POST="$(post post_first_ask "$TMPD/c128e") && $(post post_c128e)" \
+                run_case C128e "a user's 33,000 shared writable mapping calls of a FUSE file held between their two checks: a window opens at the first ask (none takes a slot)" allowed "trusted_installer_tree_window_open" 0 -- \
+                c128_fuse
+            c128_fuse_stop || echo "C128e: the FUSE server or its mount not stopped" >&2
+        fi
+        if selected C128f; then
+            wait_no_window 90 || echo "C128f: an earlier window not seen ended within 90 s" >&2
+            EV_FORBID='shared_map_unfollowed' POST="$(post post_first_ask "$TMPD/c128f") && $(post post_c128_remap remap)" \
+                run_case C128f "33,000 threads after one failed remap_file_pages each, then root's mapping of a file of /var/tmp: a window opens at the first ask (the end gave every slot back)" allowed "trusted_installer_tree_window_open" 0 -- \
+                c128_remap remap "$TMPD/c128f"
+        fi
+        if selected C128g; then
+            if ! grep -q ' __ia32_sys_remap_file_pages$' /proc/kallsyms 2>/dev/null; then
+                skipped_case C128g "no ia32 entry of remap_file_pages in this kernel" 0
+            else
+                wait_no_window 90 || echo "C128g: an earlier window not seen ended within 90 s" >&2
+                EV_FORBID='shared_map_unfollowed' POST="$(post post_first_ask "$TMPD/c128g") && $(post post_c128_remap remap32)" \
+                    run_case C128g "the same through the ia32 entry (int 0x80): a window opens at the first ask" allowed "trusted_installer_tree_window_open" 0 -- \
+                    c128_remap remap32 "$TMPD/c128g"
+            fi
         fi
         c128_cleanup
     fi

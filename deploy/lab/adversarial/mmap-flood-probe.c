@@ -13,8 +13,18 @@
  * while its call does (deleted at the call's end, success or failure), so
  * the idle threads hold nothing there either. "idle" makes the same
  * threads without the call: the control whose memory the suite subtracts.
+ * Its fourth re-check (NEW-B): a call's intent is recorded only for a file
+ * on a device of the frozen code (a memfd never is): with <file> (a file of
+ * the root file system, opened for reading and writing) the calls are that
+ * file's. Two more kinds of call there, each failed by the kernel after
+ * the hook and before the mapping is placed (P3-4, the other ends):
+ *   remap    remap_file_pages of a one-page shared writable mapping of
+ *            <file> over two pages (a hole after it: EINVAL);
+ *   remap32  the same through the ia32 entry (int $0x80, 257), the mapping
+ *            below 4 GiB (x86_64 only; "ia32 no" where the kernel has no
+ *            32-bit calls).
  *
- *   mmap-flood-probe <threads> <status file> <seconds> [idle]
+ *   mmap-flood-probe <threads> <status file> <seconds> [idle|mmap|remap|remap32] [file]
  *
  * The threads' stacks are carved from one reserved region (one mapping:
  * a stack each would pass vm.max_map_count). Threads are made in batches;
@@ -29,22 +39,70 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
 #define STACK (32 * 1024)
 #define BATCH 1000
+#define PAGE 4096
+#define NR32_REMAP_FILE_PAGES 257
 
 static int fd = -1;
 static int no_call;
+static int kind; /* 0 mmap, 1 remap, 2 remap32 */
+static char *one_page; /* remap: the shared writable page, a hole after it */
 static atomic_long done, einval, eperm, other, idled;
+
+#if defined(__x86_64__)
+/* one ia32 system call through int $0x80 (as mmap32-probe.c): eax, ebx,
+ * ecx, edx, esi, edi, ebp (rbp kept in r12) */
+static unsigned int int80(unsigned int nr, unsigned int a, unsigned int b, unsigned int c,
+                          unsigned int d, unsigned int e, unsigned int f)
+{
+    unsigned long ret;
+    unsigned long sixth = f;
+    __asm__ volatile("mov %%rbp, %%r12\n\t"
+                     "mov %[f], %%rbp\n\t"
+                     "int $0x80\n\t"
+                     "mov %%r12, %%rbp\n\t"
+                     : "=a"(ret)
+                     : "a"((unsigned long)nr), "b"((unsigned long)a), "c"((unsigned long)b),
+                       "d"((unsigned long)c), "S"((unsigned long)d), "D"((unsigned long)e),
+                       [f] "r"(sixth)
+                     : "r8", "r9", "r10", "r11", "r12", "memory", "cc");
+    return (unsigned int)ret;
+}
+#endif
+
+/* the call: -1 with errno set when the kernel failed it */
+static long one_call(void)
+{
+    if (kind == 1)
+        return syscall(SYS_remap_file_pages, one_page, 2 * PAGE, 0, 0, 0);
+#if defined(__x86_64__)
+    if (kind == 2) {
+        unsigned int r = int80(NR32_REMAP_FILE_PAGES, (unsigned int)(uintptr_t)one_page,
+                               2 * PAGE, 0, 0, 0, 0);
+        if (r > 0xfffff000u) {
+            errno = (int)-(int)r;
+            return -1;
+        }
+        return 0;
+    }
+#endif
+    void *p = mmap(NULL, 0, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    return p == MAP_FAILED ? -1 : 0;
+}
 
 static void *idle(void *arg)
 {
@@ -55,8 +113,8 @@ static void *idle(void *arg)
         for (;;)
             pause();
     }
-    void *p = mmap(NULL, 0, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (p != MAP_FAILED) {
+    long r = one_call();
+    if (r == 0) {
         atomic_fetch_add(&other, 1);
     } else if (errno == EINVAL) {
         atomic_fetch_add(&einval, 1);
@@ -73,21 +131,49 @@ static void *idle(void *arg)
 
 int main(int argc, char **argv)
 {
-    if (argc != 4 && !(argc == 5 && strcmp(argv[4], "idle") == 0)) {
-        fprintf(stderr, "usage: %s <threads> <status file> <seconds> [idle]\n", argv[0]);
+    const char *how = argc >= 5 ? argv[4] : "mmap";
+    if (argc < 4 || argc > 6 || (strcmp(how, "idle") != 0 && strcmp(how, "mmap") != 0 &&
+                                 strcmp(how, "remap") != 0 && strcmp(how, "remap32") != 0)) {
+        fprintf(stderr, "usage: %s <threads> <status file> <seconds> [idle|mmap|remap|remap32] [file]\n",
+                argv[0]);
         return 2;
     }
-    no_call = argc == 5;
+    no_call = strcmp(how, "idle") == 0;
+    kind = strcmp(how, "remap") == 0 ? 1 : strcmp(how, "remap32") == 0 ? 2 : 0;
     long want = atol(argv[1]);
     long secs = atol(argv[3]);
     if (want <= 0 || want > 1000000 || secs <= 0) {
         fprintf(stderr, "bad arguments\n");
         return 2;
     }
-    fd = memfd_create("nn-lab-flood", MFD_CLOEXEC);
-    if (fd < 0 || ftruncate(fd, 4096) != 0) {
-        printf("setup: memfd: %s\n", strerror(errno));
-        return 1;
+    if (argc == 6) {
+        fd = open(argv[5], O_RDWR | O_CLOEXEC);
+        if (fd < 0 || ftruncate(fd, 2 * PAGE) != 0) {
+            printf("setup: %s: %s\n", argv[5], strerror(errno));
+            return 1;
+        }
+    } else {
+        fd = memfd_create("nn-lab-flood", MFD_CLOEXEC);
+        if (fd < 0 || ftruncate(fd, 4096) != 0) {
+            printf("setup: memfd: %s\n", strerror(errno));
+            return 1;
+        }
+    }
+    if (kind != 0) {
+#if !defined(__x86_64__)
+        if (kind == 2) {
+            printf("setup: remap32 is x86_64 only\n");
+            return 1;
+        }
+#endif
+        /* two pages shared and writable (below 4 GiB for the ia32 call),
+         * the second given back: a hole after the first */
+        one_page = mmap(NULL, 2 * PAGE, PROT_READ | PROT_WRITE,
+                        MAP_SHARED | (kind == 2 ? MAP_32BIT : 0), fd, 0);
+        if (one_page == MAP_FAILED || munmap(one_page + PAGE, PAGE) != 0) {
+            printf("setup: the shared page: %s\n", strerror(errno));
+            return 1;
+        }
     }
     char *region = mmap(NULL, (size_t)want * STACK, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);

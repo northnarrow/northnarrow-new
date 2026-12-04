@@ -258,9 +258,11 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
   Outside a window such a mapping
   is let through and counted, and the next grant is refused, naming the
   count and its causes (`TREE_MMAP_LOST`; asked again, the window opens
-  when no other was lost). The first grant after an upgrade is refused
-  so once, named: the new agent's first start does not carry the old
-  one's records of the mapping calls in flight. Any other file with several names is not judged: a
+  when no other was lost). After an upgrade's handover the new agent
+  counts its predecessor's mapping calls still in flight (none, nothing
+  counted; signed in the handover record): the next grant is then
+  refused so once, named. A file on a device without frozen code (FUSE,
+  a tmpfs) is never recorded. Any other file with several names is not judged: a
   container runtime's image layers, a backup's link tree (`rsync
   --link-dest`, `rsnapshot`, `cp -al`), knfsd. An outsider's shared
   writable mapping of a frozen file (`mmap` with `MAP_SHARED` of a

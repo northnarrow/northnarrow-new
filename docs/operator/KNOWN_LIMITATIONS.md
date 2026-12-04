@@ -694,18 +694,43 @@ not cause as an incident.
   make that refusal at will where the kernel has fault injection (a record
   failed on purpose): it costs one refused grant, named, never a mapping
   let through unjudged. The record a mapping call keeps for its second
-  check lives only while the call runs (it is deleted at the call's end,
-  whatever its outcome) and at most 32,768 live at once, so idle threads
-  hold none and the agent's memory cgroup pays a few MiB at most, whatever
-  the number of threads; past that bound a mapping is treated as one
-  whose record the kernel could not make (above). Before Linux 6.2 a
-  call's end that comes while the same lock is held on its CPU, or, on a
-  fully preemptible 5.12–6.1 kernel, while another run of the same end
-  program is preempted on that CPU, keeps the record until the thread's
-  next mapping call or its exit (within the bound). The records survive
-  an agent restart (pinned); an upgrade's first start does not carry its
-  predecessor's, and counts one as lost: the first grant after an upgrade
-  is refused once, named. An unmount, in a
+  check is made only for a file on a device that holds the frozen code (a
+  file of a FUSE file system, of `/dev/shm`, of a tmpfs `/tmp` or of
+  `/run/user` is never recorded: the freeze has nothing to judge there)
+  and lives only until that check, or the call's end whatever its
+  outcome; at most 32,768 live at once, so idle threads hold none and the
+  agent's memory cgroup pays 16 MiB at most, whatever the number of
+  threads; past that bound a mapping is treated as one whose record the
+  kernel could not make (above). Threads whose mapping calls wait
+  between their two checks (for their process's memory lock, held by
+  another of its threads in a fault on a FUSE file system that does not
+  answer) hold one each, for a file of their own on such a device too (a
+  `/tmp` on the root file system): enough of them, where a user's limits
+  allow 32,768 threads, fill the bound, and each mapping past it is
+  counted (the next grant refused, named: past the cap) or, in a window,
+  refused for an outsider. A call's end can be skipped — before Linux
+  6.2 while the same lock is held on its CPU, and on any kernel that can
+  preempt a BPF program (fully preemptible or real-time; lazy preemption
+  not verified) while another run of the same end program is preempted
+  on that CPU (the fexit trampoline's guard against recursion, kept on
+  every kernel) — and then keeps the record until the thread's next
+  mapping call or its exit (within the bound). The records survive an
+  agent restart (pinned). At an upgrade's handover the new agent counts
+  as lost only its predecessor's mapping calls still between their two
+  checks after a wait of at most a second (a record a skipped end kept
+  on an idle thread counts too) and the losses its predecessor had not
+  answered: then the next grant — your next package operation, or a
+  failed upgrade's rollback, which asks once more — is refused once,
+  named; none, nothing is counted. An upgrade from v0.1.1-alpha counts
+  nothing (its agent records no mapping call); a predecessor's set the
+  new agent cannot read counts one. Each count is signed in the handover
+  record (`mapping_intents`). Before Linux 6.0 a livepatch (kpatch,
+  Canonical Livepatch) of `vm_mmap_pgoff`, `vm_mmap`, `do_shmat` or a
+  `remap_file_pages` entry cannot apply while the agent's ends are
+  attached there (ftrace takes either a patch or a BPF trampoline on one
+  function), and an agent started after such a patch cannot attach that
+  end: tree windows are refused, signed at its start (not measured in
+  the lab). An unmount, in a
   mount namespace whose mounts are peers of PID 1's (`unshare -m
   --propagation unchanged`, not made slave), of a mount at the place of
   one the frozen code lies on is refused as a tamper even when the kernel
@@ -717,6 +742,7 @@ not cause as an incident.
   handle, holds since lot 2.8f) and C128;
   `deploy/lab/adversarial/benign-in-window.sh`;
   `a_lost_mapping_s_check_refuses_the_next_grant_named_and_once`;
+  `a_rollback_asks_once_more_after_a_refusal_for_the_lost_mapping_count`;
   lots 2.8d, 2.8e.
 - **A refused use of a held program is signed once.** When a program
   held from a window is used again, the use is refused; repeats by the same

@@ -1088,11 +1088,18 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   (deleted at the call's end, success or failure, so idle threads hold
   none), at most 32,768 at once (past that, a mapping is treated as one
   whose record could not be made: counted, the cause named); the records
-  survive an agent restart (pinned), and an upgrade's first start counts
-  its predecessor's as one lost; a 32-bit or x32 mapping call whose
+  survive an agent restart (pinned); a 32-bit or x32 mapping call whose
   record cannot be read back is judged as a 64-bit one is, and the
   window's refusal of `open_by_handle_at` reads the call as the kernel
-  dispatches it (the low 32 bits of its number). A copy of
+  dispatches it (the low 32 bits of its number). Its fourth re-check
+  counts at an upgrade's handover only the predecessor's mapping calls
+  still in flight after a wait of at most a second (none, nothing: the
+  operator's next package operation and a failed upgrade's rollback are
+  no longer refused for calls that had ended; install.sh's rollback asks
+  once more after that refusal), keeps a call's record only until its
+  second check and only for a file on a device of the frozen code (a
+  user's FUSE or tmpfs files take none of the 32,768 slots), and names
+  each cause of a lost mapping, a refused reservation by its errno. A copy of
   `/` lazily unmounted or moved in a window, a lazy unmount the check
   cannot read whole, are signed as an impairment, never COMBAT on their
   own. What it still does not see: `KNOWN_LIMITATIONS.md`; what changes

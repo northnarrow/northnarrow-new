@@ -3650,27 +3650,68 @@ third re-check of #685 (NEW-1) a value lives only while its mapping call
 does: an fexit program at the return of each caller of
 `security_mmap_file` (`vm_mmap_pgoff`, `vm_mmap`, `do_shmat`, the 64-bit
 and 32-bit `remap_file_pages` entries) deletes it, whatever the call's
-outcome, so an idle thread holds nothing. At most `MMAP_INTENT_LIVE_MAX`
-(32,768) live at once: a value is made only under a reservation in a
-pinned hash of that capacity keyed by the task (`TREE_MMAP_LIVE`; the
-kernel keeps its count, the eBPF crate has no atomics), given back with
-the value or, at the latest, by `task_free`. The agent's memory cgroup
-pays at most the cap's values and entries (a few MiB), whatever the
-number of threads. Past the cap the value is not made, and the call is
-treated as one whose value the kernel could not make (below, counted
-apart: the grant's refusal names the cause). Before 6.2 a delete that
-comes while the lock below is held on the CPU, or an end program's run
-skipped by the trampoline's recursion guard on a fully preemptible
-5.12–6.1 kernel, leaves the value and its reservation to the thread's
-next mapping call (whose `mmap_file` ends what its thread kept) or its
-exit. Both maps are pinned with the window's other maps (NEW-2): an
-agent restart reuses them, and a call between its two hooks keeps its
-value. An upgrade's first start (a fresh pin root, its predecessor's set
-in the handover) or a pin gone while the set that records is pinned
-does not carry the earlier values: the start counts one as lost (the
-answer of `TREE_MMAP_LOST` one short of its count, and a count of such
-starts), so the next grant is refused once, named; a start that cannot
-count it refuses tree windows. When the kernel cannot make
+outcome, so an idle thread holds nothing; since the fourth (NEW-B) the
+`mmap_addr` program deletes it as soon as it has judged it (a populate
+that then waits on a FUSE page holds none). At most
+`MMAP_INTENT_LIVE_MAX` (32,768) live at once: a value is made only under
+a reservation in a pinned hash of that capacity keyed by the task
+(`TREE_MMAP_LIVE`; the kernel keeps its count, the eBPF crate has no
+atomics), given back with the value or, at the latest, by `task_free`.
+The agent's memory cgroup pays at most the cap's values and entries (16
+MiB: 32,768 × 512 bytes), whatever the number of threads. Past the cap
+the value is not made, and the call is treated as one whose value the
+kernel could not make (below, counted apart: `TREE_MMAP_LOST` keeps a
+slot per cause — past the cap, a reservation the kernel refused and its
+errno, a value not made, the agent's own counts — and a refusal names
+the causes since the last answer). A value is made only for a file on a
+device of the frozen code (NEW-B): `TREE_CODE_DEVS`, pinned, at most 64
+devices, written by the agent at its start and at each grant (the
+devices of every mark of the plan, and the super-block devices the
+frozen paths lie on: a btrfs subvolume's file carries its subvolume's
+device, its inode the super block's, and either listed is enough). The
+freeze judges a file only by marks on its own device; a file elsewhere
+(FUSE, `/dev/shm`, a tmpfs, SysV shm, a memfd) has nothing it can judge,
+and its mapping call takes no slot. The set only grows: a device added
+to a written set counts one lost mapping (calls on it before were not
+recorded); a full set is removed whole (every file recorded). The
+second check of a call made before the window no longer applies the
+walk's inconclusive rule (a code-class file on a device with no mark) to
+such a file: no mark there, no frozen code to reach. Threads stalled
+between their two checks (their process's memory lock held by another
+thread's FUSE fault: `/proc/self/mem`, `process_vm_readv`) on a file of
+their own on a code device still hold a slot each: enough of them reach
+the cap (declared). A delete can be skipped: before 6.2 one that comes
+while the lock below is held on the CPU, and on every kernel an end's
+run skipped by the trampoline's recursion guard (fexit keeps it:
+271de525e1d7, 6.2, removed it for LSM and iterator programs only) when
+another run of the same end program is preempted on that CPU (a kernel
+that can preempt a BPF program: full or real-time preemption; lazy
+preemption not verified). The value and its reservation then wait for
+the thread's next mapping call (whose `mmap_file` ends what its thread
+kept), its `mmap_addr`, or its exit. Before 6.0 ftrace takes either a
+livepatch (IPMODIFY) or a BPF trampoline (DIRECT) on one function: a
+livepatch of one of the five ends' functions cannot apply while the end
+is attached, and an end that cannot attach refuses tree windows
+(`manifest_missing`), signed at the start. Both maps are pinned with the
+window's other maps (NEW-2): an agent restart reuses them, and a call
+between its two hooks keeps its value. A start that does not carry the
+earlier values — an upgrade's first start (a fresh pin root, its
+predecessor's set in the handover), or a pin gone while the set that
+records is pinned — counts as lost only the earlier set's calls really
+in flight (NEW-A): its `TREE_MMAP_LIVE` keys not in this set's, read
+once every program of this set is attached (a call that starts later is
+this set's too) and polled every 20 ms for up to a second; a key there
+at every poll is counted (a call still between its two checks, or a
+value a skipped delete kept on an idle thread: an over-count, one
+refused grant). With them: the predecessor's own counts not answered,
+and a device this start writes that the predecessor's written set
+lacks. A set that cannot be read (another layout) counts one; a
+predecessor with no second check (v0.1.1-alpha: no `mmap_addr` program
+pinned) counts nothing. The count lowers the answer of `TREE_MMAP_LOST`
+by its number, with its causes, and is signed in the handover record
+(`mapping_intents`); a start that cannot count it refuses tree windows.
+install.sh's rollback, refused its window for that count, asks once
+more (the agent answered the count with the refusal). When the kernel cannot make
 the value (memory; before 6.2 also while the kernel's lock of task
 storage is held on that CPU, by a task preempted inside a task-storage
 call on a fully preemptible kernel), the call is refused, signed

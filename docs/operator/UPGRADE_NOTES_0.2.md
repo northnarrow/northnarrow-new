@@ -992,9 +992,16 @@ Linux 6.2, read back, is refused and signed (`shared_map_unfollowed`);
 outside a window such a mapping is
 never refused: it is counted, and the next grant is refused, naming the
 count and its causes — ask again, and the window opens when no other was
-lost. The record of a mapping call lives only while the call runs, at
-most 32,768 at once (past that, a mapping is counted as above, the cause
-named), so the agent's memory does not grow with idle threads. The first
-grant after an upgrade to this version (or any later one) is refused
-once, naming one lost mapping: the new agent does not carry the old
-one's records of the calls in flight — ask again.
+lost. The record of a mapping call lives only until its second check (or
+the call's end), at most 32,768 at once (16 MiB; past that, a mapping is
+counted as above, the cause named), and only for a file on a device of
+the frozen code (a FUSE or tmpfs file is never recorded), so the agent's
+memory does not grow with idle threads. An upgrade from v0.1.1-alpha to
+this version counts nothing. From this version on, at every upgrade's
+handover the new agent counts as lost only its predecessor's mapping
+calls still between their two checks after a wait of at most a second,
+and what the predecessor counted without answering: then, and only
+then, the next grant — your next package operation, or a failed
+upgrade's rollback — is refused once, named, and the count is signed in
+the handover record (`mapping_intents`); ask again (install.sh's
+rollback asks again by itself, once).

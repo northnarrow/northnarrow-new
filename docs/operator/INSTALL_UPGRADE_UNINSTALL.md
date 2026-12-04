@@ -334,7 +334,10 @@ round never moves a drop-in that was there before it
 
 **Any failure after step 3 rolls back** (an EXIT trap; Ctrl-C included).
 The new units, if they ran, are stopped through the new agent's own window
-(the same key) and its pin root dropped; every backed-up file is copied
+(the same key; refused for the agent's lost-mapping count — a mapping call
+in flight at the handover, signed — the window is asked once more, said;
+refused again or for any other reason, the rollback stops, exit 4) and its
+pin root dropped; every backed-up file is copied
 beside its path and renamed over it, so the previous files are back byte for
 byte (mode, owner, times too) — checked against the SHA-256 taken before the
 stop, a copy changed in the meantime is named and stops the rollback (exit
@@ -572,7 +575,12 @@ environment before its grant.
 
 The window ends with the agent that granted it: the new agent of an upgrade
 starts with none (it zeroes the grants at every start), and opens it again
-only for a rollback; nothing after the restart executes from the tree.
+only for a rollback; nothing after the restart executes from the tree. At
+the handover the new agent counts its predecessor's mapping calls still in
+flight (KNOWN_LIMITATIONS): when one was, its next grant (your next package
+operation, or the rollback's window, which install.sh asks once more) is
+refused once, named; the count is signed in the handover record
+(`mapping_intents`).
 
 #### The handover: no instant without the LSM programs (lot 2.4b)
 
@@ -2319,7 +2327,8 @@ unpack:
 4. A new agent that fails (its proof, its start or the health check) rolls
    the files back from the copies, by their original inodes; the previous
    agent starts and adopts its own set again, and signs
-   `upgrade_rolled_back`. The package manager still records the new
+   `upgrade_rolled_back` (the new agent's window, refused for its
+   lost-mapping count, is asked once more, as in §2). The package manager still records the new
    version: the `.deb` is half-configured, the `.rpm` installed with a
    failed `%post`, and its `%posttrans` fails. Until the package is
    installed again, the configure step and the `%posttrans` refuse and say
