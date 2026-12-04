@@ -2660,6 +2660,8 @@ case "${{1:-}}" in
         echo "$*" >> "$T/window-run.args"
         env -i PATH="$PATH" NN_TEST_DIR="$T" NN_TEST_SANDBOX="$NN_TEST_SANDBOX" TMPDIR="$TMPDIR" NN_WINDOW_GENERATION=7 "$@"
         rc=$?
+        # the watchdog's restart loop pulls the agent's start as the command ends
+        if [ -e "$T/watchdog-looping" ]; then systemctl start northnarrow-agent.service >/dev/null 2>&1; fi
         /bin/rm -f "$T/window" "$T/tree-window"
         exit $rc ;;
     window-stop)
