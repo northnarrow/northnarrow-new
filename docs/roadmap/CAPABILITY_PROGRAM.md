@@ -17189,3 +17189,77 @@ no level changed.
     `main`.
     Each guest ended with the agent uninstalled under a tty, no unit, pin
     root or `.local` left, the guest powered off.
+  - **Its re-check (#688).** The fix round's inventory judged only what
+    shells, Perl and Python read, so configuration that an ELF program a
+    member runs applies as instructions was neither frozen nor declared.
+    Newly frozen (links judged, except `/etc/profile.d`'s: Lmod and
+    environment-modules link their shell code there):
+    - systemd-tmpfiles' `/etc/tmpfiles.d` and `/run/tmpfiles.d`;
+    - the PAM stacks `su` and `runuser` (and `-l`) load, with what they
+      include on each distribution, and `pam_env`'s files;
+    - `login.defs` and `/etc/default/su`, `runuser`, `login`;
+    - a login shell's system start-up;
+    - `/etc/sudo.conf`.
+
+    The rest of that class is declared in KNOWN_LIMITATIONS. The pinned
+    maps of frozen objects and names hold 256 each, with a quarter left
+    over at the worst case (118 names). `look_host` and `generation_of`
+    are unit-tested. The lab's inventory now lists every file under `/etc`
+    an ELF member reads (not judged), and runs `su`, `runuser` and
+    `systemd-tmpfiles` as maintainer scripts do.
+    Mutants: 49, each caught by a named test.
+    Lab, as measured (2026-12-04, our own guests, heads a473bf76 and,
+    on Debian 13, ebede2ff, whose only change is to a test):
+    - **Ubuntu 24.04, from `main`'s build.** A forced failed upgrade after
+      the predecessor's release rolled back: `main`'s agent ran again on
+      its own set, signed. The upgrade with a handover completed: the new
+      agent released the old set. After each, a package operation and
+      `ldconfig` ran in windows, all granted, nothing refused; the records
+      are of the same kinds and counts as the fix round's upgrade.
+    - **The cases, on Ubuntu 24.04, AlmaLinux 9 and Debian 13.**
+      C129v/w (a file made in `/etc/tmpfiles.d` or `/run/tmpfiles.d`) and
+      C133a–f (a comment appended to `/etc/pam.d/su`, to the stack it
+      includes, to `/etc/environment`, `/etc/login.defs`, `/etc/profile`
+      and `/etc/sudo.conf`) were refused and signed in a window. Every
+      earlier case behaved as before.
+    - **C131, every step's return code 0, no deviation.** The selinux-policy
+      reinstall on AlmaLinux 9 ran in a window.
+
+      | guest | files judged | ELF reads under `/etc` (frozen, declared, neither) |
+      |---|---|---|
+      | Ubuntu 24.04 | 161 | 114 (55, 25, 34) |
+      | AlmaLinux 9 | 162 | 68 (19, 21, 28) |
+      | Debian 13 | 85 | 80 (46, 11, 23) |
+
+      The "neither" files are configuration that tools copy into the
+      initramfs or read as data: LVM's, `mdadm.conf`, console-setup's,
+      `limits.conf`, dracut-install's `protocols`, `services` and `rpc`.
+      Files a member made and removed in the window are counted as
+      neither too.
+    - **The benign harness, B01–B27, on a fresh agent, every case passed:**
+      no finding, no COMBAT. This includes the new B24–B27: a package
+      whose maintainer script runs `runuser`, `su` and `systemd-tmpfiles`
+      in windows; `systemd-tmpfiles --create` in a window and outside one;
+      `pam-auth-update` and the operator's edits of the newly frozen files
+      outside a window; a service writing `/run/tmpfiles.d` outside a
+      window. On AlmaLinux 9, authselect manages no stack on the guest,
+      so `authselect apply-changes` did not run.
+    - **Every signed refusal and COMBAT in the records is a case's own or
+      a known kind.**
+      - The cases' refusals: 28 per guest, 26 on AlmaLinux 9.
+      - C130a/b/c/e's refused windows.
+      - The COMBAT that C129a's refusal starts (INVESTIGATE, then
+        NEUTRALIZE of the suite's helper, already gone).
+      - needrestart's reads of the agent's process (Low).
+      - `R011` of the kernel's module tooling.
+      - `CHAIN-008` of the fetches.
+      - On AlmaLinux 9, `R018` and `FIM-005` as the agent starts, and the
+        file-capability rule on `dracut-install`.
+      - On AlmaLinux 9, after that COMBAT had raised the posture,
+        `R003`'s kill responses to dracut's loader run from `/var/tmp`:
+        not run, since each target had already exited. This is a
+        pre-existing posture response, also seen in the fix round. On a
+        fresh agent R003 is only logged.
+
+    Each guest ended with the agent uninstalled under a tty, nothing left,
+    the guest powered off.

@@ -705,12 +705,10 @@ not cause as an incident.
   `.profile`, `.bash_profile`, `.bashrc` among them), the locale file
   `pam_env` reads for `su` on Debian and Ubuntu (`/etc/default/locale`, a
   link to `/etc/locale.conf`: `localed` writes it), and that of any other
-  program a member runs; what
-  was in the boot chain's frozen
-  directories before the window (a file root put there, as a custom grub
-  entry or a cloud image's drop-in, or an executable in a hook
-  directory) is frozen as it was, never compared
-  with the package database (file integrity monitoring's job), and so is
+  program a member runs; what was in the boot chain's frozen directories
+  before the window (a file root put there, as a custom grub entry or a
+  cloud image's drop-in, or an executable in a hook directory) is frozen
+  as it was, never compared with the package database (file integrity monitoring's job), and so is
   what a mount laid before the window shows; a symbolic link judged at the
   grant (lot 2.8g) that ends at code below `/usr`, `/etc`, `/opt` or
   `/boot` through directories the freeze does not name holds by that code
