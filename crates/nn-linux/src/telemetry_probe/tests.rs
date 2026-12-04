@@ -1228,6 +1228,18 @@ fn a_window_record_is_taken_on_its_planned_device_once_per_attempt() {
     assert!(probe.observe(&rec(handle, 2, 43)));
     assert!(!probe.observe(&rec(handle, 2, 44)), "a second program");
     assert_eq!(probe.window_taken_for_tests(), 4);
+    // a device past 32 bits (a major from 4096): the ring carries its low
+    // 32 bits, compared as such
+    let wide = deny::TargetKeys {
+        dir: ((1 << 32) | 0x0080_0001, 77),
+        files: Vec::new(),
+    };
+    let plan = deny::DenyExpect::new(&attempt_slots(), &wide, TARGET, None);
+    let probe = TelemetryProbe::for_tests(Duration::from_secs(60));
+    probe.open_round_for_tests(&make_nonce().unwrap(), AGENT, EXE, window(), Some(plan));
+    probe.set_child_start_for_tests(CHILD_START);
+    assert!(!probe.observe(&rec(unlink.op, 0x0080_0002, 77)), "another device");
+    assert!(probe.observe(&rec(unlink.op, 0x0080_0001, 77)), "its low 32 bits");
 }
 
 /// The review of #687 (F2): a window record that arrives after its round

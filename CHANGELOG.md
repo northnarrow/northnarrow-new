@@ -453,18 +453,31 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   the tree to the window's ring too. The agent now takes those records as
   its own when they name the round's child by its pid and its start (read
   right after the spawn: a reused pid has another) and an attempt the round
-  planned on its own targets; nothing else of the child, and no other
-  process, is taken. The refusals are still real and still prove the hooks
-  each round; a journal line counts the records taken.
-- Lot 2.8h: **a read of the agent's process during a window is Low, as
+  planned — its operation on one of the round's targets (an inode number on
+  the planned device, the target's pid with the planned signal, or a BPF
+  map or program, whose id the plan cannot name) — one record per planned
+  attempt. The window's ring now carries the refused target's device for
+  this (four bytes of the record's padding: its size is unchanged). Any
+  other refusal of the child, a second record of one attempt, and every
+  other process's stay signed. The refusals are still real and still prove
+  the hooks each round; a journal line counts the records taken.
+- Lot 2.8h: **a read of a protected process during a window is Low, as
   outside one.** `ps -eLf` (procps 4), `top` or `lsof` run outside the
-  window's tree while a window is open are refused a read of the agent's
-  process (unchanged), and the window's ring's copy of that refusal was
-  signed High by `NN-L-AT-002`. No window lifts that read, for its own tree
-  either, so the copy is now Low, as `NN-L-AT-001`'s record of it always
-  was; an attach-mode `ptrace`, a signal and every other refusal of an
-  outsider during a window stay High. needrestart, run by the package
-  manager inside the tree, is refused the same read and signed Low.
+  window's tree while a window is open are refused a read-mode access of
+  the agent's processes and of the window's members, the installer's (both
+  unchanged), and the window's ring's copy of each refusal was signed High
+  by `NN-L-AT-002`. It is now Low, as `NN-L-AT-001`'s record of it always
+  was. For the agent's processes, no window lifts that read for its own
+  tree either. For a member, the read is refused only while its window is
+  open, and process monitors read every process: a High there was a benign
+  tool's each time. The record cannot tell the two apart, and now says so:
+  it names its target as a process the agent protects (the agent's own or
+  a member of the window's tree), never as "the agent's process", and its
+  response says the hook refused (the kernel's outcome is not observed:
+  from 6.16 it may let such a read through). An attach-mode `ptrace`, a
+  signal and every other refusal of an outsider during a window, of the
+  agent or of a member, stay High. needrestart, run by the package manager
+  inside the tree, is refused the same read and signed Low.
 - Lot 2.8f: **`file_setattr(2)` no longer passes the guard of the agent's
   file flags** (kernel 6.17 and later). The deny that refuses a change of
   the immutable or append-only flag of the agent's files judged the

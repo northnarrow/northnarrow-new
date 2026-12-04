@@ -1045,13 +1045,22 @@ dns within the noise. Signed in the capability manifest with the
   (measured on 255 and 257). The agent detects and refuses as before;
   `systemctl status` says `inactive`; the next start is the operator's,
   inside a window, after the process ends.
-- **Other controller files.** `cpuset.cpus` / `cpuset.mems` (the agent
-  pinned to one busy CPU), `cpu.uclamp.max`, `memory.swap.max`,
-  `memory.low` / `memory.min` of a sibling, `io.weight` and the like are
-  not in the set: none kills the agent or stops it; some slow it. They
-  are neither refused nor read by the integrity round (which reads the
-  agent's `memory.max`, `memory.high`, `pids.max`, `cpu.max` and
-  `cgroup.freeze`).
+- **Other controller files.** Since lots 273c, 273d and 2.1 the guarded
+  set (`northnarrow_common::cgroup_limits::LIMIT_FILES`) also holds
+  `cpuset.cpus` / `cpuset.mems` / `cpuset.cpus.partition` (the agent
+  pinned to one busy CPU), `memory.reclaim`, `io.weight` /
+  `io.bfq.weight`, `io.prio.class`, `memory.swap.max` /
+  `memory.swap.high` / `memory.zswap.max` and `cpu.uclamp.max` /
+  `cpu.uclamp.min`: an outsider's write to the agent's units or slice is
+  refused and signed, PID 1's goes through only as the registered value
+  (an I/O weight in either of the kernel's forms, lot 2.8h), and the
+  floors (`antitamper-bpf`'s `cgroup_floors`) restore a value below them
+  for the files they name. Still outside the set: `memory.low` /
+  `memory.min` (of the agent's units and of a sibling), `io.latency`,
+  `io.cost.*`, `cpu.max.burst`, `cpuset.cpus.exclusive` and the like —
+  none kills the agent or stops it; some slow it, or take its share
+  against a sibling. They are neither refused nor read by the integrity
+  round.
 - **A hybrid or legacy host** (systemd writes its own v1 hierarchy): no
   v1 write is refused, a signed degradation; `cgroup_no_v1=all` does not
   apply there. **Another architecture than x86-64**: the syscall's
@@ -4213,11 +4222,32 @@ this:
   | Class | Meaning | Severity |
   |---|---|---|
   | in-tree | a member's act that the window let through | Low |
-  | outsider-during-window | an outsider refused while a window is open | High, never lower — but a read-mode access of the agent's process, which no window lifts for its tree either, as outside a window: Low (lot 2.8h) |
+  | outsider-during-window | an outsider refused while a window is open | High — but a read-mode access (`ptrace_read`) Low, as outside a window (lot 2.8h; see below) |
   | PID-1-lease | a PID 1 action through a lease, with the member that armed it | Low |
   | exec-evicted | a member that left the tree, with the file or the variable | High, never lower |
   | no-window | as today | as today |
 
+- **An outsider's read-mode access during a window (lot 2.8h, the review
+  of #687).** Its record names a process the agent protects, and cannot
+  say which kind: the agent's own (the agent, the watchdog, a process that
+  runs their binary) or a member of the window's tree, guarded while the
+  window is open (D7). Both are signed Low, each for its own reason:
+  - the agent's processes: no window lifts that read, for its own tree
+    either, so the refusal inside a window is the one outside it
+    (`NN-L-AT-001` signs it Low, the policy of #567);
+  - a member: the read is refused only because the window guards its
+    tree, but process monitors (`ps -eLf` with procps 4, `top`, `lsof`,
+    `fuser`) read every process, the installer's too. The lab's rounds on
+    24.04 and 26.04 had `ps -eLf` refused on the window's root and its
+    child, each a High: a benign tool every time. An attach-mode access
+    (a debugger, `/proc/<pid>/mem`, `process_vm_readv`), a signal, a
+    limit or a move of a member stays High.
+
+  The record says it is the hook's verdict, not the kernel's: from 6.16
+  `mm_access()` lets a caller with `CAP_PERFMON` or `CAP_SYS_ADMIN`
+  through a read-mode check the hook refused. The agent's memory views
+  are refused at their open (lot 367); a member's are not
+  (KNOWN_LIMITATIONS, "A window member's memory").
 - **Never coalesced across classes or processes.** A member's write and
   an outsider's write to the same object in the same second are two
   records. The window never softens an outsider's record or an eviction

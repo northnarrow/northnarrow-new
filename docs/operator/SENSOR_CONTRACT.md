@@ -470,10 +470,30 @@ child is outside the window's tree, so its attempts are refused. The
 kernel also writes each of those refusals to the window's ring, as an
 outsider's; the agent takes those records as the round's own — the child
 named by its pid and its start (read right after its spawn), an attempt
-the round planned on one of its own targets — and signs none of them
-(`NN-L-AT-002` signs any other process's, and any other attempt of the
-child). The journal line `deny self-test: its refusals while a
-trusted-installer window was open ... taken as its own` counts them.
+the round planned on one of its own targets, compared as the refusal's own
+record is (the inode number and its device, the target's pid and the
+signal, a BPF object's kind: the plan cannot name a map's or program's id),
+one record per planned attempt — and signs none of them (`NN-L-AT-002`
+signs any other process's, any other attempt of the child, and a second
+record of one attempt). The window's ring carries the refused target's
+device for this (the low 32 bits of the refusal's `target_dev`, in four
+bytes of the record's padding). The journal line `deny self-test: its
+refusals while a trusted-installer window was open ... taken as its own`
+counts them.
+
+**An outsider's read-mode access during a window** (lot 2.8h): the
+window's ring's copy of a refused `ptrace_read` (`ps -eLf`, `top`, `lsof`
+outside the tree) names its target as "a process the agent protects": the
+agent's own (the agent, the watchdog, a process that runs their binary) or
+a member of the window's tree, which the window guards while it is open.
+The record does not tell which, and is signed Low for both, as
+`NN-L-AT-001` signs every read-mode refusal: no window lifts that read of
+the agent's processes, and process monitors read every process, the
+installer's too. Its response is the hook's verdict ("the hook refused;
+the kernel's outcome not observed"): from 6.16 the kernel lets a caller
+with `CAP_PERFMON` or `CAP_SYS_ADMIN` through some read-mode checks the
+hook refused. An attach-mode access, a signal and every other refusal of
+an outsider during a window stay High.
 
 **A deny that does not deny, or does not report**: its attempt went
 through, or its refusal did not arrive within 5 s — a signed degradation
