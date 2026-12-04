@@ -1078,6 +1078,33 @@ impl TrustedInstallerOverride {
                 return Err(withdrawn(maps, format!("a frozen object not written: {e}")));
             }
         }
+        // 1c+. (the fourth re-check of #685, NEW-B) the devices that hold
+        // the marks, on which alone a shared mapping records its intent: one
+        // added since the last write (a call on it was not followed before)
+        // counts one lost mapping, which this grant's own check refuses (3c')
+        let devices = match reader.code_devices(&plan) {
+            Ok(d) => d,
+            Err(e) => {
+                return Err(withdrawn(maps, format!("the devices of the frozen code: {e}")));
+            }
+        };
+        match maps.add_code_devices(&devices) {
+            Ok(0) => {}
+            Ok(_) => {
+                if let Err(e) = maps.count_agent_lost(1, common::window_tree::LOST_BY_DEVICES) {
+                    return Err(withdrawn(
+                        maps,
+                        format!("a device added to the devices of the frozen code, not counted: {e}"),
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err(withdrawn(
+                    maps,
+                    format!("the devices of the frozen code not written: {e}"),
+                ));
+            }
+        }
         // 1c'. (the review of #685's adversarial pass, C1) the frozen files
         // with other names, marked by their inode before the grant is
         // pending: a write through one is judged from the pending grant on
@@ -2028,6 +2055,13 @@ pub trait LineReader {
     fn freeze_plan(&self) -> std::result::Result<Vec<FreezeMark>, String> {
         Ok(Vec::new())
     }
+    /// The fourth re-check of #685 (NEW-B): the devices on which a file
+    /// records a mapping intent — `plan`'s ([`plan_devices`]) and, on the
+    /// host, their file systems' ([`frozen_sb_devices`]). A test's reader:
+    /// the plan's.
+    fn code_devices(&self, plan: &[FreezeMark]) -> std::result::Result<Vec<u64>, String> {
+        Ok(plan_devices(plan))
+    }
     /// Lot 2.3b (D5): PID 1's manager environment (systemd's
     /// `Environment`, what `systemctl set-environment` changes).
     fn pid1_env(&self) -> std::result::Result<Vec<String>, String> {
@@ -2194,6 +2228,9 @@ impl LineReader for PeerPinned<'_> {
     }
     fn freeze_plan(&self) -> std::result::Result<Vec<FreezeMark>, String> {
         self.inner.freeze_plan()
+    }
+    fn code_devices(&self, plan: &[FreezeMark]) -> std::result::Result<Vec<u64>, String> {
+        self.inner.code_devices(plan)
     }
     fn census(&self) -> Option<Arc<dyn super::census::CensusHost>> {
         self.inner.census()
@@ -2554,6 +2591,16 @@ impl LineReader for ProcFs<'_> {
 
     fn freeze_plan(&self) -> std::result::Result<Vec<FreezeMark>, String> {
         Ok(freeze_plan(&stat_key))
+    }
+
+    fn code_devices(&self, plan: &[FreezeMark]) -> std::result::Result<Vec<u64>, String> {
+        let mut devs = plan_devices(plan);
+        for d in frozen_sb_devices()? {
+            if !devs.contains(&d) {
+                devs.push(d);
+            }
+        }
+        Ok(devs)
     }
 
     fn census(&self) -> Option<Arc<dyn super::census::CensusHost>> {
@@ -3161,57 +3208,72 @@ fn census_pass(
 }
 
 /// The second re-check of #685 (R1): `TREE_MMAP_LOST` read
-/// ([`TreeMaps::mmap_lost`]).
+/// ([`TreeMaps::mmap_lost`]). Its fourth re-check (P3-1): each cause's
+/// count beside its count at the agent's last answer, so that a refusal
+/// names its own causes, never an earlier one's.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MmapLost {
     /// Every CPU's count of the mappings whose second check was lost,
     /// summed (`MMAP_LOST_COUNT`).
     pub counted: u64,
-    /// The agent's last answer (`MMAP_LOST_ACK`, one CPU's slot).
+    /// The agent's last answer, lowered by what it counted itself since
+    /// (`MMAP_LOST_ACK`, one CPU's slot).
     pub answered: u64,
     /// The third re-check of #685 (NEW-1): of the count, those past the cap
-    /// of live intents, summed (`MMAP_LOST_CAP`).
+    /// of live intents, summed (`MMAP_LOST_CAP`) — and (P3-1) that sum at
+    /// the last answer (`MMAP_LOST_CAP_ACK`).
     pub capped: u64,
-    /// Its NEW-2: the starts that did not carry an earlier set's intents
-    /// over (`MMAP_LOST_START`, one CPU's slot).
-    pub starts: u64,
+    pub capped_answered: u64,
+    /// The fourth re-check (P3-1): those whose reservation the kernel
+    /// refused with another errno, summed (`MMAP_LOST_ERR`), at the last
+    /// answer (`MMAP_LOST_ERR_ACK`), and the errnos the CPUs last saw
+    /// (`MMAP_LOST_ERRNO`: three distinct at most, 0 none).
+    pub errs: u64,
+    pub errs_answered: u64,
+    pub errnos: [u64; 3],
+    /// The fourth re-check (NEW-A, NEW-B): the agent's own count
+    /// (`MMAP_LOST_AGENT`), at the last answer (`MMAP_LOST_AGENT_ACK`), and
+    /// its causes since (`MMAP_LOST_AGENT_CAUSES`, `LOST_BY_*` bits).
+    pub agent: u64,
+    pub agent_answered: u64,
+    pub agent_causes: u64,
 }
 
 /// The second re-check of #685 (R1): the grant's refusal when the count of
-/// the shared writable mappings whose second check the kernel could not
-/// record (`TREE_MMAP_LOST`: a mapping of a file opened for writing made
-/// outside a window, whose intent the kernel had no memory for) moved since
-/// the agent's last answer — answered here, so that asking again opens the
-/// window when no other is lost; or when the count cannot be read (closed:
-/// such a mapping could have been linked after the census, unseen).
+/// the shared writable mappings whose second check was not followed
+/// (`TREE_MMAP_LOST`: a mapping of a file opened for writing made outside a
+/// window whose intent the kernel could not record; its fourth re-check: or
+/// one the agent counted, a call between its two checks across a change of
+/// its programs) moved since the agent's last answer — answered here, so
+/// that asking again opens the window when no other is lost; or when the
+/// count cannot be read (closed: such a mapping could have been linked
+/// after the census, unseen). Its fourth re-check (NEW-A, b): the refusal
+/// begins with `MMAP_LOST_REFUSAL_MARK`, which the installer's rollback
+/// reads to ask once more.
 fn mmap_lost(maps: &mut dyn TreeMaps) -> Option<String> {
+    use common::window_tree::MMAP_LOST_REFUSAL_MARK;
     use common::wire::TREE_MMAP_LOST_MAP_NAME;
-    let MmapLost {
-        counted,
-        answered,
-        capped,
-        starts,
-    } = match maps.mmap_lost() {
+    let lost = match maps.mmap_lost() {
         Ok(v) => v,
         Err(e) => {
             return Some(format!(
                 "{TREE_MMAP_LOST_MAP_NAME} unread ({e}): the shared writable mappings whose \
-                 second check the kernel could not record cannot be counted"
+                 second check was not followed cannot be counted"
             ));
         }
     };
-    if !common::window_tree::mmap_lost_refuses(counted, answered) {
+    if !common::window_tree::mmap_lost_refuses(lost.counted, lost.answered) {
         return None;
     }
     let why = format!(
-        "{} shared writable mapping(s) of a file opened for writing since the last grant whose \
-         second check the kernel could not record ({TREE_MMAP_LOST_MAP_NAME}: {}) — one could \
-         have been linked after the census of the frozen code; asking again opens the window if \
-         no other is lost",
-        counted.wrapping_sub(answered),
-        mmap_lost_causes(capped, starts)
+        "{MMAP_LOST_REFUSAL_MARK} {} shared writable mapping(s) of a file opened for writing \
+         since the last grant whose second check was not followed ({TREE_MMAP_LOST_MAP_NAME}: {}) \
+         — one could have been linked after the census of the frozen code; asking again opens \
+         the window if no other is lost",
+        lost.counted.wrapping_sub(lost.answered),
+        mmap_lost_causes(&lost)
     );
-    Some(match maps.answer_mmap_lost(counted) {
+    Some(match maps.answer_mmap_lost(&lost) {
         Ok(()) => why,
         Err(e) => {
             format!("{why} (and the count not answered: {e} — the next grant is refused too)")
@@ -3219,34 +3281,212 @@ fn mmap_lost(maps: &mut dyn TreeMaps) -> Option<String> {
     })
 }
 
-/// The third re-check of #685: the causes of the lost mappings' count, as
-/// `TREE_MMAP_LOST` keeps them since it was made — `capped`, those not
-/// recorded because `MMAP_INTENT_LIVE_MAX` mapping calls were between their
-/// two checks (NEW-1); `starts`, the starts that did not carry an earlier
-/// set's intents over (NEW-2: one each); any other, no memory for the
-/// thread's record.
-fn mmap_lost_causes(capped: u64, starts: u64) -> String {
+/// The third re-check of #685: the causes of the lost mappings' count. Its
+/// fourth re-check (P3-1): this refusal's own — each cause's count since
+/// the last answer (`lost`), named as what it is: past the cap of live
+/// intents (`-E2BIG`), a reservation the kernel refused with another errno
+/// (named), the agent's own counts (their causes), and the rest: the
+/// thread's record not made (no memory; before 6.2, the kernel's lock of
+/// task storage busy on that CPU — the helper cannot tell which). Counts
+/// read while the programs count are cut to the total: a label may lag by
+/// a call, never the refusal.
+fn mmap_lost_causes(lost: &MmapLost) -> String {
+    use common::window_tree::{
+        LOST_BY_CARRIED, LOST_BY_DEVICES, LOST_BY_IN_FLIGHT, LOST_BY_UNREAD, MMAP_INTENT_LIVE_MAX,
+    };
+    let total = lost.counted.wrapping_sub(lost.answered);
+    let agent = lost.agent.wrapping_sub(lost.agent_answered).min(total);
+    let programs = total - agent;
+    let capped = lost.capped.wrapping_sub(lost.capped_answered).min(programs);
+    let errs = lost.errs.wrapping_sub(lost.errs_answered).min(programs - capped);
+    let unmade = programs - capped - errs;
     let mut causes = Vec::new();
     if capped > 0 {
         causes.push(format!(
-            "{capped} past the cap of {} mapping calls between their two checks",
-            common::window_tree::MMAP_INTENT_LIVE_MAX
+            "{capped} past the cap of {MMAP_INTENT_LIVE_MAX} mapping calls between their two \
+             checks (E2BIG)"
         ));
     }
-    if starts > 0 {
+    if errs > 0 {
+        let named: Vec<String> = lost
+            .errnos
+            .iter()
+            .filter(|e| **e != 0)
+            .map(|e| format!("errno {e}"))
+            .collect();
         causes.push(format!(
-            "{starts} at an agent's start that did not carry an earlier set's intents over (an \
-             upgrade)"
+            "{errs} whose reservation the kernel refused ({})",
+            if named.is_empty() {
+                "errno unread".to_string()
+            } else {
+                named.join(", ")
+            }
         ));
     }
-    if causes.is_empty() {
-        "no memory for the thread's record".to_string()
-    } else {
-        format!(
-            "{} since the count began; any other, no memory for the thread's record",
-            causes.join(", ")
-        )
+    if unmade > 0 {
+        causes.push(format!(
+            "{unmade} whose record the kernel did not make (no memory; before 6.2, the kernel's \
+             lock of task storage busy on that CPU)"
+        ));
     }
+    if agent > 0 {
+        let mut by = Vec::new();
+        if lost.agent_causes & LOST_BY_IN_FLIGHT != 0 {
+            by.push(
+                "a mapping call between its two checks across a change of the agent's programs \
+                 (an upgrade's handover, or the intents' pin gone)",
+            );
+        }
+        if lost.agent_causes & LOST_BY_CARRIED != 0 {
+            by.push("the predecessor's own count, not answered by a grant before its upgrade");
+        }
+        if lost.agent_causes & LOST_BY_UNREAD != 0 {
+            by.push("an earlier set's intents that could not be read (one counted: closed)");
+        }
+        if lost.agent_causes & LOST_BY_DEVICES != 0 {
+            by.push(
+                "a device added to the devices of the frozen code (a call on it was not followed \
+                 before)",
+            );
+        }
+        if by.is_empty() {
+            by.push("no cause recorded");
+        }
+        causes.push(format!("{agent} counted by the agent: {}", by.join("; ")));
+    }
+    causes.join(", ")
+}
+
+/// The fourth re-check of #685 (NEW-A, NEW-B): the agent's own count of
+/// `n` mappings whose second check no set followed (`causes`: `LOST_BY_*`
+/// bits) — its answer lowered first (`mmap_lost_lowered`: the next grant
+/// refused), then its own count and causes (the refusal's words). Its own
+/// writes, the same in every CPU's slot.
+pub(crate) fn count_agent_lost(
+    lost: &aya::maps::PerCpuArray<MapData, u64>,
+    n: u64,
+    causes: u64,
+) -> std::result::Result<(), String> {
+    use antitamper_bpf::per_cpu;
+    use common::window_tree::{
+        MMAP_LOST_ACK, MMAP_LOST_AGENT, MMAP_LOST_AGENT_CAUSES, mmap_lost_lowered,
+    };
+    if n == 0 {
+        return Ok(());
+    }
+    let first = |slot| {
+        per_cpu::get(lost, slot)
+            .map_err(|e| e.to_string())?
+            .first()
+            .copied()
+            .ok_or_else(|| "no CPU's slot".to_string())
+    };
+    let answered = first(MMAP_LOST_ACK)?;
+    let agent = first(MMAP_LOST_AGENT)?;
+    let bits = first(MMAP_LOST_AGENT_CAUSES)?;
+    per_cpu::set(lost, MMAP_LOST_ACK, mmap_lost_lowered(answered, n), 0)
+        .map_err(|e| e.to_string())?;
+    per_cpu::set(lost, MMAP_LOST_AGENT, agent.wrapping_add(n), 0).map_err(|e| e.to_string())?;
+    per_cpu::set(lost, MMAP_LOST_AGENT_CAUSES, bits | causes, 0).map_err(|e| e.to_string())
+}
+
+/// The fourth re-check of #685 (NEW-B): the devices of `plan`'s marks —
+/// each inode's (a device's own mark too) and each name's directory's —
+/// on which the freeze judges a file (`common::window_tree::
+/// intent_device_judged`).
+pub fn plan_devices(plan: &[FreezeMark]) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    for m in plan {
+        let dev = match m {
+            FreezeMark::Inode(k, _) => k.dev,
+            FreezeMark::Name(n, _) => n.dir.dev,
+        };
+        if dev != common::window_tree::CODE_DEVS_WRITTEN && !out.contains(&dev) {
+            out.push(dev);
+        }
+    }
+    out
+}
+
+/// The fourth re-check of #685 (NEW-B): the devices of the file systems
+/// (super blocks) that hold the frozen objects — each existing path of
+/// `FROZEN` and each directory of `frozen_names()`, opened `O_PATH`
+/// beneath its view (a last link followed, as [`stat_key`]), its mount
+/// found by `statx`'s mount id in the agent's table or PID 1's, its
+/// `major:minor` in the kernel's form: a btrfs file system's own device,
+/// which its subvolumes' files carry beside their subvolume's (the freeze's
+/// walk crosses them). An object that does not exist holds no mark. `Err`
+/// when one cannot be placed: every file records then (closed).
+pub fn frozen_sb_devices() -> std::result::Result<Vec<u64>, String> {
+    use nn_core::anti_tamper::trusted_installer::{FROZEN, frozen_names};
+    let mut paths: Vec<&str> = FROZEN.iter().map(|(p, _)| *p).collect();
+    for (parent, _, _) in frozen_names() {
+        paths.push(parent);
+    }
+    let mut tables: Vec<crate::mountinfo::MountTable> = Vec::new();
+    let mut out: Vec<u64> = Vec::new();
+    for p in paths {
+        let f = match antitamper_bpf::kernel_roots::open(
+            Path::new(p),
+            libc::O_PATH | libc::O_CLOEXEC,
+        ) {
+            Ok(f) => f,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(libc::ENOTDIR) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(format!("{p}: {e}")),
+        };
+        let c = antitamper_bpf::kernel_roots::cached(&f).map_err(|e| format!("{p}: {e}"))?;
+        if c.mnt_id == 0 {
+            return Err(format!("{p}: no mount id (statx)"));
+        }
+        if tables.is_empty() {
+            for t in ["/proc/self/mountinfo", "/proc/1/mountinfo"] {
+                let text = crate::mountinfo::read_bytes(Path::new(t))
+                    .map_err(|e| format!("{t}: {e:#}"))?;
+                tables.push(crate::mountinfo::parse(&text));
+            }
+        }
+        let dev = tables
+            .iter()
+            .find_map(|t| t.entries.iter().find(|m| m.id == c.mnt_id))
+            .map(|m| m.kernel_dev())
+            .ok_or_else(|| format!("{p}: mount {} in neither table", c.mnt_id))?;
+        if dev != common::window_tree::CODE_DEVS_WRITTEN && !out.contains(&dev) {
+            out.push(dev);
+        }
+    }
+    Ok(out)
+}
+
+/// The fourth re-check of #685 (NEW-B): the devices on which a file
+/// records a mapping intent now — the marks' ([`plan_devices`] of
+/// [`freeze_plan`]) and their file systems' ([`frozen_sb_devices`]).
+pub fn code_devices_now() -> std::result::Result<Vec<u64>, String> {
+    let mut devs = plan_devices(&freeze_plan(&stat_key));
+    for d in frozen_sb_devices()? {
+        if !devs.contains(&d) {
+            devs.push(d);
+        }
+    }
+    Ok(devs)
+}
+
+/// The fourth re-check of #685 (NEW-B): `devs` written into the pin
+/// root's `TREE_CODE_DEVS` ([`TreeMaps::add_code_devices`]); how many were
+/// added to a set written before (each start and grant: a call on one was
+/// not followed before — the caller counts one).
+pub fn write_code_devices(root: &Path, devs: &[u64]) -> std::result::Result<usize, String> {
+    PinnedTreeMaps(root).add_code_devices(devs)
+}
+
+/// The fourth re-check of #685 (NEW-A, NEW-B): [`count_agent_lost`] into
+/// the pin root's `TREE_MMAP_LOST`.
+pub fn count_agent_lost_at(root: &Path, n: u64, causes: u64) -> std::result::Result<(), String> {
+    count_agent_lost(&PinnedTreeMaps(root).lost()?, n, causes)
 }
 
 /// A refused arming's members taken out again; `why`, with what could not
@@ -3275,13 +3515,30 @@ trait TreeMaps {
     fn zero_closed(&mut self) -> std::result::Result<(), String>;
     /// The second re-check of #685 (R1): `TREE_MMAP_LOST` — every CPU's
     /// count of the mappings whose second check was lost, summed, and the
-    /// agent's last answer; its third re-check: and their causes counted
-    /// ([`MmapLost`]). No default: a map set that cannot read it refuses
-    /// every grant ([`mmap_lost`]).
+    /// agent's last answer; its third and fourth re-checks: and their
+    /// causes counted, with their counts at the last answer ([`MmapLost`]).
+    /// No default: a map set that cannot read it refuses every grant
+    /// ([`mmap_lost`]).
     fn mmap_lost(&mut self) -> std::result::Result<MmapLost, String>;
-    /// The second re-check of #685 (R1): `TREE_MMAP_LOST`'s answer set to
-    /// `counted`.
-    fn answer_mmap_lost(&mut self, counted: u64) -> std::result::Result<(), String>;
+    /// The second re-check of #685 (R1): `TREE_MMAP_LOST` answered — its
+    /// answer set to `read.counted`; its fourth re-check (P3-1): each
+    /// cause's count at this answer, the agent's causes emptied. The causes
+    /// first, the answer last: an answer not written refuses the next grant
+    /// too.
+    fn answer_mmap_lost(&mut self, read: &MmapLost) -> std::result::Result<(), String>;
+    /// The fourth re-check of #685 (NEW-B): `devs` added to
+    /// `TREE_CODE_DEVS` (devices only added, never removed: a device
+    /// recorded for nothing costs nothing), then its word that the set is
+    /// written. How many were added to a set written before (a call on one
+    /// was not followed before them: the caller counts one lost mapping).
+    /// A set that cannot take one more: its word removed (every file
+    /// records, closed), counted as one added. A test's maps: none.
+    fn add_code_devices(&mut self, _devs: &[u64]) -> std::result::Result<usize, String> {
+        Ok(0)
+    }
+    /// The fourth re-check of #685 (NEW-A, NEW-B): the agent's own count of
+    /// `n` lost mappings, by `causes` ([`count_agent_lost`]).
+    fn count_agent_lost(&mut self, n: u64, causes: u64) -> std::result::Result<(), String>;
     /// The review of #685 (F7): `MOUNT_GUARD_CONF[0]`, PID 1's mount
     /// namespace as the mount guard judges it (0: the guard not armed).
     /// A test's maps: armed.
@@ -3417,6 +3674,12 @@ impl PinnedTreeMaps<'_> {
         let name = common::wire::TREE_MMAP_LOST_MAP_NAME;
         aya::maps::PerCpuArray::try_from(AyaMap::PerCpuArray(self.open(name)?))
             .map_err(|e| e.to_string())
+    }
+
+    /// The fourth re-check of #685 (NEW-B): `TREE_CODE_DEVS`.
+    fn code_devs(&self) -> std::result::Result<aya::maps::HashMap<MapData, u64, u64>, String> {
+        let name = common::wire::TREE_CODE_DEVS_MAP_NAME;
+        aya::maps::HashMap::try_from(AyaMap::HashMap(self.open(name)?)).map_err(|e| e.to_string())
     }
 
     /// The review of #685 (F2): `FROZEN_CENSUS`.
@@ -3579,7 +3842,11 @@ impl TreeMaps for PinnedTreeMaps<'_> {
     }
 
     fn mmap_lost(&mut self) -> std::result::Result<MmapLost, String> {
-        use common::window_tree::{MMAP_LOST_ACK, MMAP_LOST_CAP, MMAP_LOST_COUNT, MMAP_LOST_START};
+        use common::window_tree::{
+            MMAP_LOST_ACK, MMAP_LOST_AGENT, MMAP_LOST_AGENT_ACK, MMAP_LOST_AGENT_CAUSES,
+            MMAP_LOST_CAP, MMAP_LOST_CAP_ACK, MMAP_LOST_COUNT, MMAP_LOST_ERR, MMAP_LOST_ERR_ACK,
+            MMAP_LOST_ERRNO,
+        };
         let m = self.lost()?;
         // lot 353 (#563 F2): no per-thread read of /sys by path
         let sum = |slot| antitamper_bpf::per_cpu::sum(&m, slot).map_err(|e| e.to_string());
@@ -3590,19 +3857,86 @@ impl TreeMaps for PinnedTreeMaps<'_> {
                 .copied()
                 .ok_or_else(|| "no CPU's slot".to_string())
         };
+        // the count first: a cause read after it holds every loss it holds
+        let counted = sum(MMAP_LOST_COUNT)?;
+        let mut errnos = [0u64; 3];
+        let mut n = 0;
+        for e in antitamper_bpf::per_cpu::get(&m, MMAP_LOST_ERRNO).map_err(|e| e.to_string())? {
+            if e != 0 && n < errnos.len() && !errnos.contains(&e) {
+                errnos[n] = e;
+                n += 1;
+            }
+        }
         Ok(MmapLost {
-            counted: sum(MMAP_LOST_COUNT)?,
+            counted,
             answered: first(MMAP_LOST_ACK)?,
             capped: sum(MMAP_LOST_CAP)?,
-            starts: first(MMAP_LOST_START)?,
+            capped_answered: first(MMAP_LOST_CAP_ACK)?,
+            errs: sum(MMAP_LOST_ERR)?,
+            errs_answered: first(MMAP_LOST_ERR_ACK)?,
+            errnos,
+            agent: first(MMAP_LOST_AGENT)?,
+            agent_answered: first(MMAP_LOST_AGENT_ACK)?,
+            agent_causes: first(MMAP_LOST_AGENT_CAUSES)?,
         })
     }
 
-    fn answer_mmap_lost(&mut self, counted: u64) -> std::result::Result<(), String> {
-        // the answer in every CPU's slot (the first one read)
+    fn answer_mmap_lost(&mut self, read: &MmapLost) -> std::result::Result<(), String> {
+        use common::window_tree::{
+            MMAP_LOST_ACK, MMAP_LOST_AGENT_ACK, MMAP_LOST_AGENT_CAUSES, MMAP_LOST_CAP_ACK,
+            MMAP_LOST_ERR_ACK,
+        };
+        // each in every CPU's slot (the first one read); the answer last
         let m = self.lost()?;
-        antitamper_bpf::per_cpu::set(&m, common::window_tree::MMAP_LOST_ACK, counted, 0)
-            .map_err(|e| e.to_string())
+        for (slot, v) in [
+            (MMAP_LOST_CAP_ACK, read.capped),
+            (MMAP_LOST_ERR_ACK, read.errs),
+            (MMAP_LOST_AGENT_ACK, read.agent),
+            (MMAP_LOST_AGENT_CAUSES, 0),
+            (MMAP_LOST_ACK, read.counted),
+        ] {
+            antitamper_bpf::per_cpu::set(&m, slot, v, 0).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn add_code_devices(&mut self, devs: &[u64]) -> std::result::Result<usize, String> {
+        use common::window_tree::CODE_DEVS_WRITTEN;
+        let mut h = self.code_devs()?;
+        let present = |h: &aya::maps::HashMap<MapData, u64, u64>, k: u64| match h.get(&k, 0) {
+            Ok(_) => Ok(true),
+            Err(aya::maps::MapError::KeyNotFound) => Ok(false),
+            Err(e) => Err(e.to_string()),
+        };
+        let written = present(&h, CODE_DEVS_WRITTEN)?;
+        let mut added = 0usize;
+        for &d in devs.iter().filter(|d| **d != CODE_DEVS_WRITTEN) {
+            if present(&h, d)? {
+                continue;
+            }
+            if let Err(e) = h.insert(&d, &1, 0) {
+                // full (or refused): every file records from now on
+                if !written {
+                    return Ok(0);
+                }
+                return match h.remove(&CODE_DEVS_WRITTEN) {
+                    Ok(()) | Err(aya::maps::MapError::KeyNotFound) => Ok(added + 1),
+                    Err(r) => Err(format!(
+                        "device {d} not added ({e}) and the filter not lifted ({r})"
+                    )),
+                };
+            }
+            added += 1;
+        }
+        if !written {
+            h.insert(&CODE_DEVS_WRITTEN, &1, 0).map_err(|e| e.to_string())?;
+            return Ok(0);
+        }
+        Ok(added)
+    }
+
+    fn count_agent_lost(&mut self, n: u64, causes: u64) -> std::result::Result<(), String> {
+        count_agent_lost(&self.lost()?, n, causes)
     }
 
     fn member(&mut self, tgid: u32) -> std::result::Result<Option<TreeMember>, String> {
@@ -4139,12 +4473,17 @@ mod tests {
         guard_unarmed: bool,
         /// `TREE_MMAP_LOST`: the count and the answer
         lost: (u64, u64),
-        /// `TREE_MMAP_LOST`: the causes counted (past the cap, at a start)
-        lost_causes: (u64, u64),
+        /// `TREE_MMAP_LOST`: the rest of what it holds (the causes, their
+        /// answers, the agent's own count)
+        lost_rest: MmapLost,
         /// `TREE_MMAP_LOST` unreadable
         lost_unread: bool,
         /// `TREE_MMAP_LOST`'s answer not written
         lost_unanswered: bool,
+        /// `TREE_CODE_DEVS`: the devices, and whether the set is written
+        code_devs: (Vec<u64>, bool),
+        /// `TREE_CODE_DEVS` refuses a write
+        code_devs_refused: bool,
         /// the reads of the census's slot and of `TREE_MMAP_LOST`, in
         /// order, each with how many writes came before it
         reads: Vec<String>,
@@ -4162,16 +4501,44 @@ mod tests {
             Ok(MmapLost {
                 counted: self.lost.0,
                 answered: self.lost.1,
-                capped: self.lost_causes.0,
-                starts: self.lost_causes.1,
+                ..self.lost_rest
             })
         }
-        fn answer_mmap_lost(&mut self, counted: u64) -> std::result::Result<(), String> {
+        fn answer_mmap_lost(&mut self, read: &MmapLost) -> std::result::Result<(), String> {
             if self.lost_unanswered {
                 return Err("EPERM".to_string());
             }
-            self.ops.push(format!("answer lost {counted}"));
-            self.lost.1 = counted;
+            self.ops.push(format!("answer lost {}", read.counted));
+            self.lost.1 = read.counted;
+            self.lost_rest.capped_answered = read.capped;
+            self.lost_rest.errs_answered = read.errs;
+            self.lost_rest.agent_answered = read.agent;
+            self.lost_rest.agent_causes = 0;
+            Ok(())
+        }
+        fn add_code_devices(&mut self, devs: &[u64]) -> std::result::Result<usize, String> {
+            if self.code_devs_refused {
+                return Err("EPERM".to_string());
+            }
+            let before = self.code_devs.0.len();
+            for d in devs {
+                if !self.code_devs.0.contains(d) {
+                    self.code_devs.0.push(*d);
+                }
+            }
+            let added = self.code_devs.0.len() - before;
+            // (a host without frozen objects writes none: no write)
+            if !devs.is_empty() {
+                self.ops.push(format!("code devices +{added}"));
+            }
+            let written = std::mem::replace(&mut self.code_devs.1, true);
+            Ok(if written { added } else { 0 })
+        }
+        fn count_agent_lost(&mut self, n: u64, causes: u64) -> std::result::Result<(), String> {
+            self.ops.push(format!("agent lost {n} causes {causes}"));
+            self.lost.1 = common::window_tree::mmap_lost_lowered(self.lost.1, n);
+            self.lost_rest.agent = self.lost_rest.agent.wrapping_add(n);
+            self.lost_rest.agent_causes |= causes;
             Ok(())
         }
         fn read_census(
@@ -4714,7 +5081,9 @@ mod tests {
     /// idle-thread flood, memory) refuses the window, named, signed by the
     /// grant's own refusal; the count is answered, so asking again opens
     /// the window when no other is lost. On main a full intent map refused
-    /// every shared writable mapping on the host, in a window or not.
+    /// every shared writable mapping on the host, in a window or not. Its
+    /// fourth re-check (NEW-A, b): the refusal carries the words the
+    /// installer's rollback reads to ask once more.
     #[test]
     fn a_lost_mapping_s_check_refuses_the_next_grant_named_and_once() {
         let ov = tree_override();
@@ -4723,6 +5092,10 @@ mod tests {
             ..FakeMaps::default()
         };
         let e = arm(&ov, &mut maps, &host(), &[]).unwrap_err();
+        assert!(
+            e.starts_with(common::window_tree::MMAP_LOST_REFUSAL_MARK),
+            "the installer's words first: {e}"
+        );
         assert!(
             e.contains("2 shared writable mapping(s)") && e.contains("TREE_MMAP_LOST"),
             "{e}"
@@ -4743,9 +5116,9 @@ mod tests {
         assert!(pending < answered && answered < zeroed, "{:?}", maps.ops);
         assert_eq!(maps.ops.last().map(String::as_str), Some("clear members"));
         assert_eq!(maps.lost, (5, 5));
-        assert!(e.contains("no memory for the thread's record"), "{e}");
+        assert!(e.contains("2 whose record the kernel did not make (no memory"), "{e}");
         assert!(
-            !e.contains("past the cap") && !e.contains("an upgrade"),
+            !e.contains("past the cap") && !e.contains("counted by the agent"),
             "{e}"
         );
         // asked again, nothing else lost: the window opens
@@ -4754,42 +5127,68 @@ mod tests {
     }
 
     /// The third re-check of #685: a grant refused for lost mappings names
-    /// their causes as counted — past the cap of live intents (NEW-1), at a
-    /// start that did not carry an earlier set's intents over (NEW-2) — and
-    /// is refused once, as for a record the kernel had no memory for.
+    /// their causes. Its fourth re-check (P3-1): this refusal's own — the
+    /// counts since the last answer, never an earlier refusal's — each
+    /// named as what it is: past the cap (E2BIG), a reservation refused
+    /// with another errno (named), the agent's own count (its causes), the
+    /// record the kernel did not make.
     #[test]
-    fn a_lost_mapping_s_refusal_names_the_cap_and_the_start() {
+    fn a_lost_mapping_s_refusal_names_this_refusal_s_own_causes() {
+        use common::window_tree::{LOST_BY_CARRIED, LOST_BY_IN_FLIGHT, MMAP_INTENT_LIVE_MAX};
         let ov = tree_override();
         let mut maps = FakeMaps {
             lost: (9, 2),
-            lost_causes: (4, 0),
+            lost_rest: MmapLost {
+                capped: 4,
+                ..MmapLost::default()
+            },
             ..FakeMaps::default()
         };
         let e = arm(&ov, &mut maps, &host(), &[]).unwrap_err();
         assert!(e.contains("7 shared writable mapping(s)"), "{e}");
         assert!(
             e.contains(&format!(
-                "4 past the cap of {} mapping calls between their two checks",
-                common::window_tree::MMAP_INTENT_LIVE_MAX
+                "4 past the cap of {MMAP_INTENT_LIVE_MAX} mapping calls between their two checks \
+                 (E2BIG)"
             )),
             "{e}"
         );
-        assert!(!e.contains("an upgrade"), "{e}");
+        assert!(e.contains("3 whose record the kernel did not make"), "{e}");
+        assert!(!e.contains("counted by the agent") && !e.contains("errno"), "{e}");
         assert!(arm(&ov, &mut maps, &host(), &[]).is_ok(), "refused once");
-        // a fresh override: one window at a time
-        let ov = tree_override();
-        let mut maps = FakeMaps {
-            lost: (0, u64::MAX),
-            lost_causes: (0, 1),
-            ..FakeMaps::default()
-        };
+        ov.close_tree_with(&mut maps, "test");
+        // more lost since: one more past the cap, two refused with another
+        // errno — this refusal names its own, not the 4 answered before
+        maps.lost.0 = 12;
+        maps.lost_rest.capped = 5;
+        maps.lost_rest.errs = 2;
+        maps.lost_rest.errnos = [12, 16, 0];
         let e = arm(&ov, &mut maps, &host(), &[]).unwrap_err();
-        assert!(e.contains("1 shared writable mapping(s)"), "{e}");
+        assert!(e.contains("3 shared writable mapping(s)"), "{e}");
+        assert!(e.contains("1 past the cap"), "{e}");
+        assert!(!e.contains("4 past the cap"), "an earlier refusal's: {e}");
         assert!(
-            e.contains("1 at an agent's start that did not carry an earlier set's intents over"),
+            e.contains("2 whose reservation the kernel refused (errno 12, errno 16)"),
             "{e}"
         );
-        assert!(!e.contains("past the cap"), "{e}");
+        assert!(!e.contains("did not make"), "{e}");
+        assert!(arm(&ov, &mut maps, &host(), &[]).is_ok(), "refused once");
+        ov.close_tree_with(&mut maps, "test");
+        // the agent's own count (an upgrade's start): named by its causes,
+        // emptied with the answer
+        maps.count_agent_lost(2, LOST_BY_IN_FLIGHT | LOST_BY_CARRIED)
+            .unwrap();
+        let e = arm(&ov, &mut maps, &host(), &[]).unwrap_err();
+        assert!(e.contains("2 shared writable mapping(s)"), "{e}");
+        assert!(
+            e.contains("2 counted by the agent: a mapping call between its two checks across a \
+                        change of the agent's programs"),
+            "{e}"
+        );
+        assert!(e.contains("the predecessor's own count, not answered"), "{e}");
+        assert!(!e.contains("past the cap") && !e.contains("errno"), "{e}");
+        assert_eq!(maps.lost_rest.agent_causes, 0, "the causes answered");
+        assert_eq!(maps.lost_rest.agent_answered, 2);
         assert!(arm(&ov, &mut maps, &host(), &[]).is_ok(), "refused once");
     }
 
@@ -4806,6 +5205,10 @@ mod tests {
         for _ in 0..2 {
             let e = arm(&ov, &mut maps, &host(), &[]).unwrap_err();
             assert!(e.contains("TREE_MMAP_LOST unread"), "{e}");
+            assert!(
+                !e.contains(common::window_tree::MMAP_LOST_REFUSAL_MARK),
+                "asking again would not open it: {e}"
+            );
             assert!(!ov.tree_window_open());
         }
         let mut maps = FakeMaps {
@@ -4823,6 +5226,138 @@ mod tests {
         maps.lost_unanswered = false;
         assert!(arm(&ov, &mut maps, &host(), &[]).is_err(), "answered now");
         assert!(arm(&ov, &mut maps, &host(), &[]).is_ok());
+    }
+
+    /// A host whose devices of the frozen code read as `devs`.
+    struct Devices {
+        inner: FakeProc,
+        devs: std::result::Result<Vec<u64>, String>,
+    }
+
+    impl LineReader for Devices {
+        fn census(&self) -> Option<std::sync::Arc<dyn crate::anti_tamper::census::CensusHost>> {
+            self.inner.census()
+        }
+        fn hop(&self, pid: u32) -> std::result::Result<ProcHop, String> {
+            self.inner.hop(pid)
+        }
+        fn guards(&self, pid: u32) -> std::result::Result<(u32, u32), String> {
+            self.inner.guards(pid)
+        }
+        fn code_devices(&self, _plan: &[FreezeMark]) -> std::result::Result<Vec<u64>, String> {
+            self.devs.clone()
+        }
+    }
+
+    /// The fourth re-check of #685 (NEW-B): each grant writes the devices
+    /// of the frozen code before its grant is pending; one added to a set
+    /// written before (a call on it was not followed before) counts one
+    /// lost mapping, which this grant's own check refuses — once, named;
+    /// the first write of the set counts nothing (every file recorded until
+    /// then); devices that cannot be read or written refuse the grant.
+    #[test]
+    fn a_device_added_to_the_code_s_devices_refuses_this_grant_once() {
+        let ov = tree_override();
+        let reader = Devices {
+            inner: host(),
+            devs: Ok(vec![7, 9]),
+        };
+        let mut maps = FakeMaps {
+            code_devs: (vec![7], true),
+            ..FakeMaps::default()
+        };
+        let e = ov
+            .arm_tree_with(Some(&mut maps), &reader, &[], NOW, 120, (501, 9_000), &line())
+            .unwrap_err();
+        assert!(e.starts_with(common::window_tree::MMAP_LOST_REFUSAL_MARK), "{e}");
+        assert!(e.contains("1 shared writable mapping(s)"), "{e}");
+        assert!(
+            e.contains("1 counted by the agent: a device added to the devices of the frozen code"),
+            "{e}"
+        );
+        assert_eq!(maps.code_devs, (vec![7, 9], true));
+        let added = maps.ops.iter().position(|o| o == "code devices +1").unwrap();
+        let counted = maps
+            .ops
+            .iter()
+            .position(|o| o.starts_with("agent lost 1 causes"))
+            .unwrap();
+        let pending = maps
+            .ops
+            .iter()
+            .position(|o| o == "grant gen 1 pending")
+            .unwrap();
+        assert!(added < counted && counted < pending, "{:?}", maps.ops);
+        // asked again: nothing added, nothing lost — the window opens
+        assert!(
+            ov.arm_tree_with(Some(&mut maps), &reader, &[], NOW, 120, (501, 9_000), &line())
+                .is_ok()
+        );
+        ov.close_tree_with(&mut maps, "test");
+        // a set never written: every file recorded until now, nothing lost
+        let mut maps = FakeMaps::default();
+        assert!(
+            ov.arm_tree_with(Some(&mut maps), &reader, &[], NOW, 120, (501, 9_000), &line())
+                .is_ok()
+        );
+        assert_eq!(maps.code_devs, (vec![7, 9], true));
+        assert!(!maps.ops.iter().any(|o| o.starts_with("agent lost")), "{:?}", maps.ops);
+        ov.close_tree_with(&mut maps, "test");
+        // unread, or not written: refused, named
+        let unread = Devices {
+            inner: host(),
+            devs: Err("PID 1's mount table: EACCES".to_string()),
+        };
+        let e = ov
+            .arm_tree_with(Some(&mut maps), &unread, &[], NOW, 120, (501, 9_000), &line())
+            .unwrap_err();
+        assert!(e.contains("the devices of the frozen code: PID 1's mount table"), "{e}");
+        let mut maps = FakeMaps {
+            code_devs_refused: true,
+            ..FakeMaps::default()
+        };
+        let e = ov
+            .arm_tree_with(Some(&mut maps), &reader, &[], NOW, 120, (501, 9_000), &line())
+            .unwrap_err();
+        assert!(e.contains("the devices of the frozen code not written"), "{e}");
+        assert!(!ov.tree_window_open());
+    }
+
+    /// The fourth re-check of #685 (NEW-B): the devices of a plan — each
+    /// inode mark's (a device's own mark too), each name's directory's —
+    /// once each, never the set's own word (0).
+    #[test]
+    fn the_code_s_devices_are_those_of_every_mark() {
+        let k = |dev, ino| InodeKey { dev, ino };
+        let plan = [
+            FreezeMark::Inode(k(8, 2), common::wire::FROZEN_SUBTREE),
+            FreezeMark::Inode(k(8, 5), common::wire::FROZEN_SELF),
+            FreezeMark::Inode(
+                common::window_tree::device_mark_key(41),
+                common::wire::FROZEN_DEVICE,
+            ),
+            FreezeMark::Name(
+                common::wire::FrozenName {
+                    dir: k(25, 7),
+                    name: [0; 4],
+                },
+                common::wire::FROZEN_SELF,
+            ),
+            FreezeMark::Inode(k(0, 3), common::wire::FROZEN_SELF),
+        ];
+        assert_eq!(plan_devices(&plan), vec![8, 41, 25]);
+        // the host's reader adds the file systems' own; a forwarding reader
+        // asks its inner one
+        let devices = Devices {
+            inner: host(),
+            devs: Ok(vec![3, 4]),
+        };
+        let peer = PeerPinned {
+            inner: &devices,
+            pid: 1,
+            pidfd: None,
+        };
+        assert_eq!(peer.code_devices(&plan), Ok(vec![3, 4]));
     }
 
     #[test]
@@ -6095,8 +6630,14 @@ mod tests {
         fn mmap_lost(&mut self) -> std::result::Result<MmapLost, String> {
             self.base.mmap_lost()
         }
-        fn answer_mmap_lost(&mut self, counted: u64) -> std::result::Result<(), String> {
-            self.base.answer_mmap_lost(counted)
+        fn answer_mmap_lost(&mut self, read: &MmapLost) -> std::result::Result<(), String> {
+            self.base.answer_mmap_lost(read)
+        }
+        fn add_code_devices(&mut self, devs: &[u64]) -> std::result::Result<usize, String> {
+            self.base.add_code_devices(devs)
+        }
+        fn count_agent_lost(&mut self, n: u64, causes: u64) -> std::result::Result<(), String> {
+            self.base.count_agent_lost(n, causes)
         }
         fn put_frozen_inode(
             &mut self,

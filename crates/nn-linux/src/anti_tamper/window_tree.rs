@@ -325,12 +325,19 @@ pub fn attach(ebpf: &mut Ebpf, btf: &Btf, pin_root: Option<&Path>) -> Result<(),
     if let Err(e) = zeroed {
         missing.push(format!("{TREE_CLOSED_MAP_NAME} not emptied: {e}"));
     }
-    // the third re-check of #685 (NEW-2)
-    if let Err(e) = count_intents_not_carried(pin_root, INTENTS_BEFORE.get().copied()) {
-        missing.push(format!(
+    // the fourth re-check of #685 (NEW-B): the devices of the frozen code,
+    // on which alone a shared mapping records its intent
+    let devices = start_code_devices(pin_root, &mut missing);
+    // the third re-check of #685 (NEW-2), its fourth (NEW-A): the calls an
+    // earlier set followed, counted only when still in flight
+    match count_intents_not_carried(pin_root, INTENTS_BEFORE.get().copied(), devices.as_deref()) {
+        Ok(check) => {
+            let _ = INTENTS_CHECK.set(check);
+        }
+        Err(e) => missing.push(format!(
             "{}: the mapping intents not carried over by this start not counted ({e})",
             common::wire::TREE_MMAP_LOST_MAP_NAME
-        ));
+        )),
     }
     let outcome = if missing.is_empty() {
         info!(
@@ -457,21 +464,42 @@ pub struct IntentsBefore {
     /// An earlier set's `tree_mmap_file` pinned in the upgrade's handover
     /// beside the root (the predecessor's set).
     pub recorder_in_handover: bool,
+    /// The fourth re-check of #685 (NEW-A): the predecessor's
+    /// `tree_mmap_addr` pinned in the handover — a set that followed its
+    /// mapping calls to their second check (0.1.1-alpha and earlier had
+    /// none: they judged a mapping at `mmap_file` only).
+    pub follower_in_handover: bool,
 }
 
-/// The third re-check of #685 (NEW-2): whether this start counts one
-/// mapping lost (the answer of `TREE_MMAP_LOST` one short of its count:
-/// the next grant refused once, named) — when an earlier set recorded
-/// intents this start's map does not hold: its pin gone from the root
-/// while the set's recorder is pinned there, or the predecessor's set in
-/// the handover while no start of this root counted it yet
-/// (`starts_counted`, `TREE_MMAP_LOST`'s START slot: a start that stopped
-/// before counting is followed by one that does). A call held between its
-/// two hooks across the change of sets is judged by no set's values.
-pub fn intents_not_carried(before: IntentsBefore, starts_counted: u64) -> bool {
-    before.pinned
-        && ((!before.intent_pin && before.recorder_in_root)
-            || (before.recorder_in_handover && starts_counted == 0))
+/// The fourth re-check of #685 (NEW-A): the earlier set whose mapping
+/// calls this start checks ([`earlier_set`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EarlierSet {
+    /// None: a boot's first start, a restart in the same root (its
+    /// intents' pin carried), or a handover this root checked already.
+    None,
+    /// The upgrade's predecessor, in the handover beside the root.
+    Handover,
+    /// This root's own earlier set, whose intents' pin is gone.
+    Root,
+}
+
+/// The fourth re-check of #685 (NEW-A): which earlier set's mapping calls
+/// this start checks — the predecessor's while no start of this root
+/// checked it (`handover_checked`: `TREE_MMAP_LOST`'s HANDOVER slot; a
+/// start stopped before checking is followed by one that does), or this
+/// root's own set when its intents' pin is gone while its recorder is
+/// pinned there.
+pub fn earlier_set(before: IntentsBefore, handover_checked: bool) -> EarlierSet {
+    if !before.pinned {
+        EarlierSet::None
+    } else if before.recorder_in_handover && !handover_checked {
+        EarlierSet::Handover
+    } else if !before.intent_pin && before.recorder_in_root {
+        EarlierSet::Root
+    } else {
+        EarlierSet::None
+    }
 }
 
 /// [`IntentsBefore`] from what `pin_root` holds now (before the load).
@@ -480,12 +508,18 @@ pub fn intents_before(pin_root: Option<&Path>) -> IntentsBefore {
         return IntentsBefore::default();
     };
     let there = |p: &Path| antitamper_bpf::kernel_roots::symlink_metadata(p).is_ok();
-    let recorder = |dir: &Path| there(&pin_paths(dir, "tree_mmap_file").1);
+    let link = |dir: &Path, prog: &str| there(&pin_paths(dir, prog).1);
+    let handover = antitamper_bpf::handover_dir(root);
     IntentsBefore {
         pinned: true,
         intent_pin: there(&root.join(common::wire::TREE_MMAP_INTENT_MAP_NAME)),
-        recorder_in_root: recorder(root),
-        recorder_in_handover: antitamper_bpf::handover_dir(root).is_some_and(|d| recorder(&d)),
+        recorder_in_root: link(root, "tree_mmap_file"),
+        recorder_in_handover: handover
+            .as_deref()
+            .is_some_and(|d| link(d, "tree_mmap_file")),
+        follower_in_handover: handover
+            .as_deref()
+            .is_some_and(|d| link(d, "tree_mmap_addr")),
     }
 }
 
@@ -501,53 +535,363 @@ pub fn note_intents_before_load(pin_root: Option<&Path>) -> IntentsBefore {
     before
 }
 
-/// The third re-check of #685 (NEW-2): at a start whose intents are not
-/// carried over ([`intents_not_carried`]), one mapping counted lost — the
-/// answer written first (a start stopped before the START slot's write
-/// counts again: one refusal still), then the count of such starts.
-/// `Ok(true)`: counted. `Err`: the tree window is refused for this start
-/// ([`attach`]: a loss that cannot be counted is never let through).
+/// The fourth re-check of #685 (NEW-A): how long a start waits for the
+/// earlier set's mapping calls to reach their second check, and how often
+/// it looks. A call between its two checks takes microseconds; one still
+/// there after this is held (a lock its process holds, a fault it waits
+/// on) — counted.
+pub const INTENTS_DRAIN: std::time::Duration = std::time::Duration::from_secs(1);
+pub const INTENTS_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// The fourth re-check of #685 (NEW-A): a set's live intents
+/// (`TREE_MMAP_LIVE`: the threads between the two checks of a mapping
+/// call, by their task) as [`in_flight_not_carried`] reads them.
+pub trait LiveKeys {
+    /// Every thread's key (a walk of the map).
+    fn keys(&self) -> Result<Vec<u64>, String>;
+    /// Whether `key` holds one now.
+    fn has(&self, key: u64) -> Result<bool, String>;
+}
+
+impl LiveKeys for aya::maps::HashMap<MapData, u64, u8> {
+    fn keys(&self) -> Result<Vec<u64>, String> {
+        // a walk the kernel restarts when its cursor goes: bounded, and a
+        // walk cut short is no answer
+        let bound = 2 * common::window_tree::MMAP_INTENT_LIVE_MAX as usize;
+        let mut out = Vec::new();
+        for (i, k) in aya::maps::HashMap::keys(self).enumerate() {
+            if i >= bound {
+                return Err(format!("the walk did not end after {bound} keys"));
+            }
+            out.push(k.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+    fn has(&self, key: u64) -> Result<bool, String> {
+        match self.get(&key, 0) {
+            Ok(_) => Ok(true),
+            Err(aya::maps::MapError::KeyNotFound) => Ok(false),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+/// The fourth re-check of #685 (NEW-A): how many mapping calls an earlier
+/// set recorded (`earlier`) that this start's set does not hold (`own`;
+/// `None`: the same map — a restart in the root, whose own calls cannot be
+/// told apart) are still between their two checks after `polls` waits
+/// (`wait`) — a call counted only when present at every look and absent
+/// from this set's (one that ended once was a call that ended: a later
+/// call of the same thread is this set's own too). The first look walks
+/// the earlier map; the others ask each candidate.
+pub fn in_flight_not_carried(
+    earlier: &dyn LiveKeys,
+    own: Option<&dyn LiveKeys>,
+    polls: u32,
+    wait: &mut dyn FnMut(),
+) -> Result<u64, String> {
+    let held_by_own = |k: u64| own.map_or(Ok(false), |o| o.has(k));
+    let mut candidates = Vec::new();
+    for k in earlier.keys()? {
+        if !held_by_own(k)? && !candidates.contains(&k) {
+            candidates.push(k);
+        }
+    }
+    for _ in 0..polls {
+        if candidates.is_empty() {
+            break;
+        }
+        wait();
+        let mut still = Vec::with_capacity(candidates.len());
+        for k in candidates {
+            if earlier.has(k)? && !held_by_own(k)? {
+                still.push(k);
+            }
+        }
+        candidates = still;
+    }
+    Ok(candidates.len() as u64)
+}
+
+/// The fourth re-check of #685 (NEW-A, NEW-B): what a start counted of the
+/// mapping calls an earlier set followed and this start's cannot — signed
+/// in the handover record (`mapping_intents`), and named by the next
+/// grant's refusal when anything was counted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IntentsCheck {
+    /// The earlier set checked: "none", "handover", "root".
+    pub earlier: &'static str,
+    /// It followed its mapping calls to their second check.
+    pub followed: bool,
+    /// Its calls still between their two checks, which this set's do not
+    /// hold ([`in_flight_not_carried`]).
+    pub in_flight: u64,
+    /// Its own lost count its last grant had not answered.
+    pub carried: u64,
+    /// This start's devices of the frozen code hold one the predecessor's
+    /// written set did not (a call on it was not followed before).
+    pub devices_added: bool,
+    /// What could not be read (one counted for all: closed).
+    pub unread: Vec<String>,
+    /// How long the start waited for the calls to end.
+    pub waited_ms: u64,
+}
+
+impl IntentsCheck {
+    /// The mappings counted.
+    pub fn counted(&self) -> u64 {
+        self.in_flight
+            .saturating_add(self.carried)
+            .saturating_add(u64::from(self.devices_added))
+            .saturating_add(u64::from(!self.unread.is_empty()))
+    }
+
+    /// Their causes (`common::window_tree::LOST_BY_*`).
+    pub fn causes(&self) -> u64 {
+        use common::window_tree::{
+            LOST_BY_CARRIED, LOST_BY_DEVICES, LOST_BY_IN_FLIGHT, LOST_BY_UNREAD,
+        };
+        let mut bits = 0;
+        if self.in_flight > 0 {
+            bits |= LOST_BY_IN_FLIGHT;
+        }
+        if self.carried > 0 {
+            bits |= LOST_BY_CARRIED;
+        }
+        if self.devices_added {
+            bits |= LOST_BY_DEVICES;
+        }
+        if !self.unread.is_empty() {
+            bits |= LOST_BY_UNREAD;
+        }
+        bits
+    }
+
+    /// The handover record's `mapping_intents` field.
+    pub fn fields(&self) -> serde_json::Value {
+        serde_json::json!({
+            "earlier": self.earlier,
+            "followed": self.followed,
+            "in_flight": self.in_flight,
+            "carried": self.carried,
+            "devices_added": self.devices_added,
+            "unread": self.unread,
+            "waited_ms": self.waited_ms,
+            "counted": self.counted(),
+        })
+    }
+}
+
+/// This start's [`IntentsCheck`], for the handover record.
+static INTENTS_CHECK: OnceLock<IntentsCheck> = OnceLock::new();
+
+/// The fourth re-check of #685 (NEW-A): the handover record's
+/// `mapping_intents` field — what this start counted of the predecessor's
+/// mapping calls (null: not checked, the tree window refused).
+pub fn intents_check_fields() -> serde_json::Value {
+    INTENTS_CHECK
+        .get()
+        .map_or(serde_json::Value::Null, IntentsCheck::fields)
+}
+
+fn pinned_live(dir: &Path) -> Result<aya::maps::HashMap<MapData, u64, u8>, String> {
+    let name = common::wire::TREE_MMAP_LIVE_MAP_NAME;
+    let md = MapData::from_pin(dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
+    aya::maps::HashMap::try_from(aya::maps::Map::HashMap(md)).map_err(|e| format!("{name}: {e}"))
+}
+
+fn pinned_lost(dir: &Path) -> Result<aya::maps::PerCpuArray<MapData, u64>, String> {
+    let name = common::wire::TREE_MMAP_LOST_MAP_NAME;
+    let md = MapData::from_pin(dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
+    aya::maps::PerCpuArray::try_from(aya::maps::Map::PerCpuArray(md))
+        .map_err(|e| format!("{name}: {e}"))
+}
+
+/// The fourth re-check of #685 (NEW-B): whether the predecessor's written
+/// set of devices (in `dir`) lacks one of `devices` (this start's): a call
+/// on it the predecessor did not follow. No set there, or one not written
+/// (every file recorded): none.
+fn devices_not_followed(dir: &Path, devices: &[u64]) -> Result<bool, String> {
+    let name = common::wire::TREE_CODE_DEVS_MAP_NAME;
+    let path = dir.join(name);
+    if antitamper_bpf::kernel_roots::symlink_metadata(&path).is_err() {
+        return Ok(false);
+    }
+    let md = MapData::from_pin(&path).map_err(|e| format!("{name}: {e}"))?;
+    let set: aya::maps::HashMap<MapData, u64, u64> =
+        aya::maps::HashMap::try_from(aya::maps::Map::HashMap(md))
+            .map_err(|e| format!("{name}: {e}"))?;
+    let has = |k: u64| match set.get(&k, 0) {
+        Ok(_) => Ok(true),
+        Err(aya::maps::MapError::KeyNotFound) => Ok(false),
+        Err(e) => Err(format!("{name}: {e}")),
+    };
+    if !has(common::window_tree::CODE_DEVS_WRITTEN)? {
+        return Ok(false);
+    }
+    for d in devices {
+        if !has(*d)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The third re-check of #685 (NEW-2), its fourth (NEW-A): at a start whose
+/// earlier set's mapping calls this start's set cannot judge
+/// ([`earlier_set`]), those still between their two checks once
+/// [`INTENTS_DRAIN`] passed are counted lost — and, for an upgrade's
+/// predecessor, its own count its last grant had not answered, and a
+/// device of the frozen code its written set lacked (`devices`: this
+/// start's, `None` when they could not be read). Nothing in flight,
+/// nothing counted: an upgrade of an idle host refuses no grant. What
+/// cannot be read counts one (closed); a predecessor that followed no
+/// mapping call (0.1.1-alpha and earlier) leaves nothing to count. The
+/// answer lowered first (a start stopped before marking the handover
+/// checked counts again: one refusal still), then the mark. `Err`: the
+/// tree window is refused for this start ([`attach`]: a loss that cannot
+/// be counted is never let through).
 fn count_intents_not_carried(
     pin_root: Option<&Path>,
     before: Option<IntentsBefore>,
-) -> Result<bool, String> {
+    devices: Option<&[u64]>,
+) -> Result<IntentsCheck, String> {
     use antitamper_bpf::per_cpu;
-    use common::window_tree::{
-        MMAP_LOST_ACK, MMAP_LOST_COUNT, MMAP_LOST_START, mmap_lost_answer_not_carried,
-    };
+    use common::window_tree::MMAP_LOST_HANDOVER;
     let before = before.ok_or("the pin root not read before the object's load")?;
-    let Some(root) = pin_root.filter(|_| before.pinned) else {
-        return Ok(false);
+    let mut check = IntentsCheck {
+        earlier: "none",
+        ..IntentsCheck::default()
     };
-    let name = common::wire::TREE_MMAP_LOST_MAP_NAME;
-    let md =
-        MapData::from_pin(root.join(name)).map_err(|e| format!("opening pinned {name}: {e}"))?;
-    let lost: aya::maps::PerCpuArray<MapData, u64> =
-        aya::maps::PerCpuArray::try_from(aya::maps::Map::PerCpuArray(md))
-            .map_err(|e| e.to_string())?;
-    let starts = per_cpu::get(&lost, MMAP_LOST_START)
+    let Some(root) = pin_root.filter(|_| before.pinned) else {
+        return Ok(check);
+    };
+    let lost = pinned_lost(root)?;
+    let checked = per_cpu::get(&lost, MMAP_LOST_HANDOVER)
         .map_err(|e| e.to_string())?
         .first()
         .copied()
-        .ok_or("no CPU's slot")?;
-    if !intents_not_carried(before, starts) {
-        return Ok(false);
+        .ok_or("no CPU's slot")?
+        != 0;
+    let earlier = earlier_set(before, checked);
+    let started = std::time::Instant::now();
+    let polls = (INTENTS_DRAIN.as_millis() / INTENTS_POLL.as_millis()) as u32;
+    let mut wait = || std::thread::sleep(INTENTS_POLL);
+    match earlier {
+        EarlierSet::None => return Ok(check),
+        EarlierSet::Handover => {
+            check.earlier = "handover";
+            check.followed = before.follower_in_handover;
+            let dir = antitamper_bpf::handover_dir(root).ok_or("no handover directory")?;
+            if check.followed {
+                match (pinned_live(&dir), pinned_live(root)) {
+                    (Ok(old), Ok(own)) => {
+                        match in_flight_not_carried(&old, Some(&own as &dyn LiveKeys), polls, &mut wait) {
+                            Ok(n) => check.in_flight = n,
+                            Err(e) => check.unread.push(format!("the predecessor's calls: {e}")),
+                        }
+                    }
+                    (Err(e), _) => check.unread.push(format!("the predecessor's {e}")),
+                    (_, Err(e)) => check.unread.push(format!("this start's {e}")),
+                }
+                let carried = pinned_lost(&dir).and_then(|m| {
+                    let count = per_cpu::sum(&m, common::window_tree::MMAP_LOST_COUNT)
+                        .map_err(|e| e.to_string())?;
+                    let answered = per_cpu::get(&m, common::window_tree::MMAP_LOST_ACK)
+                        .map_err(|e| e.to_string())?
+                        .first()
+                        .copied()
+                        .ok_or("no CPU's slot")?;
+                    Ok(count.wrapping_sub(answered))
+                });
+                match carried {
+                    Ok(n) => check.carried = n,
+                    Err(e) => check.unread.push(format!("the predecessor's count: {e}")),
+                }
+                match devices {
+                    Some(d) => match devices_not_followed(&dir, d) {
+                        Ok(added) => check.devices_added = added,
+                        Err(e) => check.unread.push(format!("the predecessor's devices: {e}")),
+                    },
+                    None => check
+                        .unread
+                        .push("this start's devices of the frozen code".to_string()),
+                }
+            }
+        }
+        EarlierSet::Root => {
+            check.earlier = "root";
+            check.followed = true;
+            match pinned_live(root).and_then(|live| in_flight_not_carried(&live, None, polls, &mut wait)) {
+                Ok(n) => check.in_flight = n,
+                Err(e) => check.unread.push(format!("the earlier set's calls: {e}")),
+            }
+        }
     }
-    let counted = per_cpu::sum(&lost, MMAP_LOST_COUNT).map_err(|e| e.to_string())?;
-    per_cpu::set(
-        &lost,
-        MMAP_LOST_ACK,
-        mmap_lost_answer_not_carried(counted),
-        0,
-    )
-    .map_err(|e| e.to_string())?;
-    per_cpu::set(&lost, MMAP_LOST_START, starts.wrapping_add(1), 0).map_err(|e| e.to_string())?;
-    warn!(
-        "trusted-installer window per process tree: the mapping intents an earlier set recorded \
-         are not carried over by this start (an upgrade's handover, or their pin gone) — counted \
-         as one lost, the next tree grant is refused once"
-    );
-    Ok(true)
+    check.waited_ms = started.elapsed().as_millis() as u64;
+    let n = check.counted();
+    super::trusted_installer::count_agent_lost(&lost, n, check.causes())?;
+    if earlier == EarlierSet::Handover {
+        per_cpu::set(&lost, MMAP_LOST_HANDOVER, 1, 0).map_err(|e| e.to_string())?;
+    }
+    if n > 0 {
+        warn!(
+            record = %check.fields(),
+            "trusted-installer window per process tree: mapping calls an earlier set followed \
+             are not carried over by this start — counted as lost, the next tree grant is \
+             refused once, named"
+        );
+    } else {
+        info!(
+            record = %check.fields(),
+            "trusted-installer window per process tree: no mapping call of the earlier set in \
+             flight — nothing counted"
+        );
+    }
+    Ok(check)
+}
+
+/// The fourth re-check of #685 (NEW-B): this start's devices of the frozen
+/// code written into the pin root (`TREE_CODE_DEVS`, once the programs are
+/// attached: until then every file records) — one added to a set an
+/// earlier start of this root wrote counts one lost mapping. `None` when
+/// they could not be read (every file records, or the earlier start's set
+/// stays: each grant writes them again, and refuses when it cannot).
+fn start_code_devices(pin_root: Option<&Path>, missing: &mut Vec<String>) -> Option<Vec<u64>> {
+    let root = pin_root?;
+    let devices = match super::trusted_installer::code_devices_now() {
+        Ok(d) => d,
+        Err(e) => {
+            warn!(
+                error = %e,
+                "trusted-installer window per process tree: the devices of the frozen code \
+                 unread at the start — every file records a mapping intent until a grant \
+                 writes them"
+            );
+            return None;
+        }
+    };
+    match super::trusted_installer::write_code_devices(root, &devices) {
+        Ok(0) => {}
+        Ok(_) => {
+            if let Err(e) = super::trusted_installer::count_agent_lost_at(
+                root,
+                1,
+                common::window_tree::LOST_BY_DEVICES,
+            ) {
+                missing.push(format!(
+                    "{}: a device added to the devices of the frozen code not counted ({e})",
+                    common::wire::TREE_MMAP_LOST_MAP_NAME
+                ));
+            }
+        }
+        Err(e) => warn!(
+            error = %e,
+            "trusted-installer window per process tree: the devices of the frozen code not \
+             written at the start — each grant writes them, and refuses when it cannot"
+        ),
+    }
+    Some(devices)
 }
 
 /// What a tree window lacks on this kernel and this start (`[]`: nothing):
@@ -661,58 +1005,43 @@ mod tests {
         assert!(pos("tree_remap_ia32") < pos("tree_task_alloc"));
     }
 
-    /// The third re-check of #685 (NEW-2): the intents' map pinned is
-    /// carried; made fresh while an earlier set recorded intents — its pin
-    /// gone from the root, or an upgrade's predecessor in the handover not
-    /// counted yet by this root — one mapping is counted lost; at a boot's
-    /// first start, at a restart in the same root, or once counted, none.
+    /// The third re-check of #685 (NEW-2), its fourth (NEW-A): the earlier
+    /// set a start checks — an upgrade's predecessor until a start of the
+    /// root checked it, this root's own when its intents' pin is gone; at
+    /// a boot's first start, at a restart in the same root, or once
+    /// checked, none.
     #[test]
-    fn intents_not_carried_across_a_change_of_sets_are_counted_once() {
+    fn the_earlier_set_a_start_checks() {
         let b = |intent_pin, recorder_in_root, recorder_in_handover| IntentsBefore {
             pinned: true,
             intent_pin,
             recorder_in_root,
             recorder_in_handover,
+            follower_in_handover: recorder_in_handover,
         };
-        assert!(
-            !intents_not_carried(b(false, false, false), 0),
-            "a boot's first start"
-        );
-        assert!(
-            !intents_not_carried(b(true, true, false), 0),
-            "a restart: carried"
-        );
-        assert!(
-            intents_not_carried(b(false, true, false), 0),
-            "the pin gone"
-        );
-        assert!(
-            intents_not_carried(b(false, true, false), 3),
-            "the pin gone again"
-        );
-        assert!(
-            intents_not_carried(b(false, false, true), 0),
+        assert_eq!(earlier_set(b(false, false, false), false), EarlierSet::None, "a boot");
+        assert_eq!(earlier_set(b(true, true, false), false), EarlierSet::None, "a restart");
+        assert_eq!(earlier_set(b(false, true, false), false), EarlierSet::Root, "the pin gone");
+        assert_eq!(earlier_set(b(false, true, false), true), EarlierSet::Root, "again");
+        assert_eq!(
+            earlier_set(b(false, false, true), false),
+            EarlierSet::Handover,
             "an upgrade's start"
         );
-        assert!(
-            intents_not_carried(b(true, true, true), 0),
-            "a start stopped before counting"
+        assert_eq!(
+            earlier_set(b(true, true, true), false),
+            EarlierSet::Handover,
+            "a start stopped before checking"
         );
-        assert!(
-            !intents_not_carried(b(true, true, true), 1),
-            "counted once for the root"
-        );
-        assert!(!intents_not_carried(b(false, false, true), 1));
-        assert!(
-            !intents_not_carried(IntentsBefore::default(), 0),
-            "no pin root"
-        );
+        assert_eq!(earlier_set(b(true, true, true), true), EarlierSet::None, "checked");
+        assert_eq!(earlier_set(b(false, false, true), true), EarlierSet::None);
+        assert_eq!(earlier_set(IntentsBefore::default(), false), EarlierSet::None);
         let unpinned = IntentsBefore {
             pinned: false,
             ..b(false, true, true)
         };
-        assert!(!intents_not_carried(unpinned, 0));
-        // the pin's name is the map's
+        assert_eq!(earlier_set(unpinned, false), EarlierSet::None);
+        // the pins' names are the maps'
         let src = include_str!(concat!(
             env!("NN_REPO_ROOT"),
             "/agent-ebpf/src/window_maps.rs"
@@ -721,11 +1050,22 @@ mod tests {
             "pub static {}: TaskStorage<",
             common::wire::TREE_MMAP_INTENT_MAP_NAME
         )));
+        for (name, ty) in [
+            (common::wire::TREE_MMAP_LIVE_MAP_NAME, "HashMap<u64, u8>"),
+            (common::wire::TREE_CODE_DEVS_MAP_NAME, "HashMap<u64, u64>"),
+            (common::wire::TREE_MMAP_LOST_MAP_NAME, "PerCpuArray<u64>"),
+        ] {
+            assert!(src.contains(&format!("pub static {name}: {ty} =")), "{name}");
+        }
         // read from the pin root
         assert_eq!(intents_before(None), IntentsBefore::default());
         let base = tempfile::tempdir().unwrap();
         let root = base.path().join("northnarrow");
         std::fs::create_dir(&root).unwrap();
+        let with = |before: IntentsBefore, follower| IntentsBefore {
+            follower_in_handover: follower,
+            ..before
+        };
         assert_eq!(intents_before(Some(&root)), b(false, false, false));
         std::fs::write(pin_paths(&root, "tree_mmap_file").1, b"").unwrap();
         assert_eq!(intents_before(Some(&root)), b(false, true, false));
@@ -735,13 +1075,147 @@ mod tests {
         std::fs::create_dir(&handover).unwrap();
         assert_eq!(intents_before(Some(&root)), b(true, true, false));
         std::fs::write(pin_paths(&handover, "tree_mmap_file").1, b"").unwrap();
+        assert_eq!(
+            intents_before(Some(&root)),
+            with(b(true, true, true), false),
+            "a predecessor that followed no mapping call (0.1.1-alpha's kind)"
+        );
+        std::fs::write(pin_paths(&handover, "tree_mmap_addr").1, b"").unwrap();
         assert_eq!(intents_before(Some(&root)), b(true, true, true));
         // not read before the load: refused, never let through
-        assert!(count_intents_not_carried(Some(&root), None).is_err());
-        assert_eq!(
-            count_intents_not_carried(None, Some(IntentsBefore::default())),
-            Ok(false)
+        assert!(count_intents_not_carried(Some(&root), None, None).is_err());
+        let none = count_intents_not_carried(None, Some(IntentsBefore::default()), None).unwrap();
+        assert_eq!((none.earlier, none.counted()), ("none", 0));
+    }
+
+    /// A set's live intents for [`in_flight_not_carried`]: `looks[i]` the
+    /// keys at its `i`-th look (the last one again), a read that fails.
+    struct Looks {
+        looks: Vec<Vec<u64>>,
+        at: std::cell::Cell<usize>,
+        fails: bool,
+    }
+
+    impl Looks {
+        fn new(looks: &[&[u64]]) -> Self {
+            Self {
+                looks: looks.iter().map(|l| l.to_vec()).collect(),
+                at: std::cell::Cell::new(0),
+                fails: false,
+            }
+        }
+        fn now(&self) -> &[u64] {
+            &self.looks[self.at.get().min(self.looks.len() - 1)]
+        }
+        fn next(&self) {
+            self.at.set(self.at.get() + 1);
+        }
+    }
+
+    impl LiveKeys for Looks {
+        fn keys(&self) -> Result<Vec<u64>, String> {
+            if self.fails {
+                return Err("EPERM".into());
+            }
+            Ok(self.now().to_vec())
+        }
+        fn has(&self, key: u64) -> Result<bool, String> {
+            if self.fails {
+                return Err("EPERM".into());
+            }
+            Ok(self.now().contains(&key))
+        }
+    }
+
+    /// The fourth re-check of #685 (NEW-A): only the calls the earlier set
+    /// recorded and this set does not hold, still there at every look, are
+    /// counted — none on an idle host (an upgrade's first grant opens); a
+    /// call that ends is not, a later call of the same thread (this set's
+    /// too) is not, one held across the wait is.
+    #[test]
+    fn only_the_calls_still_in_flight_are_counted() {
+        let run = |earlier: &Looks, own: Option<&Looks>, polls| {
+            let mut waits = 0;
+            let mut wait = || {
+                waits += 1;
+                earlier.next();
+                if let Some(o) = own {
+                    o.next();
+                }
+            };
+            let n = in_flight_not_carried(earlier, own.map(|o| o as &dyn LiveKeys), polls, &mut wait);
+            (n, waits)
+        };
+        // an idle host: nothing, no wait
+        let (n, waits) = run(&Looks::new(&[&[]]), Some(&Looks::new(&[&[]])), 50);
+        assert_eq!((n, waits), (Ok(0), 0));
+        // a call of both sets (begun after this set's attach): carried
+        let (n, waits) = run(&Looks::new(&[&[1]]), Some(&Looks::new(&[&[1]])), 50);
+        assert_eq!((n, waits), (Ok(0), 0));
+        // a call that ends during the wait
+        let (n, waits) = run(&Looks::new(&[&[1], &[1], &[]]), Some(&Looks::new(&[&[]])), 50);
+        assert_eq!((n, waits), (Ok(0), 2));
+        // the same thread's next call, this set's too: not the same call
+        let (n, _) = run(
+            &Looks::new(&[&[1], &[1], &[1]]),
+            Some(&Looks::new(&[&[], &[1], &[]])),
+            50,
         );
+        assert_eq!(n, Ok(0));
+        // held across the whole wait: counted, each once
+        let (n, waits) = run(&Looks::new(&[&[1, 2, 2], &[1, 2]]), Some(&Looks::new(&[&[]])), 50);
+        assert_eq!((n, waits), (Ok(2), 50));
+        // the same map (a restart in the root): whatever stays is counted
+        let (n, _) = run(&Looks::new(&[&[4, 5], &[5]]), None, 50);
+        assert_eq!(n, Ok(1));
+        // a read that fails: no answer (the caller counts one, closed)
+        let mut broken = Looks::new(&[&[1]]);
+        broken.fails = true;
+        assert!(run(&broken, None, 50).0.is_err());
+        assert!(run(&Looks::new(&[&[1]]), Some(&broken), 50).0.is_err());
+        // the drain's bound: a second at most
+        assert_eq!(INTENTS_DRAIN.as_millis() / INTENTS_POLL.as_millis(), 50);
+    }
+
+    /// The fourth re-check of #685 (NEW-A): what a start counted — each
+    /// cause once, its bit, one for all that could not be read — and the
+    /// handover record's field.
+    #[test]
+    fn a_start_s_count_names_its_causes() {
+        use common::window_tree::{
+            LOST_BY_CARRIED, LOST_BY_DEVICES, LOST_BY_IN_FLIGHT, LOST_BY_UNREAD,
+        };
+        let none = IntentsCheck::default();
+        assert_eq!((none.counted(), none.causes()), (0, 0));
+        let c = IntentsCheck {
+            earlier: "handover",
+            followed: true,
+            in_flight: 2,
+            carried: 3,
+            devices_added: true,
+            unread: vec!["a".into(), "b".into()],
+            waited_ms: 1000,
+        };
+        assert_eq!(c.counted(), 2 + 3 + 1 + 1);
+        assert_eq!(
+            c.causes(),
+            LOST_BY_IN_FLIGHT | LOST_BY_CARRIED | LOST_BY_DEVICES | LOST_BY_UNREAD
+        );
+        let f = c.fields();
+        assert_eq!(f["counted"], 7);
+        assert_eq!(f["in_flight"], 2);
+        assert_eq!(f["earlier"], "handover");
+        let idle = IntentsCheck {
+            earlier: "handover",
+            followed: true,
+            ..IntentsCheck::default()
+        };
+        assert_eq!((idle.counted(), idle.causes()), (0, 0), "an idle upgrade");
+        let old = IntentsCheck {
+            earlier: "handover",
+            ..IntentsCheck::default()
+        };
+        assert_eq!(old.counted(), 0, "a predecessor that followed none");
     }
 
     #[test]

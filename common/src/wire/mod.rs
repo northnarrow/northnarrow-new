@@ -2368,6 +2368,26 @@ pub const TREE_MMAP_LOST_MAP_NAME: &str = "TREE_MMAP_LOST";
 /// keeps its value.
 pub const TREE_MMAP_INTENT_MAP_NAME: &str = "TREE_MMAP_INTENT";
 
+/// The fourth re-check of #685 (NEW-A, lot 2.8e): the threads between the
+/// two checks of a mapping call (`window_tree::MMAP_INTENT_LIVE_MAX` at
+/// most), pinned by this name: an upgrade's start reads its predecessor's
+/// in the handover directory, and counts only the calls still in flight
+/// there once its own set is attached.
+pub const TREE_MMAP_LIVE_MAP_NAME: &str = "TREE_MMAP_LIVE";
+
+/// The fourth re-check of #685 (NEW-B, lot 2.8e): the devices that hold a
+/// mark of the freeze (`window_tree::intent_device_judged`), keyed by the
+/// inode key's `dev`, with `window_tree::CODE_DEVS_WRITTEN` once the agent
+/// wrote them — only a file on one of them records a mapping intent.
+/// Pinned, never zeroed: written at the agent's start and at each grant,
+/// devices only added (a device added to a written set is counted as one
+/// lost mapping: calls on it were not recorded before).
+pub const TREE_CODE_DEVS_MAP_NAME: &str = "TREE_CODE_DEVS";
+/// Its capacity: the sentinel and the devices of the frozen paths (a host
+/// whose code spans more is filtered no more: every file records, as
+/// before the filter).
+pub const TREE_CODE_DEVS_MAX: u32 = 64;
+
 /// Lot 2.3a: the pinned map of the block devices that back the agent's
 /// files, keyed by the kernel's `dev_t` (`MKDEV`: major << 20 | minor), as
 /// a device node's `i_rdev` holds it; the value

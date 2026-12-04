@@ -23,7 +23,9 @@
 //!   [`TREE_MMAP_LOST`]: the ones whose value the kernel could not make
 //!   outside a window (the second re-check of #685, R1); [`TREE_MMAP_LIVE`]:
 //!   the threads that hold one, at most `MMAP_INTENT_LIVE_MAX` (its third
-//!   re-check, NEW-1: a value lives only while its call does).
+//!   re-check, NEW-1: a value lives only while its call does; its fourth,
+//!   NEW-B: until its second check); [`TREE_CODE_DEVS`]: the devices on
+//!   which a file records one (its fourth re-check, NEW-B).
 //!
 //! All pinned by name but the ring (process-local, as every event ring): a
 //! restarted agent zeroes the window's state at its start (boot-zero), and
@@ -51,8 +53,8 @@ use northnarrow_common::window_tree::{
 };
 use northnarrow_common::wire::{
     FrozenName, FsGrantV2, InodeKey, TreeMember, WindowEventRaw, WindowLease, FROZEN_ALIASES_MAX,
-    FROZEN_INODES_MAX, FROZEN_MOUNTS_MAX, FROZEN_NAMES_MAX, TREE_CGROUP_FILES_MAX, TREE_MEMBERS_MAX, TREE_PENDING_MAX,
-    WINDOW_EVENTS_RING_BYTES, WINDOW_LEASES_MAX,
+    FROZEN_INODES_MAX, FROZEN_MOUNTS_MAX, FROZEN_NAMES_MAX, TREE_CGROUP_FILES_MAX, TREE_CODE_DEVS_MAX, TREE_MEMBERS_MAX,
+    TREE_PENDING_MAX, WINDOW_EVENTS_RING_BYTES, WINDOW_LEASES_MAX,
 };
 
 /// `BPF_F_NO_PREALLOC`: a hash map's entries allocated as they are
@@ -218,29 +220,43 @@ pub static TREE_MMAP_INTENT: TaskStorage<[u64; MMAP_INTENT_WORDS]> = TaskStorage
 
 /// The third re-check of #685 (NEW-1): the threads that hold an intent, by
 /// their `task_struct` (the value unused) — a value lives only while its
-/// mapping call does (`crate::window_tree::intent_end`, at the end of
-/// every call, success or failure) and at most `MMAP_INTENT_LIVE_MAX` live
-/// at once: the kernel keeps the hash's entry count (no atomics in this
-/// crate), and an insert past `max_entries` fails — no record then, as one
-/// the kernel could not make. The agent's memory cgroup pays at most the
-/// cap's values and entries, whatever the number of threads. Pinned with
-/// the intents (NEW-2), never zeroed: an entry goes with its value, or with
-/// its task (`crate::window_tree::tree_task_free`).
+/// mapping call is between its two checks (`crate::window_tree::intent_end`:
+/// at `mmap_addr`, its fourth re-check, NEW-B; at the end of a call that
+/// fails before it) and at most `MMAP_INTENT_LIVE_MAX` live at once: the
+/// kernel keeps the hash's entry count (no atomics in this crate), and an
+/// insert past `max_entries` fails — no record then, as one the kernel
+/// could not make. The agent's memory cgroup pays at most the cap's values
+/// and entries (16 MiB), whatever the number of threads. Pinned with the
+/// intents (NEW-2), never zeroed: an entry goes with its value, or with its
+/// task (`crate::window_tree::tree_task_free`). An upgrade's start reads
+/// its predecessor's (NEW-A): the calls still in flight across the change
+/// of sets.
 #[map]
 pub static TREE_MMAP_LIVE: HashMap<u64, u8> = HashMap::pinned(MMAP_INTENT_LIVE_MAX, BPF_F_NO_PREALLOC);
 
-/// The second re-check of #685 (R1): per CPU, at
-/// `common::window_tree::MMAP_LOST_COUNT`, the shared writable mappings
-/// whose intent the kernel could not record and that the freeze did not
-/// refuse (`common::window_tree::INTENT_UNRECORDED_COUNT`; increments
-/// only); at `MMAP_LOST_ACK`, the count the agent last answered (the
-/// agent's alone, the same in every CPU's slot); its third re-check: at
-/// `MMAP_LOST_CAP`, per CPU, those past the cap of live intents (NEW-1), at
-/// `MMAP_LOST_START`, the agent's count of the starts that did not carry an
-/// earlier set's intents over (NEW-2). Read by the agent at each grant once its census has run
+/// The fourth re-check of #685 (NEW-B): the devices that hold a mark of the
+/// freeze, by the inode key's `dev` (`common::wire::TREE_CODE_DEVS_MAP_NAME`)
+/// and, at `common::window_tree::CODE_DEVS_WRITTEN`, the agent's word that
+/// it wrote them: a mapping intent is recorded only for a file on one of
+/// them (`crate::window_tree::tree_mmap_file`). Pinned, never zeroed.
+#[map]
+pub static TREE_CODE_DEVS: HashMap<u64, u64> = HashMap::pinned(TREE_CODE_DEVS_MAX, 0);
+
+/// The second re-check of #685 (R1): `common::window_tree::MMAP_LOST_SLOTS`
+/// slots, per CPU — the programs' (increments only): at `MMAP_LOST_COUNT`,
+/// the shared writable mappings whose intent the kernel could not record
+/// and that the freeze did not refuse
+/// (`common::window_tree::INTENT_UNRECORDED_COUNT`), and of them (its third
+/// and fourth re-checks) at `MMAP_LOST_CAP` those past the cap of live
+/// intents, at `MMAP_LOST_ERR` those whose reservation the kernel refused
+/// with another errno (the last one at `MMAP_LOST_ERRNO`); the agent's
+/// (the same in every CPU's slot): its answer, its own count and the
+/// causes' counts it last answered (`common::window_tree`'s slots). Read
+/// by the agent at each grant once its census has run
 /// (`common::wire::TREE_MMAP_LOST_MAP_NAME`): a count past the answer
-/// refuses the window, named. Pinned, never zeroed by the agent: the
-/// losses while no agent runs are the next grant's.
+/// refuses the window, named by this refusal's causes. Pinned, never
+/// zeroed by the agent: the losses while no agent runs are the next
+/// grant's.
 #[map]
 pub static TREE_MMAP_LOST: PerCpuArray<u64> = PerCpuArray::pinned(MMAP_LOST_SLOTS, 0);
 

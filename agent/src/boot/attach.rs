@@ -1040,6 +1040,10 @@ fn run_handover_release(
             let mut fields =
                 ho::outcome_fields(&manifest, span, Ok(&released), &count, &foreign, &missing);
             fields["window_renewals"] = renewals.fields();
+            // the fourth re-check of #685 (NEW-A): the predecessor's mapping
+            // calls still in flight at this start, counted (nothing on an
+            // idle host)
+            fields["mapping_intents"] = nn_linux::anti_tamper::window_tree::intents_check_fields();
             info!(record = %fields, "anti-tamper handover: the predecessor's set released — this start's set alone is attached");
             sign(ho::HANDOVER_OP, "success", fields);
             if let Err(e) = ho::write_state(state_path, &ho::State::Released(g)) {
@@ -1059,6 +1063,7 @@ fn run_handover_release(
             let mut fields =
                 ho::outcome_fields(&manifest, span, Err(&why), &count, &foreign, &missing);
             fields["window_renewals"] = renewals.fields();
+            fields["mapping_intents"] = nn_linux::anti_tamper::window_tree::intents_check_fields();
             error!(record = %fields, "anti-tamper handover: no proof — the predecessor's set stays enforcing; this start drops its own pins and exits");
             sign(ho::HANDOVER_OP, "refused", fields);
             let (n, left) = ho::drop_own_pins(std::path::Path::new(
@@ -1420,6 +1425,17 @@ mod tests {
         assert!(proof < releasing && releasing < released && released < signed && signed < done);
         let kept = at(release, "&ho::State::Kept(g, why.clone())");
         let refused = at(release, "sign(ho::HANDOVER_OP, \"refused\", fields);");
+        // the fourth re-check of #685 (NEW-A): both records say what the
+        // start counted of the predecessor's mapping calls
+        assert_eq!(
+            release
+                .matches(
+                    "fields[\"mapping_intents\"] = \
+                     nn_linux::anti_tamper::window_tree::intents_check_fields();"
+                )
+                .count(),
+            2
+        );
         let dropped = at(release, "ho::drop_own_pins(");
         let exit = at(release, "Some(refusal::EX_CONFIG)");
         assert!(renewals < kept);

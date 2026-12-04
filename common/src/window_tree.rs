@@ -1316,25 +1316,34 @@ pub const fn intent_may_follow(now_nr: u64, compat: Option<bool>) -> bool {
 
 /// The third re-check of #685 (NEW-1): at most this many intents live at
 /// once on the host — the threads in a mapping call between its
-/// `mmap_file` and its end (`TREE_MMAP_LIVE`, a hash of their tasks whose
-/// entry count the kernel keeps: the cap is its `max_entries`). Each costs
-/// the agent's memory cgroup its task-storage value and its entry (about
-/// 500 bytes): at most about 16 MiB, whatever the number of threads. Past
-/// it no intent is recorded: as a record the kernel could not make
-/// ([`intent_unrecorded`]).
+/// `mmap_file` and its second check (`TREE_MMAP_LIVE`, a hash of their
+/// tasks whose entry count the kernel keeps: the cap is its
+/// `max_entries`). Each costs the agent's memory cgroup its task-storage
+/// value and its entry (at most 512 bytes): at most 16 MiB, whatever the
+/// number of threads. Past it no intent is recorded: as a record the
+/// kernel could not make ([`intent_unrecorded`]). Its fourth re-check
+/// (NEW-B): an intent lives from `mmap_file` to `mmap_addr` only (the
+/// second check ends it; the call's end, for a call that fails before),
+/// and only for a file on a device the freeze can judge
+/// ([`intent_device_judged`]).
 pub const MMAP_INTENT_LIVE_MAX: u32 = 32_768;
 
 /// The third re-check of #685 (NEW-1): a thread's reservation of one of
 /// the [`MMAP_INTENT_LIVE_MAX`] live intents, from the kernel's answer to
 /// the insert of its task (`BPF_NOEXIST`): made now ([`INTENT_RESERVED_NEW`]:
 /// 0), already the thread's ([`INTENT_RESERVED_HELD`]: `-EEXIST`), or none
-/// ([`INTENT_RESERVE_FULL`]: the cap reached — `-E2BIG` — or the kernel
-/// could not make the entry): no record then.
+/// — no record then: the cap reached ([`INTENT_RESERVE_FULL`]: `-E2BIG`),
+/// or (its fourth re-check, P3-1) the entry not made for another reason
+/// ([`INTENT_RESERVE_FAILED`]: `-ENOMEM`, a bucket busy on that CPU — named
+/// by its errno, never as the cap).
 pub const INTENT_RESERVED_NEW: u8 = 0;
 pub const INTENT_RESERVED_HELD: u8 = 1;
 pub const INTENT_RESERVE_FULL: u8 = 2;
+pub const INTENT_RESERVE_FAILED: u8 = 3;
 /// `EEXIST` (include/uapi/asm-generic/errno-base.h).
 pub const EEXIST: i64 = 17;
+/// `E2BIG`: a hash map's insert past its `max_entries`.
+pub const E2BIG: i64 = 7;
 
 #[inline(always)]
 pub const fn intent_reserved(insert_rc: i64) -> u8 {
@@ -1342,9 +1351,18 @@ pub const fn intent_reserved(insert_rc: i64) -> u8 {
         INTENT_RESERVED_NEW
     } else if insert_rc == -EEXIST {
         INTENT_RESERVED_HELD
-    } else {
+    } else if insert_rc == -E2BIG {
         INTENT_RESERVE_FULL
+    } else {
+        INTENT_RESERVE_FAILED
     }
+}
+
+/// The fourth re-check of #685 (P3-1): whether a reservation's answer
+/// ([`intent_reserved`]) leaves the call without a record.
+#[inline(always)]
+pub const fn intent_unreserved(reserved: u8) -> bool {
+    reserved == INTENT_RESERVE_FULL || reserved == INTENT_RESERVE_FAILED
 }
 
 /// The third re-check of #685 (NEW-1): whether the end of a mapping call
@@ -1357,6 +1375,27 @@ pub const fn intent_reserved(insert_rc: i64) -> u8 {
 #[inline(always)]
 pub const fn intent_end_releases(delete_rc: i64) -> bool {
     delete_rc == 0
+}
+
+/// The fourth re-check of #685 (NEW-B): the key of `TREE_CODE_DEVS` that
+/// says the agent wrote the set (0 is no super block's device: the
+/// kernel's anonymous devices start at minor 1).
+pub const CODE_DEVS_WRITTEN: u64 = 0;
+
+/// The fourth re-check of #685 (NEW-B): whether a shared mapping of a file
+/// opened for writing records an intent — only where the freeze could
+/// judge it at `mmap_addr`: a file on a device that holds a mark of the
+/// freeze (`TREE_CODE_DEVS`, the devices of every mark of the plan: the
+/// walk's marks, the names' directories, the devices' own and the census's
+/// aliases all sit on the file's own device). `written`: the agent wrote
+/// the set (until then every file records one: closed); `dev`: the file's
+/// device as the inode key reads it (0: unread — closed); `listed`: the
+/// device is in the set. A user's FUSE file, a tmpfs of `/dev/shm`,
+/// `/run/user` or `/tmp`, a SysV segment or a memfd never takes one of the
+/// [`MMAP_INTENT_LIVE_MAX`] slots.
+#[inline(always)]
+pub const fn intent_device_judged(written: bool, dev: u64, listed: bool) -> bool {
+    !written || dev == 0 || listed
 }
 
 /// The second re-check of #685 (R1): an intent the kernel could not record
@@ -1391,37 +1430,96 @@ pub const fn intent_unrecorded(family: bool, judged: bool) -> u8 {
     }
 }
 
-/// The second re-check of #685 (R1): `TREE_MMAP_LOST`'s slots — at
-/// [`MMAP_LOST_COUNT`], per CPU, the mappings counted
-/// ([`INTENT_UNRECORDED_COUNT`]); at [`MMAP_LOST_ACK`], the count the
-/// agent last answered with a refused grant (its own write, the same in
-/// every CPU's slot). Its third re-check (NEW-1): at [`MMAP_LOST_CAP`],
-/// per CPU, those of them not recorded because [`MMAP_INTENT_LIVE_MAX`]
-/// intents were live (increments only: the grant's refusal names the
-/// cause); its NEW-2: at [`MMAP_LOST_START`], the agent's count of the
-/// starts whose intents' map was made while an earlier set recorded
-/// intents ([`mmap_lost_answer_not_carried`]; its own write, the same in
-/// every CPU's slot).
-pub const MMAP_LOST_SLOTS: u32 = 4;
+/// The fourth re-check of #685 (P3-1): why an intent was not recorded,
+/// from `intent_record`'s answer (the reservation's insert errno, or 0
+/// when the reservation was made and the thread's value was not): the
+/// value not made ([`LOST_CAUSE_VALUE`]: no memory; before 6.2, the
+/// kernel's lock of task storage busy on that CPU — the helper cannot tell
+/// which), the cap ([`LOST_CAUSE_CAP`]: `-E2BIG`), or another errno
+/// ([`LOST_CAUSE_ERR`]: counted with it, the errno kept).
+pub const LOST_CAUSE_VALUE: u8 = 0;
+pub const LOST_CAUSE_CAP: u8 = 1;
+pub const LOST_CAUSE_ERR: u8 = 2;
+
+#[inline(always)]
+pub const fn lost_cause(rc: i64) -> u8 {
+    if rc == 0 {
+        LOST_CAUSE_VALUE
+    } else if rc == -E2BIG {
+        LOST_CAUSE_CAP
+    } else {
+        LOST_CAUSE_ERR
+    }
+}
+
+/// The second re-check of #685 (R1): `TREE_MMAP_LOST`'s slots. The
+/// programs' (per CPU, increments only): [`MMAP_LOST_COUNT`], the mappings
+/// counted ([`INTENT_UNRECORDED_COUNT`]); of them (its third and fourth
+/// re-checks) [`MMAP_LOST_CAP`], past the cap, and [`MMAP_LOST_ERR`],
+/// whose reservation the kernel refused with another errno (the last one
+/// at [`MMAP_LOST_ERRNO`]). The agent's (its own writes, the same in every
+/// CPU's slot): [`MMAP_LOST_ACK`], the count it last answered;
+/// [`MMAP_LOST_AGENT`], the mappings it counted itself
+/// ([`mmap_lost_lowered`]: at a start that did not carry an earlier set's
+/// intents over, at a change of the code's devices) with their causes'
+/// bits at [`MMAP_LOST_AGENT_CAUSES`] ([`LOST_BY_IN_FLIGHT`] …) since its
+/// last answer; the causes' counts at its last answer
+/// ([`MMAP_LOST_CAP_ACK`], [`MMAP_LOST_ERR_ACK`], [`MMAP_LOST_AGENT_ACK`]:
+/// a refusal names its own causes, never an earlier one's); and
+/// [`MMAP_LOST_HANDOVER`], 1 once a start of this pin root checked its
+/// predecessor's intents (a restart in it does not count them again).
+pub const MMAP_LOST_SLOTS: u32 = 11;
 /// The programs' count.
 pub const MMAP_LOST_COUNT: u32 = 0;
 /// The agent's answer.
 pub const MMAP_LOST_ACK: u32 = 1;
 /// The programs' count of the losses past the cap.
 pub const MMAP_LOST_CAP: u32 = 2;
-/// The agent's count of the starts that did not carry the intents over.
-pub const MMAP_LOST_START: u32 = 3;
+/// The agent's own count.
+pub const MMAP_LOST_AGENT: u32 = 3;
+/// The programs' count of the reservations refused with another errno.
+pub const MMAP_LOST_ERR: u32 = 4;
+/// The last such errno (positive), per CPU.
+pub const MMAP_LOST_ERRNO: u32 = 5;
+/// [`MMAP_LOST_CAP`]'s sum at the agent's last answer.
+pub const MMAP_LOST_CAP_ACK: u32 = 6;
+/// [`MMAP_LOST_ERR`]'s sum at the agent's last answer.
+pub const MMAP_LOST_ERR_ACK: u32 = 7;
+/// [`MMAP_LOST_AGENT`] at the agent's last answer.
+pub const MMAP_LOST_AGENT_ACK: u32 = 8;
+/// The causes of the agent's own counts since its last answer (bits).
+pub const MMAP_LOST_AGENT_CAUSES: u32 = 9;
+/// 1: a start of this pin root checked its predecessor's intents.
+pub const MMAP_LOST_HANDOVER: u32 = 10;
 
-/// The third re-check of #685 (NEW-2): the answer a start writes when the
-/// intents an earlier set recorded are not carried over (an upgrade's
-/// fresh pin root, its predecessor's set in the handover): one short of
-/// the count read, so that the next grant is refused once
-/// ([`mmap_lost_refuses`]) for exactly one mapping — a call held between
-/// its two hooks across the change of sets, judged by no set's values.
+/// The fourth re-check of #685: the causes of the agent's own counts
+/// ([`MMAP_LOST_AGENT_CAUSES`]) — a mapping call still between its two
+/// checks across a change of sets (NEW-A: an upgrade's handover, or the
+/// intents' pin gone), the predecessor's own count not yet answered by a
+/// grant (carried over), an earlier set's count that could not be read
+/// (one counted: closed), a device added to the code's devices (NEW-B:
+/// calls on it were not recorded before).
+pub const LOST_BY_IN_FLIGHT: u64 = 1;
+pub const LOST_BY_CARRIED: u64 = 2;
+pub const LOST_BY_UNREAD: u64 = 4;
+pub const LOST_BY_DEVICES: u64 = 8;
+
+/// The fourth re-check of #685 (NEW-A): the answer that makes the next
+/// grant refuse `n` more mappings ([`mmap_lost_refuses`]) — the agent's own
+/// count, lowered from its last answer (`answered`), so that what the
+/// programs counted since stays counted too.
 #[inline(always)]
-pub const fn mmap_lost_answer_not_carried(counted: u64) -> u64 {
-    counted.wrapping_sub(1)
+pub const fn mmap_lost_lowered(answered: u64, n: u64) -> u64 {
+    answered.wrapping_sub(n)
 }
+
+/// The fourth re-check of #685 (NEW-A, b): the words every refusal for the
+/// lost mappings' count begins with (`mmap_lost` in the agent): what the
+/// installer's rollback reads to ask for its window once more — the count
+/// is answered with the refusal, so asking again opens the window when no
+/// other mapping is lost (deploy/install.sh `txn_new_window`;
+/// xtask/tests/install_scripts.rs keeps the two equal).
+pub const MMAP_LOST_REFUSAL_MARK: &str = "the lost-mapping count moved:";
 
 /// The second re-check of #685 (R1): whether a grant is refused for the
 /// shared writable mappings whose second check was lost — `counted`, the
@@ -2947,28 +3045,36 @@ mod tests {
 
     /// The third re-check of #685 (NEW-1): a thread reserves one of the
     /// live intents with the insert of its task — made, already its own,
-    /// or refused (the cap reached, or no entry made): no record then; the
-    /// end of its call gives it back only for a value deleted then.
+    /// or refused: no record then; the end of its call gives it back only
+    /// for a value deleted then. Its fourth re-check (P3-1): refused by the
+    /// cap (`-E2BIG`) apart from any other errno (memory, a bucket busy),
+    /// each named as what it is.
     #[test]
     fn an_intent_is_reserved_under_the_cap_and_given_back_at_the_call_s_end() {
-        const E2BIG: i64 = 7;
         const ENOMEM: i64 = 12;
         const EBUSY: i64 = 16;
         const ENOENT: i64 = 2;
         assert_eq!(intent_reserved(0), INTENT_RESERVED_NEW);
         assert_eq!(intent_reserved(-EEXIST), INTENT_RESERVED_HELD);
-        for rc in [-E2BIG, -ENOMEM, -EBUSY, -ENOENT, -1, 1, EEXIST] {
-            assert_eq!(intent_reserved(rc), INTENT_RESERVE_FULL, "{rc}");
+        assert_eq!(intent_reserved(-E2BIG), INTENT_RESERVE_FULL);
+        for rc in [-ENOMEM, -EBUSY, -ENOENT, -1, 1, EEXIST, E2BIG] {
+            assert_eq!(intent_reserved(rc), INTENT_RESERVE_FAILED, "{rc}");
         }
         let all = [
             INTENT_RESERVED_NEW,
             INTENT_RESERVED_HELD,
             INTENT_RESERVE_FULL,
+            INTENT_RESERVE_FAILED,
         ];
         for (i, a) in all.iter().enumerate() {
             for b in &all[i + 1..] {
                 assert_ne!(a, b);
             }
+            assert_eq!(
+                intent_unreserved(*a),
+                *a == INTENT_RESERVE_FULL || *a == INTENT_RESERVE_FAILED,
+                "{a}"
+            );
         }
         assert!(intent_end_releases(0), "a value deleted now");
         assert!(
@@ -2976,10 +3082,53 @@ mod tests {
             "none: nothing of this call reserved"
         );
         assert!(!intent_end_releases(-EBUSY), "not deleted: still counted");
-        // the cap bounds the agent's memory: about 500 bytes an intent
+        // the cap bounds the agent's memory: at most 512 bytes an intent
         assert_eq!(MMAP_INTENT_LIVE_MAX, 32_768);
         let bound = u64::from(MMAP_INTENT_LIVE_MAX) * 512;
-        assert!(bound <= 16 << 20, "{bound} bytes at most");
+        assert_eq!(bound, 16 << 20, "{bound} bytes at most: 16 MiB");
+    }
+
+    /// The fourth re-check of #685 (P3-1): a record not made is named by
+    /// its cause — the thread's value (no errno: memory, or before 6.2 the
+    /// task-storage lock), the cap (`-E2BIG`), any other errno.
+    #[test]
+    fn a_record_not_made_is_named_by_its_cause() {
+        assert_eq!(lost_cause(0), LOST_CAUSE_VALUE);
+        assert_eq!(lost_cause(-E2BIG), LOST_CAUSE_CAP);
+        for rc in [-12i64, -16, -1, -2, E2BIG] {
+            assert_eq!(lost_cause(rc), LOST_CAUSE_ERR, "{rc}");
+        }
+        assert_ne!(LOST_CAUSE_VALUE, LOST_CAUSE_CAP);
+        assert_ne!(LOST_CAUSE_CAP, LOST_CAUSE_ERR);
+        assert_ne!(LOST_CAUSE_VALUE, LOST_CAUSE_ERR);
+        let bits = [
+            LOST_BY_IN_FLIGHT,
+            LOST_BY_CARRIED,
+            LOST_BY_UNREAD,
+            LOST_BY_DEVICES,
+        ];
+        let mut all = 0;
+        for b in bits {
+            assert_eq!(b.count_ones(), 1, "{b}: one bit");
+            assert_eq!(all & b, 0, "{b}: its own bit");
+            all |= b;
+        }
+    }
+
+    /// The fourth re-check of #685 (NEW-B): an intent is recorded only for
+    /// a file on a device that holds a mark of the freeze — once the agent
+    /// wrote the devices; before that, and for a device it could not read,
+    /// every file (closed).
+    #[test]
+    fn an_intent_is_recorded_only_on_a_device_the_freeze_can_judge() {
+        assert!(intent_device_judged(true, 2049, true), "a code device");
+        assert!(
+            !intent_device_judged(true, 41, false),
+            "a FUSE or tmpfs device: never a slot"
+        );
+        assert!(intent_device_judged(false, 41, false), "not written: every file");
+        assert!(intent_device_judged(true, 0, false), "unread: closed");
+        assert_eq!(CODE_DEVS_WRITTEN, 0, "no super block's device");
     }
 
     /// The second re-check of #685 (R1): an intent the kernel could not
@@ -3028,7 +3177,14 @@ mod tests {
             MMAP_LOST_COUNT,
             MMAP_LOST_ACK,
             MMAP_LOST_CAP,
-            MMAP_LOST_START,
+            MMAP_LOST_AGENT,
+            MMAP_LOST_ERR,
+            MMAP_LOST_ERRNO,
+            MMAP_LOST_CAP_ACK,
+            MMAP_LOST_ERR_ACK,
+            MMAP_LOST_AGENT_ACK,
+            MMAP_LOST_AGENT_CAUSES,
+            MMAP_LOST_HANDOVER,
         ];
         for (i, a) in slots.iter().enumerate() {
             assert!(*a < MMAP_LOST_SLOTS, "slot {a} inside the map");
@@ -3039,18 +3195,28 @@ mod tests {
         assert_eq!(MMAP_LOST_SLOTS as usize, slots.len());
     }
 
-    /// The third re-check of #685 (NEW-2): a start that did not carry the
-    /// intents over answers one short of the count — the next grant is
-    /// refused for exactly one mapping, at any count (a wrapped one
-    /// included), and answering it opens the following one.
+    /// The fourth re-check of #685 (NEW-A): the agent's own count lowers
+    /// its last answer by what it counted — the next grant is refused for
+    /// exactly those mappings and the programs' unanswered ones, at any
+    /// count (a wrapped one included); answering it opens the next one.
     #[test]
-    fn a_start_that_did_not_carry_the_intents_refuses_one_grant_for_one_mapping() {
-        for counted in [0, 1, 7, u64::MAX] {
-            let answer = mmap_lost_answer_not_carried(counted);
-            assert!(mmap_lost_refuses(counted, answer), "{counted}: refused");
-            assert_eq!(counted.wrapping_sub(answer), 1, "{counted}: one mapping");
-            assert!(!mmap_lost_refuses(counted, counted), "answered: open");
+    fn the_agent_s_own_count_refuses_one_grant_for_what_it_counted() {
+        for (counted, answered) in [(0, 0), (1, 1), (7, 5), (0, u64::MAX), (u64::MAX, 3)] {
+            for n in [1u64, 2, 40] {
+                let lowered = mmap_lost_lowered(answered, n);
+                assert!(mmap_lost_refuses(counted, lowered), "{counted}/{answered}/{n}");
+                assert_eq!(
+                    counted.wrapping_sub(lowered),
+                    counted.wrapping_sub(answered).wrapping_add(n),
+                    "{counted}/{answered}/{n}: the programs' and the agent's"
+                );
+                assert!(!mmap_lost_refuses(counted, counted), "answered: open");
+            }
+            assert_eq!(mmap_lost_lowered(answered, 0), answered, "nothing counted");
         }
+        // the installer's rollback reads these words (deploy/install.sh)
+        assert!(MMAP_LOST_REFUSAL_MARK.ends_with(':'));
+        assert!(!MMAP_LOST_REFUSAL_MARK.contains('"'));
     }
 
     /// The review of #685's adversarial pass (B4): the census counts what

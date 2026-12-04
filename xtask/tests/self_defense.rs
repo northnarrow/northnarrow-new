@@ -1637,15 +1637,19 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
             ".unwrap_or(FMODE_WRITE)",
             "frozen_now(dentry as u64, u64::from(FS_OP_SHARED_MAP), 0, 0)",
             "return -EPERM;",
+            // the fourth re-check of #685 (NEW-B): followed only on a
+            // device the freeze can judge
+            "if intent_device_now(file) {",
             "intent = file;",
             // the re-check of #685 (N2): the call's number kept with it;
             // its second re-check (R1): in the thread's own storage, a
             // record not made refused and signed only where
             // `intent_unrecorded_refuses` says (inside a window); its third
             // (NEW-1): under the cap of live intents (`intent_record`), and
-            // a call that records none ends what its thread kept
-            "if let Some(capped) = intent_record(intent) {",
-            "if intent_unrecorded_refuses(capped) {",
+            // a call that records none ends what its thread kept; its
+            // fourth (P3-1): the kernel's answer kept, its cause named
+            "if let Some(rc) = intent_record(intent) {",
+            "if intent_unrecorded_refuses(rc) {",
             "emit_attempt(FS_OP_SHARED_MAP_UNFOLLOWED, file_key(intent))",
             "return -EPERM;",
             "let _ = intent_end();",
@@ -1666,14 +1670,14 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
             "let task = bpf_get_current_task();",
             "TREE_MMAP_LIVE.insert(&task, &0u8, u64::from(BPF_NOEXIST))",
             "let reserved = intent_reserved(rc);",
-            "if reserved == INTENT_RESERVE_FULL {",
-            "return Some(true);",
+            "if intent_unreserved(reserved) {",
+            "return Some(rc);",
             "match TREE_MMAP_INTENT.current(true) {",
             "*p = [intent, syscall_nr()];",
             "None",
             "if reserved == INTENT_RESERVED_NEW {",
             "let _ = TREE_MMAP_LIVE.remove(&task);",
-            "Some(false)",
+            "Some(0)",
         ],
     )
     .unwrap();
@@ -1723,8 +1727,12 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
     in_order(
         body(&wt, "attach"),
         &[
-            "count_intents_not_carried(pin_root, INTENTS_BEFORE.get().copied())",
-            "missing.push(format!(",
+            // the fourth re-check of #685: the devices written once the
+            // programs are attached, then only the calls still in flight
+            // counted
+            "let devices = start_code_devices(pin_root, &mut missing);",
+            "match count_intents_not_carried(pin_root, INTENTS_BEFORE.get().copied(), devices.as_deref()) {",
+            "Err(e) => missing.push(format!(",
         ],
     )
     .unwrap();
@@ -1751,10 +1759,18 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
             "TREE_MMAP_LOST.get_ptr_mut(MMAP_LOST_COUNT)",
             "*p += 1",
             // the third re-check of #685 (NEW-1): those past the cap
-            // counted apart (the grant's refusal names the cause)
-            "if capped {",
+            // counted apart (the grant's refusal names the cause); its
+            // fourth (P3-1): and those the kernel refused with another
+            // errno, apart again, the errno kept
+            "let cause = lost_cause(rc);",
+            "if cause == LOST_CAUSE_CAP {",
             "TREE_MMAP_LOST.get_ptr_mut(MMAP_LOST_CAP)",
             "*p += 1",
+            "if cause == LOST_CAUSE_ERR {",
+            "TREE_MMAP_LOST.get_ptr_mut(MMAP_LOST_ERR)",
+            "*p += 1",
+            "TREE_MMAP_LOST.get_ptr_mut(MMAP_LOST_ERRNO)",
+            "*p = rc.unsigned_abs()",
             "v = intent_unrecorded(family, outsider_in_window().is_some());",
             "v == INTENT_UNRECORDED_REFUSE",
         ],
@@ -1773,15 +1789,19 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
         "let mut v = intent_unrecorded(family, outsider_in_window().is_some());",
         "if v == INTENT_UNRECORDED_COUNT {",
         "unsafe { *p += 1 };",
-        "if capped {",
+        "let cause = lost_cause(rc);",
+        "if cause == LOST_CAUSE_CAP {",
+        "if cause == LOST_CAUSE_ERR {",
+        "unsafe { *p = rc.unsigned_abs() };",
         "v = intent_unrecorded(family, outsider_in_window().is_some());",
         "v == INTENT_UNRECORDED_REFUSE",
     ] {
         line("intent_unrecorded_refuses", l);
     }
     for l in [
-        "if let Some(capped) = intent_record(intent) {",
-        "if intent_unrecorded_refuses(capped) {",
+        "if intent_device_now(file) {",
+        "if let Some(rc) = intent_record(intent) {",
+        "if intent_unrecorded_refuses(rc) {",
         "} else {",
         "let _ = intent_end();",
     ] {
@@ -1789,12 +1809,46 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
     }
     for l in [
         "let reserved = intent_reserved(rc);",
-        "if reserved == INTENT_RESERVE_FULL {",
-        "return Some(true);",
+        "if intent_unreserved(reserved) {",
+        "return Some(rc);",
         "if reserved == INTENT_RESERVED_NEW {",
     ] {
         line("intent_record", l);
     }
+    // the fourth re-check of #685 (NEW-B): a file's device and its file
+    // system's both asked, an unread device or a set never written
+    // recording (closed)
+    in_order(
+        body(&w, "intent_device_now"),
+        &[
+            "let written = TREE_CODE_DEVS.get(&CODE_DEVS_WRITTEN).is_some();",
+            "if !written {",
+            "return true;",
+            ".and_then(|i| crate::inode_protect::read_inode_devs(i as *const c_void));",
+            "let (dev, raw) = devs.unwrap_or((0, 0));",
+            "intent_device_judged(written, dev, listed)",
+        ],
+    )
+    .unwrap();
+    for l in [
+        "let written = TREE_CODE_DEVS.get(&CODE_DEVS_WRITTEN).is_some();",
+        "let (dev, raw) = devs.unwrap_or((0, 0));",
+        "let listed = (dev != 0 && TREE_CODE_DEVS.get(&dev).is_some())",
+        "|| (raw != 0 && TREE_CODE_DEVS.get(&raw).is_some());",
+        "intent_device_judged(written, dev, listed)",
+    ] {
+        line("intent_device_now", l);
+    }
+    in_order(
+        body(&code("agent-ebpf/src/inode_protect.rs"), "read_inode_devs"),
+        &[
+            "off!(SUPER_BLOCK_S_DEV_OFFSET)",
+            "let raw = bpf_probe_read_kernel::<u32>(dev_slot).ok()?;",
+            "crate::inode_dev::stat_dev(inode as *const u8, sb_ptr as *const u8, raw)",
+            "Some((dev as u64, raw as u64))",
+        ],
+    )
+    .unwrap();
     line("intent_end", "if intent_end_releases(rc) {");
     for l in [
         "let nr = syscall_nr();",
@@ -1864,6 +1918,8 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
             "#[btf_map]\npub static TREE_MMAP_INTENT: TaskStorage<[u64; MMAP_INTENT_WORDS]> = TaskStorage::new();",
             // its NEW-1: the cap of live intents, a map the kernel bounds
             "#[map]\npub static TREE_MMAP_LIVE: HashMap<u64, u8> = HashMap::pinned(MMAP_INTENT_LIVE_MAX, BPF_F_NO_PREALLOC);",
+            // its fourth re-check (NEW-B): the devices a file records on
+            "#[map]\npub static TREE_CODE_DEVS: HashMap<u64, u64> = HashMap::pinned(TREE_CODE_DEVS_MAX, 0);",
             "#[map]\npub static TREE_MMAP_LOST: PerCpuArray<u64> = PerCpuArray::pinned(MMAP_LOST_SLOTS, 0);",
         ],
     )
@@ -1884,8 +1940,12 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
             "return 0;",
             "let intent = *p;",
             "if intent[0] == 0 {",
+            "let _ = intent_end();",
             "return 0;",
             "(*p)[0] = 0;",
+            // the fourth re-check of #685 (NEW-B): the second check ends
+            // the intent, whatever it decides
+            "let _ = intent_end();",
             // the re-check of #685 (N2): only in the call that set it
             "if !intent_follows(intent[1], nr) {",
             "return 0;",
@@ -2269,6 +2329,13 @@ fn the_grant_reads_the_lost_mappings_after_the_census_in_their_slots() {
     in_order(
         body(&t, "arm_tree_locked"),
         &[
+            // the fourth re-check of #685 (NEW-B): the devices written
+            // before the grant is pending, one added counted (and refused
+            // by this grant's own read below)
+            "let devices = match reader.code_devices(&plan) {",
+            "match maps.add_code_devices(&devices) {",
+            "Ok(0) => {}",
+            "maps.count_agent_lost(1, common::window_tree::LOST_BY_DEVICES)",
             "let pending = FsGrantV2 {",
             "maps.write_grant(pending)",
             "let pending_checks = checked.and_then(|n| census_of(maps, &census).map(|c| (n, c)));",
@@ -2285,9 +2352,12 @@ fn the_grant_reads_the_lost_mappings_after_the_census_in_their_slots() {
             "match maps.mmap_lost() {",
             "Ok(v) => v,",
             "return Some(format!(",
-            "if !common::window_tree::mmap_lost_refuses(counted, answered) {",
+            "if !common::window_tree::mmap_lost_refuses(lost.counted, lost.answered) {",
             "return None;",
-            "Some(match maps.answer_mmap_lost(counted) {",
+            // the fourth re-check of #685 (NEW-A, b): the installer's words
+            // first
+            "\"{MMAP_LOST_REFUSAL_MARK} {} shared writable mapping(s)",
+            "Some(match maps.answer_mmap_lost(&lost) {",
         ],
     )
     .unwrap();
@@ -2299,23 +2369,52 @@ fn the_grant_reads_the_lost_mappings_after_the_census_in_their_slots() {
     for l in [
         "let sum = |slot| antitamper_bpf::per_cpu::sum(&m, slot).map_err(|e| e.to_string());",
         "antitamper_bpf::per_cpu::get(&m, slot)",
-        "counted: sum(MMAP_LOST_COUNT)?,",
+        "let counted = sum(MMAP_LOST_COUNT)?;",
         "answered: first(MMAP_LOST_ACK)?,",
-        // the third re-check of #685: the causes counted, read with them
+        // the third re-check of #685: the causes counted, read with them;
+        // its fourth (P3-1): each beside its count at the last answer
         "capped: sum(MMAP_LOST_CAP)?,",
-        "starts: first(MMAP_LOST_START)?,",
-        "antitamper_bpf::per_cpu::set(&m, common::window_tree::MMAP_LOST_ACK, counted, 0)",
+        "capped_answered: first(MMAP_LOST_CAP_ACK)?,",
+        "errs: sum(MMAP_LOST_ERR)?,",
+        "errs_answered: first(MMAP_LOST_ERR_ACK)?,",
+        "agent: first(MMAP_LOST_AGENT)?,",
+        "agent_answered: first(MMAP_LOST_AGENT_ACK)?,",
+        "agent_causes: first(MMAP_LOST_AGENT_CAUSES)?,",
+        "(MMAP_LOST_ACK, read.counted),",
+        "antitamper_bpf::per_cpu::set(&m, slot, v, 0).map_err(|e| e.to_string())?;",
     ] {
         assert!(
             pinned.lines().any(|x| x.trim() == l),
             "PinnedTreeMaps: no line `{l}`"
         );
     }
+    // the fourth re-check of #685 (P3-1): the causes answered first, the
+    // count last (an answer not written refuses the next grant too); the
+    // agent's own count lowers the answer first, then names its causes
+    in_order(
+        pinned,
+        &[
+            "(MMAP_LOST_CAP_ACK, read.capped),",
+            "(MMAP_LOST_AGENT_CAUSES, 0),",
+            "(MMAP_LOST_ACK, read.counted),",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&t, "count_agent_lost"),
+        &[
+            "per_cpu::set(lost, MMAP_LOST_ACK, mmap_lost_lowered(answered, n), 0)",
+            "per_cpu::set(lost, MMAP_LOST_AGENT, agent.wrapping_add(n), 0)",
+            "per_cpu::set(lost, MMAP_LOST_AGENT_CAUSES, bits | causes, 0)",
+        ],
+    )
+    .unwrap();
     let tr = &t[t.find("trait TreeMaps {").expect("the trait")..];
     let tr = &tr[..support::matching_brace(&tr[tr.find('{').unwrap()..]) + tr.find('{').unwrap()];
     for l in [
         "fn mmap_lost(&mut self) -> std::result::Result<MmapLost, String>;",
-        "fn answer_mmap_lost(&mut self, counted: u64) -> std::result::Result<(), String>;",
+        "fn answer_mmap_lost(&mut self, read: &MmapLost) -> std::result::Result<(), String>;",
+        "fn count_agent_lost(&mut self, n: u64, causes: u64) -> std::result::Result<(), String>;",
     ] {
         assert!(
             tr.lines().any(|x| x.trim() == l),

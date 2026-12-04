@@ -86,8 +86,10 @@ use northnarrow_common::window_tree::{
     CENSUS_TID_CODE, CENSUS_TID_SUBTREE, CENSUS_UNREAD, FREEZE_WALK, MMAP_INTENT_NR_UNKNOWN,
 };
 use northnarrow_common::window_tree::{
-    intent_end_releases, intent_may_follow, intent_reserved, intent_unrecorded, INTENT_RESERVED_NEW,
-    INTENT_RESERVE_FULL, INTENT_UNRECORDED_COUNT, INTENT_UNRECORDED_REFUSE, MMAP_LOST_CAP, MMAP_LOST_COUNT,
+    intent_device_judged, intent_end_releases, intent_may_follow, intent_reserved, intent_unrecorded,
+    intent_unreserved, lost_cause, CODE_DEVS_WRITTEN, INTENT_RESERVED_NEW, INTENT_UNRECORDED_COUNT,
+    INTENT_UNRECORDED_REFUSE, LOST_CAUSE_CAP, LOST_CAUSE_ERR, MMAP_LOST_CAP, MMAP_LOST_COUNT, MMAP_LOST_ERR,
+    MMAP_LOST_ERRNO,
 };
 use northnarrow_common::wire::{
     start_ticks, FrozenName, FsGrantV2, InodeKey, TreeMember, DENIAL_WINDOW_EXEC_EVICTED, DENIAL_WINDOW_PID1_LEASE,
@@ -113,7 +115,7 @@ use crate::btf_offsets::{
 };
 use crate::window_maps::{
     emit_window_event, FROZEN_ALIASES, FROZEN_CENSUS, FROZEN_INODES, FROZEN_NAMES, FS_GRANT_V2, TREE_MMAP_INTENT, TREE_CGROUP_FILES, TREE_MEMBERS, TREE_PENDING,
-    TREE_MMAP_LIVE, TREE_MMAP_LOST, WINDOW_LEASES,
+    TREE_CODE_DEVS, TREE_MMAP_LIVE, TREE_MMAP_LOST, WINDOW_LEASES,
 };
 
 const EPERM: c_int = 1;
@@ -1983,18 +1985,20 @@ unsafe fn file_key(file: u64) -> InodeKey {
 
 /// The second re-check of #685 (R1): a shared writable mapping whose intent
 /// the kernel could not record (`TREE_MMAP_INTENT` not made: memory; its
-/// third re-check, NEW-1: or not reserved, `capped`, the cap of live
-/// intents reached) — refused, signed, when the freeze judges the caller
-/// now (an outsider in a window, pending or open: [`outsider_in_window`]);
-/// otherwise counted (`TREE_MMAP_LOST`, and the losses past the cap apart)
-/// and let through, and the next window's grant is refused, named — for
-/// any process but the agent's family, which the freeze never judges.
-/// Counted before the window is read again: a grant made pending in
+/// third re-check, NEW-1: or not reserved — the cap of live intents
+/// reached, or, its fourth re-check (P3-1), the reservation refused with
+/// another errno) — refused, signed, when the freeze judges the caller now
+/// (an outsider in a window, pending or open: [`outsider_in_window`]);
+/// otherwise counted (`TREE_MMAP_LOST`, and apart the losses past the cap
+/// and those refused with another errno, that errno kept) and let through,
+/// and the next window's grant is refused, named — for any process but the
+/// agent's family, which the freeze never judges. `rc`: [`intent_record`]'s
+/// answer. Counted before the window is read again: a grant made pending in
 /// between either reads the count once its census has run (the agent's
 /// read comes after its census, milliseconds later), or this call sees the
 /// grant and is refused.
 #[inline(always)]
-fn intent_unrecorded_refuses(capped: bool) -> bool {
+fn intent_unrecorded_refuses(rc: i64) -> bool {
     let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
     let family = crate::task_kill::is_exempt_pid(tgid);
     let mut v = intent_unrecorded(family, outsider_in_window().is_some());
@@ -2004,10 +2008,21 @@ fn intent_unrecorded_refuses(capped: bool) -> bool {
             // interleaved run loses still moves the count)
             unsafe { *p += 1 };
         }
-        if capped {
+        let cause = lost_cause(rc);
+        if cause == LOST_CAUSE_CAP {
             if let Some(p) = TREE_MMAP_LOST.get_ptr_mut(MMAP_LOST_CAP) {
                 // SAFETY: as above
                 unsafe { *p += 1 };
+            }
+        }
+        if cause == LOST_CAUSE_ERR {
+            if let Some(p) = TREE_MMAP_LOST.get_ptr_mut(MMAP_LOST_ERR) {
+                // SAFETY: as above
+                unsafe { *p += 1 };
+            }
+            if let Some(p) = TREE_MMAP_LOST.get_ptr_mut(MMAP_LOST_ERRNO) {
+                // SAFETY: this CPU's slot: the last errno seen on it
+                unsafe { *p = rc.unsigned_abs() };
             }
         }
         v = intent_unrecorded(family, outsider_in_window().is_some());
@@ -2018,11 +2033,13 @@ fn intent_unrecorded_refuses(capped: bool) -> bool {
 /// The third re-check of #685 (NEW-1): the thread's intent recorded for
 /// `mmap_addr` — under the cap of live intents first (its task reserved in
 /// `TREE_MMAP_LIVE`: made now, or already the thread's), then in its own
-/// value. `None`: recorded; `Some(capped)`: not — past the cap (`true`), or
-/// the value not made (`false`: memory; before 6.2, the kernel's lock of
-/// task storage held on this CPU), a reservation made for it given back.
+/// value. `None`: recorded; `Some(rc)`: not — the reservation refused (the
+/// kernel's errno: `-E2BIG` past the cap, its fourth re-check (P3-1): or
+/// another one), or `Some(0)`: the value not made (memory; before 6.2, the
+/// kernel's lock of task storage held on this CPU), a reservation made for
+/// it given back.
 #[inline(always)]
-unsafe fn intent_record(intent: u64) -> Option<bool> {
+unsafe fn intent_record(intent: u64) -> Option<i64> {
     // SAFETY: the running thread's own value and its own task's entry.
     unsafe {
         let task = bpf_get_current_task();
@@ -2031,8 +2048,8 @@ unsafe fn intent_record(intent: u64) -> Option<bool> {
             Err(e) => e as i64,
         };
         let reserved = intent_reserved(rc);
-        if reserved == INTENT_RESERVE_FULL {
-            return Some(true);
+        if intent_unreserved(reserved) {
+            return Some(rc);
         }
         match TREE_MMAP_INTENT.current(true) {
             Some(p) => {
@@ -2043,9 +2060,35 @@ unsafe fn intent_record(intent: u64) -> Option<bool> {
                 if reserved == INTENT_RESERVED_NEW {
                     let _ = TREE_MMAP_LIVE.remove(&task);
                 }
-                Some(false)
+                Some(0)
             }
         }
+    }
+}
+
+/// The fourth re-check of #685 (NEW-B): whether a shared mapping of `file`
+/// (a scalar), opened for writing, records an intent — only on a device the
+/// freeze can judge (`TREE_CODE_DEVS`, written by the agent:
+/// `window_tree::intent_device_judged`), by the file's device or its super
+/// block's (a btrfs subvolume's file below another subvolume's mark: the
+/// walk crosses them); every file until the agent wrote the devices, and a
+/// file whose device cannot be read (closed).
+#[inline(always)]
+unsafe fn intent_device_now(file: u64) -> bool {
+    // SAFETY: the map's values are only tested for presence; the file, its
+    // dentry and inode are read through the helper only.
+    unsafe {
+        let written = TREE_CODE_DEVS.get(&CODE_DEVS_WRITTEN).is_some();
+        if !written {
+            return true;
+        }
+        let devs = read_ptr((file as *const u8).add(off!(FILE_F_PATH_OFFSET) + off!(PATH_DENTRY_OFFSET)))
+            .and_then(|d| read_ptr(d.add(off!(DENTRY_D_INODE_OFFSET))))
+            .and_then(|i| crate::inode_protect::read_inode_devs(i as *const c_void));
+        let (dev, raw) = devs.unwrap_or((0, 0));
+        let listed = (dev != 0 && TREE_CODE_DEVS.get(&dev).is_some())
+            || (raw != 0 && TREE_CODE_DEVS.get(&raw).is_some());
+        intent_device_judged(written, dev, listed)
     }
 }
 
@@ -2054,10 +2097,13 @@ unsafe fn intent_record(intent: u64) -> Option<bool> {
 /// ([`intent_end_releases`]), its reservation given back; the kernel's
 /// answer to the delete returned (`-ENOENT`: none; before 6.2, `-EBUSY`:
 /// the value and its reservation stay, counted, until the thread's next
-/// mapping call ends or it is freed). Run at the end of every call that can
-/// record one, whatever its outcome ([`tree_mmap_end`], [`tree_vmmap_end`],
-/// [`tree_shmat_end`], [`tree_remap_end`], [`tree_remap_ia32`]), and by a
-/// mapping call that records none: an idle thread holds nothing.
+/// mapping call ends or it is freed). Run at the second check
+/// ([`tree_mmap_addr`]: the fourth re-check, NEW-B — the intent's purpose
+/// ends there), at the end of every call that can record one, whatever its
+/// outcome ([`tree_mmap_end`], [`tree_vmmap_end`], [`tree_shmat_end`],
+/// [`tree_remap_end`], [`tree_remap_ia32`]: a call that fails before its
+/// second check), and by a mapping call that records none: an idle thread
+/// holds nothing.
 #[inline(always)]
 fn intent_end() -> i64 {
     let rc = TREE_MMAP_INTENT.delete();
@@ -2120,7 +2166,12 @@ pub fn tree_mmap_file(ctx: LsmContext) -> i32 {
                         return -EPERM;
                     }
                 }
-                intent = file;
+                // the fourth re-check of #685 (NEW-B): followed only where
+                // the freeze can judge it (a user's FUSE or tmpfs file
+                // never takes one of the live intents' slots)
+                if intent_device_now(file) {
+                    intent = file;
+                }
             }
         }
         // the review of #685's adversarial pass (B1): this thread's latest
@@ -2129,10 +2180,10 @@ pub fn tree_mmap_file(ctx: LsmContext) -> i32 {
         // (R1): in the thread's own storage, no table to fill; its third
         // (NEW-1): under the cap of live intents, until the call's end
         if intent != 0 {
-            if let Some(capped) = intent_record(intent) {
+            if let Some(rc) = intent_record(intent) {
                 // not followed to its end: refused and signed inside a
                 // window only; outside one, counted for the next grant
-                if intent_unrecorded_refuses(capped) {
+                if intent_unrecorded_refuses(rc) {
                     crate::inode_protect::emit_attempt(FS_OP_SHARED_MAP_UNFOLLOWED, file_key(intent));
                     return -EPERM;
                 }
@@ -2169,7 +2220,10 @@ pub fn tree_mmap_file(ctx: LsmContext) -> i32 {
 /// of another call (`brk`, a moving `mremap`, `shmat`), never judged on a
 /// file that may be gone; and with the thread (its own storage). Its third
 /// re-check (NEW-1): the call's end deletes it ([`intent_end`]): a stale
-/// intent is one whose end the kernel could not delete (before 6.2).
+/// intent is one whose end the kernel could not delete (before 6.2). Its
+/// fourth (NEW-B): this check itself ends it, whatever it decides — the
+/// intent's purpose ends here, and a populate or a fault the call waits on
+/// after it holds no slot.
 #[lsm(hook = "mmap_addr")]
 pub fn tree_mmap_addr(_ctx: LsmContext) -> i32 {
     // SAFETY: the file (held by the system call for its length) is read
@@ -2189,9 +2243,15 @@ pub fn tree_mmap_addr(_ctx: LsmContext) -> i32 {
         };
         let intent = *p;
         if intent[0] == 0 {
+            let _ = intent_end();
             return 0;
         }
         (*p)[0] = 0;
+        // the fourth re-check of #685 (NEW-B): the second check is the
+        // intent's end — its value and its slot go now (a populate, a fault
+        // the call then waits on, holds none); the call's end deletes
+        // nothing more (or what a busy delete left, before 6.2)
+        let _ = intent_end();
         if !intent_follows(intent[1], nr) {
             return 0;
         }
@@ -2211,9 +2271,11 @@ pub fn tree_mmap_addr(_ctx: LsmContext) -> i32 {
 // its end here, success or failure: the thread's value and its reservation
 // go ([`intent_end`]). A call the kernel fails between `mmap_file` and
 // `mmap_addr` (a zero length, `shmat` over a mapping without `SHM_REMAP`, a
-// lock wait cut by a fatal signal, `remap_file_pages` whose mapping changed)
-// leaves nothing on an idle thread: the values live only while their calls
-// do, at most `MMAP_INTENT_LIVE_MAX` of them (`TREE_MMAP_LIVE`).
+// lock wait cut by a fatal signal, `remap_file_pages` whose mapping changed
+// or whose range runs past it) leaves nothing on an idle thread: the values
+// live only while their calls are between their two checks (the fourth
+// re-check of #685, NEW-B: `mmap_addr` ends them), at most
+// `MMAP_INTENT_LIVE_MAX` of them (`TREE_MMAP_LIVE`).
 
 /// `unsigned long vm_mmap_pgoff(struct file *, unsigned long addr, unsigned
 /// long len, unsigned long prot, unsigned long flag, unsigned long pgoff)`
