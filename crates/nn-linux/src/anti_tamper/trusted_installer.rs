@@ -1069,6 +1069,11 @@ impl TrustedInstallerOverride {
             Ok(p) => p,
             Err(e) => return Err(withdrawn(maps, format!("the frozen objects: {e}"))),
         };
+        // lot 2.8g's fix round (the review of #688, P3-2): a plan the
+        // kernel's maps cannot hold refuses before a mark is written
+        if let Err(e) = plan_fits(&plan) {
+            return Err(withdrawn(maps, e));
+        }
         for mark in &plan {
             let written = match *mark {
                 FreezeMark::Inode(key, reach) => maps.put_frozen_inode(key, [generation, reach]),
@@ -1113,7 +1118,7 @@ impl TrustedInstallerOverride {
         // 1c'. (the review of #685's adversarial pass, C1) the frozen files
         // with other names, marked by their inode before the grant is
         // pending: a write through one is judged from the pending grant on
-        let census = match aliases_before(maps, reader.census(), generation) {
+        let census = match aliases_before(maps, reader, generation) {
             Ok(c) => c,
             Err(e) => return Err(withdrawn(maps, e)),
         };
@@ -1205,7 +1210,15 @@ impl TrustedInstallerOverride {
         // census of the frozen code: no shared writable mapping of it, by
         // the kernel's own count of each frozen file, and its other names
         // marked by the inode
-        let checked = gate.while_pending();
+        // lot 2.8g's fix round (the review of #688, P2-1, P2-4): each
+        // directory the freeze does not name on the way of a link the check
+        // accepts, held for the window as it holds a frozen object's own
+        // place (its rename refused), before the check reads it again
+        let checked = {
+            let mut held: Vec<InodeKey> = Vec::new();
+            let mut hold = |p: &Path| hold_place(maps, reader, &plan, generation, &mut held, p);
+            gate.while_pending(&mut hold)
+        };
         let pending_checks = checked.and_then(|n| census_of(maps, &census).map(|c| (n, c)));
         match pending_checks {
             Ok((n, c)) => {
@@ -2060,6 +2073,12 @@ pub trait LineReader {
     fn freeze_plan(&self) -> std::result::Result<Vec<FreezeMark>, String> {
         Ok(Vec::new())
     }
+    /// Lot 2.8g's fix round: one frozen place as the plan looks at it
+    /// ([`look_host`] on the host): what a directory held for the pre-grant
+    /// check is marked by. A test's reader: none.
+    fn look(&self, _path: &Path) -> std::result::Result<Option<Look>, String> {
+        Ok(None)
+    }
     /// The fourth re-check of #685 (NEW-B): the devices on which a file
     /// records a mapping intent — `plan`'s ([`plan_devices`]) and, on the
     /// host, their file systems' ([`frozen_sb_devices`]). A test's reader:
@@ -2127,8 +2146,13 @@ pub trait ArmGate {
     /// While the window is pending (decision 4: its freeze of the system
     /// code in force, nobody lifted yet): the check of the code planted
     /// before it. `Ok`: notes for the open record; `Err`: the refusal, the
-    /// window withdrawn.
-    fn while_pending(&mut self) -> std::result::Result<serde_json::Value, String> {
+    /// window withdrawn. Lot 2.8g's fix round: `hold` holds a directory for
+    /// the window (its rename refused to every process outside the tree),
+    /// `Ok` with its key.
+    fn while_pending(
+        &mut self,
+        _hold: &mut dyn FnMut(&Path) -> std::result::Result<InodeKey, String>,
+    ) -> std::result::Result<serde_json::Value, String> {
         Ok(serde_json::Value::Null)
     }
 }
@@ -2233,6 +2257,9 @@ impl LineReader for PeerPinned<'_> {
     }
     fn freeze_plan(&self) -> std::result::Result<Vec<FreezeMark>, String> {
         self.inner.freeze_plan()
+    }
+    fn look(&self, path: &Path) -> std::result::Result<Option<Look>, String> {
+        self.inner.look(path)
     }
     fn code_devices(&self, plan: &[FreezeMark]) -> std::result::Result<Vec<u64>, String> {
         self.inner.code_devices(plan)
@@ -2367,6 +2394,58 @@ pub fn plan_moved(
     }
 }
 
+/// Lot 2.8g's fix round (the review of #688, P2-1, P2-4): the directory at
+/// `path` held for the window `generation` while it is pending — its
+/// inode marked rename-only (`FROZEN_SELF`, with its generation; joined
+/// with the plan's own mark of it), as the freeze holds a frozen object's
+/// own place: what a link the pre-grant check accepted passes through
+/// cannot be swapped before the window closes. `held`: the inodes held so
+/// far ([`DYNAMIC_HOLDS_MAX`] at most). `Ok` its key; `Err` when it does
+/// not exist, cannot be read, is one more than the bound, or is found to
+/// be another object once marked (a swap between the look and the mark).
+fn hold_place(
+    maps: &mut dyn TreeMaps,
+    reader: &dyn LineReader,
+    plan: &[FreezeMark],
+    generation: u64,
+    held: &mut Vec<InodeKey>,
+    path: &Path,
+) -> std::result::Result<InodeKey, String> {
+    let l = reader
+        .look(path)?
+        .ok_or_else(|| format!("{} does not exist", path.display()))?;
+    if held.contains(&l.key) {
+        return Ok(l.key);
+    }
+    if held.len() >= DYNAMIC_HOLDS_MAX {
+        return Err(format!(
+            "{}: more than {DYNAMIC_HOLDS_MAX} directories the freeze does not name on the way of \
+             the links the check accepted",
+            path.display()
+        ));
+    }
+    let planned = plan.iter().find_map(|m| match m {
+        FreezeMark::Inode(k, w) if *k == l.key => Some(*w),
+        _ => None,
+    });
+    let word = match planned {
+        Some(w) => w | common::wire::FROZEN_SELF,
+        None => common::window_tree::mark_word(common::wire::FROZEN_SELF, l.igen),
+    };
+    maps.put_frozen_inode(l.key, [generation, word])
+        .map_err(|e| format!("{} not held: {e}", path.display()))?;
+    held.push(l.key);
+    // found again once held (no rename of it from now on): another object
+    // put there between the look and the mark is not the one held
+    match reader.look(path)? {
+        Some(again) if again.key == l.key => Ok(l.key),
+        _ => Err(format!(
+            "{} changed while it was being held for the window",
+            path.display()
+        )),
+    }
+}
+
 /// The re-check of #685 (N1): the paths whose mounts hold the frozen code
 /// (`mount_guard::frozen_mount_keys`) — every frozen subtree and every
 /// object frozen by its own mark (the ancestors): a mount any of their
@@ -2382,13 +2461,53 @@ pub fn frozen_mount_points() -> Vec<&'static str> {
         .collect()
 }
 
+/// Lot 2.8g's fix round (a mark dies with its inode): a frozen path as the
+/// freeze plan finds it ([`freeze_plan`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Look {
+    /// The object's key, its last link followed (where the kernel's walk
+    /// meets it).
+    pub key: InodeKey,
+    /// Its inode's generation, where its file system gives the kernel's
+    /// own ([`GENERATION_FS`]); `None`: its marks are by number.
+    pub igen: Option<u32>,
+    /// The object's place, every link resolved.
+    pub place: PathBuf,
+    /// The id of the mount it is on (`statx`'s; 0 when unread).
+    pub mnt: u64,
+    /// The path's own last name is a symbolic link.
+    pub link: bool,
+}
+
+/// Lot 2.8g's fix round: the file systems whose `FS_IOC_GETVERSION`
+/// answers the inode's own `i_generation` — the field the kernel's judges
+/// read (ext2/3/4, XFS, Btrfs, F2FS). On another one (tmpfs, overlayfs,
+/// FUSE …) the generation is not asked and a mark is by number.
+pub const GENERATION_FS: [u64; 4] = [0xEF53, 0x5846_5342, 0x9123_683E, 0xF2F5_2010];
+
+/// Lot 2.8g's fix round: the most directories a window holds for the links
+/// its pre-grant check accepted ([`ArmGate::while_pending`]'s `hold`: the
+/// directories the freeze does not name on their way); past it the window
+/// is refused, named. Reserved in `FROZEN_INODES` beside the plan's worst
+/// case.
+pub const DYNAMIC_HOLDS_MAX: usize = 16;
+
 /// Lot 2.3b (D5): the window's frozen objects
-/// (`nn_core::anti_tamper::trusted_installer::FROZEN`) as `stat` (an
-/// object's key, `None` when it does not exist) finds them: each existing
-/// object by its inode — one mark per inode, the reaches joined (`/bin` is
-/// `/usr/bin` on a merged-`/usr` host) — and each name of
-/// `frozen_names()` in its existing parent.
-pub fn freeze_plan(stat: &dyn Fn(&Path) -> Option<InodeKey>) -> Vec<FreezeMark> {
+/// (`nn_core::anti_tamper::trusted_installer::FROZEN`) as `look` finds
+/// them (`Ok(None)`: it does not exist; `Err`: it cannot be read — the
+/// window is refused, named): each existing object by its inode — one mark
+/// per inode, the reaches joined (`/bin` is `/usr/bin` on a merged-`/usr`
+/// host) — and each name of `frozen_names()` in its existing parent. Lot
+/// 2.8g's fix round: each mark carries its inode's generation (the
+/// object's for an inode mark, the directory's for a name: a number the
+/// file system frees in the window and hands to a new object is another
+/// object), and a frozen path that is itself a link to an object already
+/// inside another frozen subtree (Debian's `/etc/os-release`, to
+/// `/usr/lib`'s) marks no inode — its name holds the link, the subtree what
+/// it names.
+pub fn freeze_plan(
+    look: &dyn Fn(&Path) -> std::result::Result<Option<Look>, String>,
+) -> std::result::Result<Vec<FreezeMark>, String> {
     use nn_core::anti_tamper::trusted_installer::{FROZEN, Freeze, frozen_names};
     let reach = |h: Freeze| match h {
         Freeze::Subtree => common::wire::FROZEN_SUBTREE,
@@ -2396,20 +2515,39 @@ pub fn freeze_plan(stat: &dyn Fn(&Path) -> Option<InodeKey>) -> Vec<FreezeMark> 
         Freeze::Code => common::wire::FROZEN_CODE,
         Freeze::Held => common::wire::FROZEN_HOLD,
     };
-    let mut inodes: Vec<(InodeKey, u64)> = Vec::new();
+    let mut found: Vec<(Freeze, Look)> = Vec::new();
     for (path, how) in FROZEN {
-        if let Some(key) = stat(Path::new(path)) {
-            match inodes.iter_mut().find(|(k, _)| *k == key) {
-                Some((_, f)) => *f |= reach(*how),
-                None => inodes.push((key, reach(*how))),
-            }
+        if let Some(l) = look(Path::new(path))? {
+            found.push((*how, l));
+        }
+    }
+    // (the review of #688, P2-2) strictly inside another frozen subtree, on
+    // the same mount: the kernel's walk from the object meets that mark
+    let inside = |l: &Look| {
+        found.iter().any(|(h, o)| {
+            *h == Freeze::Subtree
+                && !o.link
+                && o.mnt != 0
+                && o.mnt == l.mnt
+                && l.place != o.place
+                && l.place.starts_with(&o.place)
+        })
+    };
+    let mut inodes: Vec<(InodeKey, u64, Option<u32>)> = Vec::new();
+    for (how, l) in &found {
+        if l.link && inside(l) {
+            continue;
+        }
+        match inodes.iter_mut().find(|(k, _, _)| *k == l.key) {
+            Some((_, f, _)) => *f |= reach(*how),
+            None => inodes.push((l.key, reach(*how), l.igen)),
         }
     }
     // Lot 2.8e (D5's alias model): each device holding a subtree's or a
     // prefix's mark, once (`{dev, ino: 0}`): what the inode's own rule reads
     // for an object no walk can place, or placed by another of its names
     let mut devices: Vec<u64> = Vec::new();
-    for (k, f) in &inodes {
+    for (k, f, _) in &inodes {
         let content = f & (common::wire::FROZEN_SUBTREE | common::wire::FROZEN_CODE) != 0;
         if content && !devices.contains(&k.dev) {
             devices.push(k.dev);
@@ -2417,7 +2555,7 @@ pub fn freeze_plan(stat: &dyn Fn(&Path) -> Option<InodeKey>) -> Vec<FreezeMark> 
     }
     let mut out: Vec<FreezeMark> = inodes
         .into_iter()
-        .map(|(k, f)| FreezeMark::Inode(k, f))
+        .map(|(k, f, g)| FreezeMark::Inode(k, common::window_tree::mark_word(f, g)))
         .collect();
     out.extend(devices.into_iter().map(|d| {
         FreezeMark::Inode(
@@ -2426,17 +2564,109 @@ pub fn freeze_plan(stat: &dyn Fn(&Path) -> Option<InodeKey>) -> Vec<FreezeMark> 
         )
     }));
     for (parent, name, how) in frozen_names() {
-        if let Some(dir) = stat(Path::new(parent)) {
+        if let Some(dir) = look(Path::new(parent))? {
             out.push(FreezeMark::Name(
                 common::wire::FrozenName {
-                    dir,
+                    dir: dir.key,
                     name: common::window_tree::name_words4(name.as_bytes()),
                 },
-                reach(how),
+                common::window_tree::mark_word(reach(how), dir.igen),
             ));
         }
     }
-    out
+    Ok(out)
+}
+
+/// Lot 2.8g's fix round (the review of #688, P3-2): whether `plan` fits the
+/// kernel's maps — its names in `FROZEN_NAMES`, its inodes in
+/// `FROZEN_INODES` with [`DYNAMIC_HOLDS_MAX`] left for the holds of the
+/// pre-grant check: a mark that could not be written would refuse the
+/// window half-armed; the plan that does not fit refuses it before
+/// anything is written, named.
+pub fn plan_fits(plan: &[FreezeMark]) -> std::result::Result<(), String> {
+    let names = plan.iter().filter(|m| matches!(m, FreezeMark::Name(..))).count();
+    let inodes = plan.len() - names;
+    if names > common::wire::FROZEN_NAMES_MAX as usize {
+        return Err(format!(
+            "the frozen objects: {names} names, more than the {} the kernel holds",
+            common::wire::FROZEN_NAMES_MAX
+        ));
+    }
+    if inodes + DYNAMIC_HOLDS_MAX > common::wire::FROZEN_INODES_MAX as usize {
+        return Err(format!(
+            "the frozen objects: {inodes} inodes and {DYNAMIC_HOLDS_MAX} held directories, more \
+             than the {} the kernel holds",
+            common::wire::FROZEN_INODES_MAX
+        ));
+    }
+    Ok(())
+}
+
+/// Lot 2.8g's fix round: [`Look`] of `path` on this host — its own last
+/// name read without following it, its object opened `O_PATH` (no side
+/// effect: never a device opened), its key, mount and type from that
+/// descriptor, its generation through it ([`generation_of`]). A name that
+/// does not exist (`ENOENT`, `ENOTDIR`, a link that leads nowhere) is
+/// `Ok(None)`; any other error is `Err` (the review of #688, P3-3: an
+/// unreadable frozen place refuses the window, never "absent").
+pub fn look_host(path: &Path) -> std::result::Result<Option<Look>, String> {
+    let absent = |e: &std::io::Error| matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR));
+    let named = |e: std::io::Error| format!("{}: {e}", path.display());
+    let link = match antitamper_bpf::kernel_roots::symlink_metadata(path) {
+        Ok(m) => m.file_type().is_symlink(),
+        Err(e) if absent(&e) => return Ok(None),
+        Err(e) => return Err(named(e)),
+    };
+    let f = match antitamper_bpf::kernel_roots::open(path, libc::O_PATH | libc::O_CLOEXEC) {
+        Ok(f) => f,
+        Err(e) if absent(&e) => return Ok(None),
+        Err(e) => return Err(named(e)),
+    };
+    let c = antitamper_bpf::kernel_roots::cached(&f).map_err(named)?;
+    let kind = c.mode & libc::S_IFMT;
+    let igen = if kind == libc::S_IFREG || kind == libc::S_IFDIR {
+        generation_of(&f)
+    } else {
+        None
+    };
+    let place = if link {
+        std::fs::canonicalize(path).map_err(named)?
+    } else {
+        // its parent's links resolved (`/lib/modules` on a merged `/usr`)
+        match (path.parent(), path.file_name()) {
+            (Some(d), Some(n)) => std::fs::canonicalize(d).map_err(named)?.join(n),
+            _ => path.to_path_buf(),
+        }
+    };
+    Ok(Some(Look {
+        key: InodeKey {
+            dev: c.dev,
+            ino: c.ino,
+        },
+        igen,
+        place,
+        mnt: c.mnt_id,
+        link,
+    }))
+}
+
+/// Lot 2.8g's fix round: the generation of the object `f` (an `O_PATH`
+/// descriptor of a regular file or a directory) is open on, where its file
+/// system gives the kernel's own ([`GENERATION_FS`], `fstatfs`): read
+/// through a descriptor opened again from `f` (the same inode, no path
+/// looked up again; never blocking). `None` otherwise, or unread: its
+/// marks are then by number (as before the fix round).
+fn generation_of(f: &std::fs::File) -> Option<u32> {
+    let magic = antitamper_bpf::kernel_roots::magic_of(f).ok()?;
+    if !GENERATION_FS.contains(&magic) {
+        return None;
+    }
+    let r = antitamper_bpf::kernel_roots::reopen_fd(
+        f,
+        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC,
+    )
+    .ok()?;
+    super::successor::inode_generation(&r).ok()
 }
 
 /// A path's key as the kernel builds it (`stat`, following links).
@@ -2595,7 +2825,11 @@ impl LineReader for ProcFs<'_> {
     }
 
     fn freeze_plan(&self) -> std::result::Result<Vec<FreezeMark>, String> {
-        Ok(freeze_plan(&stat_key))
+        freeze_plan(&look_host)
+    }
+
+    fn look(&self, path: &Path) -> std::result::Result<Option<Look>, String> {
+        look_host(path)
     }
 
     fn code_devices(&self, plan: &[FreezeMark]) -> std::result::Result<Vec<u64>, String> {
@@ -3086,11 +3320,11 @@ fn census_aliases(walked: &[super::census::Walked; 2]) -> Vec<(InodeKey, PathBuf
 /// walks).
 fn aliases_before(
     maps: &mut dyn TreeMaps,
-    host: Option<Arc<dyn super::census::CensusHost>>,
+    reader: &dyn LineReader,
     generation: u64,
 ) -> std::result::Result<Census, String> {
     use super::census::CENSUS_DEADLINE;
-    let Some(host) = host else {
+    let Some(host) = reader.census() else {
         return Err("the census of the frozen code cannot be taken on this host".to_string());
     };
     let t0 = Instant::now();
@@ -3117,8 +3351,14 @@ fn aliases_before(
             common::wire::FROZEN_ALIASES_MAX
         ));
     }
-    for (k, _) in &aliases {
-        maps.put_frozen_alias(*k, generation)
+    for (k, path) in &aliases {
+        // lot 2.8g's fix round: with the file's generation, read again by
+        // its frozen path (another object there now: by number)
+        let igen = match reader.look(path) {
+            Ok(Some(l)) if l.key == *k => l.igen,
+            _ => None,
+        };
+        maps.put_frozen_alias(*k, [generation, common::window_tree::mark_word(0, igen)])
             .map_err(|e| format!("a frozen file's other names not marked: {e}"))?;
     }
     Ok(Census {
@@ -3474,7 +3714,7 @@ pub fn frozen_sb_devices() -> std::result::Result<Vec<u64>, String> {
 /// records a mapping intent now — the marks' ([`plan_devices`] of
 /// [`freeze_plan`]) and their file systems' ([`frozen_sb_devices`]).
 pub fn code_devices_now() -> std::result::Result<Vec<u64>, String> {
-    let mut devs = plan_devices(&freeze_plan(&stat_key));
+    let mut devs = plan_devices(&freeze_plan(&look_host)?);
     for d in frozen_sb_devices()? {
         if !devs.contains(&d) {
             devs.push(d);
@@ -3583,11 +3823,13 @@ trait TreeMaps {
     fn clear_frozen(&mut self) -> std::result::Result<(), String> {
         Ok(())
     }
-    /// The review of #685 (F3): `FROZEN_ALIASES[key] = generation`.
+    /// The review of #685 (F3): `FROZEN_ALIASES[key] = value` (lot 2.8g's
+    /// fix round: `[generation, FROZEN_IGEN | i_generation << 32]`, the
+    /// file's own generation when its file system gives one).
     fn put_frozen_alias(
         &mut self,
         _key: InodeKey,
-        _generation: u64,
+        _value: [u64; 2],
     ) -> std::result::Result<(), String> {
         Ok(())
     }
@@ -3653,11 +3895,14 @@ impl PinnedTreeMaps<'_> {
         AyaArray::try_from(AyaMap::Array(self.open(name)?)).map_err(|e| e.to_string())
     }
 
-    /// The review of #685 (F3): `FROZEN_ALIASES`.
+    /// The review of #685 (F3): `FROZEN_ALIASES` (lot 2.8g's fix round: a
+    /// `[u64; 2]` value).
     fn aliases(
         &self,
-    ) -> std::result::Result<aya::maps::HashMap<MapData, super::filesystem::AyaInodeKey, u64>, String>
-    {
+    ) -> std::result::Result<
+        aya::maps::HashMap<MapData, super::filesystem::AyaInodeKey, [u64; 2]>,
+        String,
+    > {
         let name = common::wire::FROZEN_ALIASES_MAP_NAME;
         aya::maps::HashMap::try_from(AyaMap::HashMap(self.open(name)?)).map_err(|e| e.to_string())
     }
@@ -3813,10 +4058,10 @@ impl TreeMaps for PinnedTreeMaps<'_> {
     fn put_frozen_alias(
         &mut self,
         key: InodeKey,
-        generation: u64,
+        value: [u64; 2],
     ) -> std::result::Result<(), String> {
         self.aliases()?
-            .insert(&super::filesystem::AyaInodeKey(key), &generation, 0)
+            .insert(&super::filesystem::AyaInodeKey(key), &value, 0)
             .map_err(|e| e.to_string())
     }
 
@@ -4607,9 +4852,14 @@ mod tests {
         fn put_frozen_alias(
             &mut self,
             key: InodeKey,
-            generation: u64,
+            value: [u64; 2],
         ) -> std::result::Result<(), String> {
-            self.ops.push(format!("alias {} gen {generation}", key.ino));
+            let word = if value[1] == 0 {
+                String::new()
+            } else {
+                format!(" word {:#x}", value[1])
+            };
+            self.ops.push(format!("alias {} gen {}{word}", key.ino, value[0]));
             Ok(())
         }
         fn put_frozen_mount(
@@ -4790,10 +5040,10 @@ mod tests {
                 first,
                 then,
             });
-            Some(h)
+            CensusReader(Some(h), BTreeMap::new())
         };
         let mut maps = FakeMaps::default();
-        let census = aliases_before(&mut maps, host(vec![a.clone()], vec![a.clone()]), 7).unwrap();
+        let census = aliases_before(&mut maps, &host(vec![a.clone()], vec![a.clone()]), 7).unwrap();
         assert_eq!(maps.ops, ["alias 10 gen 7"]);
         let notes = census_of(&mut maps, &census).unwrap();
         assert_eq!(notes["census"]["aliases"], 1);
@@ -4801,7 +5051,7 @@ mod tests {
         let mut maps = FakeMaps::default();
         let census = aliases_before(
             &mut maps,
-            host(vec![a.clone()], vec![a.clone(), b.clone()]),
+            &host(vec![a.clone()], vec![a.clone(), b.clone()]),
             7,
         )
         .unwrap();
@@ -4811,10 +5061,54 @@ mod tests {
             "{e}"
         );
         assert!(!e.contains("alias-of-ls"), "{e}");
-        let e = aliases_before(&mut FakeMaps::default(), None, 7)
+        let e = aliases_before(&mut FakeMaps::default(), &CensusReader(None, BTreeMap::new()), 7)
             .err()
             .unwrap();
         assert!(e.contains("cannot be taken"), "{e}");
+        // lot 2.8g's fix round: each mark with the file's own generation,
+        // read again by its frozen path; another object there now (its key
+        // another): by number
+        let gen_look = |ino: u64| Look {
+            key: InodeKey { dev: 8 << 20 | 1, ino },
+            igen: Some(0x55),
+            place: PathBuf::new(),
+            mnt: 1,
+            link: false,
+        };
+        let mut r = host(vec![a.clone(), b.clone()], vec![a.clone(), b.clone()]);
+        r.1.insert("/root/alias-of-ls".into(), gen_look(10));
+        r.1.insert("/var/tmp/alias-of-sudo".into(), gen_look(12));
+        let mut maps = FakeMaps::default();
+        aliases_before(&mut maps, &r, 7).unwrap();
+        assert_eq!(
+            maps.ops,
+            [
+                format!("alias 10 gen 7 word {:#x}", common::window_tree::mark_word(0, Some(0x55))),
+                "alias 11 gen 7".to_string()
+            ]
+        );
+    }
+
+    /// A reader of a census host and the looks of some paths (lot 2.8g's
+    /// fix round).
+    struct CensusReader(
+        Option<Arc<dyn crate::anti_tamper::census::CensusHost>>,
+        BTreeMap<String, Look>,
+    );
+
+    impl LineReader for CensusReader {
+        fn hop(&self, pid: u32) -> std::result::Result<ProcHop, String> {
+            Err(format!("{pid}: no process"))
+        }
+        fn guards(&self, pid: u32) -> std::result::Result<(u32, u32), String> {
+            Err(format!("{pid}: no process"))
+        }
+        fn census(&self) -> Option<Arc<dyn crate::anti_tamper::census::CensusHost>> {
+            self.0.clone()
+        }
+        fn look(&self, path: &Path) -> std::result::Result<Option<Look>, String> {
+            Ok(self.1.get(&path.display().to_string()).cloned())
+        }
     }
 
     /// A `/proc`: per pid its parent, start, kind, tracer and seccomp mode.
@@ -5567,6 +5861,10 @@ mod tests {
         before: std::result::Result<serde_json::Value, String>,
         pending: std::result::Result<serde_json::Value, String>,
         asked: Vec<&'static str>,
+        /// Lot 2.8g's fix round: the places the gate asks to hold, and what
+        /// each hold answered.
+        holds: Vec<PathBuf>,
+        held: Vec<std::result::Result<InodeKey, String>>,
     }
 
     impl ArmGate for TestGate {
@@ -5578,8 +5876,14 @@ mod tests {
             self.asked.push("before");
             self.before.clone()
         }
-        fn while_pending(&mut self) -> std::result::Result<serde_json::Value, String> {
+        fn while_pending(
+            &mut self,
+            hold: &mut dyn FnMut(&Path) -> std::result::Result<InodeKey, String>,
+        ) -> std::result::Result<serde_json::Value, String> {
             self.asked.push("pending");
+            for p in &self.holds {
+                self.held.push(hold(p));
+            }
             self.pending.clone()
         }
     }
@@ -5636,6 +5940,8 @@ mod tests {
             before: Ok(serde_json::Value::Null),
             pending: Ok(serde_json::Value::Null),
             asked: Vec::new(),
+            holds: Vec::new(),
+            held: Vec::new(),
         };
         let reader = Mounted {
             inner: host(),
@@ -5735,6 +6041,8 @@ mod tests {
             before: Ok(serde_json::Value::Null),
             pending: Ok(serde_json::Value::Null),
             asked: Vec::new(),
+            holds: Vec::new(),
+            held: Vec::new(),
         };
         let e = gated(&ov, &mut maps, &mut gate).unwrap_err();
         assert!(e.contains("mount guard is not armed"), "{e}");
@@ -5763,6 +6071,8 @@ mod tests {
             before: Err("a package transaction is running".to_string()),
             pending: Ok(serde_json::Value::Null),
             asked: Vec::new(),
+            holds: Vec::new(),
+            held: Vec::new(),
         };
         let e = gated(&ov, &mut maps, &mut gate).unwrap_err();
         assert!(e.contains("package transaction"), "{e}");
@@ -5773,6 +6083,8 @@ mod tests {
             before: Ok(serde_json::json!({ "package_locks": "held" })),
             pending: Err("foreign code before the window".to_string()),
             asked: Vec::new(),
+            holds: Vec::new(),
+            held: Vec::new(),
         };
         let e = gated(&ov, &mut maps, &mut gate).unwrap_err();
         assert!(e.contains("foreign code"), "{e}");
@@ -5798,6 +6110,8 @@ mod tests {
             before: Ok(serde_json::json!({ "package_locks": "held" })),
             pending: Ok(serde_json::json!({ "pregrant": { "checked": 3 } })),
             asked: Vec::new(),
+            holds: Vec::new(),
+            held: Vec::new(),
         };
         assert_eq!(gated(&ov, &mut maps, &mut gate), Ok(2));
         assert!(!maps.grant.pending() && maps.grant.generation == 2);
@@ -6275,6 +6589,11 @@ mod tests {
         /// second look on (`None`: as at the first).
         freeze_later: Option<Vec<FreezeMark>>,
         plan_reads: Cell<usize>,
+        /// Lot 2.8g's fix round: the places a hold looks at; `swapped`: a
+        /// place found as another object from its second look on.
+        looks: BTreeMap<String, Look>,
+        swapped: Option<String>,
+        look_reads: RefCell<BTreeMap<String, usize>>,
         pid1_env: RefCell<std::result::Result<Vec<String>, String>>,
         /// The fix round of #654: how many times PID 1's environment was read.
         pid1_reads: RefCell<usize>,
@@ -6295,6 +6614,9 @@ mod tests {
                 freeze: Vec::new(),
                 freeze_later: None,
                 plan_reads: Cell::new(0),
+                looks: BTreeMap::new(),
+                swapped: None,
+                look_reads: RefCell::new(BTreeMap::new()),
                 pid1_env: RefCell::new(Ok(Vec::new())),
                 pid1_reads: RefCell::new(0),
                 pins: Cell::new(0),
@@ -6356,6 +6678,24 @@ mod tests {
         fn pid1_env(&self) -> std::result::Result<Vec<String>, String> {
             *self.pid1_reads.borrow_mut() += 1;
             self.pid1_env.borrow().clone()
+        }
+        fn look(&self, path: &Path) -> std::result::Result<Option<Look>, String> {
+            let p = path.display().to_string();
+            let n = {
+                let mut reads = self.look_reads.borrow_mut();
+                let n = reads.entry(p.clone()).or_insert(0);
+                *n += 1;
+                *n
+            };
+            if p == "/unreadable" {
+                return Err("/unreadable: EIO".to_string());
+            }
+            Ok(self.looks.get(&p).cloned().map(|mut l| {
+                if n > 1 && self.swapped.as_deref() == Some(p.as_str()) {
+                    l.key.ino += 1000;
+                }
+                l
+            }))
         }
     }
 
@@ -6610,6 +6950,22 @@ mod tests {
         assert_eq!(p.pins.get(), 4);
     }
 
+    /// Lot 2.8g's fix round: a host's look made of `stat` (an object's key,
+    /// or none): no generation, no link, one mount.
+    fn by_keys(
+        stat: impl Fn(&Path) -> Option<InodeKey>,
+    ) -> impl Fn(&Path) -> std::result::Result<Option<Look>, String> {
+        move |p: &Path| {
+            Ok(stat(p).map(|key| Look {
+                key,
+                igen: None,
+                place: p.to_path_buf(),
+                mnt: 1,
+                link: false,
+            }))
+        }
+    }
+
     /// Lot 2.3b (D5): the plan freezes each existing object by its inode,
     /// one mark per inode with the reaches joined, and each name in its
     /// existing parent.
@@ -6638,7 +6994,7 @@ mod tests {
                 _ => None,
             }
         };
-        let plan = freeze_plan(&stat);
+        let plan = freeze_plan(&by_keys(stat)).unwrap();
         let inodes: Vec<(InodeKey, u64)> = plan
             .iter()
             .filter_map(|m| match m {
@@ -6711,7 +7067,7 @@ mod tests {
                 _ => None,
             }
         };
-        let plan = freeze_plan(&stat);
+        let plan = freeze_plan(&by_keys(stat)).unwrap();
         for ino in [51, 52, 53, 54, 55, 56] {
             assert!(
                 plan.contains(&FreezeMark::Inode(key(ino), FROZEN_SUBTREE)),
@@ -6757,7 +7113,7 @@ mod tests {
                 ino: h.finish() | 1,
             })
         };
-        let plan = freeze_plan(&stat);
+        let plan = freeze_plan(&by_keys(stat)).unwrap();
         let inodes = plan
             .iter()
             .filter(|m| matches!(m, FreezeMark::Inode(..)))
@@ -6766,9 +7122,11 @@ mod tests {
             .iter()
             .filter(|m| matches!(m, FreezeMark::Name(..)))
             .count();
+        // lot 2.8g's fix round: with the directories the pre-grant check
+        // holds for the window beside them
         assert!(
-            inodes <= common::wire::FROZEN_INODES_MAX as usize,
-            "{inodes} inode marks, the map holds {}",
+            inodes + DYNAMIC_HOLDS_MAX <= common::wire::FROZEN_INODES_MAX as usize,
+            "{inodes} inode marks and {DYNAMIC_HOLDS_MAX} held directories, the map holds {}",
             common::wire::FROZEN_INODES_MAX
         );
         assert!(
@@ -6776,6 +7134,252 @@ mod tests {
             "{names} name marks, the map holds {}",
             common::wire::FROZEN_NAMES_MAX
         );
+        // the arming's own check agrees: the worst case is armed
+        assert_eq!(plan_fits(&plan), Ok(()));
+    }
+
+    /// A look of a directory `ino` on device 8, its generation `igen`.
+    fn dir_look(path: &str, ino: u64, igen: Option<u32>) -> Look {
+        Look {
+            key: InodeKey { dev: 8, ino },
+            igen,
+            place: PathBuf::from(path),
+            mnt: 1,
+            link: false,
+        }
+    }
+
+    /// Lot 2.8g's fix round (a mark dies with its inode): each mark of the
+    /// plan carries its inode's generation where the file system gives one
+    /// — an inode mark its object's, a name its directory's; without one
+    /// the mark is by number, as before.
+    #[test]
+    fn the_plan_s_marks_carry_their_inodes_generations() {
+        use common::wire::{FROZEN_IGEN, FROZEN_SELF, FROZEN_SUBTREE};
+        use common::window_tree::mark_word;
+        let look = |p: &Path| -> std::result::Result<Option<Look>, String> {
+            Ok(match p.to_str().unwrap_or_default() {
+                "/" => Some(dir_look("/", 1, Some(11))),
+                "/etc" => Some(dir_look("/etc", 3, Some(33))),
+                "/etc/ld.so.cache" => Some(dir_look("/etc/ld.so.cache", 30, Some(300))),
+                // a file system that gives none (tmpfs)
+                "/run" => Some(dir_look("/run", 9, None)),
+                _ => None,
+            })
+        };
+        let plan = freeze_plan(&look).unwrap();
+        assert!(plan.contains(&FreezeMark::Inode(
+            InodeKey { dev: 8, ino: 30 },
+            mark_word(FROZEN_SUBTREE, Some(300))
+        )));
+        assert_eq!(mark_word(FROZEN_SUBTREE, Some(300)), FROZEN_SUBTREE | FROZEN_IGEN | (300 << 32));
+        assert!(plan.contains(&FreezeMark::Inode(InodeKey { dev: 8, ino: 9 }, FROZEN_SELF)));
+        let name = |dir, n: &str| common::wire::FrozenName {
+            dir,
+            name: common::window_tree::name_words4(n.as_bytes()),
+        };
+        assert!(plan.contains(&FreezeMark::Name(
+            name(InodeKey { dev: 8, ino: 3 }, "ld.so.preload"),
+            mark_word(FROZEN_SUBTREE, Some(33))
+        )));
+        assert!(plan.contains(&FreezeMark::Name(
+            name(InodeKey { dev: 8, ino: 1 }, "etc"),
+            mark_word(FROZEN_SELF, Some(11))
+        )));
+        // the same object with another generation (a number freed and
+        // handed out again between the two looks) is another plan
+        let again = |p: &Path| -> std::result::Result<Option<Look>, String> {
+            look(p).map(|l| {
+                l.map(|mut l| {
+                    if l.key.ino == 30 {
+                        l.igen = Some(301);
+                    }
+                    l
+                })
+            })
+        };
+        assert!(plan_moved(&plan, freeze_plan(&again)).is_some());
+    }
+
+    /// Lot 2.8g's fix round (the review of #688, P3-3): a frozen place that
+    /// cannot be read refuses the window, named — never "absent".
+    #[test]
+    fn an_unreadable_frozen_place_refuses_the_plan() {
+        let look = |p: &Path| -> std::result::Result<Option<Look>, String> {
+            match p.to_str().unwrap_or_default() {
+                "/etc/ld.so.conf.d" => Err("/etc/ld.so.conf.d: EIO".to_string()),
+                _ => Ok(None),
+            }
+        };
+        assert_eq!(
+            freeze_plan(&look),
+            Err("/etc/ld.so.conf.d: EIO".to_string())
+        );
+    }
+
+    /// Lot 2.8g's fix round (the review of #688, P2-2): a frozen path that is
+    /// itself a link to an object inside another frozen subtree, on its
+    /// mount (Debian's `/etc/os-release` to `/usr/lib/os-release`), marks
+    /// no inode — its name holds the link, the subtree the object; to an
+    /// object elsewhere (another mount, outside every subtree), or not a
+    /// link, it is marked as before.
+    #[test]
+    fn a_link_into_a_frozen_subtree_marks_no_inode_of_its_own() {
+        let look_with = |os_release: Look| {
+            move |p: &Path| -> std::result::Result<Option<Look>, String> {
+                Ok(match p.to_str().unwrap_or_default() {
+                    "/etc" => Some(dir_look("/etc", 3, Some(3))),
+                    "/usr/lib" => Some(dir_look("/usr/lib", 20, Some(2))),
+                    "/etc/os-release" => Some(os_release.clone()),
+                    _ => None,
+                })
+            }
+        };
+        let target = Look {
+            key: InodeKey { dev: 8, ino: 77 },
+            igen: Some(7),
+            place: PathBuf::from("/usr/lib/os-release"),
+            mnt: 1,
+            link: true,
+        };
+        let marked = |plan: &[FreezeMark]| {
+            plan.iter()
+                .any(|m| matches!(m, FreezeMark::Inode(k, _) if k.ino == 77))
+        };
+        let plan = freeze_plan(&look_with(target.clone())).unwrap();
+        assert!(!marked(&plan), "{plan:?}");
+        // its name in /etc is still frozen
+        let name = common::wire::FrozenName {
+            dir: InodeKey { dev: 8, ino: 3 },
+            name: common::window_tree::name_words4(b"os-release"),
+        };
+        assert!(plan.iter().any(|m| matches!(m, FreezeMark::Name(n, _) if *n == name)));
+        for other in [
+            Look { mnt: 2, ..target.clone() },
+            Look { place: PathBuf::from("/srv/os-release"), ..target.clone() },
+            Look { link: false, ..target.clone() },
+        ] {
+            assert!(marked(&freeze_plan(&look_with(other.clone())).unwrap()), "{other:?}");
+        }
+    }
+
+    /// Lot 2.8g's fix round (the review of #688, P3-2): a plan the kernel's
+    /// maps cannot hold — more names than `FROZEN_NAMES`, more inodes than
+    /// `FROZEN_INODES` with the held directories' reserve — is refused
+    /// before a mark is written, named.
+    #[test]
+    fn a_plan_past_the_kernel_s_maps_is_refused_before_any_mark() {
+        let name = |i: u64| {
+            FreezeMark::Name(
+                common::wire::FrozenName {
+                    dir: InodeKey { dev: 8, ino: i },
+                    name: common::window_tree::name_words4(b"x"),
+                },
+                common::wire::FROZEN_SUBTREE,
+            )
+        };
+        let inode = |i: u64| FreezeMark::Inode(InodeKey { dev: 8, ino: i }, common::wire::FROZEN_SUBTREE);
+        let names_max = common::wire::FROZEN_NAMES_MAX as u64;
+        let inodes_max = (common::wire::FROZEN_INODES_MAX as usize - DYNAMIC_HOLDS_MAX) as u64;
+        let fits: Vec<FreezeMark> = (0..names_max).map(name).chain((0..inodes_max).map(inode)).collect();
+        assert_eq!(plan_fits(&fits), Ok(()));
+        let mut names = fits.clone();
+        names.push(name(names_max));
+        assert!(plan_fits(&names).unwrap_err().contains("names, more than"));
+        let mut inodes = fits;
+        inodes.push(inode(inodes_max));
+        assert!(plan_fits(&inodes).unwrap_err().contains("held directories, more than"));
+        // the arming: refused, nothing frozen left
+        let mut host = window_run_host();
+        host.freeze = names;
+        let ov = flow_override();
+        let mut maps = FlowMaps::default();
+        let e = ov
+            .arm_tree_noted(
+                Some(&mut maps),
+                &host,
+                &[],
+                NOW,
+                (120, (700, 7_000), &[(700, 7_000)]),
+                serde_json::Value::Null,
+            )
+            .unwrap_err();
+        assert!(e.contains("names, more than"), "{e}");
+        assert!(maps.frozen.is_empty(), "{:?}", maps.frozen);
+    }
+
+    /// Lot 2.8g's fix round (the review of #688, P2-1, P2-4): what the
+    /// pre-grant check holds is marked rename-only for the window (its
+    /// generation with it; joined with the plan's own mark of it), at most
+    /// [`DYNAMIC_HOLDS_MAX`] places; a place that does not exist, cannot be
+    /// read, or is another object once marked (swapped in between) is not
+    /// held, named.
+    #[test]
+    fn the_places_the_check_holds_are_marked_rename_only_for_the_window() {
+        use common::wire::{FROZEN_CODE, FROZEN_SELF};
+        use common::window_tree::mark_word;
+        let mut host = window_run_host();
+        host.looks.insert("/usr/share/update-notifier".into(), dir_look("/usr/share/update-notifier", 90, Some(9)));
+        host.looks.insert("/opt".into(), dir_look("/opt", 5, Some(5)));
+        host.looks.insert("/opt/swapped".into(), dir_look("/opt/swapped", 6, Some(6)));
+        host.swapped = Some("/opt/swapped".into());
+        for i in 0..20u64 {
+            host.looks.insert(format!("/d{i}"), dir_look("/d", 100 + i, None));
+        }
+        let opt_word = mark_word(FROZEN_CODE, Some(5));
+        host.freeze = vec![FreezeMark::Inode(InodeKey { dev: 8, ino: 5 }, opt_word)];
+        struct HoldGate(Vec<&'static str>, Vec<std::result::Result<InodeKey, String>>);
+        impl ArmGate for HoldGate {
+            fn while_pending(
+                &mut self,
+                hold: &mut dyn FnMut(&Path) -> std::result::Result<InodeKey, String>,
+            ) -> std::result::Result<serde_json::Value, String> {
+                for p in &self.0 {
+                    self.1.push(hold(Path::new(p)));
+                }
+                Ok(serde_json::Value::Null)
+            }
+        }
+        let mut gate = HoldGate(
+            vec!["/usr/share/update-notifier", "/opt", "/none", "/unreadable", "/opt/swapped"],
+            Vec::new(),
+        );
+        let ov = flow_override();
+        let mut maps = FlowMaps::default();
+        ov.arm_tree_gated(
+            Some(&mut maps),
+            &host,
+            &[],
+            NOW,
+            (120, (700, 7_000), &[(700, 7_000)]),
+            serde_json::Value::Null,
+            &mut gate,
+        )
+        .expect("armed");
+        assert_eq!(gate.1[0], Ok(InodeKey { dev: 8, ino: 90 }));
+        assert_eq!(gate.1[1], Ok(InodeKey { dev: 8, ino: 5 }));
+        assert!(gate.1[2].as_ref().unwrap_err().contains("/none does not exist"));
+        assert!(gate.1[3].as_ref().unwrap_err().contains("EIO"));
+        assert!(gate.1[4].as_ref().unwrap_err().contains("changed while it was being held"));
+        assert!(maps.frozen.contains(&FreezeMark::Inode(
+            InodeKey { dev: 8, ino: 90 },
+            mark_word(FROZEN_SELF, Some(9))
+        )));
+        assert!(maps.frozen.contains(&FreezeMark::Inode(
+            InodeKey { dev: 8, ino: 5 },
+            opt_word | FROZEN_SELF
+        )));
+        // the bound: the sixteenth more refused, one already held again free
+        let mut maps = FlowMaps::default();
+        let mut held = Vec::new();
+        for i in 0..DYNAMIC_HOLDS_MAX {
+            let p = format!("/d{i}");
+            assert!(hold_place(&mut maps, &host, &[], 3, &mut held, Path::new(&p)).is_ok(), "{p}");
+        }
+        let e = hold_place(&mut maps, &host, &[], 3, &mut held, Path::new("/d17")).unwrap_err();
+        assert!(e.contains("more than 16"), "{e}");
+        assert!(hold_place(&mut maps, &host, &[], 3, &mut held, Path::new("/d0")).is_ok());
+        assert_eq!(maps.frozen.len(), DYNAMIC_HOLDS_MAX);
     }
 
     /// The kernel's maps of lot 2.3b, recorded.

@@ -1453,7 +1453,12 @@ pub const FROZEN_INODES_MAX: u32 = 128;
 /// at the grant (`/etc/ld.so.preload`) cannot be created, and what does
 /// cannot be replaced.
 pub const FROZEN_NAMES_MAP_NAME: &str = "FROZEN_NAMES";
-pub const FROZEN_NAMES_MAX: u32 = 64;
+/// Its size. Lot 2.8g's fix round (the review of #688, P3-2): 64 → 128, a
+/// headroom the boot chain's and the window members' configuration fit in
+/// with room to spare (a pinned map: an upgrade loads it in a fresh pin
+/// root); a plan with more names than this refuses the window before any
+/// is written, named (`nn_linux::anti_tamper::trusted_installer`).
+pub const FROZEN_NAMES_MAX: u32 = 128;
 /// The object and everything below it (the kernel walks up its parents).
 pub const FROZEN_SUBTREE: u64 = 1;
 /// The object itself only (an ancestor that would move a frozen subtree).
@@ -1479,9 +1484,23 @@ pub const FROZEN_DEVICE: u64 = 8;
 /// the source of a `MOVE_MOUNT_SET_GROUP`): signed as an impairment
 /// ([`FS_OP_FREEZE_HOLD`]) unless what it takes holds the frozen code.
 pub const FROZEN_HOLD: u64 = 16;
+/// Lot 2.8g's fix round (a mark dies with its inode): the value word's
+/// upper 32 bits carry the inode's `i_generation` — the object the mark
+/// was written for (`FS_IOC_GETVERSION` on a descriptor of it). A file
+/// system hands a freed inode's number to its next new object (xfs, ext4:
+/// a frozen file a member replaces in the window, `ldconfig`'s
+/// `/etc/ld.so.cache`), never with the same generation: the kernel applies
+/// the mark only to the inode whose generation it reads there
+/// (`window_tree::mark_is_this_inode`). Without this bit (a file system
+/// that gives no generation: tmpfs, whose numbers are not handed out
+/// again) the mark is by number, as before. An earlier build's programs
+/// test the reach bits one by one and ignore it.
+pub const FROZEN_IGEN: u64 = 32;
 
 /// The review of #685 (F3): the pinned map of the frozen regular files that
-/// had other names when the window was armed (`InodeKey` → generation),
+/// had other names when the window was armed (`InodeKey` → `[generation,
+/// FROZEN_IGEN | i_generation << 32]`: lot 2.8g's fix round, the file's own
+/// inode only — `window_tree::alias_frozen`),
 /// found by the census (`window_tree::census_*`): an outsider is refused
 /// a change of their content or attributes by any name. Written while the
 /// grant is pending, emptied at the close.

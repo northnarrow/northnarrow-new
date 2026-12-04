@@ -81,7 +81,7 @@ use northnarrow_common::window_tree::{
     alias_frozen, canary_word, census_block, census_counts, code_name_tail, code_object, device_frozen, device_mark_key,
     freeze_refuses,
     frozen_umount_sign, frozen_verdict, held_sign, held_verdict, inode_rule_judges, intent_follows, inode_rule_refuses, inode_rule_signs, is_handle_open,
-    kernel_object_fs, lease_applies, pseudo_file, shared_mapping, BINFMTFS_MAGIC, CENSUS_BLOCK_WORDS,
+    mark_is_this_inode, kernel_object_fs, lease_applies, pseudo_file, shared_mapping, BINFMTFS_MAGIC, CENSUS_BLOCK_WORDS,
     CENSUS_CANARY, CENSUS_CANARY_READ, CENSUS_CODE, CENSUS_HIT, CENSUS_HITS, CENSUS_SEEN, CENSUS_SUBTREE,
     CENSUS_TID_CODE, CENSUS_TID_SUBTREE, CENSUS_UNREAD, FREEZE_WALK, MMAP_INTENT_NR_UNKNOWN,
 };
@@ -93,7 +93,7 @@ use northnarrow_common::window_tree::{
 };
 use northnarrow_common::wire::{
     start_ticks, FrozenName, FsGrantV2, InodeKey, TreeMember, DENIAL_WINDOW_EXEC_EVICTED, DENIAL_WINDOW_PID1_LEASE,
-    FS_OP_CGROUP_FREEZE, FS_OP_FREEZE_MOUNT, LEASE_REMOVE, WINDOW_EVENT_LEASE_USED, WINDOW_LEASES_MAX,
+    FS_OP_CGROUP_FREEZE, FS_OP_FREEZE_MOUNT, FS_OP_IOCTL, FROZEN_IGEN, LEASE_REMOVE, WINDOW_EVENT_LEASE_USED, WINDOW_LEASES_MAX,
     FS_OP_CGROUP_KILL, FS_OP_READ, FS_OP_SHARED_MAP, FS_OP_SHARED_MAP_UNFOLLOWED, FS_OP_WRITE,
     DENIAL_WINDOW_NONE, DENIAL_WINDOW_OUTSIDER, FS_OP_FD_RECEIVE, FS_OP_PTRACE,
     WINDOW_EVENT_CLOSE, WINDOW_EVENT_EVICTION, WINDOW_EVENT_OUTSIDER_REFUSED,
@@ -542,6 +542,27 @@ pub extern "C" fn nn_window_class(operation: u64, detail: u64) -> u64 {
 
 // ── lot 2.3b: the freeze of the system code (D5) ────────────────────────
 
+/// Lot 2.8g's fix round (a mark dies with its inode): whether the mark of
+/// value `value` (a hit of the window's) was written for `inode` (a scalar)
+/// — its `i_generation` read only when the mark carries one
+/// (`common::window_tree::mark_is_this_inode`: a number the file system
+/// freed and handed to a new object is another object; unread, the mark
+/// applies). `false` for no value.
+#[inline(always)]
+fn mark_applies(value: Option<&[u64; 2]>, inode: *const u8) -> bool {
+    match value {
+        Some(v) => {
+            let w = v[1];
+            if w & FROZEN_IGEN == 0 {
+                return true;
+            }
+            // SAFETY: the inode is read through the helper only.
+            mark_is_this_inode(w, unsafe { crate::bpf_defense::inode_generation(inode) })
+        }
+        None => false,
+    }
+}
+
 /// Whether `dentry`'s name in its directory `parent` (a dentry) is frozen
 /// by `generation` ([`FROZEN_NAMES`]): 1 when it is, the attempt `op`
 /// signed with the directory's key.
@@ -549,25 +570,18 @@ pub extern "C" fn nn_window_class(operation: u64, detail: u64) -> u64 {
 fn name_frozen(dentry: *const u8, parent: *const u8, generation: u64, op: u8) -> u64 {
     // SAFETY: the body's 2021 unsafe context, made explicit (main.rs, "Unsafe code").
     unsafe {
-        let Some(pinode) = read_ptr(parent.add(off!(DENTRY_D_INODE_OFFSET))) else {
-            return 0;
-        };
-        let Some(dir) = crate::inode_protect::read_inode_key(pinode as *const c_void) else {
-            return 0;
-        };
-        let Some(name) = read_ptr(dentry.add(off!(DENTRY_D_NAME_OFFSET) + off!(QSTR_NAME_OFFSET))) else {
-            return 0;
-        };
-        let mut key = FrozenName { dir, name: [0u64; 4] };
-        if generated::bpf_probe_read_kernel_str(key.name.as_mut_ptr() as *mut c_void, 32, name as *const c_void) <= 0 {
+        // lot 2.8g's fix round: for the directory the mark was written for
+        // (a directory on its freed number is another one)
+        if !name_frozen_at(dentry, parent, generation, 0) {
             return 0;
         }
-        if frozen_verdict(FROZEN_NAMES.get(&key), generation, 0, false) {
-            crate::inode_protect::emit_attempt(op, dir);
-            1
-        } else {
-            0
+        match read_ptr(parent.add(off!(DENTRY_D_INODE_OFFSET)))
+            .and_then(|i| crate::inode_protect::read_inode_key(i as *const c_void))
+        {
+            Some(dir) => crate::inode_protect::emit_attempt(op, dir),
+            None => crate::inode_protect::emit_attempt(op, InodeKey { dev: 0, ino: 0 }),
         }
+        1
     }
 }
 
@@ -720,7 +734,12 @@ pub extern "C" fn nn_tree_frozen(dentry: u64, operation: u64, subject: u64, forc
             }
         };
         let named = name_is_code(d0) || (!subj.is_null() && name_is_code(subj));
-        let code = force != 0 || code_object(smode, suid, named);
+        // lot 2.8g's fix round (the review of #688's mini-hunt, P2-1's
+        // variant): a rename over a code-class object replaces code, whatever
+        // is moved there (a user-owned executable over a root-owned hook
+        // below a prefix was judged by the moved inode alone)
+        let replaced = !subj.is_null() && inode0.is_some() && code_object(mode0, uid0, name_is_code(d0));
+        let code = force != 0 || code_object(smode, suid, named) || replaced;
         walk_request(generation, code)
     }
 }
@@ -938,7 +957,14 @@ pub extern "C" fn nn_tree_inode_rule(dentry: u64, generation: u64, operation: u6
         let Some(key) = crate::inode_protect::read_inode_key(inode as *const c_void) else {
             return 0;
         };
-        let alias = alias_frozen(FROZEN_ALIASES.get(&key), generation);
+        // lot 2.8g's fix round: the file's own inode only (a hard-linked
+        // frozen file a package replaced frees its number for a new file)
+        let av = FROZEN_ALIASES.get(&key);
+        let igen = match av {
+            Some(v) if v[1] & FROZEN_IGEN != 0 => crate::bpf_defense::inode_generation(inode),
+            _ => None,
+        };
+        let alias = alias_frozen(av, generation, igen);
         let (mode, uid, _) = inode_class(inode);
         let marked = disc && device_frozen(FROZEN_INODES.get(&device_mark_key(key.dev)), generation);
         if !inode_rule_refuses(op, disc, alias, mode, uid, marked) {
@@ -988,19 +1014,88 @@ pub extern "C" fn nn_tree_freeze_step(dentry: u64, generation: u64, level: u64, 
         if d.is_null() {
             return STEP_UNREAD;
         }
+        let level = (level & 0xff) as u32;
         if let Some(inode) = read_ptr(d.add(off!(DENTRY_D_INODE_OFFSET))) {
             if let Some(key) = crate::inode_protect::read_inode_key(inode as *const c_void) {
-                if frozen_verdict(FROZEN_INODES.get(&key), generation, (level & 0xff) as u32, code != 0) {
+                let value = FROZEN_INODES.get(&key);
+                // lot 2.8g's fix round: the inode the mark was written for
+                if frozen_verdict(value, generation, level, code != 0) && mark_applies(value, inode) {
                     let operation = op as u8;
                     crate::inode_protect::emit_attempt(operation, key);
                     return STEP_FROZEN;
                 }
             }
         }
-        match read_ptr(d.add(off!(DENTRY_D_PARENT_OFFSET))) {
-            Some(p) => p as u64,
-            None => STEP_UNREAD,
+        let Some(p) = read_ptr(d.add(off!(DENTRY_D_PARENT_OFFSET))) else {
+            return STEP_UNREAD;
+        };
+        // lot 2.8g's fix round: and its name in its directory — the object
+        // a member put at a frozen name in the window (a file a package
+        // replaced, a directory it made) is frozen as the name is, whatever
+        // its inode (a file system's root, its own parent, has none)
+        if p as u64 != dentry && name_frozen_at(d, p, generation, level) {
+            let key = match read_ptr(d.add(off!(DENTRY_D_INODE_OFFSET)))
+                .and_then(|i| crate::inode_protect::read_inode_key(i as *const c_void))
+            {
+                Some(k) => k,
+                None => InodeKey { dev: 0, ino: 0 },
+            };
+            crate::inode_protect::emit_attempt(op as u8, key);
+            return STEP_FROZEN;
         }
+        p as u64
+    }
+}
+
+/// Lot 2.8g's fix round: whether `dentry`'s name in its directory `parent`
+/// (dentries) holds a mark of `generation` ([`FROZEN_NAMES`], for the
+/// directory it was written for) that freezes the object `level`
+/// directories below it ([`frozen_verdict`]: a frozen subtree's name at any
+/// level, an object's own at level 0). Unsigned.
+#[inline(always)]
+fn name_frozen_at(dentry: *const u8, parent: *const u8, generation: u64, level: u32) -> bool {
+    // SAFETY: the dentries and the inode are read through the helper only.
+    unsafe {
+        let Some(pinode) = read_ptr(parent.add(off!(DENTRY_D_INODE_OFFSET))) else {
+            return false;
+        };
+        let Some(dir) = crate::inode_protect::read_inode_key(pinode as *const c_void) else {
+            return false;
+        };
+        let Some(name) = read_ptr(dentry.add(off!(DENTRY_D_NAME_OFFSET) + off!(QSTR_NAME_OFFSET))) else {
+            return false;
+        };
+        let mut key = FrozenName { dir, name: [0u64; 4] };
+        if generated::bpf_probe_read_kernel_str(key.name.as_mut_ptr() as *mut c_void, 32, name as *const c_void) <= 0 {
+            return false;
+        }
+        let value = FROZEN_NAMES.get(&key);
+        frozen_verdict(value, generation, level, false) && mark_applies(value, pinode)
+    }
+}
+
+/// Lot 2.8g's fix round (a mark dies with its inode): an ioctl that gives a
+/// file a new `i_generation` (`common::window_tree::generation_ioctl`) by a
+/// process outside the tree while a window per process tree is open —
+/// refused on any file (`inode`, a scalar), signed `deny=ioctl`: the
+/// freeze's marks are written for their inodes' generations, and a new
+/// one would void the mark of a frozen directory, file or name's
+/// directory. Nothing benign sets a generation. 1 when refused. A global
+/// function: one grant lookup on a host with no tree window.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nn_tree_generation_ioctl(inode: u64) -> u64 {
+    // SAFETY: the inode is read through the helper only.
+    unsafe {
+        if outsider_in_window().is_none() {
+            return 0;
+        }
+        let key = match crate::inode_protect::read_inode_key(inode as *const c_void) {
+            Some(k) => k,
+            None => InodeKey { dev: 0, ino: 0 },
+        };
+        crate::inode_protect::emit_attempt(FS_OP_IOCTL, key);
+        1
     }
 }
 
@@ -1202,14 +1297,17 @@ unsafe fn held_mount(mnt: u64, lazy: bool, moving: bool) -> u8 {
         };
         // the root's key (unread: none, and no mark — what the unmount
         // takes is judged all the same)
-        let key = match read_ptr(m.add(off!(VFSMOUNT_MNT_ROOT_OFFSET)))
-            .and_then(|r| read_ptr(r.add(off!(DENTRY_D_INODE_OFFSET))))
-            .and_then(|i| crate::inode_protect::read_inode_key(i as *const c_void))
-        {
+        let rinode = read_ptr(m.add(off!(VFSMOUNT_MNT_ROOT_OFFSET))).and_then(|r| read_ptr(r.add(off!(DENTRY_D_INODE_OFFSET))));
+        let key = match rinode.and_then(|i| crate::inode_protect::read_inode_key(i as *const c_void)) {
             Some(k) => k,
             None => InodeKey { dev: 0, ino: 0 },
         };
-        let value = FROZEN_INODES.get(&key);
+        // lot 2.8g's fix round: a mark of the root's own inode only
+        let value = match (FROZEN_INODES.get(&key), rinode) {
+            (Some(v), Some(i)) if mark_applies(Some(v), i) => Some(v),
+            (Some(v), None) => Some(v),
+            _ => None,
+        };
         let mut root = 0u8;
         // something of the window's on its root: its shape and reach read
         if held_verdict(value, generation, true, false, false) {

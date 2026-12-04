@@ -1481,7 +1481,10 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
             // the fix round of #654 (P2-3): binfmt_misc by its super block
             "magic0 == BINFMTFS_MAGIC",
             "name_frozen(d0, parent, generation, op)",
-            "let code = force != 0 || code_object(smode, suid, named)",
+            // lot 2.8g's fix round: a rename over code replaces code,
+            // whatever is moved there
+            "let replaced = !subj.is_null() && inode0.is_some() && code_object(mode0, uid0, name_is_code(d0));",
+            "let code = force != 0 || code_object(smode, suid, named) || replaced;",
             "walk_request(generation, code)",
         ],
     )
@@ -1523,17 +1526,67 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
     in_order(
         body(&w, "nn_tree_freeze_step"),
         &[
-            "frozen_verdict(FROZEN_INODES.get(&key), generation, (level & 0xff) as u32, code != 0)",
+            // lot 2.8g's fix round: a mark of the inode it was written for
+            "let value = FROZEN_INODES.get(&key);",
+            "frozen_verdict(value, generation, level, code != 0) && mark_applies(value, inode)",
             "emit_attempt(operation, key)",
             "return STEP_FROZEN;",
-            "Some(p) => p as u64,",
+            "let Some(p) = read_ptr(d.add(off!(DENTRY_D_PARENT_OFFSET))) else {",
+            "return STEP_UNREAD;",
+            // and the object at a frozen name, whatever its inode (a file a
+            // member replaced in the window, a directory it made)
+            "if p as u64 != dentry && name_frozen_at(d, p, generation, level) {",
+            "emit_attempt(op as u8, key)",
+            "return STEP_FROZEN;",
+            "p as u64",
         ],
     )
     .unwrap();
-    assert!(
-        body(&w, "name_frozen")
-            .contains("frozen_verdict(FROZEN_NAMES.get(&key), generation, 0, false)")
-    );
+    in_order(
+        body(&w, "name_frozen_at"),
+        &[
+            "let value = FROZEN_NAMES.get(&key);",
+            // lot 2.8g's fix round: of the directory it was written for
+            "frozen_verdict(value, generation, level, false) && mark_applies(value, pinode)",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&w, "name_frozen"),
+        &["if !name_frozen_at(dentry, parent, generation, 0) {", "return 0;", "emit_attempt(op, dir)", "1"],
+    )
+    .unwrap();
+    // lot 2.8g's fix round (a mark dies with its inode): the generation
+    // read only for a mark that carries one, and compared by the pure rule
+    in_order(
+        body(&w, "mark_applies"),
+        &[
+            "if w & FROZEN_IGEN == 0 {",
+            "return true;",
+            "mark_is_this_inode(w, unsafe { crate::bpf_defense::inode_generation(inode) })",
+            "None => false,",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&w, "nn_tree_generation_ioctl"),
+        &["outsider_in_window().is_none()", "emit_attempt(FS_OP_IOCTL, key)", "1"],
+    )
+    .unwrap();
+    {
+        let ip = code("agent-ebpf/src/inode_protect.rs");
+        in_order(
+            body(&ip, "try_file_ioctl"),
+            &[
+                "content_ioctl(cmd)",
+                "successor_refuses(FS_OP_IOCTL, &key, inode)",
+                "northnarrow_common::window_tree::generation_ioctl(cmd)",
+                "nn_tree_generation_ioctl(inode as u64)) != 0",
+                "return -EPERM;",
+            ],
+        )
+        .unwrap();
+    }
     in_order(
         body(&w, "nn_tree_handle_open"),
         &["outsider_in_window()", "is_handle_open(nr)"],
@@ -1619,7 +1672,9 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
         body(&w, "nn_tree_inode_rule"),
         &[
             "!inode_rule_judges(op, disc, true)",
-            "alias_frozen(FROZEN_ALIASES.get(&key), generation)",
+            // lot 2.8g's fix round: the file's own inode only
+            "let av = FROZEN_ALIASES.get(&key);",
+            "alias_frozen(av, generation, igen)",
             "inode_class(inode)",
             "disc && device_frozen(FROZEN_INODES.get(&device_mark_key(key.dev)), generation)",
             "inode_rule_refuses(op, disc, alias, mode, uid, marked)",
@@ -2030,6 +2085,8 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
         &[
             "outsider_in_window()",
             "off!(VFSMOUNT_MNT_ROOT_OFFSET)",
+            // lot 2.8g's fix round: the root's own inode's mark only
+            "(Some(v), Some(i)) if mark_applies(Some(v), i) => Some(v),",
             "held_verdict(value, generation, true, false, false)",
             "moving && opaque(crate::mount_guard::tree_mount_detached(mnt)) != 0",
             "held_verdict(value, generation, lazy, moving, detached)",
@@ -2206,10 +2263,10 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
             "Ok(0) => {",
             "reader.freeze_plan()",
             "maps.put_frozen_inode(key, [generation, reach])",
-            "aliases_before(maps, reader.census(), generation)",
+            "aliases_before(maps, reader, generation)",
             "Err(e) => return Err(withdrawn(maps, e)),",
             "maps.write_grant(pending)",
-            "gate.while_pending()",
+            "gate.while_pending(&mut hold)",
             "census_of(maps, &census)",
             "maps.write_grant(grant)",
         ],
@@ -2221,7 +2278,10 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
             "super::census::run(",
             "census_jobs(&host, &roots, deadline),",
             "None,",
-            "maps.put_frozen_alias(*k, generation)",
+            // lot 2.8g's fix round: with the file's own generation, read
+            // again by its path (another object there: by number)
+            "Ok(Some(l)) if l.key == *k => l.igen,",
+            "maps.put_frozen_alias(*k, [generation, common::window_tree::mark_word(0, igen)])",
         ],
     )
     .unwrap();
@@ -2305,7 +2365,7 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
     .unwrap();
     // the device marks: one per device of a subtree's or a prefix's mark
     let ti = code("crates/nn-linux/src/anti_tamper/trusted_installer.rs");
-    let plan = &ti[ti.find("pub fn freeze_plan(stat").expect("freeze_plan")..];
+    let plan = &ti[ti.find("pub fn freeze_plan(").expect("freeze_plan")..];
     in_order(
         plan,
         &[
@@ -2733,7 +2793,7 @@ fn window_run_sanitises_and_the_member_requests_are_authenticated_first() {
     in_order(
         body(&inst, "while_pending"),
         &[
-            "(self.host.pregrant)()",
+            "(self.host.pregrant)(&mut holder)",
             "Kind::Hook if f.sha256 != [0; 32] && self.accepted_digests.contains(&f.sha256)",
             "Kind::Hook => refused.push(f)",
             "Kind::Config => self.advisory.push(f.clone())",
@@ -2750,7 +2810,7 @@ fn window_run_sanitises_and_the_member_requests_are_authenticated_first() {
             "pid1_env_retried(reader)",
             "first_grant_boot_ns: 0,",
             "maps.write_grant(pending)",
-            "gate.while_pending()",
+            "gate.while_pending(&mut hold)",
             "maps.write_grant(grant)",
         ],
     )

@@ -151,7 +151,9 @@ pub(in crate::admin) struct TreeHost<'a> {
     pub reader: &'a dyn LineReader,
     pub installed_admin: Option<(u64, u64)>,
     pub legacy_tiocsti: Option<String>,
-    pub pregrant: &'a dyn Fn() -> super::pregrant::PregrantReport,
+    /// The pre-grant check (lot 2.8g's fix round: the places it asks to
+    /// hold for the window, through the arming's hold).
+    pub pregrant: &'a dyn Fn(&mut super::pregrant::Holder<'_>) -> super::pregrant::PregrantReport,
     /// Lot 2.8e (A1): what holds the frozen code beyond the freeze's hooks
     /// — a cover on a frozen or checked path, an overlay writing to one
     /// (the review of #685: the writable shared mappings are the census's,
@@ -247,7 +249,10 @@ impl nn_linux::anti_tamper::trusted_installer::ArmGate for TreeGate<'_> {
         Ok(serde_json::json!({ "package_locks": { "held": held, "notes": notes } }))
     }
 
-    fn while_pending(&mut self) -> std::result::Result<serde_json::Value, String> {
+    fn while_pending(
+        &mut self,
+        hold: &mut dyn FnMut(&Path) -> std::result::Result<common::wire::InodeKey, String>,
+    ) -> std::result::Result<serde_json::Value, String> {
         use super::pregrant::Kind;
         // Lot 2.8e (A1, A6): read first — with a cover in place the check
         // below would read the cover
@@ -270,7 +275,15 @@ impl nn_linux::anti_tamper::trusted_installer::ArmGate for TreeGate<'_> {
                 holds.millis
             ));
         }
-        let report = (self.host.pregrant)();
+        // lot 2.8g's fix round (the review of #688, P2-1, P2-4): what the
+        // check holds for the window, through the arming
+        let mut held = 0usize;
+        let mut holder = |p: &Path| {
+            hold(p).map(|_| {
+                held += 1;
+            })
+        };
+        let report = (self.host.pregrant)(&mut holder);
         let mut refused = Vec::new();
         for f in &report.foreign {
             match f.kind {
@@ -322,7 +335,7 @@ impl nn_linux::anti_tamper::trusted_installer::ArmGate for TreeGate<'_> {
         }
         let row = |f: &super::pregrant::Foreign| serde_json::json!({ "path": f.path, "sha256": hex::encode(f.sha256), "why": f.why, "what": f.what });
         Ok(serde_json::json!({
-            "holds": { "namespaces": holds.namespaces, "millis": holds.millis },
+            "holds": { "namespaces": holds.namespaces, "millis": holds.millis, "held_places": held },
             "pregrant": {
                 "checked": report.checked,
                 "millis": report.millis,
@@ -354,8 +367,9 @@ pub(in crate::admin) fn dispatch_tree_grant(
         |r| WindowReply::new(r, 0, ""),
         |v| {
             let sigs: Vec<[u8; 64]> = v.request().signatures.iter().map(|s| s.signature).collect();
-            let pregrant =
-                || super::pregrant::check(None, &super::pregrant::HostDatabase::open(None));
+            let pregrant = |hold: &mut super::pregrant::Holder<'_>| {
+                super::pregrant::check(None, &super::pregrant::HostDatabase::open(None), hold)
+            };
             // the fix round of #654 (decision 7): the requester pinned by
             // the socket's own pidfd on it
             let proc = ProcFs(Path::new("/proc"));
@@ -543,7 +557,7 @@ pub(in crate::admin) fn tree_grant(
 mod tree_tests {
     use super::*;
     use crate::admin::handlers::grant_holds::HoldsReport;
-    use crate::admin::handlers::pregrant::{Foreign, Kind, PregrantReport};
+    use crate::admin::handlers::pregrant::{Foreign, Holder, Kind, PregrantReport};
     use crate::anti_tamper::trusted_installer::ProcHop;
     use nn_proto::admin_protocol::AdminResult;
 
@@ -605,7 +619,10 @@ mod tree_tests {
         }
     }
 
-    fn host<'a>(pregrant: &'a dyn Fn() -> PregrantReport, tiocsti: Option<&str>) -> TreeHost<'a> {
+    fn host<'a>(
+        pregrant: &'a dyn Fn(&mut Holder<'_>) -> PregrantReport,
+        tiocsti: Option<&str>,
+    ) -> TreeHost<'a> {
         TreeHost {
             reader: &Fake,
             installed_admin: Some((1, 2)),
@@ -618,8 +635,17 @@ mod tree_tests {
         }
     }
 
-    fn clean() -> PregrantReport {
+    fn clean(_: &mut Holder<'_>) -> PregrantReport {
         PregrantReport::default()
+    }
+
+    /// Lot 2.8g's fix round: an arming's hold that holds nothing.
+    fn no_hold(_: &Path) -> std::result::Result<common::wire::InodeKey, String> {
+        Err("no hold in this test".to_string())
+    }
+
+    fn planted_report(_: &mut Holder<'_>) -> PregrantReport {
+        planted()
     }
 
     fn planted() -> PregrantReport {
@@ -662,7 +688,7 @@ mod tree_tests {
     #[test]
     fn a_link_out_of_the_frozen_code_is_refused_and_no_digest_accepts_it() {
         use nn_linux::anti_tamper::trusted_installer::ArmGate;
-        let linked = || PregrantReport {
+        let linked = |_: &mut Holder<'_>| PregrantReport {
             checked: 1,
             foreign: vec![Foreign {
                 path: "/etc/ld.so.conf.d/zz.conf".to_string(),
@@ -675,7 +701,7 @@ mod tree_tests {
         };
         let h = host(&linked, None);
         for accepted in [&[][..], &[[0u8; 32]][..]] {
-            let e = gate(&h, accepted).while_pending().unwrap_err();
+            let e = gate(&h, accepted).while_pending(&mut no_hold).unwrap_err();
             assert!(
                 e.contains("/etc/ld.so.conf.d/zz.conf")
                     && e.contains("/var/tmp is outside the frozen code")
@@ -685,8 +711,8 @@ mod tree_tests {
             );
         }
         // a refusal with digests only keeps its wording
-        let h = host(&planted, None);
-        let e = gate(&h, &[]).while_pending().unwrap_err();
+        let h = host(&planted_report, None);
+        let e = gate(&h, &[]).while_pending(&mut no_hold).unwrap_err();
         assert!(!e.contains("replace a link"), "{e}");
     }
 
@@ -697,8 +723,8 @@ mod tree_tests {
     #[test]
     fn the_gate_refuses_foreign_hooks_and_notes_modified_configuration() {
         use nn_linux::anti_tamper::trusted_installer::ArmGate;
-        let h = host(&planted, None);
-        let e = gate(&h, &[]).while_pending().unwrap_err();
+        let h = host(&planted_report, None);
+        let e = gate(&h, &[]).while_pending(&mut no_hold).unwrap_err();
         assert!(
             e.contains("99planted") && e.contains("dpkg::pre-invoke"),
             "{e}"
@@ -711,7 +737,7 @@ mod tree_tests {
         // accepted by its signed digest: passes, the configuration noted
         let ok = [[9u8; 32]];
         let mut g = gate(&h, &ok);
-        let notes = g.while_pending().expect("accepted");
+        let notes = g.while_pending(&mut no_hold).expect("accepted");
         assert_eq!(g.accepted.len(), 1);
         assert_eq!(g.advisory.len(), 1);
         assert_eq!(
@@ -720,7 +746,7 @@ mod tree_tests {
         );
         // only configuration (a stock host with a modified
         // 50unattended-upgrades and cloud-init's files): it opens
-        let only_config = || PregrantReport {
+        let only_config = |_: &mut Holder<'_>| PregrantReport {
             foreign: planted()
                 .foreign
                 .into_iter()
@@ -729,7 +755,7 @@ mod tree_tests {
             ..planted()
         };
         let h = host(&only_config, None);
-        assert!(gate(&h, &[]).while_pending().is_ok());
+        assert!(gate(&h, &[]).while_pending(&mut no_hold).is_ok());
         // the locks: held before the freeze
         let mut g = gate(&h, &[]);
         let n = g
@@ -766,7 +792,7 @@ mod tree_tests {
             holds: &covered,
             ..host(&clean, None)
         };
-        let e = gate(&h, &[]).while_pending().unwrap_err();
+        let e = gate(&h, &[]).while_pending(&mut no_hold).unwrap_err();
         assert!(
             e.contains("covers") && e.contains("/etc/apt/apt.conf.d (tmpfs, mount 99)"),
             "{e}"
@@ -775,7 +801,7 @@ mod tree_tests {
             holds: &mapped,
             ..host(&clean, None)
         };
-        let e = gate(&h, &[]).while_pending().unwrap_err();
+        let e = gate(&h, &[]).while_pending(&mut no_hold).unwrap_err();
         assert!(
             e.contains("overlay writes to the frozen system code") && e.contains("pid 500"),
             "{e}"
@@ -783,9 +809,9 @@ mod tree_tests {
         // read first: a planted hook beneath a cover is not what is named
         let h = TreeHost {
             holds: &covered,
-            ..host(&planted, None)
+            ..host(&planted_report, None)
         };
-        let e = gate(&h, &[]).while_pending().unwrap_err();
+        let e = gate(&h, &[]).while_pending(&mut no_hold).unwrap_err();
         assert!(!e.contains("99planted"), "{e}");
         // neither: it opens, the namespaces read noted
         let quiet = || HoldsReport {
@@ -797,7 +823,7 @@ mod tree_tests {
             holds: &quiet,
             ..host(&clean, None)
         };
-        let notes = gate(&h, &[]).while_pending().expect("opens");
+        let notes = gate(&h, &[]).while_pending(&mut no_hold).expect("opens");
         assert_eq!(notes["holds"]["namespaces"], 12);
     }
 
@@ -840,7 +866,7 @@ mod tree_tests {
         // the foreign file is never reached
         let mut a = extra(301, 31);
         a.accepted_foreign.push([9; 32]);
-        let r = tree_grant(&a, Some(&ov), 301, &host(&planted, None));
+        let r = tree_grant(&a, Some(&ov), 301, &host(&planted_report, None));
         assert_eq!(r.result, AdminResult::ActionFailed);
         assert!(r.detail.contains("window_tree_unavailable"), "{}", r.detail);
         assert!(!r.detail.contains("99planted"), "{}", r.detail);

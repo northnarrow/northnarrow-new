@@ -1398,6 +1398,14 @@ unsafe fn try_file_ioctl(ctx: &LsmContext, hook: u32) -> i32 {
                 emit_attempt(FS_OP_IOCTL, key);
                 return -EPERM;
             }
+            // Lot 2.8g's fix round: a new inode generation by a process
+            // outside the tree while a window is open (the freeze's marks
+            // are written for their inodes' generations), signed inside
+            if northnarrow_common::window_tree::generation_ioctl(cmd)
+                && crate::window_tree::opaque(crate::window_tree::nn_tree_generation_ioctl(inode as u64)) != 0
+            {
+                return -EPERM;
+            }
             return 0;
         }
 

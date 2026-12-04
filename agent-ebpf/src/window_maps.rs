@@ -97,10 +97,12 @@ pub static FROZEN_INODES: HashMap<InodeKey, [u64; 2]> = HashMap::pinned(FROZEN_I
 pub static FROZEN_NAMES: HashMap<FrozenName, [u64; 2]> = HashMap::pinned(FROZEN_NAMES_MAX, 0);
 
 /// The review of #685 (F3): the frozen regular files the census found
-/// with other names, by inode (the generation), written by the agent while
-/// the grant is pending (`crate::window_tree::nn_tree_inode_rule`).
+/// with other names, by inode (the generation; lot 2.8g's fix round: and
+/// the file's own `i_generation`, `[generation, FROZEN_IGEN | i_gen << 32]`
+/// — a number freed in the window is another file's), written by the agent
+/// while the grant is pending (`crate::window_tree::nn_tree_inode_rule`).
 #[map]
-pub static FROZEN_ALIASES: HashMap<InodeKey, u64> = HashMap::pinned(FROZEN_ALIASES_MAX, BPF_F_NO_PREALLOC);
+pub static FROZEN_ALIASES: HashMap<InodeKey, [u64; 2]> = HashMap::pinned(FROZEN_ALIASES_MAX, BPF_F_NO_PREALLOC);
 
 /// The re-check of #685 (N1): the mounts of PID 1's namespace that hold the
 /// frozen code, by their id and by their place under any peer group

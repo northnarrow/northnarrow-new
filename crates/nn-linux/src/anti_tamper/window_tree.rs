@@ -100,7 +100,7 @@ pub fn optional_absent(target: &str, absent: bool) -> bool {
 /// `TASK_NEW` guard; its `real_parent` is a field every start needs), and
 /// the vma's flags and file (the `mprotect` judge: without them every
 /// executable `mprotect` would be judged anonymous) are among them.
-pub const REQUIRED_FIELDS: [&str; 17] = [
+pub const REQUIRED_FIELDS: [&str; 18] = [
     "TASK_STRUCT_START_BOOTTIME_OFFSET",
     "TASK_STRUCT_PTRACE_OFFSET",
     "TASK_STRUCT_SECCOMP_MODE_OFFSET",
@@ -120,6 +120,10 @@ pub const REQUIRED_FIELDS: [&str; 17] = [
     // the review of #685 (F2): the census's count of a frozen file's
     // shared writable mappings — without it no grant could tell
     "INODE_I_MMAP_WRITABLE_OFFSET",
+    // lot 2.8g's fix round (a mark dies with its inode): the freeze's
+    // marks name their inodes' generations — without it a mark would
+    // outlive its inode on the number a file system hands out again
+    "INODE_I_GENERATION_OFFSET",
 ];
 
 /// Lot 2.3b (D9, the design's section 8): the kernels a tree window is

@@ -980,6 +980,65 @@ pub const fn frozen_verdict(
             || (code && v[1] & crate::wire::FROZEN_CODE != 0))
 }
 
+/// Lot 2.8g's fix round (a mark dies with its inode): a mark's value word —
+/// its reach bits (`FROZEN_*`) and, when the file system gives one
+/// (`igen`, `FS_IOC_GETVERSION`), the inode's `i_generation` above
+/// [`crate::wire::FROZEN_IGEN`]. `None`: the mark is by number.
+#[inline(always)]
+pub const fn mark_word(reach: u64, igen: Option<u32>) -> u64 {
+    let reach = reach & 0xffff_ffff & !crate::wire::FROZEN_IGEN;
+    match igen {
+        Some(g) => reach | crate::wire::FROZEN_IGEN | ((g as u64) << 32),
+        None => reach,
+    }
+}
+
+/// Lot 2.8g's fix round: whether a mark whose value word is `word` was
+/// written for the inode the kernel holds, whose `i_generation` reads
+/// `igen` — a number the file system freed (a frozen file a member
+/// replaced in the window) and handed to a new object is another object,
+/// which the mark never freezes. A mark by number (no
+/// [`crate::wire::FROZEN_IGEN`]) applies to the number; a generation the
+/// kernel cannot read applies the mark (fails closed).
+#[inline(always)]
+pub const fn mark_is_this_inode(word: u64, igen: Option<u32>) -> bool {
+    if word & crate::wire::FROZEN_IGEN == 0 {
+        return true;
+    }
+    match igen {
+        Some(g) => (word >> 32) as u32 == g,
+        None => true,
+    }
+}
+
+/// Lot 2.8g's fix round: [`frozen_verdict`] for the inode the kernel holds
+/// (`igen`, its `i_generation`; [`mark_is_this_inode`]).
+#[inline(always)]
+pub const fn frozen_verdict_of(
+    value: Option<&[u64; 2]>,
+    generation: u64,
+    level: u32,
+    code: bool,
+    igen: Option<u32>,
+) -> bool {
+    match value {
+        Some(v) => frozen_verdict(value, generation, level, code) && mark_is_this_inode(v[1], igen),
+        None => false,
+    }
+}
+
+/// Lot 2.8g's fix round: an ioctl that gives a file a new `i_generation`
+/// (`FS_IOC_SETVERSION` `'v'` 2, ext4's own `SETVERSION` `'f'` 4 and
+/// `SWAP_BOOT` `'f'` 17; by type and number: their 32-bit layouts too) —
+/// which would void a mark written for the inode's generation: refused to
+/// a process outside the tree while a window is open, on any file.
+#[inline(always)]
+pub const fn generation_ioctl(cmd: u32) -> bool {
+    let ty = ((cmd >> 8) & 0xff) as u8;
+    let nr = (cmd & 0xff) as u8;
+    matches!((ty, nr), (b'v', 2) | (b'f', 4) | (b'f', 17))
+}
+
 // ── lot 2.8e: the freeze by the inode (D5's alias model) ───────────────
 
 /// Whether `op` changes a file's content or attributes — a write, a
@@ -1055,11 +1114,14 @@ pub const fn inode_rule_signs(op: u8, alias: bool) -> u8 {
 }
 
 /// The review of #685 (F3): whether an alias mark (`FROZEN_ALIASES`'
-/// value: the generation that wrote it) is the window's.
+/// value: the generation that wrote it, and — lot 2.8g's fix round — the
+/// file's own `i_generation`, [`mark_word`]) is the window's, for the inode
+/// the kernel holds (`igen`: [`mark_is_this_inode`] — a hard-linked frozen
+/// file a package replaces in the window frees its number for a new file).
 #[inline(always)]
-pub const fn alias_frozen(value: Option<&u64>, generation: u64) -> bool {
+pub const fn alias_frozen(value: Option<&[u64; 2]>, generation: u64, igen: Option<u32>) -> bool {
     match value {
-        Some(g) => generation != 0 && *g == generation,
+        Some(v) => generation != 0 && v[0] == generation && mark_is_this_inode(v[1], igen),
         None => false,
     }
 }
@@ -2651,10 +2713,10 @@ mod tests {
             );
         }
         // an alias mark is its window's only
-        assert!(alias_frozen(Some(&7), 7));
-        assert!(!alias_frozen(Some(&7), 8), "another window's");
-        assert!(!alias_frozen(Some(&0), 0), "no window");
-        assert!(!alias_frozen(None, 7));
+        assert!(alias_frozen(Some(&[7, 0]), 7, None));
+        assert!(!alias_frozen(Some(&[7, 0]), 8, None), "another window's");
+        assert!(!alias_frozen(Some(&[0, 0]), 0, None), "no window");
+        assert!(!alias_frozen(None, 7, None));
     }
 
     /// The review of #685 (F1, F9): the unmount and move judge — a cover's
@@ -3562,5 +3624,63 @@ mod tests {
             false,
             code_object(0o100600, 1000, false)
         ));
+    }
+
+    /// Lot 2.8g's fix round (a mark dies with its inode): a mark written
+    /// for an inode's generation freezes that inode only — a number the
+    /// file system freed (a frozen file a member replaced in the window)
+    /// and handed to a new object (an outsider's directory) is another
+    /// object; a mark by number, and a generation unread, apply as before.
+    #[test]
+    fn a_mark_never_freezes_a_new_object_on_its_freed_number() {
+        use crate::wire::{FROZEN_CODE, FROZEN_IGEN, FROZEN_SELF, FROZEN_SUBTREE};
+        let w = mark_word(FROZEN_SUBTREE, Some(0xdead_beef));
+        assert_eq!(w & 0xffff_ffff, FROZEN_SUBTREE | FROZEN_IGEN);
+        assert_eq!(w >> 32, 0xdead_beef);
+        assert!(mark_is_this_inode(w, Some(0xdead_beef)));
+        assert!(!mark_is_this_inode(w, Some(0xdead_bef0)), "the freed number's new object");
+        assert!(!mark_is_this_inode(w, Some(0)), "a new object of generation 0");
+        assert!(mark_is_this_inode(w, None), "unread: fails closed");
+        // by number (a file system with no generation): as before
+        let n = mark_word(FROZEN_SELF, None);
+        assert_eq!(n, FROZEN_SELF);
+        assert!(mark_is_this_inode(n, Some(1)) && mark_is_this_inode(n, None));
+        // the reach is kept whole, the bit never taken from a caller's reach
+        assert_eq!(mark_word(FROZEN_IGEN | FROZEN_CODE, None), FROZEN_CODE);
+        // the walk's verdict: the subtree freezes below it for its own inode only
+        let v = [7u64, w];
+        assert!(frozen_verdict_of(Some(&v), 7, 3, false, Some(0xdead_beef)));
+        assert!(!frozen_verdict_of(Some(&v), 7, 3, false, Some(0x1234)));
+        assert!(!frozen_verdict_of(Some(&v), 8, 3, false, Some(0xdead_beef)), "another window's");
+        assert!(!frozen_verdict_of(None, 7, 0, true, None));
+        let s = [7u64, mark_word(FROZEN_SELF, Some(5))];
+        assert!(frozen_verdict_of(Some(&s), 7, 0, false, Some(5)));
+        assert!(!frozen_verdict_of(Some(&s), 7, 1, false, Some(5)), "its own place only");
+        assert!(!frozen_verdict_of(Some(&s), 7, 0, false, Some(6)));
+        // an alias of the file's own inode only
+        let a = [7u64, mark_word(0, Some(9))];
+        assert!(alias_frozen(Some(&a), 7, Some(9)));
+        assert!(!alias_frozen(Some(&a), 7, Some(10)), "a new file on the freed number");
+        assert!(alias_frozen(Some(&a), 7, None), "unread: fails closed");
+    }
+
+    /// Lot 2.8g's fix round: the ioctls that give a file a new generation —
+    /// which would void a mark — by type and number, whatever the size or
+    /// direction bits (their 32-bit layouts); nothing else.
+    #[test]
+    fn the_ioctls_that_change_an_inode_s_generation_are_named() {
+        // _IOW('v', 2, long), _IOW('v', 2, int)
+        assert!(generation_ioctl(0x4008_7602));
+        assert!(generation_ioctl(0x4004_7602));
+        // ext4: _IOW('f', 4, long) SETVERSION_OLD, its 32-bit form; SWAP_BOOT _IO('f', 17)
+        assert!(generation_ioctl(0x4008_6604));
+        assert!(generation_ioctl(0x4004_6604));
+        assert!(generation_ioctl(0x0000_6611));
+        // reads of it, and the attribute ioctls, are not
+        assert!(!generation_ioctl(0x8008_7601), "FS_IOC_GETVERSION");
+        assert!(!generation_ioctl(0x8008_6603), "EXT4_IOC_GETVERSION");
+        assert!(!generation_ioctl(0x8008_6601), "FS_IOC_GETFLAGS");
+        assert!(!generation_ioctl(0x4008_6602), "FS_IOC_SETFLAGS");
+        assert!(!generation_ioctl(0x4004_9409), "FICLONE: a content ioctl, judged elsewhere");
     }
 }

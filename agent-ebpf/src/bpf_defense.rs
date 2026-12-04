@@ -343,7 +343,7 @@ unsafe fn task_exe_generation(task: *const u8) -> Option<u32> {
 /// Lot 2.4b (the fix round's lab, HPR): `inode`'s `i_generation` (`None`:
 /// unread, or the field's offset not resolved on this kernel).
 #[inline(always)]
-unsafe fn inode_generation(inode: *const u8) -> Option<u32> {
+pub(crate) unsafe fn inode_generation(inode: *const u8) -> Option<u32> {
     // SAFETY: the inode is read through the helper only.
     unsafe {
         let off = crate::btf_offsets::rt_armed(crate::btf_offsets::slot::INODE_I_GENERATION_OFFSET)?;

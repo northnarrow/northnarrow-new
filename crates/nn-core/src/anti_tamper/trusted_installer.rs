@@ -485,6 +485,29 @@ pub const FROZEN: &[(&str, Freeze)] = &[
     ("/etc/kernel", Freeze::Subtree),
     ("/usr/share/grub", Freeze::Subtree),
     ("/etc/os-release", Freeze::Subtree),
+    // Lot 2.8g's fix round (the review of #688, P1-1): the other hook
+    // directories a window's members run with `run-parts` (which follows a
+    // link): the kernel package's `linux-run-hooks` (Debian 13) runs
+    // `/usr/share/kernel/<type>.d` beside `/etc/kernel/<type>.d`, and
+    // `update-initramfs` runs `/etc/initramfs/post-update.d` after each
+    // rebuild (every initramfs-tools host)
+    ("/usr/share/kernel", Freeze::Subtree),
+    ("/etc/initramfs", Freeze::Subtree),
+    // (P1-2, P1-3) what members source or evaluate as code, outside the
+    // boot chain's own directories: cryptsetup's initramfs hook sources
+    // `conf-hook`; `ucf` (grub's postinst for `/etc/default/grub`, and
+    // every package that manages a file with it) sources `/etc/ucf.conf`;
+    // needrestart, which apt runs after every operation, evaluates its
+    // configuration and `conf.d` as Perl and runs `hook.d`, `notify.d` and
+    // `restart.d`; EL's selinux-policy scriptlets source
+    // `/etc/selinux/config` (the rest of `/etc/selinux`, the policy store,
+    // is written by `semanage` and `setsebool -P` outside any package
+    // operation: an ancestor only)
+    ("/etc/cryptsetup-initramfs", Freeze::Subtree),
+    ("/etc/ucf.conf", Freeze::Subtree),
+    ("/etc/needrestart", Freeze::Subtree),
+    ("/etc/selinux", Freeze::SelfOnly),
+    ("/etc/selinux/config", Freeze::Subtree),
 ];
 
 /// The frozen objects whose name is frozen in their parent directory
@@ -954,15 +977,60 @@ mod window_flow_tests {
 
     /// Lot 2.8g: the frozen names never pass the kernel's map of them (a
     /// name not written refuses every window: "a frozen object not
-    /// written") — every parent present, the worst case.
+    /// written") — every parent present, the worst case. Its fix round (the
+    /// review of #688, P3-2): with a quarter of the map left over, so that
+    /// a name added is a deliberate raise of the pinned map, never the last
+    /// slot.
     #[test]
     fn the_frozen_names_fit_the_kernel_s_map() {
         let n = frozen_names().len();
+        let max = common::wire::FROZEN_NAMES_MAX as usize;
+        assert!(n <= max, "{n} frozen names, the map holds {max}");
         assert!(
-            n <= common::wire::FROZEN_NAMES_MAX as usize,
-            "{n} frozen names, the map holds {}",
-            common::wire::FROZEN_NAMES_MAX
+            n * 4 <= max * 3,
+            "{n} frozen names of {max}: less than a quarter of the map left (raise it)"
         );
+    }
+
+    /// Lot 2.8g's fix round (the review of #688, P1-1, P1-2, P1-3): the
+    /// hook directories a window's members run with `run-parts`, and the
+    /// files they source or evaluate as code outside the boot chain's own
+    /// directories, are frozen whole and by their names (absent, they
+    /// cannot be made; present, not replaced); `/etc/selinux` only against
+    /// a rename (its policy store is written outside package operations).
+    #[test]
+    fn the_members_hook_directories_and_sourced_configuration_are_frozen_whole() {
+        for p in [
+            "/usr/share/kernel",
+            "/etc/initramfs",
+            "/etc/cryptsetup-initramfs",
+            "/etc/ucf.conf",
+            "/etc/needrestart",
+            "/etc/selinux/config",
+        ] {
+            assert!(FROZEN.contains(&(p, Freeze::Subtree)), "{p}");
+        }
+        assert!(FROZEN.contains(&("/etc/selinux", Freeze::SelfOnly)));
+        assert!(!FROZEN.contains(&("/etc/selinux", Freeze::Subtree)));
+        let names = frozen_names();
+        for (d, n) in [
+            ("/usr/share", "kernel"),
+            ("/etc", "initramfs"),
+            ("/etc", "cryptsetup-initramfs"),
+            ("/etc", "ucf.conf"),
+            ("/etc", "needrestart"),
+            ("/etc", "selinux"),
+            ("/etc/selinux", "config"),
+        ] {
+            assert!(
+                names.iter().any(|(pd, pn, _)| *pd == d && *pn == n),
+                "{d}/{n}: absent, it cannot be created; present, it cannot be replaced"
+            );
+        }
+        // localed writes these outside any package operation: declared, never frozen
+        for p in ["/etc/vconsole.conf", "/etc/locale.conf"] {
+            assert!(!FROZEN.iter().any(|(f, _)| *f == p), "{p}");
+        }
     }
 
     /// The fix round of #654 (P2-2, P2-4, decision 6): the system prefixes
