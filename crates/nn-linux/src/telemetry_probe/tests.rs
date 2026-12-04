@@ -1162,7 +1162,7 @@ const CHILD_START: u64 = 35_016;
 /// (never NN-L-AT-002's), and each is counted.
 #[test]
 fn the_child_s_refusals_the_window_s_ring_wrote_are_its_own() {
-    let probe = probe_with_round("w1");
+    let probe = probe_with_round(&make_nonce().unwrap());
     probe.set_child_start_for_tests(CHILD_START);
     let records = deny().records;
     assert!(
@@ -1202,7 +1202,7 @@ fn a_window_record_of_anyone_else_or_of_another_target_stays_signed() {
         window_record(K::OutsiderRefused, tgid, start, op, detail)
     };
     let target = e.ino.expect("the signal's target");
-    let probe = probe_with_round("w2");
+    let probe = probe_with_round(&make_nonce().unwrap());
     // its start not read: nothing names the child
     assert!(!probe.observe(&ours(CHILD, CHILD_START, e.op, target)));
     probe.set_child_start_for_tests(CHILD_START);
@@ -1227,7 +1227,7 @@ fn a_window_record_of_anyone_else_or_of_another_target_stays_signed() {
     assert_eq!(probe.window_taken_for_tests(), 0);
     // the round planned no deny attempt (a host-wide window): nothing taken
     let none = TelemetryProbe::for_tests(Duration::from_secs(60));
-    none.open_round_for_tests("w3", AGENT, EXE, window(), None);
+    none.open_round_for_tests(&make_nonce().unwrap(), AGENT, EXE, window(), None);
     none.set_child_start_for_tests(CHILD_START);
     assert!(!none.observe(&ours(CHILD, CHILD_START, e.op, target)));
     // the child's own, last: taken
