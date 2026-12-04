@@ -1,5 +1,5 @@
 # NorthNarrow — V2 validation campaign — frozen rule denominator.
-# version: 6
+# version: 7
 # frozen: 2026-10-15, before any V2 run (external audit NN-AUD-217, NN-AUD-235).
 # version 2 (2026-10-16, lab PR 163, before any V2 run): NN-L-NET-003 leaves
 # the Critical sub-gate (gate -), inactive until BUG-025 (no sensor produces
@@ -32,9 +32,12 @@
 # of the trusted-installer window per process tree's own ring: an outsider
 # refused, a member evicted — High, never lower — and the window's close,
 # Low; direct like NN-L-AT-001, Log only, out of the sub-gate). No new
-# technique or control row. 91 rows, sub-gate 29. Lot 2.8h (no new row): an
-# outsider's read-mode access (`ptrace_read`) during a window is Low, as
-# NN-L-AT-001 signs every one; every other outsider's refusal stays High.
+# technique or control row. 91 rows, sub-gate 29.
+# version 7 (2026-12-04, lot 2.8h, before any V2 run): no row changed.
+# NN-L-AT-002 signs an outsider's read-mode access (`ptrace_read`) during a
+# window Low, as NN-L-AT-001 signs every one (of the agent's processes, or of
+# a member of the window's tree: the record does not tell which); every
+# other outsider refusal and every eviction stay High. 91 rows, sub-gate 29.
 #
 # One row per rule the agent can record: the 86 rules the production engine
 # loads (decision::rules::default_rules_with_net) and NN-L-AT-001, NN-L-AT-002

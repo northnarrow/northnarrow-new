@@ -16986,3 +16986,27 @@ no level changed.
     not counted on that kernel), none failing. Every signed record of each
     round's chain is a case's own or a known kind; C64's `ENOENT` is as in
     every round since lot 2.2.
+  - Fix round after the independent review (no level change). A
+    read-mode refusal an outsider meets during a window is of a process
+    the agent protects: the agent's own, or a member of the window's tree
+    (the window's guard of its tree refuses that read too, and signs it
+    through the same record). The record cannot tell the two apart. It
+    now names its target as either, and its response is the hook's
+    verdict ("the kernel's outcome not observed"). The member's read is
+    decided Low as well: it is refused only while the window is open, and
+    process monitors read every process. An attach-mode access, a signal
+    and every other refusal of an outsider stay High. The Low applies to
+    an outsider's record of the outsider's class only. The window's ring
+    now carries the refused target's device, in four bytes of its
+    record's padding; the deny self-test takes a window record only on
+    its planned device, once per planned attempt. From 6.16 a member's
+    memory views are not refused at their open: declared in
+    KNOWN_LIMITATIONS. 12 mutants of the new decisions, each caught by a
+    named test. Lab, as measured (Ubuntu 24.04, 6.8, one round, a window
+    per process tree open): the benign harness had no finding; the deny
+    self-test's 25 window records were taken as its own and none of its
+    child's was signed; `ps -eLf` from outside the tree was refused reads
+    of the agent, its parse worker and its watchdog, and of the window's
+    root and its child, each `NN-L-AT-002` record Low, naming its target
+    as either and "the hook refused"; an outsider's attach, signal and
+    `set-property IOWeight=1` of the slice were refused and High.

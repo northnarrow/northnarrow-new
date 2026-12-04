@@ -1685,7 +1685,10 @@ mod tests {
         );
         for op in [Op::Ptrace, Op::Signal, Op::Unlink, Op::CgroupLimit] {
             let o = window_record_outcome(K::OutsiderRefused, Some(op), 6580);
-            assert!(o.starts_with("denied in kernel (outside the trusted"), "{op}: {o}");
+            assert!(
+                o.starts_with("denied in kernel (outside the trusted"),
+                "{op}: {o}"
+            );
         }
     }
 

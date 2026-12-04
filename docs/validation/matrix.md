@@ -9,7 +9,7 @@ The matrix itself is empty by design — V2–V4 populate it.
 
 | File | What it fixes | Version | Rows | sha256 (LF line endings) |
 |---|---|---|---|---|
-| [`v2-rules.tsv`](v2-rules.tsv) | the rule denominator and the Critical sub-gate | 6 | 91 | `39e7b4d4d33a4423302cee42baef98f5ac614e5a9e05fad44710e27552ba4923` |
+| [`v2-rules.tsv`](v2-rules.tsv) | the rule denominator and the Critical sub-gate | 7 | 91 | `425b278f77560c32263767acd90b05599d41a1bec1656fcdeff7b4fb2b4d64a4` |
 | [`v2-techniques.tsv`](v2-techniques.tsv) | the ATT&CK technique rows and their expected outcome | 2 | 62 | `f22ae7a6cf96db925177c4cf1d10ed3af0b70b53587e4b9d4f179cf4f767dbb9` |
 | [`v2-controls.tsv`](v2-controls.tsv) | one evasion row and one benign control per family | 2 | 22 | `f07c7a7f7cd83059f9bdc2f4993e98f87bd27b39a50277b7144b3f7f186162bd` |
 
@@ -84,10 +84,13 @@ Change log:
   NN-L-AT-002 (a record of the trusted-installer window per process tree's
   own ring: an outsider refused or a member evicted, High, never lower; the
   window's close, Low; direct like NN-L-AT-001, Log only, out of the
-  sub-gate). No new technique or control row. 91 rows, sub-gate 29. Lot
-  2.8h (no new row): an outsider's read-mode access (`ptrace_read`) during
-  a window is Low, as NN-L-AT-001 signs every one; every other outsider's
-  refusal stays High.
+  sub-gate). No new technique or control row. 91 rows, sub-gate 29.
+- `v2-rules.tsv` version 7 (2026-12-04, lot 2.8h, before any V2 run): no
+  row changed. NN-L-AT-002 signs an outsider's read-mode access
+  (`ptrace_read`) during a window Low, as NN-L-AT-001 signs every one (of
+  the agent's processes, or of a member of the window's tree: the record
+  does not tell which); every other outsider refusal and every eviction
+  stay High. 91 rows, sub-gate 29.
 
 ## Gate formulas (§13 Q1, as frozen)
 

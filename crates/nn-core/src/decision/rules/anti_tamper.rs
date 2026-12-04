@@ -2870,7 +2870,11 @@ mod tests {
         }
         let v = NnLAt001AntiTamperDenial.evaluate(&d).expect("signed");
         assert_eq!(v.severity, Severity::Low);
-        for words in ["to process 6580", "a member of its tree", "does not tell which"] {
+        for words in [
+            "to process 6580",
+            "a member of its tree",
+            "does not tell which",
+        ] {
             assert!(v.reasoning.contains(words), "{words}: {}", v.reasoning);
         }
         assert!(

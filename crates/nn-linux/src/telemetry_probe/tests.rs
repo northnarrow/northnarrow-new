@@ -1177,7 +1177,8 @@ fn the_child_s_refusals_the_window_s_ring_wrote_are_its_own() {
             CHILD,
             CHILD_START,
             e.op,
-            e.dev.map_or(0, |d| u32::try_from(d).expect("a planned device fits")),
+            e.dev
+                .map_or(0, |d| u32::try_from(d).expect("a planned device fits")),
             e.ino.unwrap_or(0),
         )
     };
@@ -1205,21 +1206,38 @@ fn a_window_record_is_taken_on_its_planned_device_once_per_attempt() {
     use nn_model::WindowRecordKind as K;
     let probe = probe_with_round(&make_nonce().unwrap());
     probe.set_child_start_for_tests(CHILD_START);
-    let rec = |op, dev: u32, detail| window_record(K::OutsiderRefused, CHILD, CHILD_START, op, dev, detail);
+    let rec = |op, dev: u32, detail| {
+        window_record(K::OutsiderRefused, CHILD, CHILD_START, op, dev, detail)
+    };
     let plan = deny().records;
     let of = |op| plan.iter().find(|e| e.op == op).copied().expect("planned");
     let sig = of(FsProtectOperation::Signal);
     let target = sig.ino.expect("the signal's target");
     let signal = deny::SIGNAL as u32;
-    assert!(!probe.observe(&rec(sig.op, libc::SIGTERM as u32, target)), "another signal");
+    assert!(
+        !probe.observe(&rec(sig.op, libc::SIGTERM as u32, target)),
+        "another signal"
+    );
     let unlink = of(FsProtectOperation::Unlink);
-    let (dev, ino) = (unlink.dev.expect("a device") as u32, unlink.ino.expect("an inode"));
-    assert!(!probe.observe(&rec(unlink.op, dev + 1, ino)), "another device");
+    let (dev, ino) = (
+        unlink.dev.expect("a device") as u32,
+        unlink.ino.expect("an inode"),
+    );
+    assert!(
+        !probe.observe(&rec(unlink.op, dev + 1, ino)),
+        "another device"
+    );
     let handle = FsProtectOperation::BpfHandle;
-    assert!(!probe.observe(&rec(handle, 3, 41)), "a BPF object of another kind");
+    assert!(
+        !probe.observe(&rec(handle, 3, 41)),
+        "a BPF object of another kind"
+    );
     assert_eq!(probe.window_taken_for_tests(), 0);
     assert!(probe.observe(&rec(sig.op, signal, target)));
-    assert!(!probe.observe(&rec(sig.op, signal, target)), "one per attempt");
+    assert!(
+        !probe.observe(&rec(sig.op, signal, target)),
+        "one per attempt"
+    );
     assert!(probe.observe(&rec(unlink.op, dev, ino)));
     assert!(!probe.observe(&rec(unlink.op, dev, ino)), "one per attempt");
     // the map's and the program's step, any id, each once
@@ -1238,8 +1256,14 @@ fn a_window_record_is_taken_on_its_planned_device_once_per_attempt() {
     let probe = TelemetryProbe::for_tests(Duration::from_secs(60));
     probe.open_round_for_tests(&make_nonce().unwrap(), AGENT, EXE, window(), Some(plan));
     probe.set_child_start_for_tests(CHILD_START);
-    assert!(!probe.observe(&rec(unlink.op, 0x0080_0002, 77)), "another device");
-    assert!(probe.observe(&rec(unlink.op, 0x0080_0001, 77)), "its low 32 bits");
+    assert!(
+        !probe.observe(&rec(unlink.op, 0x0080_0002, 77)),
+        "another device"
+    );
+    assert!(
+        probe.observe(&rec(unlink.op, 0x0080_0001, 77)),
+        "its low 32 bits"
+    );
 }
 
 /// The review of #687 (F2): a window record that arrives after its round
@@ -1298,7 +1322,14 @@ fn a_window_record_of_anyone_else_or_of_another_target_stays_signed() {
         .find(|e| e.op == FsProtectOperation::Signal)
         .expect("the signal step");
     let ours = |tgid: u32, start: u64, op: FsProtectOperation, detail: u64| {
-        window_record(K::OutsiderRefused, tgid, start, op, deny::SIGNAL as u32, detail)
+        window_record(
+            K::OutsiderRefused,
+            tgid,
+            start,
+            op,
+            deny::SIGNAL as u32,
+            detail,
+        )
     };
     let target = e.ino.expect("the signal's target");
     let probe = probe_with_round(&make_nonce().unwrap());

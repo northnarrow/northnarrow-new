@@ -657,7 +657,8 @@ impl DenyExpect {
         self.records.iter().position(|e| {
             !taken.get(e.slot).copied().unwrap_or(true)
                 && e.op == operation
-                && e.dev.is_none_or(|d| d & u64::from(u32::MAX) == u64::from(dev))
+                && e.dev
+                    .is_none_or(|d| d & u64::from(u32::MAX) == u64::from(dev))
                 && e.ino.is_none_or(|i| i == detail)
         })
     }
