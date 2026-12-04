@@ -3638,8 +3638,14 @@ mod tests {
         assert_eq!(w & 0xffff_ffff, FROZEN_SUBTREE | FROZEN_IGEN);
         assert_eq!(w >> 32, 0xdead_beef);
         assert!(mark_is_this_inode(w, Some(0xdead_beef)));
-        assert!(!mark_is_this_inode(w, Some(0xdead_bef0)), "the freed number's new object");
-        assert!(!mark_is_this_inode(w, Some(0)), "a new object of generation 0");
+        assert!(
+            !mark_is_this_inode(w, Some(0xdead_bef0)),
+            "the freed number's new object"
+        );
+        assert!(
+            !mark_is_this_inode(w, Some(0)),
+            "a new object of generation 0"
+        );
         assert!(mark_is_this_inode(w, None), "unread: fails closed");
         // by number (a file system with no generation): as before
         let n = mark_word(FROZEN_SELF, None);
@@ -3651,16 +3657,25 @@ mod tests {
         let v = [7u64, w];
         assert!(frozen_verdict_of(Some(&v), 7, 3, false, Some(0xdead_beef)));
         assert!(!frozen_verdict_of(Some(&v), 7, 3, false, Some(0x1234)));
-        assert!(!frozen_verdict_of(Some(&v), 8, 3, false, Some(0xdead_beef)), "another window's");
+        assert!(
+            !frozen_verdict_of(Some(&v), 8, 3, false, Some(0xdead_beef)),
+            "another window's"
+        );
         assert!(!frozen_verdict_of(None, 7, 0, true, None));
         let s = [7u64, mark_word(FROZEN_SELF, Some(5))];
         assert!(frozen_verdict_of(Some(&s), 7, 0, false, Some(5)));
-        assert!(!frozen_verdict_of(Some(&s), 7, 1, false, Some(5)), "its own place only");
+        assert!(
+            !frozen_verdict_of(Some(&s), 7, 1, false, Some(5)),
+            "its own place only"
+        );
         assert!(!frozen_verdict_of(Some(&s), 7, 0, false, Some(6)));
         // an alias of the file's own inode only
         let a = [7u64, mark_word(0, Some(9))];
         assert!(alias_frozen(Some(&a), 7, Some(9)));
-        assert!(!alias_frozen(Some(&a), 7, Some(10)), "a new file on the freed number");
+        assert!(
+            !alias_frozen(Some(&a), 7, Some(10)),
+            "a new file on the freed number"
+        );
         assert!(alias_frozen(Some(&a), 7, None), "unread: fails closed");
     }
 
@@ -3681,6 +3696,9 @@ mod tests {
         assert!(!generation_ioctl(0x8008_6603), "EXT4_IOC_GETVERSION");
         assert!(!generation_ioctl(0x8008_6601), "FS_IOC_GETFLAGS");
         assert!(!generation_ioctl(0x4008_6602), "FS_IOC_SETFLAGS");
-        assert!(!generation_ioctl(0x4004_9409), "FICLONE: a content ioctl, judged elsewhere");
+        assert!(
+            !generation_ioctl(0x4004_9409),
+            "FICLONE: a content ioctl, judged elsewhere"
+        );
     }
 }

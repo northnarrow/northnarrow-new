@@ -1553,7 +1553,12 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
     .unwrap();
     in_order(
         body(&w, "name_frozen"),
-        &["if !name_frozen_at(dentry, parent, generation, 0) {", "return 0;", "emit_attempt(op, dir)", "1"],
+        &[
+            "if !name_frozen_at(dentry, parent, generation, 0) {",
+            "return 0;",
+            "emit_attempt(op, dir)",
+            "1",
+        ],
     )
     .unwrap();
     // lot 2.8g's fix round (a mark dies with its inode): the generation
@@ -1570,7 +1575,11 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
     .unwrap();
     in_order(
         body(&w, "nn_tree_generation_ioctl"),
-        &["outsider_in_window().is_none()", "emit_attempt(FS_OP_IOCTL, key)", "1"],
+        &[
+            "outsider_in_window().is_none()",
+            "emit_attempt(FS_OP_IOCTL, key)",
+            "1",
+        ],
     )
     .unwrap();
     {

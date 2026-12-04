@@ -1066,8 +1066,19 @@ mod window_flow_tests {
         ] {
             assert!(FROZEN.contains(&(p, Freeze::Subtree)), "{p}");
         }
-        assert!(FROZEN.contains(&("/etc/selinux", Freeze::SelfOnly)));
-        assert!(!FROZEN.contains(&("/etc/selinux", Freeze::Subtree)));
+        // the directories of these files only against a rename: certificates,
+        // keys and other services' settings are written in them outside any
+        // package operation
+        for p in [
+            "/etc/selinux",
+            "/etc/ssl",
+            "/etc/pki",
+            "/etc/pki/tls",
+            "/etc/sysconfig",
+        ] {
+            assert!(FROZEN.contains(&(p, Freeze::SelfOnly)), "{p}");
+            assert!(!FROZEN.contains(&(p, Freeze::Subtree)), "{p}");
+        }
         let names = frozen_names();
         for (d, n) in [
             ("/usr/share", "kernel"),

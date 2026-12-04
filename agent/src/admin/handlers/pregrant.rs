@@ -380,13 +380,18 @@ pub(in crate::admin) fn check(
     let mut report = PregrantReport::default();
     let read = paths.len();
     let hooks = read + links_only.len();
-    let all: Vec<&PathBuf> = paths.iter().chain(&links_only).chain(&frozen_links).collect();
+    let all: Vec<&PathBuf> = paths
+        .iter()
+        .chain(&links_only)
+        .chain(&frozen_links)
+        .collect();
     let mode = |i: usize| if i < hooks { Judge::Hook } else { Judge::Place };
     // lot 2.8g's fix round: the places to hold, from the links accepted
     let mut holding: Vec<PathBuf> = Vec::new();
     for (i, p) in all.iter().enumerate().take(MAX_CHECKED) {
         if is_link(p) {
-            if let Ok(j) = judge_link_in(Path::new(&shown_of(p)), &step, &|q| held.hold(q), mode(i)) {
+            if let Ok(j) = judge_link_in(Path::new(&shown_of(p)), &step, &|q| held.hold(q), mode(i))
+            {
                 for f in j.free {
                     if !holding.contains(&f) {
                         holding.push(f);
@@ -508,15 +513,7 @@ pub(in crate::admin) fn check(
     }
     // lot 2.8g's fix round (the review of #688, P3-5): a mask holds by the
     // device node it names — the null device, or refused
-    if masks > 0 && !null_device(Path::new(MASK)) {
-        report.foreign.push(Foreign {
-            path: MASK.to_string(),
-            sha256: [0; 32],
-            why: "a link that leads out of the frozen code",
-            kind: Kind::Hook,
-            what: format!("{masks} masks name {MASK}, which is not the null device (char 1:3)"),
-        });
-    }
+    report.foreign.extend(mask_not_null(masks, Path::new(MASK)));
     report.millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     report
 }
@@ -527,6 +524,25 @@ fn absent(e: &std::io::Error) -> bool {
         e.kind(),
         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
     )
+}
+
+/// Lot 2.8g's fix round (the review of #688, P3-5): the masks found (links
+/// to `mask`, [`MASK`]) hold only if `mask` is the null device; otherwise
+/// what the check names.
+fn mask_not_null(masks: usize, mask: &Path) -> Option<Foreign> {
+    if masks == 0 || null_device(mask) {
+        return None;
+    }
+    Some(Foreign {
+        path: mask.display().to_string(),
+        sha256: [0; 32],
+        why: "a link that leads out of the frozen code",
+        kind: Kind::Hook,
+        what: format!(
+            "{masks} masks name {}, which is not the null device (char 1:3)",
+            mask.display()
+        ),
+    })
 }
 
 /// Lot 2.8g's fix round (the review of #688, P3-5): whether `p` is the null
@@ -784,9 +800,11 @@ fn resolve_from(
                             format!("{} is not code-class, {}", next.display(), past(f))
                         })
                     }
-                    Some(f) if !todo.is_empty() => {
-                        Err(format!("{} is not a directory, {}", next.display(), past(f)))
-                    }
+                    Some(f) if !todo.is_empty() => Err(format!(
+                        "{} is not a directory, {}",
+                        next.display(),
+                        past(f)
+                    )),
                     _ => Ok(Judged { at: next, free }),
                 };
             }
@@ -808,9 +826,16 @@ fn resolve_from(
 /// The place `path` (absolute) is at, all links followed (no place
 /// judged); `None` when it does not exist or cannot be read.
 fn place_of(path: &Path, step: &dyn Fn(&Path) -> std::io::Result<Step>) -> Option<PathBuf> {
-    let p = resolve_from(PathBuf::from("/"), parts(path), step, &|_| Hold::Held, 0, Judge::Hook)
-        .ok()?
-        .at;
+    let p = resolve_from(
+        PathBuf::from("/"),
+        parts(path),
+        step,
+        &|_| Hold::Held,
+        0,
+        Judge::Hook,
+    )
+    .ok()?
+    .at;
     matches!(step(&p), Ok(Step::Dir | Step::File { .. })).then_some(p)
 }
 
@@ -889,11 +914,22 @@ pub(in crate::admin) fn judge_link_in(
     hold: &dyn Fn(&Path) -> Hold,
     mode: Judge,
 ) -> std::result::Result<Judged, String> {
-    let itself = |at: PathBuf| Judged { at, free: Vec::new() };
+    let itself = |at: PathBuf| Judged {
+        at,
+        free: Vec::new(),
+    };
     let (Some(dir), Some(name)) = (link.parent(), link.file_name()) else {
         return Ok(itself(link.to_path_buf()));
     };
-    let dir = resolve_from(PathBuf::from("/"), parts(dir), step, &|_| Hold::Held, 0, mode)?.at;
+    let dir = resolve_from(
+        PathBuf::from("/"),
+        parts(dir),
+        step,
+        &|_| Hold::Held,
+        0,
+        mode,
+    )?
+    .at;
     let at = dir.join(name);
     let target = match step(&at) {
         Ok(Step::Link(t)) => t,
@@ -1831,8 +1867,14 @@ mod tests {
         held.prefixes.push(PathBuf::from("/opt"));
         held.prefixes.push(PathBuf::from("/boot"));
         for (l, why) in [
-            ("/etc/kernel/postinst.d/boot-hook", "/boot is outside the frozen code"),
-            ("/etc/kernel/postinst.d/opt-hook", "/opt is outside the frozen code"),
+            (
+                "/etc/kernel/postinst.d/boot-hook",
+                "/boot is outside the frozen code",
+            ),
+            (
+                "/etc/kernel/postinst.d/opt-hook",
+                "/opt is outside the frozen code",
+            ),
         ] {
             let e = judge_link(Path::new(l), &fs, &|p| held.hold(p)).unwrap_err();
             assert!(e.contains(why), "{l}: {e}");
@@ -1849,7 +1891,10 @@ mod tests {
             ("/usr", dir()),
             ("/usr/share", dir()),
             ("/usr/share/update-notifier", dir()),
-            ("/usr/share/update-notifier/notify-reboot-required", file(true)),
+            (
+                "/usr/share/update-notifier/notify-reboot-required",
+                file(true),
+            ),
             ("/usr/share/a", dir()),
             ("/usr/share/a/b", dir()),
             ("/usr/share/a/b/hook", file(true)),
@@ -1904,7 +1949,10 @@ mod tests {
         };
         let db = Db(HashMap::new());
         let named = |r: &PregrantReport| -> Vec<(String, String)> {
-            r.foreign.iter().map(|f| (f.path.clone(), f.what.clone())).collect()
+            r.foreign
+                .iter()
+                .map(|f| (f.path.clone(), f.what.clone()))
+                .collect()
         };
         // what the link names is the plan's own object (`/usr/local`'s
         // mark): only the places before it are held for the window
@@ -1916,16 +1964,23 @@ mod tests {
                 Ok(())
             });
             assert!(r.foreign.is_empty(), "{target}: {:?}", named(&r));
-            assert_eq!(asked, way.iter().map(PathBuf::from).collect::<Vec<_>>(), "{target}");
+            assert_eq!(
+                asked,
+                way.iter().map(PathBuf::from).collect::<Vec<_>>(),
+                "{target}"
+            );
             // a place the window cannot hold: named, and the link with it
-            let r = check(Some(root), &db, &mut |p| Err(format!("{} refused", p.display())));
+            let r = check(Some(root), &db, &mut |p| {
+                Err(format!("{} refused", p.display()))
+            });
             let n = named(&r);
             assert!(
                 n.iter().any(|(p, w)| p == way[0] && w.contains("refused")),
                 "{target}: {n:?}"
             );
             assert!(
-                n.iter().any(|(p, w)| p == "/usr/local" && w.contains("is not held for the window")),
+                n.iter()
+                    .any(|(p, w)| p == "/usr/local" && w.contains("is not held for the window")),
                 "{target}: {n:?}"
             );
         }
@@ -1963,6 +2018,13 @@ mod tests {
             "etc/needrestart/conf.d",
             "etc/selinux",
             "usr/share/debconf",
+            "etc/ssl",
+            "etc/pki/tls",
+            "etc/crypto-policies/back-ends",
+            "usr/share/crypto-policies/DEFAULT",
+            "etc/sysconfig",
+            "etc/default",
+            "run/kernel",
         ] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
@@ -1978,6 +2040,21 @@ mod tests {
             "etc/ucf.conf",
             "etc/selinux/config",
             "usr/share/debconf/confmodule",
+            // the fix round's inventory (lab case C131)
+            "etc/selinux/semanage.conf",
+            "run/kernel/install.conf",
+            "etc/debconf.conf",
+            "etc/kernel-img.conf",
+            "etc/ssl/openssl.cnf",
+            "etc/pki/tls/openssl.cnf",
+            "etc/crypto-policies/back-ends/openssl.config",
+            "usr/share/crypto-policies/DEFAULT/openssl.txt",
+            "etc/sysconfig/kernel",
+            "etc/sysconfig/kdump",
+            "etc/selinux/.config_backup",
+            "etc/default/mdadm",
+            "etc/default/intel-microcode",
+            "etc/default/amd64-microcode",
         ];
         for l in links {
             ln(l);
@@ -2043,8 +2120,10 @@ mod tests {
         let r = check(Some(root), &Db(HashMap::new()), &mut |_| Ok(()));
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(
-            r.foreign.iter().any(|f| f.path == "/etc/kernel/postinst.d"
-                && f.why == "a place the check cannot read"),
+            r.foreign
+                .iter()
+                .any(|f| f.path == "/etc/kernel/postinst.d"
+                    && f.why == "a place the check cannot read"),
             "{:?}",
             r.foreign
         );
@@ -2061,5 +2140,19 @@ mod tests {
         std::fs::write(&f, b"").unwrap();
         assert!(!null_device(&f));
         assert!(!null_device(&dir.path().join("none")));
+        // the masks found are named unless what they name is the null device
+        for (masks, mask, named) in [
+            (2, Path::new("/dev/zero"), true),
+            (1, f.as_path(), true),
+            (2, Path::new("/dev/null"), false),
+            (0, Path::new("/dev/zero"), false),
+        ] {
+            let r = mask_not_null(masks, mask);
+            assert_eq!(r.is_some(), named, "{masks} {}", mask.display());
+            if let Some(r) = r {
+                assert_eq!(r.kind, Kind::Hook);
+                assert!(r.what.contains("not the null device"), "{}", r.what);
+            }
+        }
     }
 }

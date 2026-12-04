@@ -2429,7 +2429,9 @@ fn hold_place(
         _ => None,
     });
     let word = match planned {
-        Some(w) if common::window_tree::mark_is_this_inode(w, l.igen) => w | common::wire::FROZEN_SELF,
+        Some(w) if common::window_tree::mark_is_this_inode(w, l.igen) => {
+            w | common::wire::FROZEN_SELF
+        }
         // (the adversarial pass of the fix round, D2) its number another
         // object's since the plan: never a mark for a generation gone
         Some(_) => {
@@ -2614,7 +2616,10 @@ pub fn freeze_plan(
 /// window half-armed; the plan that does not fit refuses it before
 /// anything is written, named.
 pub fn plan_fits(plan: &[FreezeMark]) -> std::result::Result<(), String> {
-    let names = plan.iter().filter(|m| matches!(m, FreezeMark::Name(..))).count();
+    let names = plan
+        .iter()
+        .filter(|m| matches!(m, FreezeMark::Name(..)))
+        .count();
     let inodes = plan.len() - names;
     if names > common::wire::FROZEN_NAMES_MAX as usize {
         return Err(format!(
@@ -2640,7 +2645,8 @@ pub fn plan_fits(plan: &[FreezeMark]) -> std::result::Result<(), String> {
 /// `Ok(None)`; any other error is `Err` (the review of #688, P3-3: an
 /// unreadable frozen place refuses the window, never "absent").
 pub fn look_host(path: &Path) -> std::result::Result<Option<Look>, String> {
-    let absent = |e: &std::io::Error| matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR));
+    let absent =
+        |e: &std::io::Error| matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR));
     let named = |e: std::io::Error| format!("{}: {e}", path.display());
     let link = match antitamper_bpf::kernel_roots::symlink_metadata(path) {
         Ok(m) => m.file_type().is_symlink(),
@@ -2707,7 +2713,14 @@ fn generation_of(f: &std::fs::File) -> std::io::Result<Option<u32>> {
 fn generation_answer(r: std::io::Result<u32>) -> std::io::Result<Option<u32>> {
     match r {
         Ok(g) => Ok(Some(g)),
-        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTTY | libc::EOPNOTSUPP | libc::EINVAL)) => Ok(None),
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::ENOTTY | libc::EOPNOTSUPP | libc::EINVAL)
+            ) =>
+        {
+            Ok(None)
+        }
         Err(e) => Err(e),
     }
 }
@@ -4902,7 +4915,8 @@ mod tests {
             } else {
                 format!(" word {:#x}", value[1])
             };
-            self.ops.push(format!("alias {} gen {}{word}", key.ino, value[0]));
+            self.ops
+                .push(format!("alias {} gen {}{word}", key.ino, value[0]));
             Ok(())
         }
         fn put_frozen_mount(
@@ -5104,15 +5118,22 @@ mod tests {
             "{e}"
         );
         assert!(!e.contains("alias-of-ls"), "{e}");
-        let e = aliases_before(&mut FakeMaps::default(), &CensusReader(None, BTreeMap::new()), 7)
-            .err()
-            .unwrap();
+        let e = aliases_before(
+            &mut FakeMaps::default(),
+            &CensusReader(None, BTreeMap::new()),
+            7,
+        )
+        .err()
+        .unwrap();
         assert!(e.contains("cannot be taken"), "{e}");
         // lot 2.8g's fix round: each mark with the file's own generation,
         // read again by its frozen path; another object there now (its key
         // another): by number
         let gen_look = |ino: u64| Look {
-            key: InodeKey { dev: 8 << 20 | 1, ino },
+            key: InodeKey {
+                dev: 8 << 20 | 1,
+                ino,
+            },
             igen: Some(0x55),
             place: PathBuf::new(),
             mnt: 1,
@@ -5126,7 +5147,10 @@ mod tests {
         assert_eq!(
             maps.ops,
             [
-                format!("alias 10 gen 7 word {:#x}", common::window_tree::mark_word(0, Some(0x55))),
+                format!(
+                    "alias 10 gen 7 word {:#x}",
+                    common::window_tree::mark_word(0, Some(0x55))
+                ),
                 "alias 11 gen 7".to_string()
             ]
         );
@@ -7198,8 +7222,8 @@ mod tests {
     /// the mark is by number, as before.
     #[test]
     fn the_plan_s_marks_carry_their_inodes_generations() {
-        use common::wire::{FROZEN_IGEN, FROZEN_SELF, FROZEN_SUBTREE};
         use common::window_tree::mark_word;
+        use common::wire::{FROZEN_IGEN, FROZEN_SELF, FROZEN_SUBTREE};
         let look = |p: &Path| -> std::result::Result<Option<Look>, String> {
             Ok(match p.to_str().unwrap_or_default() {
                 "/" => Some(dir_look("/", 1, Some(11))),
@@ -7215,7 +7239,10 @@ mod tests {
             InodeKey { dev: 8, ino: 30 },
             mark_word(FROZEN_SUBTREE, Some(300))
         )));
-        assert_eq!(mark_word(FROZEN_SUBTREE, Some(300)), FROZEN_SUBTREE | FROZEN_IGEN | (300 << 32));
+        assert_eq!(
+            mark_word(FROZEN_SUBTREE, Some(300)),
+            FROZEN_SUBTREE | FROZEN_IGEN | (300 << 32)
+        );
         assert!(plan.contains(&FreezeMark::Inode(InodeKey { dev: 8, ino: 9 }, FROZEN_SELF)));
         let name = |dir, n: &str| common::wire::FrozenName {
             dir,
@@ -7296,13 +7323,28 @@ mod tests {
             dir: InodeKey { dev: 8, ino: 3 },
             name: common::window_tree::name_words4(b"os-release"),
         };
-        assert!(plan.iter().any(|m| matches!(m, FreezeMark::Name(n, _) if *n == name)));
+        assert!(
+            plan.iter()
+                .any(|m| matches!(m, FreezeMark::Name(n, _) if *n == name))
+        );
         for other in [
-            Look { mnt: 2, ..target.clone() },
-            Look { place: PathBuf::from("/srv/os-release"), ..target.clone() },
-            Look { link: false, ..target.clone() },
+            Look {
+                mnt: 2,
+                ..target.clone()
+            },
+            Look {
+                place: PathBuf::from("/srv/os-release"),
+                ..target.clone()
+            },
+            Look {
+                link: false,
+                ..target.clone()
+            },
         ] {
-            assert!(marked(&freeze_plan(&look_with(other.clone())).unwrap()), "{other:?}");
+            assert!(
+                marked(&freeze_plan(&look_with(other.clone())).unwrap()),
+                "{other:?}"
+            );
         }
     }
 
@@ -7321,17 +7363,25 @@ mod tests {
                 common::wire::FROZEN_SUBTREE,
             )
         };
-        let inode = |i: u64| FreezeMark::Inode(InodeKey { dev: 8, ino: i }, common::wire::FROZEN_SUBTREE);
+        let inode =
+            |i: u64| FreezeMark::Inode(InodeKey { dev: 8, ino: i }, common::wire::FROZEN_SUBTREE);
         let names_max = common::wire::FROZEN_NAMES_MAX as u64;
         let inodes_max = (common::wire::FROZEN_INODES_MAX as usize - DYNAMIC_HOLDS_MAX) as u64;
-        let fits: Vec<FreezeMark> = (0..names_max).map(name).chain((0..inodes_max).map(inode)).collect();
+        let fits: Vec<FreezeMark> = (0..names_max)
+            .map(name)
+            .chain((0..inodes_max).map(inode))
+            .collect();
         assert_eq!(plan_fits(&fits), Ok(()));
         let mut names = fits.clone();
         names.push(name(names_max));
         assert!(plan_fits(&names).unwrap_err().contains("names, more than"));
         let mut inodes = fits;
         inodes.push(inode(inodes_max));
-        assert!(plan_fits(&inodes).unwrap_err().contains("held directories, more than"));
+        assert!(
+            plan_fits(&inodes)
+                .unwrap_err()
+                .contains("held directories, more than")
+        );
         // the arming: refused, nothing frozen left
         let mut host = window_run_host();
         host.freeze = names;
@@ -7359,19 +7409,28 @@ mod tests {
     /// held, named.
     #[test]
     fn the_places_the_check_holds_are_marked_rename_only_for_the_window() {
-        use common::wire::{FROZEN_CODE, FROZEN_SELF};
         use common::window_tree::mark_word;
+        use common::wire::{FROZEN_CODE, FROZEN_SELF};
         let mut host = window_run_host();
-        host.looks.insert("/usr/share/update-notifier".into(), dir_look("/usr/share/update-notifier", 90, Some(9)));
-        host.looks.insert("/opt".into(), dir_look("/opt", 5, Some(5)));
-        host.looks.insert("/opt/swapped".into(), dir_look("/opt/swapped", 6, Some(6)));
+        host.looks.insert(
+            "/usr/share/update-notifier".into(),
+            dir_look("/usr/share/update-notifier", 90, Some(9)),
+        );
+        host.looks
+            .insert("/opt".into(), dir_look("/opt", 5, Some(5)));
+        host.looks
+            .insert("/opt/swapped".into(), dir_look("/opt/swapped", 6, Some(6)));
         host.swapped = Some("/opt/swapped".into());
         for i in 0..20u64 {
-            host.looks.insert(format!("/d{i}"), dir_look("/d", 100 + i, None));
+            host.looks
+                .insert(format!("/d{i}"), dir_look("/d", 100 + i, None));
         }
         let opt_word = mark_word(FROZEN_CODE, Some(5));
         host.freeze = vec![FreezeMark::Inode(InodeKey { dev: 8, ino: 5 }, opt_word)];
-        struct HoldGate(Vec<&'static str>, Vec<std::result::Result<InodeKey, String>>);
+        struct HoldGate(
+            Vec<&'static str>,
+            Vec<std::result::Result<InodeKey, String>>,
+        );
         impl ArmGate for HoldGate {
             fn while_pending(
                 &mut self,
@@ -7384,7 +7443,13 @@ mod tests {
             }
         }
         let mut gate = HoldGate(
-            vec!["/usr/share/update-notifier", "/opt", "/none", "/unreadable", "/opt/swapped"],
+            vec![
+                "/usr/share/update-notifier",
+                "/opt",
+                "/none",
+                "/unreadable",
+                "/opt/swapped",
+            ],
             Vec::new(),
         );
         let ov = flow_override();
@@ -7401,9 +7466,19 @@ mod tests {
         .expect("armed");
         assert_eq!(gate.1[0], Ok(InodeKey { dev: 8, ino: 90 }));
         assert_eq!(gate.1[1], Ok(InodeKey { dev: 8, ino: 5 }));
-        assert!(gate.1[2].as_ref().unwrap_err().contains("/none does not exist"));
+        assert!(
+            gate.1[2]
+                .as_ref()
+                .unwrap_err()
+                .contains("/none does not exist")
+        );
         assert!(gate.1[3].as_ref().unwrap_err().contains("EIO"));
-        assert!(gate.1[4].as_ref().unwrap_err().contains("changed while it was being held"));
+        assert!(
+            gate.1[4]
+                .as_ref()
+                .unwrap_err()
+                .contains("changed while it was being held")
+        );
         assert!(maps.frozen.contains(&FreezeMark::Inode(
             InodeKey { dev: 8, ino: 90 },
             mark_word(FROZEN_SELF, Some(9))
@@ -7417,7 +7492,10 @@ mod tests {
         let mut held = Vec::new();
         for i in 0..DYNAMIC_HOLDS_MAX {
             let p = format!("/d{i}");
-            assert!(hold_place(&mut maps, &host, &[], 3, &mut held, Path::new(&p)).is_ok(), "{p}");
+            assert!(
+                hold_place(&mut maps, &host, &[], 3, &mut held, Path::new(&p)).is_ok(),
+                "{p}"
+            );
         }
         let e = hold_place(&mut maps, &host, &[], 3, &mut held, Path::new("/d17")).unwrap_err();
         assert!(e.contains("more than 16"), "{e}");
@@ -7459,9 +7537,21 @@ mod tests {
         // the reach bits, the generation's flag and value aside
         const REACH: u64 = 0x1f;
         let plan = freeze_plan(&look_with("/srv/local")).unwrap();
-        assert_eq!(word(&plan, 50) & REACH, FROZEN_SELF | FROZEN_CODE, "{plan:?}");
-        assert_eq!(word(&plan, 51) & REACH, FROZEN_SUBTREE | FROZEN_CODE, "{plan:?}");
-        assert_eq!(word(&plan, 2) & REACH, FROZEN_CODE | FROZEN_SELF, "/usr's own");
+        assert_eq!(
+            word(&plan, 50) & REACH,
+            FROZEN_SELF | FROZEN_CODE,
+            "{plan:?}"
+        );
+        assert_eq!(
+            word(&plan, 51) & REACH,
+            FROZEN_SUBTREE | FROZEN_CODE,
+            "{plan:?}"
+        );
+        assert_eq!(
+            word(&plan, 2) & REACH,
+            FROZEN_CODE | FROZEN_SELF,
+            "/usr's own"
+        );
         let plan = freeze_plan(&look_with("/opt/local")).unwrap();
         assert_eq!(word(&plan, 50) & REACH, FROZEN_SELF, "{plan:?}");
         assert_eq!(word(&plan, 51) & REACH, FROZEN_SUBTREE, "{plan:?}");
@@ -7488,13 +7578,18 @@ mod tests {
             fn look(&self, _: &Path) -> std::result::Result<Option<Look>, String> {
                 let i = self.0.get();
                 self.0.set(i + 1);
-                Ok(Some(dir_look("/usr/share/x", 30, self.1[(i as usize).min(self.1.len() - 1)])))
+                Ok(Some(dir_look(
+                    "/usr/share/x",
+                    30,
+                    self.1[(i as usize).min(self.1.len() - 1)],
+                )))
             }
         }
         let mut maps = FakeMaps::default();
         let mut held = Vec::new();
         let r = Swapping(std::cell::Cell::new(0), vec![Some(4), Some(5)]);
-        let e = hold_place(&mut maps, &r, &[], 3, &mut held, Path::new("/usr/share/x")).unwrap_err();
+        let e =
+            hold_place(&mut maps, &r, &[], 3, &mut held, Path::new("/usr/share/x")).unwrap_err();
         assert!(e.contains("changed while it was being held"), "{e}");
         let r = Swapping(std::cell::Cell::new(0), vec![Some(4)]);
         let mut held = Vec::new();
@@ -7507,10 +7602,28 @@ mod tests {
         )];
         let r = Swapping(std::cell::Cell::new(0), vec![Some(5)]);
         let mut held = Vec::new();
-        let e = hold_place(&mut maps, &r, &plan, 3, &mut held, Path::new("/usr/share/x")).unwrap_err();
+        let e = hold_place(
+            &mut maps,
+            &r,
+            &plan,
+            3,
+            &mut held,
+            Path::new("/usr/share/x"),
+        )
+        .unwrap_err();
         assert!(e.contains("changed since the freeze's plan"), "{e}");
         let r = Swapping(std::cell::Cell::new(0), vec![Some(4)]);
-        assert!(hold_place(&mut maps, &r, &plan, 3, &mut held, Path::new("/usr/share/x")).is_ok());
+        assert!(
+            hold_place(
+                &mut maps,
+                &r,
+                &plan,
+                3,
+                &mut held,
+                Path::new("/usr/share/x")
+            )
+            .is_ok()
+        );
     }
 
     /// Lot 2.8g's fix round (the adversarial pass, M10): a file system's
