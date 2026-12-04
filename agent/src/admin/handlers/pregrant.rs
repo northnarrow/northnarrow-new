@@ -2182,7 +2182,10 @@ mod tests {
             ),
             ("/etc/pam.d/postlogin", link("../authselect/postlogin")),
             ("/etc/pam.d/su", link("/srv/pam/su")),
-            ("/etc/pam.d/common-session", link("../authselect/password-auth")),
+            (
+                "/etc/pam.d/common-session",
+                link("../authselect/password-auth"),
+            ),
             ("/etc/authselect", dir()),
             ("/etc/authselect/system-auth", file(false)),
             ("/etc/authselect/postlogin", file(false)),

@@ -7770,7 +7770,7 @@ mod tests {
             let shut = root.join("shut");
             std::fs::create_dir(&shut).unwrap();
             std::fs::write(shut.join("x"), b"x").unwrap();
-            std::fs::set_permissions(&shut, std::os::unix::fs::PermissionsExt::from_mode(0))
+            std::fs::set_permissions(&shut, std::os::unix::fs::PermissionsExt::from_mode(0o000))
                 .unwrap();
             let e = look_host(&shut.join("x")).unwrap_err();
             std::fs::set_permissions(&shut, std::os::unix::fs::PermissionsExt::from_mode(0o755))
