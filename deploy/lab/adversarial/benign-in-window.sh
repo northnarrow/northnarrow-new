@@ -31,7 +31,26 @@ say() {   # <id> <rc> <what>: a case's line; a failed case fails the run
     echo "=== CASE $1: rc=$2 $3"
     [[ $2 == 0 || $2 == N/A ]] || fail=1
 }
+pkg_idle() {   # no package transaction holds dpkg's or rpm's lock (600 s at most): a window asked meanwhile is
+               # refused by design (the guest's unattended-upgrades)
+    local i l held
+    for i in $(seq 1 600); do
+        held=
+        for l in /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/rpm/.rpm.lock /usr/lib/sysimage/rpm/.rpm.lock; do
+            # /proc/locks, never fuser: fuser reads every process's descriptors, the agent's
+            # too, which its self-protection refuses and signs (a lab artefact, not a workload's)
+            [[ -e $l ]] && awk -v i="$(stat -c %i "$l")" '{ for (k = 1; k <= NF; k++)
+                if ($k ~ /^[0-9a-f]+:[0-9a-f]+:[0-9]+$/) { split($k, a, ":"); if (a[3] == i) f = 1 } }
+                END { exit !f }' /proc/locks && { held=$l; break; }
+        done
+        [[ -z $held ]] && return 0
+        (( i == 1 )) && echo "a package transaction holds $held: waiting for it to end" >&2
+        sleep 1
+    done
+    return 1
+}
 window() {   # <secs> <command…>: the command as a window's tree, its rc
+    pkg_idle || echo "a package transaction still holds its lock after 600 s" >&2
     timeout $(( $1 + 60 )) "$NNADMIN" window-run --key "$KEY" --window-secs "$1" -- "${@:2}" </dev/null
 }
 holder() {   # <file> <secs>: a shared writable mapping of <file>, stored to, held <secs>
@@ -152,6 +171,76 @@ elif command -v dnf >/dev/null && rpm -q chrony >/dev/null 2>&1; then
     fi
 else
     say B03 N/A "no apt-get with a sandboxed systemd-timesyncd unit, no dnf with chrony"
+fi
+
+# ── lot 2.8g: the boot chain rebuilt by a window's own tree — the running
+# kernel's package reinstalled (its maintainer scripts run the kernel's
+# hooks: the initramfs and the boot loader's configuration rebuilt), then
+# the initramfs and the boot loader's configuration rebuilt by hand, each in
+# a window of its own: the window's tree reads and writes the configuration
+# the freeze holds against outsiders. Then the operator, outside any window,
+# edits that configuration (a comment appended to /etc/default/grub and cut
+# back, a file made and removed in its grub.d): never refused.
+archive_down() { grep -qiE 'could not resolve|unable to fetch|failed to fetch|temporary failure|cannot download|curl error|failed to download|no package .* available|not available|unable to locate' "$1"; }
+KREL=$(uname -r)
+if command -v dpkg >/dev/null && kpkg=$(dpkg -S "/boot/vmlinuz-$KREL" 2>/dev/null | cut -d: -f1) && [[ -n $kpkg ]]; then
+    window 1500 /usr/bin/apt-get install --reinstall -y -q "$kpkg" > "$W/b20.log" 2>&1
+    rc=$?
+    if (( rc != 0 )) && archive_down "$W/b20.log"; then
+        say B20 N/A "apt-get install --reinstall $kpkg: no archive reachable, or this version is gone from it"
+    else
+        say B20 "$rc" "apt-get install --reinstall $kpkg (its postinst runs /etc/kernel/postinst.d: the initramfs and grub.cfg rebuilt), in a window $(grep -m1 -oE 'update-initramfs: Generating [^ ]+|Generating grub configuration file' "$W/b20.log" | tr '\n' ' ')"
+    fi
+elif command -v rpm >/dev/null && kpkg=$(rpm -qf "/lib/modules/$KREL/vmlinuz" 2>/dev/null) && [[ -n $kpkg ]]; then
+    window 1500 /usr/bin/dnf reinstall -y -q "$kpkg" > "$W/b20.log" 2>&1
+    rc=$?
+    if (( rc != 0 )) && archive_down "$W/b20.log"; then
+        say B20 N/A "dnf reinstall $kpkg: no repository reachable, or this version is gone from it"
+    else
+        say B20 "$rc" "dnf reinstall $kpkg (kernel-install: dracut and the boot entry rebuilt), in a window"
+    fi
+else
+    say B20 N/A "the running kernel ($KREL) is no package's here"
+fi
+if command -v update-initramfs >/dev/null; then
+    window 900 /usr/sbin/update-initramfs -u -k "$KREL" > "$W/b21.log" 2>&1
+    say B21 $? "update-initramfs -u -k $KREL (mkinitramfs sources /etc/initramfs-tools), in a window"
+elif command -v dracut >/dev/null; then
+    window 900 "$(command -v dracut)" -f --kver "$KREL" > "$W/b21.log" 2>&1
+    say B21 $? "dracut -f --kver $KREL (sources /etc/dracut.conf and dracut.conf.d), in a window"
+else
+    say B21 N/A "no update-initramfs or dracut here"
+fi
+if command -v update-grub >/dev/null; then
+    window 600 "$(command -v update-grub)" > "$W/b22.log" 2>&1
+    say B22 $? "update-grub (grub-mkconfig sources /etc/default/grub and grub.d, runs /etc/grub.d), in a window"
+elif command -v grub2-mkconfig >/dev/null && [[ -f /boot/grub2/grub.cfg ]]; then
+    window 600 "$(command -v grub2-mkconfig)" -o /boot/grub2/grub.cfg > "$W/b22.log" 2>&1
+    say B22 $? "grub2-mkconfig -o /boot/grub2/grub.cfg (sources /etc/default/grub, runs /etc/grub.d), in a window"
+else
+    say B22 N/A "no update-grub or grub2-mkconfig with a /boot/grub2/grub.cfg here"
+fi
+# outside any window: every tree window this run opened has its close row
+for _ in $(seq 1 120); do
+    o=$(tail -n +"$(( a0 + 1 ))" "$AUDIT" 2>/dev/null | grep -c '"op":"trusted_installer_tree_window_open"')
+    c=$(tail -n +"$(( a0 + 1 ))" "$AUDIT" 2>/dev/null | grep -c '"op":"trusted_installer_tree_window_close"')
+    (( c >= o )) && break
+    sleep 0.5
+done
+if (( c < o )); then
+    say B23 1 "a window of this run still open after 60 s ($o opened, $c closed): the operator's edit not tried"
+elif [[ -f /etc/default/grub ]]; then
+    gsz=$(stat -c %s /etc/default/grub); gsum=$(sha256sum < /etc/default/grub)
+    { printf '# nn-lab benign B23\n' >> /etc/default/grub && truncate -s "$gsz" /etc/default/grub \
+        && [[ $(sha256sum < /etc/default/grub) == "$gsum" ]]; } </dev/null > "$W/b23.log" 2>&1
+    rc=$?
+    for d in /etc/default/grub.d /etc/initramfs-tools/conf.d /etc/dracut.conf.d; do
+        [[ -d $d ]] || continue
+        { printf '# nn-lab benign B23\n' > "$d/99nn-lab-benign-b23.cfg" && rm -f "$d/99nn-lab-benign-b23.cfg"; } </dev/null >> "$W/b23.log" 2>&1 || rc=1
+    done
+    say B23 "$rc" "the operator outside a window: a comment appended to /etc/default/grub and cut back, a file made and removed in its drop-in directories $(head -c 120 "$W/b23.log")"
+else
+    say B23 N/A "no /etc/default/grub here"
 fi
 
 # ── a window held open; outside its tree, while it is open, the host's

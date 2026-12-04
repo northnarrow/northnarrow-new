@@ -85,6 +85,23 @@ pub(in crate::admin) const CHECKED_FILES: &[&str] = &[
     "etc/yum.conf",
 ];
 
+/// Lot 2.8g (the review of #685, F5): the boot chain's frozen directories
+/// and files (`nn_core::anti_tamper::trusted_installer::FROZEN`) that a
+/// kernel's package operation reads inside its window — read for their
+/// links only ([`judge_link`]): what is in them is the operator's own
+/// configuration, never judged by the package database.
+pub(in crate::admin) const LINKS_CHECKED: &[&str] = &[
+    "etc/initramfs-tools",
+    "etc/dracut.conf",
+    "etc/dracut.conf.d",
+    "etc/default/grub",
+    "etc/default/grub.d",
+    "etc/grub.d",
+    "etc/kernel",
+    "usr/share/grub",
+    "etc/os-release",
+];
+
 /// The most files the check reads (a directory flooded with entries is
 /// itself foreign: the excess is named, not read).
 pub(in crate::admin) const MAX_CHECKED: usize = 2048;
@@ -282,9 +299,53 @@ pub(in crate::admin) fn check(root: Option<&Path>, db: &dyn Vouch) -> PregrantRe
         Some(r) => format!("/{}", p.strip_prefix(r).unwrap_or(p).display()),
         None => p.display().to_string(),
     };
+    // lot 2.8g: the boot chain's directories, for their links only
+    let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    let mut links_only: Vec<PathBuf> = Vec::new();
+    for d in LINKS_CHECKED {
+        let p = host_path(root, d);
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
+            walk(&p, CHECKED_DEPTH, &mut links_only);
+        } else {
+            links_only.push(p);
+        }
+    }
+    // the mini-hunt: a frozen path that is itself a link (merged /usr's
+    // `/bin`, `/etc/os-release`): the freeze plan follows it and marks what
+    // it names, never the places on its way
+    for (path, how) in nn_core::anti_tamper::trusted_installer::FROZEN {
+        use nn_core::anti_tamper::trusted_installer::Freeze;
+        if matches!(how, Freeze::Subtree | Freeze::SelfOnly) && *path != "/" {
+            links_only.push(host_path(root, path.trim_start_matches('/')));
+        }
+    }
+    links_only.retain(|p| is_link(p) && !paths.contains(p));
+    links_only.sort();
+    links_only.dedup();
+    let step = |shown: &Path| step_at(root, shown);
+    let held = Held::of(&step);
     let mut report = PregrantReport::default();
-    for (i, p) in paths.iter().enumerate() {
+    let read = paths.len();
+    for (i, p) in paths.iter().chain(&links_only).enumerate() {
         let shown = shown_of(p);
+        // lot 2.8g (the review of #685, F5): a link is judged as the link
+        // first — where each of its steps leads, not only what it names;
+        // never acceptable by a digest (what it names can change)
+        if i < MAX_CHECKED && is_link(p) {
+            if let Err(what) = judge_link(Path::new(&shown), &step, &|q| held.hold(q)) {
+                report.foreign.push(Foreign {
+                    path: shown,
+                    sha256: [0; 32],
+                    why: "a link that leads out of the frozen code",
+                    kind: Kind::Hook,
+                    what,
+                });
+                continue;
+            }
+        }
+        if i >= read && i < MAX_CHECKED {
+            continue;
+        }
         if i >= MAX_CHECKED {
             report.foreign.push(Foreign {
                 path: shown,
@@ -360,6 +421,294 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
             Err(_) => {}
         }
     }
+}
+
+/// Lot 2.8g: what one place of a link's resolution is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::admin) enum Step {
+    /// Nothing there (or a file where a directory was asked: it does not
+    /// resolve).
+    Missing,
+    Dir,
+    /// A link, and what it names.
+    Link(PathBuf),
+    /// Anything else, which ends the resolution; `code` when it is a
+    /// code-class file (`common::window_tree::code_object`: what the freeze
+    /// holds file by file below a system prefix).
+    File {
+        code: bool,
+    },
+}
+
+/// [`Step`] of the place `shown` (absolute, as the host names it) under
+/// `root` (a test's tree; the host's with `None`), never following a link.
+fn step_at(root: Option<&Path>, shown: &Path) -> std::io::Result<Step> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let real = match root {
+        Some(r) => r.join(shown.strip_prefix("/").unwrap_or(shown)),
+        None => shown.to_path_buf(),
+    };
+    match std::fs::symlink_metadata(&real) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::read_link(&real).map(Step::Link),
+        Ok(m) if m.is_dir() => Ok(Step::Dir),
+        Ok(m) => {
+            let name = shown.file_name().map(|n| n.as_bytes()).unwrap_or_default();
+            let (last, prev, n) = common::window_tree::name_words_from_end(name);
+            let mode = u16::try_from(m.mode() & 0o177_777).unwrap_or(0);
+            Ok(Step::File {
+                code: common::window_tree::code_object(
+                    mode,
+                    m.uid(),
+                    common::window_tree::code_name_tail(last, prev, n),
+                ),
+            })
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(Step::Missing)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The most links one resolution follows (the kernel's own bound).
+pub(in crate::admin) const LINK_HOPS: usize = 40;
+
+/// A link's target that masks what it replaces (`ln -s /dev/null`): held
+/// (the system's own device node).
+pub(in crate::admin) const MASK: &str = "/dev/null";
+
+/// How a window holds a place against every process outside its tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::admin) enum Hold {
+    /// Frozen: inside a frozen subtree, a frozen object's own place, a
+    /// frozen name, or `/`.
+    Held,
+    /// Below a system prefix (`/usr`, `/etc`, `/opt`, `/boot`) and not
+    /// named by the freeze: a directory there is free (renamed, removed,
+    /// made), its code frozen file by file.
+    Prefix,
+    /// Neither.
+    Out,
+}
+
+/// A path's parts as a resolution reads them.
+#[derive(Debug, Clone)]
+enum Part {
+    Root,
+    Up,
+    Name(std::ffi::OsString),
+}
+
+fn parts(p: &Path) -> Vec<Part> {
+    use std::path::Component;
+    p.components()
+        .filter_map(|c| match c {
+            Component::RootDir | Component::Prefix(_) => Some(Part::Root),
+            Component::CurDir => None,
+            Component::ParentDir => Some(Part::Up),
+            Component::Normal(n) => Some(Part::Name(n.to_os_string())),
+        })
+        .collect()
+}
+
+/// Lot 2.8g: the place `todo` resolves to from the directory `cur` (a
+/// resolved place), as the kernel resolves it (links followed, a relative
+/// target from the link's own directory, `..` from the place reached),
+/// each place on the way judged by `hold` first. `Ok` is the last place:
+/// the object, the first missing name, or [`MASK`] — when every place is
+/// [`Hold::Held`] (nothing on the way can change while the window is open:
+/// a missing held name cannot be made by a process outside the tree), or
+/// when the places past the first [`Hold::Prefix`] one are plain names
+/// ending at a code-class file (frozen file by file; what lies past a free
+/// directory is judged by that code alone: no further link, no `..`, no
+/// missing name, no directory at the end). `Err` names the first place
+/// that does not hold, a place that cannot be read, or more than
+/// [`LINK_HOPS`] links (fail closed).
+fn resolve_from(
+    mut cur: PathBuf,
+    todo: Vec<Part>,
+    step: &dyn Fn(&Path) -> std::io::Result<Step>,
+    hold: &dyn Fn(&Path) -> Hold,
+    mut hops: usize,
+) -> std::result::Result<PathBuf, String> {
+    let mut todo: std::collections::VecDeque<Part> = todo.into();
+    let mut free: Option<PathBuf> = None;
+    let past = |f: &Path| format!("past {}, a directory the freeze does not name", f.display());
+    while let Some(part) = todo.pop_front() {
+        let name = match part {
+            Part::Root | Part::Up if free.is_some() => {
+                let f = free.as_deref().unwrap_or(&cur);
+                return Err(format!("`..` or `/` {}", past(f)));
+            }
+            Part::Root => {
+                cur = PathBuf::from("/");
+                continue;
+            }
+            Part::Up => {
+                cur.pop();
+                continue;
+            }
+            Part::Name(n) => n,
+        };
+        let next = cur.join(&name);
+        match hold(&next) {
+            Hold::Held => {}
+            Hold::Prefix => {
+                if free.is_none() {
+                    free = Some(next.clone());
+                }
+            }
+            Hold::Out => return Err(format!("{} is outside the frozen code", next.display())),
+        }
+        match step(&next) {
+            Ok(Step::Link(t)) => {
+                if let Some(f) = &free {
+                    return Err(format!("{} is a link {}", next.display(), past(f)));
+                }
+                hops += 1;
+                if hops > LINK_HOPS {
+                    return Err(format!("more than {LINK_HOPS} links at {}", next.display()));
+                }
+                if t == Path::new(MASK) && todo.is_empty() {
+                    return Ok(t);
+                }
+                // a relative target goes on from `cur`, the link's own
+                // directory; an absolute one from `/` (its first part)
+                for p in parts(&t).into_iter().rev() {
+                    todo.push_front(p);
+                }
+            }
+            Ok(Step::Dir) => cur = next,
+            Ok(Step::File { code }) => {
+                return match &free {
+                    Some(f) if !code || !todo.is_empty() => Err(if *f == next {
+                        format!(
+                            "{} is not code-class (below a system prefix the freeze holds \
+                             only its code)",
+                            next.display()
+                        )
+                    } else {
+                        format!("{} is not code-class, {}", next.display(), past(f))
+                    }),
+                    _ => Ok(next),
+                };
+            }
+            Ok(Step::Missing) => {
+                return match &free {
+                    Some(f) => Err(format!("{} does not exist, {}", next.display(), past(f))),
+                    None => Ok(next),
+                };
+            }
+            Err(e) => return Err(format!("{} cannot be read ({e})", next.display())),
+        }
+    }
+    match free {
+        Some(f) => Err(format!("{} is a directory {}", cur.display(), past(&f))),
+        None => Ok(cur),
+    }
+}
+
+/// The place `path` (absolute) is at, all links followed (no place
+/// judged); `None` when it does not exist or cannot be read.
+fn place_of(path: &Path, step: &dyn Fn(&Path) -> std::io::Result<Step>) -> Option<PathBuf> {
+    let p = resolve_from(PathBuf::from("/"), parts(path), step, &|_| Hold::Held, 0).ok()?;
+    matches!(step(&p), Ok(Step::Dir | Step::File { .. })).then_some(p)
+}
+
+/// Lot 2.8g (the review of #685, F5): the places a window holds against
+/// every process outside its tree, as its freeze plan finds them
+/// (`nn_linux::anti_tamper::trusted_installer::freeze_plan` stats each
+/// frozen path, following links): inside a frozen subtree, an object
+/// frozen by its own mark, a name frozen in its directory, `/`; and the
+/// system prefixes, whose code is frozen file by file.
+pub(in crate::admin) struct Held {
+    subtrees: Vec<PathBuf>,
+    selves: Vec<PathBuf>,
+    names: Vec<(PathBuf, std::ffi::OsString)>,
+    prefixes: Vec<PathBuf>,
+}
+
+impl Held {
+    pub(in crate::admin) fn of(step: &dyn Fn(&Path) -> std::io::Result<Step>) -> Self {
+        use nn_core::anti_tamper::trusted_installer::{FROZEN, Freeze, frozen_names};
+        let mut held = Self {
+            subtrees: Vec::new(),
+            selves: Vec::new(),
+            names: Vec::new(),
+            prefixes: Vec::new(),
+        };
+        for (path, how) in FROZEN {
+            let Some(at) = place_of(Path::new(path), step) else {
+                continue;
+            };
+            match how {
+                Freeze::Subtree => held.subtrees.push(at),
+                Freeze::SelfOnly => held.selves.push(at),
+                Freeze::Code => held.prefixes.push(at),
+                // `/`'s hold is no object's mark
+                Freeze::Held => {}
+            }
+        }
+        for (parent, name, _) in frozen_names() {
+            if let Some(dir) = place_of(Path::new(parent), step) {
+                held.names.push((dir, name.into()));
+            }
+        }
+        held
+    }
+
+    /// How the place `p` (resolved, absolute) is held.
+    pub(in crate::admin) fn hold(&self, p: &Path) -> Hold {
+        let named = p
+            .parent()
+            .zip(p.file_name())
+            .is_some_and(|(d, n)| self.names.iter().any(|(nd, nn)| nd == d && nn == n));
+        if p == Path::new("/")
+            || named
+            || self.subtrees.iter().any(|s| p.starts_with(s))
+            || self.selves.iter().any(|s| s == p)
+        {
+            Hold::Held
+        } else if self.prefixes.iter().any(|s| p.starts_with(s) && p != s) {
+            Hold::Prefix
+        } else {
+            Hold::Out
+        }
+    }
+}
+
+/// Lot 2.8g (the review of #685, F5): a link the check reads, judged as
+/// the link — its target resolved from the directory it lies in, every
+/// place on the way judged by `hold` ([`resolve_from`]). `Ok` with the
+/// place it names; `Err` naming the target and why its resolution does not
+/// hold (what it names could change while the window is open, its members
+/// reading it through the link). Not a link: `Ok` with itself.
+pub(in crate::admin) fn judge_link(
+    link: &Path,
+    step: &dyn Fn(&Path) -> std::io::Result<Step>,
+    hold: &dyn Fn(&Path) -> Hold,
+) -> std::result::Result<PathBuf, String> {
+    let (Some(dir), Some(name)) = (link.parent(), link.file_name()) else {
+        return Ok(link.to_path_buf());
+    };
+    let dir = resolve_from(PathBuf::from("/"), parts(dir), step, &|_| Hold::Held, 0)?;
+    let at = dir.join(name);
+    let target = match step(&at) {
+        Ok(Step::Link(t)) => t,
+        Ok(_) => return Ok(at),
+        Err(e) => return Err(format!("{} cannot be read ({e})", at.display())),
+    };
+    if target == Path::new(MASK) {
+        return Ok(target);
+    }
+    resolve_from(dir, parts(&target), step, hold, 1)
+        .map_err(|why| format!("names {}: {why}", target.display()))
 }
 
 /// The directories `pattern` (relative, a `*` allowed in its last
@@ -832,6 +1181,402 @@ mod tests {
             "{named:?}"
         );
         assert_eq!(expand(Some(root), "etc/python3*").len(), 1);
+    }
+
+    /// A host for [`judge_link`]: its places, each a [`Step`].
+    fn fake_fs(places: &[(&str, Step)]) -> impl Fn(&Path) -> std::io::Result<Step> + use<> {
+        let m: HashMap<PathBuf, Step> = places
+            .iter()
+            .map(|(p, s)| (PathBuf::from(p), s.clone()))
+            .collect();
+        move |p: &Path| match p.to_str() {
+            Some("/usr/lib/unreadable") => {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            }
+            _ => Ok(m.get(p).cloned().unwrap_or(Step::Missing)),
+        }
+    }
+
+    fn dir() -> Step {
+        Step::Dir
+    }
+
+    fn link(t: &str) -> Step {
+        Step::Link(PathBuf::from(t))
+    }
+
+    fn file(code: bool) -> Step {
+        Step::File { code }
+    }
+
+    /// The window's holds of a Debian-like host: `/usr/lib`, the checked
+    /// and boot directories, `/etc/alternatives` frozen whole; `/`, `/usr`,
+    /// `/etc`, `/var`, `/var/lib`, `/etc/apt` rename-only; `/usr`, `/etc`
+    /// system prefixes; `/etc/ld.so.preload` a frozen name.
+    fn debian_holds() -> Held {
+        let p = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>();
+        Held {
+            subtrees: p(&[
+                "/usr/lib",
+                "/etc/ld.so.conf.d",
+                "/etc/alternatives",
+                "/etc/kernel",
+                "/etc/apt/apt.conf.d",
+                "/etc/dnf/dnf.conf",
+            ]),
+            selves: p(&["/usr", "/etc", "/var", "/var/lib", "/etc/apt", "/etc/dnf"]),
+            names: vec![(PathBuf::from("/etc"), "ld.so.preload".into())],
+            prefixes: p(&["/usr", "/etc"]),
+        }
+    }
+
+    fn debian_fs() -> impl Fn(&Path) -> std::io::Result<Step> {
+        fake_fs(&[
+            ("/usr", dir()),
+            ("/usr/lib", dir()),
+            ("/usr/lib/x", dir()),
+            ("/usr/lib/x/a.conf", file(false)),
+            ("/usr/lib/to-var", link("/var/tmp/z")),
+            ("/usr/share", dir()),
+            ("/usr/share/update-notifier", dir()),
+            (
+                "/usr/share/update-notifier/notify-reboot-required",
+                file(true),
+            ),
+            ("/usr/share/update-notifier/data", file(false)),
+            ("/usr/share/update-notifier/sub", dir()),
+            (
+                "/usr/share/update-notifier/again",
+                link("/usr/lib/x/a.conf"),
+            ),
+            ("/etc", dir()),
+            ("/etc/debian_version", file(false)),
+            ("/etc/apt", dir()),
+            ("/etc/apt/apt.conf.d", dir()),
+            ("/etc/dnf", dir()),
+            ("/etc/dnf/dnf.conf", file(false)),
+            ("/etc/yum.conf", link("dnf/dnf.conf")),
+            ("/etc/alternatives", dir()),
+            ("/etc/alternatives/gl", link("/usr/lib/x/a.conf")),
+            ("/etc/ld.so.conf.d", dir()),
+            ("/etc/ld.so.conf.d/gl.conf", link("/etc/alternatives/gl")),
+            ("/etc/ld.so.conf.d/up.conf", link("../alternatives/gl")),
+            ("/etc/ld.so.conf.d/var.conf", link("/var/tmp/a.conf")),
+            ("/etc/ld.so.conf.d/gone.conf", link("/var/tmp/gone.conf")),
+            (
+                "/etc/ld.so.conf.d/release.conf",
+                link("/etc/debian_version"),
+            ),
+            (
+                "/etc/ld.so.conf.d/through.conf",
+                link("/usr/lib/to-var/a.conf"),
+            ),
+            (
+                "/etc/ld.so.conf.d/frozen-gone.conf",
+                link("/usr/lib/x/none.conf"),
+            ),
+            ("/etc/ld.so.conf.d/preload", link("../ld.so.preload")),
+            ("/etc/ld.so.conf.d/loop1", link("loop2")),
+            ("/etc/ld.so.conf.d/loop2", link("loop1")),
+            ("/etc/ld.so.conf.d/apt-self", link("/etc/apt")),
+            ("/etc/ld.so.conf.d/apt-child", link("/etc/apt/sources.conf")),
+            ("/etc/ld.so.conf.d/varlib-child", link("/var/lib/x.conf")),
+            ("/etc/ld.so.conf.d/unread", link("/usr/lib/unreadable")),
+            ("/etc/kernel", dir()),
+            ("/etc/kernel/postinst.d", dir()),
+            (
+                "/etc/kernel/postinst.d/update-notifier",
+                link("/usr/share/update-notifier/notify-reboot-required"),
+            ),
+            (
+                "/etc/kernel/postinst.d/data",
+                link("/usr/share/update-notifier/data"),
+            ),
+            (
+                "/etc/kernel/postinst.d/up",
+                link("/usr/share/update-notifier/sub/../notify-reboot-required"),
+            ),
+            (
+                "/etc/kernel/postinst.d/again",
+                link("/usr/share/update-notifier/again"),
+            ),
+            (
+                "/etc/kernel/postinst.d/a-dir",
+                link("/usr/share/update-notifier/sub"),
+            ),
+            (
+                "/etc/kernel/postinst.d/missing",
+                link("/usr/share/update-notifier/none"),
+            ),
+            ("/etc/kernel/postinst.d/mask", link("/dev/null")),
+            ("/var", dir()),
+            ("/var/tmp", dir()),
+            ("/var/tmp/a.conf", file(false)),
+            ("/var/lib", dir()),
+        ])
+    }
+
+    /// Lot 2.8g (the review of #685, F5): a link is judged as the link —
+    /// every place its resolution passes through (each directory, each
+    /// further link, a relative target from the link's own directory, `..`
+    /// as the kernel reads it) must be held by the window: a link that
+    /// leads out of the frozen code (to a file, to a name that does not
+    /// exist, through an intermediate link) is named; one that stays
+    /// inside it, or masks with `/dev/null`, is not.
+    #[test]
+    fn a_link_is_judged_by_every_place_it_passes_through() {
+        let fs = debian_fs();
+        let held = debian_holds();
+        let judge = |l: &str| judge_link(Path::new(l), &fs, &|p| held.hold(p));
+        let ok = |l: &str, at: &str| assert_eq!(judge(l), Ok(PathBuf::from(at)), "{l}");
+        ok("/etc/ld.so.conf.d/gl.conf", "/usr/lib/x/a.conf");
+        ok("/etc/ld.so.conf.d/up.conf", "/usr/lib/x/a.conf");
+        ok("/etc/yum.conf", "/etc/dnf/dnf.conf");
+        // a held name that does not exist: no outsider can make it
+        ok("/etc/ld.so.conf.d/frozen-gone.conf", "/usr/lib/x/none.conf");
+        ok("/etc/ld.so.conf.d/preload", "/etc/ld.so.preload");
+        // a rename-only object's own place
+        ok("/etc/ld.so.conf.d/apt-self", "/etc/apt");
+        ok("/etc/kernel/postinst.d/mask", "/dev/null");
+        // not a link: itself
+        ok("/etc/dnf/dnf.conf", "/etc/dnf/dnf.conf");
+        for (l, why) in [
+            (
+                "/etc/ld.so.conf.d/var.conf",
+                "/var/tmp is outside the frozen code",
+            ),
+            (
+                "/etc/ld.so.conf.d/gone.conf",
+                "/var/tmp is outside the frozen code",
+            ),
+            // an intermediate link inside the frozen code that leaves it
+            (
+                "/etc/ld.so.conf.d/through.conf",
+                "/var/tmp is outside the frozen code",
+            ),
+            (
+                "/etc/ld.so.conf.d/release.conf",
+                "/etc/debian_version is not code-class",
+            ),
+            // a rename-only directory holds its own place, not its children
+            (
+                "/etc/ld.so.conf.d/apt-child",
+                "/etc/apt/sources.conf does not exist",
+            ),
+            (
+                "/etc/ld.so.conf.d/varlib-child",
+                "/var/lib/x.conf is outside the frozen code",
+            ),
+            ("/etc/ld.so.conf.d/loop1", "more than 40 links"),
+            (
+                "/etc/ld.so.conf.d/unread",
+                "/usr/lib/unreadable cannot be read",
+            ),
+        ] {
+            let e = judge(l).unwrap_err();
+            assert!(e.contains(why), "{l}: {e}");
+        }
+    }
+
+    /// Lot 2.8g: below a system prefix a directory the freeze does not name
+    /// is free, its code frozen file by file — a link that passes such a
+    /// directory holds only when it ends there at a code-class file by
+    /// plain names (Ubuntu's `update-notifier` hook in
+    /// `/etc/kernel/postinst.d`): a file that is not code, a further link,
+    /// `..`, a missing name or a directory past it is named.
+    #[test]
+    fn past_a_free_directory_only_code_holds() {
+        let fs = debian_fs();
+        let held = debian_holds();
+        let judge = |l: &str| judge_link(Path::new(l), &fs, &|p| held.hold(p));
+        assert_eq!(
+            judge("/etc/kernel/postinst.d/update-notifier"),
+            Ok(PathBuf::from(
+                "/usr/share/update-notifier/notify-reboot-required"
+            ))
+        );
+        for (l, why) in [
+            (
+                "/etc/kernel/postinst.d/data",
+                "data is not code-class, past /usr/share",
+            ),
+            ("/etc/kernel/postinst.d/up", "`..` or `/` past /usr/share"),
+            (
+                "/etc/kernel/postinst.d/again",
+                "again is a link past /usr/share",
+            ),
+            (
+                "/etc/kernel/postinst.d/a-dir",
+                "sub is a directory past /usr/share",
+            ),
+            (
+                "/etc/kernel/postinst.d/missing",
+                "none does not exist, past /usr/share",
+            ),
+        ] {
+            let e = judge(l).unwrap_err();
+            assert!(e.contains(why), "{l}: {e}");
+        }
+        // the holds themselves
+        assert_eq!(held.hold(Path::new("/")), Hold::Held);
+        assert_eq!(held.hold(Path::new("/usr")), Hold::Held);
+        assert_eq!(held.hold(Path::new("/usr/share")), Hold::Prefix);
+        assert_eq!(held.hold(Path::new("/usr/lib/x/y")), Hold::Held);
+        assert_eq!(held.hold(Path::new("/etc/ld.so.preload")), Hold::Held);
+        assert_eq!(held.hold(Path::new("/etc/ld.so.preloadx")), Hold::Prefix);
+        assert_eq!(held.hold(Path::new("/var/tmp")), Hold::Out);
+        assert_eq!(held.hold(Path::new("/usrx")), Hold::Out);
+    }
+
+    /// Lot 2.8g (the review of #685, F5): the check refuses a link of a
+    /// checked directory that leads out of the frozen code — even to a
+    /// file the package database vouches for, even to a name that does not
+    /// exist — with no digest to accept; it reads the boot chain's frozen
+    /// directories for their links (never judging their files); a link
+    /// that stays in the frozen code is judged by the database as before.
+    #[test]
+    fn the_check_names_a_link_that_leads_out_of_the_frozen_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for d in [
+            "etc/ld.so.conf.d",
+            "etc/kernel/postinst.d",
+            "etc/kernel/install.d",
+            "etc/initramfs-tools/conf.d",
+            "etc/grub.d",
+            "usr/lib/x",
+            "usr/share/x",
+            "var/tmp",
+        ] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("usr/share/x/p.conf"), b"/opt/x\n").unwrap();
+        // the operator's own script of grub.d, no package's, and a link to
+        // it there: held, and never judged by the database (configuration)
+        std::fs::write(root.join("etc/grub.d/40_own"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(root.join("usr/lib/x/held.conf"), b"/usr/lib/x\n").unwrap();
+        std::fs::write(root.join("var/tmp/pkg.conf"), b"/opt/x\n").unwrap();
+        std::fs::write(
+            root.join("etc/initramfs-tools/conf.d/plain"),
+            b"MODULES=most\n",
+        )
+        .unwrap();
+        let ln = |t: &str, l: &str| std::os::unix::fs::symlink(t, root.join(l)).unwrap();
+        ln("/var/tmp/pkg.conf", "etc/ld.so.conf.d/a.conf");
+        ln("/var/tmp/none.conf", "etc/ld.so.conf.d/c.conf");
+        ln("../../usr/lib/x/held.conf", "etc/ld.so.conf.d/d.conf");
+        ln("/var/tmp/hook", "etc/kernel/postinst.d/zz-hook");
+        ln("/dev/null", "etc/kernel/install.d/50-mask.install");
+        ln("/var/tmp/pkg.conf", "etc/initramfs-tools/conf.d/zz");
+        ln("40_own", "etc/grub.d/41_own");
+        // a package's file below /usr in a directory the freeze does not
+        // name, not code: what it says can change in the window
+        ln("/usr/share/x/p.conf", "etc/ld.so.conf.d/p.conf");
+        // the mini-hunt: frozen paths that are links — merged /usr's `/bin`
+        // (held), systemd's `system.conf` to /var/tmp (named)
+        std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+        std::fs::create_dir_all(root.join("etc/systemd")).unwrap();
+        ln("usr/bin", "bin");
+        ln("/var/tmp/system.conf", "etc/systemd/system.conf");
+        let db = Db(HashMap::from([
+            (
+                "/var/tmp/pkg.conf".to_string(),
+                PkgOutcome::Trusted { manager: "dpkg" },
+            ),
+            (
+                "/usr/lib/x/held.conf".to_string(),
+                PkgOutcome::Trusted { manager: "dpkg" },
+            ),
+            (
+                "/usr/share/x/p.conf".to_string(),
+                PkgOutcome::Trusted { manager: "dpkg" },
+            ),
+        ]));
+        let r = check(Some(root), &db);
+        let mut named: Vec<(&str, &str, Kind, [u8; 32])> = r
+            .foreign
+            .iter()
+            .map(|f| (f.path.as_str(), f.why, f.kind, f.sha256))
+            .collect();
+        named.sort_by_key(|n| n.0);
+        let out = "a link that leads out of the frozen code";
+        assert_eq!(
+            named,
+            vec![
+                ("/etc/initramfs-tools/conf.d/zz", out, Kind::Hook, [0; 32]),
+                ("/etc/kernel/postinst.d/zz-hook", out, Kind::Hook, [0; 32]),
+                ("/etc/ld.so.conf.d/a.conf", out, Kind::Hook, [0; 32]),
+                ("/etc/ld.so.conf.d/c.conf", out, Kind::Hook, [0; 32]),
+                ("/etc/ld.so.conf.d/p.conf", out, Kind::Hook, [0; 32]),
+                ("/etc/systemd/system.conf", out, Kind::Hook, [0; 32]),
+            ]
+        );
+        let what = |p: &str| r.foreign.iter().find(|f| f.path == p).unwrap().what.clone();
+        assert!(
+            what("/etc/ld.so.conf.d/a.conf").contains("names /var/tmp/pkg.conf"),
+            "{}",
+            what("/etc/ld.so.conf.d/a.conf")
+        );
+        // the files of the boot chain are not read: the link held is read once
+        assert_eq!(r.checked, 1);
+    }
+
+    /// Lot 2.8g: the holds are the freeze plan's, found on the host as it
+    /// stats them: a frozen subtree and what is below it, a rename-only
+    /// object's own place, a frozen name (present or not), `/`; a system
+    /// prefix's other places are free (its code frozen file by file); the
+    /// rest is out.
+    #[test]
+    fn the_holds_are_the_freeze_plan_s() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for d in [
+            "usr/lib",
+            "usr/share/x",
+            "etc/default",
+            "etc/kernel",
+            "var/tmp",
+            "opt",
+        ] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let step = |p: &Path| step_at(Some(root), p);
+        let held = Held::of(&step);
+        for (p, h) in [
+            ("/", Hold::Held),
+            ("/usr", Hold::Held),
+            ("/usr/lib/a/b", Hold::Held),
+            ("/usr/share", Hold::Held),
+            ("/usr/share/x", Hold::Prefix),
+            ("/etc/kernel/postinst.d/x", Hold::Held),
+            ("/etc/default", Hold::Held),
+            ("/etc/default/grub", Hold::Held),
+            ("/etc/default/keyboard", Hold::Prefix),
+            ("/etc/os-release", Hold::Held),
+            ("/etc/dracut.conf.d", Hold::Held),
+            ("/opt/x", Hold::Prefix),
+            ("/var", Hold::Held),
+            ("/var/tmp", Hold::Out),
+            ("/root", Hold::Out),
+        ] {
+            assert_eq!(held.hold(Path::new(p)), h, "{p}");
+        }
+    }
+
+    /// Lot 2.8g: the places read for their links only are frozen whole by
+    /// the window (what is in them cannot change: only where a link leads
+    /// can), and each is the boot chain's (the freeze's list names it).
+    #[test]
+    fn the_places_read_for_their_links_are_frozen_whole() {
+        use nn_core::anti_tamper::trusted_installer::{FROZEN, Freeze};
+        for d in LINKS_CHECKED {
+            let p = format!("/{d}");
+            assert!(FROZEN.contains(&(p.as_str(), Freeze::Subtree)), "{p}");
+            assert!(
+                !CHECKED_DIRS.contains(d) && !CHECKED_FILES.contains(d),
+                "{d}"
+            );
+        }
     }
 
     /// Lot 2.3b: dpkg's conffiles are read from `status` (`md5sums` does

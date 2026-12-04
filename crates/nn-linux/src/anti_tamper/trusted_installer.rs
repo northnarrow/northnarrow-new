@@ -6686,6 +6686,98 @@ mod tests {
         assert!(plan.contains(&FreezeMark::Name(name(key(2), "bin"), FROZEN_SUBTREE)));
     }
 
+    /// Lot 2.8g (the review of #685, F4): the boot chain's configuration
+    /// is in the plan — each existing object by its inode (a subtree's
+    /// mark), `/etc/default` rename-only, and each absent one by its name
+    /// in its parent (dracut's on a host without dracut: an outsider cannot
+    /// create it while a window is open).
+    #[test]
+    fn the_freeze_plan_holds_the_boot_chain_s_configuration() {
+        use common::wire::{FROZEN_SELF, FROZEN_SUBTREE};
+        let key = |ino| InodeKey { dev: 8, ino };
+        let stat = |p: &Path| -> Option<InodeKey> {
+            match p.to_str()? {
+                "/" => Some(key(1)),
+                "/etc" => Some(key(3)),
+                "/usr" => Some(key(2)),
+                "/usr/share" => Some(key(20)),
+                "/etc/default" => Some(key(50)),
+                "/etc/default/grub" => Some(key(51)),
+                "/etc/default/grub.d" => Some(key(52)),
+                "/etc/grub.d" => Some(key(53)),
+                "/etc/initramfs-tools" => Some(key(54)),
+                "/etc/kernel" => Some(key(55)),
+                "/usr/share/grub" => Some(key(56)),
+                _ => None,
+            }
+        };
+        let plan = freeze_plan(&stat);
+        for ino in [51, 52, 53, 54, 55, 56] {
+            assert!(
+                plan.contains(&FreezeMark::Inode(key(ino), FROZEN_SUBTREE)),
+                "{ino}: {plan:?}"
+            );
+        }
+        assert!(plan.contains(&FreezeMark::Inode(key(50), FROZEN_SELF)));
+        let name = |dir, n: &str| common::wire::FrozenName {
+            dir,
+            name: common::window_tree::name_words4(n.as_bytes()),
+        };
+        for (dir, n, how) in [
+            (key(3), "dracut.conf", FROZEN_SUBTREE),
+            (key(3), "dracut.conf.d", FROZEN_SUBTREE),
+            (key(3), "initramfs-tools", FROZEN_SUBTREE),
+            (key(3), "kernel", FROZEN_SUBTREE),
+            (key(3), "grub.d", FROZEN_SUBTREE),
+            (key(3), "default", FROZEN_SELF),
+            (key(50), "grub", FROZEN_SUBTREE),
+            (key(50), "grub.d", FROZEN_SUBTREE),
+            (key(20), "grub", FROZEN_SUBTREE),
+            (key(3), "os-release", FROZEN_SUBTREE),
+        ] {
+            assert!(plan.contains(&FreezeMark::Name(name(dir, n), how)), "{n}");
+        }
+    }
+
+    /// Lot 2.8g: the plan fits the kernel's maps on any host — every frozen
+    /// path and every parent present, each its own inode, each top-level
+    /// directory its own file system (a mark not written refuses every
+    /// window: "a frozen object not written").
+    #[test]
+    fn the_freeze_plan_fits_the_kernel_s_maps() {
+        let stat = |p: &Path| -> Option<InodeKey> {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            p.hash(&mut h);
+            let top: Vec<_> = p.components().take(2).collect();
+            let mut d = std::collections::hash_map::DefaultHasher::new();
+            top.hash(&mut d);
+            Some(InodeKey {
+                dev: d.finish() | 1,
+                ino: h.finish() | 1,
+            })
+        };
+        let plan = freeze_plan(&stat);
+        let inodes = plan
+            .iter()
+            .filter(|m| matches!(m, FreezeMark::Inode(..)))
+            .count();
+        let names = plan
+            .iter()
+            .filter(|m| matches!(m, FreezeMark::Name(..)))
+            .count();
+        assert!(
+            inodes <= common::wire::FROZEN_INODES_MAX as usize,
+            "{inodes} inode marks, the map holds {}",
+            common::wire::FROZEN_INODES_MAX
+        );
+        assert!(
+            names <= common::wire::FROZEN_NAMES_MAX as usize,
+            "{names} name marks, the map holds {}",
+            common::wire::FROZEN_NAMES_MAX
+        );
+    }
+
     /// The kernel's maps of lot 2.3b, recorded.
     #[derive(Default)]
     struct FlowMaps {

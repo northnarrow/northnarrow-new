@@ -1010,3 +1010,28 @@ window before it drops their pins: on a systemd older than 254 (RHEL 9,
 Ubuntu 22.04, Debian 12), a new watchdog that does not start is
 restarted every 2 s and pulled the new agent back before the previous
 files were, and the rollback ended unfinished (exit 4).
+
+## 25. The boot chain's configuration frozen in a window; a link judged as the link (lot 2.8g)
+
+While a window per process tree is open (`nn-admin window-run`,
+`install.sh`, `uninstall.sh`, the package hooks), a process **outside** its
+tree is now refused, signed High, a change of what the rebuild of the boot
+image and the boot menu reads: `/etc/initramfs-tools`, `/etc/dracut.conf`
+and `/etc/dracut.conf.d`, `/etc/default/grub` and `/etc/default/grub.d`,
+`/etc/grub.d`, `/etc/kernel`, `/usr/share/grub` and `/etc/os-release`
+(`/etc/default` itself against a rename only). Nothing changes for the
+window's own tree (a kernel upgrade's `update-initramfs`, dracut,
+`update-grub`, `kernel-install`) nor outside a window: edit
+`/etc/default/grub` when no window is open, or as a command of your own
+window (`nn-admin window-run --key <key> -- <command>`).
+
+A window can now be refused before it opens by a **symbolic link** in a
+directory the pre-grant check reads (`/etc/apt/apt.conf.d`,
+`/etc/ld.so.conf.d`, `/etc/dnf/plugins` …) or in the boot chain's frozen
+directories above, when it leads out of the code the window freezes: to a
+file elsewhere (even one a package owns), to a name that does not exist,
+through a link that leaves it. The refusal names the link and the first
+place that is not frozen; no `--accept-foreign` digest accepts it. Replace
+the link with the file it names, or remove it. A link into the frozen
+directories, to a root-owned executable below `/usr` (Ubuntu's
+`update-notifier` kernel hook), or to `/dev/null` is not refused.

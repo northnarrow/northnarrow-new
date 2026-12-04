@@ -1017,6 +1017,27 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   `NN_DEBUG_EXECQ_SLOW_SWEEP_US`).
 
 #### Security
+- Lot 2.8g: **the boot chain's configuration is frozen in a window, and a
+  link the pre-grant check reads is judged as the link** (the review of
+  #685, F4 and F5). While a window per process tree was open, a root
+  process outside the tree could change what the window's own kernel
+  upgrade put into the next boot: the shell configuration and hooks that
+  `update-initramfs`/`mkinitramfs`, dracut, `update-grub`/`grub-mkconfig`
+  and the kernel's hook directories read (a 0644 file, a new file in a
+  `conf.d`, a link: none is code-class). `/etc/initramfs-tools`,
+  `/etc/dracut.conf` and `.d`, `/etc/default/grub` and `grub.d`,
+  `/etc/grub.d`, `/etc/kernel`, `/usr/share/grub` and `/etc/os-release` are
+  now frozen whole for the window (`/etc/default` against a rename); the
+  window's tree rebuilds them freely, an operator edits them outside a
+  window as before. The pre-grant check followed a link in a checked
+  directory and vouched for it by its target, which stayed writable (or did
+  not exist and was skipped): a link is now resolved step by step and every
+  place it passes through must be frozen for the window, or be code the
+  freeze holds file by file; otherwise the window is refused, the link and
+  where it leaves the frozen code named, with no digest to accept. The
+  boot chain's frozen directories are read for their links too. Ratchets
+  bound the frozen names and the plan's marks by the kernel's maps (a full
+  map refuses every window).
 - Lot 2.8e: **the window's freeze of the system code judges a file by its
   inode where its path cannot tell, and holds what root prepared before
   the window.** While a window per process tree is open, a root process

@@ -212,6 +212,19 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
     judged), signed as an impairment since the re-check of lot 2.8e (a
     backup's or a chroot helper's copy meets it; never COMBAT on its
     own);
+  - since lot 2.8g: what the tools that rebuild the initramfs and the boot
+    menu read when a package operation runs them inside the window —
+    sourced as shell code, run as hooks, or put into the next boot:
+    `/etc/initramfs-tools` (its configuration, `conf.d`, hooks and
+    scripts), `/etc/dracut.conf` and `/etc/dracut.conf.d`,
+    `/etc/default/grub` and `/etc/default/grub.d`, `/etc/grub.d`, the
+    kernel's hook and install directories (`/etc/kernel`), grub's shell
+    library (`/usr/share/grub`) and `/etc/os-release` (which Debian's and
+    Ubuntu's `/etc/default/grub` sources). The window's own tree rebuilds
+    them freely, and outside a window you edit them as before; while a
+    window is open, edit them inside it (`nn-admin window-run`) or after
+    it. `/etc/default` itself only against a rename (other files there,
+    `keyboard` or `locale`, are written by system daemons);
   - since the re-check of lot 2.8e: the mounts the frozen paths lie on in
     PID 1's namespace (a separate `/usr`, `/var` or `/run`, a cover laid
     before the window), held by their identity and by their place: an
@@ -371,6 +384,20 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
     an rpm file trigger, a non-empty `/etc/ld.so.preload` — refuses the
     window. The refusal names each with its SHA-256; once you have checked
     such a file, accept it with `--accept-foreign <sha256>` (repeatable);
+  - since lot 2.8g, a symbolic link there, one in the boot chain's
+    frozen directories above (whose files are your configuration and are
+    not compared), and a frozen path that is itself a link (merged
+    `/usr`'s `/bin`, `/etc/os-release`), is judged as the link: every place its target passes
+    through must be frozen for the window (each directory, each further
+    link, a relative target from the link's own directory), or be code
+    the freeze holds file by file (a root-owned executable below `/usr`,
+    as Ubuntu's `update-notifier` kernel hook); a link to `/dev/null` (a
+    mask) passes. A link that leads elsewhere — to a file outside the
+    frozen code, even one a package owns, to a name that does not exist,
+    through a link that leaves it — refuses the window, named with where
+    its resolution leaves the frozen code. No digest accepts it (what it
+    names could change while the window is open): replace the link with
+    the file it names, or remove it;
   - a configuration file that differs from the package's (a modified
     `50unattended-upgrades`, cloud-init's `20auto-upgrades`, a custom
     `dnf.conf`, a vendor's `ld.so.conf.d` entry, a `.pth` file) is only

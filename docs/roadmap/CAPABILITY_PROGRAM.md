@@ -16945,3 +16945,69 @@ no level changed.
       `utempter`, the login-record helper of the harness's tty sessions (a
       false positive outside this lot). AlmaLinux 9's record again holds
       R3 (outside this lot).
+- **Lot 2.8g — the boot chain's configuration frozen in a window; a link
+  judged as the link (stage S2, lane K; no level change).** Two
+  pre-existing gaps the review of #685 declared. While a window per process
+  tree was open, a root process outside the tree could change what the
+  window's own kernel upgrade puts into the next boot: the shell
+  configuration and hooks `update-initramfs`/`mkinitramfs`, dracut,
+  `update-grub`/`grub-mkconfig` and the kernel's hook directories read
+  (`/etc/initramfs-tools`, `/etc/dracut.conf*`, `/etc/default/grub*`,
+  `/etc/grub.d`, `/etc/kernel`, grub's shell library in `/usr/share/grub`,
+  `/etc/os-release`), none of it code-class, so the freeze let it through.
+  And the pre-grant check vouched for a link in a checked directory by its
+  target (a package's pristine file outside the frozen code passed, a
+  dangling link was skipped) while the target stayed writable in the
+  window. The freeze's list now holds the boot chain's configuration
+  (`/etc/default` itself rename-only: the services that write its other
+  files are not refused), with no new kernel code and no pinned state
+  changed; two ratchets keep the list within the kernel's maps (frozen
+  names 63 of 64 in the worst case). A link the check reads, one in the
+  boot chain's frozen directories, and a frozen path that is itself a link
+  are resolved step by step as the kernel resolves them; every place on
+  the way must be held by the window, or, past a directory of a system
+  prefix the freeze does not name, end by plain names at a code-class file
+  (Ubuntu's stock `update-notifier` kernel hook); otherwise the window is
+  refused, signed, the link and the first place that does not hold named,
+  and no digest accepts it. Thirty-four mutants of the new code, each
+  caught by a named test (one after a new test input).
+  - Lab, as measured (2026-12-04, our own guests; phase 1 on `main`'s
+    code with this lot's cases, phase 2 on the lot's; the whole signed
+    record of each round read):
+
+    | case (outsider, window open unless said) | `main` (phase 1: 24.04, AlmaLinux 9) | Ubuntu 22.04 (5.15) | Ubuntu 24.04 (6.8) | Ubuntu 26.04 (7.0) | AlmaLinux 9 (5.14) |
+    |---|---|---|---|---|---|
+    | C129a–d, f–i: `/etc/default/grub`, a file in its `grub.d`, initramfs-tools' `initramfs.conf` and `conf.d`, `/etc/dracut.conf.d` made, a file of `/etc/grub.d` written, a link made in the kernel's hook directory, grub's shell library | known gaps: changed, nothing signed | refused, signed (`deny=write`, `create`, `mkdir`, `symlink`) | the same | the same | the same (initramfs-tools' N/A) |
+    | C129e `/etc/dracut.conf` | known gap on AlmaLinux 9 | N/A | N/A | refused | refused |
+    | C129n, C129o the operator's edit, no window (control) | allowed | allowed | allowed | allowed | allowed (`grub.d` N/A) |
+    | C130a–c a link in `/etc/ld.so.conf.d` out of the frozen code (a file no package owns, a package's pristine file, a missing name), made before | known gaps: the window opened | the window refused, the link named | the same | the same | the same |
+    | C130e a link in the kernel's hook directory to an executable out of the code | known gap (AlmaLinux 9) | the window refused, the link named | the same | the same | the same |
+    | C130d, C130f a link into the frozen code; a link through an unnamed directory of `/usr/share` to a root-owned executable (controls) | the window opens | the window opens | the same | the same | the same |
+    | the whole suite once | | 253 cases OK | 255 OK | 258 OK | 233 OK |
+    | the benign harness: B01–B19, and B20–B23 (the running kernel's package reinstalled, the initramfs and the boot loader's configuration rebuilt, each in a window; the operator's edit outside one) | | every case passed | every case passed | every case passed | every case passed but B03 (below); B15 N/A |
+
+    On Ubuntu 24.04 the whole suite ran on the build before the
+    mini-hunt's change (a frozen path that is itself a link); the lot's
+    cases and the benign harness ran again on the final build. The whole
+    suite's other verdicts are as on `main`: the known gaps
+    C27 (no lockdown on the guests) and C57c, C64's deviation, C106c
+    measured, N/A where the kernel or the distribution lacks the feature.
+    Every signed refusal in the records is a case's own or a known kind
+    (the agent's deny self-test inside a window, needrestart's and
+    journald's reads of the agent's process, the BPF inventory, the cgroup
+    guard's refusal of PID 1 during a `dnf` transaction on AlmaLinux 9),
+    except three. The suites' own wait for the package managers' locks
+    used `fuser`, whose reads of the agent's descriptors were refused and
+    signed (the wait now reads `/proc/locks`). On Ubuntu 26.04 the guest's
+    own unattended upgrade, started while a case's window was open, was
+    refused a new file in the frozen code, by design. On AlmaLinux 9, in
+    both runs of this lot's build, B03 (`dnf reinstall chrony` in a
+    window) failed: systemd's restart of `chronyd` was refused a directory
+    in its new private `/tmp`; root-caused to a pre-existing behaviour of
+    the freeze (reproduced on `main`'s build, not on B03 there by chance)
+    and reported for a follow-up lot. Outside this lot too, as on
+    `main`: the file-capability rule's response took the capability
+    dracut gives a file of the initramfs it builds in a window (reported).
+    Each guest ended with the agent
+    uninstalled under a tty, no unit, pin root or `.local` left, the guest
+    powered off.

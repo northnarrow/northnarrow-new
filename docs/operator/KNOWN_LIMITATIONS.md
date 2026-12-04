@@ -644,15 +644,25 @@ not cause as an incident.
   mount whose own kernel check ran before the window was armed and that
   the kernel attaches while it is open (a bind whose source's lookup is
   held across the grant: neither judged nor seen — backlog: refuse the
-  grant while a process outside the tree is inside a mount call); the
-  shell configuration the tools that rebuild the boot image and the boot
-  menu read (`/etc/initramfs-tools`, `/etc/dracut.conf` and
-  `/etc/dracut.conf.d`, `/etc/default/grub` and `/etc/default/grub.d`):
-  not frozen, so a change of it outside the tree during a window runs when
-  a member rebuilds them (a kernel upgrade); a symbolic link in a checked
-  hook directory whose target lies outside the frozen directories: the
-  check vouches for the link by its target, which stays writable during
-  the window; a lazy unmount, in a mount namespace the mount guard does
+  grant while a process outside the tree is inside a mount call); among
+  what the tools that rebuild the boot image and the boot menu read inside
+  a window (their own configuration is frozen since lot 2.8g), the files
+  of `/etc/default` other than grub's that some initramfs hooks source
+  (`keyboard`, `console-setup`, `locale`: system daemons write them outside
+  any package operation), dkms's configuration and the module sources it
+  builds from (`/etc/dkms`, `/usr/src`), the module loader's configuration
+  (`/etc/modprobe.d`, copied into the image, read by a member's
+  `modprobe`), and a distribution's own extra
+  files (EL's `/etc/sysconfig/kernel`) — not frozen, so a change of them
+  outside the tree during a window runs when a member rebuilds the boot
+  image (a kernel upgrade); what was in the boot chain's frozen
+  directories before the window (a file root put there, as a custom grub
+  entry or a cloud image's drop-in) is frozen as it was, never compared
+  with the package database; a symbolic link judged at the grant (lot
+  2.8g) that ends at code below `/usr`, `/etc`, `/opt` or `/boot` through
+  a directory the freeze does not name holds by that code only (the
+  directory rename above), and one that masks with `/dev/null` by the
+  device node; a lazy unmount, in a mount namespace the mount guard does
   not judge, of a tree of more mounts than the kernel's check reads (32),
   or nested deeper than it reads (8 levels), whose first mounts are
   private — what lies past them is not read (the mount guard's own rule,

@@ -461,6 +461,30 @@ pub const FROZEN: &[(&str, Freeze)] = &[
     ("/var/lib/alternatives", Freeze::Subtree),
     ("/usr/share/debconf", Freeze::Subtree),
     ("/usr/share/initramfs-tools", Freeze::Subtree),
+    // Lot 2.8g (the review of #685, F4): the boot chain's configuration —
+    // what the tools a kernel's package operation runs inside its window
+    // to rebuild the initramfs and the boot menu source as shell code, run
+    // as hooks, or put into the next boot: initramfs-tools' whole
+    // configuration (conf.d, hooks, scripts, modules), dracut's, grub's
+    // (`/etc/default/grub` and its `grub.d`, the scripts of `/etc/grub.d`,
+    // its shell library in `/usr/share/grub`) and the kernel's hook and
+    // install directories (`/etc/kernel`: run-parts and kernel-install
+    // follow a link, which is never code-class). `/etc/default` itself is
+    // only an ancestor: the other files there are written by daemons
+    // outside any package operation (localed's `locale` and `keyboard`).
+    // `/etc/os-release`, which grub's own `/etc/default/grub` (Debian,
+    // Ubuntu) and kernel-install's plugins source: its name (a link to
+    // `/usr/lib`'s, or a file)
+    ("/etc/initramfs-tools", Freeze::Subtree),
+    ("/etc/dracut.conf", Freeze::Subtree),
+    ("/etc/dracut.conf.d", Freeze::Subtree),
+    ("/etc/default", Freeze::SelfOnly),
+    ("/etc/default/grub", Freeze::Subtree),
+    ("/etc/default/grub.d", Freeze::Subtree),
+    ("/etc/grub.d", Freeze::Subtree),
+    ("/etc/kernel", Freeze::Subtree),
+    ("/usr/share/grub", Freeze::Subtree),
+    ("/etc/os-release", Freeze::Subtree),
 ];
 
 /// The frozen objects whose name is frozen in their parent directory
@@ -873,9 +897,72 @@ mod window_flow_tests {
             "/var/lib/alternatives",
             "/usr/share/debconf",
             "/usr/share/initramfs-tools",
+            // lot 2.8g: the boot chain's configuration
+            "/etc/initramfs-tools",
+            "/etc/default/grub.d",
+            "/etc/grub.d",
+            "/etc/kernel",
+            "/usr/share/grub",
         ] {
             assert!(FROZEN.contains(&(p, Freeze::Subtree)), "{p}");
         }
+    }
+
+    /// Lot 2.8g (the review of #685, F4): the configuration the tools that
+    /// rebuild the initramfs and the boot menu read inside a kernel's
+    /// package operation — sourced as shell code, run as hooks, or put into
+    /// the next boot — is frozen whole (a 0644 file, a link, a new name
+    /// there were free: none is code-class); `/etc/default` only against a
+    /// rename (its other files are written by daemons outside any package
+    /// operation: localed's `locale` and `keyboard`).
+    #[test]
+    fn the_boot_chain_s_configuration_is_frozen_whole() {
+        for p in [
+            "/etc/initramfs-tools",
+            "/etc/dracut.conf",
+            "/etc/dracut.conf.d",
+            "/etc/default/grub",
+            "/etc/default/grub.d",
+            "/etc/grub.d",
+            "/etc/kernel",
+            "/usr/share/grub",
+            "/etc/os-release",
+        ] {
+            assert!(FROZEN.contains(&(p, Freeze::Subtree)), "{p}");
+        }
+        assert!(FROZEN.contains(&("/etc/default", Freeze::SelfOnly)));
+        assert!(!FROZEN.contains(&("/etc/default", Freeze::Subtree)));
+        let names = frozen_names();
+        for (d, n) in [
+            ("/etc", "initramfs-tools"),
+            ("/etc", "dracut.conf"),
+            ("/etc", "dracut.conf.d"),
+            ("/etc", "default"),
+            ("/etc/default", "grub"),
+            ("/etc/default", "grub.d"),
+            ("/etc", "grub.d"),
+            ("/etc", "kernel"),
+            ("/usr/share", "grub"),
+            ("/etc", "os-release"),
+        ] {
+            assert!(
+                names.iter().any(|(pd, pn, _)| *pd == d && *pn == n),
+                "{d}/{n}: absent, it cannot be created; present, it cannot be replaced"
+            );
+        }
+    }
+
+    /// Lot 2.8g: the frozen names never pass the kernel's map of them (a
+    /// name not written refuses every window: "a frozen object not
+    /// written") — every parent present, the worst case.
+    #[test]
+    fn the_frozen_names_fit_the_kernel_s_map() {
+        let n = frozen_names().len();
+        assert!(
+            n <= common::wire::FROZEN_NAMES_MAX as usize,
+            "{n} frozen names, the map holds {}",
+            common::wire::FROZEN_NAMES_MAX
+        );
     }
 
     /// The fix round of #654 (P2-2, P2-4, decision 6): the system prefixes

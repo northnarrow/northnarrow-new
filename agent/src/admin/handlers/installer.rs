@@ -290,20 +290,34 @@ impl nn_linux::anti_tamper::trusted_installer::ArmGate for TreeGate<'_> {
                     } else {
                         format!(", {}", f.what)
                     };
-                    format!(
-                        "{} ({}{what}, sha256 {})",
-                        f.path,
-                        f.why,
-                        hex::encode(f.sha256)
-                    )
+                    // lot 2.8g: a link out of the frozen code, a file not
+                    // read: no digest to accept (what a link names can
+                    // change after the check)
+                    if f.sha256 == [0; 32] {
+                        format!("{} ({}{what}; not accepted by a digest)", f.path, f.why)
+                    } else {
+                        format!(
+                            "{} ({}{what}, sha256 {})",
+                            f.path,
+                            f.why,
+                            hex::encode(f.sha256)
+                        )
+                    }
                 })
                 .collect();
+            let unaccepted = refused.iter().any(|f| f.sha256 == [0; 32]);
             return Err(format!(
                 "foreign code before the window: {} (checked {} files in {} ms; accept a file \
-                 you have verified with --accept-foreign <sha256>)",
+                 you have verified with --accept-foreign <sha256>{})",
                 named.join("; "),
                 report.checked,
-                report.millis
+                report.millis,
+                if unaccepted {
+                    "; replace a link that leads out of the frozen code with the file it names, \
+                     or remove it"
+                } else {
+                    ""
+                }
             ));
         }
         let row = |f: &super::pregrant::Foreign| serde_json::json!({ "path": f.path, "sha256": hex::encode(f.sha256), "why": f.why, "what": f.what });
@@ -639,6 +653,41 @@ mod tree_tests {
             accepted: Vec::new(),
             advisory: Vec::new(),
         }
+    }
+
+    /// Lot 2.8g (the review of #685, F5): a link that leads out of the
+    /// frozen code refuses the window, named with where it leads, and no
+    /// digest accepts it (what it names can change after the check): the
+    /// refusal says to replace it with the file it names.
+    #[test]
+    fn a_link_out_of_the_frozen_code_is_refused_and_no_digest_accepts_it() {
+        use nn_linux::anti_tamper::trusted_installer::ArmGate;
+        let linked = || PregrantReport {
+            checked: 1,
+            foreign: vec![Foreign {
+                path: "/etc/ld.so.conf.d/zz.conf".to_string(),
+                sha256: [0; 32],
+                why: "a link that leads out of the frozen code",
+                kind: Kind::Hook,
+                what: "names /var/tmp/x.conf: /var/tmp is outside the frozen code".to_string(),
+            }],
+            millis: 1,
+        };
+        let h = host(&linked, None);
+        for accepted in [&[][..], &[[0u8; 32]][..]] {
+            let e = gate(&h, accepted).while_pending().unwrap_err();
+            assert!(
+                e.contains("/etc/ld.so.conf.d/zz.conf")
+                    && e.contains("/var/tmp is outside the frozen code")
+                    && e.contains("not accepted by a digest")
+                    && e.contains("replace a link that leads out of the frozen code"),
+                "{e}"
+            );
+        }
+        // a refusal with digests only keeps its wording
+        let h = host(&planted, None);
+        let e = gate(&h, &[]).while_pending().unwrap_err();
+        assert!(!e.contains("replace a link"), "{e}");
     }
 
     /// The fix round of #654 (decision 4): while the window is pending, a
