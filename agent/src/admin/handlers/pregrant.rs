@@ -130,6 +130,40 @@ pub(in crate::admin) const LINKS_CHECKED: &[&str] = &[
     // `mkinitramfs` and the maintainer scripts source and run
     "usr/share/initramfs-tools",
     "usr/share/debconf",
+    // the re-check of #688 (N1): what the programs members run apply as
+    // instructions — systemd-tmpfiles' configuration, the PAM stacks of
+    // `su` and `runuser` with what they include (EL's are links to
+    // authselect's own where it manages them: held, as frozen names),
+    // `pam_env`'s files, their `PATH` settings, a login shell's start-up
+    // (not `/etc/profile.d`'s links: Lmod's and environment-modules' name
+    // their own shell code below `/usr/share` through the alternatives —
+    // judged, they would refuse every window on such a host; declared),
+    // sudo's plugins
+    "etc/tmpfiles.d",
+    "run/tmpfiles.d",
+    "etc/pam.d/su",
+    "etc/pam.d/su-l",
+    "etc/pam.d/runuser",
+    "etc/pam.d/runuser-l",
+    "etc/pam.d/other",
+    "etc/pam.d/common-auth",
+    "etc/pam.d/common-account",
+    "etc/pam.d/common-password",
+    "etc/pam.d/common-session",
+    "etc/pam.d/system-auth",
+    "etc/pam.d/postlogin",
+    "etc/authselect/system-auth",
+    "etc/authselect/postlogin",
+    "etc/security/pam_env.conf",
+    "etc/environment",
+    "etc/login.defs",
+    "etc/login.defs.d",
+    "etc/default/su",
+    "etc/default/runuser",
+    "etc/default/login",
+    "etc/profile",
+    "etc/bashrc",
+    "etc/sudo.conf",
 ];
 
 /// The most files the check reads (a directory flooded with entries is
@@ -2127,6 +2161,78 @@ mod tests {
             "{:?}",
             r.foreign
         );
+    }
+
+    /// The re-check of #688 (N1): the links in the configuration the
+    /// programs members run apply, judged against the window's own holds
+    /// (the freeze's list, as the plan places it) — EL's PAM stacks that
+    /// authselect manages lead to its own, frozen by their names, and hold
+    /// (a frozen stack's link to another of its files freezes what it
+    /// names); a tmpfiles.d mask holds by `/dev/null`; a tmpfiles.d file, a
+    /// PAM stack or `/etc/environment` whose way leaves the places the
+    /// window holds (`/srv`, `/var/tmp`) is refused, named.
+    #[test]
+    fn the_links_of_the_configuration_members_programs_apply_are_judged() {
+        let fs = fake_fs(&[
+            ("/etc", dir()),
+            ("/etc/pam.d", dir()),
+            (
+                "/etc/pam.d/system-auth",
+                link("/etc/authselect/system-auth"),
+            ),
+            ("/etc/pam.d/postlogin", link("../authselect/postlogin")),
+            ("/etc/pam.d/su", link("/srv/pam/su")),
+            ("/etc/pam.d/common-session", link("../authselect/password-auth")),
+            ("/etc/authselect", dir()),
+            ("/etc/authselect/system-auth", file(false)),
+            ("/etc/authselect/postlogin", file(false)),
+            ("/etc/authselect/password-auth", file(false)),
+            ("/etc/tmpfiles.d", dir()),
+            ("/etc/tmpfiles.d/masked.conf", link("/dev/null")),
+            ("/etc/tmpfiles.d/x.conf", link("/var/tmp/x.conf")),
+            ("/etc/environment", link("/var/tmp/env")),
+            ("/var", dir()),
+            ("/var/tmp", dir()),
+            ("/var/tmp/x.conf", file(false)),
+            ("/var/tmp/env", file(false)),
+            ("/srv", dir()),
+            ("/srv/pam", dir()),
+            ("/srv/pam/su", file(false)),
+        ]);
+        let held = Held::of(&fs);
+        let judge = |l: &str| judge_link(Path::new(l), &fs, &|p| held.hold(p));
+        for (l, at) in [
+            ("/etc/pam.d/system-auth", "/etc/authselect/system-auth"),
+            ("/etc/pam.d/postlogin", "/etc/authselect/postlogin"),
+            // a frozen stack that is a link freezes what it names (the
+            // plan follows it), in a directory held against a rename
+            ("/etc/pam.d/common-session", "/etc/authselect/password-auth"),
+            ("/etc/tmpfiles.d/masked.conf", MASK),
+        ] {
+            assert_eq!(judge(l), Ok(PathBuf::from(at)), "{l}");
+        }
+        for (l, why) in [
+            ("/etc/pam.d/su", "/srv"),
+            ("/etc/tmpfiles.d/x.conf", "/var/tmp"),
+            ("/etc/environment", "/var/tmp"),
+        ] {
+            let e = judge(l).unwrap_err();
+            assert!(e.contains(why), "{l}: {e}");
+        }
+        for d in [
+            "etc/tmpfiles.d",
+            "run/tmpfiles.d",
+            "etc/pam.d/su",
+            "etc/pam.d/system-auth",
+            "etc/authselect/system-auth",
+            "etc/environment",
+            "etc/sudo.conf",
+        ] {
+            assert!(LINKS_CHECKED.contains(&d), "{d}");
+        }
+        // Lmod's and environment-modules' links through the alternatives:
+        // never judged (declared)
+        assert!(!LINKS_CHECKED.contains(&"etc/profile.d"));
     }
 
     /// The review of #688 (P3-5): a mask holds by the device node it names

@@ -1452,8 +1452,12 @@ impl WindowLease {
 /// grant, emptied at the close. A value of another generation than the
 /// grant's freezes nothing.
 pub const FROZEN_INODES_MAP_NAME: &str = "FROZEN_INODES";
-/// Its size: the design's classes, each a directory or a file.
-pub const FROZEN_INODES_MAX: u32 = 128;
+/// Its size: the design's classes, each a directory or a file. The re-check
+/// of #688 (N1, N3): 128 → 256, with the configuration the members'
+/// programs apply (a pinned map: an upgrade loads it in a fresh pin root);
+/// a plan with more inodes than this leaves for the pre-grant check's holds
+/// refuses the window before any mark is written, named.
+pub const FROZEN_INODES_MAX: u32 = 256;
 /// The pinned map of the objects a window freezes by their name in their
 /// parent ([`FrozenName`] → `[generation, FROZEN_*]`): what does not exist
 /// at the grant (`/etc/ld.so.preload`) cannot be created, and what does
@@ -1463,8 +1467,10 @@ pub const FROZEN_NAMES_MAP_NAME: &str = "FROZEN_NAMES";
 /// headroom the boot chain's and the window members' configuration fit in
 /// with room to spare (a pinned map: an upgrade loads it in a fresh pin
 /// root); a plan with more names than this refuses the window before any
-/// is written, named (`nn_linux::anti_tamper::trusted_installer`).
-pub const FROZEN_NAMES_MAX: u32 = 128;
+/// is written, named (`nn_linux::anti_tamper::trusted_installer`). Its
+/// re-check (N1, N3): 128 → 256, a quarter still left over with the
+/// configuration the members' programs apply.
+pub const FROZEN_NAMES_MAX: u32 = 256;
 /// The object and everything below it (the kernel walks up its parents).
 pub const FROZEN_SUBTREE: u64 = 1;
 /// The object itself only (an ancestor that would move a frozen subtree).

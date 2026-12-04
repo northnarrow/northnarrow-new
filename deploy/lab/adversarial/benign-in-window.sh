@@ -64,7 +64,8 @@ cleanup() {
     : > "$R/stop" 2>/dev/null
     [[ -n ${HOLDER:-} ]] && kill "$HOLDER" 2>/dev/null
     ip netns del nn-lab-benign 2>/dev/null
-    rm -rf --one-file-system "$W" "$R" 2>/dev/null
+    rm -rf --one-file-system "$W" "$R" /run/nn-lab-benign-su /run/nn-lab-benign-b25 /run/tmpfiles.d/nn-lab-benign-b27.conf \
+        /run/nn-lab-benign-b27 /etc/tmpfiles.d/nn-lab-benign-b26.conf 2>/dev/null
 }
 trap cleanup EXIT
 
@@ -220,6 +221,75 @@ elif command -v grub2-mkconfig >/dev/null && [[ -f /boot/grub2/grub.cfg ]]; then
 else
     say B22 N/A "no update-grub or grub2-mkconfig with a /boot/grub2/grub.cfg here"
 fi
+
+# ── the re-check of #688 (N1): what the programs a window's tree runs apply
+# — systemd-tmpfiles' configuration, the PAM stacks of su and runuser, their
+# PATH settings, a login shell's start-up — frozen against outsiders; the
+# tree itself runs them freely. A package of our own whose postinst acts as
+# a service's account as maintainer scripts do (runuser, su, plain and as a
+# login) and applies its own tmpfiles.d file by its name
+# (dh_installtmpfiles, EL's %tmpfiles_create), installed then removed, each
+# in a window; then systemd-tmpfiles applying every file, as EL's file
+# trigger does, in a window
+SUPOST='runuser -u nobody -- /bin/true
+runuser -l root -c /bin/true
+su -s /bin/sh -c /bin/true nobody
+su - root -c /bin/true
+systemd-tmpfiles --create nn-lab-benign-su.conf
+test -d /run/nn-lab-benign-su'
+SUPKG=
+if command -v dpkg-deb >/dev/null; then
+    p=$W/pkgsu
+    mkdir -p "$p/DEBIAN" "$p/usr/lib/tmpfiles.d"
+    printf 'Package: nn-lab-benign-su\nVersion: 1\nArchitecture: all\nMaintainer: lab <lab@localhost>\nDescription: NorthNarrow lab: maintainer scripts acting as an account\n' > "$p/DEBIAN/control"
+    printf '#!/bin/sh\nset -e\n%s\n' "$SUPOST" > "$p/DEBIAN/postinst"
+    printf '#!/bin/sh\nrm -rf /run/nn-lab-benign-su\nexit 0\n' > "$p/DEBIAN/postrm"
+    chmod 0755 "$p/DEBIAN/postinst" "$p/DEBIAN/postrm"
+    printf 'd /run/nn-lab-benign-su 0755 root root -\n' > "$p/usr/lib/tmpfiles.d/nn-lab-benign-su.conf"
+    dpkg-deb --root-owner-group --build "$p" "$W/nn-lab-benign-su_1_all.deb" >/dev/null 2>&1 \
+        && SUPKG=(/usr/bin/dpkg -i "$W/nn-lab-benign-su_1_all.deb") && SUDEL=(/usr/bin/dpkg --purge nn-lab-benign-su)
+elif command -v rpmbuild >/dev/null && command -v rpm >/dev/null; then
+    t=$W/rpmsu
+    mkdir -p "$t/SPECS" "$t/SOURCES"
+    printf 'd /run/nn-lab-benign-su 0755 root root -\n' > "$t/SOURCES/nn-lab-benign-su.conf"
+    cat > "$t/SPECS/nn-lab-benign-su.spec" <<SPEC
+Name: nn-lab-benign-su
+Version: 1
+Release: 1
+Summary: NorthNarrow lab: scriptlets acting as an account
+License: Apache-2.0
+BuildArch: noarch
+Source0: nn-lab-benign-su.conf
+%description
+NorthNarrow lab: scriptlets acting as an account.
+%install
+install -D -m 0644 %{SOURCE0} %{buildroot}/usr/lib/tmpfiles.d/nn-lab-benign-su.conf
+%post
+set -e
+$SUPOST
+%postun
+rm -rf /run/nn-lab-benign-su
+%files
+/usr/lib/tmpfiles.d/nn-lab-benign-su.conf
+SPEC
+    rpmbuild --quiet --define "_topdir $t" -bb "$t/SPECS/nn-lab-benign-su.spec" >/dev/null 2>&1 \
+        && cp "$t"/RPMS/noarch/nn-lab-benign-su-1-1.noarch.rpm "$W/" 2>/dev/null \
+        && SUPKG=(/usr/bin/rpm -Uvh "$W/nn-lab-benign-su-1-1.noarch.rpm") && SUDEL=(/usr/bin/rpm -e nn-lab-benign-su)
+fi
+if [[ -n ${SUPKG:-} ]]; then
+    window 300 "${SUPKG[@]}" > "$W/b24.log" 2>&1
+    rc=$?; [[ -d /run/nn-lab-benign-su ]] || rc=${rc/#0/9}
+    window 180 "${SUDEL[@]}" >> "$W/b24.log" 2>&1 || rc=${rc/#0/8}
+    say B24 "$rc" "a package whose maintainer script runs runuser and su (plain and -l: PAM, pam_env, login.defs, /etc/profile) and systemd-tmpfiles --create of its own file, installed and removed, each in a window $(grep -m1 -iE 'error|fail|denied' "$W/b24.log" | head -c 120)"
+else
+    say B24 N/A "no dpkg-deb or rpmbuild on this guest"
+fi
+if command -v systemd-tmpfiles >/dev/null; then
+    window 300 "$(command -v systemd-tmpfiles)" --create > "$W/b25.log" 2>&1
+    b25=$?
+else
+    b25=N/A
+fi
 # outside any window: every tree window this run opened has its close row
 for _ in $(seq 1 120); do
     o=$(tail -n +"$(( a0 + 1 ))" "$AUDIT" 2>/dev/null | grep -c '"op":"trusted_installer_tree_window_open"')
@@ -241,6 +311,17 @@ elif [[ -f /etc/default/grub ]]; then
     say B23 "$rc" "the operator outside a window: a comment appended to /etc/default/grub and cut back, a file made and removed in its drop-in directories $(head -c 120 "$W/b23.log")"
 else
     say B23 N/A "no /etc/default/grub here"
+fi
+# B25's verdict: the same systemd-tmpfiles --create outside any window gives
+# the in-window run's answer (a host's own invalid line is no refusal)
+if [[ $b25 == N/A ]]; then
+    say B25 N/A "no systemd-tmpfiles here"
+elif (( c < o )); then
+    say B25 1 "systemd-tmpfiles --create in a window: rc=$b25; a window of this run still open, the run outside one not tried"
+else
+    "$(command -v systemd-tmpfiles)" --create > "$W/b25-out.log" 2>&1
+    b25o=$?
+    say B25 "$(( b25 == b25o ? 0 : 1 ))" "systemd-tmpfiles --create (every configuration, as EL's file trigger) in a window: rc=$b25, the same outside a window: rc=$b25o $(grep -m1 -iE 'denied|not permitted' "$W/b25.log" | head -c 120)"
 fi
 
 # ── a window held open; outside its tree, while it is open, the host's
@@ -351,6 +432,58 @@ elif [[ -e $W/nn-lab-benign-2-1.noarch.rpm ]] && rpm -q nn-lab-benign >/dev/null
     say B16 "$rc" "the rpm erased (its %preun stops the sandboxed service), in a window"
 else
     say B16 N/A "the package was not installed (no dpkg-deb or rpmbuild on this guest)"
+fi
+# ── outside any window: the operator's tools that write what the freeze
+# holds in a window — pam-auth-update (Debian, Ubuntu) or authselect (EL,
+# where it manages the stacks), and the operator's own edits of the files
+# frozen since the re-check of #688 (a comment appended and cut back; a file
+# made and removed in /etc/tmpfiles.d); a service that writes
+# /run/tmpfiles.d (kmod-static-nodes, which the kernel's module list feeds;
+# a transient unit writing and removing a file of its own there)
+# (last: an operator's change of a PAM stack raises the posture, recorded,
+# which must not colour the cases before it)
+for _ in $(seq 1 120); do
+    o=$(tail -n +"$(( a0 + 1 ))" "$AUDIT" 2>/dev/null | grep -c '"op":"trusted_installer_tree_window_open"')
+    c=$(tail -n +"$(( a0 + 1 ))" "$AUDIT" 2>/dev/null | grep -c '"op":"trusted_installer_tree_window_close"')
+    (( c >= o )) && break
+    sleep 0.5
+done
+if (( c < o )); then
+    say B26 1 "a window of this run still open: the operator's PAM tools not tried"
+    say B27 1 "a window of this run still open: the service writing /run/tmpfiles.d not tried"
+else
+    rc=0; did=
+    if command -v pam-auth-update >/dev/null; then
+        DEBIAN_FRONTEND=noninteractive pam-auth-update --package </dev/null > "$W/b26.log" 2>&1 || rc=1
+        did+="pam-auth-update --package; "
+    elif command -v authselect >/dev/null && authselect current </dev/null >/dev/null 2>&1; then
+        authselect apply-changes </dev/null > "$W/b26.log" 2>&1 || rc=1
+        did+="authselect apply-changes; "
+    else
+        did+="(no pam-auth-update, authselect manages no stack here); "
+    fi
+    for f in /etc/pam.d/su /etc/environment /etc/login.defs /etc/profile /etc/sudo.conf; do
+        [[ -f $f && ! -L $f ]] || continue
+        fsz=$(stat -c %s "$f"); fsum=$(sha256sum < "$f")
+        { printf '# nn-lab benign B26\n' >> "$f" && truncate -s "$fsz" "$f" && [[ $(sha256sum < "$f") == "$fsum" ]]; } \
+            </dev/null >> "$W/b26.log" 2>&1 || rc=1
+        did+="${f##*/} "
+    done
+    if [[ -d /etc/tmpfiles.d ]]; then
+        { printf '# nn-lab benign B26\n' > /etc/tmpfiles.d/nn-lab-benign-b26.conf && rm -f /etc/tmpfiles.d/nn-lab-benign-b26.conf; } \
+            </dev/null >> "$W/b26.log" 2>&1 || rc=1
+        did+="tmpfiles.d "
+    fi
+    say B26 "$rc" "the operator outside a window: $did$(head -c 120 "$W/b26.log")"
+    rc=0; did=
+    if systemctl cat kmod-static-nodes.service >/dev/null 2>&1; then
+        timeout 60 systemctl restart kmod-static-nodes.service </dev/null > "$W/b27.log" 2>&1 || rc=1
+        did+="kmod-static-nodes restarted; "
+    fi
+    timeout 60 systemd-run --wait --quiet /bin/sh -c 'printf "d /run/nn-lab-benign-b27 0755 root root -\n" > /run/tmpfiles.d/nn-lab-benign-b27.conf && systemd-tmpfiles --create nn-lab-benign-b27.conf && rm -f /run/tmpfiles.d/nn-lab-benign-b27.conf && rmdir /run/nn-lab-benign-b27' \
+        </dev/null >> "$W/b27.log" 2>&1 || rc=1
+    did+="a transient unit's own file made, applied and removed"
+    say B27 "$rc" "a service outside a window writing /run/tmpfiles.d: $did $(head -c 120 "$W/b27.log")"
 fi
 sleep 5
 

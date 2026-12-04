@@ -238,7 +238,19 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
     `/etc/sysconfig/kernel` and `kdump` (sourced by kernel-install's
     plugins), `/etc/selinux/config`, its scriptlets' copy
     `/etc/selinux/.config_backup` and `/etc/selinux/semanage.conf` (the
-    selinux-policy scriptlets). Running `update-crypto-policies` while
+    selinux-policy scriptlets); since its re-check, what the programs
+    members run apply as instructions: systemd-tmpfiles' `/etc/tmpfiles.d`
+    and `/run/tmpfiles.d`, the PAM stacks `su` and `runuser` load
+    (`/etc/pam.d/su`, `su-l`, `runuser`, `runuser-l`, `other`) with what
+    they include (Debian's and Ubuntu's `common-auth`, `-account`,
+    `-password`, `-session`; EL's `system-auth`, `postlogin` and
+    authselect's own), `pam_env`'s `/etc/security/pam_env.conf` and
+    `/etc/environment`, `/etc/login.defs` and `login.defs.d`,
+    `/etc/default/su`, `runuser` and `login`, what a login shell sources
+    (`/etc/profile`, `/etc/profile.d`, EL's `/etc/bashrc`) and sudo's
+    `/etc/sudo.conf` — run `authselect` and `pam-auth-update` outside
+    windows (`/etc/pam.d`, `/etc/authselect` and `/etc/security`
+    themselves only against a rename). Running `update-crypto-policies` while
     someone's window is open is refused: run it outside windows. The
     window's own tree rebuilds and edits them freely, and outside a window
     you edit them as before; while a window is open, edit them inside it

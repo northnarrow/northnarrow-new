@@ -1129,3 +1129,40 @@ Since the fix round of lot 2.8g (the review of #688):
   refuses the window: the places on its way are held for the window and
   what it names is frozen like the code below `/usr`. A link that masks
   with `/dev/null` passes only if `/dev/null` is the null device.
+
+Since the re-check of that fix round (configuration that the programs a
+window's members run apply as instructions, with the window's lifts):
+
+- Also frozen against processes outside the tree while a window is open:
+  systemd-tmpfiles' `/etc/tmpfiles.d` and `/run/tmpfiles.d` (maintainer
+  scripts and EL's file triggers run `systemd-tmpfiles --create`); the PAM
+  stacks `su` and `runuser` load (`/etc/pam.d/su`, `su-l`, `runuser`,
+  `runuser-l`, `other`) with what they include (Debian's and Ubuntu's
+  `common-auth`, `common-account`, `common-password`, `common-session`;
+  EL's `system-auth` and `postlogin`, and authselect's own files of those
+  names); `pam_env`'s `/etc/security/pam_env.conf` and `/etc/environment`;
+  `/etc/login.defs` (and `login.defs.d`), `/etc/default/su`, `runuser` and
+  `login` (the `PATH` they give); what a login shell sources
+  (`/etc/profile`, `/etc/profile.d`, EL's `/etc/bashrc`); sudo's
+  `/etc/sudo.conf`. `/etc/pam.d`, `/etc/authselect` and `/etc/security`
+  themselves only against a rename: sshd's and sudo's stacks, `limits.conf`
+  and the other modules' settings stay writable. Run `authselect`,
+  `pam-auth-update` and your own edits of these files outside windows, or
+  as a command of your own window; a service that writes `/run/tmpfiles.d`
+  outside a window (`kmod-static-nodes`) is not affected.
+- A first-boot script that edits a frozen file can meet the first window
+  of `unattended-upgrades` (or `dnf-automatic`): the common cloud-init
+  `runcmd` that seds `/etc/needrestart/needrestart.conf`
+  (`$nrconf{restart}`) while `apt-daily-upgrade` runs is refused, signed
+  High, and under the alpha profile locks COMBAT against the writer. Make
+  such edits before the timers' first run, or inside a window of their own
+  (`nn-admin window-run`).
+- The kernel's maps of frozen objects and frozen names hold 256 each
+  (were 128): pinned state, set up fresh by the upgrade (a rollback sets up
+  its own).
+- A symbolic link in `/etc/tmpfiles.d`, among the PAM stacks above, or any
+  of the files above that is itself a link, is judged at the grant like
+  the boot chain's (EL's `system-auth` and `postlogin`, links to
+  authselect's own files, are held; a mask to `/dev/null` passes). The
+  links of `/etc/profile.d` are not judged (Lmod and environment-modules
+  link their shell code there).

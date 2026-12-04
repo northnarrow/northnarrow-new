@@ -2697,14 +2697,29 @@ pub fn look_host(path: &Path) -> std::result::Result<Option<Look>, String> {
 /// named — never a silent mark by number.
 fn generation_of(f: &std::fs::File) -> std::io::Result<Option<u32>> {
     let magic = antitamper_bpf::kernel_roots::magic_of(f)?;
+    generation_by(magic, || {
+        let r = antitamper_bpf::kernel_roots::reopen_fd(
+            f,
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )?;
+        Ok(super::successor::inode_generation(&r))
+    })
+}
+
+/// [`generation_of`] on a file system of `magic`, its question put by
+/// `ask` (the re-check of #688, N3: told apart from the host so that a unit
+/// test can answer it): asked only on a file system of [`GENERATION_FS`]
+/// (`None` on any other: by number); `ask`'s own error (the descriptor not
+/// opened again) is the window's refusal, its answer judged by
+/// [`generation_answer`].
+fn generation_by(
+    magic: u64,
+    ask: impl FnOnce() -> std::io::Result<std::io::Result<u32>>,
+) -> std::io::Result<Option<u32>> {
     if !GENERATION_FS.contains(&magic) {
         return Ok(None);
     }
-    let r = antitamper_bpf::kernel_roots::reopen_fd(
-        f,
-        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC,
-    )?;
-    generation_answer(super::successor::inode_generation(&r))
+    generation_answer(ask()?)
 }
 
 /// What a file system's answer to `FS_IOC_GETVERSION` makes of a mark
@@ -7201,6 +7216,22 @@ mod tests {
             "{names} name marks, the map holds {}",
             common::wire::FROZEN_NAMES_MAX
         );
+        // the re-check of #688 (N3): a quarter of each map left over, so
+        // that a frozen path added is a deliberate raise of a pinned map,
+        // never its last slots
+        let (imax, nmax) = (
+            common::wire::FROZEN_INODES_MAX as usize,
+            common::wire::FROZEN_NAMES_MAX as usize,
+        );
+        assert!(
+            (inodes + DYNAMIC_HOLDS_MAX) * 4 <= imax * 3,
+            "{inodes} inode marks and {DYNAMIC_HOLDS_MAX} held directories of {imax}: less than a \
+             quarter of the map left (raise it)"
+        );
+        assert!(
+            names * 4 <= nmax * 3,
+            "{names} name marks of {nmax}: less than a quarter of the map left (raise it)"
+        );
         // the arming's own check agrees: the worst case is armed
         assert_eq!(plan_fits(&plan), Ok(()));
     }
@@ -7638,6 +7669,113 @@ mod tests {
         }
         for e in [libc::EACCES, libc::EPERM, libc::EIO, libc::EBADF] {
             assert!(generation_answer(err(e)).is_err(), "{e}");
+        }
+    }
+
+    /// The re-check of #688 (N3): the generation is asked on ext4, XFS,
+    /// Btrfs and F2FS only — and there it is the mark's — never on another
+    /// file system (tmpfs, overlayfs, ZFS, FAT, NFS: by number, the question
+    /// not even put); a descriptor that cannot be opened again to ask
+    /// refuses the window.
+    #[test]
+    fn the_generation_is_asked_where_the_file_system_keeps_the_kernel_s() {
+        for (magic, fs) in [
+            (0xEF53, "ext4"),
+            (0x5846_5342, "xfs"),
+            (0x9123_683E, "btrfs"),
+            (0xF2F5_2010, "f2fs"),
+        ] {
+            assert_eq!(
+                generation_by(magic, || Ok(Ok(41))).unwrap(),
+                Some(41),
+                "{fs}"
+            );
+            assert_eq!(
+                generation_by(magic, || Ok(Err(std::io::Error::from_raw_os_error(
+                    libc::ENOTTY
+                ))))
+                .unwrap(),
+                None,
+                "{fs}"
+            );
+            assert!(
+                generation_by(magic, || Err(std::io::Error::from_raw_os_error(
+                    libc::EACCES
+                )))
+                .is_err(),
+                "{fs}"
+            );
+        }
+        for (magic, fs) in [
+            (0x0102_1994, "tmpfs"),
+            (0x794C_7630, "overlayfs"),
+            (0x2FC1_2FC1, "zfs"),
+            (0x4D44, "vfat"),
+            (0x6969, "nfs"),
+            (0x6573_5546, "fuse"),
+        ] {
+            let asked = std::cell::Cell::new(false);
+            let g = generation_by(magic, || {
+                asked.set(true);
+                Ok(Ok(41))
+            });
+            assert_eq!(g.unwrap(), None, "{fs}");
+            assert!(!asked.get(), "{fs}: asked");
+        }
+    }
+
+    /// The re-check of #688 (N3): [`look_host`] on this host's own file
+    /// system — absent names (a missing one, one below a file, a link that
+    /// leads nowhere) are `None`; a file, a directory and a link are their
+    /// object's key (the link's followed, its place the object's), with
+    /// the generation `FS_IOC_GETVERSION` gives where the file system keeps
+    /// the kernel's, none elsewhere; a device's is never asked; an
+    /// unreadable step is an error, named (as a user: root reads through).
+    #[test]
+    fn a_host_s_frozen_path_is_looked_at_as_the_kernel_meets_it() {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let file = root.join("f");
+        std::fs::write(&file, b"x").unwrap();
+        let dir = root.join("d");
+        std::fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(&file, root.join("l")).unwrap();
+        std::os::unix::fs::symlink(root.join("nowhere"), root.join("dangling")).unwrap();
+        for absent in ["missing", "f/below-a-file", "dangling"] {
+            assert_eq!(look_host(&root.join(absent)).unwrap(), None, "{absent}");
+        }
+        let magic =
+            antitamper_bpf::kernel_roots::magic_of(&std::fs::File::open(&file).unwrap()).unwrap();
+        let keeps = GENERATION_FS.contains(&magic);
+        let own = |p: &Path| {
+            let g = super::super::successor::inode_generation(&std::fs::File::open(p).unwrap());
+            keeps.then(|| g.unwrap())
+        };
+        for p in [file.as_path(), dir.as_path()] {
+            let l = look_host(p).unwrap().unwrap();
+            assert_eq!(Some(l.key), stat_key(p), "{}", p.display());
+            assert!(!l.link, "{}", p.display());
+            assert_eq!(l.place, p, "{}", p.display());
+            assert_eq!(l.igen, own(p), "{} (magic {magic:#x})", p.display());
+        }
+        let l = look_host(&root.join("l")).unwrap().unwrap();
+        assert!(l.link);
+        assert_eq!(Some(l.key), stat_key(&file));
+        assert_eq!(l.place, file);
+        assert_eq!(l.igen, own(&file));
+        // a device: opened O_PATH, its generation never asked
+        let null = look_host(Path::new("/dev/null")).unwrap().unwrap();
+        assert_eq!(null.igen, None);
+        if unsafe { libc::geteuid() } != 0 {
+            let shut = root.join("shut");
+            std::fs::create_dir(&shut).unwrap();
+            std::fs::write(shut.join("x"), b"x").unwrap();
+            std::fs::set_permissions(&shut, std::os::unix::fs::PermissionsExt::from_mode(0))
+                .unwrap();
+            let e = look_host(&shut.join("x")).unwrap_err();
+            std::fs::set_permissions(&shut, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+            assert!(e.contains("shut/x"), "{e}");
         }
     }
 

@@ -22,6 +22,13 @@ judged against the freeze (nn-core's FROZEN, as the agent plans it: inside
 a frozen subtree; or code — executable or a code name — below a prefix of
 code), else against <declared> (paths and prefixes KNOWN_LIMITATIONS names);
 any other is a DEVIATION, named. Exit 0: none; 1: a deviation.
+
+Beside it (the re-check of #688, N1: what an ELF member reads is not shell
+code, and was not counted), every file under /etc an ELF member opened is
+listed as an inventory, not judged — `elf-read <path> [<programs>]:` frozen,
+declared, or "not frozen" — so that the configuration ELF programs apply
+(systemd-tmpfiles', the PAM stacks of su and runuser) is seen, and how much
+of what they read is neither: KNOWN_LIMITATIONS declares that class.
 """
 import ctypes
 import json
@@ -262,7 +269,7 @@ def classify(out, src, declared):
                 return "declared (%s)" % d
         return None
 
-    seen = {}
+    seen, elf = {}, {}
     for line in open(out):
         e = json.loads(line)
         p, img = e["path"], os.path.basename(e["image"])
@@ -271,10 +278,23 @@ def classify(out, src, declared):
                 continue
             what = "run"
         else:
+            if p.startswith("/etc/") and not INTERPRETER.match(img) and img != "?" and not is_elf(p):
+                elf.setdefault(p, set()).add(img)
             if not p.startswith(READ_SCOPE) or not INTERPRETER.match(img) or is_elf(p):
                 continue
             what = "read by " + img
         seen.setdefault(p, set()).add(what)
+    # the ELF members' reads under /etc: listed, never a deviation
+    kinds = {"frozen": 0, "declared": 0, "not frozen": 0}
+    for p in sorted(elf):
+        v = verdict(p) if os.path.lexists(p) else None
+        if v is None and not os.path.lexists(p):
+            v = "gone after the window"
+        k = "not frozen" if v is None else v.split(" ", 1)[0]
+        kinds[k if k in kinds else "not frozen"] += 1
+        print("elf-read %s [%s]: %s" % (p, ", ".join(sorted(elf[p])), v or "not frozen"))
+    print("elf-reads: %d files under /etc read by ELF members (frozen %d, declared %d, neither %d): listed, not judged"
+          % (len(elf), kinds["frozen"], kinds["declared"], kinds["not frozen"]))
     dev = 0
     for p in sorted(seen):
         v = verdict(p) if not p.startswith("?/") else None

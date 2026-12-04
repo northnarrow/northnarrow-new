@@ -17080,8 +17080,10 @@ no level changed.
   - **Fix round (the review of #688).** F4 is closed for the
     configuration listed and for what the lab's inventory of a real
     boot-chain upgrade (C131) found the window's members run, or read as
-    code, on each distribution; the rest is declared in KNOWN_LIMITATIONS,
-    not closed. Newly frozen: Debian 13's `/usr/share/kernel`,
+    code in a shell, Perl or Python, on each distribution; the rest of what
+    it counts is declared in KNOWN_LIMITATIONS, not closed (configuration
+    an ELF member applies it did not count: the re-check, below). Newly
+    frozen: Debian 13's `/usr/share/kernel`,
     `/etc/initramfs`, `/etc/cryptsetup-initramfs`, `/etc/ucf.conf`,
     `/etc/needrestart`, EL's `/etc/selinux/config` and `semanage.conf`,
     `/run/kernel`, and from the inventory `/etc/debconf.conf`,

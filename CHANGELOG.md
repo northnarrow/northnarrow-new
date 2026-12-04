@@ -1088,8 +1088,10 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   listed here and for what the lab's inventory of a real boot-chain
   upgrade (C131: every file the window's members run, every non-ELF file
   under `/etc`, `/usr/share/kernel`, `/usr/lib/kernel` and `/run` their
-  shells, Perl or Python read) found on each distribution; the rest is
-  declared in KNOWN_LIMITATIONS, not closed. Newly frozen: Debian 13's
+  shells, Perl or Python read) found on each distribution; the rest of
+  what that inventory counts is declared in KNOWN_LIMITATIONS, not closed
+  (what ELF members read it did not count: the re-check, below). Newly
+  frozen: Debian 13's
   `/usr/share/kernel`, `/etc/initramfs`, `/etc/cryptsetup-initramfs`,
   `/etc/ucf.conf`, `/etc/needrestart`, EL's `/etc/selinux/config` and
   `semanage.conf`, `/run/kernel` (the hook directories and links judged),
@@ -1113,6 +1115,26 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   unreadable checked directory or frozen place now refuses the window
   instead of counting as absent; a `/dev/null` mask passes only if it is
   the null device.
+  Its re-check: the inventory judged only what shells, Perl and Python
+  read, so configuration that an ELF program a member runs applies as
+  instructions was neither frozen nor declared. Newly frozen (links
+  judged): systemd-tmpfiles' `/etc/tmpfiles.d` and `/run/tmpfiles.d`
+  (maintainer scripts and EL's file triggers run `systemd-tmpfiles
+  --create`: its directives create, write, link and remove paths); the PAM
+  stacks `su` and `runuser` (and their `-l` variants) load with what they
+  include (Debian's and Ubuntu's `common-*`, EL's `system-auth`,
+  `postlogin` and authselect's own), `pam_env`'s files, the settings that
+  give their command its `PATH` (`login.defs`, `/etc/default/su`,
+  `runuser`, `login`), a login shell's system start-up (`/etc/profile`,
+  `/etc/profile.d`, EL's `/etc/bashrc`) and sudo's plugins
+  (`/etc/sudo.conf`). Declared in KNOWN_LIMITATIONS: the rest of that
+  class — p11-kit's and Kerberos' module configuration, sudo's policy and
+  own PAM stack, an account's shell and home start-up files, and the
+  configuration of any other program a member runs. The lab's inventory
+  now lists every file under `/etc` an ELF member reads (not judged) and
+  runs `su`, `runuser` and `systemd-tmpfiles` as maintainer scripts do.
+  The kernel's maps of frozen objects and names hold 256 each, a quarter
+  left over at the worst case (ratchets).
 - Lot 2.8e: **the window's freeze of the system code judges a file by its
   inode where its path cannot tell, and holds what root prepared before
   the window.** While a window per process tree is open, a root process

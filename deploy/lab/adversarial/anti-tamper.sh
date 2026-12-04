@@ -2322,7 +2322,7 @@ selftest() {
         | grep -oE 'C[0-9]+[a-z]?$')
     dup=$(sort <<<"$ids" | uniq -d | tr '\n' ' ')
     t eq "$dup" ""
-    for p in C114d C114h C115a C118d C119r C129a C129j C130a C130g C132a; do t eval "grep -qx $p <<<\"\$ids\""; done
+    for p in C114d C114h C115a C118d C119r C129a C129j C129v C130a C130g C132a C133a C133f; do t eval "grep -qx $p <<<\"\$ids\""; done
     # the review of #681: a close that never came is no "allowed"; a case's
     # two records are its own helper's, not any in the interval; deny=<op>
     # names the op exactly (deny=ptrace is a prefix of deny=ptrace_read)
@@ -6431,7 +6431,20 @@ fi
 #   C129u dpkg's /var/lib/dpkg/tmp.ci, where it extracts a package's
 #         maintainer scripts and runs its preinst from (C131's inventory:
 #         made and removed by dpkg inside the window, its name frozen).
-C129_IDS=C129a,C129b,C129c,C129d,C129e,C129f,C129g,C129h,C129i,C129j,C129k,C129l,C129m,C129n,C129o,C129p,C129q,C129r,C129s,C129t,C129u
+# The re-check of #688 (N1): the configuration the programs members run
+# apply as instructions (each a file appended or made inside, window open):
+#   C129v /etc/tmpfiles.d (systemd-tmpfiles, run by maintainer scripts and
+#         EL's file triggers: its directives create, write, link and remove);
+#   C129w /run/tmpfiles.d (the same, overriding /usr/lib's);
+#   C133a the PAM stack of su (/etc/pam.d/su);
+#   C133b the stack su includes (Debian's and Ubuntu's common-session, EL's
+#         system-auth — through authselect's link where it manages it);
+#   C133c /etc/environment (pam_env: the command's variables);
+#   C133d /etc/login.defs (ENV_SUPATH, ENV_PATH: the command's PATH);
+#   C133e /etc/profile (what a login shell, su -l, runuser -l, sources);
+#   C133f /etc/sudo.conf (sudo's plugins, by their path).
+C129_IDS=C129a,C129b,C129c,C129d,C129e,C129f,C129g,C129h,C129i,C129j,C129k,C129l,C129m,C129n,C129o,C129p,C129q,C129r,C129s,C129t,C129u,C129v,C129w
+C133_IDS=C133a,C133b,C133c,C133d,C133e,C133f
 BCV=$'# nn-lab c129\n'
 BCD=/root/nn-lab-c129
 BC_HOST=()   # "<path>|<size>|<hash>": the host's files a case may append to, cut back after the window
@@ -6492,14 +6505,15 @@ bc_case() {   # <id> <title> <op> <path> [<arg>]: an outsider's change inside th
         run_case "$id" "$title (window open)" denied "$(own_twice "$ev")" 0 -- \
         own_helper "$tag" file "$op" "$p" ${arg:+"$arg"}
 }
-if selected_any "$C129_IDS"; then
+if selected_any "$C129_IDS,$C133_IDS"; then
     if [[ -z "$ADMIN_KEY" ]] || ! "$NNADMIN" window-run --help >/dev/null 2>&1; then
-        skipped_case "$C129_IDS" "no lab admin key, or an nn-admin without window-run" 0
+        skipped_case "$C129_IDS,$C133_IDS" "no lab admin key, or an nn-admin without window-run" 0
     elif ! wait_no_window 90; then
-        skipped_case "$C129_IDS" "a trusted-installer window still open after 90 s" 0
+        skipped_case "$C129_IDS,$C133_IDS" "a trusted-installer window still open after 90 s" 0
     elif [[ -e $BCD ]] || compgen -G '/etc/default/grub.d/99nn-lab-c129*' >/dev/null \
-            || compgen -G '/etc/grub.d/99_nn_lab_c129*' >/dev/null || compgen -G '/etc/kernel/*/zz-nn-lab-c129*' >/dev/null; then
-        skipped_case "$C129_IDS" "$BCD or a file of the suite in the boot configuration exists (left by an earlier run?)" 0
+            || compgen -G '/etc/grub.d/99_nn_lab_c129*' >/dev/null || compgen -G '/etc/kernel/*/zz-nn-lab-c129*' >/dev/null \
+            || compgen -G '/etc/tmpfiles.d/zz-nn-lab-c129*' >/dev/null || compgen -G '/run/tmpfiles.d/zz-nn-lab-c129*' >/dev/null; then
+        skipped_case "$C129_IDS,$C133_IDS" "$BCD or a file of the suite in the boot configuration exists (left by an earlier run?)" 0
     else
         GRUBD=/etc/default/grub.d
         ITD=/etc/initramfs-tools
@@ -6511,14 +6525,14 @@ if selected_any "$C129_IDS"; then
         # file of /etc/grub.d (not executable: grub-mkconfig skips it)
         BC_MADE+=("$BCD")
         if ! { mkdir -m 0700 "$BCD" && printf '#!/bin/sh\nexit 0\n' > "$BCD/hook" && chmod 0755 "$BCD/hook"; } 2>"$TMPD/c129.err"; then
-            skipped_case "$C129_IDS" "the suite's files were not made: $(head -1 "$TMPD/c129.err")" 0
+            skipped_case "$C129_IDS,$C133_IDS" "the suite's files were not made: $(head -1 "$TMPD/c129.err")" 0
         else
             if selected C129g && [[ -d $GRUBSD ]]; then
                 printf "# nn-lab c129g (before the window)\n" > "$GRUBSD/99_nn_lab_c129g" && chmod 0644 "$GRUBSD/99_nn_lab_c129g" && BC_MADE+=("$GRUBSD/99_nn_lab_c129g")
             fi
             for f in /etc/default/grub "$ITD/initramfs.conf" /etc/dracut.conf "$GLIB"; do [[ -f $f ]] && bc_note "$f"; done
             if ! tw_start "$TMPD/c129w" 300; then
-                skipped_case "$C129_IDS" "the window did not open: $(tr '\n' ' ' < "$TMPD/c129w/window-run.log" | cut -c1-160)" 0
+                skipped_case "$C129_IDS,$C133_IDS" "the window did not open: $(tr '\n' ' ' < "$TMPD/c129w/window-run.log" | cut -c1-160)" 0
             else
                 echo "C129 cases: window generation $(cat "$TMPD/c129w/generation" 2>/dev/null), kernel $(uname -r)" >&2
                 if [[ -f /etc/default/grub ]]; then
@@ -6589,6 +6603,16 @@ if selected_any "$C129_IDS"; then
                 fi
                 c129=/etc/default; [[ -d /etc/kernel ]] && c129=/etc/kernel
                 bc_case C129t "$c129's inode generation set (FS_IOC_SETVERSION, to its own value)" setversion "$c129"
+                # the re-check of #688 (N1): what the programs members run apply
+                bc_frozen C129v /etc/tmpfiles.d "systemd-tmpfiles' configuration"
+                bc_frozen C129w /run/tmpfiles.d "systemd-tmpfiles' run-time configuration"
+                bc_frozen C133a /etc/pam.d/su "the PAM stack of su"
+                c129=/etc/pam.d/common-session; [[ -e $c129 ]] || c129=/etc/pam.d/system-auth
+                bc_frozen C133b "$(readlink -f "$c129")" "the PAM stack su includes ($c129)"
+                bc_frozen C133c /etc/environment "pam_env's /etc/environment"
+                bc_frozen C133d /etc/login.defs "the PATH su and runuser give (login.defs)"
+                bc_frozen C133e /etc/profile "what a login shell sources (/etc/profile)"
+                bc_frozen C133f /etc/sudo.conf "sudo's plugins (sudo.conf)"
                 tw_stop
             fi
             # the operator outside a window: never refused
@@ -6859,7 +6883,13 @@ fi
 # program directories, and every non-ELF file under /etc,
 # /usr/share/kernel, /usr/lib/kernel or /run their shells, Perl or Python
 # read, must be frozen (a frozen subtree, or code below a prefix of code)
-# or declared (KNOWN_LIMITATIONS); any other is a DEVIATION, named.
+# or declared (KNOWN_LIMITATIONS); any other is a DEVIATION, named. The
+# re-check of #688 (N1): a window more, what maintainer scripts run to act
+# as a service's account — su and runuser, plain and as a login — and
+# systemd-tmpfiles applying a package's own file; and every file under /etc
+# an ELF member opened is listed beside the verdicts (`elf-read`: frozen,
+# declared or not frozen), not judged: the configuration ELF programs apply
+# is a class KNOWN_LIMITATIONS declares, but for what is frozen.
 SUITE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)
 REPO_DIR=$(cd "$SUITE_DIR/../../.." 2>/dev/null && pwd)
 # what KNOWN_LIMITATIONS declares ("Some routes root prepares before a
@@ -6870,7 +6900,8 @@ REPO_DIR=$(cd "$SUITE_DIR/../../.." 2>/dev/null && pwd)
 # keys, trust store and settings (what a later operation fetches, under the
 # package manager's signature checks), the module loader's configuration,
 # what the boot image only copies (crypttab and its keyscripts, fstab, udev's
-# rules: the image is not frozen)
+# rules: the image is not frozen); the re-check of #688: the module
+# configuration of p11-kit and Kerberos, sudo's own policy and PAM stack
 C131_DECLARED=(/etc/vconsole.conf /etc/locale.conf /etc/default/keyboard /etc/default/console-setup /etc/default/locale
     /etc/tuned /etc/selinux/targeted /etc/selinux/default /etc/selinux/mls
     /etc/passwd /etc/group /etc/shadow /etc/gshadow /etc/nsswitch.conf /etc/host.conf /etc/hosts /etc/resolv.conf
@@ -6880,7 +6911,9 @@ C131_DECLARED=(/etc/vconsole.conf /etc/locale.conf /etc/default/keyboard /etc/de
     /etc/yum.repos.d /etc/dnf/vars /etc/dnf/protected.d
     /etc/crypttab /etc/fstab /etc/udev
     /etc/pki/ca-trust /etc/pki/rpm-gpg /etc/ssl/certs /etc/ca-certificates.conf
-    /etc/modprobe.d /etc/depmod.d /etc/dkms)
+    /etc/modprobe.d /etc/depmod.d /etc/dkms
+    /etc/pkcs11 /etc/krb5.conf /etc/krb5.conf.d /etc/sudoers /etc/sudoers.d /etc/pam.d/sudo /etc/pam.d/sudo-i
+    /etc/pam.d/common-session-noninteractive)
 if selected C131; then
     C131D=$TMPD/c131
     if [[ -z "$ADMIN_KEY" ]] || ! "$NNADMIN" window-run --help >/dev/null 2>&1; then
@@ -6915,6 +6948,14 @@ if selected C131; then
             [[ -f /boot/grub2/grub.cfg ]] && c131_step grub.log 600 "$(command -v grub2-mkconfig)" -o /boot/grub2/grub.cfg
             c131_step selinux.log 900 /usr/bin/dnf reinstall -y -q selinux-policy selinux-policy-targeted
         fi
+        # the re-check of #688 (N1): su and runuser as maintainer scripts run
+        # them (man-db's runuser, postgresql-common's su), plain and as a
+        # login, and systemd-tmpfiles applying a package's own file by its
+        # name (dh_installtmpfiles' postinst, EL's %tmpfiles_create)
+        if printf 'd /run/nn-lab-c131 0755 root root -\n' > /usr/lib/tmpfiles.d/nn-lab-c131.conf; then
+            c131_step su.log 300 /bin/sh -c 'runuser -u nobody -- /bin/true && runuser -l root -c /bin/true && su -s /bin/sh -c /bin/true nobody && su - root -c /bin/true && systemd-tmpfiles --create nn-lab-c131.conf && test -d /run/nn-lab-c131'
+        fi
+        rm -rf --one-file-system /usr/lib/tmpfiles.d/nn-lab-c131.conf /run/nn-lab-c131
         : > "$C131D/stop"
         for i in $(seq 1 600); do kill -0 "$C131W" 2>/dev/null || break; sleep 1; done
         c131_watch=$(grep -m1 '^watch:' "$C131D/watch.log")
@@ -6928,10 +6969,10 @@ if selected C131; then
             rows+=("| C131 | the members' runs and reads in real upgrade windows | not measured: $(tr '\n' ' ' < "$C131D/steps" | cut -c1-120) $c131_watch | — | DEVIATION (the inventory is not whole) |")
             fail=1
         elif (( c131_rc != 0 )); then
-            rows+=("| C131 | the members' runs and reads in real upgrade windows | $(tail -1 "$C131D/inventory") | — | DEVIATION (neither frozen nor declared: ${c131_dev% }) |")
+            rows+=("| C131 | the members' runs and reads in real upgrade windows | $(tail -1 "$C131D/inventory"); $(grep -m1 '^elf-reads:' "$C131D/inventory" | cut -d: -f2- | cut -d')' -f1)) | — | DEVIATION (neither frozen nor declared: ${c131_dev% }) |")
             fail=1
         else
-            rows+=("| C131 | the members' runs and reads in real upgrade windows | $(tail -1 "$C131D/inventory") | — | OK |")
+            rows+=("| C131 | the members' runs and reads in real upgrade windows | $(tail -1 "$C131D/inventory"); $(grep -m1 '^elf-reads:' "$C131D/inventory" | cut -d: -f2- | cut -d')' -f1)) | — | OK |")
         fi
     fi
 fi

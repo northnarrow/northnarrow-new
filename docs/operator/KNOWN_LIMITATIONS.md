@@ -657,16 +657,18 @@ not cause as an incident.
   tuned's boot command line (`/etc/tuned/bootcmdline`, which its
   kernel-install plugin reads: the tuned daemon writes it), dkms's configuration
   and the module sources it
-  builds from (`/etc/dkms`, `/usr/src`), the module loader's configuration
-  (`/etc/modprobe.d`, copied into the image, read by a member's
-  `modprobe`), and a distribution's own extra
-  files (EL's `/etc/sysconfig/kernel`) — not frozen, so a change of them
+  builds from (`/etc/dkms`, `/usr/src`), and the module loader's
+  configuration (`/etc/modprobe.d`, copied into the image, read by a
+  member's `modprobe`) — not frozen, so a change of them
   outside the tree during a window runs when a member rebuilds the boot
   image (a kernel upgrade); likewise the hook directories of other
   packages' tools a maintainer script runs (`/etc/ca-certificates/update.d`,
   run by `update-ca-certificates`: the lab's inventory of what members run
-  and read covers the boot chain's upgrade, needrestart and EL's SELinux
-  policy), and what members read as data: the system's own databases
+  and read covers the boot chain's upgrade, needrestart, EL's SELinux
+  policy, and `su`, `runuser` and `systemd-tmpfiles` as maintainer scripts
+  run them; it judges what members run and what their shells, Perl and
+  Python read, and only lists what their other programs read), and what
+  members read as data: the system's own databases
   (accounts, name service, hosts, locale aliases, the machine id), the
   SELinux policy store (`semanage` and `setsebool -P` write it), the
   package managers' sources, preferences, keys, trust store and settings
@@ -679,7 +681,29 @@ not cause as an incident.
   the copy of each scriptlet `rpm` writes to a temporary file of
   `/var/tmp` just before its shell reads it (a member's temporary file in
   a directory every process writes: dpkg's maintainer scripts, extracted
-  to `/var/lib/dpkg/tmp.ci`, are frozen); what
+  to `/var/lib/dpkg/tmp.ci`, are frozen); likewise, beyond what is frozen,
+  the configuration a program a member runs reads and that can make it
+  load or run code — frozen (since the re-check of lot 2.8g's fix round)
+  are what the package operations the lab inventoried use: the boot
+  chain's tools', the package managers' hooks and plugins, the loader's,
+  PID 1's, the interpreters' start-up, debconf's, ucf's, needrestart's,
+  OpenSSL's and the crypto policies, the SELinux scriptlets', systemd-tmpfiles'
+  (`/etc/tmpfiles.d`, `/run/tmpfiles.d`), the PAM stacks `su` and
+  `runuser` (and their `-l` variants) load with what they include,
+  `pam_env`'s files, the settings that give their command its `PATH`, a
+  login shell's system start-up (`/etc/profile`, `/etc/profile.d`, EL's
+  `/etc/bashrc`) and sudo's plugins (`/etc/sudo.conf`); not frozen:
+  p11-kit's module configuration (`/etc/pkcs11/modules`,
+  `/usr/share/p11-kit/modules`, read by `trust` in EL's `update-ca-trust`),
+  Kerberos' plugin configuration (`/etc/krb5.conf`, `krb5.conf.d`), sudo's
+  policy and its own PAM stack (`sudoers`, `sudoers.d`, `/etc/pam.d/sudo`
+  and `sudo-i`, Debian's `common-session-noninteractive`), the accounts
+  database (an account's shell, which `su` and `runuser` start), the
+  start-up files in an account's own home a login shell sources (root's
+  `.profile`, `.bash_profile`, `.bashrc` among them), the locale file
+  `pam_env` reads for `su` on Debian and Ubuntu (`/etc/default/locale`, a
+  link to `/etc/locale.conf`: `localed` writes it), and that of any other
+  program a member runs; what
   was in the boot chain's frozen
   directories before the window (a file root put there, as a custom grub
   entry or a cloud image's drop-in, or an executable in a hook
@@ -694,13 +718,16 @@ not cause as an incident.
   again; one that masks with `/dev/null` by the device node (checked to be
   the null device at the grant); a link in a frozen subtree the check does
   not read (`/usr/local/bin`, `/etc/alternatives`' targets other than the
-  frozen places) is never judged: what it names is frozen only if it is
+  frozen places, `/etc/profile.d`, where Lmod and environment-modules
+  link their shell code below `/usr/share`) is never judged: what it names is frozen only if it is
   code below a prefix of code; on a file system whose inode generation
   the agent does not read (any other than ext4, XFS, Btrfs and F2FS:
-  tmpfs, whose numbers come from a counter, a FAT `/boot/efi`) the
+  tmpfs, whose numbers come from a counter, a FAT `/boot/efi`, ZFS) the
   freeze's marks are by inode number, as before, so a number such a file
   system frees inside the window and hands to an outsider's new object
-  carries the old mark; a mount the freeze
+  carries the old mark (ZFS reuses its object numbers: on a ZFS root,
+  Ubuntu's or Proxmox's, such an object's change by a process outside the
+  tree can be refused, signed); a mount the freeze
   holds that a member itself unmounts inside the window frees its id for
   the rest of the window; a lazy unmount, in a mount namespace the mount guard does
   not judge, of a tree of more mounts than the kernel's check reads (32),

@@ -549,6 +549,56 @@ pub const FROZEN: &[(&str, Freeze)] = &[
     // `preinst` from, before they reach `/var/lib/dpkg/info` (only dpkg
     // writes it, and no other dpkg runs beside a window's: its lock)
     ("/var/lib/dpkg/tmp.ci", Freeze::Subtree),
+    // The re-check of #688 (N1): configuration that a program a window's
+    // members run (an ELF one, which the lab's inventory of shell, Perl and
+    // Python reads did not count) applies as instructions, with the
+    // window's lifts. systemd-tmpfiles, which maintainer scripts and EL's
+    // file triggers run (`dh_installtmpfiles`, `%tmpfiles_create`): its
+    // directives create, write, link, remove and chmod paths, and a file
+    // of `/etc/tmpfiles.d` or `/run/tmpfiles.d` overrides `/usr/lib`'s of
+    // the same name
+    ("/etc/tmpfiles.d", Freeze::Subtree),
+    ("/run/tmpfiles.d", Freeze::Subtree),
+    // `su` and `runuser` (and their `-l` variants), which maintainer
+    // scripts run to act as a service's account: the PAM stacks they load
+    // (a module by its path, `pam_exec`'s program), `other` (libpam reads
+    // it beside every service), and the stacks they include — Debian's and
+    // Ubuntu's `common-*`, EL's `system-auth` and `postlogin` (links to
+    // authselect's own where it manages them); `pam_env`'s files, whose
+    // variables (`LD_PRELOAD`, `PATH`) the command gets; the settings that
+    // give the command its `PATH` (`ENV_SUPATH`, `ENV_PATH`); what a login
+    // shell (`-l`) sources. `/etc/pam.d`, `/etc/authselect` and
+    // `/etc/security` themselves only against a rename: the other
+    // services' stacks (sshd's, sudo's) and the other modules' settings
+    // are written outside any package operation
+    ("/etc/pam.d", Freeze::SelfOnly),
+    ("/etc/pam.d/su", Freeze::Subtree),
+    ("/etc/pam.d/su-l", Freeze::Subtree),
+    ("/etc/pam.d/runuser", Freeze::Subtree),
+    ("/etc/pam.d/runuser-l", Freeze::Subtree),
+    ("/etc/pam.d/other", Freeze::Subtree),
+    ("/etc/pam.d/common-auth", Freeze::Subtree),
+    ("/etc/pam.d/common-account", Freeze::Subtree),
+    ("/etc/pam.d/common-password", Freeze::Subtree),
+    ("/etc/pam.d/common-session", Freeze::Subtree),
+    ("/etc/pam.d/system-auth", Freeze::Subtree),
+    ("/etc/pam.d/postlogin", Freeze::Subtree),
+    ("/etc/authselect", Freeze::SelfOnly),
+    ("/etc/authselect/system-auth", Freeze::Subtree),
+    ("/etc/authselect/postlogin", Freeze::Subtree),
+    ("/etc/security", Freeze::SelfOnly),
+    ("/etc/security/pam_env.conf", Freeze::Subtree),
+    ("/etc/environment", Freeze::Subtree),
+    ("/etc/login.defs", Freeze::Subtree),
+    ("/etc/login.defs.d", Freeze::Subtree),
+    ("/etc/default/su", Freeze::Subtree),
+    ("/etc/default/runuser", Freeze::Subtree),
+    ("/etc/default/login", Freeze::Subtree),
+    ("/etc/profile", Freeze::Subtree),
+    ("/etc/profile.d", Freeze::Subtree),
+    ("/etc/bashrc", Freeze::Subtree),
+    // sudo's plugins (`Plugin` lines name a shared object by its path)
+    ("/etc/sudo.conf", Freeze::Subtree),
 ];
 
 /// The frozen objects whose name is frozen in their parent directory
@@ -1021,7 +1071,8 @@ mod window_flow_tests {
     /// written") — every parent present, the worst case. Its fix round (the
     /// review of #688, P3-2): with a quarter of the map left over, so that
     /// a name added is a deliberate raise of the pinned map, never the last
-    /// slot.
+    /// slot. Its re-check (N1, N3): the map raised with the configuration
+    /// the members' programs apply, the quarter kept.
     #[test]
     fn the_frozen_names_fit_the_kernel_s_map() {
         let n = frozen_names().len();
@@ -1118,6 +1169,88 @@ mod window_flow_tests {
             "/etc/tuned/bootcmdline",
             "/etc/tuned",
             "/etc/selinux/targeted",
+        ] {
+            assert!(!FROZEN.iter().any(|(f, _)| *f == p), "{p}");
+        }
+    }
+
+    /// The re-check of #688 (N1): the configuration the programs a window's
+    /// members run apply as instructions — systemd-tmpfiles' (`/etc` and
+    /// `/run` override `/usr/lib`), the PAM stacks `su` and `runuser` (and
+    /// `-l`) load with what they include on Debian, Ubuntu and EL, `pam_env`'s
+    /// files, the settings that give their command its `PATH`, a login
+    /// shell's start-up, sudo's plugins — is frozen whole and by its names
+    /// (absent, it cannot be made; present, not replaced); the directories
+    /// of the PAM stacks and of the modules' settings only against a
+    /// rename. The other services' stacks and the other modules' settings,
+    /// written outside any package operation (sshd's and sudo's stacks,
+    /// `limits.conf`, sudoers), and the locale file `localed` writes, are
+    /// not frozen (declared).
+    #[test]
+    fn the_configuration_members_programs_apply_is_frozen() {
+        let subtrees = [
+            "/etc/tmpfiles.d",
+            "/run/tmpfiles.d",
+            "/etc/pam.d/su",
+            "/etc/pam.d/su-l",
+            "/etc/pam.d/runuser",
+            "/etc/pam.d/runuser-l",
+            "/etc/pam.d/other",
+            "/etc/pam.d/common-auth",
+            "/etc/pam.d/common-account",
+            "/etc/pam.d/common-password",
+            "/etc/pam.d/common-session",
+            "/etc/pam.d/system-auth",
+            "/etc/pam.d/postlogin",
+            "/etc/authselect/system-auth",
+            "/etc/authselect/postlogin",
+            "/etc/security/pam_env.conf",
+            "/etc/environment",
+            "/etc/login.defs",
+            "/etc/login.defs.d",
+            "/etc/default/su",
+            "/etc/default/runuser",
+            "/etc/default/login",
+            "/etc/profile",
+            "/etc/profile.d",
+            "/etc/bashrc",
+            "/etc/sudo.conf",
+        ];
+        for p in subtrees {
+            assert!(FROZEN.contains(&(p, Freeze::Subtree)), "{p}");
+        }
+        for p in ["/etc/pam.d", "/etc/authselect", "/etc/security"] {
+            assert!(FROZEN.contains(&(p, Freeze::SelfOnly)), "{p}");
+            assert!(!FROZEN.contains(&(p, Freeze::Subtree)), "{p}");
+        }
+        let names = frozen_names();
+        for p in subtrees
+            .iter()
+            .chain(&["/etc/pam.d", "/etc/authselect", "/etc/security"])
+        {
+            let (d, n) = p.rsplit_once('/').unwrap();
+            assert!(
+                names.iter().any(|(pd, pn, _)| *pd == d && *pn == n),
+                "{p}: absent, it cannot be created; present, it cannot be replaced"
+            );
+        }
+        for p in [
+            "/etc/pam.d/sshd",
+            "/etc/pam.d/sudo",
+            "/etc/pam.d/sudo-i",
+            "/etc/pam.d/common-session-noninteractive",
+            "/etc/pam.d/password-auth",
+            "/etc/authselect/password-auth",
+            "/etc/authselect/nsswitch.conf",
+            "/etc/security/limits.conf",
+            "/etc/security/limits.d",
+            "/etc/sudoers",
+            "/etc/sudoers.d",
+            "/etc/default/locale",
+            "/etc/pkcs11",
+            "/etc/krb5.conf",
+            "/etc/krb5.conf.d",
+            "/etc/passwd",
         ] {
             assert!(!FROZEN.iter().any(|(f, _)| *f == p), "{p}");
         }
