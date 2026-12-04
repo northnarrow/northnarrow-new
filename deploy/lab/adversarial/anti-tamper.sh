@@ -6136,7 +6136,8 @@ c128_fuse_stop() {   # bounded: the release made, the holder and the file system
 }
 c128_held() {   # <file> -> "made entered returned mapped failed"
     local made entered returned mapped failed
-    read -r _ made _ entered _ returned _ mapped _ failed < "$1" 2>/dev/null || return 1
+    # (the redirection of errors first: the file is not there before the holder writes it)
+    read -r _ made _ entered _ returned _ mapped _ failed 2>/dev/null < "$1" || return 1
     echo "$made $entered $returned $mapped $failed"
 }
 c128_fuse() {   # the server, the holder, the grant while held, then the release

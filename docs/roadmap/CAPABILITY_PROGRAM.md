@@ -16890,3 +16890,56 @@ no level changed.
       signed refusal in the records is a case's own or a known kind;
       AlmaLinux 9's again holds the cgroup guard's refusal of PID 1 during
       B03's `dnf` transaction (R3, outside this lot).
+    - The fourth re-check of #685 (2026-12-04). An upgrade's first start
+      counted one mapping lost because its predecessor had recorded into
+      maps of its own, so the first grant after every upgrade was refused
+      once, and a rollback refused that grant ended INCOMPLETE. The new
+      agent now counts only its predecessor's calls really in flight
+      (present at every poll for up to a second, and absent from its own
+      map) and the counts its predecessor had not answered, and signs what
+      it counted and why (`mapping_intents`, in both handover records); a
+      rollback refused for the lost-mapping count asks once more. An
+      intent is recorded only for a file on a device of the frozen code
+      (`TREE_CODE_DEVS`, 64 devices, written at the agent's start and at
+      each grant), so a user's FUSE, tmpfs, SysV or memfd mappings take
+      none of the 32,768 slots; the lost count keeps a slot per cause
+      (11). The round's lab found two
+      faults of the upgrade's rollback, fixed here: on a systemd older than
+      254 (AlmaLinux 9's 252) a watchdog that does not start is restarted
+      every 2 s and pulls the agent, which started and attached once the
+      new set's pins were gone (the take-down now moves the new role
+      binaries aside inside its window first); and a failed package upgrade
+      put its kept files back after the restored agent had started, whose
+      set refused the renames of the units, signed High against our own
+      installer, the units left the new version's (they now go back before
+      the units start). Forty-six mutants of the round's code, each caught
+      by a named test (the eBPF ones by the ratchets).
+      Lab of the fourth re-check, as measured (2026-12-04, our own guests):
+      of the 157 programs, 149 load on 5.15, 153 on 6.8, 152 on 7.0 and
+      154 on 5.14 el9 (the rest skipped by design on that kernel), none
+      failing, and the agent restarted during C128's flood attaches every
+      deny hook (26 of 26 on 5.15, 28 on 6.8 and 5.14 el9, 29 on 7.0). On
+      each guest an upgrade with a handover through install.sh completes,
+      counting nothing in flight (every handover record: `mapping_intents`
+      counted 0); the operator's package upgrades that follow are granted
+      their windows at the first ask; and a forced failed upgrade after
+      the predecessor's release rolls back completely, both units active,
+      through install.sh and through the package (on AlmaLinux 9 once the
+      take-down's fix was in; the package's units back by their own
+      inodes, with no refused rename, once the kept files' fix was in).
+      C128e (new): a user's 33,000 shared writable mapping calls of a FUSE
+      file, held between their two checks while the user's own read of
+      that file holds the memory lock, take no slot: the window opens at
+      the first ask, none of the calls returns before the release, and all
+      33,000 map after it, on each kernel. With C128's 70,000 idle threads
+      the agent's memory cgroup stays flat (353 → 354 MiB on 5.15, 323 →
+      323 on 6.8, 508 → 508 on 7.0, 257 → 260 on 5.14 el9), and
+      `remap_file_pages`, through either entry, gives every slot back
+      (C128f, C128g). The benign harness, the C114 group and C120–C127
+      give every case as the third re-check's round. Every signed refusal
+      in the records is a case's own or a known kind, except two: the four
+      refused renames of the units by our own installer in U3 (fixed in
+      this round), and, on AlmaLinux 9, the wtmp rule's High record of
+      `utempter`, the login-record helper of the harness's tty sessions (a
+      false positive outside this lot). AlmaLinux 9's record again holds
+      R3 (outside this lot).
