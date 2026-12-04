@@ -1492,14 +1492,33 @@ txn_on_exit() {
     trap '' INT TERM HUP
     txn_rollback "$rc"
 }
+# The fourth re-check of #685 (NEW-A, b): the words the agent's refusal of a
+# window for its lost-mapping count begins with
+# (common::window_tree::MMAP_LOST_REFUSAL_MARK; xtask/tests/install_scripts.rs
+# keeps the two equal). The agent answers the count with the refusal: asked
+# once more, the window opens when no other mapping was lost since.
+NN_LOST_COUNT_MARK='the lost-mapping count moved:'
+# Whether the rollback asks the new agent for its window once more: the
+# first refusal (`try` 1) was the agent's (exit 9) for its lost-mapping
+# count — said, the refusal stays signed in the agent's journal. Never for
+# another reason, never a third time.
+txn_lost_count_refusal() {   # <exit status> <the refusal's text> <try>
+    (( $1 == 9 && $3 == 1 )) || return 1
+    [[ $2 == *"$NN_LOST_COUNT_MARK"* ]] || return 1
+    echo "install.sh: the new agent refused the rollback's window for its lost-mapping count (answered with the refusal, signed in its journal): asking once more" >&2
+    logger -p auth.notice -t northnarrow-install -- "upgrade rollback: the new agent's window refused for its lost-mapping count, asked once more" 2>/dev/null || true
+    return 0
+}
 # The new units down, through the new agent's own window: the files are
 # its protected inodes until its hooks are gone.
 # Lot 2.4a: the window this run had was the replaced agent's. A copy of this
 # script no package vouches for (a release tarball, a source tree) gets the
 # new agent's window from `nn-admin window-run`: the controlled stop and the
 # pin root's removal run inside it, as its command.
+# The fourth re-check of #685 (NEW-A, b): a refusal for the lost-mapping
+# count is asked once more (txn_lost_count_refusal), on either path.
 txn_new_window() {
-    local code
+    local code out rc try
     WINDOW_PATH=""
     NN_WINDOW_INHERITED=0
     # the fix round of #658 (item 7): the window this run inherited was the
@@ -1523,12 +1542,25 @@ for u in northnarrow-watchdog northnarrow-agent; do systemctl reset-failed \"\$u
 rm_pin_root
 [[ ! -d \"\$BPFFS_ROOT\" ]]"
         echo "install.sh: taking the new units down inside nn-admin window-run (the new agent's window)"
-        "$BIN_DIR/nn-admin" window-run --key "$GRANT_KEY" --window-secs 120 -- /bin/bash -c "$code" || return 1
-        nn_record_window window-run "the new agent's take-down"
-        return 0
+        for try in 1 2; do
+            rc=0
+            # (its output read whole, then said: a refusal's words are read)
+            out=$("$BIN_DIR/nn-admin" window-run --key "$GRANT_KEY" --window-secs 120 -- /bin/bash -c "$code" 2>&1) || rc=$?
+            [[ -n $out ]] && printf '%s\n' "$out" >&2
+            if (( rc == 0 )); then
+                nn_record_window window-run "the new agent's take-down"
+                return 0
+            fi
+            txn_lost_count_refusal "$rc" "$out" "$try" || return 1
+        done
+        return 1
     fi
     NN_REEXEC_OK=0
-    open_trusted_installer_window "$GRANT_KEY"
+    for try in 1 2; do
+        open_trusted_installer_window "$GRANT_KEY" && return 0
+        txn_lost_count_refusal "${NN_WINDOW_REFUSAL_RC:-0}" "${NN_WINDOW_REFUSAL:-}" "$try" || return 1
+    done
+    return 1
 }
 txn_take_down_new() {
     local ids u
@@ -2926,6 +2958,10 @@ nn_window_refused_advice() {   # <exit status> <the refusal's text>
 open_trusted_installer_window() {
     local key=$1 out gen rc=0 at=0 v
     local -a root=()
+    # the fourth re-check of #685 (NEW-A): the agent's refusal kept for the
+    # caller (install.sh's rollback asks once more for one reason only)
+    NN_WINDOW_REFUSAL=""
+    NN_WINDOW_REFUSAL_RC=0
     if (( NN_WINDOW_INHERITED )) && [[ -z $WINDOW_PATH ]]; then
         echo "$NN_SELF: inside the trusted-installer window $NN_WINDOW_GENERATION (nn-admin window-run): no grant of its own"
         nn_record_window inherited "window $NN_WINDOW_GENERATION"
@@ -2983,6 +3019,8 @@ open_trusted_installer_window() {
     # (stdout and stderr read whole: no temporary file)
     out=$("$BIN_DIR/nn-admin" installer-window --key "$key" --window-secs 600 "${root[@]}" ${NN_ACCEPT[@]+"${NN_ACCEPT[@]}"} 2>&1) || rc=$?
     if (( rc != 0 )); then
+        NN_WINDOW_REFUSAL=$out
+        NN_WINDOW_REFUSAL_RC=$rc
         printf '%s\n' "$out" >&2
         echo "$NN_SELF: the window was REFUSED (exit $rc)." >&2
         nn_window_refused_advice "$rc" "$out"

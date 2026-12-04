@@ -419,6 +419,10 @@ nn_window_refused_advice() {   # <exit status> <the refusal's text>
 open_trusted_installer_window() {
     local key=$1 out gen rc=0 at=0 v
     local -a root=()
+    # the fourth re-check of #685 (NEW-A): the agent's refusal kept for the
+    # caller (install.sh's rollback asks once more for one reason only)
+    NN_WINDOW_REFUSAL=""
+    NN_WINDOW_REFUSAL_RC=0
     if (( NN_WINDOW_INHERITED )) && [[ -z $WINDOW_PATH ]]; then
         echo "$NN_SELF: inside the trusted-installer window $NN_WINDOW_GENERATION (nn-admin window-run): no grant of its own"
         nn_record_window inherited "window $NN_WINDOW_GENERATION"
@@ -476,6 +480,8 @@ open_trusted_installer_window() {
     # (stdout and stderr read whole: no temporary file)
     out=$("$BIN_DIR/nn-admin" installer-window --key "$key" --window-secs 600 "${root[@]}" ${NN_ACCEPT[@]+"${NN_ACCEPT[@]}"} 2>&1) || rc=$?
     if (( rc != 0 )); then
+        NN_WINDOW_REFUSAL=$out
+        NN_WINDOW_REFUSAL_RC=$rc
         printf '%s\n' "$out" >&2
         echo "$NN_SELF: the window was REFUSED (exit $rc)." >&2
         nn_window_refused_advice "$rc" "$out"

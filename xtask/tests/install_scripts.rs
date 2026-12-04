@@ -2629,6 +2629,12 @@ case "${{1:-}}" in
         echo "host-wide {v}" >> "$T/windows" ;;
     installer-window)
         [ "$TW" = 1 ] || exit 2
+        # the fourth re-check of #685 (NEW-A): the new agent's refusals, as
+        # many as $T/refuse-new says, with the words of $T/refuse-why
+        if [ "{v}" = 0.0.2 ] && [ -s "$T/refuse-new" ] && [ "$(cat "$T/refuse-new")" -gt 0 ]; then
+            echo $(( $(cat "$T/refuse-new") - 1 )) > "$T/refuse-new"; echo "nn-admin $1 refused" >> "$T/windows"
+            echo "$1: the agent refused the window (ActionFailed), nothing armed: $(cat "$T/refuse-why")" >&2; exit 9
+        fi
         grep -q trusted-installer "$3" && [ -e "$T/sock-up" ] || exit 9
         : > "$T/window"; : > "$T/tree-window"; echo "installer-window {v} $*" >> "$T/windows"
         echo NN_WINDOW_GENERATION=5 ;;
@@ -2636,6 +2642,10 @@ case "${{1:-}}" in
         # the command as its child, in a rebuilt environment (the test's own
         # plumbing and PATH kept); the window ends with it
         [ "$TW" = 1 ] || exit 2
+        if [ "{v}" = 0.0.2 ] && [ -s "$T/refuse-new" ] && [ "$(cat "$T/refuse-new")" -gt 0 ]; then
+            echo $(( $(cat "$T/refuse-new") - 1 )) > "$T/refuse-new"; echo "nn-admin $1 refused" >> "$T/windows"
+            echo "$1: the agent refused the window (ActionFailed), nothing armed: $(cat "$T/refuse-why")" >&2; exit 9
+        fi
         shift; k=
         while [ "$1" != -- ]; do [ "$1" = --key ] && k=$2; shift; done; shift
         grep -q trusted-installer "$k" && [ -e "$T/sock-up" ] || exit 9
@@ -8151,6 +8161,174 @@ fn a_rollback_takes_the_new_agent_down_inside_its_own_window_run() {
         fs::read(lab.case.join("old/target/release/northnarrow-agent")).unwrap()
     );
     assert!(lab.txn_entries().is_empty(), "{r:#?}");
+}
+
+/// The fourth re-check of #685 (NEW-A, b): the words of the agent's
+/// refusal for its lost-mapping count (`common::window_tree::
+/// MMAP_LOST_REFUSAL_MARK`), as the common crate spells them.
+fn lost_count_mark() -> String {
+    let src = read("common/src/window_tree.rs");
+    let at = src
+        .find("pub const MMAP_LOST_REFUSAL_MARK: &str = \"")
+        .expect("the mark")
+        + "pub const MMAP_LOST_REFUSAL_MARK: &str = \"".len();
+    src[at..at + src[at..].find('"').unwrap()].to_string()
+}
+
+/// The fourth re-check of #685 (NEW-A, b): install.sh reads the agent's
+/// own words — its constant is the common crate's.
+#[test]
+fn the_rollback_reads_the_agent_s_words_for_the_lost_mapping_count() {
+    let mark = lost_count_mark();
+    assert!(mark.ends_with(':') && !mark.contains('\''), "{mark}");
+    let text = read("deploy/install.sh");
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("NN_LOST_COUNT_MARK="))
+        .collect();
+    assert_eq!(lines, [format!("NN_LOST_COUNT_MARK='{mark}'")]);
+}
+
+/// The fourth re-check of #685 (NEW-A, b): the rollback's window is asked
+/// once more — on either path (window-run for a copy no package vouches
+/// for, installer-window for the package's) — only after the agent's
+/// refusal (exit 9) for its lost-mapping count, and only once: refused
+/// twice, for another reason, or by another exit, it stops as before.
+#[test]
+fn the_rollback_s_window_is_asked_once_more_only_for_the_lost_mapping_count() {
+    let mark = lost_count_mark();
+    let fns = ["txn_lost_count_refusal", "txn_new_window"]
+        .map(|f| shell_fn("deploy/install.sh", f))
+        .join("\n");
+    let mark_line = format!("NN_LOST_COUNT_MARK='{mark}'");
+    let lost = format!("{mark} 1 shared writable mapping(s) of a file opened for writing");
+    let other = "the census of the frozen code: a shared writable mapping of /usr/lib/x.so".to_string();
+    for (path, refusals, why, code, asks, ok) in [
+        ("window-run", 1, lost.clone(), 9, 2, true),
+        ("window-run", 2, lost.clone(), 9, 2, false),
+        ("window-run", 1, other.clone(), 9, 1, false),
+        ("window-run", 1, lost.clone(), 3, 1, false),
+        ("installer-window", 1, lost.clone(), 9, 2, true),
+        ("installer-window", 2, lost.clone(), 9, 2, false),
+        ("installer-window", 1, other.clone(), 9, 1, false),
+        ("installer-window", 1, lost.clone(), 1, 1, false),
+    ] {
+        let case = format!("rollback-ask-{path}-{refusals}-{code}-{asks}");
+        let dir = case_dir(&case);
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(dir.join("left"), refusals.to_string()).unwrap();
+        fs::write(dir.join("why"), &why).unwrap();
+        // the agent's refusal, `left` times, then the window
+        let refuse = format!(
+            "n=$(cat {d}/left); echo asked >> {d}/asked\n\
+             if [ \"$n\" -gt 0 ]; then echo $((n - 1)) > {d}/left\n\
+             echo \"$1: the agent refused the window (ActionFailed), nothing armed: $(cat {d}/why)\" >&2; exit {code}; fi",
+            d = dir.display()
+        );
+        write_exec(&bin.join("nn-admin"), &format!("{refuse}\necho \"window-run ran\"; exit 0"));
+        let stubs = format!(
+            "nn_admin_knows() {{ [[ $1 == window-run && {wr} == 1 ]]; }}\n\
+             under_our_scriptlet() {{ return 1; }}\n\
+             script_is_packaged() {{ return {packaged}; }}\n\
+             nn_record_window() {{ echo \"recorded $*\"; }}\n\
+             logger() {{ :; }}\n\
+             open_trusted_installer_window() {{\n\
+                 NN_WINDOW_REFUSAL=\"\"; NN_WINDOW_REFUSAL_RC=0\n\
+                 local out rc=0\n\
+                 out=$(\"$BIN_DIR/nn-admin\" installer-window 2>&1) || rc=$?\n\
+                 if (( rc != 0 )); then NN_WINDOW_REFUSAL=$out; NN_WINDOW_REFUSAL_RC=$rc; printf '%s\\n' \"$out\" >&2; return 1; fi\n\
+                 echo opened\n\
+             }}",
+            wr = u8::from(path == "window-run"),
+            packaged = u8::from(path == "window-run"),
+        );
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                "set -uo pipefail\nBIN_DIR={bin}\nGRANT_KEY={d}/key\nBPFFS_ROOT={d}/pins\n\
+                 WINDOW_PATH=\"\"; NN_WINDOW_INHERITED=0\n{mark_line}\n{stubs}\n{fns}\n\
+                 txn_new_window; echo \"rc=$?\"",
+                bin = bin.display(),
+                d = dir.display()
+            ))
+            .output()
+            .expect("bash runs");
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        let asked = fs::read_to_string(dir.join("asked")).unwrap_or_default();
+        assert_eq!(asked.lines().count(), asks, "{case}: {stdout}{stderr}");
+        assert_eq!(stdout.contains("rc=0"), ok, "{case}: {stdout}{stderr}");
+        assert_eq!(
+            stderr.contains("asking once more"),
+            asks == 2,
+            "{case}: {stderr}"
+        );
+        // the refusal said, every time
+        assert!(stderr.contains("nothing armed"), "{case}: {stderr}");
+        if ok && path == "window-run" {
+            assert!(stdout.contains("recorded window-run"), "{case}: {stdout}");
+        }
+        if ok && path == "installer-window" {
+            assert!(stdout.contains("opened"), "{case}: {stdout}");
+        }
+    }
+}
+
+/// The fourth re-check of #685 (NEW-A, b), the whole run: an upgrade whose
+/// new agent fails its health check and refuses the rollback's window once
+/// for its lost-mapping count (a mapping call held across the handover)
+/// asks once more and rolls back — never ROLLBACK INCOMPLETE for that
+/// count; refused twice, or for another reason, it stops as before
+/// (exit 4).
+#[test]
+fn a_rollback_asks_once_more_after_a_refusal_for_the_lost_mapping_count() {
+    let mark = lost_count_mark();
+    let lost = format!("{mark} 1 shared writable mapping(s) of a file opened for writing");
+    for (case, refusals, why, completes) in [
+        ("once", 1, lost.clone(), true),
+        ("twice", 2, lost.clone(), false),
+        ("other", 1, "the census of the frozen code: refused".to_string(), false),
+    ] {
+        let lab = tree_lab(
+            &format!("tree-rollback-lost-{case}"),
+            true,
+            Build {
+                agent_fail: "health",
+                ..NEW
+            },
+        );
+        fs::write(lab.root.join("refuse-new"), refusals.to_string()).unwrap();
+        fs::write(lab.root.join("refuse-why"), &why).unwrap();
+        let r = lab.upgrade();
+        assert_ne!(r.status, 0, "{case}: {r:#?}");
+        assert!(r.stderr.contains("UPGRADE FAILED"), "{case}: {r:#?}");
+        let w = lab.windows();
+        let refused = w.matches("nn-admin window-run refused").count();
+        if completes {
+            assert_ne!(r.status, 4, "{case}: {r:#?}");
+            assert!(!r.stderr.contains("ROLLBACK INCOMPLETE"), "{case}: {r:#?}");
+            assert!(r.stderr.contains("asking once more"), "{case}: {r:#?}");
+            assert!(r.stderr.contains(&why), "the refusal said: {r:#?}");
+            assert_eq!(refused, 1, "{case}: {w}");
+            assert!(w.contains("window-run 0.0.2 /bin/bash -c"), "{case}: {w}");
+            assert_eq!(lab.state("northnarrow-agent"), "active");
+            assert_eq!(
+                fs::read(lab.root.join("bin/northnarrow-agent")).unwrap(),
+                fs::read(lab.case.join("old/target/release/northnarrow-agent")).unwrap()
+            );
+            assert!(lab.txn_entries().is_empty(), "{case}: {r:#?}");
+        } else {
+            assert_eq!(r.status, 4, "{case}: {r:#?}");
+            assert!(r.stderr.contains("ROLLBACK INCOMPLETE"), "{case}: {r:#?}");
+            assert_eq!(refused, if case == "twice" { 2 } else { 1 }, "{case}: {w}");
+            assert_eq!(
+                r.stderr.contains("asking once more"),
+                case == "twice",
+                "{case}: {r:#?}"
+            );
+        }
+    }
 }
 
 /// Named (row 1, the fallback, the whole run): an upgrade from a release
