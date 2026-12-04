@@ -635,6 +635,21 @@ impl DenyExpect {
     }
 }
 
+impl DenyExpect {
+    /// Lot 2.8h: whether a record of the trusted-installer window's ring —
+    /// an outsider's refusal of `operation` on `detail` (the denial's
+    /// `target_ino`: an inode, or the target process's tgid) — is one of
+    /// the attempts this round planned on its own targets. The ring's
+    /// record carries no device: the inode number and the operation decide.
+    /// Matched or not, the refusal's own record ([`Self::matches`]) is
+    /// what proves the hook.
+    pub fn window_matches(&self, operation: Op, detail: u64) -> bool {
+        self.records
+            .iter()
+            .any(|e| e.op == operation && e.ino.is_none_or(|i| i == detail))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The kernel's mark of the child
 // ---------------------------------------------------------------------------

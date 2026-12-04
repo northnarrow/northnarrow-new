@@ -894,7 +894,20 @@ impl Rule for NnLAt002TreeWindowRecord {
             return None;
         };
         let who = format!("process {tgid} (start {start_ticks})");
+        // Lot 2.8h: a refusal no window lifts for its own tree is no
+        // outsider's mark of the window — signed as it is outside one
+        let lifts_nothing =
+            *kind == WindowRecordKind::OutsiderRefused && window_lifts_nothing(*operation);
         let what = match kind {
+            WindowRecordKind::OutsiderRefused if lifts_nothing => format!(
+                "{who}, outside the tree of the open trusted-installer window (generation \
+                 {generation}), was refused {} (target {detail}: the agent's process): a \
+                 read-mode access of the agent's process, which no window lifts for its own \
+                 tree either — refused inside a window as outside one, and Low as outside one \
+                 (`ps`, `fuser`, `lsof`, `needrestart` meet it). The refusal is signed by \
+                 NN-L-AT-001 too, with its caller's name.",
+                operation.map_or_else(|| "an operation".to_string(), |op| format!("`{op}`"))
+            ),
             WindowRecordKind::OutsiderRefused => format!(
                 "{who}, outside the tree of the open trusted-installer window (generation \
                  {generation}), was refused {} (target {detail}: an inode number, or a \
@@ -940,10 +953,26 @@ impl Rule for NnLAt002TreeWindowRecord {
             self,
             event,
             ResponseAction::Log,
-            window_record_severity(*kind, *class),
+            if lifts_nothing {
+                Severity::Low
+            } else {
+                window_record_severity(*kind, *class)
+            },
             &reasoning,
         ))
     }
+}
+
+/// Lot 2.8h: whether `operation` is a refusal no trusted-installer window
+/// lifts for its own tree — a read-mode access of the agent's process
+/// (`ptrace_read`: its `/proc/<pid>` memory views, `exe`, `ns/*`), which the
+/// kernel refuses to a member as to any other process. Its record of the
+/// window's ring (an outsider's, while a window is open) says nothing the
+/// window lifted: Low, as the same read is outside a window. Any other
+/// operation — an attach-mode `ptrace` included — keeps the outsider's
+/// High ([`window_record_severity`]).
+pub fn window_lifts_nothing(operation: Option<FsProtectOperation>) -> bool {
+    matches!(operation, Some(FsProtectOperation::PtraceRead))
 }
 
 /// Lot 2.3a: a window record's severity (the design's section 7). A class
@@ -952,7 +981,9 @@ impl Rule for NnLAt002TreeWindowRecord {
 /// outsider's refusal or an eviction whatever its class says, and a kind
 /// or a class this build does not know (never below what it may be). The
 /// window's close and its other lifecycle records (the in-tree, PID-1-lease
-/// and no-window classes) are Low.
+/// and no-window classes) are Low. Lot 2.8h: the rule signs an outsider's
+/// read-mode access of the agent's process Low before it asks
+/// ([`window_lifts_nothing`]: no window lifts that read).
 pub fn window_record_severity(kind: WindowRecordKind, class: WindowClass) -> Severity {
     let never_softened = class.never_softened()
         || matches!(
@@ -2731,6 +2762,71 @@ mod tests {
                     .expect("verdict");
                 assert_eq!(v.severity, want, "{kind} {class}");
             }
+        }
+    }
+
+    /// Lot 2.8h: `ps -eLf` (procps 4), `fuser` or `needrestart` read the
+    /// agent's process while a window is open — refused as outside one (no
+    /// window lifts that read, for its own tree either), and signed Low as
+    /// outside one, not as an outsider's High. The read's own NN-L-AT-001
+    /// record is Low too, both kinds of it.
+    #[test]
+    fn an_outsider_s_read_of_the_agent_in_a_window_is_low_as_outside_one() {
+        let mut e = window_record(
+            WindowRecordKind::OutsiderRefused,
+            WindowClass::Outsider,
+            4972,
+        );
+        if let Event::WindowRecord { operation, .. } = &mut e {
+            *operation = Some(FsProtectOperation::PtraceRead);
+        }
+        let v = NnLAt002TreeWindowRecord.evaluate(&e).expect("signed");
+        assert_eq!(v.severity, Severity::Low, "{}", v.reasoning);
+        assert!(v.reasoning.contains("no window lifts"), "{}", v.reasoning);
+        for detail in [9, common::ptrace_read::VIEW_OPEN | 9] {
+            let mut d = denial(FsProtectOperation::PtraceRead);
+            if let Event::FsProtectDenial { target_dev, .. } = &mut d {
+                *target_dev = detail;
+            }
+            let v = NnLAt001AntiTamperDenial.evaluate(&d).expect("signed");
+            assert_eq!(v.severity, Severity::Low, "{detail}");
+        }
+    }
+
+    /// Lot 2.8h: the defence against an outsider holds — every other
+    /// refusal of an outsider while a window is open, an attach-mode
+    /// `ptrace` of the agent first, stays High; and a record of the read
+    /// of another kind or class keeps its own severity.
+    #[test]
+    fn an_outsider_s_other_refusals_in_a_window_stay_high() {
+        for op in [
+            FsProtectOperation::Ptrace,
+            FsProtectOperation::Signal,
+            FsProtectOperation::Write,
+            FsProtectOperation::Unlink,
+            FsProtectOperation::CgroupLimit,
+            FsProtectOperation::CgroupMove,
+        ] {
+            assert!(!window_lifts_nothing(Some(op)), "{op}");
+            let mut e = window_record(WindowRecordKind::OutsiderRefused, WindowClass::Outsider, 1);
+            if let Event::WindowRecord { operation, .. } = &mut e {
+                *operation = Some(op);
+            }
+            let v = NnLAt002TreeWindowRecord.evaluate(&e).expect("signed");
+            assert_eq!(v.severity, Severity::High, "{op}");
+        }
+        assert!(!window_lifts_nothing(None));
+        // an eviction or a kept refusal naming the read is not the outsider's
+        for (kind, class) in [
+            (WindowRecordKind::Eviction, WindowClass::ExecEvicted),
+            (WindowRecordKind::Close, WindowClass::Kept),
+        ] {
+            let mut e = window_record(kind, class, 1);
+            if let Event::WindowRecord { operation, .. } = &mut e {
+                *operation = Some(FsProtectOperation::PtraceRead);
+            }
+            let v = NnLAt002TreeWindowRecord.evaluate(&e).expect("signed");
+            assert_eq!(v.severity, Severity::High, "{kind} {class}");
         }
     }
 

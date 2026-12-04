@@ -464,6 +464,17 @@ trusted-installer window open; the BPF guard observing (a debug build, or
 kernel does not have (its program not loaded); no target process or no
 protected directory this round (no bpffs pin root).
 
+**Inside a window per process tree** (`nn-admin window-run`, the package
+hooks; lot 2.8h) the round runs and proves the hooks as outside one: the
+child is outside the window's tree, so its attempts are refused. The
+kernel also writes each of those refusals to the window's ring, as an
+outsider's; the agent takes those records as the round's own — the child
+named by its pid and its start (read right after its spawn), an attempt
+the round planned on one of its own targets — and signs none of them
+(`NN-L-AT-002` signs any other process's, and any other attempt of the
+child). The journal line `deny self-test: its refusals while a
+trusted-installer window was open ... taken as its own` counts them.
+
 **A deny that does not deny, or does not report**: its attempt went
 through, or its refusal did not arrive within 5 s — a signed degradation
 (`subsystem_degraded`, source `deny_selftest`, the hook and the step

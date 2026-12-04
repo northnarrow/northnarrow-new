@@ -1085,6 +1085,18 @@ not cause as an incident.
   would apply it. The refusal is signed. *Workaround:* run
   `sudo systemctl daemon-reload` before you restart the agent.
   *Evidence:* lot 273b; internal check Phase 3, appendix A (C100).
+- **A memory limit that is not a page multiple is refused at its next
+  realisation.** PID 1 may write back a limit of the agent's units only as
+  the value the kernel holds (an I/O weight in either of its forms, since
+  lot 2.8h). The kernel rounds a memory limit down to the page; a drop-in
+  that gives one in bytes that are not a page multiple
+  (`MemoryMax=1500000000`) is applied at the unit's start, and systemd's
+  next write of the unrounded bytes (a `daemon-reload`, a package
+  transaction) is refused and signed as a change of the unit. *For you:*
+  write memory limits of our units in `M` or `G` (systemd's percentages
+  are page multiples already). *Evidence:*
+  `init_writes_only_the_value_expected_there`,
+  `another_io_weight_or_another_kind_is_still_refused`; lot 2.8h.
 - **A soft-reboot leaves the units `failed`.** `systemctl soft-reboot`
   (systemd 254 and later) cannot stop the agent: it survives with its
   protection, but the new userspace's systemd marks the units `failed`

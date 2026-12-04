@@ -791,7 +791,12 @@ Lot 273c (the review of #490):
   works.
 - **More resource files**: `cpuset.cpus`, `cpuset.mems`,
   `cpuset.cpus.partition`, `memory.reclaim`, `io.weight`,
-  `io.bfq.weight`.
+  `io.bfq.weight`. Lot 2.8h: an I/O weight is the same value in either of
+  the kernel's forms — systemd writes `io.bfq.weight` as a bare `100`,
+  which reads back as `default 100` — and PID 1 may write either (a
+  package transaction on an AlmaLinux 9 host enables the `io` controller
+  for a moment and systemd writes the default weight in the units' slice);
+  any other weight is a change of the unit, refused outside a window.
 
 Lot 273d (the review of #492):
 

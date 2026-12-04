@@ -16945,3 +16945,44 @@ no level changed.
       `utempter`, the login-record helper of the harness's tty sessions (a
       false positive outside this lot). AlmaLinux 9's record again holds
       R3 (outside this lot).
+- **Lot 2.8h — the "wrong comma" rule: a refusal only of what it means,
+  a High that means something (stage S2, lane K; no level change).**
+  Three false refusals or false Highs of a window per process tree, seen
+  in the lab rounds of lots 2.8b–2.8e and present on `main`. (1) On
+  AlmaLinux 9 (systemd 252), an rpm transaction enables the `io`
+  controller at the root for a moment; systemd then realises
+  `northnarrow.slice` for it and writes `io.bfq.weight` as a bare `100`,
+  which the cgroup guard (lot 273b) refused from PID 1 and signed High,
+  because it expected the kernel's read-back form `default 100` — the
+  same weight for the kernel. PID 1's write of an I/O weight now goes
+  through when `default ` and its bytes are the expected value
+  (`init_write_lets_through`); any other weight, kind or form is refused
+  as before. (The unit that needed `io` on the guest was
+  `man-db-cache-update.service`, `IOWeight=20`, started by man-db's
+  trigger.) (2) The deny self-test's child (lot 302), refused by design,
+  was signed High as an outsider (`NN-L-AT-002`) about 25 times a round
+  while a window was open; the probe now takes those ring records as the
+  round's own when they name its child by pid and start and an attempt it
+  planned on its own targets — any other is signed as before, and the
+  refusals still prove each hook. (3) An outsider's read of the agent's
+  process during a window (`ps`, `top`, `cat /proc/<agent>/environ`) was
+  Low from `NN-L-AT-001` and High from the window ring's copy; no window
+  lifts that read, so the copy is Low too. An outsider's attach, signal
+  and every other refusal in a window stay High. 33 mutants of the new
+  decisions, each caught by a named test.
+  - Lab, as measured (2026-12-04, our own guests; the whole anti-tamper
+    suite, the benign-in-window harness, and a probe of the cases above
+    inside a window):
+
+    | check (a window per process tree open) | AlmaLinux 9 (5.14 el9) | Ubuntu 22.04 (5.15) | Ubuntu 24.04 (6.8) | Ubuntu 26.04 (7.0) |
+    |---|---|---|---|---|
+    | benign harness (B03: `dnf reinstall` / `apt-get install --reinstall`) | no refusal, no signed High (on `main`: PID 1's `cgroup_limit`, High) | no finding | no finding | no finding |
+    | the deny self-test's records taken as its own / its child's outsider Highs | 25 / 0 (on `main`: 25–27) | 23 / 0 | 25 / 0 | 26 / 0 |
+    | `ps -eLf`, `cat /proc/<agent>/environ` from outside the tree | refused; Low (procps 3 opens nothing) | refused; Low | refused; Low and Low (the ring's copy was High) | refused; Low and Low |
+    | an outsider's attach, signal, `set-property IOWeight=1` of the slice | refused, High | refused, High | refused, High (`io.weight` stays `default 100`) | refused, High |
+    | anti-tamper suite | as before | as before | as before; C128f–g not reached (the round's budget) | as before; C128g not reached |
+
+    The verifier loads 154, 149, 153 and 152 of the 157 programs (the rest
+    not counted on that kernel), none failing. Every signed record of each
+    round's chain is a case's own or a known kind; C64's `ENOENT` is as in
+    every round since lot 2.2.

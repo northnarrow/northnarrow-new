@@ -495,8 +495,9 @@ unsafe fn refuse_limit(file: *const c_void, inode: *const c_void, hook: u32, pha
                 Some(v) => Some(v),
                 None => default_value(kind),
             };
-            // the decision is the shared module's (the host's tests judge it)
-            if init_write_lets_through(expected, written_value()) {
+            // the decision is the shared module's (the host's tests judge
+            // it); lot 2.8h: an I/O weight in the form systemd writes it too
+            if init_write_lets_through(kind, expected, written_value()) {
                 return false;
             }
         }

@@ -1206,7 +1206,10 @@ for granted.
   (`northnarrow_common::cgroup_limits::init_write_lets_through`,
   `special_fs`), and `xtask/tests/cgroup_guard.rs` pins PID 1's arm whole
   and the magic read as it goes to the classification: P2 and P3, and
-  three variants of each, are caught.
+  three variants of each, are caught. Lot 2.8h: the same value only, but
+  an I/O weight in either of the kernel's forms (`100` and `default 100`:
+  systemd writes `io.bfq.weight` bare) — the one resource file whose
+  systemd form and read-back form differ.
 
 ### Systemd and the flows
 
@@ -4210,14 +4213,15 @@ this:
   | Class | Meaning | Severity |
   |---|---|---|
   | in-tree | a member's act that the window let through | Low |
-  | outsider-during-window | an outsider refused while a window is open | High, never lower |
+  | outsider-during-window | an outsider refused while a window is open | High, never lower — but a read-mode access of the agent's process, which no window lifts for its tree either, as outside a window: Low (lot 2.8h) |
   | PID-1-lease | a PID 1 action through a lease, with the member that armed it | Low |
   | exec-evicted | a member that left the tree, with the file or the variable | High, never lower |
   | no-window | as today | as today |
 
 - **Never coalesced across classes or processes.** A member's write and
   an outsider's write to the same object in the same second are two
-  records. The window never softens an outsider's record or an eviction.
+  records. The window never softens an outsider's record or an eviction
+  (never below what the same refusal is outside a window).
   The host-wide `window_open()` softening is removed (section 5's
   table).
 - **The window ring.** Window lifecycle records (grant, renewal, close

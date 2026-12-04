@@ -518,7 +518,9 @@ pub(super) const DOCS: &[RuleDoc] = &[
                    with the actor's tgid and start, the window's generation and the ring's \
                    per-CPU sequence number: a process outside the window's tree refused while \
                    the window is open (outsider-during-window, High, never lower — its denial is \
-                   also NN-L-AT-001's), a member the window keeps a refusal for (High), a \
+                   also NN-L-AT-001's; lot 2.8h: but a read-mode access of the agent's process, \
+                   which no window lifts for its own tree either, Low as outside a window), a \
+                   member the window keeps a refusal for (High), a \
                    member that left the tree — traced, under a seccomp filter, outside the \
                    initial namespaces, an executed or mapped file that fails the exec rule (its \
                    verdict named), a loader or interpreter variable in its environment — or a \
@@ -529,7 +531,11 @@ pub(super) const DOCS: &[RuleDoc] = &[
                           container or from /tmp is evicted and recorded High: by design, the \
                           window lifts nothing for such a step (run it outside the window). The \
                           close at the root's exit is the expected end of every window (Low). \
-                          Log only: what the record names already happened in the kernel.",
+                          Lot 2.8h: `ps -eLf`, `top` or `lsof` run outside the tree while a \
+                          window is open read the agent's process: refused, Low. The agent's own \
+                          deny self-test inside a window is taken as its own (its child by its \
+                          pid and start, the round's own targets), not signed. Log only: what \
+                          the record names already happened in the kernel.",
         how_to_test: "Open a trusted-installer window and, from a shell outside its tree, \
                       `rm` one of the agent's protected files (an outsider refused, High); or \
                       run `env LD_PRELOAD=/lib/x.so true` inside the tree (an eviction, High); \
@@ -537,6 +543,10 @@ pub(super) const DOCS: &[RuleDoc] = &[
         tests: &[
             "crates/nn-core/src/decision/rules/anti_tamper.rs::a_window_record_is_signed_high_by_its_class_and_the_close_low",
             "crates/nn-core/src/decision/rules/anti_tamper.rs::a_window_record_of_a_never_softened_class_or_kind_is_never_below_high",
+            "crates/nn-core/src/decision/rules/anti_tamper.rs::an_outsider_s_read_of_the_agent_in_a_window_is_low_as_outside_one",
+            "crates/nn-core/src/decision/rules/anti_tamper.rs::an_outsider_s_other_refusals_in_a_window_stay_high",
+            "crates/nn-linux/src/telemetry_probe/tests.rs::the_child_s_refusals_the_window_s_ring_wrote_are_its_own",
+            "crates/nn-linux/src/telemetry_probe/tests.rs::a_window_record_of_anyone_else_or_of_another_target_stays_signed",
             "crates/nn-model/src/event.rs::a_window_ring_record_becomes_a_window_record_event",
         ],
         attack_note: "An outsider's attempt on the agent or the installer's tree during the \

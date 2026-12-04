@@ -1128,3 +1128,108 @@ fn the_child_s_window_opens_before_its_spawn() {
         .expect("the target started");
     assert!(target < open, "the target's exec before the child's window");
 }
+
+/// Lot 2.8h: a record of the trusted-installer window's ring of a refusal
+/// (`kind`), by `tgid` (start `start`), of `op` on `detail`.
+fn window_record(
+    kind: nn_model::WindowRecordKind,
+    tgid: u32,
+    start: u64,
+    op: FsProtectOperation,
+    detail: u64,
+) -> Event {
+    Event::WindowRecord {
+        tgid,
+        start_ticks: start,
+        generation: 3,
+        kind,
+        class: nn_model::WindowClass::Outsider,
+        operation: Some(op),
+        detail,
+        seq: 1,
+        cpu: 0,
+        boot_ns: TS,
+    }
+}
+
+/// The child's start in these tests (`/proc/<pid>/stat`'s ticks).
+const CHILD_START: u64 = 35_016;
+
+/// Lot 2.8h (the lab rounds of lots 2.8b–2.8e: 23–27 High `NN-L-AT-002`
+/// rows per round inside a window): every refusal of a deny round that the
+/// window's ring also wrote — the child, by its tgid and its start, on an
+/// attempt the round planned — is the self-test's own, taken by the tap
+/// (never NN-L-AT-002's), and each is counted.
+#[test]
+fn the_child_s_refusals_the_window_s_ring_wrote_are_its_own() {
+    let probe = probe_with_round("w1");
+    probe.set_child_start_for_tests(CHILD_START);
+    let records = deny().records;
+    assert!(
+        records.len() > 20,
+        "a deny round plans every hook's attempt"
+    );
+    for e in &records {
+        let r = window_record(
+            nn_model::WindowRecordKind::OutsiderRefused,
+            CHILD,
+            CHILD_START,
+            e.op,
+            e.ino.unwrap_or(0),
+        );
+        assert!(probe.observe(&r), "the child's {:?} taken", e.op);
+    }
+    assert_eq!(probe.window_taken_for_tests(), records.len() as u32);
+    // the deny hooks' proof is still their own refusals: none is seen yet
+    assert!(probe.deny_seen_for_tests().is_empty());
+}
+
+/// Lot 2.8h: the defence against an outsider holds — a window record is the
+/// self-test's only when it names the agent's own child by its tgid AND its
+/// start, of an attempt the round planned on its own targets. Another
+/// process (a pid reused, another tgid), an unread start, the child's
+/// refusal on the agent or on another target, a record that is no refusal,
+/// or no deny round: signed as before.
+#[test]
+fn a_window_record_of_anyone_else_or_of_another_target_stays_signed() {
+    use nn_model::WindowRecordKind as K;
+    let e = deny()
+        .records
+        .into_iter()
+        .find(|e| e.op == FsProtectOperation::Signal)
+        .expect("the signal step");
+    let ours = |tgid: u32, start: u64, op: FsProtectOperation, detail: u64| {
+        window_record(K::OutsiderRefused, tgid, start, op, detail)
+    };
+    let target = e.ino.expect("the signal's target");
+    let probe = probe_with_round("w2");
+    // its start not read: nothing names the child
+    assert!(!probe.observe(&ours(CHILD, CHILD_START, e.op, target)));
+    probe.set_child_start_for_tests(CHILD_START);
+    // the child's pid, another process's start (the pid reused)
+    assert!(!probe.observe(&ours(CHILD, CHILD_START + 1, e.op, target)));
+    // another tgid with the child's start
+    assert!(!probe.observe(&ours(CHILD + 1, CHILD_START, e.op, target)));
+    // the child's signal to the agent, or to another process
+    assert!(!probe.observe(&ours(CHILD, CHILD_START, e.op, u64::from(AGENT))));
+    assert!(!probe.observe(&ours(CHILD, CHILD_START, e.op, target + 1)));
+    // an operation the round did not plan on that target
+    assert!(!probe.observe(&ours(
+        CHILD,
+        CHILD_START,
+        FsProtectOperation::CgroupKill,
+        target
+    )));
+    // a record of the ring that refuses nothing, or an eviction
+    for k in [K::Close, K::Eviction] {
+        assert!(!probe.observe(&window_record(k, CHILD, CHILD_START, e.op, target)));
+    }
+    assert_eq!(probe.window_taken_for_tests(), 0);
+    // the round planned no deny attempt (a host-wide window): nothing taken
+    let none = TelemetryProbe::for_tests(Duration::from_secs(60));
+    none.open_round_for_tests("w3", AGENT, EXE, window(), None);
+    none.set_child_start_for_tests(CHILD_START);
+    assert!(!none.observe(&ours(CHILD, CHILD_START, e.op, target)));
+    // the child's own, last: taken
+    assert!(probe.observe(&ours(CHILD, CHILD_START, e.op, target)));
+}

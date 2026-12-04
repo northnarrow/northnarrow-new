@@ -15,7 +15,8 @@
 //! PID 1 whenever it realises a unit (a start, a `set-property`, a
 //! reload): PID 1's write is let through when it puts back the value the
 //! file held at the registration (what the unit started with), or the
-//! kernel's default for a file that appeared later; any other value — a
+//! kernel's default for a file that appeared later — lot 2.8h: an I/O
+//! weight in either of the kernel's forms; any other value — a
 //! `set-property` lowering or raising a limit — is a change of the unit,
 //! made inside a window.
 //!
@@ -267,20 +268,53 @@ pub const fn same_value(written: &LimitValue, value: &LimitValue) -> bool {
         == 0
 }
 
-/// Whether PID 1's write of a protected resource file goes through
-/// (systemd realising a unit, or a `set-property`'s copy): only when its
-/// bytes could be read (`written`) and put back the value expected there
-/// (`expected`: the registered one, else [`default_value`]). Any other
-/// value, a file without an expected value, a write whose bytes cannot be
-/// read: refused. Pure, so that the host's tests judge what the eBPF
-/// program decides (the review of #490, its P2).
+/// Lot 2.8h: `default ` — the first eight bytes of the text the kernel
+/// reads back from `io.weight` and `io.bfq.weight` (`default 100`): one
+/// little-endian word.
+pub const IO_DEFAULT_WORD: u64 = u64::from_le_bytes(*b"default ");
+
+/// Lot 2.8h: a write of a bare weight to `io.weight` or `io.bfq.weight`
+/// (`written`: `100`) as the kernel reads it back (`default 100`). The
+/// kernel takes `WEIGHT` and `default WEIGHT` alike there — both set the
+/// default weight (`bfq_io_set_weight`, `ioc_weight_write`) — and systemd
+/// writes `io.bfq.weight` in the first form (`set_bfq_weight`: `100\n`)
+/// at each realisation of a unit or a slice for the `io` controller (an
+/// el host's package transaction enables it at the root for a moment: the
+/// files appear in the agent's slice, systemd writes them). Its bytes one
+/// word further: no loop, no variable index (the eBPF verifier). `None`
+/// when they fill the fourth word (no room for the prefix).
+#[inline(always)]
+pub const fn io_weight_read_back(written: LimitValue) -> Option<LimitValue> {
+    if written[3] != 0 {
+        return None;
+    }
+    Some([IO_DEFAULT_WORD, written[0], written[1], written[2]])
+}
+
+/// Whether PID 1's write of a protected resource file of `kind` goes
+/// through (systemd realising a unit, or a `set-property`'s copy): only
+/// when its bytes could be read (`written`) and put back the value expected
+/// there (`expected`: the registered one, else [`default_value`]) — the
+/// same bytes, or (lot 2.8h) for an I/O weight the same weight in the form
+/// systemd writes it ([`io_weight_read_back`]: `100` where `default 100`
+/// is expected). Any other value, a file without an expected value, a write
+/// whose bytes cannot be read: refused. Pure, so that the host's tests
+/// judge what the eBPF program decides (the review of #490, its P2).
 #[inline(always)]
 pub const fn init_write_lets_through(
+    kind: u8,
     expected: Option<LimitValue>,
     written: Option<LimitValue>,
 ) -> bool {
     match (expected, written) {
-        (Some(e), Some(w)) => same_value(&w, &e),
+        (Some(e), Some(w)) => {
+            same_value(&w, &e)
+                || (kind == LIMIT_IO_WEIGHT
+                    && match io_weight_read_back(w) {
+                        Some(r) => same_value(&r, &e),
+                        None => false,
+                    })
+        }
         _ => false,
     }
 }
@@ -864,20 +898,134 @@ mod tests {
     fn init_writes_only_the_value_expected_there() {
         let max = limit_value(b"max");
         let four_k = limit_value(b"4096");
-        assert!(init_write_lets_through(max, max));
+        let u = LIMIT_UNSIGNED_MAX;
+        assert!(init_write_lets_through(u, max, max));
         assert!(init_write_lets_through(
+            u,
             limit_value(b"536870912"),
             Some(strip_newline(limit_value(b"536870912\n").unwrap(), 10))
         ));
         // another value, a value it could not read, a file without one
-        assert!(!init_write_lets_through(max, four_k));
-        assert!(!init_write_lets_through(limit_value(b"536870912"), four_k));
-        assert!(!init_write_lets_through(max, None));
-        assert!(!init_write_lets_through(None, four_k));
+        assert!(!init_write_lets_through(u, max, four_k));
         assert!(!init_write_lets_through(
+            u,
+            limit_value(b"536870912"),
+            four_k
+        ));
+        assert!(!init_write_lets_through(u, max, None));
+        assert!(!init_write_lets_through(u, None, four_k));
+        assert!(!init_write_lets_through(
+            LIMIT_IO_MAX,
             default_value(LIMIT_IO_MAX),
             limit_value(b"")
         ));
+    }
+
+    /// A write's bytes as `written_bytes` packs them (no blank cut), its
+    /// trailing newline cleared as [`strip_newline`] does.
+    fn written(t: &[u8]) -> Option<LimitValue> {
+        let mut v = [0u64; 4];
+        for (i, b) in t.iter().enumerate() {
+            v[i / 8] |= (*b as u64) << ((i % 8) * 8);
+        }
+        Some(strip_newline(v, t.len()))
+    }
+
+    /// Lot 2.8h (alma9, systemd 252, `dnf reinstall` in a window: PID 1's
+    /// write of `northnarrow.slice/io.bfq.weight` refused and signed High):
+    /// systemd writes the default I/O weight bare (`100\n`), the kernel reads
+    /// it back as `default 100` — the same weight, let through, the
+    /// registered value (`default 100`, or a unit's `default 200`) and the
+    /// kernel's default for a file that appeared later alike. `io.weight`'s
+    /// own form (`default 100\n`) goes through as before.
+    #[test]
+    fn systemd_s_bare_io_weight_is_the_weight_the_kernel_reads_back() {
+        let w = written;
+        let io = LIMIT_IO_WEIGHT;
+        assert!(init_write_lets_through(io, default_value(io), w(b"100\n")));
+        assert!(init_write_lets_through(io, default_value(io), w(b"100")));
+        assert!(init_write_lets_through(
+            io,
+            limit_value(b"default 200"),
+            w(b"200\n")
+        ));
+        assert!(init_write_lets_through(
+            io,
+            default_value(io),
+            w(b"default 100\n")
+        ));
+        assert_eq!(
+            io_weight_read_back(limit_value(b"100").unwrap()),
+            limit_value(b"default 100")
+        );
+        assert_eq!(IO_DEFAULT_WORD, limit_value(b"default 1").unwrap()[0]);
+    }
+
+    /// Lot 2.8h: the guard's purpose holds — an outsider's `set-property`
+    /// relayed by PID 1 (`IOWeight=1`: `io.bfq.weight` `1`, `io.weight`
+    /// `default 1`; a raise, `10000`) is another weight, refused in either
+    /// form; a device's line, a text with no room for the prefix, a weight
+    /// in another base (`0x64`, which the kernel would take as 100) are
+    /// refused; and the bare form is an I/O weight's only — `cpu.weight`, a
+    /// memory limit or a flag gain nothing from it.
+    #[test]
+    fn another_io_weight_or_another_kind_is_still_refused() {
+        let w = written;
+        let io = LIMIT_IO_WEIGHT;
+        for t in [
+            &b"1\n"[..],
+            b"default 1\n",
+            b"10000\n",
+            b"default 10000",
+            b"8:0 100\n",
+            b"0x64\n",
+            b"100 \n",
+            b"\n",
+            b"default default 100",
+        ] {
+            assert!(
+                !init_write_lets_through(io, default_value(io), w(t)),
+                "{t:?}"
+            );
+        }
+        assert!(!init_write_lets_through(
+            io,
+            limit_value(b"default 200"),
+            w(b"100\n")
+        ));
+        assert!(!init_write_lets_through(io, None, w(b"100\n")));
+        assert!(!init_write_lets_through(io, default_value(io), None));
+        // 25 bytes: the fourth word would be lost under the prefix
+        let long = limit_value(b"1000000000000000000000000").unwrap();
+        assert_ne!(long[3], 0);
+        assert_eq!(io_weight_read_back(long), None);
+        assert_eq!(io_weight_read_back([0, 0, 0, 1]), None);
+        assert!(!init_write_lets_through(
+            io,
+            Some([IO_DEFAULT_WORD, long[0], long[1], long[2]]),
+            Some(long)
+        ));
+        // another kind whose expected text starts with `default `: no
+        // shift for it, the same bytes only
+        for kind in [
+            LIMIT_NONE,
+            LIMIT_UNSIGNED_MAX,
+            LIMIT_WEIGHT,
+            LIMIT_CPU_MAX,
+            LIMIT_FLAG,
+            LIMIT_NICE,
+            LIMIT_IO_MAX,
+            LIMIT_CPU_LIST,
+            LIMIT_PARTITION,
+            LIMIT_RECLAIM,
+            LIMIT_IO_PRIO_CLASS,
+            LIMIT_UCLAMP,
+        ] {
+            assert!(
+                !init_write_lets_through(kind, limit_value(b"default 100"), w(b"100\n")),
+                "{kind}"
+            );
+        }
     }
 
     /// The review of #490, its P3: the three magics, their 32 bits only.
