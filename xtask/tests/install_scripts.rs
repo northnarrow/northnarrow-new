@@ -8276,6 +8276,52 @@ fn the_rollback_s_window_is_asked_once_more_only_for_the_lost_mapping_count() {
     }
 }
 
+/// The fourth re-check of #685 (NEW-A, b): the shared tree_window block
+/// keeps the agent's refusal (its words and its exit status) for its caller
+/// — what the rollback reads to ask once more — and clears it on a grant.
+#[test]
+fn the_tree_window_block_keeps_the_agent_s_refusal_for_its_caller() {
+    let mark = lost_count_mark();
+    for script in ["deploy/install.sh", "deploy/uninstall.sh"] {
+        let f = shell_fn(script, "open_trusted_installer_window");
+        for (code, ok) in [(9, false), (0, true)] {
+            let dir = case_dir(&format!("tree-window-refusal-{}-{code}", script.replace('/', "-")));
+            let bin = dir.join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            fs::write(dir.join("key"), "k").unwrap();
+            write_exec(
+                &bin.join("nn-admin"),
+                &format!(
+                    "if [ {code} = 0 ]; then echo NN_WINDOW_GENERATION=7; exit 0; fi\n\
+                     echo \"installer-window: the agent refused the window (ActionFailed), nothing armed: {mark} 1 shared writable mapping(s)\" >&2; exit {code}"
+                ),
+            );
+            let stubs = "systemctl() { return 0; }\nnn_admin_help() { :; }\nagent_tree_window() { return 0; }\n\
+                 nn_admin_knows() { :; }\nnn_accept_foreign() { :; }\nunder_our_scriptlet() { return 1; }\n\
+                 script_is_packaged() { return 0; }\nclean_env_before_grant() { :; }\n\
+                 nn_window_refused_advice() { :; }\nnn_record_window() { :; }";
+            let out = Command::new("bash")
+                .arg("-c")
+                .arg(format!(
+                    "set -uo pipefail\nBIN_DIR={bin}\nNN_SELF=t\nNN_SCRIPT_PATH=/x\nNN_WINDOW_INHERITED=0\nWINDOW_PATH=\"\"\n\
+                     BPFFS_ROOT=/nonexistent\nNN_WINDOW_REFUSAL=stale; NN_WINDOW_REFUSAL_RC=5\n{stubs}\n{f}\n\
+                     open_trusted_installer_window {d}/key; echo \"rc=$? kept_rc=$NN_WINDOW_REFUSAL_RC kept=[$NN_WINDOW_REFUSAL]\"",
+                    bin = bin.display(),
+                    d = dir.display()
+                ))
+                .output()
+                .expect("bash runs");
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            if ok {
+                assert!(stdout.contains("rc=0 kept_rc=0 kept=[]"), "{script}: {stdout}");
+            } else {
+                assert!(stdout.contains("rc=1 kept_rc=9 kept=["), "{script}: {stdout}");
+                assert!(stdout.contains(&mark), "{script}: the refusal's words kept: {stdout}");
+            }
+        }
+    }
+}
+
 /// The fourth re-check of #685 (NEW-A, b), the whole run: an upgrade whose
 /// new agent fails its health check and refuses the rollback's window once
 /// for its lost-mapping count (a mapping call held across the handover)
