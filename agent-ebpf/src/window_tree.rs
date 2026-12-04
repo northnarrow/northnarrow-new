@@ -559,11 +559,24 @@ fn mark_applies(value: Option<&[u64; 2]>, inode: *const u8) -> bool {
                 return true;
             }
             // SAFETY: the inode is read through the helper only.
-            mark_is_this_inode(w, unsafe { crate::bpf_defense::inode_generation(inode) })
+            let igen = unsafe { crate::bpf_defense::inode_generation(inode) };
+            // lot 2.8g's fix round (5.15's verifier, the final head): the
+            // generation a defined word on every path, through the barrier,
+            // before the pure rule. With no generation read, LLVM compared a
+            // register it never set, knowing the answer did not depend on
+            // it — which the verifier refuses ("R1 !read_ok")
+            let word = opaque(match igen {
+                Some(g) => u64::from(g),
+                None => IGEN_UNREAD,
+            });
+            mark_is_this_inode(w, if word == IGEN_UNREAD { None } else { Some(word as u32) })
         }
         None => false,
     }
 }
+
+/// [`mark_applies`]'s word for "no generation read": above every `u32`.
+const IGEN_UNREAD: u64 = 1 << 32;
 
 /// Whether `dentry`'s name in its directory `parent` (a dentry) is frozen
 /// by `generation` ([`FROZEN_NAMES`]): 1 when it is, the attempt `op`

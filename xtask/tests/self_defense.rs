@@ -1582,11 +1582,19 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
         &[
             "if w & FROZEN_IGEN == 0 {",
             "return true;",
-            "mark_is_this_inode(w, unsafe { crate::bpf_defense::inode_generation(inode) })",
+            "let igen = unsafe { crate::bpf_defense::inode_generation(inode) };",
+            // and a defined word on every path, through the barrier (5.15's
+            // verifier refused the register LLVM left unset with no
+            // generation read)
+            "let word = opaque(match igen {",
+            "Some(g) => u64::from(g),",
+            "None => IGEN_UNREAD,",
+            "mark_is_this_inode(w, if word == IGEN_UNREAD { None } else { Some(word as u32) })",
             "None => false,",
         ],
     )
     .unwrap();
+    assert!(w.contains("const IGEN_UNREAD: u64 = 1 << 32;"));
     in_order(
         body(&w, "nn_tree_generation_ioctl"),
         &[
