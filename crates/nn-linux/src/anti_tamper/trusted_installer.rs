@@ -1215,7 +1215,7 @@ impl TrustedInstallerOverride {
         // accepts, held for the window as it holds a frozen object's own
         // place (its rename refused), before the check reads it again
         let checked = {
-            let mut held: Vec<InodeKey> = Vec::new();
+            let mut held: Vec<(InodeKey, Option<u32>)> = Vec::new();
             let mut hold = |p: &Path| hold_place(maps, reader, &plan, generation, &mut held, p);
             gate.while_pending(&mut hold)
         };
@@ -2408,13 +2408,13 @@ fn hold_place(
     reader: &dyn LineReader,
     plan: &[FreezeMark],
     generation: u64,
-    held: &mut Vec<InodeKey>,
+    held: &mut Vec<(InodeKey, Option<u32>)>,
     path: &Path,
 ) -> std::result::Result<InodeKey, String> {
     let l = reader
         .look(path)?
         .ok_or_else(|| format!("{} does not exist", path.display()))?;
-    if held.contains(&l.key) {
+    if held.contains(&(l.key, l.igen)) {
         return Ok(l.key);
     }
     if held.len() >= DYNAMIC_HOLDS_MAX {
@@ -2429,16 +2429,25 @@ fn hold_place(
         _ => None,
     });
     let word = match planned {
-        Some(w) => w | common::wire::FROZEN_SELF,
+        Some(w) if common::window_tree::mark_is_this_inode(w, l.igen) => w | common::wire::FROZEN_SELF,
+        // (the adversarial pass of the fix round, D2) its number another
+        // object's since the plan: never a mark for a generation gone
+        Some(_) => {
+            return Err(format!(
+                "{} changed since the freeze's plan",
+                path.display()
+            ));
+        }
         None => common::window_tree::mark_word(common::wire::FROZEN_SELF, l.igen),
     };
     maps.put_frozen_inode(l.key, [generation, word])
         .map_err(|e| format!("{} not held: {e}", path.display()))?;
-    held.push(l.key);
+    held.push((l.key, l.igen));
     // found again once held (no rename of it from now on): another object
-    // put there between the look and the mark is not the one held
+    // put there between the look and the mark — its number too, with
+    // another generation — is not the one held
     match reader.look(path)? {
-        Some(again) if again.key == l.key => Ok(l.key),
+        Some(again) if again.key == l.key && again.igen == l.igen => Ok(l.key),
         _ => Err(format!(
             "{} changed while it was being held for the window",
             path.display()
@@ -2515,16 +2524,32 @@ pub fn freeze_plan(
         Freeze::Code => common::wire::FROZEN_CODE,
         Freeze::Held => common::wire::FROZEN_HOLD,
     };
-    let mut found: Vec<(Freeze, Look)> = Vec::new();
+    let mut found: Vec<(&str, Freeze, Look)> = Vec::new();
     for (path, how) in FROZEN {
         if let Some(l) = look(Path::new(path))? {
-            found.push((*how, l));
+            found.push((path, *how, l));
         }
     }
+    // (the adversarial pass of the fix round, D11) a frozen path below a
+    // prefix of code (`/usr/local`, below `/usr`) whose links lead out of
+    // every prefix of code (`/usr/local` -> `/srv/local`): its object carries
+    // the prefix's code reach — the code below it frozen as below `/usr`
+    let code_places: Vec<&Path> = found
+        .iter()
+        .filter(|(_, h, _)| *h == Freeze::Code)
+        .map(|(_, _, o)| o.place.as_path())
+        .collect();
+    let carried = |path: &str, h: Freeze, l: &Look| {
+        matches!(h, Freeze::Subtree | Freeze::SelfOnly)
+            && FROZEN
+                .iter()
+                .any(|(c, ch)| *ch == Freeze::Code && Path::new(path).starts_with(c))
+            && !code_places.iter().any(|c| l.place.starts_with(c))
+    };
     // (the review of #688, P2-2) strictly inside another frozen subtree, on
     // the same mount: the kernel's walk from the object meets that mark
     let inside = |l: &Look| {
-        found.iter().any(|(h, o)| {
+        found.iter().any(|(_, h, o)| {
             *h == Freeze::Subtree
                 && !o.link
                 && o.mnt != 0
@@ -2534,13 +2559,18 @@ pub fn freeze_plan(
         })
     };
     let mut inodes: Vec<(InodeKey, u64, Option<u32>)> = Vec::new();
-    for (how, l) in &found {
+    for (path, how, l) in &found {
         if l.link && inside(l) {
             continue;
         }
+        let r = if carried(path, *how, l) {
+            reach(*how) | common::wire::FROZEN_CODE
+        } else {
+            reach(*how)
+        };
         match inodes.iter_mut().find(|(k, _, _)| *k == l.key) {
-            Some((_, f, _)) => *f |= reach(*how),
-            None => inodes.push((l.key, reach(*how), l.igen)),
+            Some((_, f, _)) => *f |= r,
+            None => inodes.push((l.key, r, l.igen)),
         }
     }
     // Lot 2.8e (D5's alias model): each device holding a subtree's or a
@@ -2625,7 +2655,7 @@ pub fn look_host(path: &Path) -> std::result::Result<Option<Look>, String> {
     let c = antitamper_bpf::kernel_roots::cached(&f).map_err(named)?;
     let kind = c.mode & libc::S_IFMT;
     let igen = if kind == libc::S_IFREG || kind == libc::S_IFDIR {
-        generation_of(&f)
+        generation_of(&f).map_err(named)?
     } else {
         None
     };
@@ -2654,19 +2684,32 @@ pub fn look_host(path: &Path) -> std::result::Result<Option<Look>, String> {
 /// descriptor of a regular file or a directory) is open on, where its file
 /// system gives the kernel's own ([`GENERATION_FS`], `fstatfs`): read
 /// through a descriptor opened again from `f` (the same inode, no path
-/// looked up again; never blocking). `None` otherwise, or unread: its
-/// marks are then by number (as before the fix round).
-fn generation_of(f: &std::fs::File) -> Option<u32> {
-    let magic = antitamper_bpf::kernel_roots::magic_of(f).ok()?;
+/// looked up again; never blocking). `None` on another file system, or
+/// where it answers that it keeps none (`ENOTTY`, `EOPNOTSUPP`, `EINVAL`):
+/// its marks are then by number (as before the fix round). Any other error
+/// (the adversarial pass of the fix round, M10) is the window's refusal,
+/// named — never a silent mark by number.
+fn generation_of(f: &std::fs::File) -> std::io::Result<Option<u32>> {
+    let magic = antitamper_bpf::kernel_roots::magic_of(f)?;
     if !GENERATION_FS.contains(&magic) {
-        return None;
+        return Ok(None);
     }
     let r = antitamper_bpf::kernel_roots::reopen_fd(
         f,
         libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC,
-    )
-    .ok()?;
-    super::successor::inode_generation(&r).ok()
+    )?;
+    generation_answer(super::successor::inode_generation(&r))
+}
+
+/// What a file system's answer to `FS_IOC_GETVERSION` makes of a mark
+/// ([`generation_of`]): its generation; by number where it keeps none;
+/// otherwise an error.
+fn generation_answer(r: std::io::Result<u32>) -> std::io::Result<Option<u32>> {
+    match r {
+        Ok(g) => Ok(Some(g)),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTTY | libc::EOPNOTSUPP | libc::EINVAL)) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// A path's key as the kernel builds it (`stat`, following links).
@@ -7380,6 +7423,109 @@ mod tests {
         assert!(e.contains("more than 16"), "{e}");
         assert!(hold_place(&mut maps, &host, &[], 3, &mut held, Path::new("/d0")).is_ok());
         assert_eq!(maps.frozen.len(), DYNAMIC_HOLDS_MAX);
+    }
+
+    /// Lot 2.8g's fix round (the adversarial pass, D11): `/usr/local` a
+    /// link out of every prefix of code (`/srv/local`) — its object carries
+    /// `/usr`'s code reach, the code below it (`libexec`, `share`) frozen as
+    /// below `/usr`; a link into another prefix of code (`/opt/local`) needs
+    /// none, that prefix's own reach meets it.
+    #[test]
+    fn a_frozen_path_linked_out_of_the_prefixes_of_code_carries_their_reach() {
+        use common::wire::{FROZEN_CODE, FROZEN_SELF, FROZEN_SUBTREE};
+        let look_with = |dest: &'static str| {
+            move |p: &Path| -> std::result::Result<Option<Look>, String> {
+                Ok(match p.to_str().unwrap_or_default() {
+                    "/usr" => Some(dir_look("/usr", 2, Some(1))),
+                    "/opt" => Some(dir_look("/opt", 4, Some(1))),
+                    "/boot" => Some(dir_look("/boot", 5, Some(1))),
+                    "/usr/local" => Some(Look {
+                        link: true,
+                        ..dir_look(dest, 50, Some(9))
+                    }),
+                    "/usr/local/bin" => Some(dir_look(&format!("{dest}/bin"), 51, Some(9))),
+                    _ => None,
+                })
+            }
+        };
+        let word = |plan: &[FreezeMark], ino: u64| {
+            plan.iter()
+                .find_map(|m| match m {
+                    FreezeMark::Inode(k, w) if k.ino == ino => Some(*w),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        // the reach bits, the generation's flag and value aside
+        const REACH: u64 = 0x1f;
+        let plan = freeze_plan(&look_with("/srv/local")).unwrap();
+        assert_eq!(word(&plan, 50) & REACH, FROZEN_SELF | FROZEN_CODE, "{plan:?}");
+        assert_eq!(word(&plan, 51) & REACH, FROZEN_SUBTREE | FROZEN_CODE, "{plan:?}");
+        assert_eq!(word(&plan, 2) & REACH, FROZEN_CODE | FROZEN_SELF, "/usr's own");
+        let plan = freeze_plan(&look_with("/opt/local")).unwrap();
+        assert_eq!(word(&plan, 50) & REACH, FROZEN_SELF, "{plan:?}");
+        assert_eq!(word(&plan, 51) & REACH, FROZEN_SUBTREE, "{plan:?}");
+    }
+
+    /// Lot 2.8g's fix round (the adversarial pass, D2): a place held for
+    /// the window is its inode with its generation — the same number found
+    /// again with another generation (removed and made again between the
+    /// look and the mark) is not the one held: refused, named; a planned
+    /// object whose number another generation holds is never marked.
+    #[test]
+    fn a_held_place_found_again_with_another_generation_is_refused() {
+        struct Swapping(std::cell::Cell<u32>, Vec<Option<u32>>);
+        impl LineReader for Swapping {
+            fn hop(&self, pid: u32) -> std::result::Result<ProcHop, String> {
+                Err(format!("{pid}: no process"))
+            }
+            fn guards(&self, pid: u32) -> std::result::Result<(u32, u32), String> {
+                Err(format!("{pid}: no process"))
+            }
+            fn census(&self) -> Option<Arc<dyn crate::anti_tamper::census::CensusHost>> {
+                None
+            }
+            fn look(&self, _: &Path) -> std::result::Result<Option<Look>, String> {
+                let i = self.0.get();
+                self.0.set(i + 1);
+                Ok(Some(dir_look("/usr/share/x", 30, self.1[(i as usize).min(self.1.len() - 1)])))
+            }
+        }
+        let mut maps = FakeMaps::default();
+        let mut held = Vec::new();
+        let r = Swapping(std::cell::Cell::new(0), vec![Some(4), Some(5)]);
+        let e = hold_place(&mut maps, &r, &[], 3, &mut held, Path::new("/usr/share/x")).unwrap_err();
+        assert!(e.contains("changed while it was being held"), "{e}");
+        let r = Swapping(std::cell::Cell::new(0), vec![Some(4)]);
+        let mut held = Vec::new();
+        assert!(hold_place(&mut maps, &r, &[], 3, &mut held, Path::new("/usr/share/x")).is_ok());
+        assert_eq!(held, [(InodeKey { dev: 8, ino: 30 }, Some(4))]);
+        // the plan marked number 30 for generation 4; generation 5 there now
+        let plan = [FreezeMark::Inode(
+            InodeKey { dev: 8, ino: 30 },
+            common::window_tree::mark_word(common::wire::FROZEN_CODE, Some(4)),
+        )];
+        let r = Swapping(std::cell::Cell::new(0), vec![Some(5)]);
+        let mut held = Vec::new();
+        let e = hold_place(&mut maps, &r, &plan, 3, &mut held, Path::new("/usr/share/x")).unwrap_err();
+        assert!(e.contains("changed since the freeze's plan"), "{e}");
+        let r = Swapping(std::cell::Cell::new(0), vec![Some(4)]);
+        assert!(hold_place(&mut maps, &r, &plan, 3, &mut held, Path::new("/usr/share/x")).is_ok());
+    }
+
+    /// Lot 2.8g's fix round (the adversarial pass, M10): a file system's
+    /// answer to `FS_IOC_GETVERSION` — by number only where it keeps no
+    /// generation; any other error refuses the window, never silent.
+    #[test]
+    fn a_generation_unread_for_another_reason_than_none_kept_is_an_error() {
+        let err = |n: i32| Err(std::io::Error::from_raw_os_error(n));
+        assert_eq!(generation_answer(Ok(7)).unwrap(), Some(7));
+        for none in [libc::ENOTTY, libc::EOPNOTSUPP, libc::EINVAL] {
+            assert_eq!(generation_answer(err(none)).unwrap(), None, "{none}");
+        }
+        for e in [libc::EACCES, libc::EPERM, libc::EIO, libc::EBADF] {
+            assert!(generation_answer(err(e)).is_err(), "{e}");
+        }
     }
 
     /// The kernel's maps of lot 2.3b, recorded.

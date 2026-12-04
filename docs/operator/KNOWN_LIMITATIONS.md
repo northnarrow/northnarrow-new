@@ -649,20 +649,48 @@ not cause as an incident.
   a window (their own configuration is frozen since lot 2.8g), the files
   of `/etc/default` other than grub's that some initramfs hooks source
   (`keyboard`, `console-setup`, `locale`: system daemons write them outside
-  any package operation), dkms's configuration and the module sources it
+  any package operation; `intel-microcode` and `amd64-microcode`: only
+  their own packages write them, and nothing freezes them either), the
+  console and locale settings `localed` writes (`/etc/vconsole.conf`,
+  `/etc/locale.conf`, which dracut's i18n module reads: freezing them
+  would refuse `localectl` during someone's window), dkms's configuration
+  and the module sources it
   builds from (`/etc/dkms`, `/usr/src`), the module loader's configuration
   (`/etc/modprobe.d`, copied into the image, read by a member's
   `modprobe`), and a distribution's own extra
   files (EL's `/etc/sysconfig/kernel`) — not frozen, so a change of them
   outside the tree during a window runs when a member rebuilds the boot
-  image (a kernel upgrade); what was in the boot chain's frozen
+  image (a kernel upgrade); likewise the hook directories of other
+  packages' tools a maintainer script runs (`/etc/ca-certificates/update.d`,
+  run by `update-ca-certificates`: the lab's inventory of what members run
+  and read covers the boot chain's upgrade, needrestart and EL's SELinux
+  policy), and the package managers' sources and keys
+  (`/etc/apt/sources.list*`, `/etc/apt/trusted.gpg.d`, `/etc/apt/keyrings`,
+  `/etc/yum.repos.d`, `/etc/pki/rpm-gpg`), which choose what a later
+  operation of the same window fetches, under the package manager's own
+  signature checks; what was in the boot chain's frozen
   directories before the window (a file root put there, as a custom grub
-  entry or a cloud image's drop-in) is frozen as it was, never compared
-  with the package database; a symbolic link judged at the grant (lot
-  2.8g) that ends at code below `/usr`, `/etc`, `/opt` or `/boot` through
-  a directory the freeze does not name holds by that code only (the
-  directory rename above), and one that masks with `/dev/null` by the
-  device node; a lazy unmount, in a mount namespace the mount guard does
+  entry or a cloud image's drop-in, or an executable in a hook
+  directory) is frozen as it was, never compared
+  with the package database (file integrity monitoring's job), and so is
+  what a mount laid before the window shows; a symbolic link judged at the
+  grant (lot 2.8g) that ends at code below `/usr`, `/etc`, `/opt` or
+  `/boot` through directories the freeze does not name holds by that code
+  and, since the fix round of lot 2.8g, by those directories held against
+  a rename for the window (at most 16; past that the window is refused,
+  named) — one of them a member replaces inside the window is not held
+  again; one that masks with `/dev/null` by the device node (checked to be
+  the null device at the grant); a link in a frozen subtree the check does
+  not read (`/usr/local/bin`, `/etc/alternatives`' targets other than the
+  frozen places) is never judged: what it names is frozen only if it is
+  code below a prefix of code; on a file system whose inode generation
+  the agent does not read (any other than ext4, XFS, Btrfs and F2FS:
+  tmpfs, whose numbers come from a counter, a FAT `/boot/efi`) the
+  freeze's marks are by inode number, as before, so a number such a file
+  system frees inside the window and hands to an outsider's new object
+  carries the old mark; a mount the freeze
+  holds that a member itself unmounts inside the window frees its id for
+  the rest of the window; a lazy unmount, in a mount namespace the mount guard does
   not judge, of a tree of more mounts than the kernel's check reads (32),
   or nested deeper than it reads (8 levels), whose first mounts are
   private — what lies past them is not read (the mount guard's own rule,

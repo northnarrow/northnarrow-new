@@ -508,6 +508,14 @@ pub const FROZEN: &[(&str, Freeze)] = &[
     ("/etc/needrestart", Freeze::Subtree),
     ("/etc/selinux", Freeze::SelfOnly),
     ("/etc/selinux/config", Freeze::Subtree),
+    // (the adversarial pass of the fix round, F4) semodule and semanage, run
+    // by selinux-policy's scriptlets, run the programs `semanage.conf` names
+    // (`[load_policy]`, `[setfiles]`, `[sefcontext_compile]`, `[verify ...]`)
+    ("/etc/selinux/semanage.conf", Freeze::Subtree),
+    // (F2) kernel-install reads its plugins and `install.conf` from
+    // `/run/kernel` too (systemd's own search path): no host keeps one
+    // there, an outsider cannot make it inside a window
+    ("/run/kernel", Freeze::Subtree),
 ];
 
 /// The frozen objects whose name is frozen in their parent directory
@@ -1007,6 +1015,8 @@ mod window_flow_tests {
             "/etc/ucf.conf",
             "/etc/needrestart",
             "/etc/selinux/config",
+            "/etc/selinux/semanage.conf",
+            "/run/kernel",
         ] {
             assert!(FROZEN.contains(&(p, Freeze::Subtree)), "{p}");
         }
@@ -1021,6 +1031,8 @@ mod window_flow_tests {
             ("/etc", "needrestart"),
             ("/etc", "selinux"),
             ("/etc/selinux", "config"),
+            ("/etc/selinux", "semanage.conf"),
+            ("/run", "kernel"),
         ] {
             assert!(
                 names.iter().any(|(pd, pn, _)| *pd == d && *pn == n),

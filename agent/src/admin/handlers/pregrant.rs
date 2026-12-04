@@ -109,6 +109,9 @@ pub(in crate::admin) const LINKS_CHECKED: &[&str] = &[
     "etc/ucf.conf",
     "etc/needrestart",
     "etc/selinux/config",
+    // (the adversarial pass of the fix round, F4, F2)
+    "etc/selinux/semanage.conf",
+    "run/kernel",
     // frozen since lot 2.8e, their links were not judged: what
     // `mkinitramfs` and the maintainer scripts source and run
     "usr/share/initramfs-tools",

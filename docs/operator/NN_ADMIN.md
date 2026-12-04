@@ -214,17 +214,32 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
     own);
   - since lot 2.8g: what the tools that rebuild the initramfs and the boot
     menu read when a package operation runs them inside the window —
-    sourced as shell code, run as hooks, or put into the next boot:
+    sourced as shell code or run as hooks, with the window's lifts:
     `/etc/initramfs-tools` (its configuration, `conf.d`, hooks and
     scripts), `/etc/dracut.conf` and `/etc/dracut.conf.d`,
     `/etc/default/grub` and `/etc/default/grub.d`, `/etc/grub.d`, the
-    kernel's hook and install directories (`/etc/kernel`), grub's shell
-    library (`/usr/share/grub`) and `/etc/os-release` (which Debian's and
-    Ubuntu's `/etc/default/grub` sources). The window's own tree rebuilds
-    them freely, and outside a window you edit them as before; while a
-    window is open, edit them inside it (`nn-admin window-run`) or after
-    it. `/etc/default` itself only against a rename (other files there,
-    `keyboard` or `locale`, are written by system daemons);
+    kernel's hook and install directories (`/etc/kernel`, Debian 13's
+    `/usr/share/kernel`, kernel-install's `/run/kernel`), update-initramfs'
+    `/etc/initramfs` (`post-update.d`), cryptsetup-initramfs' `conf-hook`
+    (`/etc/cryptsetup-initramfs`), grub's shell library
+    (`/usr/share/grub`) and `/etc/os-release` (which Debian's and Ubuntu's
+    `/etc/default/grub` sources); since its fix round also what other
+    members source or evaluate in every window: `/etc/ucf.conf`,
+    needrestart's configuration (`/etc/needrestart`, Perl, evaluated after
+    every apt operation) and on EL `/etc/selinux/config` and
+    `/etc/selinux/semanage.conf` (the selinux-policy scriptlets). The
+    window's own tree rebuilds and edits them freely, and outside a window
+    you edit them as before; while a window is open, edit them inside it
+    (`nn-admin window-run`) or after it — and run or pause configuration
+    management (Ansible, Puppet, Salt, cloud-init modules) around windows:
+    its edit of `/etc/default/grub`, `/etc/kernel/cmdline` or a
+    `dracut.conf.d` file during someone's window is refused, signed, and
+    under the alpha profile locks COMBAT. `/etc/default` and `/etc/selinux`
+    themselves only against a rename (other files there, `keyboard` or
+    `locale`, are written by system daemons; the SELinux policy store by
+    `semanage` and `setsebool -P`). The boot image and menu the window's
+    tree builds in `/boot` are not frozen: the freeze protects what runs
+    with the window's lifts, not the next boot;
   - since the re-check of lot 2.8e: the mounts the frozen paths lie on in
     PID 1's namespace (a separate `/usr`, `/var` or `/run`, a cover laid
     before the window), held by their identity and by their place: an
@@ -397,7 +412,14 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
     through a link that leaves it — refuses the window, named with where
     its resolution leaves the frozen code. No digest accepts it (what it
     names could change while the window is open): replace the link with
-    the file it names, or remove it;
+    the file it names, or remove it. Since the fix round of lot 2.8g the
+    directories a link that holds passes through without the freeze naming
+    them (`/usr/share/update-notifier`) are held against a rename for the
+    window (at most 16, else the window is refused, named), and a frozen
+    path that is itself a link to a place of your own (`/usr/local` →
+    `/opt/local` or `/srv/local`) is accepted: the places on its way are
+    held for the window and what it names is frozen as the code below
+    `/usr` would be;
   - a configuration file that differs from the package's (a modified
     `50unattended-upgrades`, cloud-init's `20auto-upgrades`, a custom
     `dnf.conf`, a vendor's `ld.so.conf.d` entry, a `.pth` file) is only

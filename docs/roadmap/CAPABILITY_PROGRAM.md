@@ -16949,7 +16949,7 @@ no level changed.
   judged as the link (stage S2, lane K; no level change).** Two
   pre-existing gaps the review of #685 declared. While a window per process
   tree was open, a root process outside the tree could change what the
-  window's own kernel upgrade puts into the next boot: the shell
+  window's members run with its lifts during a kernel upgrade: the shell
   configuration and hooks `update-initramfs`/`mkinitramfs`, dracut,
   `update-grub`/`grub-mkconfig` and the kernel's hook directories read
   (`/etc/initramfs-tools`, `/etc/dracut.conf*`, `/etc/default/grub*`,

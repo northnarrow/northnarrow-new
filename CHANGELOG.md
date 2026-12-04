@@ -1020,8 +1020,9 @@ operator is in `UPGRADE_NOTES_0.2.md`.
 - Lot 2.8g: **the boot chain's configuration is frozen in a window, and a
   link the pre-grant check reads is judged as the link** (the review of
   #685, F4 and F5). While a window per process tree was open, a root
-  process outside the tree could change what the window's own kernel
-  upgrade put into the next boot: the shell configuration and hooks that
+  process outside the tree could change what the window's members run
+  with its lifts during a kernel upgrade: the shell configuration and
+  hooks that
   `update-initramfs`/`mkinitramfs`, dracut, `update-grub`/`grub-mkconfig`
   and the kernel's hook directories read (a 0644 file, a new file in a
   `conf.d`, a link: none is code-class). `/etc/initramfs-tools`,
@@ -1038,6 +1039,31 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   boot chain's frozen directories are read for their links too. Ratchets
   bound the frozen names and the plan's marks by the kernel's maps (a full
   map refuses every window).
+  Fix round (the review of #688): F4 is closed for the configuration
+  listed here and for what the lab's inventory of a real boot-chain
+  upgrade (C131: every file the window's members run, every non-ELF file
+  under `/etc`, `/usr/share/kernel`, `/usr/lib/kernel` and `/run` their
+  shells, Perl or Python read) found on each distribution; the rest is
+  declared in KNOWN_LIMITATIONS, not closed. Newly frozen: Debian 13's
+  `/usr/share/kernel`, `/etc/initramfs`, `/etc/cryptsetup-initramfs`,
+  `/etc/ucf.conf`, `/etc/needrestart`, EL's `/etc/selinux/config` and
+  `semanage.conf`, `/run/kernel` (the hook directories and links judged);
+  the kernel's frozen-name map raised to 128, a plan past either map
+  refused before any mark is written. A pre-existing fault of the freeze:
+  a frozen file a member replaced inside the window (ldconfig's
+  `/etc/ld.so.cache`) left its mark on the next object the file system
+  gave its number to, and a process outside the tree was refused inside
+  it, signed (PID 1's `mkdir` in a service's new private `/tmp` on
+  AlmaLinux 9). Every mark now carries its inode's generation and applies
+  to that inode only; an object at a frozen name is frozen whatever its
+  inode; an outsider's change of an inode's generation is refused in a
+  window. A link accepted through directories the freeze does not name
+  holds them against a rename for the window; a frozen path that is a link
+  to a place of the operator's (`/usr/local` → `/srv/local`) is accepted,
+  its way held and what it names frozen as the code below `/usr`. An
+  unreadable checked directory or frozen place now refuses the window
+  instead of counting as absent; a `/dev/null` mask passes only if it is
+  the null device.
 - Lot 2.8e: **the window's freeze of the system code judges a file by its
   inode where its path cannot tell, and holds what root prepared before
   the window.** While a window per process tree is open, a root process

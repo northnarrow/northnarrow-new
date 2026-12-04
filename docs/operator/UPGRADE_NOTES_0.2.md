@@ -1035,3 +1035,39 @@ place that is not frozen; no `--accept-foreign` digest accepts it. Replace
 the link with the file it names, or remove it. A link into the frozen
 directories, to a root-owned executable below `/usr` (Ubuntu's
 `update-notifier` kernel hook), or to `/dev/null` is not refused.
+
+Since the fix round of lot 2.8g (the review of #688):
+
+- More is frozen against processes outside the tree while a window is
+  open: Debian 13's `/usr/share/kernel` (the kernel's hooks), update-initramfs'
+  `/etc/initramfs` (`post-update.d`), `/etc/cryptsetup-initramfs`,
+  `/etc/ucf.conf`, `/etc/needrestart` (needrestart's configuration,
+  evaluated after every apt operation), EL's `/etc/selinux/config` and
+  `/etc/selinux/semanage.conf` (`/etc/selinux` itself against a rename
+  only) and `/run/kernel`. A configuration-management run (Ansible,
+  Puppet, Salt, a cloud-init module) that edits any frozen file during
+  someone's window is refused, signed; run it outside windows, or inside
+  one of its own.
+- The freeze's marks hold their own inode only (its generation, on ext4,
+  XFS, Btrfs and F2FS): a frozen file a package replaces inside its window
+  (`ldconfig` and `/etc/ld.so.cache`) no longer leaves a mark on the next
+  object the file system gives its number to — a service's new private
+  `/tmp` directory was refused a directory inside it (seen on AlmaLinux 9
+  during `dnf reinstall chrony` in a window). While a window is open, a
+  process outside the tree that sets an inode's generation
+  (`FS_IOC_SETVERSION`, ext4's `SETVERSION` and `SWAP_BOOT`) is refused,
+  signed. A frozen place whose generation the agent cannot read for
+  another reason than "this file system keeps none" refuses the window,
+  named.
+- The kernel's map of frozen names holds 128 (was 64), the map of frozen
+  files with other names keeps each one's generation: both are pinned
+  state, set up fresh by the upgrade (as every pinned map of the freeze;
+  a rollback sets up its own).
+- A link the pre-grant check accepts through directories the freeze does
+  not name (`/usr/share/update-notifier`) now holds those directories
+  against a rename for the window (at most 16; past that the window is
+  refused, named). A `/usr/local` (or another frozen path) that is itself
+  a link to a place of your own (`/opt/local`, `/srv/local`) no longer
+  refuses the window: the places on its way are held for the window and
+  what it names is frozen like the code below `/usr`. A link that masks
+  with `/dev/null` passes only if `/dev/null` is the null device.
