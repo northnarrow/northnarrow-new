@@ -1540,12 +1540,22 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
             // and the object at a frozen name, whatever its inode (a file a
             // member replaced in the window, a directory it made)
             "if p as u64 != dentry && name_frozen_at(d, p, generation, level) {",
-            "emit_attempt(op as u8, key)",
+            "emit_attempt(operation, key)",
             "return STEP_FROZEN;",
             "p as u64",
         ],
     )
     .unwrap();
+    // lot 2.8g's fix round with lot 2.8h merged in: a name's own check is a
+    // global function of its own (its key and its directory's generation in
+    // its frame, off `nn_tree_frozen`'s: `protected_open_deny`'s chain was
+    // 480 of the 448 bytes the gate allows), the same check
+    assert!(w.contains(
+        "#[unsafe(no_mangle)]\n#[inline(never)]\npub extern \"C\" fn nn_tree_name_frozen_at(dentry: u64, parent: u64, generation: u64) -> u64 {"
+    ));
+    assert!(body(&w, "nn_tree_name_frozen_at").contains(
+        "u64::from(name_frozen_at(dentry as *const u8, parent as *const u8, generation, 0))"
+    ));
     in_order(
         body(&w, "name_frozen_at"),
         &[
@@ -1558,7 +1568,7 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
     in_order(
         body(&w, "name_frozen"),
         &[
-            "if !name_frozen_at(dentry, parent, generation, 0) {",
+            "if opaque(nn_tree_name_frozen_at(dentry as u64, parent as u64, generation)) == 0 {",
             "return 0;",
             "emit_attempt(op, dir)",
             "1",

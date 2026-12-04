@@ -574,7 +574,7 @@ fn name_frozen(dentry: *const u8, parent: *const u8, generation: u64, op: u8) ->
     unsafe {
         // lot 2.8g's fix round: for the directory the mark was written for
         // (a directory on its freed number is another one)
-        if !name_frozen_at(dentry, parent, generation, 0) {
+        if opaque(nn_tree_name_frozen_at(dentry as u64, parent as u64, generation)) == 0 {
             return 0;
         }
         match read_ptr(parent.add(off!(DENTRY_D_INODE_OFFSET)))
@@ -585,6 +585,18 @@ fn name_frozen(dentry: *const u8, parent: *const u8, generation: u64, op: u8) ->
         }
         1
     }
+}
+
+/// [`name_frozen_at`] of an object's own name (level 0) as a global
+/// function (scalars: `dentry`, `parent` dentries): the name key and the
+/// directory's generation read in its own frame, off [`nn_tree_frozen`]'s —
+/// the stack chain of the hooks that ask it (`protected_open_deny`'s within
+/// the verifier headroom's 448 bytes: lot 2.8g's fix round with lot 2.8h's
+/// changes merged in). 1 when frozen. Unsigned: [`name_frozen`] signs.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nn_tree_name_frozen_at(dentry: u64, parent: u64, generation: u64) -> u64 {
+    u64::from(name_frozen_at(dentry as *const u8, parent as *const u8, generation, 0))
 }
 
 /// The fix round of #654 (P2-2): whether `dentry`'s name ends as code's
