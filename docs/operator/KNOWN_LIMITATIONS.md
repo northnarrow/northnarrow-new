@@ -744,6 +744,22 @@ not cause as an incident.
   `a_lost_mapping_s_check_refuses_the_next_grant_named_and_once`;
   `a_rollback_asks_once_more_after_a_refusal_for_the_lost_mapping_count`;
   lots 2.8d, 2.8e.
+- **A watchdog that keeps failing to start, on a systemd older than
+  254.** Its unit restarts it for ever (`Restart=always`); the growing
+  backoff (`RestartSteps=`, `RestartMaxDelaySec=`) is systemd 254's, so on
+  RHEL 9, Ubuntu 22.04 or Debian 12 it is restarted every 2 s, and each
+  start pulls the agent's (`Wants=`). A failed upgrade's rollback moves
+  the new role binaries aside in its window before it drops their pins
+  (lot 2.8e); an uninstall, or a package operation that stops the agent
+  for its unpack, does not: once the pins are gone, the agent the loop
+  pulls starts again and attaches, and the operation stops. *For you:* on
+  such a host, boot once with both units masked (the procedure
+  `INSTALL_UPGRADE_UNINSTALL.md` §2 gives for an unfinished rollback),
+  then uninstall or install. *Evidence:*
+  `a_watchdog_restarting_forever_does_not_bring_the_new_agent_back_in_a_rollback`;
+  the lab's alma9 (lot 2.8e): the rollbacks of U2 and U3 complete; the
+  removal of a release whose watchdog exits at its start left the agent
+  active.
 - **A refused use of a held program is signed once.** When a program
   held from a window is used again, the use is refused; repeats by the same
   caller are coalesced into one signed record per program and caller, so

@@ -1004,4 +1004,9 @@ and what the predecessor counted without answering: then, and only
 then, the next grant — your next package operation, or a failed
 upgrade's rollback — is refused once, named, and the count is signed in
 the handover record (`mapping_intents`); ask again (install.sh's
-rollback asks again by itself, once).
+rollback asks again by itself, once). A failed upgrade's rollback also
+moves the new `northnarrow-agent` and `northnarrow-watchdog` aside in its
+window before it drops their pins: on a systemd older than 254 (RHEL 9,
+Ubuntu 22.04, Debian 12), a new watchdog that does not start is
+restarted every 2 s and pulled the new agent back before the previous
+files were, and the rollback ended unfinished (exit 4).

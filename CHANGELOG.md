@@ -1096,7 +1096,10 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   still in flight after a wait of at most a second (none, nothing: the
   operator's next package operation and a failed upgrade's rollback are
   no longer refused for calls that had ended; install.sh's rollback asks
-  once more after that refusal), keeps a call's record only until its
+  once more after that refusal, and moves the new role binaries aside
+  inside its window before the pins go, so a watchdog restarted for ever
+  on a systemd older than 254 no longer brings the new agent back before
+  the files are), keeps a call's record only until its
   second check and only for a file on a device of the frozen code (a
   user's FUSE or tmpfs files take none of the 32,768 slots), and names
   each cause of a lost mapping, a refused reservation by its errno. A copy of

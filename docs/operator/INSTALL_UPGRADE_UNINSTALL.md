@@ -337,7 +337,13 @@ The new units, if they ran, are stopped through the new agent's own window
 (the same key; refused for the agent's lost-mapping count — a mapping call
 in flight at the handover, signed — the window is asked once more, said;
 refused again or for any other reason, the rollback stops, exit 4) and its
-pin root dropped; every backed-up file is copied
+pin root dropped — inside that window, before its pins go, the new
+`northnarrow-agent` and `northnarrow-watchdog` are moved aside
+(`<path>.nn-down`, removed with the restore): a watchdog that does not
+start is restarted for ever (every 2 s where systemd is older than 254 and
+ignores `RestartSteps=`), and each of its starts pulls the agent's; the
+agent it pulls before the files are back finds no binary and attaches
+nothing (the lab's alma9, lot 2.8e). Every backed-up file is copied
 beside its path and renamed over it, so the previous files are back byte for
 byte (mode, owner, times too) — checked against the SHA-256 taken before the
 stop, a copy changed in the meantime is named and stops the rollback (exit
