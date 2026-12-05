@@ -980,7 +980,10 @@ mod tests {
     /// review of #690 (F4c, CM-25): the real preconfigure run by perl with
     /// an option that loads the caller's code (`-I/tmp`, `-M`, after `-w`
     /// too), or with `PERL5OPT`/`PERL5LIB` in its environment, in the perl
-    /// form or the `#!` form (Low on 9dd1c456).
+    /// form or the `#!` form (Low on 9dd1c456). Mutation round 5 (its
+    /// survivor R2): an option that leaves the script named but changes how
+    /// it runs — `-s` (the arguments set its globals), `-n` (wrapped in a
+    /// loop), `-i` (in-place edits) — is no `#!` line's either.
     #[test]
     fn a_root_exec_from_tmp_that_is_not_debconf_s_preconfigure_keeps_the_kill() {
         use crate::posture::host::testing::IdTestHost;
@@ -1001,12 +1004,20 @@ mod tests {
             perl_with(&["-Mx"]),
             perl_with(&["-w", "-I", "/tmp"]),
         );
+        let (switches, looped, in_place) = (
+            perl_with(&["-s"]),
+            perl_with(&["-w", "-n"]),
+            perl_with(&["-i.bak"]),
+        );
         let (_t, rule) = debconf_rule_loading(
             &[
                 (4108, 4107, 0, "/usr/bin/perl", 21, pre),
                 (4209, 1, 0, "/usr/bin/perl", 21, &inc),
                 (4210, 1, 0, "/usr/bin/perl", 21, &module),
                 (4211, 1, 0, "/usr/bin/perl", 21, &late),
+                (4214, 1, 0, "/usr/bin/perl", 21, &switches),
+                (4215, 1, 0, "/usr/bin/perl", 21, &looped),
+                (4216, 1, 0, "/usr/bin/perl", 21, &in_place),
                 (4212, 1, 0, DEBCONF_PRECONFIGURE, 41, pre),
                 (4213, 1, 0, "/usr/bin/perl", 21, pre),
                 (
@@ -1081,6 +1092,9 @@ mod tests {
             (4312, 4211, "perl -w -I /tmp running the preconfigure"),
             (4313, 4212, "PERL5OPT in the #! form"),
             (4314, 4213, "PERL5LIB in the perl form"),
+            (4315, 4214, "perl -s running the preconfigure"),
+            (4316, 4215, "perl -w -n running the preconfigure"),
+            (4317, 4216, "perl -i.bak running the preconfigure"),
         ] {
             high(&config_run(pid, ppid, file), what);
         }

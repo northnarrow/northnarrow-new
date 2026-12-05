@@ -20,12 +20,22 @@ const TMP_WHITELIST: &[&str] = &[];
 pub struct R001ExecFromTmp {
     /// Lot 369: the packaged `go`'s own build output, recorded Low.
     go: super::GoBuilds,
+    /// Lot 2.8j: the context `ldd`'s trace of a staged file is taken in
+    /// (dracut's: [`super::LddTrace`]).
+    ldd: super::LddTrace,
 }
 
 impl R001ExecFromTmp {
     /// This rule with lot 346's identity of `go`'s build output (lot 369).
     pub fn with_go_builds(mut self, go: super::GoBuilds) -> Self {
         self.go = go;
+        self
+    }
+
+    /// This rule taking `ldd`'s trace of a staged file in dracut's context
+    /// (lot 2.8j; without it, never).
+    pub fn with_ldd_trace(mut self, ldd: super::LddTrace) -> Self {
+        self.ldd = ldd;
         self
     }
 }
@@ -44,8 +54,8 @@ impl R001ExecFromTmp {
     /// on the way, `/usr/tmp` → `/var/tmp`).
     fn through_the_loader(&self, event: &Event) -> Option<Verdict> {
         use crate::decision::rules::LoaderUse;
-        let code = crate::decision::rules::loader_code(event);
-        let staged = crate::decision::rules::loader_staged(event, "/tmp/")
+        let code = crate::decision::rules::loader_code_with(event, &self.ldd);
+        let staged = crate::decision::rules::loader_staged(event, "/tmp/", &self.ldd)
             .filter(|(p, _)| !TMP_WHITELIST.contains(&p.as_str()));
         if let Some((p, LoaderUse::Runs)) = &staged {
             return Some(build_verdict(

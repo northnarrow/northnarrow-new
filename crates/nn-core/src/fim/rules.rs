@@ -3786,17 +3786,26 @@ pub const DRACUT_INSTALL_EXES: &[&str] = &[
 
 /// Lot 2.8j: the staging directory dracut builds an image in
 /// (`mktemp -d -p "$TMPDIR" -t dracut.XXXXXX`, `$TMPDIR` its `tmpdir`,
-/// `/var/tmp` by default, or `/tmp`) and the image's root under it: `fe`'s
-/// path lies in `<tmp>/dracut.<6 letters or digits>/initramfs/`. The
-/// staging directory, for the caller to check it is root's.
+/// `/var/tmp` by default, or `/tmp`; dracut-ng's template is
+/// `dracut.dXXXXXX` — Ubuntu 26.04's dracut 110, measured in the lab:
+/// `/var/tmp/dracut.dWP9CVF`) and the image's root under it: `fe`'s path
+/// lies in `<tmp>/dracut.<6 letters or digits>/initramfs/` or
+/// `<tmp>/dracut.d<6 letters or digits>/initramfs/`. The staging
+/// directory, for the caller to check it is root's.
 pub fn dracut_staging_dir(path: &str) -> Option<&str> {
     let rest = ["/var/tmp/", "/tmp/"]
         .iter()
         .find_map(|t| path.strip_prefix(t).map(|r| (t.len(), r)))?;
     let (tmp_len, rest) = rest;
     let name = rest.strip_prefix("dracut.")?;
-    let (suffix, image) = name.split_at_checked(6)?;
-    if !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
+    let (suffix, image) = name.split_at(name.find('/')?);
+    // mktemp's six random letters or digits, after dracut-ng's `d`
+    let random = match suffix.len() {
+        6 => suffix,
+        7 => suffix.strip_prefix('d')?,
+        _ => return None,
+    };
+    if !random.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return None;
     }
     let file = image.strip_prefix("/initramfs/")?;
@@ -3807,7 +3816,7 @@ pub fn dracut_staging_dir(path: &str) -> Option<&str> {
     {
         return None;
     }
-    path.get(..tmp_len + "dracut.".len() + 6)
+    path.get(..tmp_len + "dracut.".len() + suffix.len())
 }
 
 /// Lot 2.8j (AlmaLinux 9, the labs of lots 2.8g and 2.8h: NN-L-FIM-025
@@ -8273,6 +8282,34 @@ mod tests {
                 dracut_staging_dir("/tmp/dracut.x9Y8z7/initramfs/usr/bin/ping"),
                 Some("/tmp/dracut.x9Y8z7")
             );
+            // dracut-ng's template, `dracut.dXXXXXX` (Ubuntu 26.04's dracut
+            // 110 in the lab: /var/tmp/dracut.dWP9CVF; no staging tree
+            // matched on 01258a4b)
+            const NG: &str = "/var/tmp/dracut.dWP9CVF";
+            assert_eq!(
+                dracut_staging_dir(&format!("{NG}/initramfs/usr/bin/mtr-packet")),
+                Some(NG)
+            );
+            IdTestHost::set_dir_root_private(NG, true);
+            let e = grant(&format!("{NG}/initramfs/usr/bin/mtr-packet"), 570, 1 << 13);
+            assert!(
+                r.evaluate(&e).is_none(),
+                "dracut-ng: {:?}",
+                r.evaluate(&e).map(|v| v.reasoning)
+            );
+            IdTestHost::set_dir_root_private(NG, false);
+            // near misses of the two templates: seven characters without
+            // dracut-ng's `d`, eight, five, a character mktemp does not make
+            for path in [
+                "/var/tmp/dracut.xWP9CVF/initramfs/usr/bin/ping",
+                "/var/tmp/dracut.dWP9CVFG/initramfs/usr/bin/ping",
+                "/var/tmp/dracut.dWP9C/initramfs/usr/bin/ping",
+                "/var/tmp/dracut.d-P9CVF/initramfs/usr/bin/ping",
+                "/var/tmp/dracut.dWP9CVF/initramfs/",
+                "/var/tmp/dracut.dWP9CVF",
+            ] {
+                assert_eq!(dracut_staging_dir(path), None, "{path}");
+            }
         }
 
         /// Lot 2.8j (named): the malicious variants keep NN-L-FIM-025's
@@ -8332,6 +8369,14 @@ mod tests {
             for (dir, what) in [
                 ("/var/tmp/dracut.Ab-2Cd", "a suffix of other characters"),
                 ("/dracut.Ab12Cd", "outside the temporary directories"),
+                (
+                    "/var/tmp/dracut.xWP9CVF",
+                    "seven characters, not dracut-ng's",
+                ),
+                (
+                    "/dracut.dWP9CVF",
+                    "dracut-ng's, outside the temporary directories",
+                ),
             ] {
                 IdTestHost::set_dir_root_private(dir, true);
                 strip(

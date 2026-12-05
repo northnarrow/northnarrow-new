@@ -492,7 +492,9 @@ impl<H: PostureHost> R004ExecFromProcSelfFd<H> {
     /// a descriptor's link (or a memfd's name) the pump could not place —
     /// with what the loader does with it (one it runs first, then one it may
     /// run). The re-check of #578 (R1-2): a name not through a link of
-    /// `/proc` the pump found unlinked is fileless too.
+    /// `/proc` the pump found unlinked is fileless too. Lot 2.8j: `ldd`'s
+    /// trace of fileless code is never taken (no dracut staging tree:
+    /// [`super::loader_code`] knows no host).
     fn loader_fileless(&self, event: &Event) -> Option<(String, super::LoaderUse)> {
         use super::{LoaderUse, Placement};
         let mut found: Option<(String, LoaderUse)> = None;

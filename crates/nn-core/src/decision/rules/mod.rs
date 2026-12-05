@@ -163,8 +163,19 @@ impl LoaderUse {
 ///
 /// An auditing library `--audit` names runs in every mode.
 ///
+/// This reading knows no host: `ldd`'s trace mode is never taken in it (the
+/// coordinator's defence in depth after the review of #690, [`LddTrace`]:
+/// the staging rules that can meet dracut's trace read it with
+/// [`loader_code_with`]).
+///
 /// [`exe_flags::LOADER_AUDITS`]: common::wire::exe::exe_flags::LOADER_AUDITS
 pub fn loader_code(event: &Event) -> Vec<(&str, LoaderUse)> {
+    loader_code_with(event, &LddTrace::default())
+}
+
+/// [`loader_code`], `ldd`'s trace mode taken in the context `ldd` allows
+/// ([`LddTrace`]).
+pub fn loader_code_with<'e>(event: &'e Event, ldd: &LddTrace) -> Vec<(&'e str, LoaderUse)> {
     let Event::ProcessSpawn { argv, .. } = event else {
         return Vec::new();
     };
@@ -173,7 +184,7 @@ pub fn loader_code(event: &Event) -> Vec<(&str, LoaderUse)> {
     }
     // the one reader of the loader's options (`posture::script_args`)
     let code = crate::posture::script_args::loader_code(argv);
-    let program = program_use(event, &code);
+    let program = program_use(event, &code, ldd);
     code.runs
         .into_iter()
         .map(|p| (p, program))
@@ -183,14 +194,19 @@ pub fn loader_code(event: &Event) -> Vec<(&str, LoaderUse)> {
 
 /// The re-check of #578 (R1-1): what the loader of `event` does with its
 /// program and preloads ([`loader_code`]).
-fn program_use(event: &Event, code: &crate::posture::script_args::LoaderCode<'_>) -> LoaderUse {
+fn program_use(
+    event: &Event,
+    code: &crate::posture::script_args::LoaderCode<'_>,
+    ldd: &LddTrace,
+) -> LoaderUse {
     use common::wire::exe::exe_flags::LOADER_AUDITS;
     use program_identity::SystemLoader;
     let Event::ProcessSpawn { exe, .. } = event else {
         return LoaderUse::Runs;
     };
-    // `ldd`'s trace mode: the kernel's read of the environment at the exec
-    let traced = common::loader_env::clean_trace(exe.flags);
+    // `ldd`'s trace mode: the kernel's read of the environment at the exec,
+    // in the one context `ldd` runs it in for a staged file (dracut's)
+    let traced = common::loader_env::clean_trace(exe.flags) && ldd.in_dracut_s_context(event, code);
     let musl_ldd = program_identity::musl_ldd(event);
     if !code.lists && !traced && !musl_ldd {
         return LoaderUse::Runs;
@@ -217,6 +233,98 @@ fn program_use(event: &Event, code: &crate::posture::script_args::LoaderCode<'_>
              runs even then, and the file the agent read can have changed or been swapped \
              after the loader read it",
         ),
+    }
+}
+
+/// Lot 2.8j (the coordinator's defence in depth after the review of #690):
+/// the context in which a staging rule takes `ldd`'s trace mode, beside
+/// the kernel's read of the loader's environment
+/// ([`common::loader_env::clean_trace`]). `ldd` traces a staged file for
+/// dracut (`dracut-install -R`): as root, by its own command line, on a file
+/// in the staging tree `mktemp -d` made root's and 0700 — and the trace is
+/// taken only then:
+/// - the loader runs as root (uid 0);
+/// - its command line is `ldd`'s own, `"$RTLD" "$file"`: the loader and one
+///   file, uncut, no option of the loader's before it (`--preload`,
+///   `--audit`, `--library-path`, `--inhibit-cache`, `--inhibit-rpath`,
+///   `--argv0`, `--glibc-hwcaps-*`: code or libraries beside the traced
+///   file; `--list`/`--verify` are their own modes, judged as before) and
+///   no argument after it;
+/// - the file's name lies in a dracut staging tree
+///   ([`crate::fim::rules::dracut_staging_dir`]: `<tmp>/dracut.XXXXXX/
+///   initramfs/…`, no `.`/`..`) whose staging directory is root's and open
+///   to no one else on this host
+///   ([`AuthSessionTracker::is_root_private_host_dir`], NN-L-FIM-025's
+///   check of the same directory).
+///
+/// Anything else is judged as a run: a user's `ldd` of a staged file, root's
+/// outside dracut's tree, any trace of `/dev/shm` or of a memfd (no dracut
+/// tree there). The default knows no host: the trace is never taken.
+///
+/// [`AuthSessionTracker::is_root_private_host_dir`]:
+/// crate::posture::lineage::AuthSessionTracker::is_root_private_host_dir
+#[derive(Clone, Default)]
+pub struct LddTrace(Option<LddTraceTree>);
+
+/// [`LddTrace`]'s host check: the file's name lies in a dracut staging tree
+/// whose staging directory is root's and 0700.
+type LddTraceTree = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+impl LddTrace {
+    /// The check on `lineage`'s host.
+    pub fn of<H: DecisionHost>(lineage: crate::posture::lineage::AuthSessionTracker<H>) -> Self {
+        LddTrace(Some(Arc::new(move |file| {
+            crate::fim::rules::dracut_staging_dir(file)
+                .is_some_and(|dir| lineage.is_root_private_host_dir(dir))
+        })))
+    }
+
+    /// A host check given as is (tests).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn of_fn(f: impl Fn(&str) -> bool + Send + Sync + 'static) -> Self {
+        LddTrace(Some(Arc::new(f)))
+    }
+
+    /// `event`, an exec of the loader whose options and files are `code`, is
+    /// in the context `ldd` traces dracut's staged files in: root's, `ldd`'s
+    /// own command line, the file in a root-private dracut staging tree.
+    pub fn in_dracut_s_context(
+        &self,
+        event: &Event,
+        code: &crate::posture::script_args::LoaderCode<'_>,
+    ) -> bool {
+        let Event::ProcessSpawn {
+            uid,
+            argv,
+            argv_truncated,
+            ..
+        } = event
+        else {
+            return false;
+        };
+        let [_, file] = argv.as_slice() else {
+            return false;
+        };
+        let Some(tree) = &self.0 else {
+            return false;
+        };
+        *uid == 0
+            && !*argv_truncated
+            && !file.starts_with('-')
+            && code.runs.as_slice() == [file.as_str()]
+            && code.audits.is_empty()
+            && !code.lists
+            && tree(file)
+    }
+}
+
+impl std::fmt::Debug for LddTrace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "LddTrace(host)"
+        } else {
+            "LddTrace(none)"
+        })
     }
 }
 
@@ -302,9 +410,9 @@ pub fn placements(event: &Event, path: &str) -> Vec<Placement> {
 /// Lot 370 (05-3.3): a file the loader runs or lists for this exec under
 /// `prefix` (a staging directory), placed ([`placements`]), and what the
 /// loader does with it — one it runs first, then one it may run.
-pub fn loader_staged(event: &Event, prefix: &str) -> Option<(String, LoaderUse)> {
+pub fn loader_staged(event: &Event, prefix: &str, ldd: &LddTrace) -> Option<(String, LoaderUse)> {
     let mut found: Option<(String, LoaderUse)> = None;
-    for (text, use_) in loader_code(event) {
+    for (text, use_) in loader_code_with(event, ldd) {
         for place in placements(event, text) {
             if let Placement::File(p) = place {
                 if p.starts_with(prefix) && found.as_ref().is_none_or(|f| f.1.rank() < use_.rank())
@@ -852,6 +960,8 @@ fn spawn_rules<H: DecisionHost>(
     let r005_lineage = lineage.clone();
     // lot 369: lot 346's identity of the packaged go's own build output
     let go = lineage.clone().map(GoBuilds::of).unwrap_or_default();
+    // lot 2.8j: the context of ldd's trace of dracut's staged files
+    let ldd = lineage.clone().map(LddTrace::of).unwrap_or_default();
     let (r004, r009) = match lineage {
         Some(l) => (
             R004ExecFromProcSelfFd::new(l.clone()),
@@ -878,8 +988,16 @@ fn spawn_rules<H: DecisionHost>(
         Box::new(R013NamespaceEscapeTooling::new(al())),
         Box::new(R017ShellFromNonstandardPath::new(al())),
         Box::new(R002ExecFromDevShm::default()),
-        Box::new(R001ExecFromTmp::default().with_go_builds(go.clone())),
-        Box::new(R003ExecFromVarTmp::default().with_go_builds(go)),
+        Box::new(
+            R001ExecFromTmp::default()
+                .with_go_builds(go.clone())
+                .with_ldd_trace(ldd.clone()),
+        ),
+        Box::new(
+            R003ExecFromVarTmp::default()
+                .with_go_builds(go)
+                .with_ldd_trace(ldd),
+        ),
         // Records, the High ones first.
         Box::new(R005NetcatExec::default().with_lineage(r005_lineage)),
         Box::new(R007CryptoMiner::name_fragments(al())),
@@ -1302,10 +1420,26 @@ mod tests {
     const KERNEL_TRACE: u32 = common::wire::exe::exe_flags::LOADER_ENV_READ
         | common::wire::exe::exe_flags::LOADER_ENV_TRACE;
 
+    /// Lot 2.8j (the coordinator's defence in depth): a staged file in
+    /// dracut's staging tree, under `/tmp` and under `/var/tmp` — the one
+    /// place `ldd`'s trace is taken in ([`super::LddTrace`]; these tests'
+    /// host has every such tree root's and 0700).
+    const DRACUT_TMP: &str = "/tmp/dracut.Ab12Cd/initramfs/x";
+    const DRACUT_VAR_TMP: &str = "/var/tmp/dracut.Ab12Cd/initramfs/x";
+
+    /// `e` run by root (dracut's `ldd` is).
+    fn as_root(mut e: nn_model::Event) -> nn_model::Event {
+        if let nn_model::Event::ProcessSpawn { uid, .. } = &mut e {
+            *uid = 0;
+        }
+        e
+    }
+
     /// The verdicts R001..R004 give `e` (`traced`: the system's `ldd` runs
     /// the loader — lot 2.8j: its trace mode as the kernel read it,
     /// [`KERNEL_TRACE`], which the routes through the parent's identity
-    /// gave before): rule, action, severity.
+    /// gave before; taken by R001 and R003 in dracut's context, every
+    /// dracut staging tree root's and 0700 here): rule, action, severity.
     fn staging_verdicts(
         e: &nn_model::Event,
         traced: bool,
@@ -1320,10 +1454,11 @@ mod tests {
         }
         let r002 = R002ExecFromDevShm::default();
         let r004 = R004ExecFromProcSelfFd::<H>::default();
+        let ldd = LddTrace::of_fn(|f| crate::fim::rules::dracut_staging_dir(f).is_some());
         let rules: [&dyn Rule; 4] = [
-            &R001ExecFromTmp::default(),
+            &R001ExecFromTmp::default().with_ldd_trace(ldd.clone()),
             &r002,
-            &R003ExecFromVarTmp::default(),
+            &R003ExecFromVarTmp::default().with_ldd_trace(ldd),
             &r004,
         ];
         rules
@@ -1507,34 +1642,76 @@ mod tests {
             }
             e
         };
-        // ldd's trace mode, read from the environment
+        // ldd's trace mode, read from the environment, in dracut's context
+        // (lot 2.8j: root, ldd's command line, dracut's staging tree)
         only(
-            &traced(57_821, &[ld, "/tmp/x"]),
+            &as_root(traced(57_821, &[ld, DRACUT_TMP])),
             false,
             "R001_ExecFromTmp",
             Log,
             Severity::Medium,
         );
         only(
-            &traced(57_822, &[ld, "/dev/shm/x"]),
+            &as_root(traced(57_823, &[ld, DRACUT_VAR_TMP])),
+            false,
+            "R003_ExecFromVarTmp",
+            Log,
+            Severity::Medium,
+        );
+        // … list mode (`--list`, the loader's own option) where no dracut
+        // tree can be: /dev/shm, a descriptor
+        only(
+            &traced(57_822, &[ld, "--list", "/dev/shm/x"]),
             false,
             "R002_ExecFromDevShm",
             Log,
             Severity::Medium,
         );
         only(
-            &traced(57_823, &[ld, "/var/tmp/x"]),
-            false,
-            "R003_ExecFromVarTmp",
-            Log,
-            Severity::Medium,
-        );
-        only(
-            &traced(57_824, &[ld, "/proc/self/fd/3"]),
+            &traced(57_824, &[ld, "--list", "/proc/self/fd/3"]),
             false,
             "R004_ExecFromProcSelfFd",
             Log,
             Severity::Medium,
+        );
+        // lot 2.8j (the coordinator's defence in depth): the trace outside
+        // dracut's context is judged as a run — a user's, a staged file
+        // outside a dracut tree, /dev/shm, a descriptor (on 01258a4b: Log,
+        // Medium); a name the agent cannot place stays recorded
+        only(
+            &traced(57_836, &[ld, "/tmp/x"]),
+            false,
+            "R001_ExecFromTmp",
+            KillProcessTree,
+            Severity::Medium,
+        );
+        only(
+            &as_root(traced(57_837, &[ld, "/var/tmp/x"])),
+            false,
+            "R003_ExecFromVarTmp",
+            KillProcessTree,
+            Severity::Medium,
+        );
+        only(
+            &traced(57_838, &[ld, DRACUT_VAR_TMP]),
+            false,
+            "R003_ExecFromVarTmp",
+            KillProcessTree,
+            Severity::Medium,
+        );
+        only(
+            &as_root(traced(57_839, &[ld, "/dev/shm/x"])),
+            false,
+            "R002_ExecFromDevShm",
+            KillProcessTree,
+            Severity::High,
+        );
+        only(
+            &as_root(traced(57_840, &[ld, "/proc/self/fd/3"])),
+            false,
+            "R004_ExecFromProcSelfFd",
+            KillProcessTree,
+            Severity::Critical,
         );
         only(
             &traced(57_825, &[ld, "./x"]),
@@ -1544,7 +1721,7 @@ mod tests {
             Severity::Medium,
         );
         // the system's ldd running it: its trace mode, the kernel's read
-        let mut by_ldd = loader_exec(57_826, &[ld, "/tmp/x"]);
+        let mut by_ldd = as_root(loader_exec(57_826, &[ld, DRACUT_TMP]));
         if let nn_model::Event::ProcessSpawn { exe, .. } = &mut by_ldd {
             exe.flags |= LOADER_NO_AUDIT;
         }
@@ -1702,19 +1879,24 @@ mod tests {
             "R003_ExecFromVarTmp",
             "R004_ExecFromProcSelfFd",
         );
+        // lot 2.8j: `ldd`'s trace is taken in dracut's context only (root,
+        // ldd's command line, a dracut staging tree): the trace cases below
+        // are root's in one; where no dracut tree can be (/dev/shm, a
+        // descriptor), the loader's own `--list`
+        let with_root = |key: u32, argv: &[&str], flags: u32| as_root(with(key, argv, flags));
         // read naming one: judged as run, in each list mode
         for (key, argv, flags, listing) in [
             (
                 57_841,
-                &[ld, "/tmp/x"][..],
+                &[ld, DRACUT_TMP][..],
                 KERNEL_TRACE | LOADER_AUDITS,
                 false,
             ),
             (57_842, &[ld, "--list", "/tmp/x"], LOADER_AUDITS, false),
-            (57_843, &[ld, "/tmp/x"], LOADER_AUDITS, true),
+            (57_843, &[ld, DRACUT_TMP], LOADER_AUDITS, true),
         ] {
             only(
-                &with(key, argv, flags),
+                &with_root(key, argv, flags),
                 listing,
                 r1,
                 KillProcessTree,
@@ -1724,7 +1906,7 @@ mod tests {
         }
         let traced_audits = KERNEL_TRACE | LOADER_AUDITS;
         only(
-            &with(57_844, &[ld, "/dev/shm/x"], traced_audits),
+            &with(57_844, &[ld, "--list", "/dev/shm/x"], LOADER_AUDITS),
             false,
             r2,
             KillProcessTree,
@@ -1732,7 +1914,7 @@ mod tests {
             false,
         );
         only(
-            &with(57_845, &[ld, "/var/tmp/x"], traced_audits),
+            &with_root(57_845, &[ld, DRACUT_VAR_TMP], traced_audits),
             false,
             r3,
             KillProcessTree,
@@ -1740,7 +1922,7 @@ mod tests {
             false,
         );
         only(
-            &with(57_846, &[ld, "/proc/self/fd/3"], traced_audits),
+            &with(57_846, &[ld, "--list", "/proc/self/fd/3"], LOADER_AUDITS),
             false,
             r4,
             KillProcessTree,
@@ -1750,12 +1932,12 @@ mod tests {
         // not read (the process gone, the budget spent, the file changed):
         // recorded Medium, not killed, never "runs no code"
         for (key, argv, flags, listing) in [
-            (57_847, &[ld, "/tmp/x"][..], KERNEL_TRACE, false),
+            (57_847, &[ld, DRACUT_TMP][..], KERNEL_TRACE, false),
             (57_848, &[ld, "--list", "/tmp/x"], 0, false),
-            (57_849, &[ld, "/tmp/x"], 0, true),
+            (57_849, &[ld, DRACUT_TMP], 0, true),
         ] {
             only(
-                &with(key, argv, flags),
+                &with_root(key, argv, flags),
                 listing,
                 r1,
                 Log,
@@ -1764,7 +1946,7 @@ mod tests {
             );
         }
         only(
-            &with(57_850, &[ld, "/dev/shm/x"], KERNEL_TRACE),
+            &with(57_850, &[ld, "--list", "/dev/shm/x"], 0),
             false,
             r2,
             Log,
@@ -1772,7 +1954,7 @@ mod tests {
             false,
         );
         only(
-            &with(57_851, &[ld, "/var/tmp/x"], KERNEL_TRACE),
+            &with_root(57_851, &[ld, DRACUT_VAR_TMP], KERNEL_TRACE),
             false,
             r3,
             Log,
@@ -1780,7 +1962,7 @@ mod tests {
             false,
         );
         only(
-            &with(57_852, &[ld, "/proc/self/fd/3"], KERNEL_TRACE),
+            &with(57_852, &[ld, "--list", "/proc/self/fd/3"], 0),
             false,
             r4,
             Log,
@@ -1801,7 +1983,7 @@ mod tests {
         for (key, argv, flags, listing, rule) in [
             (
                 57_870,
-                &[ld, "/tmp/x"][..],
+                &[ld, DRACUT_TMP][..],
                 KERNEL_TRACE | LOADER_NO_AUDIT,
                 false,
                 r1,
@@ -1813,7 +1995,7 @@ mod tests {
                 false,
                 r1,
             ),
-            (57_872, &[ld, "/tmp/x"], LOADER_NO_AUDIT, true, r1),
+            (57_872, &[ld, DRACUT_TMP], LOADER_NO_AUDIT, true, r1),
             (
                 57_873,
                 &[ld, "./x"],
@@ -1823,21 +2005,21 @@ mod tests {
             ),
             (
                 57_874,
-                &[ld, "/dev/shm/x"],
-                KERNEL_TRACE | LOADER_NO_AUDIT,
+                &[ld, "--list", "/dev/shm/x"],
+                LOADER_NO_AUDIT,
                 false,
                 r2,
             ),
             (
                 57_875,
-                &[ld, "/proc/self/fd/3"],
-                KERNEL_TRACE | LOADER_NO_AUDIT,
+                &[ld, "--list", "/proc/self/fd/3"],
+                LOADER_NO_AUDIT,
                 false,
                 r4,
             ),
         ] {
             only(
-                &with(key, argv, flags),
+                &with_root(key, argv, flags),
                 listing,
                 rule,
                 Log,

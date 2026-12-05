@@ -1304,9 +1304,53 @@ fn ldd_s_trace_mode_is_the_kernel_s_read_at_the_exec_alone() {
     let rules = code("crates/nn-core/src/decision/rules/mod.rs");
     in_order(
         body(&rules, "program_use"),
-        &["let traced = common::loader_env::clean_trace(exe.flags);"],
+        &[
+            "let traced =",
+            "common::loader_env::clean_trace(exe.flags) && ldd.in_dracut_s_context(event, code);",
+        ],
     )
     .unwrap();
+    // the coordinator's defence in depth: the trace is taken in dracut's
+    // context only — root, `ldd`'s own command line, a root-private dracut
+    // staging tree — and the production rule set builds that check
+    in_order(
+        body(&rules, "in_dracut_s_context"),
+        &[
+            "let [_, file] = argv.as_slice() else",
+            "*uid == 0",
+            "!*argv_truncated",
+            "code.runs.as_slice() == [file.as_str()]",
+            "code.audits.is_empty()",
+            "!code.lists",
+            "tree(file)",
+        ],
+    )
+    .unwrap();
+    in_order(
+        &rules,
+        &[
+            "pub fn of<H: DecisionHost>(lineage: crate::posture::lineage::AuthSessionTracker<H>) -> Self {\n        LddTrace(",
+            "crate::fim::rules::dracut_staging_dir(file)",
+            ".is_some_and(|dir| lineage.is_root_private_host_dir(dir))",
+            "let ldd = lineage.clone().map(LddTrace::of).unwrap_or_default();",
+        ],
+    )
+    .unwrap();
+    for (rule, call) in [
+        (
+            "r001_exec_from_tmp.rs",
+            "loader_staged(event, \"/tmp/\", &self.ldd)",
+        ),
+        (
+            "r003_exec_from_var_tmp.rs",
+            "loader_staged(event, \"/var/tmp/\", &self.ldd)",
+        ),
+    ] {
+        assert!(
+            code(&format!("crates/nn-core/src/decision/rules/{rule}")).contains(call),
+            "{rule}: the staged file judged without the trace's context"
+        );
+    }
     assert!(
         !rules.contains("parent_identity") && !rules.contains("anchor_identity"),
         "a staging rule's trace mode told by a lineage"

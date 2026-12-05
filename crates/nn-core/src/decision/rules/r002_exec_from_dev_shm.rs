@@ -35,7 +35,13 @@ impl Rule for R002ExecFromDevShm {
         };
         // Lot 370 (05-3.3): a program the dynamic loader runs from it (the
         // review of #578: one it only lists, Low)
-        if let Some((p, use_)) = crate::decision::rules::loader_staged(event, "/dev/shm/") {
+        // lot 2.8j: no dracut staging tree in /dev/shm — `ldd`'s trace of a
+        // file there is never taken (`LddTrace`'s default)
+        if let Some((p, use_)) = crate::decision::rules::loader_staged(
+            event,
+            "/dev/shm/",
+            &crate::decision::rules::LddTrace::default(),
+        ) {
             if let Some(v) =
                 crate::decision::rules::loader_listed_record(self, event, "/dev/shm/", &p, use_)
             {
