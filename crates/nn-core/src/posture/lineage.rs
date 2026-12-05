@@ -12530,6 +12530,16 @@ mod tests {
         write_exe(tmp.path(), 700, "/usr/bin/sleep");
         write_status(tmp.path(), 700, 1);
         assert_eq!(script(700, AsOf::live(b + 2 * S)), None, "a reused pid");
+        // the same, below an anchor whose start is not known (0: no start
+        // to order the two by)
+        exec(689, "/usr/bin/bash", ldd, 0, 1);
+        exec(703, "/usr/lib64/ld-linux-x86-64.so.2", loader, b + S, 689);
+        write_started(tmp.path(), "703", 689, ticks(b + S));
+        assert_eq!(script(703, AsOf::live(b + 2 * S)).as_deref(), Some("/usr/bin/ldd"));
+        write_started(tmp.path(), "703", 1, ticks(b + 100 * S));
+        write_exe(tmp.path(), 703, "/usr/bin/sleep");
+        write_status(tmp.path(), 703, 1);
+        assert_eq!(script(703, AsOf::live(b + 2 * S)), None, "a reused pid, no start");
         // PID 1 as the anchor, whatever its record says
         exec(1, "/usr/bin/bash", ldd, b, 0);
         exec(701, "/usr/lib64/ld-linux-x86-64.so.2", loader, b + S, 1);
