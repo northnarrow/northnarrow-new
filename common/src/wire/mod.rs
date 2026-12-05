@@ -2269,7 +2269,7 @@ pub const FS_OP_SYSRQ: u8 = 53;
 pub const FS_OP_SYSRQ_WINDOW: u8 = 54;
 
 /// Lot 280b: the last denial code (the tests' loops).
-pub const FS_OP_LAST: u8 = FS_OP_SHARED_MAP_UNFOLLOWED;
+pub const FS_OP_LAST: u8 = FS_OP_FREEZE_MOVE;
 
 // Lot 2.1 (S2 scaffold): the denial codes stage S2's lots will emit,
 // reserved here in their lots' order, so that two lots never take the same
@@ -2385,6 +2385,20 @@ pub const FS_OP_FREEZE_HOLD: u8 = 70;
 /// (`target_dev`/`target_ino` = the file's inode). Minor
 /// ([`is_minor_denial`]).
 pub const FS_OP_SHARED_MAP_UNFOLLOWED: u8 = 71;
+/// Lot 2.8g's second re-check (P1-B): a lifted member's rename of a regular
+/// file, from a place the freeze does not hold for every object, onto a
+/// place frozen for it (`ldconfig`'s new cache over `/etc/ld.so.cache`,
+/// dpkg's `.dpkg-new` over a package's code), refused while the window is
+/// open — the file is mapped shared and writable (a store through such a
+/// mapping, made before the rename, would reach the frozen code past every
+/// hook; the count unread fails closed), or the kernel could not mark it
+/// frozen by its inode for the rest of the window (`FROZEN_ALIASES` full).
+/// Every other such rename marks the file by its inode: a write through
+/// any other name of it is judged as through its frozen one. An impairment
+/// (the actor signed is the member, not the mapping's holder), never a
+/// COMBAT lock on its own (`target_dev`/`target_ino` = the moved file's
+/// inode). Minor ([`is_minor_denial`]).
+pub const FS_OP_FREEZE_MOVE: u8 = 72;
 
 /// The second re-check of #685 (R1, lot 2.8e): the pinned per-CPU count of
 /// the shared writable mappings made outside a window whose second check
@@ -2432,7 +2446,7 @@ pub const PROTECTED_BDEVS_MAX: u32 = 64;
 
 /// The S2 codes, with the name their records carry and the lot that emits
 /// them; those of a lot that has landed are at or below [`FS_OP_LAST`].
-pub const S2_RESERVED_FS_OPS: [(u8, &str, &str); 17] = [
+pub const S2_RESERVED_FS_OPS: [(u8, &str, &str); 18] = [
     (FS_OP_ROLE_UNMARKED, "role_unmarked", "2.2"),
     (FS_OP_BPF_CGROUP_ATTACH, "bpf_cgroup_attach", "2.2"),
     (FS_OP_KERNEL_READ, "kernel_read", "2.2"),
@@ -2454,6 +2468,7 @@ pub const S2_RESERVED_FS_OPS: [(u8, &str, &str); 17] = [
     (FS_OP_FREEZE_HANDLE, "freeze_handle", "2.8e"),
     (FS_OP_FREEZE_HOLD, "freeze_hold", "2.8e"),
     (FS_OP_SHARED_MAP_UNFOLLOWED, "shared_map_unfollowed", "2.8e"),
+    (FS_OP_FREEZE_MOVE, "freeze_move", "2.8g"),
 ];
 
 /// Lot 318 (the review of #545, F1 and F7; its re-check, R1 and R2): the
@@ -2546,6 +2561,10 @@ pub const fn is_minor_denial(operation: u8) -> bool {
             // and a shared mapping it could not follow — impairments
             | FS_OP_FREEZE_HOLD
             | FS_OP_SHARED_MAP_UNFOLLOWED
+            // lot 2.8g's second re-check (P1-B): a member's move into the
+            // frozen code refused (a mapping of it, or no room for its mark)
+            // — an impairment, the member signed
+            | FS_OP_FREEZE_MOVE
     )
 }
 
@@ -4058,9 +4077,12 @@ mod tests {
                 usize::from(FS_OP_SYSRQ_WINDOW) + 1 + i,
                 "{name}"
             );
-            assert!(*lot == "2.2" || *lot == "2.3" || *lot == "2.8e", "{name}");
-            // lot 2.2's, lot 2.3a's and lot 2.8e's codes are emitted (named,
-            // classed)
+            assert!(
+                *lot == "2.2" || *lot == "2.3" || *lot == "2.8e" || *lot == "2.8g",
+                "{name}"
+            );
+            // lot 2.2's, lot 2.3a's, lot 2.8e's and lot 2.8g's codes are
+            // emitted (named, classed)
             assert!(*code <= FS_OP_LAST, "{name}");
             assert_eq!(
                 S2_RESERVED_FS_OPS
@@ -4071,9 +4093,9 @@ mod tests {
                 "{name}"
             );
         }
-        // the last code emitted is lot 2.8e's last (the re-check of #685:
-        // a shared mapping the freeze could not follow)
-        assert_eq!(FS_OP_LAST, FS_OP_SHARED_MAP_UNFOLLOWED);
+        // the last code emitted is lot 2.8g's (its second re-check, P1-B: a
+        // member's move into the frozen code refused)
+        assert_eq!(FS_OP_LAST, FS_OP_FREEZE_MOVE);
         // the review of #685: the freeze's mount refusal is decisive (never
         // minor), its refusal through a handle an impairment (minor: its
         // flood never takes a decisive record's room); neither a sole trace
@@ -4083,11 +4105,15 @@ mod tests {
         // followed — impairments
         assert!(is_minor_denial(FS_OP_FREEZE_HOLD));
         assert!(is_minor_denial(FS_OP_SHARED_MAP_UNFOLLOWED));
+        // lot 2.8g's second re-check (P1-B): the member's move refused — an
+        // impairment
+        assert!(is_minor_denial(FS_OP_FREEZE_MOVE));
         for c in [
             FS_OP_FREEZE_MOUNT,
             FS_OP_FREEZE_HANDLE,
             FS_OP_FREEZE_HOLD,
             FS_OP_SHARED_MAP_UNFOLLOWED,
+            FS_OP_FREEZE_MOVE,
         ] {
             assert!(!is_sole_trace(c), "{c}");
         }
@@ -4729,6 +4755,7 @@ mod tests {
             FS_OP_FREEZE_HANDLE,
             FS_OP_FREEZE_HOLD,
             FS_OP_SHARED_MAP_UNFOLLOWED,
+            FS_OP_FREEZE_MOVE,
         ];
         assert_eq!(ops.len(), FS_OP_LAST as usize);
         // lot 349 (the review of #558, F1): a held program's fields go and

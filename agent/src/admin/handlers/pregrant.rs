@@ -164,6 +164,12 @@ pub(in crate::admin) const LINKS_CHECKED: &[&str] = &[
     "etc/profile",
     "etc/bashrc",
     "etc/sudo.conf",
+    // its second re-check (P1-A): the name service's configuration (EL's a
+    // link to authselect's own where a profile is selected: held, as a
+    // frozen name) and authselect's input
+    "etc/nsswitch.conf",
+    "etc/authselect/nsswitch.conf",
+    "etc/authselect/user-nsswitch.conf",
 ];
 
 /// The most files the check reads (a directory flooded with entries is
@@ -2190,6 +2196,12 @@ mod tests {
             ("/etc/authselect/system-auth", file(false)),
             ("/etc/authselect/postlogin", file(false)),
             ("/etc/authselect/password-auth", file(false)),
+            // its second re-check (P1-A): EL's name service through
+            // authselect's link, held; one led out of the held places
+            ("/etc/nsswitch.conf", link("/etc/authselect/nsswitch.conf")),
+            ("/etc/authselect/nsswitch.conf", file(false)),
+            ("/etc/authselect/user-nsswitch.conf", link("/srv/nss.conf")),
+            ("/srv/nss.conf", file(false)),
             ("/etc/tmpfiles.d", dir()),
             ("/etc/tmpfiles.d/masked.conf", link("/dev/null")),
             ("/etc/tmpfiles.d/x.conf", link("/var/tmp/x.conf")),
@@ -2211,6 +2223,7 @@ mod tests {
             // plan follows it), in a directory held against a rename
             ("/etc/pam.d/common-session", "/etc/authselect/password-auth"),
             ("/etc/tmpfiles.d/masked.conf", MASK),
+            ("/etc/nsswitch.conf", "/etc/authselect/nsswitch.conf"),
         ] {
             assert_eq!(judge(l), Ok(PathBuf::from(at)), "{l}");
         }
@@ -2218,6 +2231,7 @@ mod tests {
             ("/etc/pam.d/su", "/srv"),
             ("/etc/tmpfiles.d/x.conf", "/var/tmp"),
             ("/etc/environment", "/var/tmp"),
+            ("/etc/authselect/user-nsswitch.conf", "/srv"),
         ] {
             let e = judge(l).unwrap_err();
             assert!(e.contains(why), "{l}: {e}");
@@ -2230,6 +2244,9 @@ mod tests {
             "etc/authselect/system-auth",
             "etc/environment",
             "etc/sudo.conf",
+            "etc/nsswitch.conf",
+            "etc/authselect/nsswitch.conf",
+            "etc/authselect/user-nsswitch.conf",
         ] {
             assert!(LINKS_CHECKED.contains(&d), "{d}");
         }

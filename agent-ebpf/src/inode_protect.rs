@@ -1186,6 +1186,16 @@ unsafe fn try_inode_rename(ctx: &LsmContext) -> i32 {
         if frozen(old_s, FS_OP_RENAME, 0, false) || frozen(new_s, FS_OP_RENAME, old_s, false) {
             return -EPERM;
         }
+        // Lot 2.8g's second re-check (P1-B): a lifted member's rename of a
+        // file onto the frozen code from a place that does not hold it (a
+        // temporary renamed into place: ldconfig's cache, dpkg's
+        // `.dpkg-new`) — the file marked frozen by its inode for the window,
+        // so that a second name an outsider made of it before is judged as
+        // the frozen one; refused, signed, while it is mapped shared and
+        // writable
+        if crate::window_tree::member_moves_in(old_s, new_s) {
+            return -EPERM;
+        }
         0
     }
 }

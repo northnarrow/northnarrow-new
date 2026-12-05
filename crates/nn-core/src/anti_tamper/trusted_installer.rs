@@ -599,6 +599,24 @@ pub const FROZEN: &[(&str, Freeze)] = &[
     ("/etc/bashrc", Freeze::Subtree),
     // sudo's plugins (`Plugin` lines name a shared object by its path)
     ("/etc/sudo.conf", Freeze::Subtree),
+    // Its second re-check (P1-A): the name service's configuration — every
+    // member's account, group and host lookup (dpkg, tar, su, runuser,
+    // id, systemd-tmpfiles, dracut-install …) maps the module of each
+    // service it names (`libnss_<service>.so.2`; a name with a `/` by a
+    // path from the working directory), and glibc reads it again when it
+    // changes, in members already running. EL's `/etc/nsswitch.conf` is a
+    // link to authselect's own where a profile is selected, which authselect
+    // writes from `user-nsswitch.conf` (its input, read by a member's
+    // `authselect apply-changes`)
+    ("/etc/nsswitch.conf", Freeze::Subtree),
+    ("/etc/authselect/nsswitch.conf", Freeze::Subtree),
+    ("/etc/authselect/user-nsswitch.conf", Freeze::Subtree),
+    // (P1-B) ldconfig's temporary cache, which it reuses (truncates, writes)
+    // and renames over `/etc/ld.so.cache`: a second name an outsider made of
+    // it would be a name of the next cache. Frozen by its name: absent, it
+    // cannot be made or linked inside the window; present with another name
+    // at the grant, the census marks it by its inode
+    ("/etc/ld.so.cache~", Freeze::Subtree),
 ];
 
 /// The frozen objects whose name is frozen in their parent directory
@@ -1185,7 +1203,10 @@ mod window_flow_tests {
     /// rename. The other services' stacks and the other modules' settings,
     /// written outside any package operation (sshd's and sudo's stacks,
     /// `limits.conf`, sudoers), and the locale file `localed` writes, are
-    /// not frozen (declared).
+    /// not frozen (declared). Its second re-check (P1-A, P1-B): the name
+    /// service's configuration (every member's lookup maps the modules it
+    /// names), EL's authselect copy it links to and authselect's input, and
+    /// ldconfig's temporary cache (renamed over `/etc/ld.so.cache`) too.
     #[test]
     fn the_configuration_members_programs_apply_is_frozen() {
         let subtrees = [
@@ -1215,6 +1236,11 @@ mod window_flow_tests {
             "/etc/profile.d",
             "/etc/bashrc",
             "/etc/sudo.conf",
+            // its second re-check (P1-A, P1-B)
+            "/etc/nsswitch.conf",
+            "/etc/authselect/nsswitch.conf",
+            "/etc/authselect/user-nsswitch.conf",
+            "/etc/ld.so.cache~",
         ];
         for p in subtrees {
             assert!(FROZEN.contains(&(p, Freeze::Subtree)), "{p}");
@@ -1243,7 +1269,6 @@ mod window_flow_tests {
             "/etc/pam.d/common-session-noninteractive",
             "/etc/pam.d/password-auth",
             "/etc/authselect/password-auth",
-            "/etc/authselect/nsswitch.conf",
             "/etc/security/limits.conf",
             "/etc/security/limits.d",
             "/etc/sudoers",

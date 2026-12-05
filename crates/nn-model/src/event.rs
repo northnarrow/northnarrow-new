@@ -1554,6 +1554,11 @@ pub enum FsProtectOperation {
     /// second judgement could not be recorded (its map full), refused — an
     /// impairment. The target the file's inode.
     SharedMapUnfollowed,
+    /// Lot 2.8g's second re-check (P1-B): a lifted member's rename of a file
+    /// onto the frozen code, refused while the window is open — the file
+    /// mapped shared and writable, or no room left to mark it frozen by its
+    /// inode — an impairment. The target the moved file's inode.
+    FreezeMove,
     /// Wire byte the agent does not recognise (forward-compatible
     /// safety net).
     Unknown(u8),
@@ -1633,6 +1638,7 @@ impl FsProtectOperation {
             crate::wire::FS_OP_FREEZE_HANDLE => Self::FreezeHandle,
             crate::wire::FS_OP_FREEZE_HOLD => Self::FreezeHold,
             crate::wire::FS_OP_SHARED_MAP_UNFOLLOWED => Self::SharedMapUnfollowed,
+            crate::wire::FS_OP_FREEZE_MOVE => Self::FreezeMove,
             other => Self::Unknown(other),
         }
     }
@@ -1710,6 +1716,7 @@ impl FsProtectOperation {
             Self::FreezeHandle => "freeze_handle",
             Self::FreezeHold => "freeze_hold",
             Self::SharedMapUnfollowed => "shared_map_unfollowed",
+            Self::FreezeMove => "freeze_move",
             Self::Unknown(_) => "unknown",
         }
     }
@@ -2745,6 +2752,13 @@ mod tests {
                 FsProtectOperation::SharedMapUnfollowed,
                 "shared_map_unfollowed",
             ),
+            // lot 2.8g's second re-check (P1-B): a member's move into the
+            // frozen code refused
+            (
+                crate::wire::FS_OP_FREEZE_MOVE,
+                FsProtectOperation::FreezeMove,
+                "freeze_move",
+            ),
         ];
         for (byte, op, name) in cases {
             assert_eq!(FsProtectOperation::from_wire(byte), op);
@@ -2776,8 +2790,9 @@ mod tests {
         // more, the block devices' records let through and their commands);
         // the review of #685 two more (the freeze's mount and handle
         // refusals); its re-check two more (a second view of `/`, a mapping
-        // the freeze could not follow)
-        assert_eq!(landed, 17);
+        // the freeze could not follow); lot 2.8g's second re-check of #688
+        // one more (a member's move into the frozen code refused)
+        assert_eq!(landed, 18);
     }
 
     /// Lot 2.3a: the window record's kinds and classes are the wire's, byte

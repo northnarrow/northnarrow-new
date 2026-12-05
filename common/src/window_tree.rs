@@ -1126,6 +1126,62 @@ pub const fn alias_frozen(value: Option<&[u64; 2]>, generation: u64, igen: Optio
     }
 }
 
+// ── lot 2.8g's second re-check (P1-B): a member's move into the code ──
+
+/// A freeze question's flag, above the `FS_OP_*` byte of its `operation`
+/// word: the question a lifted member of the open window asks — whether
+/// the change would be frozen for a process outside the tree — answered
+/// with nothing signed.
+pub const FREEZE_ASK: u64 = 1 << 8;
+/// With [`FREEZE_ASK`]: the place only — frozen for any object there (a
+/// subtree's mark met on the walk, a frozen name), whatever the object's
+/// class: no prefix's code mark counts.
+pub const FREEZE_PLACE: u64 = 1 << 9;
+
+/// [`moved_verdict`]'s answers: nothing to do; mark the moved file by its
+/// inode (`FROZEN_ALIASES`, the window's generation and the file's
+/// `i_generation`); refuse the rename, signed `FS_OP_FREEZE_MOVE`.
+pub const MOVED_LET: u8 = 0;
+pub const MOVED_MARK: u8 = 1;
+pub const MOVED_REFUSE: u8 = 2;
+
+/// Lot 2.8g's second re-check (P1-B): a lifted member's rename of the
+/// object whose `i_mode` is `mode` (0: unread, judged as a regular file)
+/// to a place frozen for it (`into_frozen`: as the freeze judges an
+/// outsider's change there — a frozen name, a subtree, a prefix's code for
+/// a code-class file) from a place that holds every object (`from_frozen`:
+/// a subtree's mark or a frozen name — an earlier name of a file there was
+/// marked by the census, and no outsider can make one inside the window).
+/// A regular file moved from anywhere else may have a second name an
+/// outsider made before the move (ldconfig reuses its temporary cache; a
+/// link made between a temporary's creation and its mode), or a writable
+/// shared mapping of it: once frozen by its new name, a write through the
+/// second name would be judged by that name's place, and a store through
+/// the mapping by nothing. So the file is marked frozen by its inode for
+/// the rest of the window ([`MOVED_MARK`]) — and the move refused when its
+/// count of writable shared mappings (`mapped`, `i_mmap_writable`; `None`
+/// unread) is above 0 or cannot be read ([`MOVED_REFUSE`]). A directory, a
+/// link or a device moves no content another name could change.
+#[inline(always)]
+pub const fn moved_verdict(mode: u16, into_frozen: bool, from_frozen: bool, mapped: Option<u32>) -> u8 {
+    let regular = mode == 0 || mode & S_IFMT == S_IFREG;
+    if !regular || !into_frozen || from_frozen {
+        return MOVED_LET;
+    }
+    match mapped {
+        Some(n) if (n as i32) <= 0 => MOVED_MARK,
+        _ => MOVED_REFUSE,
+    }
+}
+
+/// Whether the move [`moved_verdict`] answered `verdict` for is refused,
+/// its mark written (`marked`) or not: a mark the kernel could not write
+/// (the map full) refuses — never a file put into the code unmarked.
+#[inline(always)]
+pub const fn moved_refuses(verdict: u8, marked: bool) -> bool {
+    verdict == MOVED_REFUSE || (verdict == MOVED_MARK && !marked)
+}
+
 /// The review of #685 (F1, F9): whether an outsider's unmount (`lazy`:
 /// `MNT_DETACH`) or move (`moving`) of a mount whose root's mark is
 /// `value` changes what holds the frozen code, for the window
@@ -3701,5 +3757,47 @@ mod tests {
             !generation_ioctl(0x4004_9409),
             "FICLONE: a content ioctl, judged elsewhere"
         );
+    }
+
+    /// Lot 2.8g's second re-check (P1-B): a lifted member's rename of a
+    /// regular file (or one whose mode is unread) from a place that does not
+    /// hold every object onto a place frozen for it marks the file by its
+    /// inode — refused when it is mapped shared and writable, when that count
+    /// cannot be read, or when the mark cannot be written; a move from a held
+    /// place, a move to a place not frozen for it, and a directory, a link or
+    /// a device are let through unmarked.
+    #[test]
+    fn a_member_s_move_into_the_frozen_code_marks_the_file_or_is_refused() {
+        const DIR: u16 = 0o040_755;
+        const LNK: u16 = 0o120_777;
+        const CHR: u16 = 0o020_644;
+        let reg: u16 = 0o100_644;
+        assert_eq!(moved_verdict(reg, true, false, Some(0)), MOVED_MARK);
+        assert_eq!(moved_verdict(0, true, false, Some(0)), MOVED_MARK, "unread mode");
+        // a sealed memfd's count is below 0: no writable mapping
+        assert_eq!(moved_verdict(reg, true, false, Some(u32::MAX)), MOVED_MARK);
+        assert_eq!(moved_verdict(reg, true, false, Some(1)), MOVED_REFUSE);
+        assert_eq!(moved_verdict(reg, true, false, None), MOVED_REFUSE, "unread count");
+        for (mode, into, from) in [
+            (reg, false, false),
+            (reg, true, true),
+            (reg, false, true),
+            (DIR, true, false),
+            (LNK, true, false),
+            (CHR, true, false),
+        ] {
+            assert_eq!(moved_verdict(mode, into, from, Some(1)), MOVED_LET, "{mode:o} {into} {from}");
+            assert_eq!(moved_verdict(mode, into, from, None), MOVED_LET, "{mode:o} {into} {from}");
+        }
+        assert!(!moved_refuses(MOVED_LET, false));
+        assert!(!moved_refuses(MOVED_MARK, true));
+        assert!(moved_refuses(MOVED_MARK, false), "no room for the mark");
+        assert!(moved_refuses(MOVED_REFUSE, false));
+        assert!(moved_refuses(MOVED_REFUSE, true));
+        // the question's flags sit above the operation's byte, apart
+        assert_eq!(FREEZE_ASK & 0xff, 0);
+        assert_eq!(FREEZE_PLACE & 0xff, 0);
+        assert_eq!(FREEZE_ASK & FREEZE_PLACE, 0);
+        assert!(FREEZE_ASK | FREEZE_PLACE < 1 << 16);
     }
 }

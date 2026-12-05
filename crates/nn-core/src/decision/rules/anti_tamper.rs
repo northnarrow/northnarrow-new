@@ -707,6 +707,16 @@ impl Rule for NnLAt001AntiTamperDenial {
                  unfollowed, one made before a trusted-installer window could store into the \
                  frozen system code"
             ),
+            // Lot 2.8g's second re-check (P1-B): a member's move of a file
+            // into the frozen code, refused as an impairment.
+            FsProtectOperation::FreezeMove => format!(
+                "to rename a file (inode {target_dev}:{target_ino}), as a member of an open \
+                 trusted-installer window's tree, onto the frozen system code while the file is \
+                 mapped shared and writable (a store through that mapping would change the code \
+                 past every check), or with no room left to mark it frozen by its inode — refused \
+                 as an impairment: the member is signed, not the mapping's holder; find the \
+                 process that maps the file and run the package operation again"
+            ),
             // Lot 2.3: the ancestors of the agent's paths, the block devices
             // under its files.
             FsProtectOperation::AncestorRename => format!(
@@ -1940,6 +1950,8 @@ mod tests {
             // its re-check
             FsProtectOperation::FreezeHold,
             FsProtectOperation::SharedMapUnfollowed,
+            // its second re-check (P1-B)
+            FsProtectOperation::FreezeMove,
         ] {
             let v = NnLAt001AntiTamperDenial
                 .evaluate(&denial(op))
@@ -2484,6 +2496,11 @@ mod tests {
             (
                 FsProtectOperation::SharedMapUnfollowed,
                 "could not follow the mapping",
+            ),
+            // lot 2.8g's second re-check (P1-B)
+            (
+                FsProtectOperation::FreezeMove,
+                "onto the frozen system code while the file is mapped shared and writable",
             ),
         ] {
             let v = r(&denial(op));

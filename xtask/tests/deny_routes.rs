@@ -82,6 +82,9 @@ const GATE_SWITCHES: &[(&str, &str)] = &[
 /// Lot 2.3b (D5): why the freeze of the system code refuses.
 const FROZEN_SYSTEM_CODE: &str = "the system's code frozen against outsiders while a trusted-installer window per process tree is open (D5): a write-open, write, truncate, rename, removal, link, attribute change, new entry or mount (in PID 1's namespace) by a process outside the tree on the default PATH's programs, the loader's and the interpreters' libraries, the code below the system prefixes at any depth, the loader's configuration, the package managers' hook and maintainer-script directories, systemd's manager configuration or binfmt_misc — nothing outside the tree replaces what the tree executes, loads or is configured by (lot 2.3b, the fix round of #654)";
 
+/// Lot 2.8g's second re-check (P1-B).
+const FROZEN_MOVED_IN: &str = "a lifted member's rename of a regular file onto the frozen system code from a place that does not hold every object (a temporary renamed into place: ldconfig's cache, dpkg's .dpkg-new) while a trusted-installer window per process tree is open — the file marked frozen by its inode for the window (a second name an outsider made of it before judged as the frozen one), the rename refused while the file is mapped shared and writable (a store through the mapping would change the code past every hook) or when its mark cannot be written (lot 2.8g's second re-check of #688, window_tree::member_moves_in)";
+
 const SITES: &[(&str, &str, usize, Route)] = &[
     (
         "bpf_defense.rs",
@@ -636,6 +639,12 @@ const SITES: &[(&str, &str, usize, Route)] = &[
         "try_inode_rename",
         1,
         Enforced(FROZEN_SYSTEM_CODE),
+    ),
+    (
+        "inode_protect.rs",
+        "try_inode_rename",
+        1,
+        Enforced(FROZEN_MOVED_IN),
     ),
     (
         "inode_protect.rs",

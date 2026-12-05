@@ -1481,10 +1481,15 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
     in_order(
         body(&w, "nn_tree_frozen"),
         &[
-            "outsider_in_window()",
+            // lot 2.8g's second re-check (P1-B): a lifted member's question
+            // answered as an outsider's change would be, unsigned
+            "let ask = operation & FREEZE_ASK != 0;",
+            "let generation = if ask { member_in_window() } else { outsider_in_window() };",
             // the fix round of #654 (P2-3): binfmt_misc by its super block
             "magic0 == BINFMTFS_MAGIC",
-            "name_frozen(d0, parent, generation, op)",
+            "if !ask {",
+            "refuse_binfmt(inode0, op);",
+            "name_frozen(d0, parent, generation, op, !ask)",
             // lot 2.8g's fix round: a rename over code replaces code,
             // whatever is moved there
             // lot 2.8g's re-check fix: the object's own name read once,
@@ -1493,7 +1498,81 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
             "let named = named0 || (!subj.is_null() && opaque(nn_tree_name_is_code(subj as u64)) != 0);",
             "let replaced = !subj.is_null() && inode0.is_some() && code_object(mode0, uid0, named0);",
             "let code = force != 0 || code_object(smode, suid, named) || replaced;",
+            "let code = code && operation & FREEZE_PLACE == 0;",
             "walk_request(generation, code)",
+        ],
+    )
+    .unwrap();
+    // lot 2.8g's second re-check (P1-B): the member's questions — a lifted
+    // member of an open window only; nothing signed on its way (the name,
+    // each step, an inconclusive walk), and the places only (no inode rule)
+    in_order(
+        body(&w, "member_in_window"),
+        &[
+            "tree_open(g,",
+            "member_now() != MEMBER_LIFT",
+            "Some(g.generation)",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&w, "name_frozen"),
+        &["nn_tree_name_frozen_at(", "if !sign {", "return 1;", "emit_attempt("],
+    )
+    .unwrap();
+    let step = body(&w, "nn_tree_freeze_step");
+    assert_eq!(step.matches("emit_attempt(").count(), 2, "{step}");
+    assert_eq!(step.matches("if op & FREEZE_ASK == 0 {").count(), 2, "{step}");
+    in_order(
+        body(&w, "walk_body"),
+        &[
+            "let ask = operation & FREEZE_ASK != 0;",
+            "if freeze_refuses(false, inconclusive, code) {",
+            "if ask {",
+            "return 1;",
+            "emit_attempt(op, key0);",
+            "if ask {",
+            "return 0;",
+            "nn_tree_inode_rule(",
+        ],
+    )
+    .unwrap();
+    // the rename's member: the destination asked for the moved object, then
+    // the source's place for any object, then the move judged — after the
+    // outsider's own refusal, in the rename hook
+    in_order(
+        body(&w, "member_moves_in"),
+        &[
+            "let ask = u64::from(FS_OP_RENAME) | FREEZE_ASK;",
+            "if !frozen_now(new, ask, old, 0) {",
+            "return false;",
+            "if frozen_now(old, ask | FREEZE_PLACE, 0, 0) {",
+            "return false;",
+            "opaque(nn_tree_moved_in(old)) != 0",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&w, "nn_tree_moved_in"),
+        &[
+            "tree_open(g,",
+            "let verdict = moved_verdict(mode, true, false, mapping_count(inode));",
+            "if verdict == MOVED_LET {",
+            "if verdict == MOVED_MARK && key.ino != 0 {",
+            "let value = [generation, mark_word(0, igen)];",
+            "marked = FROZEN_ALIASES.insert(&key, &value, 0).is_ok();",
+            "if !moved_refuses(verdict, marked) {",
+            "emit_attempt(FS_OP_FREEZE_MOVE, key);",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&ip, "try_inode_rename"),
+        &[
+            "frozen(new_s, FS_OP_RENAME, old_s, false)",
+            "return -EPERM;",
+            "crate::window_tree::member_moves_in(old_s, new_s)",
+            "return -EPERM;",
         ],
     )
     .unwrap();
