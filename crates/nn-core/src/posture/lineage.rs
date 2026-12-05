@@ -2957,10 +2957,8 @@ impl<H: PostureHost> AuthSessionTracker<H> {
     pub fn anchor_identity(&self, pid: u32, as_of: AsOf) -> Option<ExecIdentity> {
         let me = self.hop(pid, as_of)?;
         let anchor = self.fork_anchor(pid, as_of);
-        // PID 1 (init, a reparented orphan's) is no anchor; `me` from
-        // `/proc` (a live walk past a stale record) is not the cached exec
-        // the anchor was read from
-        if anchor <= 1 || !me.cached {
+        // PID 1 (init, a reparented orphan's) is no anchor
+        if anchor <= 1 {
             return None;
         }
         // the anchor's image at the fork (a later exec of its is not what
@@ -2969,7 +2967,10 @@ impl<H: PostureHost> AuthSessionTracker<H> {
         // `/proc` image
         let up = self.hop(anchor, AsOf::judged(me.start_ns))?;
         // a fork read from `/proc` is placed within two clock ticks: one
-        // started after `pid`'s is not its anchor
+        // started after `pid`'s is not its anchor. `me` read from `/proc`
+        // (a live walk past a record the pid no longer names) has no start
+        // (0), and every cached start is later: the anchor of a stale
+        // record is not lent to the process the pid names now
         (up.start_ns <= me.start_ns).then(|| self.hop_identity(&up))
     }
 
