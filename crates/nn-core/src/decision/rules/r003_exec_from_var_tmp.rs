@@ -140,33 +140,46 @@ mod tests {
         let proc = tempfile::TempDir::new().unwrap();
         let t = crate::posture::lineage::AuthSessionTracker::new(proc.path());
         for &(pid, exe, argv, start) in execs {
-            let e = Event::ProcessSpawn {
-                pid,
-                ppid: 1,
-                uid: 0,
-                gid: 0,
-                comm: "bash".into(),
-                filename: exe.into(),
-                timestamp_ns: start + 1,
-                argv: argv.iter().map(|a| a.to_string()).collect(),
-                parent_comm: String::new(),
-                parent_start_ns: 0,
-                start_ns: start,
-                parent_is_kthread: false,
-                exe: nn_model::ExeIdentity {
-                    path: exe.into(),
-                    flags: common::wire::exe::exe_flags::KNOWN,
-                    fork_parent: 1,
-                    fork_anchor: 1,
-                    ..Default::default()
-                },
-                argv_truncated: false,
-                filename_truncated: false,
-                stdio: Default::default(),
-            };
-            assert!(t.ingest_spawn_event(&e));
+            exec_at(&t, pid, exe, argv, start, start + 1);
         }
         (proc, t)
+    }
+
+    /// The exec of `exe` at `ts` by `pid`, a fork of PID 1 started at
+    /// `start` (a later exec of the same process: a later `ts`).
+    fn exec_at(
+        t: &crate::posture::lineage::AuthSessionTracker<crate::posture::host::testing::TestHost>,
+        pid: u32,
+        exe: &str,
+        argv: &[&str],
+        start: u64,
+        ts: u64,
+    ) {
+        let e = Event::ProcessSpawn {
+            pid,
+            ppid: 1,
+            uid: 0,
+            gid: 0,
+            comm: "bash".into(),
+            filename: exe.into(),
+            timestamp_ns: ts,
+            argv: argv.iter().map(|a| a.to_string()).collect(),
+            parent_comm: String::new(),
+            parent_start_ns: 0,
+            start_ns: start,
+            parent_is_kthread: false,
+            exe: nn_model::ExeIdentity {
+                path: exe.into(),
+                flags: common::wire::exe::exe_flags::KNOWN,
+                fork_parent: 1,
+                fork_anchor: 1,
+                ..Default::default()
+            },
+            argv_truncated: false,
+            filename_truncated: false,
+            stdio: Default::default(),
+        };
+        assert!(t.ingest_spawn_event(&e));
     }
 
     /// The loader's trace of `file` as glibc's `ldd` runs it: forked by
@@ -230,7 +243,8 @@ mod tests {
     /// not the system `ldd`'s trace keeps R003's kill — anchored at a shell
     /// running another `ldd` script, at python running the system's, at a
     /// shell's inline program, a later process at the anchor's pid, no
-    /// anchor at all; and a direct exec from /var/tmp.
+    /// anchor at all, an anchor that became the `ldd` shell only after the
+    /// fork; and a direct exec from /var/tmp.
     #[test]
     fn a_loader_exec_from_var_tmp_anchored_anywhere_else_is_killed() {
         const S: u64 = 1_000_000_000;
@@ -260,6 +274,18 @@ mod tests {
                 v.reasoning
             );
         }
+        // python at the fork, executed into an `ldd` shell before the
+        // loader's exec: the fork runs python's image, not the script's
+        exec_at(&t, 695, "/usr/bin/python3", &["python3", "x.py"], 10 * S, 10 * S + 1);
+        let ldd: &[&str] = &["/bin/bash", "/usr/bin/ldd", file];
+        exec_at(&t, 695, "/usr/bin/bash", ldd, 10 * S, 11 * S + S / 2);
+        let mut e = trace(706, file, 695, 11 * S);
+        if let Event::ProcessSpawn { timestamp_ns, .. } = &mut e {
+            *timestamp_ns = 12 * S;
+        }
+        assert!(t.ingest_spawn_event(&e));
+        let v = r.evaluate(&e).expect("fires");
+        assert_eq!(v.action, ResponseAction::KillProcessTree, "{}", v.reasoning);
         let v = r
             .evaluate(&spawn("arping", "/var/tmp/dracut.Ab12Cd/initramfs/usr/bin/arping"))
             .expect("fires");

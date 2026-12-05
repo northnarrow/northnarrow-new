@@ -2308,6 +2308,23 @@ lists the known false positives of each rule.
   reached ISOLATE, on the v0.1.1-alpha tree and on the lot's; with the
   modules loaded beforehand it passed; the four modules measured by
   applying the rules with no agent running, to a chain nothing jumps to).
+- **AlmaLinux 9: COMBAT's soft egress needs its module at the agent's
+  start.** The drop of the contained slice's outbound traffic matches by
+  cgroup (`nft_socket`), a module the kernel asks for on demand, refused
+  after the agent's start for the reason above: until lot 2.8j every
+  COMBAT on such a host reported its soft egress failed (`nft` "No such
+  file or directory") and `R018` signed the refused load as High. The
+  agent now has `nft --check` its drop ruleset at its start, before its
+  programs attach: the kernel loads what the rule needs while no judge
+  runs, and nothing is applied. What remains: a rejection at the start
+  (an `nft` too old for `socket cgroupv2`, a kernel without the module)
+  is the boot's signed degradation `soft egress unavailable: …`, and each
+  COMBAT reports its soft egress failed, as before; a module removed
+  after the start (`modprobe -r nft_socket`) is refused again at the next
+  COMBAT, until the agent restarts. ISOLATE's modules are not checked
+  this way (the entry above). *Evidence:*
+  `the_start_check_carries_the_drop_rulesets_expressions`;
+  `the_soft_egress_is_checked_before_the_programs_attach`; lot 2.8j.
 - **Prerequisites.** Kernel BTF (`/sys/kernel/btf/vmlinux`), `bpf` in the
   active LSM list, bpffs at `/sys/fs/bpf`, systemd, `nft`. Without the BPF
   LSM the agent refuses to start. Only the override

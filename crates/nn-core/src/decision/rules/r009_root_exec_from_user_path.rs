@@ -926,9 +926,9 @@ mod tests {
 
     /// Lot 2.8j (named): what is not debconf's preconfigure keeps R009's
     /// High and its kill — another script run by perl, the preconfigure run
-    /// by another interpreter or by a copy of perl, by a user, a file of
-    /// another name or place, and the preconfigure's script directory not
-    /// root's alone.
+    /// by another interpreter (the packaged python) or by a copy of perl, by
+    /// a user, a preconfigure of another place, a file of another name or
+    /// place, and the preconfigure's script directory not root's alone.
     #[test]
     fn a_root_exec_from_tmp_that_is_not_debconf_s_preconfigure_keeps_the_kill() {
         use crate::posture::host::testing::IdTestHost;
@@ -938,6 +938,7 @@ mod tests {
             (4200, 1, 0, "/usr/bin/perl", 21, &["/usr/bin/perl", "/tmp/dpkg-preconfigure"]),
             (4201, 1, 0, "/usr/bin/perl", 21, &["/usr/bin/perl", "-e", "exec @ARGV"]),
             (4202, 1, 0, "/usr/bin/python3", 31, &["python3", "/usr/sbin/dpkg-preconfigure"]),
+            (4205, 1, 0, "/usr/bin/perl", 21, &["/usr/bin/perl", "-w", "/tmp/dpkg-preconfigure"]),
             (4203, 1, 0, "/usr/bin/perl", 99, pre),
             (4204, 1, 1000, "/usr/bin/perl", 21, pre),
         ]);
@@ -949,31 +950,40 @@ mod tests {
                 "{what}"
             );
         };
+        // the packaged python (its own file): still no perl
+        IdTestHost::set_file_id("/usr/bin/python3", Some((64769, 31)));
         let file = "/tmp/ca-certificates.config.gKcdiv";
-        for (ppid, what) in [
-            (4200, "perl running another script"),
-            (4201, "perl's inline program"),
-            (4202, "python running the preconfigure"),
-            (4203, "a copy of perl (another inode)"),
-            (4204, "the preconfigure run by a user"),
-            (4999, "a parent never seen"),
+        // each case its own process (a pid's parent is its fork's)
+        for (pid, ppid, what) in [
+            (4300, 4200, "perl running another script"),
+            (4301, 4201, "perl's inline program"),
+            (4302, 4202, "the packaged python running the preconfigure"),
+            (4303, 4203, "a copy of perl (another inode)"),
+            (4304, 4204, "the preconfigure run by a user"),
+            (4305, 4205, "a preconfigure of another place"),
+            (4306, 4999, "a parent never seen"),
         ] {
-            high(&config_run(4300, ppid, file), what);
+            high(&config_run(pid, ppid, file), what);
         }
-        for name in [
+        for (pid, name) in (4320..).zip([
             "/tmp/payload",
             "/tmp/x/ca-certificates.config.gKcdiv",
             "/var/tmp/ca-certificates.config.gKcdiv",
             "/tmp/Ca-certificates.config.gKcdiv",
+            "/tmp/ca_certificates.config.gKcdiv",
+            "/tmp/.ca.config.gKcdiv",
+            "/tmp/a.config.gKcdiv",
             "/tmp/ca-certificates.config.gKcdi",
+            "/tmp/ca-certificates.config.gKcd-v",
             "/tmp/ca-certificates.config.gKcd/v",
             "/tmp/.config.gKcdiv",
             "/home/alice/ca-certificates.config.gKcdiv",
-        ] {
-            high(&config_run(4301, 4108, name), name);
+        ]) {
+            high(&config_run(pid, 4108, name), name);
         }
         IdTestHost::set_dir_root_only("/usr/sbin", false);
-        high(&config_run(4302, 4108, file), "/usr/sbin not root's alone");
+        high(&config_run(4340, 4108, file), "/usr/sbin not root's alone");
+        IdTestHost::set_file_id("/usr/bin/python3", None);
         IdTestHost::set_file_id("/usr/bin/perl", None);
     }
 }

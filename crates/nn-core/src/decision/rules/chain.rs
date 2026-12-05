@@ -3265,7 +3265,8 @@ mod tests {
     /// record — a `curl` or a shell under sudo, a package manager run by a
     /// user (no root transaction), one whose run is long over, a copy of
     /// podman, a file replaced at podman's path, a container's own process
-    /// (podman's child), a script named podman; and the packaged podman's
+    /// (podman's child), a script named podman, another packaged program
+    /// run from its own file (curl, wget); and the packaged podman's
     /// own pull is spared (fails on main: Medium Log).
     #[test]
     fn chain008_spares_only_the_packaged_podman_s_pull_and_the_transaction() {
@@ -3274,6 +3275,9 @@ mod tests {
         const KDEV: u64 = common::wire::exe::kernel_dev(STAT_DEV);
         const PODMAN: &str = "/usr/bin/podman";
         IdTestHost::set_file_id(PODMAN, Some((STAT_DEV, 77)));
+        // curl and wget run from their own packaged files: still no podman
+        IdTestHost::set_file_id("/usr/bin/curl", Some((STAT_DEV, 82)));
+        IdTestHost::set_file_id("/usr/bin/wget", Some((STAT_DEV, 80)));
         let tmp = tempfile::TempDir::new().unwrap();
         let lineage = crate::posture::lineage::AuthSessionTracker::<IdTestHost>::new(tmp.path());
         let image = |pid: u32, ppid: u32, exe: &str, argv: &[&str], ino: u64, uid: u32| {
@@ -3340,6 +3344,8 @@ mod tests {
         IdTestHost::set_file_id(PODMAN, None);
         let fired = fire_ids(&rules, &flow(400, 443, 200 * SEC));
         assert!(fired.iter().any(|id| id == C008), "no packaged file: {fired:?}");
+        IdTestHost::set_file_id("/usr/bin/curl", None);
+        IdTestHost::set_file_id("/usr/bin/wget", None);
     }
 
     /// CHAIN-008 kills. A flow that never leaves the host is not egress.

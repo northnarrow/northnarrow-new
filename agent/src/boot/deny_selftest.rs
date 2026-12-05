@@ -814,6 +814,31 @@ mod tests {
     /// never judged (fails on main: no expectation). Another sender (PID 1),
     /// another target, another signal, a refusal of the same target, a
     /// second record of the end, one past the bound: judged.
+    /// Lot 2.8j (named): both self-tests arm their target's end before
+    /// they kill it — the kernel's record of the kill can reach the
+    /// pipeline before `kill` returns; an end armed after it, or not at
+    /// all, is signed as a fatal signal to a protected process.
+    #[test]
+    fn each_self_test_arms_its_target_s_end_before_the_kill() {
+        let src = include_str!(concat!(
+            env!("NN_REPO_ROOT"),
+            "/agent/src/boot/deny_selftest.rs"
+        ));
+        let body = |sig: &str| {
+            let s = src.find(sig).expect(sig);
+            let e = src[s..].find("\n}\n").expect(sig);
+            &src[s..s + e]
+        };
+        for (f, kill) in [
+            ("pub fn run_move(", "let _ = target.kill();"),
+            ("pub fn run_handover(", "let _ = helper.kill();"),
+        ] {
+            let b = body(f);
+            let arm = b.find("expected.arm_end(target_pid);").expect(f);
+            assert!(arm < b.find(kill).expect(kill), "{f}");
+        }
+    }
+
     #[test]
     fn the_agent_s_own_end_of_a_self_test_target_is_the_self_test_s() {
         let me = std::process::id();

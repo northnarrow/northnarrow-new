@@ -1206,6 +1206,15 @@ impl TelemetryProbe {
         }
     }
 
+    /// Tests only (lot 2.8j): the open round's deny target's lifetime, as
+    /// [`run_round`] bounds it (from before its exec to after its end).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_target_window_for_tests(&self, from_ns: u64, until_ns: u64) {
+        if let Some(r) = self.tracker.lock().round.as_mut() {
+            (r.id.target.from_ns, r.id.target.until_ns) = (from_ns, until_ns);
+        }
+    }
+
     /// Tests only (lot 2.8h): the window records the open round took.
     #[cfg(any(test, feature = "test-util"))]
     pub fn window_taken_for_tests(&self) -> u32 {

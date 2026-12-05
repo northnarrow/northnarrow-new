@@ -433,6 +433,64 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     other services no longer takes the units' share (one half at most
     against both default slices, two thirds against one).
 #### Fixed
+- Lot 2.8j: **ordinary system work no longer raises false alarms or false
+  kills.** Each case is narrowed by the identity and the context of the
+  program that does the work, never by silencing the rule; a test checks
+  that the benign case is quiet and that the malicious form of the same
+  rule still fires.
+  - `NN-L-FIM-019` (wtmp/btmp tampered): the packaged `utempter` helper
+    (libutempter's, which `script`, `tmux` and `screen` run to record a
+    session) appending whole login records to `wtmp` is no longer High
+    with a kill. A write by any other program, by a copy or a replaced
+    file at its path, or one that is not an append of whole records keeps
+    the High and the kill. `systemd-update-utmp` stays exempt;
+    `logrotate`'s scheduled rotation stays Low, by hand High (lot 2.8a).
+  - `NN-L-FIM-025` (file capability granted): `dracut-install`, the
+    packaged binary run as root, copying a binary that carries a
+    capability (`arping`) into the image it builds under
+    `/var/tmp/dracut.XXXXXX/initramfs/` (or `/tmp`), in a directory only
+    root can write, is no longer High with `StripFileCapability`. A
+    `setcap` there, a grant by any other program, outside such a tree or
+    of a namespaced capability keeps the strip.
+  - `R003_ExecFromVarTmp`: the dynamic loader that glibc's `ldd` runs to
+    trace a library list (`dracut-install -R` traces every file it stages
+    in `/var/tmp/dracut.*`) is recognised by the kernel's anchor of its
+    fork — the `ldd` script's shell — when the loader's parent subshell
+    has already exited: recorded, never killed. In COMBAT R003 asked a
+    `KillProcessTree` for it, and a live trace would have failed the
+    initramfs. A loader exec anchored anywhere else, or none, and any
+    direct exec from `/var/tmp`, is killed as before.
+  - `NN-L-CHAIN-008` (sudo then egress): a package transaction's download
+    (`sudo apt-get`'s `http` method, `sudo dnf`) and the packaged `podman`'s
+    own pull of an image have no verdict here; `NN-L-NET-008` still records
+    the transaction's flow. A `curl` or a shell under sudo, a container's
+    own process, a copy of podman, a package manager run by a user keep the
+    record.
+  - `R009_RootExecFromUserPath`: debconf's preconfigure (the packaged
+    `/usr/sbin/dpkg-preconfigure` run by the system's perl as root)
+    running a package's `config` script as apt extracts it
+    (`/tmp/<package>.config.XXXXXX`) is recorded at Low, whatever the
+    lineage above it — the High of an apt run whose lineage walk broke (an
+    apt started before the agent) is gone. A root exec from `/tmp` by any
+    other parent, a name that is not debconf's, a copy of perl, or a
+    preconfigure run by a user keeps the High (and the kill in COMBAT).
+  - The telemetry probe's own end of its deny target (a `SIGKILL` every
+    round, about 1,440 a day per host) and the deny self-test's at start
+    are no longer signed as `NN-L-AT-001` `fatal_signal` Low: the round
+    (and the self-test) takes the kernel's record of its own kill of its
+    own target, once. Any other fatal signal to a protected process —
+    another sender, another target or signal, a second record — stays
+    signed.
+- Lot 2.8j: **COMBAT's soft egress works on AlmaLinux 9.** The drop rule's
+  cgroup match is the `nft_socket` module, which the kernel loads on demand
+  through `modprobe`; on EL9 kmod hands the kernel a buffer, which the
+  module-load judge refuses once the agent runs. The block failed in every
+  COMBAT (`nft` "No such file or directory", reported as not contained),
+  and `R018` signed the refusal as a High of the agent's own block. The
+  agent now has `nft --check` the drop ruleset at its start, before its
+  programs attach: the kernel loads what the rule needs while no judge
+  runs, nothing is applied, and a rejection is the boot's signed
+  degradation (`soft egress unavailable: …`).
 - Lot 2.8h: **systemd's default I/O weight is no longer refused in the
   agent's slice.** On AlmaLinux 9 (systemd 252, BFQ registered) a package
   transaction made systemd enable the `io` controller at the root for a

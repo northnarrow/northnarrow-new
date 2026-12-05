@@ -8071,8 +8071,9 @@ mod tests {
         /// the High kill — the packaged helper's write that is no append of
         /// whole records (a truncation, a rewrite of the same size, a part
         /// of a record, unknown sizes), a copy of the helper, a replaced
-        /// file at its path, a script named after it, a writer whose exec
-        /// was never seen, and with no packaged file to compare with.
+        /// file at its path, a script named after it, another packaged
+        /// program, a writer whose exec was never seen, and with no packaged
+        /// file to compare with.
         #[test]
         fn a_write_of_wtmp_that_is_not_the_packaged_utempter_s_append_keeps_the_kill() {
             let (_tmp, t) = helpers_tracker();
@@ -8114,6 +8115,7 @@ mod tests {
                 (561, "a copy in /tmp"),
                 (562, "a replaced file at its path"),
                 (563, "a script named utempter"),
+                (573, "another packaged program"),
                 (599, "an exec never seen"),
             ] {
                 shapes.push((what, appended(write("/var/log/wtmp", pid, "utempter"), 1)));
@@ -8184,7 +8186,8 @@ mod tests {
         /// `setcap`, by a copy of the helper or by the helper run as a user,
         /// a file outside the image's root or outside a dracut staging
         /// directory, a staging directory another account can write, a
-        /// path that climbs out, and with no packaged file to compare with.
+        /// path that climbs out, and with no packaged file to compare with;
+        /// a namespaced grant keeps the rule's own record.
         #[test]
         fn a_grant_that_is_not_dracut_s_own_copy_keeps_the_strip() {
             let (_tmp, t) = helpers_tracker();
@@ -8217,6 +8220,23 @@ mod tests {
             ] {
                 strip(&grant(&path, 570, 1 << 13), &path);
             }
+            // root-only directories that are not dracut's staging tree: a
+            // suffix mktemp does not make, a directory at the root
+            for (dir, what) in [
+                ("/var/tmp/dracut.Ab-2Cd", "a suffix of other characters"),
+                ("/dracut.Ab12Cd", "outside the temporary directories"),
+            ] {
+                IdTestHost::set_dir_root_only(dir, true);
+                strip(&grant(&format!("{dir}/initramfs/usr/bin/arping"), 570, 1 << 13), what);
+                IdTestHost::set_dir_root_only(dir, false);
+            }
+            // a namespaced grant there: the rule's own record, not dropped
+            let mut ns = grant(&arping, 570, 1 << 13);
+            if let Event::Fim(fe) = &mut ns {
+                fe.capability.as_mut().unwrap().namespaced = true;
+            }
+            let v = r.evaluate(&ns).expect("namespaced: recorded");
+            assert_eq!((v.action, v.severity), (ResponseAction::Log, Severity::Medium));
             IdTestHost::set_dir_root_only(STAGING, false);
             strip(&grant(&arping, 570, 1 << 13), "a staging dir others write");
             IdTestHost::set_dir_root_only(STAGING, true);
