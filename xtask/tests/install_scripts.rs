@@ -942,8 +942,7 @@ fn rollback_sh_in_the_masked_boot_restores_and_leaves_the_start_to_the_next_boot
         }
         let cmdline_file = lab.case.join("cmdline");
         fs::write(&cmdline_file, cmdline).unwrap();
-        let mut cmd = Command::new("bash");
-        cmd.arg("-c").arg(text.replace("[[ $EUID != 0 ]]", "false"));
+        let mut cmd = resume_command(&script);
         lab.env(&mut cmd);
         cmd.env("NN_CMDLINE_FILE", &cmdline_file);
         let r2 = lab.finish(cmd);
@@ -2337,6 +2336,8 @@ case "$cmd" in
         fi ;;
     disable) for a; do /bin/rm -f "$T/enabled.${{a%.service}}" "$T/links/multi-user.target.wants/${{a%.service}}.service"; done ;;
     start)
+        # lot 2.8i: the boot-time recovery's `start --no-block`
+        [ "${{1:-}}" = --no-block ] && shift
         u=${{1%.service}}
         [ "$(cat "$T/state.$u" 2>/dev/null)" = active ] && exit 0
         exe=$(sed -n 's/^ExecStart=\([^ ]*\).*/\1/p' "$T/units/$u.service" 2>/dev/null)
@@ -2393,6 +2394,20 @@ exit 0"#,
         write_exec(
             &stub.join("bpftool"),
             r#"if [ "$2" = show ] && [ "${3:-}" = id ]; then
+    # lot 2.8i (the `.nn-down` recovery): when the case asks, the rollback
+    # is killed (SIGKILL: install.sh and its subshells, by their command
+    # line) at its first look at the programs once the new role binaries
+    # were set aside
+    if [ -e "$NN_TEST_DIR/kill-after-aside" ] && [ -e "$NN_TEST_DIR/bin/northnarrow-agent.nn-down" ]; then
+        /bin/rm -f "$NN_TEST_DIR/kill-after-aside"
+        p=$PPID; mine=
+        while [ "$p" -gt 1 ] 2>/dev/null; do
+            if tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -qF "$NN_TEST_SANDBOX/install.sh"; then mine="$mine $p"; fi
+            p=$(awk '{print $4}' "/proc/$p/stat" 2>/dev/null || echo 0)
+        done
+        [ -n "$mine" ] && kill -9 $mine
+        exit 255
+    fi
     # the watchdog's restart loop pulls the agent's start (its binary, if any)
     if [ -e "$NN_TEST_DIR/watchdog-looping" ]; then systemctl start northnarrow-agent.service >/dev/null 2>&1; fi
     if [ -e "$NN_TEST_DIR/progs-stuck" ]; then echo "$4: lsm  name x"; exit 0; fi
@@ -3215,8 +3230,7 @@ fn a_rollback_the_new_hooks_block_is_finished_by_rollback_sh() {
     }
     let text = fs::read_to_string(&script).unwrap();
     assert_eq!(text.matches("[[ $EUID != 0 ]]").count(), 1, "{text}");
-    let mut cmd = Command::new("bash");
-    cmd.arg("-c").arg(text.replace("[[ $EUID != 0 ]]", "false"));
+    let mut cmd = resume_command(&script);
     lab.env(&mut cmd);
     let r2 = lab.finish(cmd);
     assert_eq!(r2.status, 0, "{r2:#?}");
@@ -3247,12 +3261,7 @@ fn a_rollback_the_new_hooks_block_is_finished_by_rollback_sh() {
     );
     assert_eq!(lab.upgrade().status, 4);
     let script = lab.txn_entries()[0].join("rollback.sh");
-    let mut cmd = Command::new("bash");
-    cmd.arg("-c").arg(
-        fs::read_to_string(&script)
-            .unwrap()
-            .replace("[[ $EUID != 0 ]]", "false"),
-    );
+    let mut cmd = resume_command(&script);
     lab.env(&mut cmd);
     let r3 = lab.finish(cmd);
     assert_eq!(r3.status, 1, "{r3:#?}");
@@ -9630,7 +9639,8 @@ fn handover_run(dir: &Path, prelude: &str, cmd: &str) -> (i32, String, String) {
          install() {{ cp -- \"${{@: -2:1}}\" \"${{@: -1}}\"; }}\n\
          T=$1\nAGENT_BIN=$1/tree/northnarrow-agent\nWATCHDOG_BIN=$1/tree/northnarrow-watchdog\n\
          nn_admin_knows() {{ [ ! -e \"$T/old-admin\" ]; }}\nrm_pin_root() {{ echo rm_pin_root >> \"$T/calls\"; rm -rf \"$BPFFS_ROOT\"; }}\n\
-         {prelude}\n{}\nHANDOVER_STATE=$T/handover.state\n{cmd}\n",
+         {}\n{prelude}\n{}\nHANDOVER_STATE=$T/handover.state\n{cmd}\n",
+        shell_fn("deploy/install.sh", "txn_new_roles_aside"),
         block("deploy/install.sh", "upgrade_handover")
     );
     let out = Command::new("bash")
@@ -12006,6 +12016,427 @@ fn the_package_s_kept_files_go_back_before_the_restored_agent_starts() {
         !code.contains("pkg_keep_restore") && !code.contains("mv ") && !code.contains(".nn-keep"),
         "{said}"
     );
+}
+
+/// Lot 2.8i: a written rollback.sh, its root check left out, as a command
+/// (`bash <file>`: it carries every function of install.sh, past what one
+/// `bash -c` argument holds).
+fn resume_command(script: &Path) -> Command {
+    let text = fs::read_to_string(script).unwrap();
+    let file = script.with_extension("test.sh");
+    fs::write(&file, text.replace("[[ $EUID != 0 ]]", "false")).unwrap();
+    let mut cmd = Command::new("bash");
+    cmd.arg(file);
+    cmd
+}
+
+/// Lot 2.8i: a handover transaction's state as the take-down leaves it
+/// for the restore — the previous role binaries kept by their own inodes
+/// (`.nn-prev`) and backed up, the new ones in place (or set aside:
+/// `aside`), the package's previous unit kept by its own inode
+/// (`.nn-keep`), the new one in place. The inodes the restore must give
+/// back: (agent, watchdog, unit).
+fn resume_case(name: &str, aside: bool) -> (PathBuf, PathBuf, [u64; 3]) {
+    use std::os::unix::fs::MetadataExt;
+    let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+    let dir = pkg_case(name);
+    let t = dir.display().to_string();
+    // the next boot: no pin root
+    fs::remove_dir_all(dir.join("bpf/northnarrow")).unwrap();
+    for d in ["units", "etc", "run", "state", "stub"] {
+        fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    let txn = dir.join("txn/20261205T000000Z-1");
+    fs::create_dir_all(txn.join(format!("backup{t}/bin"))).unwrap();
+    let mut kept = [0u64; 3];
+    for (i, r) in ["northnarrow-agent", "northnarrow-watchdog"].iter().enumerate() {
+        let inst = dir.join("bin").join(r);
+        fs::copy(&inst, txn.join(format!("backup{t}/bin/{r}"))).unwrap();
+        fs::hard_link(&inst, dir.join("bin").join(format!(".{r}.nn-prev"))).unwrap();
+        kept[i] = ino(&inst);
+        fs::remove_file(&inst).unwrap();
+        let now = if aside {
+            dir.join("bin").join(format!("{r}.nn-down"))
+        } else {
+            inst
+        };
+        fs::write(now, format!("new {r}")).unwrap();
+    }
+    let unit = dir.join("units/northnarrow-agent.service");
+    fs::write(dir.join("units/.northnarrow-agent.service.nn-keep"), "old unit").unwrap();
+    kept[2] = ino(&dir.join("units/.northnarrow-agent.service.nn-keep"));
+    fs::write(&unit, "new unit").unwrap();
+    fs::write(
+        txn.join("targets"),
+        format!("{t}/bin/northnarrow-agent\n{t}/bin/northnarrow-watchdog\n{t}/units/northnarrow-agent.service\n"),
+    )
+    .unwrap();
+    for f in ["absent", "absent-dirs", "sums", "operator-before", "units"] {
+        fs::write(txn.join(f), "").unwrap();
+    }
+    fs::write(txn.join("enabled"), "northnarrow-agent.service\n").unwrap();
+    fs::write(txn.join("keep"), format!("{t}/units/northnarrow-agent.service\n")).unwrap();
+    write_exec(
+        &dir.join("stub/systemctl"),
+        "echo \"systemctl $*\" >> \"$T/calls\"; [ \"$1\" = is-active ] && exit 3; [ \"$1\" = is-enabled ] && exit 0; exit 0",
+    );
+    write_exec(&dir.join("stub/logger"), "echo \"logger $*\" >> \"$T/calls\"");
+    // pkg_run's systemctl: no agent running
+    fs::write(dir.join("agent-down"), "").unwrap();
+    (dir, txn, kept)
+}
+
+/// txn_write_resume as an upgrade's rollback writes it, in a shell holding
+/// the transaction's values (`HANDOVER`, `PKG_HANDOVER`).
+fn write_resume(dir: &Path, txn: &Path, flags: &str) -> (i32, String, String) {
+    let prelude = format!(
+        "TXN_DIR={}\n{flags}\nUNIT_DIR=$T/units\nRUN_DIR=$T/run\nSTATE_DIR=$T/state\nADMIN_SOCKET=$T/run/admin.sock\n\
+         ROLLBACK_MARKER=$T/run/upgrade-rolled-back.json\nHEALTH_TIMEOUT=2\nNN_TS_RE=x\nHEALTH_FAILURE=\nHEALTH_NOTE=\n\
+         UNITS_TO_RESTART=()\nnew_ver='agent 0.2'\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        txn.display(),
+        shell_fn("deploy/install.sh", "txn_write_resume"),
+        shell_fn("deploy/install.sh", "txn_restore"),
+        shell_fn("deploy/install.sh", "nn_rollback_resume"),
+        shell_fn("deploy/install.sh", "nn_units_masked_at_boot"),
+        shell_fn("deploy/install.sh", "write_rollback_marker"),
+        shell_fn("deploy/install.sh", "json_str"),
+        shell_fn("deploy/install.sh", "txn_new_roles_aside"),
+        block("deploy/install.sh", "masked_boot"),
+    );
+    pkg_run(dir, &prelude, "txn_write_resume health_check 'the watchdog did not start'; echo rc=$?")
+}
+
+/// The written rollback.sh, its root check left out, run in a clean
+/// environment (only what it carries, the stub systemctl and logger).
+fn run_resume(dir: &Path, script: &Path, args: &[&str], boot: Option<&str>) -> (i32, String, String) {
+    let text = fs::read_to_string(script).unwrap();
+    let n = text.matches("[[ $EUID != 0 ]]").count();
+    assert!(n <= 1, "{text}");
+    if n == 1 {
+        fs::write(script, text.replace("[[ $EUID != 0 ]]", "false")).unwrap();
+    }
+    let mut cmd = Command::new("/bin/bash");
+    cmd.arg(script).args(args).env_clear().env("T", dir).env(
+        "PATH",
+        format!("{}:/usr/bin:/bin", dir.join("stub").display()),
+    );
+    if let Some(b) = boot {
+        fs::write(dir.join("boot_id"), format!("{b}\n")).unwrap();
+        cmd.env("NN_TEST_BOOT_ID_FILE", dir.join("boot_id"));
+    }
+    let out = cmd.output().unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// Named test (lot 2.8i; the fifth re-check of #685, a): the rollback.sh an
+/// upgrade's rollback writes carries the handover's values and every
+/// helper its restore reaches. It declared neither HANDOVER nor
+/// PKG_HANDOVER nor the kept files' helpers: run after a package handover
+/// it put the role binaries back as new inodes (from the copies: inodes the
+/// previous set does not know) and left the package's kept files the new
+/// version's, their `.nn-keep` links behind. Run in a clean environment, it
+/// now puts the role binaries and the package's unit back by their own
+/// inodes, removes the links, and records the package's rollback where its
+/// package manager's next run reads it — nothing missing, nothing unbound.
+#[test]
+fn rollback_sh_puts_a_package_handover_s_files_back_by_their_own_inodes() {
+    use std::os::unix::fs::MetadataExt;
+    let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+    let (dir, txn, kept) = resume_case("rollback-sh-pkg-handover", false);
+    let (_, out, err) = write_resume(&dir, &txn, "HANDOVER=1\nPKG_HANDOVER=1");
+    assert!(out.contains("rc=0"), "{out}{err}");
+    let script = txn.join("rollback.sh");
+    let text = fs::read_to_string(&script).unwrap();
+    assert!(text.contains("pkg_keep_restore_all ()"), "every helper carried");
+    let (st, out, err) = run_resume(&dir, &script, &[], None);
+    assert_eq!(st, 0, "{out}{err}");
+    assert!(
+        !err.contains("command not found") && !err.contains("unbound variable"),
+        "{err}"
+    );
+    assert!(out.contains("rolled back to agent 0.1"), "{out}{err}");
+    for (i, r) in ["northnarrow-agent", "northnarrow-watchdog"].iter().enumerate() {
+        let p = dir.join("bin").join(r);
+        assert_eq!(ino(&p), kept[i], "{r}: back by its own inode");
+        assert_eq!(fs::read_to_string(&p).unwrap(), format!("old {r}"));
+        assert!(!dir.join("bin").join(format!(".{r}.nn-prev")).exists());
+    }
+    let unit = dir.join("units/northnarrow-agent.service");
+    assert_eq!(ino(&unit), kept[2], "the package's unit back by its own inode");
+    assert_eq!(fs::read_to_string(&unit).unwrap(), "old unit");
+    assert!(!dir.join("units/.northnarrow-agent.service.nn-keep").exists());
+    let rolled = fs::read_to_string(dir.join("txn/package-rolled-back")).unwrap();
+    assert!(
+        rolled.contains("failed=agent 0.2") && rolled.contains("restored=agent 0.1"),
+        "{rolled}"
+    );
+    assert!(
+        fs::metadata(&script).unwrap().mode() & 0o777 == 0o700,
+        "rollback.sh stays 0700"
+    );
+}
+
+/// Named test (lot 2.8i; the fifth re-check of #685, P3-c): a rollback
+/// killed (SIGKILL, a power loss) once it had set the new role binaries
+/// aside left the next boot with no agent and nothing to finish it. The
+/// rollback.sh it wrote before the take-down, run `--at-boot` by the
+/// watchdog unit's start in the next boot, restores the previous files,
+/// writes the marker the restored agent signs and starts the agent — and
+/// never in the boot it was written in (the rollback that wrote it may
+/// still run: the watchdog's restart loop runs the same step).
+#[test]
+fn an_interrupted_rollback_is_finished_at_the_next_boot_only() {
+    use std::os::unix::fs::MetadataExt;
+    let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+    let (dir, txn, kept) = resume_case("rollback-sh-at-boot", true);
+    fs::write(dir.join("boot_id"), "boot-a\n").unwrap();
+    let (_, out, err) = write_resume(&dir, &txn, "HANDOVER=1\nPKG_HANDOVER=1");
+    assert!(out.contains("rc=0"), "{out}{err}");
+    let script = txn.join("rollback.sh");
+    // the boot it was written in: nothing done
+    let (st, out, err) = run_resume(&dir, &script, &["--at-boot"], Some("boot-a"));
+    assert_eq!(st, 1, "{out}{err}");
+    assert!(err.contains("written in this boot"), "{err}");
+    assert!(!dir.join("bin/northnarrow-agent").exists());
+    assert!(dir.join("bin/northnarrow-agent.nn-down").exists());
+    assert!(!dir.join("run/upgrade-rolled-back.json").exists());
+    // the next boot
+    let (st, out, err) = run_resume(&dir, &script, &["--at-boot"], Some("boot-b"));
+    assert_eq!(st, 0, "{out}{err}");
+    assert!(out.contains("rolled back to agent 0.1 at boot"), "{out}{err}");
+    for (i, r) in ["northnarrow-agent", "northnarrow-watchdog"].iter().enumerate() {
+        let p = dir.join("bin").join(r);
+        assert_eq!(ino(&p), kept[i], "{r}: back by its own inode");
+        assert!(!dir.join("bin").join(format!("{r}.nn-down")).exists());
+    }
+    assert_eq!(ino(&dir.join("units/northnarrow-agent.service")), kept[2]);
+    let marker = fs::read_to_string(dir.join("run/upgrade-rolled-back.json")).unwrap();
+    assert!(
+        marker.contains("\"txn\":\"20261205T000000Z-1\"")
+            && marker.contains("\"stage\":\"health_check\""),
+        "{marker}"
+    );
+    let calls = fs::read_to_string(dir.join("calls")).unwrap();
+    let reload = calls.find("systemctl daemon-reload").expect("reloaded");
+    let start = calls
+        .find("systemctl start --no-block northnarrow-agent.service")
+        .expect("the agent started, not waited for");
+    assert!(reload < start, "{calls}");
+    assert!(!calls.contains("start northnarrow-watchdog"), "{calls}");
+    assert!(calls.contains("-p auth.warning"), "{calls}");
+    // done: never run again
+    assert!(!script.exists() && txn.join("rollback.sh.done").exists());
+}
+
+/// Named test (lot 2.8i): the watchdog unit's boot-time step runs the
+/// newest pending rollback.sh `--at-boot` only when a role binary is
+/// missing — every ordinary start finds both and does nothing — and never
+/// fails the start (`-`), outside the unit's sandbox (`+`).
+#[test]
+fn the_watchdog_unit_finishes_an_interrupted_rollback_only_without_a_role_binary() {
+    let body = read("deploy/systemd/northnarrow-watchdog.service");
+    let line = body
+        .lines()
+        .find(|l| l.starts_with("ExecStartPre=") && l.contains("rollback.sh"))
+        .expect("the boot-time step");
+    let cmd = line
+        .strip_prefix("ExecStartPre=-+/bin/bash -c '")
+        .and_then(|c| c.strip_suffix('\''))
+        .expect("-+/bin/bash -c '…'")
+        .replace("$$", "$");
+    let pre = body.find(line).unwrap();
+    assert!(pre < body.find("\nExecStart=").unwrap());
+    let dir = case_dir("watchdog-boot-step");
+    fs::create_dir_all(dir.join("bin")).unwrap();
+    let run = |cmd: &str| {
+        let cmd = cmd
+            .replace("/usr/local/bin/", &format!("{}/bin/", dir.display()))
+            .replace("/var/lib/northnarrow-upgrade/", &format!("{}/txn/", dir.display()));
+        let out = Command::new("/bin/bash")
+            .arg("-c")
+            .arg(cmd)
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            fs::read_to_string(dir.join("ran")).unwrap_or_default(),
+        )
+    };
+    for (i, name) in ["20261204T000000Z-9", "20261205T000000Z-1"].iter().enumerate() {
+        let t = dir.join("txn").join(name);
+        fs::create_dir_all(&t).unwrap();
+        fs::write(
+            t.join("rollback.sh"),
+            format!("echo \"{i} $*\" >> \"{}/ran\"; exit 1\n", dir.display()),
+        )
+        .unwrap();
+    }
+    // both binaries: nothing run
+    for r in ["northnarrow-agent", "northnarrow-watchdog"] {
+        fs::write(dir.join("bin").join(r), "").unwrap();
+    }
+    assert_eq!(run(&cmd), (0, String::new()));
+    // one missing: the newest, with --at-boot; its failure fails nothing
+    fs::remove_file(dir.join("bin/northnarrow-watchdog")).unwrap();
+    assert_eq!(run(&cmd), (0, "1 --at-boot\n".to_string()));
+    // none pending: nothing
+    fs::remove_dir_all(dir.join("txn")).unwrap();
+    let _ = fs::remove_file(dir.join("ran"));
+    assert_eq!(run(&cmd), (0, String::new()));
+}
+
+/// Named test (lot 2.8i): the rollback writes its rollback.sh before it
+/// takes anything down, and nothing is set aside without it — a rollback
+/// killed after the move-aside always leaves what finishes it.
+#[test]
+fn nothing_is_set_aside_before_the_rollback_s_rollback_sh_is_written() {
+    let rollback = shell_fn("deploy/install.sh", "txn_rollback");
+    let written = rollback.find("txn_write_resume \"$stage\" \"$reason\"").unwrap();
+    assert!(written < rollback.find("handover_take_down").unwrap());
+    assert!(written < rollback.find("txn_take_down_new ||").unwrap());
+    let dir = case_dir("aside-needs-resume");
+    fs::create_dir_all(dir.join("bin")).unwrap();
+    fs::create_dir_all(dir.join("txn")).unwrap();
+    for r in ["northnarrow-agent", "northnarrow-watchdog"] {
+        fs::write(dir.join("bin").join(r), r).unwrap();
+    }
+    let aside = shell_fn("deploy/install.sh", "txn_new_roles_aside");
+    let run = || {
+        Command::new("bash")
+            .arg("-c")
+            .arg(format!("BIN_DIR=$1/bin\nTXN_DIR=$1/txn\n{aside}\ntxn_new_roles_aside"))
+            .arg("bash")
+            .arg(&dir)
+            .output()
+            .unwrap()
+    };
+    let out = run();
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("not set aside"),
+        "{out:?}"
+    );
+    assert!(dir.join("bin/northnarrow-agent").exists());
+    fs::write(dir.join("txn/rollback.sh"), "").unwrap();
+    run();
+    assert!(!dir.join("bin/northnarrow-agent").exists());
+    assert!(dir.join("bin/northnarrow-agent.nn-down").exists());
+    assert!(dir.join("bin/northnarrow-watchdog.nn-down").exists());
+}
+
+/// Named test (lot 2.8i; the fifth re-check of #685, b): the take-down of a
+/// handover the new agent did not complete sets the new role binaries
+/// aside before the new set's root is emptied, as the take-down's other
+/// paths do — a watchdog restarting forever (systemd older than 254) pulls
+/// the agent's start there: it finds no binary.
+#[test]
+fn a_handover_s_take_down_sets_the_new_role_binaries_aside_before_the_root_goes() {
+    let dir = handover_case("handover-take-down-aside", 0);
+    fs::create_dir_all(dir.join("bpf/northnarrow-handover")).unwrap();
+    fs::write(dir.join("handover.state"), "signed kept 7 no proof\n").unwrap();
+    let down = "HANDOVER_EXIT_WAIT=1\nsystemctl() { [ \"$1\" = is-active ] && return 3; return 0; }";
+    let (_, out, err) = handover_run(
+        &dir,
+        down,
+        "handover_empty_root() { ls \"$BIN_DIR\" > \"$T/bin-at-empty\"; }\nhandover_take_down; echo rc=$?",
+    );
+    assert!(out.contains("rc=0"), "{out}{err}");
+    let seen = fs::read_to_string(dir.join("bin-at-empty")).unwrap();
+    let seen: Vec<&str> = seen.lines().collect();
+    assert!(
+        seen.contains(&"northnarrow-agent.nn-down")
+            && seen.contains(&"northnarrow-watchdog.nn-down")
+            && !seen.contains(&"northnarrow-agent")
+            && !seen.contains(&"northnarrow-watchdog"),
+        "{seen:?}"
+    );
+}
+
+/// Named test (lot 2.8i, the `.nn-down` recovery, the whole run): an
+/// upgrade whose new watchdog does not start rolls back; the rollback is
+/// killed (SIGKILL) right after it set the new role binaries aside. In the
+/// same boot the watchdog unit's boot-time step does nothing (the rollback
+/// could still run); after the reboot it finishes the rollback with the
+/// rollback.sh written before the take-down: the previous files back byte
+/// for byte, the units of the previous version, the restored agent started
+/// and signing the rollback (upgrade_rolled_back).
+#[test]
+fn a_rollback_killed_after_the_move_aside_is_finished_at_the_next_boot() {
+    let lab = Lab::new("killed-after-aside");
+    lab.install_old();
+    let before = lab.snapshot();
+    lab.binaries(
+        "new",
+        Build {
+            watchdog_fail: "start",
+            ..NEW
+        },
+    );
+    fs::write(lab.root.join("kill-after-aside"), "").unwrap();
+    let r = lab.upgrade();
+    assert_eq!(r.status, -1, "killed: {r:#?}");
+    assert!(r.stderr.contains("UPGRADE FAILED"), "{r:#?}");
+    assert!(!lab.root.join("kill-after-aside").exists(), "{r:#?}");
+    assert!(!lab.root.join("bin/northnarrow-agent").exists());
+    assert!(lab.root.join("bin/northnarrow-agent.nn-down").exists());
+    let txn = lab.txn_entries();
+    assert_eq!(txn.len(), 1, "{txn:?}");
+    let script = txn[0].join("rollback.sh");
+    let text = fs::read_to_string(&script).unwrap();
+    fs::write(&script, text.replace("[[ $EUID != 0 ]]", "false")).unwrap();
+    // the watchdog unit's boot-time step, as the upgrade installed it
+    let unit = fs::read_to_string(lab.root.join("units/northnarrow-watchdog.service")).unwrap();
+    let step = unit
+        .lines()
+        .find_map(|l| l.strip_prefix("ExecStartPre=-+/bin/bash -c '"))
+        .and_then(|c| c.strip_suffix('\''))
+        .expect("the boot-time step")
+        .replace("$$", "$")
+        .replace(
+            "/var/lib/northnarrow-upgrade/",
+            &format!("{}/", lab.root.join("txn").display()),
+        );
+    let boot = |id: Option<&str>| {
+        let mut cmd = Command::new("/bin/bash");
+        cmd.arg("-c").arg(&step);
+        lab.env(&mut cmd);
+        if let Some(id) = id {
+            fs::write(lab.case.join("boot_id"), id).unwrap();
+            cmd.env("NN_TEST_BOOT_ID_FILE", lab.case.join("boot_id"));
+        }
+        lab.finish(cmd)
+    };
+    // the same boot: nothing
+    let r1 = boot(None);
+    assert_eq!(r1.status, 0, "{r1:#?}");
+    assert!(r1.stderr.contains("written in this boot"), "{r1:#?}");
+    assert!(!lab.root.join("bin/northnarrow-agent").exists());
+    // the reboot: bpffs and every process gone
+    let _ = fs::remove_dir_all(lab.root.join("pins"));
+    for u in ["northnarrow-agent", "northnarrow-watchdog"] {
+        fs::write(lab.root.join(format!("state.{u}")), "failed\n").unwrap();
+        fs::write(lab.root.join("cg").join(u).join("cgroup.procs"), "").unwrap();
+    }
+    let r2 = boot(Some("another-boot"));
+    assert_eq!(r2.status, 0, "{r2:#?}");
+    assert!(r2.stdout.contains("rolled back to northnarrow-agent 0.0.1 at boot"), "{r2:#?}");
+    assert_eq!(
+        started(&r2, "northnarrow-agent"),
+        ["northnarrow-agent 0.0.1"],
+        "{r2:#?}"
+    );
+    let rows = lab.audit_rows("upgrade_rolled_back");
+    assert_eq!(rows.len(), 1, "signed by the restored agent");
+    assert_eq!(rows[0]["extra"]["stage"], "health_check");
+    // the previous files, byte for byte
+    let diff = snapshot_diff(&before, &lab.snapshot());
+    assert!(diff.is_empty(), "{diff:#?}");
+    for b in ["northnarrow-agent", "northnarrow-watchdog"] {
+        assert!(!lab.root.join("bin").join(format!("{b}.nn-down")).exists());
+    }
 }
 
 /// Lot 2.4d: `NN_PKG_PENDING` as mk-packages renders it into the
