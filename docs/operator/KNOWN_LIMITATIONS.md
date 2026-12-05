@@ -1669,20 +1669,29 @@ not cause as an incident.
   `/var/tmp/dracut.*` so. The eBPF exec program reads the environment of
   a process whose name is a loader's (`ld-*`) as the kernel laid it out,
   before its first instruction: the trace variable set, `ldd`'s own
-  variables empty, no other `LD_` variable. Such an exec of a file in
-  `/var/tmp` or `/dev/shm` is recorded Medium, never killed; any other is
-  judged as run, whoever runs it. What remains: a process allowed to
-  write the loader's memory (`ptrace` or `/proc/<pid>/mem` over it: its
-  own user where Yama allows it — its parent, under Yama's default — or
-  root) could change the environment between the exec and the loader's
-  read of it, a race of microseconds — a process traced at its exec is
-  refused, a write after it is not seen; an environment past 32 KiB or 128
+  variables empty, no other `LD_` variable. As defence in depth the trace
+  is taken only in dracut's own context: run as root, by `ldd`'s own
+  command line (the loader and the one file, no loader option), the file
+  in a dracut staging tree whose directory is root's and 0700. Such an
+  exec is recorded Medium, never killed; any other loader exec of a
+  staged file is judged as run, whoever runs it — so a user's `ldd` of a
+  file in `/tmp`, `/var/tmp` or `/dev/shm` (and root's outside a dracut
+  tree, and any trace of a memfd) is killed where the posture kills: a
+  false kill of a rare manual check, the price of the narrower exemption.
+  What remains: root, inside a dracut staging tree, could change the
+  loader's environment by `ptrace` or `/proc/<pid>/mem` between the exec
+  and the loader's read of it, a race of microseconds — a process traced
+  at its exec is refused, a write after it is not seen (root can run its
+  code in many other ways); an environment past 32 KiB or 128
   variables (one longer than 4 KiB counts once a piece), or a loader run
   under another name, is never a trace (judged
   as run: a false kill, not a miss); a library a traced program names as
   its auditor (`DT_AUDIT`) runs in the trace mode too and is recorded
-  Medium, not killed. *Evidence:*
+  Medium, not killed; the loader's own `--list` (a mode the command line
+  names, from #578) keeps its Medium record for any user — the context is
+  asked of the trace read from the environment only. *Evidence:*
   `dracut_s_ldd_trace_is_told_by_the_kernel_s_read_of_its_environment`;
+  `ldd_s_trace_is_taken_only_in_dracut_s_context`;
   `a_loader_exec_from_var_tmp_not_read_as_ldd_s_is_killed_whatever_its_lineage`;
   `a_loader_s_environment_not_ldd_s_alone_is_no_trace`;
   `only_ldd_s_own_environment_is_a_clean_trace`;

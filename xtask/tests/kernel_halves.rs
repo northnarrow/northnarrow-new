@@ -1306,7 +1306,7 @@ fn ldd_s_trace_mode_is_the_kernel_s_read_at_the_exec_alone() {
         body(&rules, "program_use"),
         &[
             "let traced =",
-            "common::loader_env::clean_trace(exe.flags) && ldd.in_dracut_s_context(event, code);",
+            "common::loader_env::clean_trace(exe.flags) && ldd.in_dracut_s_context(event);",
         ],
     )
     .unwrap();
@@ -1319,10 +1319,18 @@ fn ldd_s_trace_mode_is_the_kernel_s_read_at_the_exec_alone() {
             "let [_, file] = argv.as_slice() else",
             "*uid == 0",
             "!*argv_truncated",
-            "code.runs.as_slice() == [file.as_str()]",
-            "code.audits.is_empty()",
-            "!code.lists",
             "tree(file)",
+        ],
+    )
+    .unwrap();
+    in_order(
+        &rules,
+        &[
+            "fn spawn_rules<H: DecisionHost>(",
+            "R001ExecFromTmp::default()",
+            ".with_ldd_trace(ldd.clone())",
+            "R003ExecFromVarTmp::default()",
+            ".with_ldd_trace(ldd)",
         ],
     )
     .unwrap();

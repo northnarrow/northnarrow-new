@@ -16991,12 +16991,19 @@ no level changed.
     `LD_BIND_NOW`, `LD_LIBRARY_VERSION`, `LD_VERBOSE` empty, any other
     `LD_` foreign; not read past 128 variables or 32 KiB, refused for a
     traced task) into `exe.flags`; the rules take a clean trace from those
-    bits alone, whoever the parent, so the anchor (a), the context (b) and
-    the trace mode (c) of the coordinator's decision come down to one fact
-    the kernel reads at the exec — the reviewer's three probes (uid 1000,
+    bits, whoever the parent, so the anchor (a) is gone and the trace mode
+    (c) is one fact the kernel reads at the exec; the context (b) is kept
+    as defence in depth (the coordinator): the trace is taken only for
+    root, by `ldd`'s own command line (the loader and the one file, no
+    loader option), on a file in a dracut staging tree whose directory is
+    root's and 0700 (`LddTrace`; R002 and R004 never take it) — dracut
+    always runs so; a user's `ldd` of a staged file is judged as run again
+    (Medium, recorded, since #578). The reviewer's three probes (uid 1000,
     an intermediate child re-exec'd as `ldd`, a pid reused) are permanent
     tests and kill; an injection into `ldd`'s subshells (F2) leaves a
-    variable the read refuses. F3: `NN-L-CHAIN-008` spares a root package
+    variable the read refuses. The lab found dracut-ng's staging name
+    (`dracut.dXXXXXX`, Ubuntu 26.04) unmatched: both exemptions take it
+    now. F3: `NN-L-CHAIN-008` spares a root package
     transaction's own fetcher (apt's methods, dnf itself, by their files),
     no longer its whole lineage — GTFOBins' shell from `sudo apt-get` and
     its `curl` fire again. F4: the utempter exemption needs the kernel's

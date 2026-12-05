@@ -17,7 +17,9 @@ pub(super) const DOCS: &[RuleDoc] = &[
                    dynamic loader runs (its operand, a preload) as if executed — one named \
                    through a link of `/proc` placed by the file the loader maps (the review of \
                    #578), one the text cannot place recorded Medium without a response, one the \
-                   loader only lists or checks (`--list`, `--verify`, `ldd`) recorded Low.",
+                   loader only lists or checks (`--list`, `--verify`) recorded Low or Medium; \
+                   `ldd`'s trace (lot 2.8j) only in dracut's context, root's, in a root 0700 \
+                   dracut staging tree — a user's `ldd` of a file in `/tmp` is judged as run.",
         false_positives: "Lot 283b: a person's exec (an account from `UID_MIN` up with a \
                           login shell) — `go test`'s binaries, `go run`, an AppImage, a build \
                           that runs what it unpacked in `/tmp` — is recorded at High below \
@@ -106,15 +108,18 @@ pub(super) const DOCS: &[RuleDoc] = &[
                           loader glibc's `ldd` runs to trace a staged file (`dracut-install -R` \
                           in `/var/tmp/dracut.*`), told by the kernel's read of the loader's \
                           environment at its exec (the trace variable, `ldd`'s own variables \
-                          empty, no other `LD_` variable, not traced): recorded Medium, never \
-                          killed. Any other loader exec of a staged file is judged as run, \
-                          whatever its lineage.",
+                          empty, no other `LD_` variable, not traced) in dracut's context \
+                          (root, `ldd`'s own command line, a dracut staging tree root's and \
+                          0700): recorded Medium, never killed. Any other loader exec of a \
+                          staged file is judged as run, whatever its lineage — a user's `ldd` \
+                          of a staged file too.",
         how_to_test: "As an unprivileged user: `cp /bin/true /var/tmp/nn-r003 && \
                       /var/tmp/nn-r003`.",
         tests: &[
             "crates/nn-core/src/decision/rules/r003_exec_from_var_tmp.rs::fires_on_var_tmp",
             "crates/nn-core/src/decision/rules/r003_exec_from_var_tmp.rs::r003_kills_the_process_tree",
             "crates/nn-core/src/decision/rules/r003_exec_from_var_tmp.rs::dracut_s_ldd_trace_is_told_by_the_kernel_s_read_of_its_environment",
+            "crates/nn-core/src/decision/rules/r003_exec_from_var_tmp.rs::ldd_s_trace_is_taken_only_in_dracut_s_context",
             "crates/nn-core/src/decision/rules/r003_exec_from_var_tmp.rs::a_loader_exec_from_var_tmp_not_read_as_ldd_s_is_killed_whatever_its_lineage",
             "crates/nn-core/src/decision/rules/r003_exec_from_var_tmp.rs::a_loader_s_environment_not_ldd_s_alone_is_no_trace",
         ],

@@ -206,7 +206,7 @@ fn program_use(
     };
     // `ldd`'s trace mode: the kernel's read of the environment at the exec,
     // in the one context `ldd` runs it in for a staged file (dracut's)
-    let traced = common::loader_env::clean_trace(exe.flags) && ldd.in_dracut_s_context(event, code);
+    let traced = common::loader_env::clean_trace(exe.flags) && ldd.in_dracut_s_context(event);
     let musl_ldd = program_identity::musl_ldd(event);
     if !code.lists && !traced && !musl_ldd {
         return LoaderUse::Runs;
@@ -285,14 +285,13 @@ impl LddTrace {
         LddTrace(Some(Arc::new(f)))
     }
 
-    /// `event`, an exec of the loader whose options and files are `code`, is
-    /// in the context `ldd` traces dracut's staged files in: root's, `ldd`'s
-    /// own command line, the file in a root-private dracut staging tree.
-    pub fn in_dracut_s_context(
-        &self,
-        event: &Event,
-        code: &crate::posture::script_args::LoaderCode<'_>,
-    ) -> bool {
+    /// `event`, an exec of the loader, is in the context `ldd` traces
+    /// dracut's staged files in: root's, `ldd`'s own command line, the file
+    /// in a root-private dracut staging tree. The command line is exactly
+    /// the loader and one file: no option can come before it (a staging
+    /// tree's name never starts with `-`, so the file is the program, and
+    /// no `--preload`, `--audit`, `--list` or `--verify` is there).
+    pub fn in_dracut_s_context(&self, event: &Event) -> bool {
         let Event::ProcessSpawn {
             uid,
             argv,
@@ -305,16 +304,7 @@ impl LddTrace {
         let [_, file] = argv.as_slice() else {
             return false;
         };
-        let Some(tree) = &self.0 else {
-            return false;
-        };
-        *uid == 0
-            && !*argv_truncated
-            && !file.starts_with('-')
-            && code.runs.as_slice() == [file.as_str()]
-            && code.audits.is_empty()
-            && !code.lists
-            && tree(file)
+        *uid == 0 && !*argv_truncated && self.0.as_ref().is_some_and(|tree| tree(file))
     }
 }
 

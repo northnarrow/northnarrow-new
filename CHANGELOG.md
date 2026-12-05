@@ -450,7 +450,8 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   - `NN-L-FIM-025` (file capability granted): `dracut-install`, the
     packaged binary run as root, copying a binary that carries a
     capability (`arping`) into the image it builds under
-    `/var/tmp/dracut.XXXXXX/initramfs/` (or `/tmp`), in a staging
+    `/var/tmp/dracut.XXXXXX/initramfs/` (or `/tmp`; dracut-ng's
+    `dracut.dXXXXXX`, Ubuntu 26.04's dracut 110), in a staging
     directory root's and open to no one else (`mktemp -d`'s 0700), is no
     longer High with `StripFileCapability` — nor the packaged `cp` that
     such a run forks and executes when the file system cannot clone the
@@ -463,15 +464,23 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     loader's own environment at its exec (the eBPF exec program, before
     its first instruction): `LD_TRACE_LOADED_OBJECTS` set, `ldd`'s own
     variables empty, no other `LD_` variable (`LD_PRELOAD`, `LD_AUDIT`,
-    `LD_LIBRARY_PATH`, …), the environment read whole and the process not
-    traced. Such a trace maps the file and runs none of its code: recorded
-    Medium, never killed — in COMBAT R003 asked a `KillProcessTree` for
-    it, and a live trace would have failed the initramfs. Any other loader
-    exec of a file in `/var/tmp` or `/dev/shm` — whatever its parent or
-    lineage, whoever runs it (a user's copy of `ldd`, an `ldd` whose
-    subshell another variable reaches), and any direct exec from
-    `/var/tmp` — is killed as before. The pump's argv reading of a
-    listing no longer counts (any user could write that argv).
+    `LD_LIBRARY_PATH`, `LD_DEBUG`, `LD_WARN`/`LD_BIND_NOW` with a value:
+    `ldd -d`/`-r`/`-u`, …), the environment read whole and the process
+    not traced — and, as defence in depth, only in dracut's own context:
+    run as root, by `ldd`'s own command line (the loader and the one file,
+    no loader option such as `--preload`, `--audit`, `--library-path`),
+    on a file in a dracut staging tree whose directory is root's and 0700.
+    Such a trace maps the file and runs none of its code: recorded Medium,
+    never killed — in COMBAT R003 asked a `KillProcessTree` for it, and a
+    live trace would have failed the initramfs. Any other loader exec of a
+    staged file — whatever its parent or lineage, whoever runs it (a
+    user's `ldd` of a file in `/tmp` or `/var/tmp`, root's outside a
+    dracut tree, an `ldd` whose subshell another variable reaches, any
+    trace of `/dev/shm` or of a memfd), and any direct exec from
+    `/var/tmp` — is judged as a run: killed. **Behaviour change:** a
+    user's `ldd /tmp/x` (Medium, recorded, since #578) is killed again in
+    the postures that kill. The pump's argv reading of a listing no longer
+    counts (any user could write that argv).
   - `NN-L-CHAIN-008` (sudo then egress): a root package transaction's own
     download — apt's method binaries, `dnf` itself, by the files the
     kernel executed — and the packaged `podman` asked to fetch an image

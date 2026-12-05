@@ -1232,18 +1232,24 @@ COMBAT:
   the High and the kill.
 - **An initramfs build no longer draws `NN-L-FIM-025` or an R003 kill.**
   `dracut-install` copying a binary with its file capability (`arping`)
-  into its staging tree (`/var/tmp/dracut.XXXXXX/initramfs/`, root's and
-  0700) is no grant — nor the packaged `cp` it runs when the file system
-  cannot clone the file (ext4). The dynamic loader `ldd` runs to trace
-  each staged file is recorded Medium, never killed (in COMBAT it was a
-  `KillProcessTree` that could fail the initramfs): the eBPF exec program
-  reads the loader's environment at its exec and finds `ldd`'s trace mode
-  and no other `LD_` variable. A `setcap` in that tree, a staging
-  directory others can reach, and any loader exec of a file in `/var/tmp`
-  or `/dev/shm` not in that clean trace mode (an `LD_PRELOAD`,
-  `LD_LIBRARY_PATH`, `LD_AUDIT`, `LD_BIND_NOW`, an environment past 32 KiB
-  or 128 variables, a traced process), whoever runs it, is killed as
-  before — so is any direct exec from `/var/tmp`.
+  into its staging tree (`/var/tmp/dracut.XXXXXX/initramfs/`, or
+  dracut-ng's `dracut.dXXXXXX`; root's and 0700) is no grant — nor the
+  packaged `cp` it runs when the file system cannot clone the file
+  (ext4). The dynamic loader `ldd` runs to trace each staged file is
+  recorded Medium, never killed (in COMBAT it was a `KillProcessTree`
+  that could fail the initramfs): the eBPF exec program reads the
+  loader's environment at its exec and finds `ldd`'s trace mode and no
+  other `LD_` variable, and the run is dracut's own — root's, `ldd`'s
+  command line (the loader and the one file), the file in that root 0700
+  staging tree. A `setcap` in that tree, a staging directory others can
+  reach, and any other loader exec of a staged file (an `LD_PRELOAD`,
+  `LD_LIBRARY_PATH`, `LD_AUDIT`, `LD_DEBUG`, `LD_WARN`/`LD_BIND_NOW` with a
+  value, a loader option, an environment past 32 KiB or 128 variables, a
+  traced process, a user's `ldd`, root's outside a dracut tree), is
+  killed — so is any direct exec from `/var/tmp`. **Note:** a user's
+  `ldd` of a file in `/tmp`, `/var/tmp` or `/dev/shm` was recorded Medium
+  since #578; it is killed again where the posture kills (run `ldd` on a
+  copy outside those directories).
 - **apt's debconf step is Low.** A package's `config` script run by
   debconf's preconfigure from `/tmp` during an apt run is recorded at Low
   by `R009_RootExecFromUserPath`, even when the apt run started before the
