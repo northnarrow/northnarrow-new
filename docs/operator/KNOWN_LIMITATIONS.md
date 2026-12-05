@@ -910,7 +910,12 @@ not cause as an incident.
   finished at the next boot by the watchdog unit's boot-time step (lot
   2.8i, `INSTALL_UPGRADE_UNINSTALL.md` §2); without a reboot, run its
   `rollback.sh` by hand (it refuses to run at boot in the boot that wrote
-  it, while the rollback may still be running). *For you:* on
+  it, while the rollback may still be running). Killed before that point,
+  the new version starts at the next boot and its `rollback.sh` stays
+  pending (a later `install.sh` warns); killed after the files are back,
+  the previous version starts with no `upgrade_rolled_back` record (the
+  transaction directory, with its `rollback.sh`, stays: a later
+  `install.sh` warns). *For you:* on
   such a host, boot once with both units masked (the procedure
   `INSTALL_UPGRADE_UNINSTALL.md` §2 gives for an unfinished rollback),
   then uninstall or install. *Evidence:*

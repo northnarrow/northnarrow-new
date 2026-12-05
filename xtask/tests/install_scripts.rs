@@ -12277,7 +12277,8 @@ fn an_interrupted_rollback_is_finished_at_the_next_boot_only() {
 /// Named test (lot 2.8i): the watchdog unit's boot-time step runs the
 /// newest pending rollback.sh `--at-boot` only when a role binary is
 /// missing — every ordinary start finds both and does nothing — and never
-/// fails the start (`-`), outside the unit's sandbox (`+`).
+/// fails the start (`-`), outside the unit's sandbox (`+`); a newest
+/// rollback.sh that is not a regular file of its own (a link) is not run.
 #[test]
 fn the_watchdog_unit_finishes_an_interrupted_rollback_only_without_a_role_binary() {
     let body = read("deploy/systemd/northnarrow-watchdog.service");
@@ -12331,6 +12332,17 @@ fn the_watchdog_unit_finishes_an_interrupted_rollback_only_without_a_role_binary
     // one missing: the newest, with --at-boot; its failure fails nothing
     fs::remove_file(dir.join("bin/northnarrow-watchdog")).unwrap();
     assert_eq!(run(&cmd), (0, "1 --at-boot\n".to_string()));
+    // the newest a symbolic link (to a script elsewhere), or a directory:
+    // never run, nothing else run in its place
+    let _ = fs::remove_file(dir.join("ran"));
+    let newest = dir.join("txn/20261205T000000Z-1/rollback.sh");
+    let elsewhere = dir.join("elsewhere.sh");
+    fs::rename(&newest, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &newest).unwrap();
+    assert_eq!(run(&cmd), (0, String::new()), "a link run");
+    fs::remove_file(&newest).unwrap();
+    fs::create_dir(&newest).unwrap();
+    assert_eq!(run(&cmd), (0, String::new()), "a directory run");
     // none pending: nothing
     fs::remove_dir_all(dir.join("txn")).unwrap();
     let _ = fs::remove_file(dir.join("ran"));
