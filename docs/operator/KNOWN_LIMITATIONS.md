@@ -669,7 +669,12 @@ not cause as an incident.
   run them; it judges what members run and what their shells, Perl and
   Python read, and only lists what their other programs read), and what
   members read as data: the system's own databases
-  (accounts, name service, hosts, locale aliases, the machine id), the
+  (accounts, hosts, locale aliases, the machine id; the name service's
+  configuration, `/etc/nsswitch.conf`, which names the modules every
+  program that resolves an account loads, is frozen since lot 2.8g's
+  second re-check, with what it resolves to on EL —
+  `/etc/authselect/nsswitch.conf` — and authselect's own input,
+  `user-nsswitch.conf`), the
   SELinux policy store (`semanage` and `setsebool -P` write it), the
   package managers' sources, preferences, keys, trust store and settings
   (`/etc/apt/sources.list*`, `preferences.d`, `trusted.gpg.d`, `keyrings`,
@@ -720,7 +725,21 @@ not cause as an incident.
   not read (`/usr/local/bin`, `/etc/alternatives`' targets other than the
   frozen places, `/etc/profile.d`, where Lmod and environment-modules
   link their shell code below `/usr/share`) is never judged: what it names is frozen only if it is
-  code below a prefix of code; on a file system whose inode generation
+  code below a prefix of code — so Lmod's and environment-modules' shell
+  files below `/usr/share` (`/usr/share/lmod`, `/usr/share/Modules`),
+  which a login shell sources through those links, are not frozen: a
+  change of them by a process outside the tree during a window runs in a
+  member's login shell (`su -l`, `runuser -l`); likewise not frozen: the
+  kernel settings files `sysctl --system` and `systemd-sysctl` apply
+  (`/etc/sysctl.conf`, `/etc/sysctl.d`, `/run/sysctl.d`,
+  `/usr/lib/sysctl.d`), whose settings can name a program the kernel runs
+  (`kernel.core_pattern`'s pipe, `kernel.modprobe`) — an outsider's change
+  of them during a window takes effect when a member applies them (procps'
+  and systemd's maintainer scripts do); and the shell libraries outside
+  the frozen directories that the maintainer scripts of packages the lab
+  did not exercise source (a package's own helper below `/usr/share/<package>`
+  that its `postinst` sources, as a class: what the lab's inventory of the
+  members' reads saw is frozen or declared here); on a file system whose inode generation
   the agent does not read (any other than ext4, XFS, Btrfs and F2FS:
   tmpfs, whose numbers come from a counter, a FAT `/boot/efi`, ZFS) the
   freeze's marks are by inode number, as before, so a number such a file
@@ -745,7 +764,24 @@ not cause as an incident.
   whose `/usr` is merged by `systemd-sysext` (an overlay) cannot open a
   window while it is merged: the census refuses; so does a host whose
   system code has more than 65,536 frozen files with other names (an
-  all-hard-linked `/usr`, as an ostree deployment's), named. A layout
+  all-hard-linked `/usr`, as an ostree deployment's), named. A regular
+  file a member of the tree renames or links into the frozen code from a
+  place that is not frozen whole (a temporary renamed into place:
+  ldconfig's cache, a `sed -i` of a file in `/etc`), or makes code where
+  it is (its execute bit, its owner), is frozen by its inode for the rest
+  of the window, every other name of it with it (lot 2.8g's second
+  re-check): a write through a second name or a descriptor an outsider
+  took before is refused, signed. The member's change itself is refused,
+  signed as an impairment (`freeze_move`, the member named, never COMBAT
+  on its own), while any process maps the file shared and writable, or
+  when the table of those marks (shared with the census, 65,536) is full:
+  the package operation is run again once the mapping's holder has ended.
+  Not closed: a directory a member renames into the frozen code is frozen
+  at its new place, but a second name an outsider made before of a file
+  inside it is not marked; and a shared writable mapping whose kernel
+  check ran before the member's change and that the kernel records just
+  after it (a window of microseconds, as for the census) keeps writing the
+  file. A layout
   that mounts
   below the code refuses every window as a cover (WSL2's `/usr/lib/wsl`, a
   live system's `/usr/lib/live/mount`, an NFS `/usr/local/bin`), and so

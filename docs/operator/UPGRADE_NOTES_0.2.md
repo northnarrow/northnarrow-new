@@ -1166,3 +1166,32 @@ window's members run apply as instructions, with the window's lifts):
   authselect's own files, are held; a mask to `/dev/null` passes). The
   links of `/etc/profile.d` are not judged (Lmod and environment-modules
   link their shell code there).
+
+Since its second re-check:
+
+- Also frozen against processes outside the tree while a window is open:
+  the name service's configuration, `/etc/nsswitch.conf` (it names the
+  `libnss_*` modules every program that resolves an account loads, the
+  members' `su` and `sudo` among them), on EL with what it resolves to
+  (`/etc/authselect/nsswitch.conf`) and authselect's own input
+  (`/etc/authselect/user-nsswitch.conf`), each judged as a link at the
+  grant like the PAM stacks; and ldconfig's temporary cache,
+  `/etc/ld.so.cache~`. Run `authselect`, and the edits of configuration
+  management, outside windows or as a command of your own window: the
+  packages that add a name service (`libnss-*`, winbind, sssd) change it
+  inside their own window, as members.
+- A regular file a member renames or links into the frozen code from a
+  place that is not frozen whole, or makes code where it is, is frozen by
+  its inode for the rest of the window (every other name of it with it).
+  While any process maps that file shared and writable, the member's
+  change is refused, signed as an impairment (`freeze_move`, the member
+  named; NN-L-AT-001 High, never COMBAT on its own): end the mapping's
+  holder and run the package operation again.
+- NN-L-AT-002's record of an outsider's refused change of a file now
+  names the frozen place it met (the file itself, the frozen directory
+  above it, or the directory that holds a frozen name; else its device as
+  major:minor and its inode) and the window (its generation, and its
+  root's tgid, name and start). The record's JSON gains two optional
+  fields, `frozen_place` and `window_root`; an older reader ignores them.
+- No pinned map changes size or layout: the marks share the census's
+  table of second names (65,536).

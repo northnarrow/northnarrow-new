@@ -248,7 +248,11 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
     `/etc/environment`, `/etc/login.defs` and `login.defs.d`,
     `/etc/default/su`, `runuser` and `login`, what a login shell sources
     (`/etc/profile`, `/etc/profile.d`, EL's `/etc/bashrc`) and sudo's
-    `/etc/sudo.conf` — run `authselect` and `pam-auth-update` outside
+    `/etc/sudo.conf`; since its second re-check the name service's
+    `/etc/nsswitch.conf` (the `libnss_*` modules every program that
+    resolves an account loads), on EL with `/etc/authselect/nsswitch.conf`
+    and `user-nsswitch.conf`, and ldconfig's `/etc/ld.so.cache~` — run
+    `authselect` and `pam-auth-update` outside
     windows (`/etc/pam.d`, `/etc/authselect` and `/etc/security`
     themselves only against a rename). Running `update-crypto-policies` while
     someone's window is open is refused: run it outside windows. The
@@ -281,7 +285,17 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
     group;
   - every `binfmt_misc` file system, wherever it is mounted.
 
-  Each attempt is refused and signed High. Two more are refused to an
+  Each attempt is refused and signed High; NN-L-AT-002's record names
+  the frozen place the change met (the file, the frozen directory above
+  it, or the directory that holds a frozen name — else its device and
+  inode) and the window (its generation, its root's tgid, name and
+  start), so the owner of a refused edit knows whose window it met. A
+  file a member renames or links into the frozen code from a place not
+  frozen whole (a temporary renamed into place), or makes code where it
+  is, is frozen by its inode for the rest of the window, every other name
+  of it with it; while any process maps it shared and writable, the
+  member's change is refused, signed as an impairment (`freeze_move`):
+  end the mapping's holder and run the operation again. Two more are refused to an
   outsider while a window is open: `open_by_handle_at` (x86_64), and a
   write to a file whose place the kernel cannot read (a handle's
   disconnected entry) when it is code. Since lot 2.8e the freeze also

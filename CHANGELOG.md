@@ -1145,7 +1145,8 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   NN-L-AT-002's record of an outsider's refused change of a file during a
   window (configuration management editing `/etc/login.defs`,
   `/etc/pam.d/su` or `/etc/profile.d` while someone's
-  `unattended-upgrades` window is open) named only an inode number: it now
+  `unattended-upgrades` window is open) named only an inode number (its
+  second re-check): it now
   names the frozen place (the object, the frozen directory above it, or
   the directory holding a frozen name), its device as major:minor and
   inode, the window's generation and root (tgid, name, start), and the
@@ -1154,6 +1155,23 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   ring's pump finds both before the bus (the window's frozen paths looked
   up by their kernel keys, the window's slot and `/proc/<root>/stat`):
   new optional fields `frozen_place` and `window_root` of the record.
+  Its second re-check, also: the name service's configuration
+  (`/etc/nsswitch.conf`, and on EL `/etc/authselect/nsswitch.conf` and
+  `user-nsswitch.conf`), which names the `libnss_*` modules the members'
+  `su` and `sudo` load, was read as data and not frozen; it is now frozen
+  and judged as a link at the grant. A temporary a member renamed into the
+  frozen code (ldconfig's `/etc/ld.so.cache~`, a `sed -i` temporary of
+  `/etc`) stayed writable through a second name, a descriptor or a shared
+  writable mapping an outsider took of it before: `ld.so.cache~` is frozen
+  by name, and a lifted member's rename or link of a regular file into
+  the frozen code from a place not frozen whole, or a mode that makes one
+  code where it is, now marks the file frozen by its inode (every other
+  name of it judged frozen, each write through an old descriptor
+  refused); while the file is mapped shared and writable, the member's
+  change is refused, signed as an impairment (`freeze_move`, wire 72). The
+  rename's, link's and mode's questions are the freeze's own global
+  functions, asked from the hook unsigned: the hooks' stack chains and
+  the verifier's totals as before (lab, CAPABILITY_PROGRAM).
 - Lot 2.8e: **the window's freeze of the system code judges a file by its
   inode where its path cannot tell, and holds what root prepared before
   the window.** While a window per process tree is open, a root process
