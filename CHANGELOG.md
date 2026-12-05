@@ -1135,6 +1135,13 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   runs `su`, `runuser` and `systemd-tmpfiles` as maintainer scripts do.
   The kernel's maps of frozen objects and names hold 256 each, a quarter
   left over at the worst case (ratchets).
+  A name's code class is one global function of the eBPF object, verified
+  once per program: the fix round's rename rule had inlined it a third
+  time, and 5.15's verifier walked about 241,000 more instructions in each
+  of the 17 hooks that ask the freeze (10.97 million for every program,
+  `main` 6.85); the agent's start in Ubuntu 22.04's CI took about 13 s and
+  the watchdog's restart-ceiling test failed. Now 5.14 million on 5.15,
+  the same decisions.
 - Lot 2.8e: **the window's freeze of the system code judges a file by its
   inode where its path cannot tell, and holds what root prepared before
   the window.** While a window per process tree is open, a root process

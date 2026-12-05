@@ -17256,10 +17256,59 @@ no level changed.
       - On AlmaLinux 9, `R018` and `FIM-005` as the agent starts, and the
         file-capability rule on `dracut-install`.
       - On AlmaLinux 9, after that COMBAT had raised the posture,
-        `R003`'s kill responses to dracut's loader run from `/var/tmp`:
-        not run, since each target had already exited. This is a
-        pre-existing posture response, also seen in the fix round. On a
-        fresh agent R003 is only logged.
+        two `R003` kill responses to dracut's loader run from `/var/tmp`:
+        not run, since each target had already exited. Also seen in the
+        fix round; below COMBAT R003 is only logged. Read since as a false
+        kill in waiting (below).
 
     Each guest ended with the agent uninstalled under a tty, nothing left,
     the guest powered off.
+  - **The re-check's fix: the verifier's cost on 5.15 (#688's CI).** The
+    privileged suite on Ubuntu 22.04 failed the watchdog's restart-ceiling
+    test (`watchdog_holds_after_the_restart_ceiling`: "the restart ceiling
+    never tripped") from the fix round on. The fix round's rename rule
+    asked a name's code class a third time in `nn_tree_frozen`, inlined:
+    its byte loop was walked again for every state of the caller's, about
+    241,000 more instructions in each of the 17 hooks that ask the freeze
+    on 5.15, and the agent's start in the CI's guest went from about 4 s
+    to about 13 s; a kill loop then respawned it every 14.5 s and never
+    reached the ceiling's 5 restarts in 60 s. The code class is now one
+    global function, `nn_tree_name_is_code`, verified once per program and
+    asked at every call site (the object's own name read once for both the
+    rename rule and the class; a ratchet finds it inlined nowhere). The
+    same predicate on the same name: the same decisions and records. The
+    ceiling and the test's bound are unchanged.
+    Lab, as measured (2026-12-05, our own guests, head 8d8c68df; every
+    program's processed instructions summed, `nn-lab.sh verifier-check`;
+    `main` as lot 2.8h's round measured it):
+
+    | kernel | `main` | before (d60e7d79) | after |
+    |---|---:|---:|---:|
+    | Ubuntu 22.04 (5.15) | 6,850,325 | 10,969,483 | 5,144,865 |
+    | AlmaLinux 9 (5.14) | 5,024,289 | 9,660,234 | 3,518,720 |
+    | Ubuntu 24.04 (6.8) | 4,605,933 | 7,853,266 | 3,218,940 |
+    | Debian 13 (6.12) | not measured | 9,653,054 | 3,511,540 |
+    | Ubuntu 26.04 (7.0) | 4,918,368 | 9,569,061 | 3,402,460 |
+
+    The same programs loaded on every guest as before (22.04 149, 24.04
+    153, 26.04 152, AlmaLinux 9 154, Debian 13 152 of 157; refused only the
+    variants built for another arity and `nn_calib_override`), every stack
+    chain within 448 bytes. On Ubuntu 22.04 the restart-ceiling test
+    passed twice (the agent ready 4.8 to 5.8 s after each respawn, in our
+    nested guest). C129a–w and C133a–f on Ubuntu 22.04 and AlmaLinux 9:
+    as before (refused, signed; N/A where the distribution lacks the
+    place; C129n/o allowed); in the records, only the cases' own refusals
+    (26 on 22.04, 24 on AlmaLinux 9), the COMBAT C129a's refusal starts,
+    and the known kinds above.
+    The `R003` kills of the re-check's AlmaLinux 9 round, read again: the
+    loader's trace run (`LD_TRACE_LOADED_OBJECTS=1`) that glibc's `ldd`
+    makes for each executable `dracut-install -R` resolves in dracut's
+    staging tree (`/var/tmp/dracut.*`), during C131's kernel and initramfs
+    steps in a window. Of 65 such runs, 63 were judged "may run" and only
+    recorded; for 2 the exec pump read no environment (the loader had
+    exited) and the lineage did not name `ldd` as the parent, so R003
+    judged a program run from `/var/tmp` and, in COMBAT, asked for the
+    kill of its tree. The executor found it gone and sent nothing; a
+    loader still running would have been killed and dracut's dependency
+    resolution would have failed. A false kill of benign work, open for
+    lot 2.8j.
