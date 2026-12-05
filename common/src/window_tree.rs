@@ -1206,6 +1206,12 @@ pub const FREEZE_ASK: u64 = 1 << 8;
 /// subtree's mark met on the walk, a frozen name), whatever the object's
 /// class: no prefix's code mark counts.
 pub const FREEZE_PLACE: u64 = 1 << 9;
+/// Lot 2.8g's third re-check (N1): an outsider's change of an object that is
+/// a package manager's temporary of a frozen name ([`temp_suffix_len`]),
+/// judged so before the walk — refused at the walk's first level as the
+/// frozen name is, signed with the object's own key. Never with
+/// [`FREEZE_ASK`].
+pub const FREEZE_THROUGH: u64 = 1 << 10;
 
 /// [`moved_verdict`]'s answers: nothing to do; mark the moved file by its
 /// inode (`FROZEN_ALIASES`, the window's generation and the file's
@@ -3983,5 +3989,9 @@ mod tests {
         assert_eq!(FREEZE_PLACE & 0xff, 0);
         assert_eq!(FREEZE_ASK & FREEZE_PLACE, 0);
         assert_eq!((FREEZE_ASK | FREEZE_PLACE) >> 16, 0, "both below bit 16");
+        // lot 2.8g's third re-check: and the walk's see-through flag
+        assert_eq!(FREEZE_THROUGH & 0xff, 0);
+        assert_eq!(FREEZE_THROUGH & (FREEZE_ASK | FREEZE_PLACE), 0);
+        assert_eq!(FREEZE_THROUGH >> 16, 0, "below bit 16");
     }
 }

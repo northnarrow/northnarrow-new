@@ -1675,20 +1675,33 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
     in_order(
         body(&w, "frozen_now"),
         &[
-            "r == 1",
-            "|| (r >= 2",
-            "&& (opaque(nn_tree_temp_frozen(dentry, operation, r)) != 0",
-            "|| opaque(nn_tree_frozen_walk(dentry, operation, r)) != 0))",
+            "if r < 2 {",
+            "return r == 1;",
+            "let through = if opaque(nn_tree_temp_frozen(dentry, operation, r)) != 0 { FREEZE_THROUGH } else { 0 };",
+            "opaque(nn_tree_frozen_walk(dentry, operation | through, r)) != 0",
         ],
     )
     .unwrap();
     in_order(
         body(&w, "frozen_write_now"),
         &[
-            "r == 1",
-            "|| (r >= 2",
-            "&& (opaque(nn_tree_temp_frozen(dentry, u64::from(FS_OP_WRITE), r)) != 0",
-            "|| unsafe { walk_body(dentry, u64::from(FS_OP_WRITE), r) } != 0))",
+            "if r < 2 {",
+            "return r == 1;",
+            "let write = u64::from(FS_OP_WRITE);",
+            "let through = if opaque(nn_tree_temp_frozen(dentry, write, r)) != 0 { FREEZE_THROUGH } else { 0 };",
+            "unsafe { walk_body(dentry, write | through, r) != 0 }",
+        ],
+    )
+    .unwrap();
+    // the walk refuses such an object at its own level, signed with its key
+    in_order(
+        body(&w, "nn_tree_freeze_step"),
+        &[
+            "let through = op & FREEZE_THROUGH != 0 && opaque(u64::from(level)) == 0;",
+            "if p as u64 != dentry && (through || name_frozen_at(d, p, generation, level)) {",
+            "if op & FREEZE_ASK == 0 {",
+            "emit_attempt(operation, key);",
+            "return STEP_FROZEN;",
         ],
     )
     .unwrap();
@@ -1707,15 +1720,12 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
             "bpf_probe_read_kernel_str(key.name.as_mut_ptr() as *mut c_void, size, name as *const c_void)",
             // the frozen name's own mark, for the directory it was written for
             "let value = FROZEN_NAMES.get(&key);",
-            "if !(frozen_verdict(value, generation, 0, false) && mark_applies(value, pinode)) {",
-            // signed with the temporary's own key, else the directory's
-            "let holder = match read_ptr(d.add(off!(DENTRY_D_INODE_OFFSET))) {",
-            "None => pinode,",
-            "emit_attempt(operation as u8, signed);",
-            "1",
+            "u64::from(frozen_verdict(value, generation, 0, false) && mark_applies(value, pinode))",
         ],
     )
     .unwrap();
+    // nothing signed there: the walk signs (one signing site per program)
+    assert!(!body(&w, "nn_tree_temp_frozen").contains("emit_attempt("));
     // and its code class: a package manager's temporary by its stem's
     in_order(
         body(&w, "name_is_code"),
@@ -1756,8 +1766,10 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
             "let Some(p) = read_ptr(d.add(off!(DENTRY_D_PARENT_OFFSET))) else {",
             "return STEP_UNREAD;",
             // and the object at a frozen name, whatever its inode (a file a
-            // member replaced in the window, a directory it made)
-            "if p as u64 != dentry && name_frozen_at(d, p, generation, level) {",
+            // member replaced in the window, a directory it made); lot 2.8g's
+            // third re-check: or a package manager's temporary of one, at its
+            // own level (the walk told so)
+            "if p as u64 != dentry && (through || name_frozen_at(d, p, generation, level)) {",
             "emit_attempt(operation, key)",
             "return STEP_FROZEN;",
             "p as u64",

@@ -7234,9 +7234,11 @@ c134_granted() {   # <name>: the member's <name>.out ends rc=0
     tail -1 "$TW_DIR/$1.out" 2>/dev/null | grep -qx 'rc=0' \
         || { echo "the member's $1: $(tr '\n' ' ' < "$TW_DIR/$1.out" 2>/dev/null | cut -c1-120)"; return 1; }
 }
-c134_named() {   # <tag> <text>: a record since the case's helper started names <text> (the window's namer)
-    local d0; d0=$(cat "$OWN_DIR/$1.d0" 2>/dev/null) || { echo "no count before the helper"; return 1; }
-    tail -n +"$(( d0 + 1 ))" "$DETS" 2>/dev/null | grep -qF -- "$2" || { echo "no record names $2"; return 1; }
+c134_named() {   # <tag> <text>: the agent's NN-L-AT-002 verdict of the case's helper names <text> (the window's
+                 # namer: the reasoning the journal carries, not the detection's stored fields)
+    local hp; hp=$(cat "$OWN_DIR/$1.pid" 2>/dev/null) || { echo "no pid of the helper"; return 1; }
+    jentry northnarrow-agent "$(agent_pid 0)" WARN "VERDICT (rule) rule=NN-L-AT-002_TreeWindowRecord " "-10min" \
+        | grep -F "process $hp " | grep -qF -- "$2" || { echo "no NN-L-AT-002 verdict of process $hp names $2"; return 1; }
 }
 c134_member_done() {   # <name> <secs>: the member's <name> ended (its .done), rc=0
     local i

@@ -80,7 +80,7 @@ use northnarrow_common::window_tree::{
 use northnarrow_common::window_tree::{
     alias_frozen, canary_word, census_block, census_counts, code_name_tail, code_object, device_frozen, device_mark_key,
     temp_suffix_len, TEMP_SUFFIX,
-    freeze_move_word, freeze_refuses, mark_word, moved_refuses, moved_verdict, FREEZE_ASK, FREEZE_PLACE, MOVED_LET,
+    freeze_move_word, freeze_refuses, mark_word, moved_refuses, moved_verdict, FREEZE_ASK, FREEZE_PLACE, FREEZE_THROUGH, MOVED_LET,
     MOVED_MARK,
     frozen_umount_sign, frozen_verdict, held_sign, held_verdict, inode_rule_judges, intent_follows, inode_rule_refuses, inode_rule_signs, is_handle_open,
     mark_is_this_inode, kernel_object_fs, lease_applies, pseudo_file, shared_mapping, BINFMTFS_MAGIC, CENSUS_BLOCK_WORDS,
@@ -631,11 +631,13 @@ pub extern "C" fn nn_tree_name_frozen_at(dentry: u64, parent: u64, generation: u
 /// request `request` ([`walk_request`]: the window's generation) of an
 /// outsider's `operation` — never a member's question ([`FREEZE_ASK`]: a
 /// member's temporary is its own, and its move into place is marked as
-/// before, [`member_moves_in`]). Signed with the temporary's own key (the
-/// window ring's namer names the frozen name and the temporary), the
-/// directory's while it does not exist. 1 when refused. A global function
-/// called beside the walk, never inside it (the hooks' stack chains): the
-/// stem's key in its own frame.
+/// before, [`member_moves_in`]). 1 when the stem is frozen: the walk then
+/// runs with [`FREEZE_THROUGH`] and refuses the object at its first level,
+/// signed there with its own key (the window ring's namer names the frozen
+/// name and the temporary) — nothing signed here: one signing site per
+/// program, the verifier's totals within the lot's budget. A global
+/// function called beside the walk, never inside it (the hooks' stack
+/// chains): the stem's key in its own frame.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn nn_tree_temp_frozen(dentry: u64, operation: u64, request: u64) -> u64 {
@@ -682,17 +684,7 @@ pub extern "C" fn nn_tree_temp_frozen(dentry: u64, operation: u64, request: u64)
             return 0;
         }
         let value = FROZEN_NAMES.get(&key);
-        if !(frozen_verdict(value, generation, 0, false) && mark_applies(value, pinode)) {
-            return 0;
-        }
-        // the temporary's own inode, or the directory's
-        let holder = match read_ptr(d.add(off!(DENTRY_D_INODE_OFFSET))) {
-            Some(i) => i,
-            None => pinode,
-        };
-        let signed = crate::inode_protect::read_inode_key(holder as *const c_void).unwrap_or(InodeKey { dev: 0, ino: 0 });
-        crate::inode_protect::emit_attempt(operation as u8, signed);
-        1
+        u64::from(frozen_verdict(value, generation, 0, false) && mark_applies(value, pinode))
     }
 }
 
@@ -1131,14 +1123,16 @@ fn walk_request(generation: u64, code: bool) -> u64 {
 ///
 /// Lot 2.8g's third re-check (N1): before the walk, the object as a package
 /// manager's temporary of a frozen name ([`nn_tree_temp_frozen`]: an
-/// outsider's change only) — a third global function beside them.
+/// outsider's change only, a third global function beside them) — the walk
+/// told so ([`FREEZE_THROUGH`]) refuses and signs it at its first level.
 #[inline(always)]
 pub(crate) fn frozen_now(dentry: u64, operation: u64, subject: u64, force: u64) -> bool {
     let r = opaque(nn_tree_frozen(dentry, operation, subject, force));
-    r == 1
-        || (r >= 2
-            && (opaque(nn_tree_temp_frozen(dentry, operation, r)) != 0
-                || opaque(nn_tree_frozen_walk(dentry, operation, r)) != 0))
+    if r < 2 {
+        return r == 1;
+    }
+    let through = if opaque(nn_tree_temp_frozen(dentry, operation, r)) != 0 { FREEZE_THROUGH } else { 0 };
+    opaque(nn_tree_frozen_walk(dentry, operation | through, r)) != 0
 }
 
 /// The fix round of #654: [`frozen_now`] for a write itself
@@ -1150,11 +1144,13 @@ pub(crate) fn frozen_now(dentry: u64, operation: u64, subject: u64, force: u64) 
 #[inline(always)]
 pub(crate) fn frozen_write_now(dentry: u64) -> bool {
     let r = opaque(nn_tree_frozen_write(dentry));
+    if r < 2 {
+        return r == 1;
+    }
+    let write = u64::from(FS_OP_WRITE);
+    let through = if opaque(nn_tree_temp_frozen(dentry, write, r)) != 0 { FREEZE_THROUGH } else { 0 };
     // SAFETY: the walk reads through the helper only.
-    r == 1
-        || (r >= 2
-            && (opaque(nn_tree_temp_frozen(dentry, u64::from(FS_OP_WRITE), r)) != 0
-                || unsafe { walk_body(dentry, u64::from(FS_OP_WRITE), r) } != 0))
+    unsafe { walk_body(dentry, write | through, r) != 0 }
 }
 
 /// The fix round of #654 (P2-2): the freeze's walk from `dentry` (a scalar)
@@ -1351,8 +1347,15 @@ pub extern "C" fn nn_tree_freeze_step(dentry: u64, generation: u64, level: u64, 
         // lot 2.8g's fix round: and its name in its directory — the object
         // a member put at a frozen name in the window (a file a package
         // replaced, a directory it made) is frozen as the name is, whatever
-        // its inode (a file system's root, its own parent, has none)
-        if p as u64 != dentry && name_frozen_at(d, p, generation, level) {
+        // its inode (a file system's root, its own parent, has none); lot
+        // 2.8g's third re-check (N1): an outsider's object that is a package
+        // manager's temporary of a frozen name ([`nn_tree_temp_frozen`]'s
+        // answer, [`FREEZE_THROUGH`]) as that name, at its own level
+        // (the level's test on a register the compiler cannot reason
+        // about: known 0 on one path, it specialised a second copy of the
+        // name's check — the verifier's cost of every hook)
+        let through = op & FREEZE_THROUGH != 0 && opaque(u64::from(level)) == 0;
+        if p as u64 != dentry && (through || name_frozen_at(d, p, generation, level)) {
             if op & FREEZE_ASK == 0 {
                 let key = match read_ptr(d.add(off!(DENTRY_D_INODE_OFFSET)))
                     .and_then(|i| crate::inode_protect::read_inode_key(i as *const c_void))
