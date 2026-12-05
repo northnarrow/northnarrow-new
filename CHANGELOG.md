@@ -1142,6 +1142,18 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   `main` 6.85); the agent's start in Ubuntu 22.04's CI took about 13 s and
   the watchdog's restart-ceiling test failed. Now 5.14 million on 5.15,
   the same decisions.
+  NN-L-AT-002's record of an outsider's refused change of a file during a
+  window (configuration management editing `/etc/login.defs`,
+  `/etc/pam.d/su` or `/etc/profile.d` while someone's
+  `unattended-upgrades` window is open) named only an inode number: it now
+  names the frozen place (the object, the frozen directory above it, or
+  the directory holding a frozen name), its device as major:minor and
+  inode, the window's generation and root (tgid, name, start), and the
+  guide's section "The window per process tree"; a change the agent could
+  not place names its device and inode and what it may be. The window
+  ring's pump finds both before the bus (the window's frozen paths looked
+  up by their kernel keys, the window's slot and `/proc/<root>/stat`):
+  new optional fields `frozen_place` and `window_root` of the record.
 - Lot 2.8e: **the window's freeze of the system code judges a file by its
   inode where its path cannot tell, and holds what root prepared before
   the window.** While a window per process tree is open, a root process

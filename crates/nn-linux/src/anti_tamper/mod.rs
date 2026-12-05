@@ -71,6 +71,10 @@ pub mod successor;
 /// trusted-installer FS-pin override (fills the `FS_GRANT`
 /// stub the recon flagged).
 pub mod trusted_installer;
+/// Lot 2.8g (the review of #688, D): an outsider's refused change of a
+/// file in the window's ring named for its reader — the frozen place, the
+/// window's root — by the window ring's pump.
+pub mod window_names;
 /// Lot 2.3a: the programs of the trusted-installer window per process tree
 /// and what a tree window needs of the kernel.
 pub mod window_tree;

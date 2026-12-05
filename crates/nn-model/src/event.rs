@@ -621,7 +621,44 @@ pub enum Event {
         cpu: u32,
         /// `CLOCK_BOOTTIME` ns.
         boot_ns: u64,
+        /// Lot 2.8g (the review of #688, D): an outsider's refused change of
+        /// a file ([`FsProtectOperation::changes_a_file`]) — the frozen
+        /// place its object is (`target_dev`, `detail`: the frozen object
+        /// itself, the frozen directory the kernel's walk met above it, or
+        /// the directory that holds a frozen name), one of the window's
+        /// frozen paths as the window's pump found it on this host when the
+        /// record came. `None`: not one of them (an object below a frozen
+        /// place, one put at a frozen name inside the window, a file the
+        /// agent protects outside any window too), or not a file's refusal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frozen_place: Option<String>,
+        /// Lot 2.8g (the review of #688, D): the root of the window an
+        /// outsider's change of a file was refused in, as the window's pump
+        /// read it while the window of the record's generation was open
+        /// (`None`: not read — the window closed since, no slot to read, or
+        /// not a file's refusal).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_root: Option<WindowRoot>,
     },
+}
+
+/// Lot 2.8g (the review of #688, D): the root of a trusted-installer window
+/// per process tree, as an outsider's refusal names it
+/// ([`Event::WindowRecord`]'s `window_root`): the process the window's
+/// grant names — what the window is for (`unattended-upgr`, `dnf-automatic`,
+/// `apt`) — so that the owner of the refused change (configuration
+/// management) knows whose window it met.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowRoot {
+    /// Its tgid, as the window's grant names it.
+    pub tgid: u32,
+    /// Its start (`wire::start_ticks`), as the grant names it.
+    pub start_ticks: u64,
+    /// Its name (`/proc/<tgid>/stat`'s `comm`), read while the process of
+    /// that tgid had the grant's start; `None`: not read (gone, another
+    /// process on its tgid, unreadable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comm: Option<String>,
 }
 
 /// Lot 2.3a: [`Event::WindowRecord`]'s kind (`wire::WINDOW_EVENT_*`, by the
@@ -1721,6 +1758,91 @@ impl FsProtectOperation {
         }
     }
 
+    /// Lot 2.8g (the review of #688, D): whether this is a change of a file
+    /// system object named by its inode (`target_dev`, `target_ino`: the
+    /// object's device and inode, as the kernel keys them) — what the
+    /// trusted-installer window's freeze of the system code refuses a
+    /// process outside its tree (lot 2.3b, D5), as the agent's own files'
+    /// changes are. A process's tgid, a signal, a BPF object's id, a
+    /// sysctl's value, a read are not. Exhaustive on purpose: a new
+    /// operation decides.
+    pub fn changes_a_file(&self) -> bool {
+        match self {
+            Self::Unlink
+            | Self::Rmdir
+            | Self::Rename
+            | Self::Setattr
+            | Self::Ioctl
+            | Self::Write
+            | Self::Create
+            | Self::Link
+            | Self::Symlink
+            | Self::Mkdir
+            | Self::Mknod
+            | Self::Xattr
+            | Self::SharedMap
+            | Self::SharedMapUnfollowed
+            | Self::AncestorRename
+            | Self::FreezeMount
+            | Self::FreezeHandle
+            | Self::FreezeHold => true,
+            Self::BpfMap
+            | Self::BpfLink
+            | Self::Signal
+            | Self::Ptrace
+            | Self::Kexec
+            | Self::Read
+            | Self::CgroupMove
+            | Self::CgroupKill
+            | Self::CgroupFreeze
+            | Self::CgroupLimit
+            | Self::CgroupV1
+            | Self::OomAdj
+            | Self::Rlimit
+            | Self::Sched
+            | Self::Nice
+            | Self::Ioprio
+            | Self::CgroupJoin
+            | Self::Sysctl
+            | Self::SysctlValue
+            | Self::SysctlOptOut
+            | Self::Kprobes
+            | Self::Lockdown
+            | Self::KernelTaint
+            | Self::SysctlRootAttach
+            | Self::SysctlRootProg
+            | Self::ExemptInjection
+            | Self::BpfHandle
+            | Self::BpfProgType
+            | Self::BpfProgOptOut
+            | Self::BpfUnseen
+            | Self::BpfBaseline
+            | Self::Sigio
+            | Self::CpuConfined
+            | Self::BpfHeldLoad
+            | Self::BpfHeldUse
+            | Self::SoleTraceSummary
+            | Self::Mount
+            | Self::MountWindow
+            | Self::MountNoted
+            | Self::PtraceRead
+            | Self::Sysrq
+            | Self::SysrqWindow
+            | Self::RoleUnmarked
+            | Self::BpfCgroupAttach
+            | Self::KernelRead
+            | Self::PerfEvent
+            | Self::BdevWrite
+            | Self::BdevRead
+            | Self::FatalSignal
+            | Self::FdReceive
+            | Self::BdevWriteNoted
+            | Self::BdevPassthrough
+            | Self::BdevPassthroughNoted
+            | Self::Unknown(_) => false,
+        }
+    }
+
     /// Lot 356 (pre-alpha F3-8): `common::wire::is_sole_trace` of this
     /// operation — the only trace of something the agent let through (a
     /// window's held load or its outliving, the kernel-state round's
@@ -2325,6 +2447,9 @@ impl From<&crate::wire::WindowEventRaw> for Event {
             seq: raw.seq,
             cpu: raw.cpu,
             boot_ns: raw.boot_ns,
+            // named by the window's pump (nn-linux), not the ring
+            frozen_place: None,
+            window_root: None,
         }
     }
 }
@@ -2860,7 +2985,10 @@ mod tests {
                 seq,
                 cpu,
                 boot_ns,
+                frozen_place,
+                window_root,
             } => {
+                assert_eq!((frozen_place, window_root), (&None, &None));
                 assert_eq!(
                     (
                         *tgid,
@@ -2913,6 +3041,132 @@ mod tests {
         let json = serde_json::to_string(&e).unwrap();
         assert!(!json.contains("operation"), "{json}");
         assert!(!json.contains("target_dev"), "{json}");
+        // lot 2.8g (the review of #688, D): nor the names the pump gives
+        assert!(!json.contains("frozen_place"), "{json}");
+        assert!(!json.contains("window_root"), "{json}");
+    }
+
+    /// Lot 2.8g (the review of #688, D, named): the frozen place and the
+    /// window's root the pump names survive the JSON encoding; a record of
+    /// an older agent (neither written) reads back with neither.
+    #[test]
+    fn a_window_record_s_place_and_root_survive_the_json_encoding() {
+        let raw = crate::wire::WindowEventRaw {
+            seq: 2,
+            boot_ns: 9,
+            generation: 5,
+            start_ticks: 77,
+            detail: 1234,
+            tgid: 4242,
+            cpu: 0,
+            kind: crate::wire::WINDOW_EVENT_OUTSIDER_REFUSED,
+            class: crate::wire::DENIAL_WINDOW_OUTSIDER,
+            operation: crate::wire::FS_OP_WRITE,
+            _pad: 0,
+            target_dev: 0x0080_0001,
+        };
+        let older = serde_json::to_string(&Event::from(&raw)).unwrap();
+        let mut e = Event::from(&raw);
+        if let Event::WindowRecord {
+            frozen_place,
+            window_root,
+            ..
+        } = &mut e
+        {
+            *frozen_place = Some("/etc/login.defs".to_string());
+            *window_root = Some(WindowRoot {
+                tgid: 812,
+                start_ticks: 4711,
+                comm: Some("unattended-upgr".to_string()),
+            });
+        }
+        let json = serde_json::to_string(&e).unwrap();
+        assert!(
+            json.contains("\"frozen_place\":\"/etc/login.defs\"")
+                && json.contains("\"comm\":\"unattended-upgr\""),
+            "{json}"
+        );
+        match serde_json::from_str::<Event>(&json).unwrap() {
+            Event::WindowRecord {
+                frozen_place,
+                window_root,
+                ..
+            } => {
+                assert_eq!(frozen_place.as_deref(), Some("/etc/login.defs"));
+                assert_eq!(
+                    window_root,
+                    Some(WindowRoot {
+                        tgid: 812,
+                        start_ticks: 4711,
+                        comm: Some("unattended-upgr".to_string()),
+                    })
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        match serde_json::from_str::<Event>(&older).unwrap() {
+            Event::WindowRecord {
+                frozen_place,
+                window_root,
+                ..
+            } => assert_eq!((frozen_place, window_root), (None, None)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Lot 2.8g (the review of #688, D): a change of a file is what the
+    /// freeze's hooks sign (an inode's key); a process's, a signal's, a BPF
+    /// object's or a read's record is not.
+    #[test]
+    fn a_change_of_a_file_is_the_freeze_s_operations() {
+        use crate::wire::{
+            FS_OP_BPF_MAP, FS_OP_CGROUP_MOVE, FS_OP_CREATE, FS_OP_FREEZE_HANDLE, FS_OP_FREEZE_HOLD,
+            FS_OP_FREEZE_MOUNT, FS_OP_IOCTL, FS_OP_LINK, FS_OP_MKDIR, FS_OP_MKNOD, FS_OP_MOUNT,
+            FS_OP_OOM_ADJ, FS_OP_PTRACE, FS_OP_PTRACE_READ, FS_OP_READ, FS_OP_RENAME, FS_OP_RMDIR,
+            FS_OP_SETATTR, FS_OP_SHARED_MAP, FS_OP_SHARED_MAP_UNFOLLOWED, FS_OP_SIGNAL,
+            FS_OP_SYMLINK, FS_OP_SYSCTL_VALUE, FS_OP_UNLINK, FS_OP_WRITE, FS_OP_XATTR,
+        };
+        for byte in [
+            FS_OP_UNLINK,
+            FS_OP_RMDIR,
+            FS_OP_RENAME,
+            FS_OP_SETATTR,
+            FS_OP_IOCTL,
+            FS_OP_WRITE,
+            FS_OP_CREATE,
+            FS_OP_LINK,
+            FS_OP_SYMLINK,
+            FS_OP_MKDIR,
+            FS_OP_MKNOD,
+            FS_OP_XATTR,
+            FS_OP_SHARED_MAP,
+            FS_OP_SHARED_MAP_UNFOLLOWED,
+            FS_OP_FREEZE_MOUNT,
+            FS_OP_FREEZE_HANDLE,
+            FS_OP_FREEZE_HOLD,
+        ] {
+            assert!(
+                FsProtectOperation::from_wire(byte).changes_a_file(),
+                "{byte}"
+            );
+        }
+        for byte in [
+            FS_OP_SIGNAL,
+            FS_OP_PTRACE,
+            FS_OP_PTRACE_READ,
+            FS_OP_READ,
+            FS_OP_CGROUP_MOVE,
+            FS_OP_OOM_ADJ,
+            FS_OP_BPF_MAP,
+            FS_OP_SYSCTL_VALUE,
+            FS_OP_MOUNT,
+            0xfe,
+        ] {
+            assert!(
+                !FsProtectOperation::from_wire(byte).changes_a_file(),
+                "{byte}"
+            );
+        }
     }
 
     /// Lot 356: the model's sole traces are the wire's, byte for byte.

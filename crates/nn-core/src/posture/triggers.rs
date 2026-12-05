@@ -5687,6 +5687,8 @@ mod tests {
             seq: 1,
             cpu: 0,
             boot_ns: 1,
+            frozen_place: None,
+            window_root: None,
         };
         assert!(det.detect(&record, &[]).is_empty());
     }
