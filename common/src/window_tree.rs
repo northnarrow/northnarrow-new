@@ -810,6 +810,75 @@ pub fn code_name_tail(last: u64, prev: u64, n: usize) -> bool {
         && byte_from_end(last, prev, j + 2) == b'.'
 }
 
+/// Lot 2.8g's third re-check (N1): how long a package manager's temporary
+/// suffix is — dpkg's `.dpkg-new` (a file of a package unpacked and not yet
+/// renamed into place: a configuration file kept so until the package is
+/// configured) and `.dpkg-tmp` (its backup of the file it replaces), rpm's
+/// `;` and the transaction's id in 8 lowercase hexadecimal digits (rpm's
+/// `";%08x"`: each file written so, then renamed into place).
+pub const TEMP_SUFFIX: usize = 9;
+
+/// dpkg's two temporary suffixes after their dot, each as a little-endian
+/// word ([`le`]): the last 8 bytes of a name, as the kernel reads them.
+const DPKG_NEW: u64 = le(b"dpkg-new");
+const DPKG_TMP: u64 = le(b"dpkg-tmp");
+
+/// Lot 2.8g's third re-check (N1): the length of the package manager's
+/// temporary suffix ([`TEMP_SUFFIX`]) a name of `n` bytes whose end is
+/// `last` and `prev` ([`byte_from_end`]) ends with — `.dpkg-new`,
+/// `.dpkg-tmp`, or `;` and 8 lowercase hexadecimal digits — after a stem of
+/// one byte at least; 0 for any other name. The freeze judges such a
+/// temporary of a frozen name as the name itself (the kernel's
+/// `name_frozen_at`), and its stem's class as the code's
+/// ([`code_name_tail`]): a package manager writes the new content there
+/// before it renames it into place, and what another process wrote into it
+/// would be installed as it is.
+#[inline(always)]
+pub fn temp_suffix_len(last: u64, prev: u64, n: usize) -> usize {
+    if n <= TEMP_SUFFIX {
+        return 0;
+    }
+    let mark = byte_from_end(last, prev, 8);
+    if mark == b'.' && (last == DPKG_NEW || last == DPKG_TMP) {
+        return TEMP_SUFFIX;
+    }
+    if mark != b';' {
+        return 0;
+    }
+    let mut j = 0;
+    while j < 8 {
+        let b = byte_from_end(last, prev, j);
+        if !(b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return 0;
+        }
+        j += 1;
+    }
+    TEMP_SUFFIX
+}
+
+/// [`temp_suffix_len`] of `name` as the host reads it: its stem (the name
+/// without the package manager's temporary suffix), `None` for any other
+/// name (the window ring's namer: a refused change of a frozen name's
+/// temporary named with the frozen name).
+pub fn temp_stem(name: &[u8]) -> Option<&[u8]> {
+    let (last, prev, n) = name_words_from_end(name);
+    match temp_suffix_len(last, prev, n) {
+        0 => None,
+        cut => Some(&name[..n - cut]),
+    }
+}
+
+/// Whether the freeze judges `name` as code's (the kernel's
+/// `name_is_code`, the host's tests): [`code_name_tail`] of the name, or of
+/// its stem when it is a package manager's temporary ([`temp_stem`]: dpkg's
+/// `x.py.dpkg-new`, rpm's `x.py;6578abcd`, code below a system prefix
+/// before it is renamed into place).
+pub fn freeze_name_is_code(name: &[u8]) -> bool {
+    let named = temp_stem(name).unwrap_or(name);
+    let (last, prev, n) = name_words_from_end(named);
+    code_name_tail(last, prev, n)
+}
+
 /// [`code_name_tail`]'s two words of `name` (the host's tests, and what
 /// the kernel reads).
 pub const fn name_words_from_end(name: &[u8]) -> (u64, u64, usize) {
@@ -1177,6 +1246,22 @@ pub const fn moved_verdict(
         Some(n) if (n as i32) <= 0 => MOVED_MARK,
         _ => MOVED_REFUSE,
     }
+}
+
+/// Lot 2.8g's third re-check (N2): a refused move's record word
+/// (`FS_OP_FREEZE_MOVE`'s `target_dev`): the moved file's device (the
+/// kernel's, 32 bits) and, above it, the member's operation refused —
+/// `FS_OP_RENAME`, `FS_OP_LINK` or `FS_OP_SETATTR` (a mode or an owner that
+/// makes the file code where it is). [`freeze_move_parts`] reads it.
+#[inline(always)]
+pub const fn freeze_move_word(dev: u64, op: u8) -> u64 {
+    (dev & 0xffff_ffff) | ((op as u64) << 32)
+}
+
+/// [`freeze_move_word`]'s device and operation (0: a record of a build
+/// that did not carry it).
+pub const fn freeze_move_parts(word: u64) -> (u32, u8) {
+    ((word & 0xffff_ffff) as u32, ((word >> 32) & 0xff) as u8)
 }
 
 /// Whether the move [`moved_verdict`] answered `verdict` for is refused,
@@ -3515,6 +3600,84 @@ mod tests {
         assert_eq!(byte_from_end(l, p, 8), b'a');
         assert_eq!(byte_from_end(l, p, 15), b'3');
         assert_eq!(byte_from_end(l, p, 16), 0);
+    }
+
+    /// Lot 2.8g's third re-check (N2, named): a refused move's record word
+    /// carries the moved file's device (the kernel's 32 bits) and the
+    /// member's operation above it, read back whole; a word of a build
+    /// that carried no operation reads 0.
+    #[test]
+    fn a_refused_move_s_word_carries_the_device_and_the_operation() {
+        use crate::wire::{FS_OP_LINK, FS_OP_RENAME, FS_OP_SETATTR};
+        let dev = (259u64 << 20) | 0x1_0002;
+        for op in [FS_OP_RENAME, FS_OP_LINK, FS_OP_SETATTR] {
+            let w = freeze_move_word(dev, op);
+            assert_eq!(freeze_move_parts(w), (dev as u32, op), "{op}");
+            assert_eq!(w & 0xffff_ffff, dev, "{op}");
+        }
+        assert_eq!(freeze_move_parts(dev), (dev as u32, 0));
+        // a device word with high bits set keeps only the kernel's 32
+        assert_eq!(freeze_move_parts(freeze_move_word(u64::MAX, FS_OP_LINK)), (u32::MAX, FS_OP_LINK));
+    }
+
+    /// Lot 2.8g's third re-check (N1, named): a package manager's
+    /// temporary of a name — dpkg's `.dpkg-new` and `.dpkg-tmp`, rpm's `;`
+    /// and its transaction's id in 8 lowercase hexadecimal digits — is told
+    /// by its last 9 bytes, after a stem of one byte at least, and judged
+    /// by its stem; dpkg's and rpm's final names (`.dpkg-old`,
+    /// `.dpkg-dist`, `.rpmnew`), look-alikes and a suffix alone are not.
+    #[test]
+    fn a_package_manager_s_temporary_is_judged_by_its_stem() {
+        for (n, stem) in [
+            ("su.dpkg-new", "su"),
+            ("login.defs.dpkg-tmp", "login.defs"),
+            ("runuser;6578abcd", "runuser"),
+            ("a;00000000", "a"),
+            ("nsswitch.conf;deadbeef", "nsswitch.conf"),
+            ("x.dpkg-new.dpkg-new", "x.dpkg-new"),
+            ("a-frozen-name-of-thirty-one-byt.dpkg-new", "a-frozen-name-of-thirty-one-byt"),
+        ] {
+            assert_eq!(temp_stem(n.as_bytes()), Some(stem.as_bytes()), "{n}");
+            let (l, p, k) = words(n);
+            assert_eq!(temp_suffix_len(l, p, k), TEMP_SUFFIX, "{n}");
+        }
+        for n in [
+            "su.dpkg-old",
+            "su.dpkg-dist",
+            "su.rpmnew",
+            "su.rpmsave",
+            "su;6578ABCD",
+            "su;6578abc",
+            "su;6578abcg",
+            "su;;578abcd",
+            "su:6578abcd",
+            ".dpkg-new",
+            ";6578abcd",
+            "dpkg-new",
+            "su.dpkg-newx",
+            "su_dpkg-new",
+            "su-dpkg-tmp",
+            "su.ucf-new",
+            "su",
+            "",
+        ] {
+            assert_eq!(temp_stem(n.as_bytes()), None, "{n}");
+        }
+        // the code class through the temporary: its stem's
+        for n in [
+            "x.py.dpkg-new",
+            "Debconf.pm.dpkg-tmp",
+            "lib.sh;6578abcd",
+            "libx.so.6.dpkg-new",
+            "libstdc++.so.6.0.30;deadbeef",
+            "e1000e.ko.zst.dpkg-new",
+        ] {
+            assert!(freeze_name_is_code(n.as_bytes()), "{n}");
+        }
+        for n in ["README.dpkg-new", "x.json;6578abcd", "x.py.dpkg-old", "x.py.rpmnew", "x.dpkg-new"] {
+            assert!(!freeze_name_is_code(n.as_bytes()), "{n}");
+        }
+        assert!(freeze_name_is_code(b"x.py") && !freeze_name_is_code(b"x.txt"));
     }
 
     /// The fix round of #654: a code-class object is a root-owned regular

@@ -1558,7 +1558,7 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
             "return false;",
             "if frozen_now(subject, ask | FREEZE_PLACE, 0, 0) {",
             "return false;",
-            "opaque(nn_tree_moved_in(subject)) != 0",
+            "opaque(nn_tree_moved_in(subject, dest, u64::from(op))) != 0",
         ],
     )
     .unwrap();
@@ -1566,16 +1566,31 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
         body(&w, "nn_tree_moved_in"),
         &[
             "tree_open(g,",
-            "let verdict = moved_verdict(mode, true, false, mapping_count(inode));",
+            // lot 2.8g's third re-check (N5): an unread inode refused as an
+            // unread mapping is (a regular file, mapped), never let through
+            "let inode = read_ptr(d.add(off!(DENTRY_D_INODE_OFFSET)));",
+            "Some(i) => (inode_class(i).0, mapping_count(i)),",
+            "None => (0, None),",
+            "let verdict = moved_verdict(mode, true, false, mapped);",
             "if verdict == MOVED_LET {",
             "if verdict == MOVED_MARK && key.ino != 0 {",
             "let value = [generation, mark_word(0, igen)];",
             "marked = FROZEN_ALIASES.insert(&key, &value, 0).is_ok();",
             "if !moved_refuses(verdict, marked) {",
-            "emit_attempt(FS_OP_FREEZE_MOVE, key);",
+            // (N2) signed with the member's operation, and the window's
+            // record by the place the file was put
+            "FS_OP_FREEZE_MOVE,",
+            "dev: freeze_move_word(key.dev, op),",
+            "emit_window_event(",
+            "WINDOW_EVENT_MEMBER_REFUSED,",
+            "DENIAL_WINDOW_KEPT,",
         ],
     )
     .unwrap();
+    assert!(
+        !body(&w, "nn_tree_moved_in").contains("DENTRY_D_INODE_OFFSET))) else {\n            return 0;"),
+        "an unread inode lets the move through"
+    );
     in_order(
         body(&ip, "try_inode_rename"),
         &[
@@ -1651,12 +1666,63 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
         body(&w, "census")
             .contains("region == CENSUS_CODE && opaque(nn_tree_name_is_code(dentry as u64)) != 0")
     );
-    assert!(
-        body(&w, "frozen_now").contains("r == 1 || (r >= 2 && opaque(nn_tree_frozen_walk(dentry,")
-    );
-    assert!(
-        body(&w, "frozen_write_now").contains("r == 1 || (r >= 2 && unsafe { walk_body(dentry,")
-    );
+    // lot 2.8g's third re-check (N1): a package manager's temporary of a
+    // frozen name judged before the walk, a global function beside it
+    in_order(
+        body(&w, "frozen_now"),
+        &[
+            "r == 1",
+            "|| (r >= 2",
+            "&& (opaque(nn_tree_temp_frozen(dentry, operation, r)) != 0",
+            "|| opaque(nn_tree_frozen_walk(dentry, operation, r)) != 0))",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&w, "frozen_write_now"),
+        &[
+            "r == 1",
+            "|| (r >= 2",
+            "&& (opaque(nn_tree_temp_frozen(dentry, u64::from(FS_OP_WRITE), r)) != 0",
+            "|| unsafe { walk_body(dentry, u64::from(FS_OP_WRITE), r) } != 0))",
+        ],
+    )
+    .unwrap();
+    assert!(w.contains(
+        "#[unsafe(no_mangle)]\n#[inline(never)]\npub extern \"C\" fn nn_tree_temp_frozen(dentry: u64, operation: u64, request: u64) -> u64 {"
+    ));
+    in_order(
+        body(&w, "nn_tree_temp_frozen"),
+        &[
+            // an outsider's change only, in an open window's walk request
+            "if d.is_null() || operation & FREEZE_ASK != 0 || request & 2 == 0 {",
+            "let generation = request >> 2;",
+            "if len <= TEMP_SUFFIX || len > TEMP_SUFFIX + 31 {",
+            "if temp_suffix_len(end_word(name, len), end_word(name, len - 8), len) == 0 {",
+            "let size = (((len - TEMP_SUFFIX) & 31) + 1) as u32;",
+            "bpf_probe_read_kernel_str(key.name.as_mut_ptr() as *mut c_void, size, name as *const c_void)",
+            // the frozen name's own mark, for the directory it was written for
+            "let value = FROZEN_NAMES.get(&key);",
+            "if !(frozen_verdict(value, generation, 0, false) && mark_applies(value, pinode)) {",
+            // signed with the temporary's own key, else the directory's
+            "let holder = match read_ptr(d.add(off!(DENTRY_D_INODE_OFFSET))) {",
+            "None => pinode,",
+            "emit_attempt(operation as u8, signed);",
+            "1",
+        ],
+    )
+    .unwrap();
+    // and its code class: a package manager's temporary by its stem's
+    in_order(
+        body(&w, "name_is_code"),
+        &[
+            "if temp_suffix_len(last, prev, len) != 0 {",
+            "n = len - TEMP_SUFFIX;",
+            "last = end_word(name, n);",
+            "code_name_tail(last, prev, n)",
+        ],
+    )
+    .unwrap();
     assert!(body(&w, "nn_tree_frozen_walk").contains("walk_body(dentry, operation, request)"));
     in_order(
         body(&w, "walk_body"),

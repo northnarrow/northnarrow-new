@@ -26,6 +26,20 @@
 //!   `/proc/<tgid>/stat` only while the process of that tgid has the
 //!   grant's start.
 //!
+//! - **A package manager's temporary** (lot 2.8g's third re-check, N1). A
+//!   key found at no frozen path is looked for among the temporaries of the
+//!   frozen names (`su.dpkg-new`, `runuser;6578abcd`: the kernel refuses an
+//!   outsider's change of one as of the frozen name, signed with the
+//!   temporary's own key): each frozen name's directory listed once, the
+//!   names that are a temporary of one of its frozen names
+//!   (`common::window_tree::temp_stem`) keyed as a frozen path is. Named
+//!   `<frozen name> (through its package manager's temporary <name>)`; one
+//!   renamed into place since is found at its frozen path.
+//! - **A member's refusal** (N2): the window's record of a member's move
+//!   into the frozen code refused (`member_refused`) is keyed by the place
+//!   the file was put — the object there, else its directory — and named
+//!   the same way.
+//!
 //! What is not found is left `None`: the rule then names the device
 //! (major:minor) and the inode, and a root not read.
 
@@ -76,7 +90,8 @@ impl WindowNamer {
         let Some((key, generation)) = file_refusal(e) else {
             return;
         };
-        let place = frozen_place_of(key, &frozen_paths(), &place_key, &is_link);
+        let place = frozen_place_of(key, &frozen_paths(), &place_key, &is_link)
+            .or_else(|| temp_place_of(key, &frozen_name_dirs(), &list_names, &place_key));
         let root = self
             .slot()
             .and_then(|g| window_root_of(&g, generation, &proc_root));
@@ -100,13 +115,15 @@ impl WindowNamer {
 
 /// The key (the kernel's: its device's low 32 bits, its inode) and the
 /// window's generation of an outsider's refused change of a file in the
-/// window's ring (`nn_model::FsProtectOperation::changes_a_file`); `None`
-/// for any other event or record — a refusal of a process (its target a
-/// tgid), a record that refuses nothing.
+/// window's ring (`nn_model::FsProtectOperation::changes_a_file`), or of a
+/// member's move into the frozen code refused (lot 2.8g's third re-check,
+/// N2: by the place it was put); `None` for any other event or record — a
+/// refusal of a process (its target a tgid), a record that refuses
+/// nothing.
 pub fn file_refusal(e: &Event) -> Option<(InodeKey, u64)> {
     match e {
         Event::WindowRecord {
-            kind: WindowRecordKind::OutsiderRefused,
+            kind: WindowRecordKind::OutsiderRefused | WindowRecordKind::MemberRefused,
             operation: Some(op),
             generation,
             detail,
@@ -162,6 +179,71 @@ pub fn frozen_place_of(
         by_link.get_or_insert(p);
     }
     by_link.map(str::to_string)
+}
+
+/// Lot 2.8g's third re-check (N1): each directory of the window's frozen
+/// names (`nn_core::anti_tamper::trusted_installer::frozen_names`) with the
+/// names frozen in it, each directory once.
+pub fn frozen_name_dirs() -> Vec<(&'static str, Vec<&'static str>)> {
+    let mut out: Vec<(&'static str, Vec<&'static str>)> = Vec::new();
+    for (dir, name, _) in nn_core::anti_tamper::trusted_installer::frozen_names() {
+        match out.iter_mut().find(|(d, _)| *d == dir) {
+            Some((_, names)) => {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            None => out.push((dir, vec![name])),
+        }
+    }
+    out
+}
+
+/// Lot 2.8g's third re-check (N1): the frozen name whose package manager's
+/// temporary (`common::window_tree::temp_stem`: `su.dpkg-new`,
+/// `runuser;6578abcd`) has the record's `key` — each directory of `dirs`
+/// listed (`list`), its names that are a temporary of one of the names
+/// frozen there keyed (`key_of`, as [`place_key`]) and compared, the
+/// device on the low 32 bits the record carries — as
+/// `<dir>/<name> (through its package manager's temporary <dir>/<temp>)`.
+/// `None` when none is, or for a key the kernel did not read (0:0).
+pub fn temp_place_of(
+    key: InodeKey,
+    dirs: &[(&str, Vec<&str>)],
+    list: &dyn Fn(&Path) -> Vec<std::ffi::OsString>,
+    key_of: &dyn Fn(&Path) -> Option<InodeKey>,
+) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt as _;
+    if key.dev == 0 && key.ino == 0 {
+        return None;
+    }
+    for (dir, names) in dirs {
+        for entry in list(Path::new(dir)) {
+            let bytes = entry.as_bytes();
+            let Some(stem) = common::window_tree::temp_stem(bytes) else {
+                continue;
+            };
+            let Some(name) = names.iter().find(|n| n.as_bytes() == stem) else {
+                continue;
+            };
+            let path = Path::new(dir).join(&entry);
+            if key_of(&path).is_some_and(|k| k.ino == key.ino && k.dev & 0xffff_ffff == key.dev) {
+                let frozen = Path::new(dir).join(name);
+                return Some(format!(
+                    "{} (through its package manager's temporary {})",
+                    frozen.display(),
+                    path.display()
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// The names in the directory `dir` (none when unreadable), read beneath
+/// the views the agent anchored at its start (`kernel_roots::read_dir`).
+fn list_names(dir: &Path) -> Vec<std::ffi::OsString> {
+    antitamper_bpf::kernel_roots::read_dir(dir).unwrap_or_default()
 }
 
 /// Whether `path`'s own last name is a symbolic link (read without
@@ -409,6 +491,86 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// Lot 2.8g's third re-check (N1, named): a refused change of a
+    /// package manager's temporary of a frozen name (dpkg's `.dpkg-new`,
+    /// rpm's `;<id>`), signed with the temporary's own key, is named with
+    /// the frozen name and the temporary; a temporary of a name not frozen
+    /// there, the frozen file itself, a key on another device and a key the
+    /// kernel did not read name nothing; this host's own frozen names'
+    /// directories are listed, each once.
+    #[test]
+    fn a_frozen_name_s_temporary_is_named_with_the_frozen_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_str().unwrap().to_string();
+        for n in ["su", "su.dpkg-new", "runuser;6578abcd", "other.dpkg-new", "su.dpkg-old"] {
+            std::fs::write(tmp.path().join(n), n).unwrap();
+        }
+        let dirs = vec![(dir.as_str(), vec!["su", "runuser"])];
+        let key = |n: &str| {
+            let k = place_key(&tmp.path().join(n)).expect(n);
+            InodeKey {
+                dev: k.dev & 0xffff_ffff,
+                ino: k.ino,
+            }
+        };
+        let name = |k: InodeKey| temp_place_of(k, &dirs, &list_names, &place_key);
+        assert_eq!(
+            name(key("su.dpkg-new")),
+            Some(format!(
+                "{dir}/su (through its package manager's temporary {dir}/su.dpkg-new)"
+            ))
+        );
+        assert_eq!(
+            name(key("runuser;6578abcd")),
+            Some(format!(
+                "{dir}/runuser (through its package manager's temporary {dir}/runuser;6578abcd)"
+            ))
+        );
+        for n in ["other.dpkg-new", "su.dpkg-old", "su"] {
+            assert_eq!(name(key(n)), None, "{n}");
+        }
+        let k = key("su.dpkg-new");
+        assert_eq!(name(InodeKey { dev: k.dev ^ 1, ino: k.ino }), None);
+        assert_eq!(name(InodeKey { dev: 0, ino: 0 }), None);
+        // the window's own frozen names, by their directories
+        let host = frozen_name_dirs();
+        let at = |d: &str| host.iter().find(|(x, _)| *x == d).map(|(_, n)| n.clone());
+        assert!(at("/etc/pam.d").is_some_and(|n| n.contains(&"su") && n.contains(&"other")));
+        assert!(at("/etc").is_some_and(|n| n.contains(&"login.defs") && n.contains(&"nsswitch.conf")));
+        assert_eq!(host.iter().filter(|(d, _)| *d == "/etc").count(), 1);
+    }
+
+    /// Lot 2.8g's third re-check (N2, named): the window's record of a
+    /// member's move refused is a file's refusal the namer names, by the
+    /// place the file was put.
+    #[test]
+    fn a_member_s_refused_move_is_named_by_its_place() {
+        let raw = common::wire::WindowEventRaw {
+            seq: 1,
+            boot_ns: 1,
+            generation: 7,
+            start_ticks: 77,
+            detail: 1234,
+            tgid: 4242,
+            cpu: 0,
+            kind: common::wire::WINDOW_EVENT_MEMBER_REFUSED,
+            class: common::wire::DENIAL_WINDOW_KEPT,
+            operation: common::wire::FS_OP_RENAME,
+            _pad: 0,
+            target_dev: 0x80_0001,
+        };
+        assert_eq!(
+            file_refusal(&Event::from(&raw)),
+            Some((
+                InodeKey {
+                    dev: 0x80_0001,
+                    ino: 1234
+                },
+                7
+            ))
+        );
     }
 
     /// `/proc/<pid>/stat`'s `comm` may hold spaces and parentheses: the

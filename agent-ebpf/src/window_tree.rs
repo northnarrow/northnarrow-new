@@ -79,7 +79,9 @@ use northnarrow_common::window_tree::{
 };
 use northnarrow_common::window_tree::{
     alias_frozen, canary_word, census_block, census_counts, code_name_tail, code_object, device_frozen, device_mark_key,
-    freeze_refuses, mark_word, moved_refuses, moved_verdict, FREEZE_ASK, FREEZE_PLACE, MOVED_LET, MOVED_MARK,
+    temp_suffix_len, TEMP_SUFFIX,
+    freeze_move_word, freeze_refuses, mark_word, moved_refuses, moved_verdict, FREEZE_ASK, FREEZE_PLACE, MOVED_LET,
+    MOVED_MARK,
     frozen_umount_sign, frozen_verdict, held_sign, held_verdict, inode_rule_judges, intent_follows, inode_rule_refuses, inode_rule_signs, is_handle_open,
     mark_is_this_inode, kernel_object_fs, lease_applies, pseudo_file, shared_mapping, BINFMTFS_MAGIC, CENSUS_BLOCK_WORDS,
     CENSUS_CANARY, CENSUS_CANARY_READ, CENSUS_CODE, CENSUS_HIT, CENSUS_HITS, CENSUS_SEEN, CENSUS_SUBTREE,
@@ -96,7 +98,8 @@ use northnarrow_common::wire::{
     FS_OP_CGROUP_FREEZE, FS_OP_FREEZE_MOUNT, FS_OP_IOCTL, FROZEN_IGEN, LEASE_REMOVE, WINDOW_EVENT_LEASE_USED, WINDOW_LEASES_MAX,
     FS_OP_CGROUP_KILL, FS_OP_READ, FS_OP_SHARED_MAP, FS_OP_SHARED_MAP_UNFOLLOWED, FS_OP_WRITE, FS_OP_FREEZE_MOVE,
     DENIAL_WINDOW_NONE, DENIAL_WINDOW_OUTSIDER, FS_OP_FD_RECEIVE, FS_OP_PTRACE,
-    WINDOW_EVENT_CLOSE, WINDOW_EVENT_EVICTION, WINDOW_EVENT_OUTSIDER_REFUSED,
+    WINDOW_EVENT_CLOSE, WINDOW_EVENT_EVICTION, WINDOW_EVENT_OUTSIDER_REFUSED, WINDOW_EVENT_MEMBER_REFUSED,
+    DENIAL_WINDOW_KEPT,
 };
 
 use crate::btf_offsets::{
@@ -616,6 +619,83 @@ pub extern "C" fn nn_tree_name_frozen_at(dentry: u64, parent: u64, generation: u
     u64::from(name_frozen_at(dentry as *const u8, parent as *const u8, generation, 0))
 }
 
+/// Lot 2.8g's third re-check (N1): an outsider's change of a package
+/// manager's temporary of a frozen name — dpkg's `<name>.dpkg-new` (a
+/// configuration file between its package's unpack and its configure, a
+/// file of a package being unpacked) and `.dpkg-tmp`, rpm's `<name>;<id>`
+/// (`window_tree::temp_suffix_len`) — refused as of the frozen name
+/// itself: what the package manager wrote there is renamed into the
+/// frozen name as it is, and a temporary outside the frozen directories
+/// was judged by its own place (a SelfOnly directory, a prefix's code
+/// class). Asked for the object `dentry` itself (a scalar), for the walk
+/// request `request` ([`walk_request`]: the window's generation) of an
+/// outsider's `operation` — never a member's question ([`FREEZE_ASK`]: a
+/// member's temporary is its own, and its move into place is marked as
+/// before, [`member_moves_in`]). Signed with the temporary's own key (the
+/// window ring's namer names the frozen name and the temporary), the
+/// directory's while it does not exist. 1 when refused. A global function
+/// called beside the walk, never inside it (the hooks' stack chains): the
+/// stem's key in its own frame.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nn_tree_temp_frozen(dentry: u64, operation: u64, request: u64) -> u64 {
+    // SAFETY: the dentries, the name and the inodes are read through the
+    // helper only; the map is this object's.
+    unsafe {
+        let d = dentry as *const u8;
+        if d.is_null() || operation & FREEZE_ASK != 0 || request & 2 == 0 {
+            return 0;
+        }
+        let generation = request >> 2;
+        let Some(parent) = read_ptr(d.add(off!(DENTRY_D_PARENT_OFFSET))) else {
+            return 0;
+        };
+        if parent as u64 == dentry {
+            return 0;
+        }
+        let Some(pinode) = read_ptr(parent.add(off!(DENTRY_D_INODE_OFFSET))) else {
+            return 0;
+        };
+        let q = d.add(off!(DENTRY_D_NAME_OFFSET));
+        let Some(len) = read_u32(q.add(off!(QSTR_LEN_OFFSET))) else {
+            return 0;
+        };
+        let Some(name) = read_ptr(q.add(off!(QSTR_NAME_OFFSET))) else {
+            return 0;
+        };
+        // the stem at most the 31 bytes a frozen name's key holds
+        let len = len as usize;
+        if len <= TEMP_SUFFIX || len > TEMP_SUFFIX + 31 {
+            return 0;
+        }
+        if temp_suffix_len(end_word(name, len), end_word(name, len - 8), len) == 0 {
+            return 0;
+        }
+        let Some(dir) = crate::inode_protect::read_inode_key(pinode as *const c_void) else {
+            return 0;
+        };
+        let mut key = FrozenName { dir, name: [0u64; 4] };
+        // the stem and its terminating NUL: 2..=32 bytes, a bound the
+        // verifier sees
+        let size = (((len - TEMP_SUFFIX) & 31) + 1) as u32;
+        if generated::bpf_probe_read_kernel_str(key.name.as_mut_ptr() as *mut c_void, size, name as *const c_void) <= 0 {
+            return 0;
+        }
+        let value = FROZEN_NAMES.get(&key);
+        if !(frozen_verdict(value, generation, 0, false) && mark_applies(value, pinode)) {
+            return 0;
+        }
+        // the temporary's own inode, or the directory's
+        let holder = match read_ptr(d.add(off!(DENTRY_D_INODE_OFFSET))) {
+            Some(i) => i,
+            None => pinode,
+        };
+        let signed = crate::inode_protect::read_inode_key(holder as *const c_void).unwrap_or(InodeKey { dev: 0, ino: 0 });
+        crate::inode_protect::emit_attempt(operation as u8, signed);
+        1
+    }
+}
+
 /// The fix round of #654 (P2-2): whether `dentry`'s name ends as code's
 /// (`window_tree::code_name_tail`): its last 16 bytes read into
 /// two words (`byte_from_end`'s layout: no stack byte indexed by a
@@ -635,9 +715,18 @@ fn name_is_code(dentry: *const u8) -> bool {
         if len == 0 || len > 255 {
             return false;
         }
-        let last = end_word(name, len);
-        let prev = if len > 8 { end_word(name, len - 8) } else { 0 };
-        code_name_tail(last, prev, len)
+        let mut last = end_word(name, len);
+        let mut prev = if len > 8 { end_word(name, len - 8) } else { 0 };
+        let mut n = len;
+        // lot 2.8g's third re-check (N1): a package manager's temporary
+        // (`x.py.dpkg-new`, `x.py;6578abcd`) by its stem's class — the code
+        // it becomes once renamed into place
+        if temp_suffix_len(last, prev, len) != 0 {
+            n = len - TEMP_SUFFIX;
+            last = end_word(name, n);
+            prev = if n > 8 { end_word(name, n - 8) } else { 0 };
+        }
+        code_name_tail(last, prev, n)
     }
 }
 
@@ -917,7 +1006,7 @@ pub(crate) fn member_moves_in(op: u8, subject: u64, dest: u64, force: bool) -> b
     if frozen_now(subject, ask | FREEZE_PLACE, 0, 0) {
         return false;
     }
-    opaque(nn_tree_moved_in(subject)) != 0
+    opaque(nn_tree_moved_in(subject, dest, u64::from(op))) != 0
 }
 
 /// Lot 2.8g's second re-check (P1-B): the object `dentry` (a scalar) a
@@ -935,9 +1024,21 @@ pub(crate) fn member_moves_in(op: u8, subject: u64, dest: u64, force: bool) -> b
 /// descriptor of it is judged at each write by the descriptor's name
 /// (`file_permission`), so the mark holds it too. 1 when refused. A
 /// global function: one call per such move.
+///
+/// Lot 2.8g's third re-check: (N5) a moved object whose inode cannot be
+/// read is refused as an unread mapping is — never put into the code
+/// unmarked (the hooks ask it of a positive dentry only: the kernel
+/// refuses a rename or a link of a name with no inode, and a setattr has
+/// one, before their hooks); (N2) the refusal signed with what was
+/// refused — the member's operation `op` (`FS_OP_RENAME`, `FS_OP_LINK`,
+/// `FS_OP_SETATTR`) in the record's device word above the device
+/// (`window_tree::freeze_move_word`), and the window's record of it
+/// (`WINDOW_EVENT_MEMBER_REFUSED`) keyed by `dest` (a scalar dentry: the
+/// object there, else its directory), whose frozen place the window ring's
+/// namer names.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub extern "C" fn nn_tree_moved_in(dentry: u64) -> u64 {
+pub extern "C" fn nn_tree_moved_in(dentry: u64, dest: u64, op: u64) -> u64 {
     // SAFETY: the dentry and its inode are read through the helper only;
     // the map is this object's.
     unsafe {
@@ -953,25 +1054,62 @@ pub extern "C" fn nn_tree_moved_in(dentry: u64) -> u64 {
             return 0;
         }
         let generation = g.generation;
-        let Some(inode) = read_ptr(d.add(off!(DENTRY_D_INODE_OFFSET))) else {
-            return 0;
+        // N5: unread, a regular file (mode 0) with an unread mapping
+        let inode = read_ptr(d.add(off!(DENTRY_D_INODE_OFFSET)));
+        let (mode, mapped) = match inode {
+            Some(i) => (inode_class(i).0, mapping_count(i)),
+            None => (0, None),
         };
-        let (mode, _, _) = inode_class(inode);
-        let verdict = moved_verdict(mode, true, false, mapping_count(inode));
+        let verdict = moved_verdict(mode, true, false, mapped);
         if verdict == MOVED_LET {
             return 0;
         }
-        let key = crate::inode_protect::read_inode_key(inode as *const c_void).unwrap_or(InodeKey { dev: 0, ino: 0 });
+        let key = match inode {
+            Some(i) => crate::inode_protect::read_inode_key(i as *const c_void).unwrap_or(InodeKey { dev: 0, ino: 0 }),
+            None => InodeKey { dev: 0, ino: 0 },
+        };
         let mut marked = false;
         if verdict == MOVED_MARK && key.ino != 0 {
-            let igen = crate::bpf_defense::inode_generation(inode);
-            let value = [generation, mark_word(0, igen)];
-            marked = FROZEN_ALIASES.insert(&key, &value, 0).is_ok();
+            if let Some(i) = inode {
+                let igen = crate::bpf_defense::inode_generation(i);
+                let value = [generation, mark_word(0, igen)];
+                marked = FROZEN_ALIASES.insert(&key, &value, 0).is_ok();
+            }
         }
         if !moved_refuses(verdict, marked) {
             return 0;
         }
-        crate::inode_protect::emit_attempt(FS_OP_FREEZE_MOVE, key);
+        let op = op as u8;
+        crate::inode_protect::emit_attempt(
+            FS_OP_FREEZE_MOVE,
+            InodeKey {
+                dev: freeze_move_word(key.dev, op),
+                ino: key.ino,
+            },
+        );
+        // N2: the window's record, by the place the file was put
+        let dd = dest as *const u8;
+        let place = match read_ptr(dd.add(off!(DENTRY_D_INODE_OFFSET))) {
+            Some(i) => Some(i),
+            None => read_ptr(dd.add(off!(DENTRY_D_PARENT_OFFSET)))
+                .and_then(|p| read_ptr(p.add(off!(DENTRY_D_INODE_OFFSET)))),
+        };
+        let pkey = match place {
+            Some(i) => crate::inode_protect::read_inode_key(i as *const c_void).unwrap_or(InodeKey { dev: 0, ino: 0 }),
+            None => InodeKey { dev: 0, ino: 0 },
+        };
+        let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
+        let start = process_start(bpf_get_current_task() as *const u8).unwrap_or(0);
+        emit_window_event(
+            WINDOW_EVENT_MEMBER_REFUSED,
+            DENIAL_WINDOW_KEPT,
+            op,
+            generation,
+            tgid,
+            start,
+            pkey.ino,
+            pkey.dev as u32,
+        );
         1
     }
 }
@@ -990,10 +1128,17 @@ fn walk_request(generation: u64, code: bool) -> u64 {
 /// refused by the freeze — [`nn_tree_frozen`], then its walk when it asks
 /// for one. Two global functions called one after the other, never nested:
 /// each hook's stack chain holds one of them.
+///
+/// Lot 2.8g's third re-check (N1): before the walk, the object as a package
+/// manager's temporary of a frozen name ([`nn_tree_temp_frozen`]: an
+/// outsider's change only) — a third global function beside them.
 #[inline(always)]
 pub(crate) fn frozen_now(dentry: u64, operation: u64, subject: u64, force: u64) -> bool {
     let r = opaque(nn_tree_frozen(dentry, operation, subject, force));
-    r == 1 || (r >= 2 && opaque(nn_tree_frozen_walk(dentry, operation, r)) != 0)
+    r == 1
+        || (r >= 2
+            && (opaque(nn_tree_temp_frozen(dentry, operation, r)) != 0
+                || opaque(nn_tree_frozen_walk(dentry, operation, r)) != 0))
 }
 
 /// The fix round of #654: [`frozen_now`] for a write itself
@@ -1006,7 +1151,10 @@ pub(crate) fn frozen_now(dentry: u64, operation: u64, subject: u64, force: u64) 
 pub(crate) fn frozen_write_now(dentry: u64) -> bool {
     let r = opaque(nn_tree_frozen_write(dentry));
     // SAFETY: the walk reads through the helper only.
-    r == 1 || (r >= 2 && unsafe { walk_body(dentry, u64::from(FS_OP_WRITE), r) } != 0)
+    r == 1
+        || (r >= 2
+            && (opaque(nn_tree_temp_frozen(dentry, u64::from(FS_OP_WRITE), r)) != 0
+                || unsafe { walk_body(dentry, u64::from(FS_OP_WRITE), r) } != 0))
 }
 
 /// The fix round of #654 (P2-2): the freeze's walk from `dentry` (a scalar)

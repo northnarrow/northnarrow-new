@@ -678,6 +678,10 @@ pub enum WindowRecordKind {
     GraceClose,
     /// A process outside the tree refused while the window is open.
     OutsiderRefused,
+    /// Lot 2.8g's third re-check (N2): a member's change refused by the
+    /// freeze of the system code (a file put there while mapped shared
+    /// and writable, or unmarkable), by the place it was put.
+    MemberRefused,
     /// A kind this build does not know (forward-compatible).
     Unknown(u8),
 }
@@ -687,7 +691,8 @@ impl WindowRecordKind {
         use crate::wire::{
             WINDOW_EVENT_CLOSE, WINDOW_EVENT_CONTROLLED_STOP, WINDOW_EVENT_EVICTION,
             WINDOW_EVENT_GRACE_CLOSE, WINDOW_EVENT_GRANT, WINDOW_EVENT_LEASE_ARMED,
-            WINDOW_EVENT_LEASE_USED, WINDOW_EVENT_OUTSIDER_REFUSED, WINDOW_EVENT_RENEWAL,
+            WINDOW_EVENT_LEASE_USED, WINDOW_EVENT_MEMBER_REFUSED, WINDOW_EVENT_OUTSIDER_REFUSED,
+            WINDOW_EVENT_RENEWAL,
         };
         match byte {
             WINDOW_EVENT_GRANT => Self::Grant,
@@ -699,6 +704,7 @@ impl WindowRecordKind {
             WINDOW_EVENT_EVICTION => Self::Eviction,
             WINDOW_EVENT_GRACE_CLOSE => Self::GraceClose,
             WINDOW_EVENT_OUTSIDER_REFUSED => Self::OutsiderRefused,
+            WINDOW_EVENT_MEMBER_REFUSED => Self::MemberRefused,
             other => Self::Unknown(other),
         }
     }
@@ -715,6 +721,7 @@ impl WindowRecordKind {
             Self::Eviction => "eviction",
             Self::GraceClose => "grace_close",
             Self::OutsiderRefused => "outsider_refused",
+            Self::MemberRefused => "member_refused",
             Self::Unknown(_) => "unknown",
         }
     }

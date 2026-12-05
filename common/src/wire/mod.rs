@@ -1364,7 +1364,14 @@ pub const WINDOW_EVENT_LEASE_USED: u8 = 6;
 pub const WINDOW_EVENT_EVICTION: u8 = 7;
 pub const WINDOW_EVENT_GRACE_CLOSE: u8 = 8;
 pub const WINDOW_EVENT_OUTSIDER_REFUSED: u8 = 9;
-pub const WINDOW_EVENT_KINDS: [(u8, &str); 9] = [
+/// Lot 2.8g's third re-check (N2): a lifted member's change refused by the
+/// freeze (`FS_OP_FREEZE_MOVE`: a file put into the frozen code while it is
+/// mapped shared and writable, or unmarkable) — `operation` the member's
+/// own (`FS_OP_RENAME`, `FS_OP_LINK`, `FS_OP_SETATTR`), `detail` and
+/// `target_dev` the place it was put (the object there, else its
+/// directory), class `DENIAL_WINDOW_KEPT`.
+pub const WINDOW_EVENT_MEMBER_REFUSED: u8 = 10;
+pub const WINDOW_EVENT_KINDS: [(u8, &str); 10] = [
     (WINDOW_EVENT_GRANT, "grant"),
     (WINDOW_EVENT_RENEWAL, "renewal"),
     (WINDOW_EVENT_CLOSE, "close"),
@@ -1374,6 +1381,7 @@ pub const WINDOW_EVENT_KINDS: [(u8, &str); 9] = [
     (WINDOW_EVENT_EVICTION, "eviction"),
     (WINDOW_EVENT_GRACE_CLOSE, "grace_close"),
     (WINDOW_EVENT_OUTSIDER_REFUSED, "outsider_refused"),
+    (WINDOW_EVENT_MEMBER_REFUSED, "member_refused"),
 ];
 
 /// The name of a [`WindowEventRaw::kind`].
@@ -3975,7 +3983,10 @@ mod tests {
             assert_eq!(window_event_kind_name(*k), Some(*name));
         }
         assert_eq!(window_event_kind_name(0), None);
-        assert_eq!(window_event_kind_name(10), None);
+        // the first number past the kinds (lot 2.8g's third re-check named
+        // 10, `member_refused`)
+        assert_eq!(window_event_kind_name(WINDOW_EVENT_KINDS.len() as u8 + 1), None);
+        assert_eq!(window_event_kind_name(WINDOW_EVENT_MEMBER_REFUSED), Some("member_refused"));
         assert_eq!(core::mem::size_of::<WindowEventRaw>(), 56);
         // lot 2.8h: the refusal's device took four bytes of the padding —
         // the size and every older field's place unchanged
