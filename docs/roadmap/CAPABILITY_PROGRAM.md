@@ -17312,3 +17312,90 @@ no level changed.
     loader still running would have been killed and dracut's dependency
     resolution would have failed. A false kill of benign work, open for
     lot 2.8j.
+  - **Its second re-check (#688).** Two P1s. The name service's
+    configuration (`/etc/nsswitch.conf`, EL's `/etc/authselect/nsswitch.conf`
+    and `user-nsswitch.conf`) names the `libnss_*` modules every member that
+    resolves an account loads, and was declared as data: it is now frozen
+    and judged as a link at the grant. A temporary a member renames into
+    the frozen code (ldconfig's `/etc/ld.so.cache~`, dpkg's `.dpkg-new`, a
+    `sed -i` temporary) stayed writable through a second name, a
+    descriptor or a shared writable mapping an outsider took of it before:
+    `ld.so.cache~` is frozen by name, and a lifted member's rename or link
+    of a regular file into the frozen code from a place not frozen whole,
+    or a mode that makes one code where it is, marks the file frozen by its
+    inode for the window; while the file is mapped shared and writable, or
+    when the mark finds no room, the member's change is refused, signed
+    `freeze_move` (an impairment). NN-L-AT-002 now names an outsider's
+    refused file (its frozen place) and the window (generation, root).
+    EL 9's `/etc/pki/tls/openssl.d` and `pam_env.conf.d` are frozen; the
+    rest of the class (Lmod's and environment-modules' shell code below
+    `/usr/share`, `sysctl.d`, maintainer-script shell libraries,
+    `/run/modprobe.d`, a directory a member renames into the code) is
+    declared in KNOWN_LIMITATIONS. Mutants: 33, each caught by a named
+    test (one after its ratchet was tightened: a mutant that kept the link
+    rule's call but never took its answer).
+    Lab, as measured (2026-12-05, our own guests; Ubuntu 24.04, Debian 13,
+    22.04 and 26.04 on head 410da1c5, AlmaLinux 9 on ff81e6df — the same
+    eBPF object, the same code but the two P3 entries — and again on the
+    final code, c0d3ca1d; the whole signed record of each round read):
+
+    | case (outsider, window open unless said) | Ubuntu 24.04 (6.8) | AlmaLinux 9 (5.14) | Debian 13 (6.12) |
+    |---|---|---|---|
+    | C129a–w, C130a–i, C132a–b, C133a–f | as before | as before | not run |
+    | C133g a comment appended to `nsswitch.conf` | refused, signed | refused, signed | not run |
+    | C133h a file made in EL 9's `openssl.d`; C133i `pam_env.conf.d` made where absent (its name frozen) | not run | refused, signed | not run |
+    | C134a, b a file the member renamed into `/etc/ld.so.conf.d`, written through the outsider's second name made before, and through a descriptor opened before | refused, signed | refused, signed | refused, signed |
+    | C134c the member's rename of a file the outsider maps shared and writable | the rename refused, signed `freeze_move` | the same | the same |
+    | C134d ldconfig renamed the outsider's `ld.so.cache~` over the cache; a write through the outsider's second name | refused, signed | refused, signed | refused, signed |
+    | C134e, f a file the member linked into the code, or made 0755 in `/usr/local/bin`; a write through the outsider's name | refused, signed | refused, signed | refused, signed |
+    | C134g the member's renames, link, mode and ldconfig (control) | granted | granted | granted |
+    | C131, every step's return code 0, no deviation: files judged (frozen, declared) | 161 (151, 10) | 162 (94, 68) | 85 (81, 4) |
+    | C131 ELF reads under `/etc` (frozen, declared, neither) | 114 (56, 24, 34) | 68 (20, 20, 28) | 80 (47, 10, 23) |
+    | the benign harness on a fresh agent, B01–B30 | every case passed | every case passed (B15, B30 N/A) | every case passed |
+
+    `nsswitch.conf` moved from declared to frozen in every inventory; the
+    "neither" reads are the data and the copies of the round before, and
+    files members made and removed in the window (dpkg's `.dpkg-new`
+    temporaries inside frozen directories; AlmaLinux 9's SELinux policy
+    store, `ld.so.cache~` and a `sed -i` temporary of `/etc/sysconfig`).
+    The new benign cases: B28 an operator's edit of `nsswitch.conf` outside
+    a window (and, on EL, `authselect`), B29 the same by a window's tree,
+    B30 a package's conffile in `/etc/profile.d` upgraded by dpkg (its
+    `.dpkg-new` renamed into place) in a window. On AlmaLinux 9 the first run's B28 and B29
+    failed in the harness, not the agent (nothing refused or signed):
+    authselect 1.2 has no `opt-out`, so the select's files stayed on the
+    guest (put back by hand); the harness now puts the host's files back
+    from a listing taken before, and both passed on the final code.
+    Every program through each guest's verifier (Ubuntu 22.04 149, 24.04
+    153, 26.04 152, AlmaLinux 9 154, Debian 13 152 of 157; refused only the
+    variants built for another arity and `nn_calib_override`), every stack
+    chain within 448 bytes; the processed instructions, summed, against the
+    re-check fix's head:
+
+    | kernel | 8d8c68df | 410da1c5 |
+    |---|---:|---:|
+    | Ubuntu 22.04 (5.15) | 5,144,865 | 5,165,690 (+0.4%) |
+    | AlmaLinux 9 (5.14) | 3,518,720 | 3,548,444 (+0.8%) |
+    | Ubuntu 24.04 (6.8) | 3,218,940 | 3,239,964 (+0.7%) |
+    | Debian 13 (6.12) | 3,511,540 | 3,541,262 (+0.8%) |
+    | Ubuntu 26.04 (7.0) | 3,402,460 | 3,432,312 (+0.9%) |
+
+    On Ubuntu 22.04 the restart-ceiling test passed twice (the agent ready
+    4.6 to 5.5 s after each respawn). Every signed refusal or COMBAT in the
+    records is a case's own or a known kind: the cases' refusals (35 on
+    24.04, 33 on AlmaLinux 9, 6 on Debian 13, C134c's `freeze_move` among
+    them); the COMBAT C129a's refusal starts (on Debian 13, C134a's);
+    `fatal_signal` records (Low, let through, recorded so every end of a
+    protected process has one): the agent's deny self-test ending the
+    helper it registered as protected, as the agent starts and then about
+    every minute (the ones inside C129e's, C129r's and C134f's windows
+    among them), and PID 1 stopping the watchdog for the install's
+    restart; needrestart's reads of the agent's process; the BPF
+    inventory and systemd-networkd's sysctl monitor; `R011`/`R018` of the
+    kernel's module tooling (on AlmaLinux 9 `os-prober`'s `modprobe` in
+    C131's `grub2-mkconfig`) and of COMBAT's own `nft` load; `CHAIN-008`
+    of the fetches; on AlmaLinux 9 `FIM-005` as the agent starts and the
+    file-capability rule on `dracut-install`, and `R003` on dracut's
+    `ldd` trace runs, recorded only this time (lot 2.8j). Each guest ended
+    with the agent uninstalled under a tty, nothing left, the guest
+    powered off.

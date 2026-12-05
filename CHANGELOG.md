@@ -1171,7 +1171,10 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   change is refused, signed as an impairment (`freeze_move`, wire 72). The
   rename's, link's and mode's questions are the freeze's own global
   functions, asked from the hook unsigned: the hooks' stack chains and
-  the verifier's totals as before (lab, CAPABILITY_PROGRAM).
+  the verifier's totals as before (lab, CAPABILITY_PROGRAM). EL 9's
+  `/etc/pki/tls/openssl.d` (the drop-ins its `openssl.cnf` includes) and
+  `pam_env`'s `/etc/security/pam_env.conf.d` (read through libeconf) are
+  frozen too.
 - Lot 2.8e: **the window's freeze of the system code judges a file by its
   inode where its path cannot tell, and holds what root prepared before
   the window.** While a window per process tree is open, a root process
