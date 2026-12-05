@@ -2786,14 +2786,10 @@ mod tests {
             "{}",
             v.reasoning
         );
-        // the section the text sends the reader to is the guide's
-        let guide = include_str!("../../../../../docs/operator/NN_ADMIN.md");
-        assert!(
-            guide
-                .lines()
-                .any(|l| l.starts_with('#') && l.ends_with(" The window per process tree")),
-            "NN_ADMIN.md lost its section \"The window per process tree\""
-        );
+        // the section the text sends the reader to is the guide's: held by
+        // xtask/tests/operator_docs.rs (section_references_after_a_guide_name_exist
+        // reads this file), not by an include here — the privileged suites
+        // are built from nn-core and would rebuild on every guide edit
     }
 
     /// Lot 2.8g (the review of #688, D, named): a change the pump could

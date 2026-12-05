@@ -1581,7 +1581,7 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
         &[
             "frozen(new_s, FS_OP_RENAME, old_s, false)",
             "return -EPERM;",
-            "crate::window_tree::member_moves_in(FS_OP_RENAME, old_s, new_s, false)",
+            "if crate::window_tree::member_moves_in(FS_OP_RENAME, old_s, new_s, false) {",
             "return -EPERM;",
         ],
     )
@@ -1593,7 +1593,9 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
         &[
             "frozen(crate::window_tree::raw_arg(&ctx, 0), FS_OP_LINK, 0, false)",
             "return -EPERM;",
-            "crate::window_tree::member_moves_in(",
+            // the call is the condition itself (a mutant `if false && …`
+            // kept the call's text: E06 of the second re-check's round)
+            "if crate::window_tree::member_moves_in(",
             "FS_OP_LINK,",
             "crate::window_tree::raw_arg(&ctx, 0),",
             "crate::window_tree::raw_arg(&ctx, 2),",

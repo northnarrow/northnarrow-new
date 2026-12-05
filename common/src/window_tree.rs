@@ -3819,6 +3819,6 @@ mod tests {
         assert_eq!(FREEZE_ASK & 0xff, 0);
         assert_eq!(FREEZE_PLACE & 0xff, 0);
         assert_eq!(FREEZE_ASK & FREEZE_PLACE, 0);
-        assert!(FREEZE_ASK | FREEZE_PLACE < 1 << 16);
+        assert_eq!((FREEZE_ASK | FREEZE_PLACE) >> 16, 0, "both below bit 16");
     }
 }

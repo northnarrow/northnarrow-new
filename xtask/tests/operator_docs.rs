@@ -473,6 +473,9 @@ fn section_references_after_a_guide_name_exist() {
             "docs/TAPPA7_PREREQ.md",
             "docs/integration-test-runbook.md",
             "crates/nn-linux/src/host_hardening.rs",
+            // lot 2.8g's second re-check: NN-L-AT-002's text sends the
+            // admin to NN_ADMIN.md, "The window per process tree"
+            "crates/nn-core/src/decision/rules/anti_tamper.rs",
         ]
         .map(String::from),
     );
