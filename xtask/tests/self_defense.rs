@@ -1543,12 +1543,13 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
     in_order(
         body(&w, "member_moves_in"),
         &[
-            "let ask = u64::from(FS_OP_RENAME) | FREEZE_ASK;",
-            "if !frozen_now(new, ask, old, 0) {",
+            "let ask = u64::from(op) | FREEZE_ASK;",
+            "let moved = if subject == dest { 0 } else { subject };",
+            "if !frozen_now(dest, ask, moved, u64::from(force)) {",
             "return false;",
-            "if frozen_now(old, ask | FREEZE_PLACE, 0, 0) {",
+            "if frozen_now(subject, ask | FREEZE_PLACE, 0, 0) {",
             "return false;",
-            "opaque(nn_tree_moved_in(old)) != 0",
+            "opaque(nn_tree_moved_in(subject)) != 0",
         ],
     )
     .unwrap();
@@ -1571,7 +1572,33 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
         &[
             "frozen(new_s, FS_OP_RENAME, old_s, false)",
             "return -EPERM;",
-            "crate::window_tree::member_moves_in(old_s, new_s)",
+            "crate::window_tree::member_moves_in(FS_OP_RENAME, old_s, new_s, false)",
+            "return -EPERM;",
+        ],
+    )
+    .unwrap();
+    // its mini-hunt: a member's new name in the code, and a mode or an owner
+    // that makes a file code where it is, the same way
+    in_order(
+        body(&ip, "protected_link_deny"),
+        &[
+            "frozen(crate::window_tree::raw_arg(&ctx, 0), FS_OP_LINK, 0, false)",
+            "return -EPERM;",
+            "crate::window_tree::member_moves_in(",
+            "FS_OP_LINK,",
+            "crate::window_tree::raw_arg(&ctx, 0),",
+            "crate::window_tree::raw_arg(&ctx, 2),",
+            "return -EPERM;",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&ip, "try_inode_setattr"),
+        &[
+            "if frozen(dentry as u64, FS_OP_SETATTR, 0, setattr_makes_code(setattr_iattr(ctx))) {",
+            "return -EPERM;",
+            "if setattr_makes_code(setattr_iattr(ctx))",
+            "crate::window_tree::member_moves_in(FS_OP_SETATTR, dentry as u64, dentry as u64, true)",
             "return -EPERM;",
         ],
     )

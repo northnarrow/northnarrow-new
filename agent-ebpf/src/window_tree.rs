@@ -95,7 +95,6 @@ use northnarrow_common::wire::{
     start_ticks, FrozenName, FsGrantV2, InodeKey, TreeMember, DENIAL_WINDOW_EXEC_EVICTED, DENIAL_WINDOW_PID1_LEASE,
     FS_OP_CGROUP_FREEZE, FS_OP_FREEZE_MOUNT, FS_OP_IOCTL, FROZEN_IGEN, LEASE_REMOVE, WINDOW_EVENT_LEASE_USED, WINDOW_LEASES_MAX,
     FS_OP_CGROUP_KILL, FS_OP_READ, FS_OP_SHARED_MAP, FS_OP_SHARED_MAP_UNFOLLOWED, FS_OP_WRITE, FS_OP_FREEZE_MOVE,
-    FS_OP_RENAME,
     DENIAL_WINDOW_NONE, DENIAL_WINDOW_OUTSIDER, FS_OP_FD_RECEIVE, FS_OP_PTRACE,
     WINDOW_EVENT_CLOSE, WINDOW_EVENT_EVICTION, WINDOW_EVENT_OUTSIDER_REFUSED,
 };
@@ -898,29 +897,33 @@ fn member_in_window() -> Option<u64> {
 }
 
 /// Lot 2.8g's second re-check (P1-B, the class of the temporary renamed
-/// into place): whether a lifted member's rename of `old` (a scalar dentry)
-/// to `new` is refused — the freeze asked, unsigned, whether `new` is
-/// frozen for the moved object as it would be for an outsider, and whether
-/// `old`'s place holds every object; a move from a place that does not
-/// into one that is frozen goes to [`nn_tree_moved_in`] (the file marked
-/// by its inode, or the rename refused, signed). Each question one of the
-/// freeze's global functions called from the hook, never nested: the
-/// rename hook's stack chain is the outsider's.
+/// into place): whether a lifted member's change `op` that puts the object
+/// of `subject` (a scalar dentry) at `dest` — a rename or a link to `dest`,
+/// or (`subject == dest`, `force`) a mode or an owner that makes it code
+/// where it is — is refused: the freeze asked, unsigned, whether `dest` is
+/// frozen for that object as it would be for an outsider, and whether
+/// `subject`'s place holds every object; an object put from a place that
+/// does not into one that is frozen goes to [`nn_tree_moved_in`] (a file
+/// marked by its inode, or the change refused, signed). Each question one
+/// of the freeze's global functions called from the hook, never nested:
+/// the hook's stack chain is the outsider's.
 #[inline(always)]
-pub(crate) fn member_moves_in(old: u64, new: u64) -> bool {
-    let ask = u64::from(FS_OP_RENAME) | FREEZE_ASK;
-    if !frozen_now(new, ask, old, 0) {
+pub(crate) fn member_moves_in(op: u8, subject: u64, dest: u64, force: bool) -> bool {
+    let ask = u64::from(op) | FREEZE_ASK;
+    let moved = if subject == dest { 0 } else { subject };
+    if !frozen_now(dest, ask, moved, u64::from(force)) {
         return false;
     }
-    if frozen_now(old, ask | FREEZE_PLACE, 0, 0) {
+    if frozen_now(subject, ask | FREEZE_PLACE, 0, 0) {
         return false;
     }
-    opaque(nn_tree_moved_in(old)) != 0
+    opaque(nn_tree_moved_in(subject)) != 0
 }
 
 /// Lot 2.8g's second re-check (P1-B): the object `dentry` (a scalar) a
-/// lifted member moves onto the frozen code from a place that does not
-/// hold it (`window_tree::moved_verdict`): a regular file is marked frozen
+/// lifted member puts into the frozen code — moved or linked there, or
+/// made code where it is — from a place that does not hold it
+/// (`window_tree::moved_verdict`): a regular file is marked frozen
 /// by its inode for the window ([`FROZEN_ALIASES`]: the window's generation
 /// and the file's `i_generation` — a write, an attribute, an extended
 /// attribute or a shared writable mapping through any other name of it is

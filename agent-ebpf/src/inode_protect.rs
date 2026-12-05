@@ -1193,7 +1193,7 @@ unsafe fn try_inode_rename(ctx: &LsmContext) -> i32 {
         // so that a second name an outsider made of it before is judged as
         // the frozen one; refused, signed, while it is mapped shared and
         // writable
-        if crate::window_tree::member_moves_in(old_s, new_s) {
+        if crate::window_tree::member_moves_in(FS_OP_RENAME, old_s, new_s, false) {
             return -EPERM;
         }
         0
@@ -1260,6 +1260,15 @@ unsafe fn try_inode_setattr(ctx: &LsmContext) -> i32 {
         // Lot 2.3b (D5): a truncate, a mode, an owner of the system code
         // (the fix round of #654: or one that makes it code)
         if frozen(dentry as u64, FS_OP_SETATTR, 0, setattr_makes_code(setattr_iattr(ctx))) {
+            return -EPERM;
+        }
+        // Lot 2.8g's second re-check (P1-B, its mini-hunt): a lifted
+        // member's mode or owner that makes a file code where it is (made
+        // 0644, linked by an outsider, then given its execute bit) — marked
+        // frozen by its inode, refused while it is mapped shared and writable
+        if setattr_makes_code(setattr_iattr(ctx))
+            && crate::window_tree::member_moves_in(FS_OP_SETATTR, dentry as u64, dentry as u64, true)
+        {
             return -EPERM;
         }
         0
@@ -1900,6 +1909,19 @@ pub fn protected_link_deny(ctx: LsmContext) -> i32 {
         // paths, for a frozen object (written through it, it would change
         // the frozen file)
         if frozen(crate::window_tree::raw_arg(&ctx, 0), FS_OP_LINK, 0, false) {
+            return -EPERM;
+        }
+        // Lot 2.8g's second re-check (P1-B, its mini-hunt): a lifted
+        // member's new name in the frozen code for a file whose other name
+        // lies outside it — marked frozen by its inode (a write through that
+        // other name judged as through the frozen one), refused while it is
+        // mapped shared and writable
+        if crate::window_tree::member_moves_in(
+            FS_OP_LINK,
+            crate::window_tree::raw_arg(&ctx, 0),
+            crate::window_tree::raw_arg(&ctx, 2),
+            false,
+        ) {
             return -EPERM;
         }
         // Lot 2.4b (fix round, F2): nor for an upgrade's staged successor,
