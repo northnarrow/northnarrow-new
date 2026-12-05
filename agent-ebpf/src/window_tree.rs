@@ -1133,18 +1133,15 @@ fn walk_request(generation: u64, code: bool) -> u64 {
 /// for one. Two global functions called one after the other, never nested:
 /// each hook's stack chain holds one of them.
 ///
-/// Lot 2.8g's third re-check (N1): before the walk, the object as a package
-/// manager's temporary of a frozen name ([`nn_tree_temp_frozen`]: an
-/// outsider's change only, a third global function beside them) — the walk
-/// told so ([`FREEZE_THROUGH`]) refuses and signs it at its first level.
+/// Lot 2.8g's third re-check (N1): the walk asks first whether the object
+/// is a package manager's temporary of a frozen name ([`walk_body`]). This
+/// answer's shape is the hooks' (an extra branch here let the compiler fold
+/// a hook's `-EPERM` into a negation, an unbounded return 6.12's verifier
+/// refuses for an LSM program: `xtask/tests/verifier_headroom.rs`).
 #[inline(always)]
 pub(crate) fn frozen_now(dentry: u64, operation: u64, subject: u64, force: u64) -> bool {
     let r = opaque(nn_tree_frozen(dentry, operation, subject, force));
-    if r < 2 {
-        return r == 1;
-    }
-    let through = if opaque(nn_tree_temp_frozen(dentry, operation, r)) != 0 { FREEZE_THROUGH } else { 0 };
-    opaque(nn_tree_frozen_walk(dentry, operation | through, r)) != 0
+    r == 1 || (r >= 2 && opaque(nn_tree_frozen_walk(dentry, operation, r)) != 0)
 }
 
 /// The fix round of #654: [`frozen_now`] for a write itself
@@ -1156,13 +1153,8 @@ pub(crate) fn frozen_now(dentry: u64, operation: u64, subject: u64, force: u64) 
 #[inline(always)]
 pub(crate) fn frozen_write_now(dentry: u64) -> bool {
     let r = opaque(nn_tree_frozen_write(dentry));
-    if r < 2 {
-        return r == 1;
-    }
-    let write = u64::from(FS_OP_WRITE);
-    let through = if opaque(nn_tree_temp_frozen(dentry, write, r)) != 0 { FREEZE_THROUGH } else { 0 };
     // SAFETY: the walk reads through the helper only.
-    unsafe { walk_body(dentry, write | through, r) != 0 }
+    r == 1 || (r >= 2 && unsafe { walk_body(dentry, u64::from(FS_OP_WRITE), r) } != 0)
 }
 
 /// The fix round of #654 (P2-2): the freeze's walk from `dentry` (a scalar)
@@ -1191,6 +1183,12 @@ unsafe fn walk_body(dentry: u64, operation: u64, request: u64) -> u64 {
         if d0.is_null() || request & 2 == 0 {
             return 0;
         }
+        // lot 2.8g's third re-check (N1): an outsider's object that is a
+        // package manager's temporary of a frozen name ([`nn_tree_temp_frozen`],
+        // a global function beside the steps) — refused at the first
+        // level as the frozen name is ([`FREEZE_THROUGH`])
+        let through = opaque(nn_tree_temp_frozen(dentry, operation, request)) != 0;
+        let operation = if through { operation | FREEZE_THROUGH } else { operation };
         let generation = request >> 2;
         let code = request & 1 != 0;
         let op = operation as u8;

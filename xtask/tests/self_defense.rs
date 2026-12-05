@@ -1672,24 +1672,22 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
     );
     // lot 2.8g's third re-check (N1): a package manager's temporary of a
     // frozen name judged before the walk, a global function beside it
+    assert!(
+        body(&w, "frozen_now").contains("r == 1 || (r >= 2 && opaque(nn_tree_frozen_walk(dentry,")
+    );
+    assert!(
+        body(&w, "frozen_write_now").contains("r == 1 || (r >= 2 && unsafe { walk_body(dentry,")
+    );
+    // lot 2.8g's third re-check (N1): the walk asks first whether the
+    // object is a package manager's temporary of a frozen name, a global
+    // function beside its steps, and tells its first step so
     in_order(
-        body(&w, "frozen_now"),
+        body(&w, "walk_body"),
         &[
-            "if r < 2 {",
-            "return r == 1;",
-            "let through = if opaque(nn_tree_temp_frozen(dentry, operation, r)) != 0 { FREEZE_THROUGH } else { 0 };",
-            "opaque(nn_tree_frozen_walk(dentry, operation | through, r)) != 0",
-        ],
-    )
-    .unwrap();
-    in_order(
-        body(&w, "frozen_write_now"),
-        &[
-            "if r < 2 {",
-            "return r == 1;",
-            "let write = u64::from(FS_OP_WRITE);",
-            "let through = if opaque(nn_tree_temp_frozen(dentry, write, r)) != 0 { FREEZE_THROUGH } else { 0 };",
-            "unsafe { walk_body(dentry, write | through, r) != 0 }",
+            "if d0.is_null() || request & 2 == 0 {",
+            "let through = opaque(nn_tree_temp_frozen(dentry, operation, request)) != 0;",
+            "let operation = if through { operation | FREEZE_THROUGH } else { operation };",
+            "opaque(nn_tree_freeze_step(d, generation, u64::from(level), u64::from(code), operation))",
         ],
     )
     .unwrap();
