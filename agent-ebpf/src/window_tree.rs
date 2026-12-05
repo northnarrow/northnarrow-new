@@ -707,19 +707,31 @@ fn name_is_code(dentry: *const u8) -> bool {
         if len == 0 || len > 255 {
             return false;
         }
-        let mut last = end_word(name, len);
-        let mut prev = if len > 8 { end_word(name, len - 8) } else { 0 };
-        let mut n = len;
+        let last = end_word(name, len);
+        let prev = if len > 8 { end_word(name, len - 8) } else { 0 };
         // lot 2.8g's third re-check (N1): a package manager's temporary
         // (`x.py.dpkg-new`, `x.py;6578abcd`) by its stem's class — the code
-        // it becomes once renamed into place
+        // it becomes once renamed into place. The tail's rules in a global
+        // function of their own ([`nn_tree_code_tail`]): inlined after
+        // either end, their byte paths were walked once for each (5.15's
+        // verifier, ~6,000 more instructions in every freeze hook)
         if temp_suffix_len(last, prev, len) != 0 {
-            n = len - TEMP_SUFFIX;
-            last = end_word(name, n);
-            prev = if n > 8 { end_word(name, n - 8) } else { 0 };
+            let n = len - TEMP_SUFFIX;
+            let stem_prev = if n > 8 { end_word(name, n - 8) } else { 0 };
+            return opaque(nn_tree_code_tail(end_word(name, n), stem_prev, n as u64)) != 0;
         }
-        code_name_tail(last, prev, n)
+        opaque(nn_tree_code_tail(last, prev, len as u64)) != 0
     }
+}
+
+/// Lot 2.8g's third re-check: `window_tree::code_name_tail` of a name's
+/// last two words (`last`, `prev`) and its length `n` (scalars) — 1 when
+/// it ends as code's. A global function: verified once per program,
+/// whatever [`name_is_code`]'s end (a name's, a temporary's stem's).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nn_tree_code_tail(last: u64, prev: u64, n: u64) -> u64 {
+    u64::from(code_name_tail(last, prev, (n & 0xff) as usize))
 }
 
 /// Lot 2.8g's re-check fix (the 22.04 CI's restart ceiling): [`name_is_code`]

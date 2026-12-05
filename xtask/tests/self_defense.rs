@@ -1731,12 +1731,19 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
         body(&w, "name_is_code"),
         &[
             "if temp_suffix_len(last, prev, len) != 0 {",
-            "n = len - TEMP_SUFFIX;",
-            "last = end_word(name, n);",
-            "code_name_tail(last, prev, n)",
+            "let n = len - TEMP_SUFFIX;",
+            "return opaque(nn_tree_code_tail(end_word(name, n), stem_prev, n as u64)) != 0;",
+            "opaque(nn_tree_code_tail(last, prev, len as u64)) != 0",
         ],
     )
     .unwrap();
+    // the tail's rules a global function of their own, never inlined after
+    // either end (the verifier walked their paths once for each)
+    assert!(!body(&w, "name_is_code").contains("code_name_tail("));
+    assert!(w.contains(
+        "#[unsafe(no_mangle)]\n#[inline(never)]\npub extern \"C\" fn nn_tree_code_tail(last: u64, prev: u64, n: u64) -> u64 {"
+    ));
+    assert!(body(&w, "nn_tree_code_tail").contains("u64::from(code_name_tail(last, prev, (n & 0xff) as usize))"));
     assert!(body(&w, "nn_tree_frozen_walk").contains("walk_body(dentry, operation, request)"));
     in_order(
         body(&w, "walk_body"),
