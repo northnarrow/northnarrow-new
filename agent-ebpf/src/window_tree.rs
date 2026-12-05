@@ -637,6 +637,20 @@ fn name_is_code(dentry: *const u8) -> bool {
     }
 }
 
+/// Lot 2.8g's re-check fix (the 22.04 CI's restart ceiling): [`name_is_code`]
+/// as a global function (`dentry`, a scalar dentry), 1 when its name is
+/// code's — verified once per program. Inlined, its byte loop's paths were
+/// walked again for every state of its caller's: the fix round's third
+/// copy in [`nn_tree_frozen`] cost 5.15's verifier ~241,000 more
+/// instructions in each of the 17 freeze hooks (10.97 million in all, the
+/// agent's start in CI ~13 s). Every caller asks it, none inlines
+/// [`name_is_code`] (`xtask/tests/self_defense.rs`).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nn_tree_name_is_code(dentry: u64) -> u64 {
+    u64::from(name_is_code(dentry as *const u8))
+}
+
 /// The 8 bytes of `name` that end at its byte `end` (1..=255), as one
 /// little-endian word with the last of them in the top byte; fewer than 8
 /// (`end` < 8) shifted up the same way, zeros below. Always an 8-byte read
@@ -760,12 +774,15 @@ pub extern "C" fn nn_tree_frozen(dentry: u64, operation: u64, subject: u64, forc
                 None => (0, 0),
             }
         };
-        let named = name_is_code(d0) || (!subj.is_null() && name_is_code(subj));
+        // the object's own name read once: what the rename's `replaced`
+        // asks too
+        let named0 = opaque(nn_tree_name_is_code(d0 as u64)) != 0;
+        let named = named0 || (!subj.is_null() && opaque(nn_tree_name_is_code(subj as u64)) != 0);
         // lot 2.8g's fix round (the review of #688's mini-hunt, P2-1's
         // variant): a rename over a code-class object replaces code, whatever
         // is moved there (a user-owned executable over a root-owned hook
         // below a prefix was judged by the moved inode alone)
-        let replaced = !subj.is_null() && inode0.is_some() && code_object(mode0, uid0, name_is_code(d0));
+        let replaced = !subj.is_null() && inode0.is_some() && code_object(mode0, uid0, named0);
         let code = force != 0 || code_object(smode, suid, named) || replaced;
         walk_request(generation, code)
     }
@@ -802,7 +819,7 @@ pub extern "C" fn nn_tree_frozen_write(dentry: u64) -> u64 {
         if kernel_object_fs(magic0) {
             return 0;
         }
-        let code = code_object(mode0, uid0, name_is_code(d0));
+        let code = code_object(mode0, uid0, opaque(nn_tree_name_is_code(d0 as u64)) != 0);
         walk_request(generation, code)
     }
 }
@@ -1422,7 +1439,7 @@ unsafe fn census(path: u64) {
             }
         }
         let (mode, uid, _) = inode_class(inode);
-        let named = region == CENSUS_CODE && name_is_code(dentry);
+        let named = region == CENSUS_CODE && opaque(nn_tree_name_is_code(dentry as u64)) != 0;
         if !census_counts(region, mode, uid, named) {
             return;
         }

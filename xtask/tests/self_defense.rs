@@ -1487,7 +1487,11 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
             "name_frozen(d0, parent, generation, op)",
             // lot 2.8g's fix round: a rename over code replaces code,
             // whatever is moved there
-            "let replaced = !subj.is_null() && inode0.is_some() && code_object(mode0, uid0, name_is_code(d0));",
+            // lot 2.8g's re-check fix: the object's own name read once,
+            // by the global function
+            "let named0 = opaque(nn_tree_name_is_code(d0 as u64)) != 0;",
+            "let named = named0 || (!subj.is_null() && opaque(nn_tree_name_is_code(subj as u64)) != 0);",
+            "let replaced = !subj.is_null() && inode0.is_some() && code_object(mode0, uid0, named0);",
             "let code = force != 0 || code_object(smode, suid, named) || replaced;",
             "walk_request(generation, code)",
         ],
@@ -1498,11 +1502,38 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
         &[
             "outsider_in_window()",
             "magic0 == BINFMTFS_MAGIC",
-            "code_object(mode0, uid0, name_is_code(d0))",
+            "code_object(mode0, uid0, opaque(nn_tree_name_is_code(d0 as u64)) != 0)",
             "walk_request(generation, code)",
         ],
     )
     .unwrap();
+    // lot 2.8g's re-check fix (the 22.04 CI's restart ceiling): a name's
+    // code class is one global function, verified once per program —
+    // inlined, its byte loop was walked again for every state of its
+    // caller's (the fix round's third copy: 5.15's verifier ~241,000 more
+    // instructions in each freeze hook, the agent's start past the restart
+    // ceiling's test). None of the agent's programs inlines it.
+    assert!(w.contains(
+        "#[unsafe(no_mangle)]\n#[inline(never)]\npub extern \"C\" fn nn_tree_name_is_code(dentry: u64) -> u64 {"
+    ));
+    assert!(
+        body(&w, "nn_tree_name_is_code").contains("u64::from(name_is_code(dentry as *const u8))")
+    );
+    let inlined: Vec<usize> = w
+        .match_indices("name_is_code(")
+        .map(|(i, _)| i)
+        .filter(|&i| !w[..i].ends_with("nn_tree_") && !w[..i].ends_with("fn "))
+        .collect();
+    assert_eq!(
+        inlined.len(),
+        1,
+        "name_is_code( outside nn_tree_name_is_code (inlined again: its loop walked per caller state)"
+    );
+    assert!(body(&w, "nn_tree_name_is_code").contains("name_is_code(dentry"));
+    assert!(
+        body(&w, "census")
+            .contains("region == CENSUS_CODE && opaque(nn_tree_name_is_code(dentry as u64)) != 0")
+    );
     assert!(
         body(&w, "frozen_now").contains("r == 1 || (r >= 2 && opaque(nn_tree_frozen_walk(dentry,")
     );
