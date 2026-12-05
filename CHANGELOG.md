@@ -467,13 +467,15 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     own process, a copy of podman, a package manager run by a user keep the
     record.
   - `R009_RootExecFromUserPath`: debconf's preconfigure (the packaged
-    `/usr/sbin/dpkg-preconfigure` run by the system's perl as root)
+    `/usr/sbin/dpkg-preconfigure`, run by its path as apt's hook runs it or
+    by the system's perl, as root)
     running a package's `config` script as apt extracts it
     (`/tmp/<package>.config.XXXXXX`) is recorded at Low, whatever the
     lineage above it — the High of an apt run whose lineage walk broke (an
     apt started before the agent) is gone. A root exec from `/tmp` by any
-    other parent, a name that is not debconf's, a copy of perl, or a
-    preconfigure run by a user keeps the High (and the kill in COMBAT).
+    other parent, a name that is not debconf's, a copy of perl or of the
+    preconfigure, or a preconfigure run by a user keeps the High (and the
+    kill in COMBAT).
   - The telemetry probe's own end of its deny target (a `SIGKILL` every
     round, about 1,440 a day per host) and the deny self-test's at start
     are no longer signed as `NN-L-AT-001` `fatal_signal` Low: the round

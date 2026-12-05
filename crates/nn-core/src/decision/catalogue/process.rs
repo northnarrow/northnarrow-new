@@ -313,7 +313,7 @@ pub(super) const DOCS: &[RuleDoc] = &[
                           installer's own exec) is recorded at High; the kill of its tree runs \
                           only in COMBAT, or in every posture under a signed `enforce R009` \
                           (lot 278). Lot 2.8j: debconf's preconfigure (the packaged \
-                          `/usr/sbin/dpkg-preconfigure` run by the system's perl as root) \
+                          `/usr/sbin/dpkg-preconfigure`, its own exec or the system's perl's, as root) \
                           running a package's `config` script as apt extracts it \
                           (`/tmp/<package>.config.XXXXXX`) is recorded at Low, whatever the \
                           lineage above it.",

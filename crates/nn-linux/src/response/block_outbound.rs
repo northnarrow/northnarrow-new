@@ -480,11 +480,17 @@ pub(crate) fn nft_apply(ruleset: &str) -> std::io::Result<()> {
     nft_run(false, ruleset)
 }
 
+/// `nft`'s arguments: a ruleset read from stdin, applied, or (`check`)
+/// only checked — the kernel handed it in a transaction it aborts.
+fn nft_args(check: bool) -> &'static [&'static str] {
+    static ARGS: [&str; 3] = ["--check", "-f", "-"];
+    &ARGS[usize::from(!check)..]
+}
+
 /// `nft -f -` with `ruleset` on its stdin ([`nft_apply`]'s); lot 2.8j: with
 /// `--check` first when `check` (the start's: nothing applied).
 fn nft_run(check: bool, ruleset: &str) -> std::io::Result<()> {
-    const ARGS: [&str; 3] = ["--check", "-f", "-"];
-    let args = &ARGS[usize::from(!check)..];
+    let args = nft_args(check);
     let mut cmd = trusted_nft()?.command();
     cmd.args(args);
     let what = format!("nft {}", args.join(" "));
@@ -515,6 +521,14 @@ fn io_failed(pid: u32, step: &str, e: &std::io::Error) -> ExecutionOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lot 2.8j: the start's check only checks the drop ruleset (nothing
+    /// applied before the agent's programs attach); a block applies it.
+    #[test]
+    fn the_start_s_check_applies_nothing_and_a_block_applies() {
+        assert_eq!(nft_args(true), ["--check", "-f", "-"]);
+        assert_eq!(nft_args(false), ["-f", "-"]);
+    }
     use std::collections::HashSet;
     use std::path::PathBuf;
     use tempfile::TempDir;
