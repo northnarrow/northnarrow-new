@@ -1581,9 +1581,13 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
             // record by the place the file was put
             "FS_OP_FREEZE_MOVE,",
             "dev: freeze_move_word(key.dev, op),",
+            "let place = match read_ptr(dd.add(off!(DENTRY_D_INODE_OFFSET))) {",
+            "None => read_ptr(dd.add(off!(DENTRY_D_PARENT_OFFSET)))",
             "emit_window_event(",
             "WINDOW_EVENT_MEMBER_REFUSED,",
             "DENIAL_WINDOW_KEPT,",
+            "pkey.ino,",
+            "pkey.dev as u32,",
         ],
     )
     .unwrap();

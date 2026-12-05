@@ -1195,3 +1195,22 @@ Since its second re-check:
   fields, `frozen_place` and `window_root`; an older reader ignores them.
 - No pinned map changes size or layout: the marks share the census's
   table of second names (65,536).
+
+Since its third re-check:
+
+- A package manager's temporary of a frozen name — dpkg's
+  `<name>.dpkg-new` and `<name>.dpkg-tmp`, rpm's `<name>;<transaction id>`
+  — is judged as the frozen name itself while a window is open, and one of
+  a name of code below a prefix of code (`hook.py.dpkg-new`) as code: a
+  process outside the tree that writes, renames or removes it is refused,
+  signed High (NN-L-AT-002 names the frozen name through the temporary);
+  the window's own package operation is let through. A temporary with any
+  other name is not judged so (KNOWN_LIMITATIONS).
+- A member's refused move (`freeze_move`) names the operation refused (a
+  rename, a hard link, a change of mode or owner) and the file's device
+  and inode, and the window ring carries a new record of it,
+  NN-L-AT-002 `member_refused` (High), which names the place the file was
+  being put (an older reader of the window records shows it as an
+  unknown kind, 10). A moved file whose inode the kernel check cannot
+  read is refused, never let into the code unmarked.
+- No pinned map changes size or layout.

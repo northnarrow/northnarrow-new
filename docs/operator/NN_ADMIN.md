@@ -294,8 +294,12 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
   frozen whole (a temporary renamed into place), or makes code where it
   is, is frozen by its inode for the rest of the window, every other name
   of it with it; while any process maps it shared and writable, the
-  member's change is refused, signed as an impairment (`freeze_move`):
-  end the mapping's holder and run the operation again. Two more are refused to an
+  member's change is refused, signed as an impairment (`freeze_move`, the
+  operation and the file named; NN-L-AT-002 `member_refused` names the
+  place): end the mapping's holder and run the operation again. A package
+  manager's temporary of a frozen name (dpkg's `.dpkg-new` and
+  `.dpkg-tmp`, rpm's `;<transaction id>`) is judged as the frozen name, the
+  record naming both. Two more are refused to an
   outsider while a window is open: `open_by_handle_at` (x86_64), and a
   write to a file whose place the kernel cannot read (a handle's
   disconnected entry) when it is code. Since lot 2.8e the freeze also

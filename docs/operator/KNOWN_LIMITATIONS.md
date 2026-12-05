@@ -776,9 +776,29 @@ not cause as an incident.
   took before is refused, signed. The member's change itself is refused,
   signed as an impairment (`freeze_move`, the member named, never COMBAT
   on its own), while any process maps the file shared and writable, or
-  when the table of those marks (shared with the census, 65,536) is full:
-  the package operation is run again once the mapping's holder has ended.
-  Not closed: a directory a member renames into the frozen code is frozen
+  when the table of those marks (shared with the census, 65,536) is full,
+  or where the kernel check cannot read the file's inode (never seen: the
+  kernel asks these hooks of a name that has one): the package operation
+  is run again once the mapping's holder has ended. Since lot 2.8g's third
+  re-check the record names the operation refused (a rename, a hard link,
+  a change of mode or owner) and the file's device and inode, and the
+  window's record (`NN-L-AT-002`, `member_refused`) names the place the
+  file was being put. A package manager's temporary of a frozen name —
+  dpkg's `<name>.dpkg-new` (a configuration file between its package's
+  unpack and its configure, a file being unpacked) and `<name>.dpkg-tmp`,
+  rpm's `<name>;<transaction id>` — is judged as the frozen name itself
+  while the window is open, and one of a name of code below a prefix of
+  code (`hook.py.dpkg-new`) as code: a change of it by a process outside
+  the tree is refused, signed (the window's record names the frozen name
+  through the temporary); the tree's own work on it is let through.
+  Not closed: a temporary with any other name — `sed -i`'s, an editor's,
+  another tool's, or one whose name is longer than the 40 bytes the check
+  reads — that a process outside the tree writes before a member renames
+  it into the frozen code: what it wrote becomes the frozen file's content
+  (the move marks the file from then on, not what was written before),
+  and so does an outsider's write to a temporary of an executable whose
+  name is not code below a prefix of code, before the member sets its
+  mode; a directory a member renames into the frozen code is frozen
   at its new place, but a second name an outsider made before of a file
   inside it is not marked; and a shared writable mapping whose kernel
   check ran before the member's change and that the kernel records just

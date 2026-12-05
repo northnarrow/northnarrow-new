@@ -1175,6 +1175,23 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   `/etc/pki/tls/openssl.d` (the drop-ins its `openssl.cnf` includes) and
   `pam_env`'s `/etc/security/pam_env.conf.d` (read through libeconf) are
   frozen too.
+  Its third re-check: what a package manager writes as a temporary of a
+  frozen name — dpkg's `<name>.dpkg-new` (a configuration file stays one
+  between its package's unpack and its configure) and `.dpkg-tmp`, rpm's
+  `<name>;<transaction id>` — and then renames into the frozen name as it
+  is, was judged by its own name: a process outside the tree could write
+  it. It is now judged as the frozen name itself while the window is open
+  (a global function of the freeze beside the walk, outsiders only), and
+  one of a name of code below a prefix of code as code; the window's
+  record names the frozen name through the temporary. A temporary with
+  any other name (`sed -i`'s, an editor's) is not (KNOWN_LIMITATIONS). A
+  member's refused move (`freeze_move`) names the operation refused (a
+  rename, a hard link, a change of mode or owner) and the file's device
+  and inode, and the window ring carries a new record of it,
+  `member_refused`, named by the place the file was being put; a moved
+  file whose inode the kernel check cannot read is refused, never let
+  into the code unmarked. The release workflow's `apt-get` retries a
+  transient mirror error (`Acquire::Retries=3`).
 - Lot 2.8e: **the window's freeze of the system code judges a file by its
   inode where its path cannot tell, and holds what root prepared before
   the window.** While a window per process tree is open, a root process
