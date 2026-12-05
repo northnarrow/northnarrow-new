@@ -8068,7 +8068,9 @@ mod tests {
         /// - 576: the packaged `cp`, run by root from PID 1's tree;
         /// - 577: a copy of `cp` in /tmp, forked by 570;
         /// - 578: the packaged `cp` under 570, not its fork's first exec;
-        /// - 579: the packaged `cp`, forked by 570, as a user.
+        /// - 579: the packaged `cp`, forked by 570, as a user;
+        /// - 581: the packaged `cp`, forked by 580 before 580 executed the
+        ///   packaged helper (a shell when it forked).
         fn helpers_tracker() -> (tempfile::TempDir, Tracker) {
             let (tmp, t) = tracker();
             IdTestHost::set_file_id(UTEMPTER, Some((STAT_DEV, 4300)));
@@ -8109,6 +8111,18 @@ mod tests {
             ingest_under(577, (570, 570), "/tmp/cp", cp, (9, 77), 0);
             ingest_under(578, (570, 0), CP, cp, (KDEV, 4600), 0);
             ingest_under(579, (570, 570), CP, cp, (KDEV, 4600), 1000);
+            // 580 runs a shell, forks 581 into the packaged cp, then
+            // executes the packaged helper
+            ingest_under(580, (1, 1), "/usr/bin/bash", &["bash"], (KDEV, 4700), 0);
+            ingest_under(581, (580, 580), CP, cp, (KDEV, 4600), 0);
+            ingest_under(
+                580,
+                (1, 1),
+                DRACUT_INSTALL,
+                &["dracut-install"],
+                (KDEV, 4400),
+                0,
+            );
             (tmp, t)
         }
 
@@ -8298,6 +8312,7 @@ mod tests {
                 (577, "a copy of cp under the helper"),
                 (578, "cp, not the fork's first exec"),
                 (579, "cp as a user"),
+                (581, "cp forked before its parent executed the helper"),
             ] {
                 strip(&grant(&arping, pid, 1 << 13), what);
             }

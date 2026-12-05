@@ -5023,6 +5023,17 @@ mod tests {
                 "appends already read are rsyslogd's appends"
             );
         }
+        // the review of #690 (F4a): one writer, O_APPEND or not
+        for (flags, one) in [
+            (0, false),
+            (FIM_WRITE_APPEND_ONLY, false),
+            (FIM_WRITE_ONE_WRITER, true),
+            (BOTH, true),
+        ] {
+            let fe = fx.drift(&fx.raw(rsyslogd, flags)).expect("a drift");
+            assert_eq!(fe.one_writer, one, "{flags:#x}");
+        }
+        assert!(!super::one_writer(&fx.raw(rsyslogd, BOTH), FimOp::Created));
         // the same bytes, without the kernel's record of appends by one writer
         for flags in [0, FIM_WRITE_APPEND_ONLY, FIM_WRITE_ONE_WRITER] {
             let fe = fx.drift(&fx.raw(rsyslogd, flags)).expect("a drift");

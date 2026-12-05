@@ -6539,6 +6539,37 @@ fn parse_real_uid(status_text: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The review of #690 (F4c/F4d, named): what the lineage keeps of an
+    /// exec — an argv the sensor cut asks nothing; the environment's load
+    /// is the pump's record.
+    #[test]
+    fn the_facts_kept_of_an_exec() {
+        use common::wire::exe::exe_flags::ENV_LOADS;
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // (a plain argv too: meaningful only beside an interpreter's gate)
+        let pull = a(&["podman", "pull", "x"]);
+        assert_eq!(
+            kept::of_exec(&pull, false, 0),
+            kept::ENGINE_FETCH | kept::PLAIN_INTERPRETER
+        );
+        assert_eq!(kept::of_exec(&pull, true, 0), 0);
+        assert_eq!(
+            kept::of_exec(&a(&["podman", "push", "x"]), false, 0) & kept::ENGINE_FETCH,
+            0
+        );
+        let perl = a(&["/usr/bin/perl", "-w", "/usr/sbin/dpkg-preconfigure"]);
+        assert_eq!(kept::of_exec(&perl, false, 0), kept::PLAIN_INTERPRETER);
+        assert_eq!(kept::of_exec(&perl, true, 0), 0);
+        assert_eq!(
+            kept::of_exec(&perl, false, ENV_LOADS),
+            kept::PLAIN_INTERPRETER | kept::ENV_LOADS
+        );
+        assert_eq!(
+            kept::of_exec(&a(&["true"]), true, ENV_LOADS),
+            kept::ENV_LOADS
+        );
+    }
     use std::fs;
     use tempfile::TempDir;
 

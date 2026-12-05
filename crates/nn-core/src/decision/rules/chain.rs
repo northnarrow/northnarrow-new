@@ -3335,7 +3335,8 @@ mod tests {
     /// process of the transaction keeps it — GTFOBins' `sudo apt-get`
     /// escape (a pager's or a hook's shell, forked by apt-get) and the
     /// `curl` it runs, a shell under `sudo dnf`, a copy of the method, a
-    /// file replaced at the method's path. On 9dd1c456 every one of them
+    /// file replaced at the method's path, a file below the methods'
+    /// directory, the packaged method under a user's apt-get. On 9dd1c456 every one of them
     /// was silent (the whole transaction's lineage was spared).
     #[test]
     fn chain008_spares_a_package_transaction_s_own_download_only() {
@@ -3411,7 +3412,16 @@ mod tests {
             0,
             s2,
         );
-        for running in ["200", "210"] {
+        // a file of a directory below the methods' (no method of apt's)
+        let sub = "/usr/lib/apt/methods/x/http";
+        IdTestHost::set_file_id(sub, Some((STAT_DEV_008, 97)));
+        image_exec(&lineage, 505, 200, sub, &["http"], 97, 0, s2);
+        // the packaged method under a user's apt-get (no root transaction)
+        let get = &["apt-get"][..];
+        image_exec(&lineage, 220, 100, "/usr/bin/apt-get", get, 90, 1000, s1);
+        let method = "/usr/lib/apt/methods/http";
+        image_exec(&lineage, 506, 220, method, &["http"], 91, 1000, s2);
+        for running in ["200", "210", "220"] {
             std::fs::create_dir_all(tmp.path().join(running)).unwrap();
         }
         let rules = chain_rules_on(lineage);
@@ -3426,19 +3436,23 @@ mod tests {
                 (502, 210, "/usr/bin/bash"),
                 (503, 200, "/tmp/http"),
                 (504, 200, "/usr/lib/apt/methods/http"),
+                (505, 200, sub),
+                (220, 100, "/usr/bin/apt-get"),
+                (506, 220, method),
             ],
         );
         for pid in [300, 210] {
             let fired = fire_ids(&rules, &flow(pid, 80, 13 * SEC));
             assert!(!fired.iter().any(|id| id == C008), "{pid}: {fired:?}");
         }
-        for pid in [500, 501, 502, 503, 504] {
+        for pid in [500, 501, 502, 503, 504, 505, 506] {
             let fired = fire_ids(&rules, &flow(pid, 443, 13 * SEC));
             assert!(fired.iter().any(|id| id == C008), "{pid}: {fired:?}");
         }
         for (f, _) in files {
             IdTestHost::set_file_id(f, None);
         }
+        IdTestHost::set_file_id(sub, None);
     }
 
     /// Lot 2.8j (named): the malicious variants keep NN-L-CHAIN-008's

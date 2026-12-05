@@ -393,8 +393,8 @@ pub fn check_at_start(cfg: &ExecutorConfig) -> Result<Vec<String>, String> {
         return Ok(Vec::new());
     }
     let ruleset = start_check_ruleset(cfg);
-    start_check_under(Path::new("/"), || {
-        nft_run_for(true, &ruleset, START_CHECK_TIMEOUT)
+    start_check_under(Path::new("/"), |timeout| {
+        nft_run_for(true, &ruleset, timeout)
     })
 }
 
@@ -465,13 +465,14 @@ pub fn modprobe_hook(conf: &str) -> Option<&str> {
 }
 
 /// The review of #690 (F4e): the start's check under the host's root
-/// `root`, `run` running `nft`: refused (`Err`) when the kernel's module
+/// `root`, `run` running `nft` waited for at most the time it is given
+/// ([`START_CHECK_TIMEOUT`]): refused (`Err`) when the kernel's module
 /// helper is not the system's `modprobe` or the configuration hooks one of
 /// the check's modules; `Ok` with the modules loaded meanwhile beyond
 /// [`START_CHECK_MODULES`].
 fn start_check_under(
     root: &Path,
-    run: impl FnOnce() -> std::io::Result<()>,
+    run: impl FnOnce(std::time::Duration) -> std::io::Result<()>,
 ) -> Result<Vec<String>, String> {
     let refused = |why: String| {
         format!(
@@ -511,7 +512,7 @@ fn start_check_under(
         }
     }
     let before = loaded_modules(root);
-    run().map_err(|e| {
+    run(START_CHECK_TIMEOUT).map_err(|e| {
         format!(
             "soft egress unavailable: nft rejected the drop ruleset at the agent's start ({e}) — \
              the COMBAT soft egress block and a BlockOutbound verdict cannot drop a process's \
@@ -733,7 +734,8 @@ mod tests {
         let ran = Cell::new(0);
         let loads = |extra: &'static str| {
             let ran = &ran;
-            move || {
+            move |timeout| {
+                assert_eq!(timeout, START_CHECK_TIMEOUT);
                 ran.set(ran.get() + 1);
                 let mods = format!("ext4 1 0\nnf_tables 1 0\nnft_socket 1 0\n{extra}");
                 std::fs::write(r.join("proc/modules"), mods).unwrap();
@@ -747,7 +749,7 @@ mod tests {
             Ok(vec!["evil_mod".to_string()])
         );
         // nft failed or timed out: the degradation
-        let failed = start_check_under(r, || {
+        let failed = start_check_under(r, |_| {
             Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "nft timed out",
