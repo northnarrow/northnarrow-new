@@ -90,8 +90,14 @@ impl WindowNamer {
         let Some((key, generation)) = file_refusal(e) else {
             return;
         };
-        let place = frozen_place_of(key, &frozen_paths(), &place_key, &is_link)
-            .or_else(|| temp_place_of(key, &frozen_name_dirs(), &list_names, &place_key));
+        let place = place_of(
+            key,
+            &frozen_paths(),
+            &frozen_name_dirs(),
+            &place_key,
+            &is_link,
+            &list_names,
+        );
         let root = self
             .slot()
             .and_then(|g| window_root_of(&g, generation, &proc_root));
@@ -179,6 +185,21 @@ pub fn frozen_place_of(
         by_link.get_or_insert(p);
     }
     by_link.map(str::to_string)
+}
+
+/// The frozen place of the record's `key`: a frozen path that is the
+/// object ([`frozen_place_of`]), else — lot 2.8g's third re-check (N1) — a
+/// package manager's temporary of a frozen name that is
+/// ([`temp_place_of`]: the frozen name, through the temporary).
+pub fn place_of(
+    key: InodeKey,
+    paths: &[&str],
+    dirs: &[(&str, Vec<&str>)],
+    key_of: &dyn Fn(&Path) -> Option<InodeKey>,
+    is_link: &dyn Fn(&Path) -> bool,
+    list: &dyn Fn(&Path) -> Vec<std::ffi::OsString>,
+) -> Option<String> {
+    frozen_place_of(key, paths, key_of, is_link).or_else(|| temp_place_of(key, dirs, list, key_of))
 }
 
 /// Lot 2.8g's third re-check (N1): each directory of the window's frozen
@@ -534,6 +555,18 @@ mod tests {
         let k = key("su.dpkg-new");
         assert_eq!(name(InodeKey { dev: k.dev ^ 1, ino: k.ino }), None);
         assert_eq!(name(InodeKey { dev: 0, ino: 0 }), None);
+        // the record's place: the frozen path that is the object, else the
+        // frozen name through its temporary
+        let su = format!("{dir}/su");
+        let place = |k: InodeKey| place_of(k, &[su.as_str()], &dirs, &place_key, &is_link, &list_names);
+        assert_eq!(place(key("su")), Some(su.clone()));
+        assert_eq!(
+            place(key("su.dpkg-new")),
+            Some(format!(
+                "{dir}/su (through its package manager's temporary {dir}/su.dpkg-new)"
+            ))
+        );
+        assert_eq!(place(key("other.dpkg-new")), None);
         // the window's own frozen names, by their directories
         let host = frozen_name_dirs();
         let at = |d: &str| host.iter().find(|(x, _)| *x == d).map(|(_, n)| n.clone());
