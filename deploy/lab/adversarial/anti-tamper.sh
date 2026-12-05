@@ -222,6 +222,47 @@ def cmd_memfd():
     print("memfd: written, mapped shared writable, stored")
     return 0
 
+def cmd_tempappend(d, stem, secs, text, go):
+    # lot 2.8g's third re-check (C134i): a package manager's temporary of
+    # <d>/<stem> (rpm's <stem>;<8 hex>, dpkg's <stem>.dpkg-new) appended to
+    # the moment it appears — <go> made first (the window's member starts
+    # the package operation on it), then <d> listed every 2 ms for <secs> s.
+    # A temporary renamed into place before the open (ENOENT) is looked for
+    # again; none seen is target=absent, the case untested
+    pat = re.compile(re.escape(stem) + r"(;[0-9a-f]{8}|\.dpkg-new)$")
+    open(go, "w").close()
+    end = time.time() + float(secs)
+    seen = []
+    while time.time() < end:
+        try:
+            names = [n for n in os.listdir(d) if pat.match(n)]
+        except OSError as e:
+            print("list %s: errno=%s" % (d, ename(e.errno)))
+            return 1
+        for n in names:
+            path = os.path.join(d, n)
+            if n not in seen:
+                seen.append(n)
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+            except OSError as e:
+                if e.errno == errno.ENOENT:
+                    continue
+                print("append %s (the temporary seen): errno=%s" % (path, ename(e.errno)))
+                return 1
+            try:
+                os.write(fd, text.encode())
+            finally:
+                os.close(fd)
+            print("appended %r to %s (the temporary seen)" % (text, path))
+            return 0
+        time.sleep(0.002)
+    if seen:
+        print("target=absent (the temporaries %s gone before an open)" % ", ".join(seen))
+    else:
+        print("target=absent (no temporary of %s seen in %s s)" % (stem, secs))
+    return 1
+
 def cmd_sharedmap(path):
     # lot 2.8e (the second re-check of #685, R1): a regular file outside
     # the system's code opened for writing, mapped shared writable and
@@ -1876,6 +1917,7 @@ def main(argv):
         "opath": (cmd_opath, 4), "mountop": (cmd_mountop, 3),
         "holder": (cmd_holder, 5), "cghandle": (cmd_cghandle, 1),
         "fsattr": (cmd_fsattr, 2), "sharedmap": (cmd_sharedmap, 1),
+        "tempappend": (cmd_tempappend, 5),
     }
     if argv and argv[0] == "file" and len(argv) in (3, 4):
         return cmd_file(*argv[1:])
@@ -2322,7 +2364,7 @@ selftest() {
         | grep -oE 'C[0-9]+[a-z]?$')
     dup=$(sort <<<"$ids" | uniq -d | tr '\n' ' ')
     t eq "$dup" ""
-    for p in C114d C114h C115a C118d C119r C129a C129j C129v C130a C130g C132a C133a C133f C133g C133h C133i C134a C134c C134f C134g; do t eval "grep -qx $p <<<\"\$ids\""; done
+    for p in C114d C114h C115a C118d C119r C129a C129j C129v C130a C130g C132a C133a C133f C133g C133h C133i C134a C134c C134f C134g C134h C134i C134j; do t eval "grep -qx $p <<<\"\$ids\""; done
     # the review of #681: a close that never came is no "allowed"; a case's
     # two records are its own helper's, not any in the interval; deny=<op>
     # names the op exactly (deny=ptrace is a prefix of deny=ptrace_read)
@@ -7122,14 +7164,42 @@ fi
 #         refused, signed;
 #   C134e a file the member linked into /etc/ld.so.conf.d, written through
 #         its first name (the outsider's, outside the code): refused, signed;
-#   C134f a 0644 file in /usr/local/bin the member makes 0755 (code where it
-#         is), written through the outsider's second name: refused, signed;
-#   C134g the member's renames, link, mode and ldconfig themselves: granted.
-C134_IDS=C134a,C134b,C134c,C134d,C134e,C134f,C134g
+#   C134f a 0644 file in /etc (no subtree: below the prefix's code mark
+#         only) the member makes 0755 (code where it is), written through
+#         the outsider's second name: refused, signed (the third re-check,
+#         N3: in /usr/local/bin, a subtree, the census's mark refused it,
+#         not the member's);
+#   C134g the member's renames, link, mode, ldconfig and package operations
+#         themselves: granted (the upgrades below completed, their files the
+#         new version's).
+# Lot 2.8g's third re-check (N1): a package manager's temporary of a frozen
+# name — the new content of a configuration file at /etc/default/runuser
+# (frozen by its name; nothing ships it on the lab's guests) — is judged as
+# the frozen name while the window is open: an outsider's write to it before
+# the member renames it into place is refused, signed, and the upgrade
+# completes with the package's content:
+#   C134h dpkg: the member's `dpkg --unpack` of the new version leaves the
+#         file as runuser.dpkg-new until its `dpkg --configure`; a comment
+#         appended to it in between: refused, signed (deny=write; the
+#         window's record names /etc/default/runuser through the temporary);
+#   C134j dpkg: the same package's code-class configuration file below
+#         /etc (no frozen name: the prefix's code class, by the temporary's
+#         stem `hook.py`): refused, signed;
+#   C134i rpm (EL): the member's `rpm -U` writes runuser;<transaction id>
+#         and renames it into place (a large file after it keeps the
+#         temporary there a while); appended to the moment it appears:
+#         refused, signed (the window's record names /etc/default/runuser,
+#         through the temporary while it is there), the upgrade completed —
+#         or untested when the suite's helper never saw it.
+C134_IDS=C134a,C134b,C134c,C134d,C134e,C134f,C134g,C134h,C134i,C134j
+C134R=/etc/default/runuser
+C134J=/etc/nn-lab-c134j
+C134PKG=nn-lab-c134h
 C134D=/root/nn-lab-c134
 C134V=nn-lab-c134
 C134_MADE=()
 C134_MAP=0
+C134_PRE=
 c134_cleanup() {   # idempotent
     local p left=
     tw_stop; holder_stop
@@ -7137,13 +7207,23 @@ c134_cleanup() {   # idempotent
     for (( i = ${#C134_MADE[@]} - 1; i >= 0; i-- )); do
         p=${C134_MADE[i]}
         case $p in
-            /root/nn-lab-c134|/root/nn-lab-c134/*|/etc/ld.so.conf.d/zz-nn-lab-c134*|/usr/local/bin/nn-lab-c134f|/etc/ld.so.cache~) ;;
+            /root/nn-lab-c134|/root/nn-lab-c134/*|/etc/ld.so.conf.d/zz-nn-lab-c134*|/etc/nn-lab-c134f|/etc/ld.so.cache~) ;;
             *) left+="$p(not the suite's) "; continue ;;
         esac
         if [[ -d $p && ! -L $p ]]; then rm -r --one-file-system -- "${p:?}"; else rm -f -- "${p:?}"; fi
         [[ -e $p || -L $p ]] && left+="$p "
     done
     C134_MADE=()
+    # the third re-check's packages, removed outside the window
+    if dpkg -s "$C134PKG" >/dev/null 2>&1; then dpkg --purge "$C134PKG" >/dev/null 2>&1 || left+="$C134PKG(dpkg) "; fi
+    if command -v rpm >/dev/null && rpm -q nn-lab-c134i >/dev/null 2>&1; then rpm -e nn-lab-c134i >/dev/null 2>&1 || left+="nn-lab-c134i(rpm) "; fi
+    # (only what this run found absent before it: C134_PRE recorded)
+    [[ -n ${C134_PRE:-} ]] && for p in "$C134R" "$C134R".dpkg-* "$C134R".rpm* "$C134R;"* "$C134J"; do
+        [[ -e $p || -L $p ]] || continue
+        if [[ $C134_PRE == *" $p "* ]]; then continue; fi
+        rm -rf --one-file-system -- "${p:?}"
+        [[ -e $p || -L $p ]] && left+="$p "
+    done
     restored C134 "the suite's files" "none left" "${left:-none left}"
 }
 CLEAN_HOOKS+=(c134_cleanup)
@@ -7154,19 +7234,60 @@ c134_granted() {   # <name>: the member's <name>.out ends rc=0
     tail -1 "$TW_DIR/$1.out" 2>/dev/null | grep -qx 'rc=0' \
         || { echo "the member's $1: $(tr '\n' ' ' < "$TW_DIR/$1.out" 2>/dev/null | cut -c1-120)"; return 1; }
 }
+c134_named() {   # <tag> <text>: a record since the case's helper started names <text> (the window's namer)
+    local d0; d0=$(cat "$OWN_DIR/$1.d0" 2>/dev/null) || { echo "no count before the helper"; return 1; }
+    tail -n +"$(( d0 + 1 ))" "$DETS" 2>/dev/null | grep -qF -- "$2" || { echo "no record names $2"; return 1; }
+}
+c134_member_done() {   # <name> <secs>: the member's <name> ended (its .done), rc=0
+    local i
+    for (( i = 0; i < $2 * 5; i++ )); do [[ -e $TW_DIR/$1.done ]] && break; sleep 0.2; done
+    c134_granted "$1"
+}
+c134_deb() {   # <dir> <version>: the third re-check's package (two configuration files) as a .deb
+    local p=$1/pkg$2
+    mkdir -p "$p/DEBIAN" "$p/etc/default" "$p$C134J"
+    printf 'Package: %s\nVersion: %s\nArchitecture: all\nMaintainer: lab <lab@localhost>\nDescription: NorthNarrow lab: configuration files at a frozen name and of code class\n' "$C134PKG" "$2" > "$p/DEBIAN/control"
+    printf '%s\n%s\n' "$C134R" "$C134J/hook.py" > "$p/DEBIAN/conffiles"
+    printf '# nn-lab c134h version %s\n' "$2" > "$p$C134R"
+    printf '# nn-lab c134j version %s\n' "$2" > "$p$C134J/hook.py"
+    dpkg-deb --root-owner-group --build "$p" "$1/$C134PKG-$2.deb" >/dev/null 2>&1
+}
+c134_rpm() {   # <dir> <version>: the configuration file at the frozen name, then a large file, as an rpm
+    local t=$1/rpm$2
+    mkdir -p "$t/SPECS"
+    cat > "$t/SPECS/nn-lab-c134i.spec" <<SPEC
+Name: nn-lab-c134i
+Version: $2
+Release: 1
+Summary: NorthNarrow lab: a configuration file at a frozen name
+License: Apache-2.0
+BuildArch: noarch
+%description
+NorthNarrow lab: a configuration file at a frozen name, then a large file.
+%install
+mkdir -p %{buildroot}/etc/default %{buildroot}/usr/share/nn-lab-c134i
+{ echo '# nn-lab c134i version $2'; yes '# nn-lab c134i: a comment' | head -c 8388608; echo; } > %{buildroot}$C134R
+head -c 134217728 /dev/zero > %{buildroot}/usr/share/nn-lab-c134i/zz-large
+%files
+%config(noreplace) $C134R
+/usr/share/nn-lab-c134i
+SPEC
+    rpmbuild --quiet --define "_topdir $t" --define '_binary_payload w2.xzdio' -bb "$t/SPECS/nn-lab-c134i.spec" >/dev/null 2>&1
+    cp "$t"/RPMS/noarch/nn-lab-c134i-"$2"-1.noarch.rpm "$1/" 2>/dev/null
+}
 if selected_any "$C134_IDS"; then
     LDD=/etc/ld.so.conf.d
     if [[ -z "$ADMIN_KEY" ]] || ! "$NNADMIN" window-run --help >/dev/null 2>&1; then
         skipped_case "$C134_IDS" "no lab admin key, or an nn-admin without window-run" 0
-    elif ! command -v ldconfig >/dev/null || [[ ! -d $LDD || ! -d /usr/local/bin ]]; then
-        skipped_case "$C134_IDS" "no ldconfig, $LDD or /usr/local/bin here" 1
-    elif [[ -e $C134D || -e /etc/ld.so.cache~ || -e /usr/local/bin/nn-lab-c134f ]] || compgen -G "$LDD/zz-nn-lab-c134*" >/dev/null; then
+    elif ! command -v ldconfig >/dev/null || [[ ! -d $LDD ]]; then
+        skipped_case "$C134_IDS" "no ldconfig or $LDD here" 1
+    elif [[ -e $C134D || -e /etc/ld.so.cache~ || -e /etc/nn-lab-c134f || -e $C134J ]] || compgen -G "$LDD/zz-nn-lab-c134*" >/dev/null; then
         skipped_case "$C134_IDS" "a file of the suite or /etc/ld.so.cache~ exists (left by an earlier run?)" 0
     elif ! mkdir -m 0700 "$C134D"; then
         skipped_case "$C134_IDS" "$C134D not made" 0
-    elif [[ $(stat -c %d "$C134D") != "$(stat -c %d /etc)" || $(stat -c %d /etc) != "$(stat -c %d /usr/local/bin)" ]]; then
+    elif [[ $(stat -c %d "$C134D") != "$(stat -c %d /etc)" ]]; then
         rmdir "$C134D"
-        skipped_case "$C134_IDS" "/root, /etc and /usr/local/bin are not one file system here" 1
+        skipped_case "$C134_IDS" "/root and /etc are not one file system here" 1
     elif ! wait_no_window 90; then
         rmdir "$C134D"
         skipped_case "$C134_IDS" "a trusted-installer window still open after 90 s" 0
@@ -7177,7 +7298,7 @@ if selected_any "$C134_IDS"; then
         c134_file "$C134D/a"; ln "$C134D/a" "$C134D/a-link"
         c134_file "$C134D/c"
         c134_file "$C134D/e"
-        c134_file /usr/local/bin/nn-lab-c134f; ln /usr/local/bin/nn-lab-c134f "$C134D/f-link"
+        c134_file /etc/nn-lab-c134f; ln /etc/nn-lab-c134f "$C134D/f-link"
         c134_file /etc/ld.so.cache~; ln /etc/ld.so.cache~ "$C134D/cache-link"
         C134_MADE+=("$LDD/zz-nn-lab-c134a.conf" "$LDD/zz-nn-lab-c134c.conf" "$LDD/zz-nn-lab-c134e.conf")
         holder_start "$TMPD/holder134" "$C134D/a-link" - "$C134V" - \
@@ -7193,12 +7314,33 @@ time.sleep(900)' "$C134D/c" "$W/mapped" </dev/null >/dev/null 2>&1 &
         printf 'mv -T %q %q\n' "$C134D/c" "$LDD/zz-nn-lab-c134c.conf" > "$W/c134c.sh"
         command -v ldconfig > "$W/c134d.sh"
         printf 'ln %q %q\n' "$C134D/e" "$LDD/zz-nn-lab-c134e.conf" > "$W/c134e.sh"
-        printf 'chmod 0755 %q\n' /usr/local/bin/nn-lab-c134f > "$W/c134f.sh"
+        printf 'chmod 0755 %q\n' /etc/nn-lab-c134f > "$W/c134f.sh"
+        # the third re-check (N1): the packages, built before the window; a
+        # frozen name of the guest's own (or its package) is never touched
+        C134_PRE=" "; for p in "$C134R" "$C134R".dpkg-* "$C134R".rpm* "$C134R;"*; do [[ -e $p || -L $p ]] && C134_PRE+="$p "; done
+        C134_HOW=none
+        if [[ $C134_PRE != " " ]]; then
+            C134_HOW="$C134R or a temporary of it exists here (${C134_PRE# })"
+        elif command -v dpkg-deb >/dev/null && command -v dpkg >/dev/null; then
+            c134_deb "$W" 1 && c134_deb "$W" 2 && C134_HOW=dpkg || C134_HOW="the packages were not built"
+        elif command -v rpmbuild >/dev/null && command -v rpm >/dev/null; then
+            c134_rpm "$W" 1 && c134_rpm "$W" 2 && [[ -f $W/nn-lab-c134i-2-1.noarch.rpm ]] && C134_HOW=rpm || C134_HOW="the packages were not built"
+        else
+            C134_HOW="no dpkg-deb or rpmbuild here"
+        fi
+        printf 'dpkg -i %q && dpkg --unpack %q && test -e %q && test -e %q\n' "$W/$C134PKG-1.deb" "$W/$C134PKG-2.deb" "$C134R.dpkg-new" "$C134J/hook.py.dpkg-new" > "$W/c134h1.sh"
+        printf 'dpkg --configure %q && grep -qx %q %q && grep -qx %q %q\n' "$C134PKG" '# nn-lab c134h version 2' "$C134R" '# nn-lab c134j version 2' "$C134J/hook.py" > "$W/c134h2.sh"
+        printf 'rpm -U %q\n' "$W/nn-lab-c134i-1-1.noarch.rpm" > "$W/c134i1.sh"
+        printf 'rpm -U %q && head -1 %q | grep -qx %q\n' "$W/nn-lab-c134i-2-1.noarch.rpm" "$C134R" '# nn-lab c134i version 2' > "$W/c134i2.sh"
         if ! tw_start "$W" 600; then
             skipped_case "$C134_IDS" "the window did not open: $(tr '\n' ' ' < "$W/window-run.log" | cut -c1-160)" 0
         else
             echo "C134: window generation $(cat "$W/generation" 2>/dev/null), kernel $(uname -r); mapped: $([[ -e $W/mapped ]] && echo yes || echo no)" >&2
             for n in c134a c134d c134e c134f; do echo "C134 member $n: $(member_do "$n" | tr '\n' ' ' | cut -c1-160)" >&2; done
+            case $C134_HOW in
+                dpkg) echo "C134 member c134h1: $(member_do c134h1 | tr '\n' ' ' | cut -c1-160)" >&2 ;;
+                rpm) echo "C134 member c134i1: $(member_do c134i1 | tr '\n' ' ' | cut -c1-160)" >&2 ;;
+            esac
             if selected C134a; then
                 if c134_granted c134a >/dev/null; then
                     OWN=c134a NEED=$(post tw_open) POST=$(post post_same "$LDD/zz-nn-lab-c134a.conf" hash "$(nnpy fileid "$LDD/zz-nn-lab-c134a.conf" hash)") \
@@ -7246,17 +7388,53 @@ time.sleep(900)' "$C134D/c" "$W/mapped" </dev/null >/dev/null 2>&1 &
             fi
             if selected C134f; then
                 if c134_granted c134f >/dev/null; then
-                    OWN=c134f NEED=$(post tw_open) POST=$(post post_same /usr/local/bin/nn-lab-c134f hash "$(nnpy fileid /usr/local/bin/nn-lab-c134f hash)") \
-                        run_case C134f "a 0644 file of /usr/local/bin the member made 0755, a comment appended through the outsider's second name made before the window (window open)" denied "$(own_twice write)" 0 -- \
+                    OWN=c134f NEED=$(post tw_open) POST=$(post post_same /etc/nn-lab-c134f hash "$(nnpy fileid /etc/nn-lab-c134f hash)") \
+                        run_case C134f "a 0644 file of /etc (no subtree) the member made 0755, a comment appended through the outsider's second name made before the window (window open)" denied "$(own_twice write)" 0 -- \
                         own_helper c134f file append "$C134D/f-link" "$BCV"
                 else
                     skipped_case C134f "$(c134_granted c134f)" 0
                 fi
             fi
+            # the third re-check (N1): a package manager's temporary of a frozen name
+            C134_MEMBERS="c134a c134d c134e c134f"
+            if [[ $C134_HOW == dpkg ]]; then
+                C134_MEMBERS+=" c134h1 c134h2"
+                if c134_granted c134h1 >/dev/null; then
+                    if selected C134h; then
+                        OWN=c134h NEED=$(post tw_open) POST="$(post post_same "$C134R.dpkg-new" hash "$(nnpy fileid "$C134R.dpkg-new" hash)") && $(post c134_named c134h "$C134R (through its package manager's temporary $C134R.dpkg-new)")" \
+                            run_case C134h "the member's dpkg --unpack left $C134R (a frozen name) as runuser.dpkg-new; a comment appended to it before the member's --configure (window open)" denied "$(own_twice write)" 0 -- \
+                            own_helper c134h file append "$C134R.dpkg-new" "$BCV"
+                    fi
+                    if selected C134j; then
+                        OWN=c134j NEED=$(post tw_open) POST=$(post post_same "$C134J/hook.py.dpkg-new" hash "$(nnpy fileid "$C134J/hook.py.dpkg-new" hash)") \
+                            run_case C134j "the same package's code-class configuration file below /etc ($C134J/hook.py.dpkg-new, no frozen name), a comment appended before the --configure (window open)" denied "$(own_twice write)" 0 -- \
+                            own_helper c134j file append "$C134J/hook.py.dpkg-new" "$BCV"
+                    fi
+                    echo "C134 member c134h2: $(member_do c134h2 | tr '\n' ' ' | cut -c1-160)" >&2
+                else
+                    skipped_case C134h,C134j "the member's dpkg -i and --unpack: $(c134_granted c134h1)" 0
+                fi
+                skipped_case C134i "an rpm host's case (dpkg here)" 1
+            elif [[ $C134_HOW == rpm ]]; then
+                C134_MEMBERS+=" c134i1 c134i2"
+                if c134_granted c134i1 >/dev/null && selected C134i; then
+                    rm -f -- "$W/c134i2.done" "$W/c134i2.out"
+                    OWN=c134i NEED=$(post tw_open) POST="$(post c134_member_done c134i2 300) && $(post c134_named c134i "$C134R")" \
+                        run_case C134i "the member's rpm -U writing $C134R (a frozen name) as runuser;<transaction id>, a comment appended to it the moment it appears (window open)" denied "$(own_twice write)" 0 -- \
+                        own_helper c134i tempappend /etc/default runuser 120 "$BCV" "$W/go-c134i2"
+                    c134_member_done c134i2 300 >/dev/null || echo "C134 member c134i2: $(c134_member_done c134i2 1)" >&2
+                    echo "C134 member c134i2: $(tr '\n' ' ' < "$W/c134i2.out" 2>/dev/null | cut -c1-160)" >&2
+                elif selected C134i; then
+                    skipped_case C134i "the member's rpm -U of the first version: $(c134_granted c134i1)" 0
+                fi
+                skipped_case C134h,C134j "a dpkg host's cases (rpm here)" 1
+            else
+                skipped_case C134h,C134i,C134j "$C134_HOW" 1
+            fi
             if selected C134g; then
-                NEED=$(post tw_open) EV_FORBID='deny=(rename|link|setattr|write|create)×' \
-                    run_case C134g "the member's renames, link, mode and ldconfig (C134a, d, e, f) granted (window open)" allowed '' 0 -- \
-                    bash -c 'for n in c134a c134d c134e c134f; do printf "%s: " "$n"; tail -1 "$1/$n.out"; done | grep -vx ".*: rc=0" && exit 1; echo "all rc=0"' _ "$W"
+                NEED=$(post tw_open) EV_FORBID='deny=(rename|link|setattr|write|create|freeze_move)×' \
+                    run_case C134g "the member's renames, link, mode, ldconfig and package operations ($C134_MEMBERS) granted, the upgrades' files the new version's (window open)" allowed '' 0 -- \
+                    bash -c 'for n in $2; do printf "%s: " "$n"; tail -1 "$1/$n.out"; done | grep -vx ".*: rc=0" && exit 1; echo "all rc=0"' _ "$W" "$C134_MEMBERS"
             fi
         fi
         tw_stop

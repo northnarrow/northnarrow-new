@@ -64,6 +64,10 @@ cleanup() {
     : > "$R/stop" 2>/dev/null
     [[ -n ${HOLDER:-} ]] && kill "$HOLDER" 2>/dev/null
     ip netns del nn-lab-benign 2>/dev/null
+    # B31's package, where a step of it failed (a frozen name left behind
+    # would make the next run's case N/A)
+    if dpkg -s nn-lab-benign-b31 >/dev/null 2>&1; then dpkg --purge nn-lab-benign-b31 >/dev/null 2>&1; fi
+    if command -v rpm >/dev/null && rpm -q nn-lab-benign-b31 >/dev/null 2>&1; then rpm -e nn-lab-benign-b31 >/dev/null 2>&1; fi
     rm -rf --one-file-system "$W" "$R" /run/nn-lab-benign-su /run/nn-lab-benign-b25 /run/tmpfiles.d/nn-lab-benign-b27.conf \
         /run/nn-lab-benign-b27 /etc/tmpfiles.d/nn-lab-benign-b26.conf 2>/dev/null
 }
@@ -303,7 +307,13 @@ fi
 # older EL), then the host's files put back as they were (NSS_RESTORE).
 # A package with a conffile in a frozen directory (/etc/profile.d),
 # upgraded in a window to a version that changes it (dpkg's .dpkg-new
-# renamed into place) (B30)
+# renamed into place) (B30). Lot 2.8g's third re-check (N1): a package with
+# configuration files at a frozen name (/etc/default/runuser, which no
+# package of the lab's guests ships) and of code class below /etc
+# (hook.py), installed, upgraded to a version that changes both and removed
+# by the distribution's front end (apt-get, dnf), each in a window: the
+# package manager's temporaries of the frozen name (dpkg's .dpkg-new, rpm's
+# runuser;<transaction id>) are its own (B31)
 NSS_EDIT='f=$(readlink -f /etc/nsswitch.conf)
 s=$(sha256sum < "$f")
 sed -i --follow-symlinks -E "s/^(hosts:.*)$/\1 nnlabb28/" /etc/nsswitch.conf
@@ -379,6 +389,72 @@ if command -v dpkg-deb >/dev/null; then
     say B30 "$rc" "a package's conffile in /etc/profile.d upgraded by dpkg (the new version's .dpkg-new renamed into place), installed, upgraded and purged, each in a window $(grep -m1 -iE 'error|fail|denied' "$W/b30.log" | head -c 120)"
 else
     say B30 N/A "no dpkg-deb on this guest"
+fi
+B31R=/etc/default/runuser; B31D=/etc/nn-lab-benign-b31
+b31_files() {   # <root> <version>: the two configuration files of version <version> under <root>
+    mkdir -p "$1/etc/default" "$1$B31D"
+    printf '# nn-lab benign B31, version %s\n' "$2" > "$1$B31R"
+    printf '# nn-lab benign B31, version %s\n' "$2" > "$1$B31D/hook.py"
+}
+b31_new() {   # both files the new version's
+    grep -qx '# nn-lab benign B31, version 2' "$B31R" 2>/dev/null && grep -qx '# nn-lab benign B31, version 2' "$B31D/hook.py" 2>/dev/null
+}
+b31_pre=$(ls -d "$B31R" "$B31R".* "$B31R;"* "$B31D" 2>/dev/null | tr '\n' ' ')
+if [[ -n $b31_pre ]]; then
+    say B31 N/A "$b31_pre exists here: the host's, never touched"
+elif command -v dpkg-deb >/dev/null && command -v apt-get >/dev/null; then
+    rc=0
+    for v in 1 2; do
+        p=$W/pkgb31-$v
+        mkdir -p "$p/DEBIAN"; b31_files "$p" "$v"
+        printf 'Package: nn-lab-benign-b31\nVersion: %s\nArchitecture: all\nMaintainer: lab <lab@localhost>\nDescription: NorthNarrow lab: configuration files at a frozen name and of code class\n' "$v" > "$p/DEBIAN/control"
+        printf '%s\n%s\n' "$B31R" "$B31D/hook.py" > "$p/DEBIAN/conffiles"
+        dpkg-deb --root-owner-group --build "$p" "$W/nn-lab-benign-b31_${v}_all.deb" >/dev/null 2>&1 || rc=5
+    done
+    if (( rc == 0 )); then
+        window 300 /usr/bin/env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y -q "$W/nn-lab-benign-b31_1_all.deb" > "$W/b31.log" 2>&1 || rc=4
+        window 300 /usr/bin/env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y -q "$W/nn-lab-benign-b31_2_all.deb" >> "$W/b31.log" 2>&1 || rc=${rc/#0/3}
+        b31_new || rc=${rc/#0/2}
+        window 180 /usr/bin/env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get purge -y -q nn-lab-benign-b31 >> "$W/b31.log" 2>&1 || rc=${rc/#0/1}
+        [[ ! -e $B31R && ! -e $B31D/hook.py ]] || rc=${rc/#0/9}
+    fi
+    rmdir "$B31D" 2>/dev/null
+    say B31 "$rc" "apt-get install, upgrade (both configuration files changed: dpkg's .dpkg-new of the frozen name $B31R and of $B31D/hook.py renamed into place) and purge of a package of our own, each in a window $(grep -m1 -iE 'error|fail|denied|not permitted' "$W/b31.log" | head -c 120)"
+elif command -v rpmbuild >/dev/null && command -v dnf >/dev/null; then
+    rc=0
+    for v in 1 2; do
+        t=$W/rpmb31-$v
+        mkdir -p "$t/SPECS" "$t/SOURCES"
+        b31_files "$t/SOURCES/root" "$v"
+        cat > "$t/SPECS/nn-lab-benign-b31.spec" <<SPEC
+Name: nn-lab-benign-b31
+Version: $v
+Release: 1
+Summary: NorthNarrow lab: configuration files at a frozen name and of code class
+License: Apache-2.0
+BuildArch: noarch
+%description
+NorthNarrow lab: configuration files at a frozen name and of code class.
+%install
+cp -a $t/SOURCES/root/. %{buildroot}/
+%files
+%config(noreplace) $B31R
+%dir $B31D
+%config(noreplace) $B31D/hook.py
+SPEC
+        rpmbuild --quiet --define "_topdir $t" -bb "$t/SPECS/nn-lab-benign-b31.spec" >/dev/null 2>&1
+        cp "$t"/RPMS/noarch/nn-lab-benign-b31-"$v"-1.noarch.rpm "$W/" 2>/dev/null || rc=5
+    done
+    if (( rc == 0 )); then
+        window 300 /usr/bin/dnf install -y -q --disablerepo='*' "$W/nn-lab-benign-b31-1-1.noarch.rpm" > "$W/b31.log" 2>&1 || rc=4
+        window 300 /usr/bin/dnf upgrade -y -q --disablerepo='*' "$W/nn-lab-benign-b31-2-1.noarch.rpm" >> "$W/b31.log" 2>&1 || rc=${rc/#0/3}
+        b31_new || rc=${rc/#0/2}
+        window 180 /usr/bin/dnf remove -y -q --disablerepo='*' nn-lab-benign-b31 >> "$W/b31.log" 2>&1 || rc=${rc/#0/1}
+        [[ ! -e $B31R && ! -e $B31D/hook.py ]] || rc=${rc/#0/9}
+    fi
+    say B31 "$rc" "dnf install, upgrade (both configuration files changed: rpm's temporaries of the frozen name $B31R and of $B31D/hook.py renamed into place) and remove of a package of our own, each in a window $(grep -m1 -iE 'error|fail|denied|not permitted' "$W/b31.log" | head -c 120)"
+else
+    say B31 N/A "no dpkg-deb with apt-get, no rpmbuild with dnf on this guest"
 fi
 # outside any window: every tree window this run opened has its close row
 for _ in $(seq 1 120); do
