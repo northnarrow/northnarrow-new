@@ -1062,6 +1062,136 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   `NN_DEBUG_EXECQ_SLOW_SWEEP_US`).
 
 #### Security
+- Lot 2.8g: **the boot chain's configuration is frozen in a window, and a
+  link the pre-grant check reads is judged as the link** (the review of
+  #685, F4 and F5). While a window per process tree was open, a root
+  process outside the tree could change what the window's members run
+  with its lifts during a kernel upgrade: the shell configuration and
+  hooks that
+  `update-initramfs`/`mkinitramfs`, dracut, `update-grub`/`grub-mkconfig`
+  and the kernel's hook directories read (a 0644 file, a new file in a
+  `conf.d`, a link: none is code-class). `/etc/initramfs-tools`,
+  `/etc/dracut.conf` and `.d`, `/etc/default/grub` and `grub.d`,
+  `/etc/grub.d`, `/etc/kernel`, `/usr/share/grub` and `/etc/os-release` are
+  now frozen whole for the window (`/etc/default` against a rename); the
+  window's tree rebuilds them freely, an operator edits them outside a
+  window as before. The pre-grant check followed a link in a checked
+  directory and vouched for it by its target, which stayed writable (or did
+  not exist and was skipped): a link is now resolved step by step and every
+  place it passes through must be frozen for the window, or be code the
+  freeze holds file by file; otherwise the window is refused, the link and
+  where it leaves the frozen code named, with no digest to accept. The
+  boot chain's frozen directories are read for their links too. Ratchets
+  bound the frozen names and the plan's marks by the kernel's maps (a full
+  map refuses every window).
+  Fix round (the review of #688): F4 is closed for the configuration
+  listed here and for what the lab's inventory of a real boot-chain
+  upgrade (C131: every file the window's members run, every non-ELF file
+  under `/etc`, `/usr/share/kernel`, `/usr/lib/kernel` and `/run` their
+  shells, Perl or Python read) found on each distribution; the rest of
+  what that inventory counts is declared in KNOWN_LIMITATIONS, not closed
+  (what ELF members read it did not count: the re-check, below). Newly
+  frozen: Debian 13's
+  `/usr/share/kernel`, `/etc/initramfs`, `/etc/cryptsetup-initramfs`,
+  `/etc/ucf.conf`, `/etc/needrestart`, EL's `/etc/selinux/config` and
+  `semanage.conf`, `/run/kernel` (the hook directories and links judged),
+  and from the inventory `/etc/debconf.conf`, `/etc/kernel-img.conf`,
+  OpenSSL's configuration (EL's crypto policies with it), the files of
+  `/etc/default` only their package writes that an initramfs hook sources,
+  dpkg's `/var/lib/dpkg/tmp.ci`, EL's `/etc/sysconfig/kernel` and `kdump`;
+  the kernel's frozen-name map raised to 128, a plan past either map
+  refused before any mark is written. A pre-existing fault of the freeze:
+  a frozen file a member replaced inside the window (ldconfig's
+  `/etc/ld.so.cache`) left its mark on the next object the file system
+  gave its number to, and a process outside the tree was refused inside
+  it, signed (PID 1's `mkdir` in a service's new private `/tmp` on
+  AlmaLinux 9). Every mark now carries its inode's generation and applies
+  to that inode only; an object at a frozen name is frozen whatever its
+  inode; an outsider's change of an inode's generation is refused in a
+  window. A link accepted through directories the freeze does not name
+  holds them against a rename for the window; a frozen path that is a link
+  to a place of the operator's (`/usr/local` → `/srv/local`) is accepted,
+  its way held and what it names frozen as the code below `/usr`. An
+  unreadable checked directory or frozen place now refuses the window
+  instead of counting as absent; a `/dev/null` mask passes only if it is
+  the null device.
+  Its re-check: the inventory judged only what shells, Perl and Python
+  read, so configuration that an ELF program a member runs applies as
+  instructions was neither frozen nor declared. Newly frozen (links
+  judged): systemd-tmpfiles' `/etc/tmpfiles.d` and `/run/tmpfiles.d`
+  (maintainer scripts and EL's file triggers run `systemd-tmpfiles
+  --create`: its directives create, write, link and remove paths); the PAM
+  stacks `su` and `runuser` (and their `-l` variants) load with what they
+  include (Debian's and Ubuntu's `common-*`, EL's `system-auth`,
+  `postlogin` and authselect's own), `pam_env`'s files, the settings that
+  give their command its `PATH` (`login.defs`, `/etc/default/su`,
+  `runuser`, `login`), a login shell's system start-up (`/etc/profile`,
+  `/etc/profile.d`, EL's `/etc/bashrc`) and sudo's plugins
+  (`/etc/sudo.conf`). Declared in KNOWN_LIMITATIONS: the rest of that
+  class — p11-kit's and Kerberos' module configuration, sudo's policy and
+  own PAM stack, an account's shell and home start-up files, and the
+  configuration of any other program a member runs. The lab's inventory
+  now lists every file under `/etc` an ELF member reads (not judged) and
+  runs `su`, `runuser` and `systemd-tmpfiles` as maintainer scripts do.
+  The kernel's maps of frozen objects and names hold 256 each, a quarter
+  left over at the worst case (ratchets).
+  A name's code class is one global function of the eBPF object, verified
+  once per program: the fix round's rename rule had inlined it a third
+  time, and 5.15's verifier walked about 241,000 more instructions in each
+  of the 17 hooks that ask the freeze (10.97 million for every program,
+  `main` 6.85); the agent's start in Ubuntu 22.04's CI took about 13 s and
+  the watchdog's restart-ceiling test failed. Now 5.14 million on 5.15,
+  the same decisions.
+  NN-L-AT-002's record of an outsider's refused change of a file during a
+  window (configuration management editing `/etc/login.defs`,
+  `/etc/pam.d/su` or `/etc/profile.d` while someone's
+  `unattended-upgrades` window is open) named only an inode number (its
+  second re-check): it now
+  names the frozen place (the object, the frozen directory above it, or
+  the directory holding a frozen name), its device as major:minor and
+  inode, the window's generation and root (tgid, name, start), and the
+  guide's section "The window per process tree"; a change the agent could
+  not place names its device and inode and what it may be. The window
+  ring's pump finds both before the bus (the window's frozen paths looked
+  up by their kernel keys, the window's slot and `/proc/<root>/stat`):
+  new optional fields `frozen_place` and `window_root` of the record.
+  Its second re-check, also: the name service's configuration
+  (`/etc/nsswitch.conf`, and on EL `/etc/authselect/nsswitch.conf` and
+  `user-nsswitch.conf`), which names the `libnss_*` modules the members'
+  `su` and `sudo` load, was read as data and not frozen; it is now frozen
+  and judged as a link at the grant. A temporary a member renamed into the
+  frozen code (ldconfig's `/etc/ld.so.cache~`, a `sed -i` temporary of
+  `/etc`) stayed writable through a second name, a descriptor or a shared
+  writable mapping an outsider took of it before: `ld.so.cache~` is frozen
+  by name, and a lifted member's rename or link of a regular file into
+  the frozen code from a place not frozen whole, or a mode that makes one
+  code where it is, now marks the file frozen by its inode (every other
+  name of it judged frozen, each write through an old descriptor
+  refused); while the file is mapped shared and writable, the member's
+  change is refused, signed as an impairment (`freeze_move`, wire 72). The
+  rename's, link's and mode's questions are the freeze's own global
+  functions, asked from the hook unsigned: the hooks' stack chains and
+  the verifier's totals as before (lab, CAPABILITY_PROGRAM). EL 9's
+  `/etc/pki/tls/openssl.d` (the drop-ins its `openssl.cnf` includes) and
+  `pam_env`'s `/etc/security/pam_env.conf.d` (read through libeconf) are
+  frozen too.
+  Its third re-check: what a package manager writes as a temporary of a
+  frozen name — dpkg's `<name>.dpkg-new` (a configuration file stays one
+  between its package's unpack and its configure) and `.dpkg-tmp`, rpm's
+  `<name>;<transaction id>` — and then renames into the frozen name as it
+  is, was judged by its own name: a process outside the tree could write
+  it. It is now judged as the frozen name itself while the window is open
+  (a global function of the freeze beside the walk, outsiders only), and
+  one of a name of code below a prefix of code as code; the window's
+  record names the frozen name through the temporary. A temporary with
+  any other name (`sed -i`'s, an editor's) is not (KNOWN_LIMITATIONS). A
+  member's refused move (`freeze_move`) names the operation refused (a
+  rename, a hard link, a change of mode or owner) and the file's device
+  and inode, and the window ring carries a new record of it,
+  `member_refused`, named by the place the file was being put; a moved
+  file whose inode the kernel check cannot read is refused, never let
+  into the code unmarked. The release workflow's `apt-get` retries a
+  transient mirror error (`Acquire::Retries=3`).
 - Lot 2.8e: **the window's freeze of the system code judges a file by its
   inode where its path cannot tell, and holds what root prepared before
   the window.** While a window per process tree is open, a root process

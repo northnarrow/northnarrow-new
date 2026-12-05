@@ -1328,7 +1328,16 @@ fn reject(verb: &Verb, reason: Reason, k: &Keys) -> (Vec<Served>, AdminResult, S
                     server_ts,
                     max_skew_secs: 60,
                 } if (now..=now_unix_secs()).contains(&server_ts) => r,
-                other => panic!("{} {reason:?}: {other:?}", verb.op),
+                // lot 2.8g (a gate run on WSL): the window is the host's
+                // wall clock, which its time sync can step back (journald's
+                // "Time jumped backwards"): both ends printed, so a server
+                // time below `now` is told from a wrong reply
+                other => panic!(
+                    "{} {reason:?}: {other:?} (the window: {now}..={}; a server_ts below it is \
+                     the wall clock stepped back during the case)",
+                    verb.op,
+                    now_unix_secs()
+                ),
             }
         }
         Reason::WrongAgentId => AdminResult::AgentIdMismatch,

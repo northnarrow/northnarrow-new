@@ -1364,7 +1364,14 @@ pub const WINDOW_EVENT_LEASE_USED: u8 = 6;
 pub const WINDOW_EVENT_EVICTION: u8 = 7;
 pub const WINDOW_EVENT_GRACE_CLOSE: u8 = 8;
 pub const WINDOW_EVENT_OUTSIDER_REFUSED: u8 = 9;
-pub const WINDOW_EVENT_KINDS: [(u8, &str); 9] = [
+/// Lot 2.8g's third re-check (N2): a lifted member's change refused by the
+/// freeze (`FS_OP_FREEZE_MOVE`: a file put into the frozen code while it is
+/// mapped shared and writable, or unmarkable) — `operation` the member's
+/// own (`FS_OP_RENAME`, `FS_OP_LINK`, `FS_OP_SETATTR`), `detail` and
+/// `target_dev` the place it was put (the object there, else its
+/// directory), class `DENIAL_WINDOW_KEPT`.
+pub const WINDOW_EVENT_MEMBER_REFUSED: u8 = 10;
+pub const WINDOW_EVENT_KINDS: [(u8, &str); 10] = [
     (WINDOW_EVENT_GRANT, "grant"),
     (WINDOW_EVENT_RENEWAL, "renewal"),
     (WINDOW_EVENT_CLOSE, "close"),
@@ -1374,6 +1381,7 @@ pub const WINDOW_EVENT_KINDS: [(u8, &str); 9] = [
     (WINDOW_EVENT_EVICTION, "eviction"),
     (WINDOW_EVENT_GRACE_CLOSE, "grace_close"),
     (WINDOW_EVENT_OUTSIDER_REFUSED, "outsider_refused"),
+    (WINDOW_EVENT_MEMBER_REFUSED, "member_refused"),
 ];
 
 /// The name of a [`WindowEventRaw::kind`].
@@ -1452,14 +1460,25 @@ impl WindowLease {
 /// grant, emptied at the close. A value of another generation than the
 /// grant's freezes nothing.
 pub const FROZEN_INODES_MAP_NAME: &str = "FROZEN_INODES";
-/// Its size: the design's classes, each a directory or a file.
-pub const FROZEN_INODES_MAX: u32 = 128;
+/// Its size: the design's classes, each a directory or a file. The re-check
+/// of #688 (N1, N3): 128 → 256, with the configuration the members'
+/// programs apply (a pinned map: an upgrade loads it in a fresh pin root);
+/// a plan with more inodes than this leaves for the pre-grant check's holds
+/// refuses the window before any mark is written, named.
+pub const FROZEN_INODES_MAX: u32 = 256;
 /// The pinned map of the objects a window freezes by their name in their
 /// parent ([`FrozenName`] → `[generation, FROZEN_*]`): what does not exist
 /// at the grant (`/etc/ld.so.preload`) cannot be created, and what does
 /// cannot be replaced.
 pub const FROZEN_NAMES_MAP_NAME: &str = "FROZEN_NAMES";
-pub const FROZEN_NAMES_MAX: u32 = 64;
+/// Its size. Lot 2.8g's fix round (the review of #688, P3-2): 64 → 128, a
+/// headroom the boot chain's and the window members' configuration fit in
+/// with room to spare (a pinned map: an upgrade loads it in a fresh pin
+/// root); a plan with more names than this refuses the window before any
+/// is written, named (`nn_linux::anti_tamper::trusted_installer`). Its
+/// re-check (N1, N3): 128 → 256, a quarter still left over with the
+/// configuration the members' programs apply.
+pub const FROZEN_NAMES_MAX: u32 = 256;
 /// The object and everything below it (the kernel walks up its parents).
 pub const FROZEN_SUBTREE: u64 = 1;
 /// The object itself only (an ancestor that would move a frozen subtree).
@@ -1485,9 +1504,23 @@ pub const FROZEN_DEVICE: u64 = 8;
 /// the source of a `MOVE_MOUNT_SET_GROUP`): signed as an impairment
 /// ([`FS_OP_FREEZE_HOLD`]) unless what it takes holds the frozen code.
 pub const FROZEN_HOLD: u64 = 16;
+/// Lot 2.8g's fix round (a mark dies with its inode): the value word's
+/// upper 32 bits carry the inode's `i_generation` — the object the mark
+/// was written for (`FS_IOC_GETVERSION` on a descriptor of it). A file
+/// system hands a freed inode's number to its next new object (xfs, ext4:
+/// a frozen file a member replaces in the window, `ldconfig`'s
+/// `/etc/ld.so.cache`), never with the same generation: the kernel applies
+/// the mark only to the inode whose generation it reads there
+/// (`window_tree::mark_is_this_inode`). Without this bit (a file system
+/// that gives no generation: tmpfs, whose numbers are not handed out
+/// again) the mark is by number, as before. An earlier build's programs
+/// test the reach bits one by one and ignore it.
+pub const FROZEN_IGEN: u64 = 32;
 
 /// The review of #685 (F3): the pinned map of the frozen regular files that
-/// had other names when the window was armed (`InodeKey` → generation),
+/// had other names when the window was armed (`InodeKey` → `[generation,
+/// FROZEN_IGEN | i_generation << 32]`: lot 2.8g's fix round, the file's own
+/// inode only — `window_tree::alias_frozen`),
 /// found by the census (`window_tree::census_*`): an outsider is refused
 /// a change of their content or attributes by any name. Written while the
 /// grant is pending, emptied at the close.
@@ -2244,7 +2277,7 @@ pub const FS_OP_SYSRQ: u8 = 53;
 pub const FS_OP_SYSRQ_WINDOW: u8 = 54;
 
 /// Lot 280b: the last denial code (the tests' loops).
-pub const FS_OP_LAST: u8 = FS_OP_SHARED_MAP_UNFOLLOWED;
+pub const FS_OP_LAST: u8 = FS_OP_FREEZE_MOVE;
 
 // Lot 2.1 (S2 scaffold): the denial codes stage S2's lots will emit,
 // reserved here in their lots' order, so that two lots never take the same
@@ -2360,6 +2393,20 @@ pub const FS_OP_FREEZE_HOLD: u8 = 70;
 /// (`target_dev`/`target_ino` = the file's inode). Minor
 /// ([`is_minor_denial`]).
 pub const FS_OP_SHARED_MAP_UNFOLLOWED: u8 = 71;
+/// Lot 2.8g's second re-check (P1-B): a lifted member's rename of a regular
+/// file, from a place the freeze does not hold for every object, onto a
+/// place frozen for it (`ldconfig`'s new cache over `/etc/ld.so.cache`,
+/// dpkg's `.dpkg-new` over a package's code), refused while the window is
+/// open — the file is mapped shared and writable (a store through such a
+/// mapping, made before the rename, would reach the frozen code past every
+/// hook; the count unread fails closed), or the kernel could not mark it
+/// frozen by its inode for the rest of the window (`FROZEN_ALIASES` full).
+/// Every other such rename marks the file by its inode: a write through
+/// any other name of it is judged as through its frozen one. An impairment
+/// (the actor signed is the member, not the mapping's holder), never a
+/// COMBAT lock on its own (`target_dev`/`target_ino` = the moved file's
+/// inode). Minor ([`is_minor_denial`]).
+pub const FS_OP_FREEZE_MOVE: u8 = 72;
 
 /// The second re-check of #685 (R1, lot 2.8e): the pinned per-CPU count of
 /// the shared writable mappings made outside a window whose second check
@@ -2407,7 +2454,7 @@ pub const PROTECTED_BDEVS_MAX: u32 = 64;
 
 /// The S2 codes, with the name their records carry and the lot that emits
 /// them; those of a lot that has landed are at or below [`FS_OP_LAST`].
-pub const S2_RESERVED_FS_OPS: [(u8, &str, &str); 17] = [
+pub const S2_RESERVED_FS_OPS: [(u8, &str, &str); 18] = [
     (FS_OP_ROLE_UNMARKED, "role_unmarked", "2.2"),
     (FS_OP_BPF_CGROUP_ATTACH, "bpf_cgroup_attach", "2.2"),
     (FS_OP_KERNEL_READ, "kernel_read", "2.2"),
@@ -2429,6 +2476,7 @@ pub const S2_RESERVED_FS_OPS: [(u8, &str, &str); 17] = [
     (FS_OP_FREEZE_HANDLE, "freeze_handle", "2.8e"),
     (FS_OP_FREEZE_HOLD, "freeze_hold", "2.8e"),
     (FS_OP_SHARED_MAP_UNFOLLOWED, "shared_map_unfollowed", "2.8e"),
+    (FS_OP_FREEZE_MOVE, "freeze_move", "2.8g"),
 ];
 
 /// Lot 318 (the review of #545, F1 and F7; its re-check, R1 and R2): the
@@ -2521,6 +2569,10 @@ pub const fn is_minor_denial(operation: u8) -> bool {
             // and a shared mapping it could not follow — impairments
             | FS_OP_FREEZE_HOLD
             | FS_OP_SHARED_MAP_UNFOLLOWED
+            // lot 2.8g's second re-check (P1-B): a member's move into the
+            // frozen code refused (a mapping of it, or no room for its mark)
+            // — an impairment, the member signed
+            | FS_OP_FREEZE_MOVE
     )
 }
 
@@ -3931,7 +3983,16 @@ mod tests {
             assert_eq!(window_event_kind_name(*k), Some(*name));
         }
         assert_eq!(window_event_kind_name(0), None);
-        assert_eq!(window_event_kind_name(10), None);
+        // the first number past the kinds (lot 2.8g's third re-check named
+        // 10, `member_refused`)
+        assert_eq!(
+            window_event_kind_name(WINDOW_EVENT_KINDS.len() as u8 + 1),
+            None
+        );
+        assert_eq!(
+            window_event_kind_name(WINDOW_EVENT_MEMBER_REFUSED),
+            Some("member_refused")
+        );
         assert_eq!(core::mem::size_of::<WindowEventRaw>(), 56);
         // lot 2.8h: the refusal's device took four bytes of the padding —
         // the size and every older field's place unchanged
@@ -4033,9 +4094,12 @@ mod tests {
                 usize::from(FS_OP_SYSRQ_WINDOW) + 1 + i,
                 "{name}"
             );
-            assert!(*lot == "2.2" || *lot == "2.3" || *lot == "2.8e", "{name}");
-            // lot 2.2's, lot 2.3a's and lot 2.8e's codes are emitted (named,
-            // classed)
+            assert!(
+                *lot == "2.2" || *lot == "2.3" || *lot == "2.8e" || *lot == "2.8g",
+                "{name}"
+            );
+            // lot 2.2's, lot 2.3a's, lot 2.8e's and lot 2.8g's codes are
+            // emitted (named, classed)
             assert!(*code <= FS_OP_LAST, "{name}");
             assert_eq!(
                 S2_RESERVED_FS_OPS
@@ -4046,9 +4110,9 @@ mod tests {
                 "{name}"
             );
         }
-        // the last code emitted is lot 2.8e's last (the re-check of #685:
-        // a shared mapping the freeze could not follow)
-        assert_eq!(FS_OP_LAST, FS_OP_SHARED_MAP_UNFOLLOWED);
+        // the last code emitted is lot 2.8g's (its second re-check, P1-B: a
+        // member's move into the frozen code refused)
+        assert_eq!(FS_OP_LAST, FS_OP_FREEZE_MOVE);
         // the review of #685: the freeze's mount refusal is decisive (never
         // minor), its refusal through a handle an impairment (minor: its
         // flood never takes a decisive record's room); neither a sole trace
@@ -4058,11 +4122,15 @@ mod tests {
         // followed — impairments
         assert!(is_minor_denial(FS_OP_FREEZE_HOLD));
         assert!(is_minor_denial(FS_OP_SHARED_MAP_UNFOLLOWED));
+        // lot 2.8g's second re-check (P1-B): the member's move refused — an
+        // impairment
+        assert!(is_minor_denial(FS_OP_FREEZE_MOVE));
         for c in [
             FS_OP_FREEZE_MOUNT,
             FS_OP_FREEZE_HANDLE,
             FS_OP_FREEZE_HOLD,
             FS_OP_SHARED_MAP_UNFOLLOWED,
+            FS_OP_FREEZE_MOVE,
         ] {
             assert!(!is_sole_trace(c), "{c}");
         }
@@ -4704,6 +4772,7 @@ mod tests {
             FS_OP_FREEZE_HANDLE,
             FS_OP_FREEZE_HOLD,
             FS_OP_SHARED_MAP_UNFOLLOWED,
+            FS_OP_FREEZE_MOVE,
         ];
         assert_eq!(ops.len(), FS_OP_LAST as usize);
         // lot 349 (the review of #558, F1): a held program's fields go and

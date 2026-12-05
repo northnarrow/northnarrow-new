@@ -461,6 +461,168 @@ pub const FROZEN: &[(&str, Freeze)] = &[
     ("/var/lib/alternatives", Freeze::Subtree),
     ("/usr/share/debconf", Freeze::Subtree),
     ("/usr/share/initramfs-tools", Freeze::Subtree),
+    // Lot 2.8g (the review of #685, F4): the boot chain's configuration —
+    // what the tools a kernel's package operation runs inside its window
+    // to rebuild the initramfs and the boot menu source as shell code, run
+    // as hooks, or put into the next boot: initramfs-tools' whole
+    // configuration (conf.d, hooks, scripts, modules), dracut's, grub's
+    // (`/etc/default/grub` and its `grub.d`, the scripts of `/etc/grub.d`,
+    // its shell library in `/usr/share/grub`) and the kernel's hook and
+    // install directories (`/etc/kernel`: run-parts and kernel-install
+    // follow a link, which is never code-class). `/etc/default` itself is
+    // only an ancestor: the other files there are written by daemons
+    // outside any package operation (localed's `locale` and `keyboard`).
+    // `/etc/os-release`, which grub's own `/etc/default/grub` (Debian,
+    // Ubuntu) and kernel-install's plugins source: its name (a link to
+    // `/usr/lib`'s, or a file)
+    ("/etc/initramfs-tools", Freeze::Subtree),
+    ("/etc/dracut.conf", Freeze::Subtree),
+    ("/etc/dracut.conf.d", Freeze::Subtree),
+    ("/etc/default", Freeze::SelfOnly),
+    ("/etc/default/grub", Freeze::Subtree),
+    ("/etc/default/grub.d", Freeze::Subtree),
+    ("/etc/grub.d", Freeze::Subtree),
+    ("/etc/kernel", Freeze::Subtree),
+    ("/usr/share/grub", Freeze::Subtree),
+    ("/etc/os-release", Freeze::Subtree),
+    // Lot 2.8g's fix round (the review of #688, P1-1): the other hook
+    // directories a window's members run with `run-parts` (which follows a
+    // link): the kernel package's `linux-run-hooks` (Debian 13) runs
+    // `/usr/share/kernel/<type>.d` beside `/etc/kernel/<type>.d`, and
+    // `update-initramfs` runs `/etc/initramfs/post-update.d` after each
+    // rebuild (every initramfs-tools host)
+    ("/usr/share/kernel", Freeze::Subtree),
+    ("/etc/initramfs", Freeze::Subtree),
+    // (P1-2, P1-3) what members source or evaluate as code, outside the
+    // boot chain's own directories: cryptsetup's initramfs hook sources
+    // `conf-hook`; `ucf` (grub's postinst for `/etc/default/grub`, and
+    // every package that manages a file with it) sources `/etc/ucf.conf`;
+    // needrestart, which apt runs after every operation, evaluates its
+    // configuration and `conf.d` as Perl and runs `hook.d`, `notify.d` and
+    // `restart.d`; EL's selinux-policy scriptlets source
+    // `/etc/selinux/config` (the rest of `/etc/selinux`, the policy store,
+    // is written by `semanage` and `setsebool -P` outside any package
+    // operation: an ancestor only)
+    ("/etc/cryptsetup-initramfs", Freeze::Subtree),
+    ("/etc/ucf.conf", Freeze::Subtree),
+    ("/etc/needrestart", Freeze::Subtree),
+    ("/etc/selinux", Freeze::SelfOnly),
+    ("/etc/selinux/config", Freeze::Subtree),
+    // (the adversarial pass of the fix round, F4) semodule and semanage, run
+    // by selinux-policy's scriptlets, run the programs `semanage.conf` names
+    // (`[load_policy]`, `[setfiles]`, `[sefcontext_compile]`, `[verify ...]`)
+    ("/etc/selinux/semanage.conf", Freeze::Subtree),
+    // (F2) kernel-install reads its plugins and `install.conf` from
+    // `/run/kernel` too (systemd's own search path): no host keeps one
+    // there, an outsider cannot make it inside a window
+    ("/run/kernel", Freeze::Subtree),
+    // the fix round's inventory of what members run and read in a real
+    // boot-chain upgrade (lab case C131), each read as code or naming
+    // code: debconf's configuration (its Perl loads the frontend and the
+    // database drivers it names); the kernel's `kernel-img.conf` (read by
+    // the kernel's maintainer scripts and linux-update-symlinks); OpenSSL's
+    // configuration, which can name a module the library loads into a
+    // member that imports it (Python's `ssl`, `hashlib`), with EL's
+    // crypto policies it includes; EL's `/etc/sysconfig/kernel` and
+    // `kdump` (sourced by kernel-install's plugins) and the copy of
+    // `/etc/selinux/config` selinux-policy's scriptlets keep and read back
+    ("/etc/debconf.conf", Freeze::Subtree),
+    ("/etc/kernel-img.conf", Freeze::Subtree),
+    ("/etc/ssl", Freeze::SelfOnly),
+    ("/etc/ssl/openssl.cnf", Freeze::Subtree),
+    ("/etc/pki", Freeze::SelfOnly),
+    ("/etc/pki/tls", Freeze::SelfOnly),
+    ("/etc/pki/tls/openssl.cnf", Freeze::Subtree),
+    // lot 2.8g's second re-check (G): the drop-ins EL 9's openssl.cnf
+    // includes (absent: frozen by its name)
+    ("/etc/pki/tls/openssl.d", Freeze::Subtree),
+    ("/etc/crypto-policies", Freeze::Subtree),
+    ("/usr/share/crypto-policies", Freeze::Subtree),
+    ("/etc/sysconfig", Freeze::SelfOnly),
+    ("/etc/sysconfig/kernel", Freeze::Subtree),
+    ("/etc/sysconfig/kdump", Freeze::Subtree),
+    ("/etc/selinux/.config_backup", Freeze::Subtree),
+    // the files of `/etc/default` an initramfs hook sources that only their
+    // own package writes (the others — `keyboard`, `console-setup`,
+    // `locale` — system daemons write: declared)
+    ("/etc/default/mdadm", Freeze::Subtree),
+    ("/etc/default/intel-microcode", Freeze::Subtree),
+    ("/etc/default/amd64-microcode", Freeze::Subtree),
+    // where dpkg extracts a package's maintainer scripts and runs its
+    // `preinst` from, before they reach `/var/lib/dpkg/info` (only dpkg
+    // writes it, and no other dpkg runs beside a window's: its lock)
+    ("/var/lib/dpkg/tmp.ci", Freeze::Subtree),
+    // The re-check of #688 (N1): configuration that a program a window's
+    // members run (an ELF one, which the lab's inventory of shell, Perl and
+    // Python reads did not count) applies as instructions, with the
+    // window's lifts. systemd-tmpfiles, which maintainer scripts and EL's
+    // file triggers run (`dh_installtmpfiles`, `%tmpfiles_create`): its
+    // directives create, write, link, remove and chmod paths, and a file
+    // of `/etc/tmpfiles.d` or `/run/tmpfiles.d` overrides `/usr/lib`'s of
+    // the same name
+    ("/etc/tmpfiles.d", Freeze::Subtree),
+    ("/run/tmpfiles.d", Freeze::Subtree),
+    // `su` and `runuser` (and their `-l` variants), which maintainer
+    // scripts run to act as a service's account: the PAM stacks they load
+    // (a module by its path, `pam_exec`'s program), `other` (libpam reads
+    // it beside every service), and the stacks they include — Debian's and
+    // Ubuntu's `common-*`, EL's `system-auth` and `postlogin` (links to
+    // authselect's own where it manages them); `pam_env`'s files, whose
+    // variables (`LD_PRELOAD`, `PATH`) the command gets; the settings that
+    // give the command its `PATH` (`ENV_SUPATH`, `ENV_PATH`); what a login
+    // shell (`-l`) sources. `/etc/pam.d`, `/etc/authselect` and
+    // `/etc/security` themselves only against a rename: the other
+    // services' stacks (sshd's, sudo's) and the other modules' settings
+    // are written outside any package operation
+    ("/etc/pam.d", Freeze::SelfOnly),
+    ("/etc/pam.d/su", Freeze::Subtree),
+    ("/etc/pam.d/su-l", Freeze::Subtree),
+    ("/etc/pam.d/runuser", Freeze::Subtree),
+    ("/etc/pam.d/runuser-l", Freeze::Subtree),
+    ("/etc/pam.d/other", Freeze::Subtree),
+    ("/etc/pam.d/common-auth", Freeze::Subtree),
+    ("/etc/pam.d/common-account", Freeze::Subtree),
+    ("/etc/pam.d/common-password", Freeze::Subtree),
+    ("/etc/pam.d/common-session", Freeze::Subtree),
+    ("/etc/pam.d/system-auth", Freeze::Subtree),
+    ("/etc/pam.d/postlogin", Freeze::Subtree),
+    ("/etc/authselect", Freeze::SelfOnly),
+    ("/etc/authselect/system-auth", Freeze::Subtree),
+    ("/etc/authselect/postlogin", Freeze::Subtree),
+    ("/etc/security", Freeze::SelfOnly),
+    ("/etc/security/pam_env.conf", Freeze::Subtree),
+    // lot 2.8g's second re-check (G): pam_env's drop-ins, which EL 9's
+    // libpam reads through libeconf (absent: frozen by its name)
+    ("/etc/security/pam_env.conf.d", Freeze::Subtree),
+    ("/etc/environment", Freeze::Subtree),
+    ("/etc/login.defs", Freeze::Subtree),
+    ("/etc/login.defs.d", Freeze::Subtree),
+    ("/etc/default/su", Freeze::Subtree),
+    ("/etc/default/runuser", Freeze::Subtree),
+    ("/etc/default/login", Freeze::Subtree),
+    ("/etc/profile", Freeze::Subtree),
+    ("/etc/profile.d", Freeze::Subtree),
+    ("/etc/bashrc", Freeze::Subtree),
+    // sudo's plugins (`Plugin` lines name a shared object by its path)
+    ("/etc/sudo.conf", Freeze::Subtree),
+    // Its second re-check (P1-A): the name service's configuration — every
+    // member's account, group and host lookup (dpkg, tar, su, runuser,
+    // id, systemd-tmpfiles, dracut-install …) maps the module of each
+    // service it names (`libnss_<service>.so.2`; a name with a `/` by a
+    // path from the working directory), and glibc reads it again when it
+    // changes, in members already running. EL's `/etc/nsswitch.conf` is a
+    // link to authselect's own where a profile is selected, which authselect
+    // writes from `user-nsswitch.conf` (its input, read by a member's
+    // `authselect apply-changes`)
+    ("/etc/nsswitch.conf", Freeze::Subtree),
+    ("/etc/authselect/nsswitch.conf", Freeze::Subtree),
+    ("/etc/authselect/user-nsswitch.conf", Freeze::Subtree),
+    // (P1-B) ldconfig's temporary cache, which it reuses (truncates, writes)
+    // and renames over `/etc/ld.so.cache`: a second name an outsider made of
+    // it would be a name of the next cache. Frozen by its name: absent, it
+    // cannot be made or linked inside the window; present with another name
+    // at the grant, the census marks it by its inode
+    ("/etc/ld.so.cache~", Freeze::Subtree),
 ];
 
 /// The frozen objects whose name is frozen in their parent directory
@@ -873,8 +1035,259 @@ mod window_flow_tests {
             "/var/lib/alternatives",
             "/usr/share/debconf",
             "/usr/share/initramfs-tools",
+            // lot 2.8g: the boot chain's configuration
+            "/etc/initramfs-tools",
+            "/etc/default/grub.d",
+            "/etc/grub.d",
+            "/etc/kernel",
+            "/usr/share/grub",
         ] {
             assert!(FROZEN.contains(&(p, Freeze::Subtree)), "{p}");
+        }
+    }
+
+    /// Lot 2.8g (the review of #685, F4): the configuration the tools that
+    /// rebuild the initramfs and the boot menu read inside a kernel's
+    /// package operation — sourced as shell code, run as hooks, or put into
+    /// the next boot — is frozen whole (a 0644 file, a link, a new name
+    /// there were free: none is code-class); `/etc/default` only against a
+    /// rename (its other files are written by daemons outside any package
+    /// operation: localed's `locale` and `keyboard`).
+    #[test]
+    fn the_boot_chain_s_configuration_is_frozen_whole() {
+        for p in [
+            "/etc/initramfs-tools",
+            "/etc/dracut.conf",
+            "/etc/dracut.conf.d",
+            "/etc/default/grub",
+            "/etc/default/grub.d",
+            "/etc/grub.d",
+            "/etc/kernel",
+            "/usr/share/grub",
+            "/etc/os-release",
+        ] {
+            assert!(FROZEN.contains(&(p, Freeze::Subtree)), "{p}");
+        }
+        assert!(FROZEN.contains(&("/etc/default", Freeze::SelfOnly)));
+        assert!(!FROZEN.contains(&("/etc/default", Freeze::Subtree)));
+        let names = frozen_names();
+        for (d, n) in [
+            ("/etc", "initramfs-tools"),
+            ("/etc", "dracut.conf"),
+            ("/etc", "dracut.conf.d"),
+            ("/etc", "default"),
+            ("/etc/default", "grub"),
+            ("/etc/default", "grub.d"),
+            ("/etc", "grub.d"),
+            ("/etc", "kernel"),
+            ("/usr/share", "grub"),
+            ("/etc", "os-release"),
+        ] {
+            assert!(
+                names.iter().any(|(pd, pn, _)| *pd == d && *pn == n),
+                "{d}/{n}: absent, it cannot be created; present, it cannot be replaced"
+            );
+        }
+    }
+
+    /// Lot 2.8g: the frozen names never pass the kernel's map of them (a
+    /// name not written refuses every window: "a frozen object not
+    /// written") — every parent present, the worst case. Its fix round (the
+    /// review of #688, P3-2): with a quarter of the map left over, so that
+    /// a name added is a deliberate raise of the pinned map, never the last
+    /// slot. Its re-check (N1, N3): the map raised with the configuration
+    /// the members' programs apply, the quarter kept.
+    #[test]
+    fn the_frozen_names_fit_the_kernel_s_map() {
+        let n = frozen_names().len();
+        let max = common::wire::FROZEN_NAMES_MAX as usize;
+        assert!(n <= max, "{n} frozen names, the map holds {max}");
+        assert!(
+            n * 4 <= max * 3,
+            "{n} frozen names of {max}: less than a quarter of the map left (raise it)"
+        );
+    }
+
+    /// Lot 2.8g's fix round (the review of #688, P1-1, P1-2, P1-3): the
+    /// hook directories a window's members run with `run-parts`, and the
+    /// files they source or evaluate as code outside the boot chain's own
+    /// directories, are frozen whole and by their names (absent, they
+    /// cannot be made; present, not replaced); `/etc/selinux` only against
+    /// a rename (its policy store is written outside package operations).
+    #[test]
+    fn the_members_hook_directories_and_sourced_configuration_are_frozen_whole() {
+        for p in [
+            "/usr/share/kernel",
+            "/etc/initramfs",
+            "/etc/cryptsetup-initramfs",
+            "/etc/ucf.conf",
+            "/etc/needrestart",
+            "/etc/selinux/config",
+            "/etc/selinux/semanage.conf",
+            "/run/kernel",
+            "/etc/debconf.conf",
+            "/etc/kernel-img.conf",
+            "/etc/ssl/openssl.cnf",
+            "/etc/pki/tls/openssl.cnf",
+            "/etc/pki/tls/openssl.d",
+            "/etc/crypto-policies",
+            "/usr/share/crypto-policies",
+            "/etc/sysconfig/kernel",
+            "/etc/sysconfig/kdump",
+            "/etc/selinux/.config_backup",
+            "/etc/default/mdadm",
+            "/etc/default/intel-microcode",
+            "/etc/default/amd64-microcode",
+            "/var/lib/dpkg/tmp.ci",
+        ] {
+            assert!(FROZEN.contains(&(p, Freeze::Subtree)), "{p}");
+        }
+        // the directories of these files only against a rename: certificates,
+        // keys and other services' settings are written in them outside any
+        // package operation
+        for p in [
+            "/etc/selinux",
+            "/etc/ssl",
+            "/etc/pki",
+            "/etc/pki/tls",
+            "/etc/sysconfig",
+        ] {
+            assert!(FROZEN.contains(&(p, Freeze::SelfOnly)), "{p}");
+            assert!(!FROZEN.contains(&(p, Freeze::Subtree)), "{p}");
+        }
+        let names = frozen_names();
+        for (d, n) in [
+            ("/usr/share", "kernel"),
+            ("/etc", "initramfs"),
+            ("/etc", "cryptsetup-initramfs"),
+            ("/etc", "ucf.conf"),
+            ("/etc", "needrestart"),
+            ("/etc", "selinux"),
+            ("/etc/selinux", "config"),
+            ("/etc/selinux", "semanage.conf"),
+            ("/run", "kernel"),
+            ("/etc", "debconf.conf"),
+            ("/etc", "kernel-img.conf"),
+            ("/etc/ssl", "openssl.cnf"),
+            ("/etc/pki/tls", "openssl.cnf"),
+            ("/etc", "crypto-policies"),
+            ("/usr/share", "crypto-policies"),
+            ("/etc/sysconfig", "kernel"),
+            ("/etc/sysconfig", "kdump"),
+            ("/etc/selinux", ".config_backup"),
+            ("/var/lib/dpkg", "tmp.ci"),
+        ] {
+            assert!(
+                names.iter().any(|(pd, pn, _)| *pd == d && *pn == n),
+                "{d}/{n}: absent, it cannot be created; present, it cannot be replaced"
+            );
+        }
+        // localed writes these outside any package operation, tuned its
+        // boot command line, semanage and setsebool the policy store: declared,
+        // never frozen
+        for p in [
+            "/etc/default/keyboard",
+            "/etc/default/console-setup",
+            "/etc/default/locale",
+            "/etc/vconsole.conf",
+            "/etc/locale.conf",
+            "/etc/tuned/bootcmdline",
+            "/etc/tuned",
+            "/etc/selinux/targeted",
+        ] {
+            assert!(!FROZEN.iter().any(|(f, _)| *f == p), "{p}");
+        }
+    }
+
+    /// The re-check of #688 (N1): the configuration the programs a window's
+    /// members run apply as instructions — systemd-tmpfiles' (`/etc` and
+    /// `/run` override `/usr/lib`), the PAM stacks `su` and `runuser` (and
+    /// `-l`) load with what they include on Debian, Ubuntu and EL, `pam_env`'s
+    /// files, the settings that give their command its `PATH`, a login
+    /// shell's start-up, sudo's plugins — is frozen whole and by its names
+    /// (absent, it cannot be made; present, not replaced); the directories
+    /// of the PAM stacks and of the modules' settings only against a
+    /// rename. The other services' stacks and the other modules' settings,
+    /// written outside any package operation (sshd's and sudo's stacks,
+    /// `limits.conf`, sudoers), and the locale file `localed` writes, are
+    /// not frozen (declared). Its second re-check (P1-A, P1-B): the name
+    /// service's configuration (every member's lookup maps the modules it
+    /// names), EL's authselect copy it links to and authselect's input, and
+    /// ldconfig's temporary cache (renamed over `/etc/ld.so.cache`) too.
+    #[test]
+    fn the_configuration_members_programs_apply_is_frozen() {
+        let subtrees = [
+            "/etc/tmpfiles.d",
+            "/run/tmpfiles.d",
+            "/etc/pam.d/su",
+            "/etc/pam.d/su-l",
+            "/etc/pam.d/runuser",
+            "/etc/pam.d/runuser-l",
+            "/etc/pam.d/other",
+            "/etc/pam.d/common-auth",
+            "/etc/pam.d/common-account",
+            "/etc/pam.d/common-password",
+            "/etc/pam.d/common-session",
+            "/etc/pam.d/system-auth",
+            "/etc/pam.d/postlogin",
+            "/etc/authselect/system-auth",
+            "/etc/authselect/postlogin",
+            "/etc/security/pam_env.conf",
+            "/etc/security/pam_env.conf.d",
+            "/etc/environment",
+            "/etc/login.defs",
+            "/etc/login.defs.d",
+            "/etc/default/su",
+            "/etc/default/runuser",
+            "/etc/default/login",
+            "/etc/profile",
+            "/etc/profile.d",
+            "/etc/bashrc",
+            "/etc/sudo.conf",
+            // its second re-check (P1-A, P1-B)
+            "/etc/nsswitch.conf",
+            "/etc/authselect/nsswitch.conf",
+            "/etc/authselect/user-nsswitch.conf",
+            "/etc/ld.so.cache~",
+        ];
+        for p in subtrees {
+            assert!(FROZEN.contains(&(p, Freeze::Subtree)), "{p}");
+        }
+        for p in ["/etc/pam.d", "/etc/authselect", "/etc/security"] {
+            assert!(FROZEN.contains(&(p, Freeze::SelfOnly)), "{p}");
+            assert!(!FROZEN.contains(&(p, Freeze::Subtree)), "{p}");
+        }
+        let names = frozen_names();
+        for p in subtrees
+            .iter()
+            .chain(&["/etc/pam.d", "/etc/authselect", "/etc/security"])
+        {
+            let (d, n) = p.rsplit_once('/').unwrap();
+            assert!(
+                names.iter().any(|(pd, pn, _)| *pd == d && *pn == n),
+                "{p}: absent, it cannot be created; present, it cannot be replaced"
+            );
+        }
+        for p in [
+            "/etc/pam.d/sshd",
+            "/etc/pam.d/sudo",
+            "/etc/pam.d/sudo-i",
+            "/etc/pam.d/passwd",
+            "/etc/pam.d/chpasswd",
+            "/etc/pam.d/common-session-noninteractive",
+            "/etc/pam.d/password-auth",
+            "/etc/authselect/password-auth",
+            "/etc/security/limits.conf",
+            "/etc/security/limits.d",
+            "/etc/sudoers",
+            "/etc/sudoers.d",
+            "/etc/default/locale",
+            "/etc/pkcs11",
+            "/etc/krb5.conf",
+            "/etc/krb5.conf.d",
+            "/etc/passwd",
+        ] {
+            assert!(!FROZEN.iter().any(|(f, _)| *f == p), "{p}");
         }
     }
 

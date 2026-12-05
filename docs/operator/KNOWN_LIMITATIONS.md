@@ -644,15 +644,113 @@ not cause as an incident.
   mount whose own kernel check ran before the window was armed and that
   the kernel attaches while it is open (a bind whose source's lookup is
   held across the grant: neither judged nor seen — backlog: refuse the
-  grant while a process outside the tree is inside a mount call); the
-  shell configuration the tools that rebuild the boot image and the boot
-  menu read (`/etc/initramfs-tools`, `/etc/dracut.conf` and
-  `/etc/dracut.conf.d`, `/etc/default/grub` and `/etc/default/grub.d`):
-  not frozen, so a change of it outside the tree during a window runs when
-  a member rebuilds them (a kernel upgrade); a symbolic link in a checked
-  hook directory whose target lies outside the frozen directories: the
-  check vouches for the link by its target, which stays writable during
-  the window; a lazy unmount, in a mount namespace the mount guard does
+  grant while a process outside the tree is inside a mount call); among
+  what the tools that rebuild the boot image and the boot menu read inside
+  a window (their own configuration is frozen since lot 2.8g), the files
+  of `/etc/default` other than grub's that some initramfs hooks source
+  and system daemons write outside any package operation (`keyboard`,
+  `console-setup`, `locale`; those only their own packages write —
+  `mdadm`, `intel-microcode`, `amd64-microcode` — are frozen since the fix
+  round of lot 2.8g), the console and locale settings `localed` writes
+  (`/etc/vconsole.conf`, `/etc/locale.conf`, which dracut's i18n module
+  reads: freezing them would refuse `localectl` during someone's window),
+  tuned's boot command line (`/etc/tuned/bootcmdline`, which its
+  kernel-install plugin reads: the tuned daemon writes it), dkms's configuration
+  and the module sources it
+  builds from (`/etc/dkms`, `/usr/src`), and the module loader's
+  configuration (`/etc/modprobe.d`, `/run/modprobe.d`, copied into the
+  image, read by a member's `modprobe`) — not frozen, so a change of them
+  outside the tree during a window runs when a member rebuilds the boot
+  image (a kernel upgrade), and a `modprobe` a maintainer script runs
+  carries out the `install` lines of the module loader's configuration at
+  once; likewise the hook directories of other
+  packages' tools a maintainer script runs (`/etc/ca-certificates/update.d`,
+  run by `update-ca-certificates`: the lab's inventory of what members run
+  and read covers the boot chain's upgrade, needrestart, EL's SELinux
+  policy, and `su`, `runuser` and `systemd-tmpfiles` as maintainer scripts
+  run them; it judges what members run and what their shells, Perl and
+  Python read, and only lists what their other programs read), and what
+  members read as data: the system's own databases
+  (accounts, hosts, locale aliases, the machine id; the name service's
+  configuration, `/etc/nsswitch.conf`, which names the modules every
+  program that resolves an account loads, is frozen since lot 2.8g's
+  second re-check, with what it resolves to on EL —
+  `/etc/authselect/nsswitch.conf` — and authselect's own input,
+  `user-nsswitch.conf`), the
+  SELinux policy store (`semanage` and `setsebool -P` write it), the
+  package managers' sources, preferences, keys, trust store and settings
+  (`/etc/apt/sources.list*`, `preferences.d`, `trusted.gpg.d`, `keyrings`,
+  `/etc/yum.repos.d`, `/etc/dnf/vars`, `protected.d`, `/etc/pki/ca-trust`,
+  `/etc/pki/rpm-gpg`), which choose what a later operation of the same
+  window fetches under the package manager's own signature checks, and
+  what the boot image only copies (`/etc/crypttab` and its key scripts,
+  `/etc/fstab`, udev's rules: the image in `/boot` is not frozen), and
+  the copy of each scriptlet `rpm` writes to a temporary file of
+  `/var/tmp` just before its shell reads it (a member's temporary file in
+  a directory every process writes: dpkg's maintainer scripts, extracted
+  to `/var/lib/dpkg/tmp.ci`, are frozen); likewise, beyond what is frozen,
+  the configuration a program a member runs reads and that can make it
+  load or run code — frozen (since the re-check of lot 2.8g's fix round)
+  are what the package operations the lab inventoried use: the boot
+  chain's tools', the package managers' hooks and plugins, the loader's,
+  PID 1's, the interpreters' start-up, debconf's, ucf's, needrestart's,
+  OpenSSL's and the crypto policies, the SELinux scriptlets', systemd-tmpfiles'
+  (`/etc/tmpfiles.d`, `/run/tmpfiles.d`), the PAM stacks `su` and
+  `runuser` (and their `-l` variants) load with what they include,
+  `pam_env`'s files, the settings that give their command its `PATH`, a
+  login shell's system start-up (`/etc/profile`, `/etc/profile.d`, EL's
+  `/etc/bashrc`) and sudo's plugins (`/etc/sudo.conf`); not frozen:
+  p11-kit's module configuration (`/etc/pkcs11/modules`,
+  `/usr/share/p11-kit/modules`, read by `trust` in EL's `update-ca-trust`),
+  Kerberos' plugin configuration (`/etc/krb5.conf`, `krb5.conf.d`), sudo's
+  policy and its own PAM stack (`sudoers`, `sudoers.d`, `/etc/pam.d/sudo`
+  and `sudo-i`, Debian's `common-session-noninteractive`), the PAM stacks
+  of the other services a member may run (`passwd`, `chpasswd`, `chsh`,
+  `chfn`, `newusers`; what they include is frozen), the accounts
+  database (an account's shell, which `su` and `runuser` start), the
+  start-up files in an account's own home a login shell sources (root's
+  `.profile`, `.bash_profile`, `.bashrc` among them), the locale file
+  `pam_env` reads for `su` on Debian and Ubuntu (`/etc/default/locale`, a
+  link to `/etc/locale.conf`: `localed` writes it), and that of any other
+  program a member runs; what was in the boot chain's frozen directories
+  before the window (a file root put there, as a custom grub entry or a
+  cloud image's drop-in, or an executable in a hook directory) is frozen
+  as it was, never compared with the package database (file integrity monitoring's job), and so is
+  what a mount laid before the window shows; a symbolic link judged at the
+  grant (lot 2.8g) that ends at code below `/usr`, `/etc`, `/opt` or
+  `/boot` through directories the freeze does not name holds by that code
+  and, since the fix round of lot 2.8g, by those directories held against
+  a rename for the window (at most 16; past that the window is refused,
+  named) — one of them a member replaces inside the window is not held
+  again; one that masks with `/dev/null` by the device node (checked to be
+  the null device at the grant); a link in a frozen subtree the check does
+  not read (`/usr/local/bin`, `/etc/alternatives`' targets other than the
+  frozen places, `/etc/profile.d`, where Lmod and environment-modules
+  link their shell code below `/usr/share`) is never judged: what it names is frozen only if it is
+  code below a prefix of code — so Lmod's and environment-modules' shell
+  files below `/usr/share` (`/usr/share/lmod`, `/usr/share/Modules`),
+  which a login shell sources through those links, are not frozen: a
+  change of them by a process outside the tree during a window runs in a
+  member's login shell (`su -l`, `runuser -l`); likewise not frozen: the
+  kernel settings files `sysctl --system` and `systemd-sysctl` apply
+  (`/etc/sysctl.conf`, `/etc/sysctl.d`, `/run/sysctl.d`,
+  `/usr/lib/sysctl.d`), whose settings can name a program the kernel runs
+  (`kernel.core_pattern`'s pipe, `kernel.modprobe`) — an outsider's change
+  of them during a window takes effect when a member applies them (procps'
+  and systemd's maintainer scripts do); and the shell libraries outside
+  the frozen directories that the maintainer scripts of packages the lab
+  did not exercise source (a package's own helper below `/usr/share/<package>`
+  that its `postinst` sources, as a class: what the lab's inventory of the
+  members' reads saw is frozen or declared here); on a file system whose inode generation
+  the agent does not read (any other than ext4, XFS, Btrfs and F2FS:
+  tmpfs, whose numbers come from a counter, a FAT `/boot/efi`, ZFS) the
+  freeze's marks are by inode number, as before, so a number such a file
+  system frees inside the window and hands to an outsider's new object
+  carries the old mark (ZFS reuses its object numbers: on a ZFS root,
+  Ubuntu's or Proxmox's, such an object's change by a process outside the
+  tree can be refused, signed); a mount the freeze
+  holds that a member itself unmounts inside the window frees its id for
+  the rest of the window; a lazy unmount, in a mount namespace the mount guard does
   not judge, of a tree of more mounts than the kernel's check reads (32),
   or nested deeper than it reads (8 levels), whose first mounts are
   private — what lies past them is not read (the mount guard's own rule,
@@ -668,7 +766,44 @@ not cause as an incident.
   whose `/usr` is merged by `systemd-sysext` (an overlay) cannot open a
   window while it is merged: the census refuses; so does a host whose
   system code has more than 65,536 frozen files with other names (an
-  all-hard-linked `/usr`, as an ostree deployment's), named. A layout
+  all-hard-linked `/usr`, as an ostree deployment's), named. A regular
+  file a member of the tree renames or links into the frozen code from a
+  place that is not frozen whole (a temporary renamed into place:
+  ldconfig's cache, a `sed -i` of a file in `/etc`), or makes code where
+  it is (its execute bit, its owner), is frozen by its inode for the rest
+  of the window, every other name of it with it (lot 2.8g's second
+  re-check): a write through a second name or a descriptor an outsider
+  took before is refused, signed. The member's change itself is refused,
+  signed as an impairment (`freeze_move`, the member named, never COMBAT
+  on its own), while any process maps the file shared and writable, or
+  when the table of those marks (shared with the census, 65,536) is full,
+  or where the kernel check cannot read the file's inode (never seen: the
+  kernel asks these hooks of a name that has one): the package operation
+  is run again once the mapping's holder has ended. Since lot 2.8g's third
+  re-check the record names the operation refused (a rename, a hard link,
+  a change of mode or owner) and the file's device and inode, and the
+  window's record (`NN-L-AT-002`, `member_refused`) names the place the
+  file was being put. A package manager's temporary of a frozen name —
+  dpkg's `<name>.dpkg-new` (a configuration file between its package's
+  unpack and its configure, a file being unpacked) and `<name>.dpkg-tmp`,
+  rpm's `<name>;<transaction id>` — is judged as the frozen name itself
+  while the window is open, and one of a name of code below a prefix of
+  code (`hook.py.dpkg-new`) as code: a change of it by a process outside
+  the tree is refused, signed (the window's record names the frozen name
+  through the temporary); the tree's own work on it is let through.
+  Not closed: a temporary with any other name — `sed -i`'s, an editor's,
+  another tool's, or one whose name is longer than the 40 bytes the check
+  reads — that a process outside the tree writes before a member renames
+  it into the frozen code: what it wrote becomes the frozen file's content
+  (the move marks the file from then on, not what was written before),
+  and so does an outsider's write to a temporary of an executable whose
+  name is not code below a prefix of code, before the member sets its
+  mode; a directory a member renames into the frozen code is frozen
+  at its new place, but a second name an outsider made before of a file
+  inside it is not marked; and a shared writable mapping whose kernel
+  check ran before the member's change and that the kernel records just
+  after it (a window of microseconds, as for the census) keeps writing the
+  file. A layout
   that mounts
   below the code refuses every window as a cover (WSL2's `/usr/lib/wsl`, a
   live system's `/usr/lib/live/mount`, an NFS `/usr/local/bin`), and so

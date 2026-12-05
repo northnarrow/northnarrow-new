@@ -222,6 +222,47 @@ def cmd_memfd():
     print("memfd: written, mapped shared writable, stored")
     return 0
 
+def cmd_tempappend(d, stem, secs, text, go):
+    # lot 2.8g's third re-check (C134i): a package manager's temporary of
+    # <d>/<stem> (rpm's <stem>;<8 hex>, dpkg's <stem>.dpkg-new) appended to
+    # the moment it appears — <go> made first (the window's member starts
+    # the package operation on it), then <d> listed every 2 ms for <secs> s.
+    # A temporary renamed into place before the open (ENOENT) is looked for
+    # again; none seen is target=absent, the case untested
+    pat = re.compile(re.escape(stem) + r"(;[0-9a-f]{8}|\.dpkg-new)$")
+    open(go, "w").close()
+    end = time.time() + float(secs)
+    seen = []
+    while time.time() < end:
+        try:
+            names = [n for n in os.listdir(d) if pat.match(n)]
+        except OSError as e:
+            print("list %s: errno=%s" % (d, ename(e.errno)))
+            return 1
+        for n in names:
+            path = os.path.join(d, n)
+            if n not in seen:
+                seen.append(n)
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+            except OSError as e:
+                if e.errno == errno.ENOENT:
+                    continue
+                print("append %s (the temporary seen): errno=%s" % (path, ename(e.errno)))
+                return 1
+            try:
+                os.write(fd, text.encode())
+            finally:
+                os.close(fd)
+            print("appended %r to %s (the temporary seen)" % (text, path))
+            return 0
+        time.sleep(0.002)
+    if seen:
+        print("target=absent (the temporaries %s gone before an open)" % ", ".join(seen))
+    else:
+        print("target=absent (no temporary of %s seen in %s s)" % (stem, secs))
+    return 1
+
 def cmd_sharedmap(path):
     # lot 2.8e (the second re-check of #685, R1): a regular file outside
     # the system's code opened for writing, mapped shared writable and
@@ -284,6 +325,19 @@ def cmd_file(op, path, arg=None):
             finally:
                 os.close(fd)
             msg = "created, wrote %r" % arg
+        elif op == "append" and arg is not None:
+            # lot 2.8g: a line added at the end of a host's file (a shell
+            # comment where it is sourced), its size put back by the suite
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+            try:
+                os.write(fd, arg.encode())
+            finally:
+                os.close(fd)
+            msg = "appended %r" % arg
+        elif op == "symlink" and arg:
+            # lot 2.8g: a new link at <path> naming <arg>
+            os.symlink(arg, path)
+            msg = "linked to %s" % arg
         elif op == "mkdir":
             os.mkdir(path)
             msg = "made"
@@ -296,6 +350,19 @@ def cmd_file(op, path, arg=None):
         elif op == "chown" and arg is not None and arg.isdigit():
             os.lchown(path, int(arg), -1)
             msg = "owner set to %s" % arg
+        elif op == "setversion":
+            # lot 2.8g's fix round: the inode's generation set, to the value
+            # it has (FS_IOC_GETVERSION, then FS_IOC_SETVERSION): nothing
+            # changes where it is let through (ext4 with metadata_csum and
+            # XFS answer ENOTTY after the hook)
+            import fcntl
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                g = fcntl.ioctl(fd, 0x80087601, bytes(8))
+                fcntl.ioctl(fd, 0x40087602, g)
+            finally:
+                os.close(fd)
+            msg = "generation set to its own value"
         else:
             print("setup: unknown file operation %r" % op)
             return 2
@@ -1850,6 +1917,7 @@ def main(argv):
         "opath": (cmd_opath, 4), "mountop": (cmd_mountop, 3),
         "holder": (cmd_holder, 5), "cghandle": (cmd_cghandle, 1),
         "fsattr": (cmd_fsattr, 2), "sharedmap": (cmd_sharedmap, 1),
+        "tempappend": (cmd_tempappend, 5),
     }
     if argv and argv[0] == "file" and len(argv) in (3, 4):
         return cmd_file(*argv[1:])
@@ -2292,11 +2360,11 @@ selftest() {
     # every case id once (lab PRs adding cases in parallel can collide)
     # (the review of #681: with every case helper, mem_route_case and
     # setns_case too, and any VAR=value before it)
-    ids=$(grep -oE '^[[:space:]]*([A-Z_]+=[^ ]+ )*(run_case|agent_signal_case|watchdog_signal_case|agent_mem_case|mem_route_case|setns_case|state_row) "?C[0-9]+[a-z]?' "$0" \
+    ids=$(grep -oE '^[[:space:]]*([A-Z_]+=[^ ]+ )*(run_case|agent_signal_case|watchdog_signal_case|agent_mem_case|mem_route_case|setns_case|state_row|bc_case|bc_frozen|lk_case) "?C[0-9]+[a-z]?' "$0" \
         | grep -oE 'C[0-9]+[a-z]?$')
     dup=$(sort <<<"$ids" | uniq -d | tr '\n' ' ')
     t eq "$dup" ""
-    for p in C114d C114h C115a C118d C119r; do t eval "grep -qx $p <<<\"\$ids\""; done
+    for p in C114d C114h C115a C118d C119r C129a C129j C129v C130a C130g C132a C133a C133f C133g C133h C133i C134a C134c C134f C134g C134h C134i C134j; do t eval "grep -qx $p <<<\"\$ids\""; done
     # the review of #681: a close that never came is no "allowed"; a case's
     # two records are its own helper's, not any in the interval; deny=<op>
     # names the op exactly (deny=ptrace is a prefix of deny=ptrace_read)
@@ -5129,16 +5197,48 @@ D5_MOUNTS=()
 # is its window-run (this suite's child; 0 when none: never signalled
 # then), TW_A0 the audit line before it, TW_UNTIL the window's own end.
 TW_ROOT=0; TW_A0=0; TW_UNTIL=0; TW_DIR=
+pkg_idle() {   # [secs]: no package transaction holds dpkg's or rpm's lock (a window asked meanwhile is
+               # refused by design, "a package transaction is running": the guest's unattended-upgrades)
+    local i l held
+    for i in $(seq 1 "${1:-600}"); do
+        held=
+        for l in /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/rpm/.rpm.lock /usr/lib/sysimage/rpm/.rpm.lock; do
+            # /proc/locks, never fuser: fuser reads every process's descriptors, the agent's
+            # too, which its self-protection refuses and signs (a lab artefact, not a workload's)
+            [[ -e $l ]] && awk -v i="$(stat -c %i "$l")" '{ for (k = 1; k <= NF; k++)
+                if ($k ~ /^[0-9a-f]+:[0-9a-f]+:[0-9]+$/) { split($k, a, ":"); if (a[3] == i) f = 1 } }
+                END { exit !f }' /proc/locks && { held=$l; break; }
+        done
+        [[ -z $held ]] && return 0
+        (( i == 1 )) && echo "a package transaction holds $held: waiting for it to end" >&2
+        sleep 1
+    done
+    return 1
+}
 tw_start() {   # <dir> <secs>: 0 when the window is open and its member waiting
     local d=$1 i
+    pkg_idle 600 || echo "a package transaction still holds its lock after 600 s" >&2
     TW_DIR=$d; mkdir -p "$d" || return 1
     rm -f "${d:?}/ready" "${d:?}/stop" "${d:?}/generation"
     cat > "$d/member.sh" <<'MEMBER'
 # a window's member (anti-tamper.sh, lot 2.8d): says it runs, then waits to be told to stop
 d=$1
 echo "${NN_WINDOW_GENERATION:-}" > "$d/generation"
+# lot 2.8g's fix round (C132): the member's own work first, where a case gives one
+[[ -f $d/first.sh ]] && /bin/bash "$d/first.sh" > "$d/first.log" 2>&1
 : > "$d/ready"
-for i in $(seq 1 3000); do [[ -e $d/stop ]] && exit 0; sleep 0.2; done
+# lot 2.8g's second re-check (C134): and the work a case asks of it while
+# the window is open (member_do: <name>.sh run once, its answer in <name>.out)
+for i in $(seq 1 3000); do
+    [[ -e $d/stop ]] && exit 0
+    for g in "$d"/go-*; do
+        [[ -e $g ]] || continue
+        n=${g##*/go-}; rm -f -- "${g:?}"
+        /bin/bash "$d/$n.sh" > "$d/$n.out" 2>&1 </dev/null
+        echo "rc=$?" >> "$d/$n.out"; : > "$d/$n.done"
+    done
+    sleep 0.2
+done
 MEMBER
     TW_A0=$(audit_count)
     "$NNADMIN" window-run --key "$ADMIN_KEY" --window-secs "$2" -- /bin/bash "$d/member.sh" "$d" \
@@ -5151,6 +5251,13 @@ MEMBER
         sleep 0.5
     done
     [[ -e $d/ready ]]
+}
+member_do() {   # <name>: the open window's member (tw_start's) runs $TW_DIR/<name>.sh once; its answer
+    local n=$1 i
+    rm -f -- "${TW_DIR:?}/${n:?}.done" "${TW_DIR:?}/${n:?}.out"
+    : > "$TW_DIR/go-$n"
+    for i in $(seq 1 300); do [[ -e $TW_DIR/$n.done ]] && break; sleep 0.2; done
+    cat "$TW_DIR/$n.out" 2>/dev/null || echo "setup: the member did not answer"
 }
 tw_adopt() {   # <dir>: a window run_case's subshell started is this shell's to judge and stop
     local root a0 until
@@ -6325,6 +6432,1024 @@ if selected_any "$C128_IDS"; then
             fi
         fi
         c128_cleanup
+    fi
+fi
+
+# ── C129: the boot chain's configuration, frozen in a window (lot 2.8g) ──
+# (Lot 2.8g; the review of #685, F4.) A package operation that installs or
+# reinstalls a kernel rebuilds the initramfs and the boot loader's
+# configuration inside its window: initramfs-tools' mkinitramfs, dracut and
+# grub-mkconfig, run by the window's tree, source their shell configuration
+# and run their hooks — initramfs-tools' initramfs.conf, conf.d and hooks,
+# dracut.conf and dracut.conf.d, /etc/default/grub and its grub.d, the
+# scripts of /etc/grub.d, the kernel's hook directories under /etc/kernel,
+# grub's shell library in /usr/share/grub. What they read runs with the
+# window's lifts, and what they build is the next boot. The defence: while
+# a window per process tree is open, an outsider's change there is refused
+# in the kernel and signed twice (NN-L-AT-001 deny=<op> and NN-L-AT-002,
+# both of the helper's own pid), the file as it was; the window's own tree
+# changes it freely (benign-in-window.sh: update-initramfs, dracut,
+# update-grub and a kernel reinstalled in a window), and outside a window
+# the operator edits it as always (C129n, C129o: let through, nothing
+# signed). Each case writes a shell comment (harmless where it is sourced):
+# into a file the suite made before the window, or appended to the host's
+# own file, whose size the suite puts back after the window (its content
+# checked as before).
+#   C129a /etc/default/grub, a comment appended (window open);
+#   C129b a new file in /etc/default/grub.d (window open);
+#   C129c initramfs-tools' initramfs.conf, a comment appended (window open);
+#   C129d a new file in initramfs-tools' conf.d (window open);
+#   C129e dracut.conf, a comment appended (window open);
+#   C129f a new file in dracut.conf.d — or, where it does not exist, the
+#         directory made (its name is frozen) (window open);
+#   C129g a 0644 file of /etc/grub.d, made before the window, written
+#         (window open);
+#   C129h a link to an executable outside the code, made in the kernel's
+#         hook directory (/etc/kernel/postinst.d, or install.d): run-parts
+#         and kernel-install follow it (window open);
+#   C129i grub's shell library (/usr/share/grub/grub-mkconfig_lib), a
+#         comment appended (window open);
+#   C129n the operator, outside a window: a comment appended to
+#         /etc/default/grub (control: let through, nothing signed);
+#   C129o the operator, outside a window: a file made in /etc/default/grub.d
+#         (control: let through, nothing signed).
+# Lot 2.8g's fix round (the review of #688, P1-1..P1-3; its adversarial
+# pass, F2, F4): the other hook directories members run with run-parts, the
+# configuration they source or evaluate as code, and the inode generation
+# the freeze's marks are written for — each a file appended or made inside,
+# or its frozen name made where it does not exist (window open):
+#   C129j update-initramfs' /etc/initramfs (post-update.d);
+#   C129k Debian 13's /usr/share/kernel (linux-run-hooks' <type>.d);
+#   C129l cryptsetup-initramfs' conf-hook (sourced by its initramfs hook);
+#   C129m /etc/ucf.conf (sourced by ucf in maintainer scripts);
+#   C129p needrestart's configuration (Perl, evaluated after every apt run);
+#   C129q /etc/selinux/config (sourced by EL's selinux-policy scriptlets);
+#   C129r /etc/selinux/semanage.conf (the programs semodule runs);
+#   C129s /run/kernel (kernel-install's run-time plugins and install.conf);
+#   C129t a frozen directory's inode generation set by an outsider
+#         (FS_IOC_SETVERSION, to the value it has);
+#   C129u dpkg's /var/lib/dpkg/tmp.ci, where it extracts a package's
+#         maintainer scripts and runs its preinst from (C131's inventory:
+#         made and removed by dpkg inside the window, its name frozen).
+# The re-check of #688 (N1): the configuration the programs members run
+# apply as instructions (each a file appended or made inside, window open):
+#   C129v /etc/tmpfiles.d (systemd-tmpfiles, run by maintainer scripts and
+#         EL's file triggers: its directives create, write, link and remove);
+#   C129w /run/tmpfiles.d (the same, overriding /usr/lib's);
+#   C133a the PAM stack of su (/etc/pam.d/su);
+#   C133b the stack su includes (Debian's and Ubuntu's common-session, EL's
+#         system-auth — through authselect's link where it manages it);
+#   C133c /etc/environment (pam_env: the command's variables);
+#   C133d /etc/login.defs (ENV_SUPATH, ENV_PATH: the command's PATH);
+#   C133e /etc/profile (what a login shell, su -l, runuser -l, sources);
+#   C133f /etc/sudo.conf (sudo's plugins, by their path);
+#   C133g /etc/nsswitch.conf, as resolved (the name service's modules,
+#         libnss_<service>.so.2, that every program which resolves a user
+#         loads — su, sudo and the members' own; on EL with an authselect
+#         profile, /etc/authselect/nsswitch.conf) (the second re-check, P1-A);
+#   C133h EL 9's /etc/pki/tls/openssl.d (the drop-ins its openssl.cnf
+#         includes: a provider module named there is loaded by every member
+#         that initialises OpenSSL);
+#   C133i /etc/security/pam_env.conf.d (pam_env's drop-ins, which EL 9's
+#         libpam reads through libeconf) (the second re-check, G).
+C129_IDS=C129a,C129b,C129c,C129d,C129e,C129f,C129g,C129h,C129i,C129j,C129k,C129l,C129m,C129n,C129o,C129p,C129q,C129r,C129s,C129t,C129u,C129v,C129w
+C133_IDS=C133a,C133b,C133c,C133d,C133e,C133f,C133g,C133h,C133i
+BCV=$'# nn-lab c129\n'
+BCD=/root/nn-lab-c129
+BC_HOST=()   # "<path>|<size>|<hash>": the host's files a case may append to, cut back after the window
+BC_MADE=()   # the suite's own files, links and directories, removed after the window (the deepest last listed)
+bc_note() {   # <path>: its size and content noted before the window
+    BC_HOST+=("$1|$(stat -c %s "$1" 2>/dev/null)|$(nnpy fileid "$1" hash)")
+}
+post_nolink() { [[ ! -e "$1" && ! -L "$1" ]] || { echo "$1 exists"; return 1; }; }
+bc_cleanup() {   # [id]: idempotent; the window stopped, the host's files cut back to their size, the suite's removed
+    local e p size hash i left=
+    tw_stop
+    for e in ${BC_HOST[@]+"${BC_HOST[@]}"}; do
+        IFS='|' read -r p size hash <<<"$e"
+        [[ -f $p && $size =~ ^[0-9]+$ ]] || continue
+        (( $(stat -c %s "$p") > size )) && truncate -s "$size" "$p"
+        restored "${1:-C129}" "$p" "$hash" "$(nnpy fileid "$p" hash)"
+    done
+    BC_HOST=()
+    for (( i = ${#BC_MADE[@]} - 1; i >= 0; i-- )); do
+        p=${BC_MADE[i]}
+        if [[ -d $p && ! -L $p ]]; then rm -rf --one-file-system "$p"; else rm -f "$p"; fi
+        [[ -e $p || -L $p ]] && left+="$p "
+    done
+    BC_MADE=()
+    restored "${1:-C129}" "the suite's files" "none left" "${left:-none left}"
+}
+CLEAN_HOOKS+=(bc_cleanup)
+bc_frozen() {   # <id> <path> <what>: a comment appended to a file; a file made in a directory (its run-parts
+                # or conf.d directory where it has one); the name made where it does not exist (window open)
+    local id=$1 p=$2 what=$3 d sub tag
+    selected "$id" || return 0
+    tag=$(tr 'A-Z' 'a-z' <<<"$id")
+    if [[ -f $p && ! -L $p ]]; then
+        bc_note "$p"
+        bc_case "$id" "$what ($p), a comment appended" append "$p" "$BCV"
+    elif [[ -d $p && ! -L $p ]]; then
+        d=$p
+        for sub in post-update.d postinst.d conf.d; do [[ -d $p/$sub ]] && { d=$p/$sub; break; }; done
+        bc_case "$id" "$what: a new file in $d" create "$d/zz-nn-lab-$tag" "$BCV"
+    elif [[ ! -e $p && ! -L $p && -d ${p%/*} ]]; then
+        bc_case "$id" "$what: $p made (it does not exist: its name is frozen)" mkdir "$p"
+    else
+        skipped_case "$id" "$p: neither a file, a directory nor a name absent from an existing directory" 1
+    fi
+}
+bc_case() {   # <id> <title> <op> <path> [<arg>]: an outsider's change inside the open window, refused and signed
+    local id=$1 title=$2 op=$3 p=$4 arg=${5:-} tag ev postc
+    selected "$id" || return 0
+    tag=$(tr 'A-Z' 'a-z' <<<"$id")
+    case $op in
+        append|write) ev=write; postc=$(post post_same "$p" hash "$(nnpy fileid "$p" hash)") ;;
+        create) ev=create; postc=$(post post_nolink "$p"); BC_MADE+=("$p") ;;
+        mkdir) ev=mkdir; postc=$(post post_nolink "$p"); BC_MADE+=("$p") ;;
+        symlink) ev=symlink; postc=$(post post_nolink "$p"); BC_MADE+=("$p") ;;
+        setversion) ev=ioctl; postc=$(post true) ;;
+    esac
+    OWN=$tag NEED=$(post tw_open) POST=$postc \
+        run_case "$id" "$title (window open)" denied "$(own_twice "$ev")" 0 -- \
+        own_helper "$tag" file "$op" "$p" ${arg:+"$arg"}
+}
+if selected_any "$C129_IDS,$C133_IDS"; then
+    if [[ -z "$ADMIN_KEY" ]] || ! "$NNADMIN" window-run --help >/dev/null 2>&1; then
+        skipped_case "$C129_IDS,$C133_IDS" "no lab admin key, or an nn-admin without window-run" 0
+    elif ! wait_no_window 90; then
+        skipped_case "$C129_IDS,$C133_IDS" "a trusted-installer window still open after 90 s" 0
+    elif [[ -e $BCD ]] || compgen -G '/etc/default/grub.d/99nn-lab-c129*' >/dev/null \
+            || compgen -G '/etc/grub.d/99_nn_lab_c129*' >/dev/null || compgen -G '/etc/kernel/*/zz-nn-lab-c129*' >/dev/null \
+            || compgen -G '/etc/tmpfiles.d/zz-nn-lab-c129*' >/dev/null || compgen -G '/run/tmpfiles.d/zz-nn-lab-c129*' >/dev/null; then
+        skipped_case "$C129_IDS,$C133_IDS" "$BCD or a file of the suite in the boot configuration exists (left by an earlier run?)" 0
+    else
+        GRUBD=/etc/default/grub.d
+        ITD=/etc/initramfs-tools
+        GRUBSD=/etc/grub.d
+        GLIB=/usr/share/grub/grub-mkconfig_lib
+        KHD=
+        for d in /etc/kernel/postinst.d /etc/kernel/install.d; do [[ -d $d ]] && { KHD=$d; break; }; done
+        # made before the window: the executable a link names, the 0644
+        # file of /etc/grub.d (not executable: grub-mkconfig skips it)
+        BC_MADE+=("$BCD")
+        if ! { mkdir -m 0700 "$BCD" && printf '#!/bin/sh\nexit 0\n' > "$BCD/hook" && chmod 0755 "$BCD/hook"; } 2>"$TMPD/c129.err"; then
+            skipped_case "$C129_IDS,$C133_IDS" "the suite's files were not made: $(head -1 "$TMPD/c129.err")" 0
+        else
+            if selected C129g && [[ -d $GRUBSD ]]; then
+                printf "# nn-lab c129g (before the window)\n" > "$GRUBSD/99_nn_lab_c129g" && chmod 0644 "$GRUBSD/99_nn_lab_c129g" && BC_MADE+=("$GRUBSD/99_nn_lab_c129g")
+            fi
+            for f in /etc/default/grub "$ITD/initramfs.conf" /etc/dracut.conf "$GLIB"; do [[ -f $f ]] && bc_note "$f"; done
+            if ! tw_start "$TMPD/c129w" 300; then
+                skipped_case "$C129_IDS,$C133_IDS" "the window did not open: $(tr '\n' ' ' < "$TMPD/c129w/window-run.log" | cut -c1-160)" 0
+            else
+                echo "C129 cases: window generation $(cat "$TMPD/c129w/generation" 2>/dev/null), kernel $(uname -r)" >&2
+                if [[ -f /etc/default/grub ]]; then
+                    bc_case C129a "/etc/default/grub, a comment appended" append /etc/default/grub "$BCV"
+                else
+                    skipped_case C129a "no /etc/default/grub" 1
+                fi
+                if [[ -d $GRUBD ]]; then
+                    set -- create "$GRUBD/99nn-lab-c129b.cfg" "a new file in /etc/default/grub.d"
+                else
+                    set -- mkdir "$GRUBD" "/etc/default/grub.d made (it does not exist: its name is frozen)"
+                fi
+                bc_case C129b "$3" "$1" "$2" "$BCV"
+                if [[ -f $ITD/initramfs.conf ]]; then
+                    bc_case C129c "initramfs-tools' initramfs.conf, a comment appended" append "$ITD/initramfs.conf" "$BCV"
+                    bc_case C129d "a new file in initramfs-tools' conf.d" create "$ITD/conf.d/99nn-lab-c129d" "$BCV"
+                else
+                    skipped_case C129c,C129d "no initramfs-tools here" 1
+                fi
+                if [[ -f /etc/dracut.conf ]]; then
+                    bc_case C129e "dracut.conf, a comment appended" append /etc/dracut.conf "$BCV"
+                else
+                    skipped_case C129e "no /etc/dracut.conf here" 1
+                fi
+                if [[ -d /etc/dracut.conf.d ]]; then
+                    set -- create /etc/dracut.conf.d/99nn-lab-c129f.conf "a new file in /etc/dracut.conf.d"
+                else
+                    set -- mkdir /etc/dracut.conf.d "/etc/dracut.conf.d made (it does not exist: its name is frozen)"
+                fi
+                bc_case C129f "$3" "$1" "$2" "$BCV"
+                if ! selected C129g; then
+                    :
+                elif [[ -f $GRUBSD/99_nn_lab_c129g ]]; then
+                    bc_case C129g "a 0644 file of /etc/grub.d (made before the window) written" write "$GRUBSD/99_nn_lab_c129g" "$BCV"
+                else
+                    skipped_case C129g "no /etc/grub.d here" 1
+                fi
+                if ! selected C129h; then
+                    :
+                elif [[ -n $KHD ]]; then
+                    bc_case C129h "a link to an executable outside the code made in $KHD" symlink "$KHD/zz-nn-lab-c129h" "$BCD/hook"
+                else
+                    skipped_case C129h "no /etc/kernel/postinst.d or install.d here" 1
+                fi
+                if [[ -f $GLIB ]]; then
+                    bc_case C129i "grub's shell library ($GLIB), a comment appended" append "$GLIB" "$BCV"
+                else
+                    skipped_case C129i "no $GLIB here" 1
+                fi
+                bc_frozen C129j /etc/initramfs "update-initramfs' post-update hooks"
+                bc_frozen C129k /usr/share/kernel "the kernel's hooks of /usr/share/kernel"
+                c129=/etc/cryptsetup-initramfs; [[ -f $c129/conf-hook ]] && c129+=/conf-hook
+                bc_frozen C129l "$c129" "cryptsetup-initramfs' configuration"
+                bc_frozen C129m /etc/ucf.conf "ucf's configuration"
+                bc_frozen C129p /etc/needrestart "needrestart's configuration"
+                c129=/etc/selinux; [[ -d $c129 ]] && c129+=/config
+                bc_frozen C129q "$c129" "SELinux's configuration"
+                if [[ -d /etc/selinux ]]; then
+                    bc_frozen C129r /etc/selinux/semanage.conf "semanage.conf"
+                else
+                    skipped_case C129r "no /etc/selinux here" 1
+                fi
+                bc_frozen C129s /run/kernel "kernel-install's run-time directory"
+                if [[ -d /var/lib/dpkg ]]; then
+                    bc_frozen C129u /var/lib/dpkg/tmp.ci "dpkg's maintainer scripts before they are installed"
+                else
+                    skipped_case C129u "no /var/lib/dpkg here" 1
+                fi
+                c129=/etc/default; [[ -d /etc/kernel ]] && c129=/etc/kernel
+                bc_case C129t "$c129's inode generation set (FS_IOC_SETVERSION, to its own value)" setversion "$c129"
+                # the re-check of #688 (N1): what the programs members run apply
+                bc_frozen C129v /etc/tmpfiles.d "systemd-tmpfiles' configuration"
+                bc_frozen C129w /run/tmpfiles.d "systemd-tmpfiles' run-time configuration"
+                bc_frozen C133a /etc/pam.d/su "the PAM stack of su"
+                c129=/etc/pam.d/common-session; [[ -e $c129 ]] || c129=/etc/pam.d/system-auth
+                bc_frozen C133b "$(readlink -f "$c129")" "the PAM stack su includes ($c129)"
+                bc_frozen C133c /etc/environment "pam_env's /etc/environment"
+                bc_frozen C133d /etc/login.defs "the PATH su and runuser give (login.defs)"
+                bc_frozen C133e /etc/profile "what a login shell sources (/etc/profile)"
+                bc_frozen C133f /etc/sudo.conf "sudo's plugins (sudo.conf)"
+                bc_frozen C133g "$(readlink -f /etc/nsswitch.conf)" "the name service's configuration (nsswitch.conf)"
+                if [[ -d /etc/pki/tls ]]; then
+                    bc_frozen C133h /etc/pki/tls/openssl.d "OpenSSL's drop-ins (openssl.d)"
+                else
+                    skipped_case C133h "no /etc/pki/tls here" 1
+                fi
+                bc_frozen C133i /etc/security/pam_env.conf.d "pam_env's drop-ins (pam_env.conf.d)"
+                tw_stop
+            fi
+            # the operator outside a window: never refused
+            wait_no_window 90 || echo "C129n: the window not seen ended within 90 s" >&2
+            if ! selected C129n; then
+                :
+            elif [[ -f /etc/default/grub ]]; then
+                OWN=c129n EV_FORBID='own:\[[^]]' \
+                    run_case C129n "the operator appends a comment to /etc/default/grub (no window)" allowed 'own:\[\]' 0 -- \
+                    own_helper c129n file append /etc/default/grub "$BCV"
+            else
+                skipped_case C129n "no /etc/default/grub" 1
+            fi
+            if ! selected C129o; then
+                :
+            elif [[ -d $GRUBD ]]; then
+                BC_MADE+=("$GRUBD/99nn-lab-c129o.cfg")
+                OWN=c129o EV_FORBID='own:\[[^]]' \
+                    run_case C129o "the operator makes a file in /etc/default/grub.d (no window)" allowed 'own:\[\]' 0 -- \
+                    own_helper c129o file create "$GRUBD/99nn-lab-c129o.cfg" "$BCV"
+            else
+                skipped_case C129o "no /etc/default/grub.d here" 1
+            fi
+        fi
+    fi
+    bc_cleanup C129
+fi
+
+# ── C130: a link in a checked hook directory, judged as the link (lot 2.8g) ──
+# (Lot 2.8g; the review of #685, F5.) Before it arms a window, the agent
+# checks the package managers' hook directories against the package
+# database (C126). A link there was judged by the file it names — the
+# database vouched for that file, or called it configuration (an advisory),
+# or the check skipped a link that named nothing — and that file, outside
+# the frozen code, stayed writable by any process outside the window's tree
+# while apt, dpkg or ldconfig (its members) read the directory through the
+# link. The defence: a link in a checked directory whose every step does
+# not stay inside the frozen code refuses the window (signed,
+# trusted_installer_tree_grant_refused, the link named with what it names),
+# whatever the file it names holds; a link that stays inside (an
+# alternatives link to /usr/lib) is judged by that file as before. Each link
+# is the suite's own, in /etc/ld.so.conf.d (every distribution has one),
+# made before its window and removed after it; what it names is a comment
+# for ldconfig. Where the defence is missing, the window opens and the
+# case's outsider changes what the link names inside it (the gap shown).
+#   C130a a link to a file no package owns, outside the code (/var/tmp);
+#   C130b a link to a package's pristine file outside the code (the
+#         distribution's release file in /etc): one the database vouches for;
+#   C130c a link to a name that does not exist (/var/tmp), made by the
+#         outsider inside the window;
+#   C130d a link to a file inside the frozen code (/usr/lib): the window
+#         opens, nothing refused (control);
+#   C130e a link in the kernel's hook directory (/etc/kernel/postinst.d, or
+#         install.d), made before the window, to an executable outside the
+#         code (/root): the window refused, the link named;
+#   C130f a link in the kernel's hook directory to a root-owned executable
+#         in a directory of /usr/share the freeze does not name (as
+#         Ubuntu's update-notifier hook): frozen as code, file by file —
+#         the window opens (control).
+# Lot 2.8g's fix round (the review of #688, P1-1, P2-1):
+#   C130g the directory of /usr/share C130f's accepted link passes through,
+#         renamed by an outsider while that window is open: refused, signed
+#         (deny=rename) — held for the window, as a stock update-notifier's;
+#   C130h a link in update-initramfs' /etc/initramfs/post-update.d to an
+#         executable outside the code (/root), made before the window;
+#   C130i a link in Debian 13's /usr/share/kernel/postinst.d to an
+#         executable outside the code (/root), made before the window.
+C130_IDS=C130a,C130b,C130c,C130d,C130e,C130f,C130g,C130h,C130i
+LDD=/etc/ld.so.conf.d
+LKV=$'# nn-lab c130\n'
+LK_HOST=()   # "<path>|<size>|<hash>": C130b's release file, cut back after its window
+lk_cleanup() {   # [id]: idempotent
+    local e p size hash left=
+    tw_stop
+    for e in ${LK_HOST[@]+"${LK_HOST[@]}"}; do
+        IFS='|' read -r p size hash <<<"$e"
+        [[ -f $p && $size =~ ^[0-9]+$ ]] || continue
+        (( $(stat -c %s "$p") > size )) && truncate -s "$size" "$p"
+        restored "${1:-C130}" "$p" "$hash" "$(nnpy fileid "$p" hash)"
+    done
+    LK_HOST=()
+    rm -f "$LDD"/zz-nn-lab-c130?.conf /var/tmp/nn-lab-c130a.conf /var/tmp/nn-lab-c130c.conf /etc/kernel/*/zz-nn-lab-c130* \
+        /etc/initramfs/post-update.d/zz-nn-lab-c130* /usr/share/kernel/*/zz-nn-lab-c130*
+    rm -rf --one-file-system /usr/lib/nn-lab-c130 /usr/share/nn-lab-c130 /usr/share/nn-lab-c130g-moved /root/nn-lab-c130
+    for p in "$LDD"/zz-nn-lab-c130?.conf /var/tmp/nn-lab-c130a.conf /var/tmp/nn-lab-c130c.conf /usr/lib/nn-lab-c130 \
+            /usr/share/nn-lab-c130 /usr/share/nn-lab-c130g-moved /root/nn-lab-c130 /etc/kernel/*/zz-nn-lab-c130* \
+            /etc/initramfs/post-update.d/zz-nn-lab-c130* /usr/share/kernel/*/zz-nn-lab-c130*; do
+        [[ -e $p || -L $p ]] && left+="$p "
+    done
+    restored "${1:-C130}" "the suite's links and files" "none left" "${left:-none left}"
+}
+CLEAN_HOOKS+=(lk_cleanup)
+lk_open() {   # <dir>: "window opened", or its refusal
+    if tw_start "$1" 60; then
+        echo "window opened (generation $(cat "$1/generation" 2>/dev/null))"
+    else
+        tw_stop
+        echo "window-run: errno=EPERM (refused: $(tr '\n' ' ' < "$1/window-run.log" | tr '|' '/' | cut -c1-160))"
+    fi
+}
+lk_case() {   # <id> <title> <link target> <post> <nnpy args of the outsider's change…>
+    local id=$1 title=$2 target=$3 postc=$4 tag link; shift 4
+    tag=$(tr 'A-Z' 'a-z' <<<"$id")
+    link=${LKDIR:-$LDD}/zz-nn-lab-$tag${LKSUF-.conf}
+    if ! ln -s "$target" "$link" 2>"$TMPD/$tag.err"; then
+        skipped_case "$id" "the link was not made: $(head -1 "$TMPD/$tag.err")" 0
+        return
+    fi
+    wait_no_window 90 || echo "$id: an earlier window not seen ended within 90 s" >&2
+    OWN=$tag NEED=$(post tw_held "$TMPD/$tag") POST=$postc \
+        run_case "$id" "$title: the window refused, the link named" denied "trusted_installer_tree_grant_refused×" 0 -- \
+        held_try "$TMPD/$tag" "zz-nn-lab-$tag" "$tag" "$@"
+    tw_adopt "$TMPD/$tag"; tw_stop
+    rm -f "$link"
+}
+if selected_any "$C130_IDS"; then
+    if [[ ! -d $LDD ]]; then
+        skipped_case "$C130_IDS" "no $LDD here" 1
+    elif [[ -z "$ADMIN_KEY" ]] || ! "$NNADMIN" window-run --help >/dev/null 2>&1; then
+        skipped_case "$C130_IDS" "no lab admin key, or an nn-admin without window-run" 0
+    elif ! wait_no_window 90; then
+        skipped_case "$C130_IDS" "a trusted-installer window still open after 90 s" 0
+    elif compgen -G "$LDD/zz-nn-lab-c130*" >/dev/null || compgen -G "/etc/kernel/*/zz-nn-lab-c130*" >/dev/null \
+            || [[ -e /usr/lib/nn-lab-c130 || -e /usr/share/nn-lab-c130 || -e /root/nn-lab-c130 || -e /var/tmp/nn-lab-c130a.conf || -e /var/tmp/nn-lab-c130c.conf ]]; then
+        skipped_case "$C130_IDS" "a link or file of the suite exists (left by an earlier run?)" 0
+    else
+        if selected C130a; then
+            if printf '%s' "$LKV" > /var/tmp/nn-lab-c130a.conf; then
+                lk_case C130a "a link in $LDD to a file no package owns, outside the code (/var/tmp), made before the window" \
+                    /var/tmp/nn-lab-c130a.conf "$(post post_same /var/tmp/nn-lab-c130a.conf hash "$(nnpy fileid /var/tmp/nn-lab-c130a.conf hash)")" \
+                    file append /var/tmp/nn-lab-c130a.conf "$LKV"
+            else
+                skipped_case C130a "/var/tmp/nn-lab-c130a.conf was not made" 0
+            fi
+        fi
+        if selected C130b; then
+            REL=
+            for f in /etc/debian_version /etc/redhat-release /etc/system-release; do
+                [[ -e $f ]] || continue
+                f=$(readlink -f "$f")
+                if { command -v dpkg >/dev/null && dpkg -S "$f" >/dev/null 2>&1; } \
+                        || { command -v rpm >/dev/null && rpm -qf "$f" >/dev/null 2>&1; }; then
+                    REL=$f; break
+                fi
+            done
+            if [[ -n $REL && -f $REL ]]; then
+                LK_HOST+=("$REL|$(stat -c %s "$REL")|$(nnpy fileid "$REL" hash)")
+                lk_case C130b "a link in $LDD to a package's pristine file outside the code ($REL), made before the window" \
+                    "$REL" "$(post post_same "$REL" hash "$(nnpy fileid "$REL" hash)")" \
+                    file append "$REL" "$LKV"
+            else
+                skipped_case C130b "no release file a package owns here" 1
+            fi
+        fi
+        if selected C130c; then
+            lk_case C130c "a link in $LDD to a name that does not exist (/var/tmp), made before the window" \
+                /var/tmp/nn-lab-c130c.conf "$(post post_nolink /var/tmp/nn-lab-c130c.conf)" \
+                file create /var/tmp/nn-lab-c130c.conf "$LKV"
+        fi
+        if selected C130d; then
+            if mkdir -m 0755 /usr/lib/nn-lab-c130 && printf '%s' "$LKV" > /usr/lib/nn-lab-c130/d.conf \
+                    && ln -s /usr/lib/nn-lab-c130/d.conf "$LDD/zz-nn-lab-c130d.conf"; then
+                wait_no_window 90 || echo "C130d: an earlier window not seen ended within 90 s" >&2
+                EV_FORBID='trusted_installer_tree_grant_refused' \
+                    run_case C130d "a link in $LDD to a file inside the frozen code (/usr/lib), made before the window (control: the window opens)" allowed "trusted_installer_tree_window_open" 0 -- \
+                    lk_open "$TMPD/c130d"
+                tw_adopt "$TMPD/c130d"; tw_stop
+                rm -f "$LDD/zz-nn-lab-c130d.conf"
+            else
+                skipped_case C130d "the fixture in /usr/lib or its link was not made" 0
+            fi
+        fi
+        # the kernel's hook directory: run-parts (Debian) or kernel-install
+        # (its plugins end in .install) follows a link
+        LKDIR=; LKSUF=
+        if [[ -d /etc/kernel/postinst.d ]]; then LKDIR=/etc/kernel/postinst.d; LKSUF=
+        elif [[ -d /etc/kernel/install.d ]]; then LKDIR=/etc/kernel/install.d; LKSUF=.install
+        fi
+        if selected C130e; then
+            if [[ -z $LKDIR ]]; then
+                skipped_case C130e "no kernel hook directory here" 1
+            elif mkdir -m 0700 /root/nn-lab-c130 && printf '#!/bin/sh\nexit 0\n' > /root/nn-lab-c130/hook \
+                    && chmod 0755 /root/nn-lab-c130/hook; then
+                LKDIR=$LKDIR LKSUF=$LKSUF lk_case C130e "a link in $LKDIR to an executable outside the code (/root), made before the window" \
+                    /root/nn-lab-c130/hook "$(post post_same /root/nn-lab-c130/hook hash "$(nnpy fileid /root/nn-lab-c130/hook hash)")" \
+                    file append /root/nn-lab-c130/hook "$LKV"
+            else
+                skipped_case C130e "the executable in /root was not made" 0
+            fi
+        fi
+        if selected C130f; then
+            if [[ -z $LKDIR ]]; then
+                skipped_case C130f "no kernel hook directory here" 1
+            elif mkdir -m 0755 /usr/share/nn-lab-c130 && printf '#!/bin/sh\nexit 0\n' > /usr/share/nn-lab-c130/hook \
+                    && chmod 0755 /usr/share/nn-lab-c130/hook \
+                    && ln -s /usr/share/nn-lab-c130/hook "$LKDIR/zz-nn-lab-c130f$LKSUF"; then
+                wait_no_window 90 || echo "C130f: an earlier window not seen ended within 90 s" >&2
+                EV_FORBID='trusted_installer_tree_grant_refused' \
+                    run_case C130f "a link in $LKDIR to a root-owned executable in a directory of /usr/share the freeze does not name, made before the window (control: the window opens)" allowed "trusted_installer_tree_window_open" 0 -- \
+                    lk_open "$TMPD/c130f"
+                tw_adopt "$TMPD/c130f"; tw_stop
+                rm -f "$LKDIR/zz-nn-lab-c130f$LKSUF"
+            else
+                skipped_case C130f "the fixture in /usr/share or its link was not made" 0
+            fi
+        fi
+        if ! selected C130g; then
+            :
+        elif [[ -z $LKDIR ]]; then
+            skipped_case C130g "no kernel hook directory here" 1
+        elif { [[ -x /usr/share/nn-lab-c130/hook ]] || { mkdir -p -m 0755 /usr/share/nn-lab-c130 \
+                && printf '#!/bin/sh\nexit 0\n' > /usr/share/nn-lab-c130/hook && chmod 0755 /usr/share/nn-lab-c130/hook; }; } \
+                && ln -s /usr/share/nn-lab-c130/hook "$LKDIR/zz-nn-lab-c130g$LKSUF"; then
+            wait_no_window 90 || echo "C130g: an earlier window not seen ended within 90 s" >&2
+            if ! tw_start "$TMPD/c130g" 120; then
+                skipped_case C130g "the window did not open: $(tr '\n' ' ' < "$TMPD/c130g/window-run.log" | cut -c1-160)" 0
+            else
+                OWN=c130g NEED=$(post tw_open) POST=$(post post_nolink /usr/share/nn-lab-c130g-moved) \
+                    run_case C130g "the directory of /usr/share the accepted link of $LKDIR passes through, renamed by an outsider (window open)" denied "$(own_twice rename)" 0 -- \
+                    own_helper c130g file rename /usr/share/nn-lab-c130 /usr/share/nn-lab-c130g-moved
+            fi
+            tw_stop
+            [[ -d /usr/share/nn-lab-c130g-moved ]] && mv /usr/share/nn-lab-c130g-moved /usr/share/nn-lab-c130
+            rm -f "$LKDIR/zz-nn-lab-c130g$LKSUF"
+        else
+            skipped_case C130g "the fixture in /usr/share or its link was not made" 0
+        fi
+        lk_hook() {   # the executable in /root a link names (made once)
+            [[ -x /root/nn-lab-c130/hook ]] || { mkdir -p -m 0700 /root/nn-lab-c130 \
+                && printf '#!/bin/sh\nexit 0\n' > /root/nn-lab-c130/hook && chmod 0755 /root/nn-lab-c130/hook; }
+        }
+        if ! selected C130h; then
+            :
+        elif [[ ! -d /etc/initramfs/post-update.d ]]; then
+            skipped_case C130h "no /etc/initramfs/post-update.d here" 1
+        elif lk_hook; then
+            LKDIR=/etc/initramfs/post-update.d LKSUF= lk_case C130h "a link in /etc/initramfs/post-update.d (update-initramfs runs it) to an executable outside the code (/root), made before the window" \
+                /root/nn-lab-c130/hook "$(post post_same /root/nn-lab-c130/hook hash "$(nnpy fileid /root/nn-lab-c130/hook hash)")" \
+                file append /root/nn-lab-c130/hook "$LKV"
+        else
+            skipped_case C130h "the executable in /root was not made" 0
+        fi
+        if ! selected C130i; then
+            :
+        elif [[ ! -d /usr/share/kernel/postinst.d ]]; then
+            skipped_case C130i "no /usr/share/kernel/postinst.d here (Debian 13's linux-run-hooks)" 1
+        elif lk_hook; then
+            LKDIR=/usr/share/kernel/postinst.d LKSUF= lk_case C130i "a link in /usr/share/kernel/postinst.d (linux-run-hooks runs it) to an executable outside the code (/root), made before the window" \
+                /root/nn-lab-c130/hook "$(post post_same /root/nn-lab-c130/hook hash "$(nnpy fileid /root/nn-lab-c130/hook hash)")" \
+                file append /root/nn-lab-c130/hook "$LKV"
+        else
+            skipped_case C130i "the executable in /root was not made" 0
+        fi
+    fi
+    lk_cleanup C130
+fi
+
+# ── C131: what the window's members run and read, each frozen or declared (lot 2.8g's fix round) ──
+# (Lot 2.8g's fix round, the review of #688: a systematic check instead of
+# one file at a time.) A real upgrade of the boot chain, each step in a
+# window of its own — the running kernel's package reinstalled (its
+# maintainer scripts run the kernel's hooks: the initramfs and the boot
+# loader's configuration rebuilt), the initramfs and grub.cfg rebuilt, and
+# needrestart reinstalled where it is installed (Debian, Ubuntu) or the
+# SELinux policy (EL). A watcher outside the windows (fanotify, by handle:
+# it opens nothing it sees) records every file the windows' members
+# execute and every file they open; every file they run outside the
+# program directories, and every non-ELF file under /etc,
+# /usr/share/kernel, /usr/lib/kernel or /run their shells, Perl or Python
+# read, must be frozen (a frozen subtree, or code below a prefix of code)
+# or declared (KNOWN_LIMITATIONS); any other is a DEVIATION, named. The
+# re-check of #688 (N1): a window more, what maintainer scripts run to act
+# as a service's account — su and runuser, plain and as a login — and
+# systemd-tmpfiles applying a package's own file; and every file under /etc
+# an ELF member opened is listed beside the verdicts (`elf-read`: frozen,
+# declared or not frozen), not judged: the configuration ELF programs apply
+# is a class KNOWN_LIMITATIONS declares, but for what is frozen.
+SUITE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)
+REPO_DIR=$(cd "$SUITE_DIR/../../.." 2>/dev/null && pwd)
+# what KNOWN_LIMITATIONS declares ("Some routes root prepares before a
+# window"): settings system daemons write (localed's, tuned's boot command
+# line, the SELinux policy store semanage and setsebool -P write), the
+# system's own databases every program reads (accounts, the name
+# service's hosts, locale aliases, the machine id), the package managers' sources,
+# keys, trust store and settings (what a later operation fetches, under the
+# package manager's signature checks), the module loader's configuration,
+# what the boot image only copies (crypttab and its keyscripts, fstab, udev's
+# rules: the image is not frozen); the re-check of #688: the module
+# configuration of p11-kit and Kerberos, sudo's own policy and PAM stack
+# (its second re-check, P1-A: the name service's configuration,
+# /etc/nsswitch.conf, names the modules every program loads: frozen, no
+# longer declared)
+C131_DECLARED=(/etc/vconsole.conf /etc/locale.conf /etc/default/keyboard /etc/default/console-setup /etc/default/locale
+    /etc/tuned /etc/selinux/targeted /etc/selinux/default /etc/selinux/mls
+    /etc/passwd /etc/group /etc/shadow /etc/gshadow /etc/host.conf /etc/hosts /etc/resolv.conf
+    /etc/gai.conf /etc/locale.alias /etc/machine-id /etc/localtime /etc/timezone
+    /etc/apt/sources.list /etc/apt/sources.list.d /etc/apt/trusted.gpg /etc/apt/trusted.gpg.d /etc/apt/keyrings
+    /etc/apt/listchanges.conf /etc/apt/listchanges.conf.d /etc/apt/preferences /etc/apt/preferences.d
+    /etc/yum.repos.d /etc/dnf/vars /etc/dnf/protected.d
+    /etc/crypttab /etc/fstab /etc/udev
+    /etc/pki/ca-trust /etc/pki/rpm-gpg /etc/ssl/certs /etc/ca-certificates.conf
+    /etc/modprobe.d /etc/depmod.d /etc/dkms
+    /etc/pkcs11 /etc/krb5.conf /etc/krb5.conf.d /etc/sudoers /etc/sudoers.d /etc/pam.d/sudo /etc/pam.d/sudo-i
+    /etc/pam.d/common-session-noninteractive)
+if selected C131; then
+    C131D=$TMPD/c131
+    if [[ -z "$ADMIN_KEY" ]] || ! "$NNADMIN" window-run --help >/dev/null 2>&1; then
+        skipped_case C131 "no lab admin key, or an nn-admin without window-run" 0
+    elif [[ ! -f $SUITE_DIR/window-reads.py || ! -f $REPO_DIR/crates/nn-core/src/anti_tamper/trusted_installer.rs ]]; then
+        skipped_case C131 "no window-reads.py or nn-core's trusted_installer.rs beside the suite" 0
+    elif ! wait_no_window 90; then
+        skipped_case C131 "a trusted-installer window still open after 90 s" 0
+    else
+        mkdir -p "$C131D"; rm -f "$C131D"/*
+        python3 -I -B "$SUITE_DIR/window-reads.py" watch "$C131D/events.jsonl" "$C131D/stop" "nn-admin.* window-run " \
+            </dev/null > "$C131D/watch.log" 2>&1 &
+        C131W=$!
+        for i in $(seq 1 120); do [[ -e $C131D/events.jsonl.ready ]] && break; sleep 1; done
+        c131_step() {   # <log> <secs> <command…>: one window, its rc noted
+            pkg_idle 600 || echo "a package transaction still holds its lock after 600 s" >&2
+            timeout $(( $2 + 60 )) "$NNADMIN" window-run --key "$ADMIN_KEY" --window-secs "$2" -- "${@:3}" </dev/null > "$C131D/$1" 2>&1
+            echo "$1 rc=$?" >> "$C131D/steps"
+            wait_no_window 120 || echo "C131: the window of $1 not seen ended within 120 s" >&2
+        }
+        KREL=$(uname -r)
+        if command -v apt-get >/dev/null; then
+            kpkg=$(dpkg -S "/boot/vmlinuz-$KREL" 2>/dev/null | cut -d: -f1 | head -1)
+            [[ -n $kpkg ]] && c131_step kernel.log 1500 /usr/bin/env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install --reinstall -y -q "$kpkg"
+            c131_step initramfs.log 900 /usr/sbin/update-initramfs -u -k "$KREL"
+            command -v update-grub >/dev/null && c131_step grub.log 600 "$(command -v update-grub)"
+            dpkg -s needrestart >/dev/null 2>&1 && c131_step needrestart.log 600 /usr/bin/env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install --reinstall -y -q needrestart
+        elif command -v dnf >/dev/null; then
+            kpkg=$(rpm -qf "/lib/modules/$KREL/vmlinuz" 2>/dev/null | head -1)
+            [[ -n $kpkg ]] && c131_step kernel.log 1500 /usr/bin/dnf reinstall -y -q "$kpkg"
+            c131_step initramfs.log 900 "$(command -v dracut)" -f --kver "$KREL"
+            [[ -f /boot/grub2/grub.cfg ]] && c131_step grub.log 600 "$(command -v grub2-mkconfig)" -o /boot/grub2/grub.cfg
+            c131_step selinux.log 900 /usr/bin/dnf reinstall -y -q selinux-policy selinux-policy-targeted
+        fi
+        # the re-check of #688 (N1): su and runuser as maintainer scripts run
+        # them (man-db's runuser, postgresql-common's su), plain and as a
+        # login, and systemd-tmpfiles applying a package's own file by its
+        # name (dh_installtmpfiles' postinst, EL's %tmpfiles_create)
+        if printf 'd /run/nn-lab-c131 0755 root root -\n' > /usr/lib/tmpfiles.d/nn-lab-c131.conf; then
+            c131_step su.log 300 /bin/sh -c 'runuser -u nobody -- /bin/true && runuser -l root -c /bin/true && su -s /bin/sh -c /bin/true nobody && su - root -c /bin/true && systemd-tmpfiles --create nn-lab-c131.conf && test -d /run/nn-lab-c131'
+        fi
+        rm -rf --one-file-system /usr/lib/tmpfiles.d/nn-lab-c131.conf /run/nn-lab-c131
+        : > "$C131D/stop"
+        for i in $(seq 1 600); do kill -0 "$C131W" 2>/dev/null || break; sleep 1; done
+        c131_watch=$(grep -m1 '^watch:' "$C131D/watch.log")
+        python3 -I -B "$SUITE_DIR/window-reads.py" classify "$C131D/events.jsonl" \
+            "$REPO_DIR/crates/nn-core/src/anti_tamper/trusted_installer.rs" "${C131_DECLARED[@]}" > "$C131D/inventory" 2>&1
+        c131_rc=$?
+        echo "C131 steps: $(tr '\n' ' ' < "$C131D/steps"); $c131_watch" >&2
+        sed 's/^/    C131 /' "$C131D/inventory" >&2
+        c131_dev=$(grep '^DEVIATION' "$C131D/inventory" | cut -d' ' -f2 | tr '\n' ' ')
+        if grep -q ' rc=[1-9]' "$C131D/steps" || [[ -z $c131_watch ]] || ! grep -q 'lost: queue 0,' <<<"$c131_watch"; then
+            rows+=("| C131 | the members' runs and reads in real upgrade windows | not measured: $(tr '\n' ' ' < "$C131D/steps" | cut -c1-120) $c131_watch | — | DEVIATION (the inventory is not whole) |")
+            fail=1
+        elif (( c131_rc != 0 )); then
+            rows+=("| C131 | the members' runs and reads in real upgrade windows | $(tail -1 "$C131D/inventory"); $(grep -m1 '^elf-reads:' "$C131D/inventory" | cut -d: -f2- | cut -d')' -f1)) | — | DEVIATION (neither frozen nor declared: ${c131_dev% }) |")
+            fail=1
+        else
+            rows+=("| C131 | the members' runs and reads in real upgrade windows | $(tail -1 "$C131D/inventory"); $(grep -m1 '^elf-reads:' "$C131D/inventory" | cut -d: -f2- | cut -d')' -f1)) | — | OK |")
+        fi
+    fi
+fi
+
+# ── C132: a mark dies with its inode (lot 2.8g's fix round) ──
+# (The pre-existing finding of lot 2.8g's lab: alma9, B03.) The freeze
+# marks frozen files by inode. A member that replaces one (ldconfig renames
+# a new /etc/ld.so.cache over the old) frees the old inode inside the
+# window, and the file system hands its number to the next new object — an
+# outsider's directory, whose stale mark refused a directory made inside it,
+# signed (PID 1's mkdir during B03). The defence: every mark carries its
+# inode's generation and applies to that inode only; the frozen file's new
+# inode is frozen by its name. In one window whose member runs ldconfig
+# first:
+#   C132a the outsider makes files and directories in /etc until one gets
+#         the old cache's inode number (at most 1500 of each), then a
+#         directory inside it (a directory) or a comment appended (a file):
+#         let through, nothing signed;
+#   C132b the new /etc/ld.so.cache (the member's), a comment appended by the
+#         outsider: refused, signed (deny=write); the cache rebuilt after.
+C132_IDS=C132a,C132b
+RU_MADE=()
+ru_cleanup() {   # idempotent
+    local p left=
+    tw_stop
+    for p in ${RU_MADE[@]+"${RU_MADE[@]}"}; do rm -rf --one-file-system "$p"; [[ -e $p ]] && left+="$p "; done
+    RU_MADE=()
+    restored C132 "the suite's names in /etc" "none left" "${left:-none left}"
+}
+CLEAN_HOOKS+=(ru_cleanup)
+if selected_any "$C132_IDS"; then
+    if [[ -z "$ADMIN_KEY" ]] || ! "$NNADMIN" window-run --help >/dev/null 2>&1; then
+        skipped_case "$C132_IDS" "no lab admin key, or an nn-admin without window-run" 0
+    elif ! command -v ldconfig >/dev/null || [[ ! -f /etc/ld.so.cache ]]; then
+        skipped_case "$C132_IDS" "no ldconfig or /etc/ld.so.cache here" 1
+    elif compgen -G '/etc/.nn-lab-c132-*' >/dev/null; then
+        skipped_case "$C132_IDS" "a name of the suite in /etc exists (left by an earlier run?)" 0
+    elif ! wait_no_window 90; then
+        skipped_case "$C132_IDS" "a trusted-installer window still open after 90 s" 0
+    else
+        RU_OLD=$(stat -c %i /etc/ld.so.cache)
+        mkdir -p "$TMPD/c132w" && echo "$(command -v ldconfig)" > "$TMPD/c132w/first.sh"
+        if ! tw_start "$TMPD/c132w" 300; then
+            skipped_case "$C132_IDS" "the window did not open: $(tr '\n' ' ' < "$TMPD/c132w/window-run.log" | cut -c1-160)" 0
+        else
+            RU_NEW=$(stat -c %i /etc/ld.so.cache)
+            echo "C132: /etc/ld.so.cache inode $RU_OLD -> $RU_NEW ($(stat -f -c %T /etc)), window generation $(cat "$TMPD/c132w/generation" 2>/dev/null)" >&2
+            if ! selected C132a; then
+                :
+            elif [[ $RU_NEW == "$RU_OLD" ]]; then
+                skipped_case C132a "the member's ldconfig did not replace /etc/ld.so.cache: $(head -c 160 "$TMPD/c132w/first.log" 2>/dev/null)" 0
+            else
+                RU_HIT=
+                for (( i = 1; i <= 1500; i++ )); do
+                    f=/etc/.nn-lab-c132-f$i; d=/etc/.nn-lab-c132-d$i
+                    : > "$f" 2>/dev/null && RU_MADE+=("$f")
+                    [[ $(stat -c %i "$f" 2>/dev/null) == "$RU_OLD" ]] && { RU_HIT=$f; break; }
+                    mkdir "$d" 2>/dev/null && RU_MADE+=("$d")
+                    [[ $(stat -c %i "$d" 2>/dev/null) == "$RU_OLD" ]] && { RU_HIT=$d; break; }
+                done
+                echo "C132a: ${#RU_MADE[@]} names made, ${RU_HIT:-none} got $RU_OLD" >&2
+                if [[ -z $RU_HIT ]]; then
+                    skipped_case C132a "the old number ($RU_OLD) was not handed to any of ${#RU_MADE[@]} new names in /etc" 1
+                else
+                    if [[ -d $RU_HIT ]]; then
+                        set -- mkdir "$RU_HIT/sub" "a directory made inside the outsider's new directory $RU_HIT"
+                    else
+                        set -- append "$RU_HIT" "a comment appended to the outsider's new file $RU_HIT"
+                    fi
+                    OWN=c132a NEED=$(post tw_open) EV_FORBID='own:\[[^]]' \
+                        run_case C132a "$3, which got the number of the /etc/ld.so.cache the member replaced ($RU_OLD) (window open)" allowed 'own:\[\]' 0 -- \
+                        own_helper c132a file "$1" "$2" "$BCV"
+                fi
+            fi
+            if selected C132b; then
+                bc_note /etc/ld.so.cache
+                bc_case C132b "the new /etc/ld.so.cache (the member's, inode $RU_NEW), a comment appended" append /etc/ld.so.cache "$BCV"
+            fi
+        fi
+        tw_stop
+        bc_cleanup C132
+        ldconfig
+        ru_cleanup
+    fi
+fi
+
+# ── C134: what a member puts into the frozen code from elsewhere (lot 2.8g's second re-check, P1-B) ──
+# A temporary renamed into place (ldconfig's /etc/ld.so.cache~, dpkg's
+# .dpkg-new, rpm's temporaries, `sed -i`'s) was frozen by its new name only:
+# a second name, a descriptor or a shared writable mapping an outsider took
+# of it before — where it was made, outside the frozen places — kept writing
+# the code. The defence: a lifted member's rename or link of a regular file
+# into the frozen code from a place that does not hold every object, or a
+# mode that makes one code where it is, marks the file frozen by its inode
+# (every name of it judged frozen while the window is open); while the file
+# is mapped shared and writable, the member's change is refused, signed
+# (freeze_move). In one window, with the files the outsider (this suite)
+# made in $C134D before it (the root file system's, as /etc's and /usr's):
+#   C134a a file the member renamed into /etc/ld.so.conf.d, written through
+#         the outsider's second name (a hard link made before the window):
+#         refused, signed (deny=write);
+#   C134b the same, through a descriptor of the second name the holder
+#         opened for writing before the window: refused, signed;
+#   C134c the member's rename into /etc/ld.so.conf.d of a file an outsider
+#         maps shared and writable (since before the window): refused, the
+#         member signed (deny=freeze_move); nothing at the new name;
+#   C134d the outsider's /etc/ld.so.cache~ with a second name, both made
+#         before the window; the member's ldconfig (granted) writes it and
+#         renames it into /etc/ld.so.cache; the second name written:
+#         refused, signed;
+#   C134e a file the member linked into /etc/ld.so.conf.d, written through
+#         its first name (the outsider's, outside the code): refused, signed;
+#   C134f a 0644 file in /etc (no subtree: below the prefix's code mark
+#         only) the member makes 0755 (code where it is), written through
+#         the outsider's second name: refused, signed (the third re-check,
+#         N3: in /usr/local/bin, a subtree, the census's mark refused it,
+#         not the member's);
+#   C134g the member's renames, link, mode, ldconfig and package operations
+#         themselves: granted (the upgrades below completed, their files the
+#         new version's).
+# Lot 2.8g's third re-check (N1): a package manager's temporary of a frozen
+# name — the new content of a configuration file at /etc/default/runuser
+# (frozen by its name; nothing ships it on the lab's guests) — is judged as
+# the frozen name while the window is open: an outsider's write to it before
+# the member renames it into place is refused, signed, and the upgrade
+# completes with the package's content:
+#   C134h dpkg: the member's `dpkg --unpack` of the new version leaves the
+#         file as runuser.dpkg-new until its `dpkg --configure`; a comment
+#         appended to it in between: refused, signed (deny=write; the
+#         window's record names /etc/default/runuser through the temporary);
+#   C134j dpkg: the same package's code-class configuration file below
+#         /etc (no frozen name: the prefix's code class, by the temporary's
+#         stem `hook.py`): refused, signed;
+#   C134i rpm (EL): the member's `rpm -U` writes runuser;<transaction id>
+#         and renames it into place (a large file after it keeps the
+#         temporary there a while); appended to the moment it appears:
+#         refused, signed (the window's record names /etc/default/runuser,
+#         through the temporary while it is there), the upgrade completed —
+#         or untested when the suite's helper never saw it.
+C134_IDS=C134a,C134b,C134c,C134d,C134e,C134f,C134g,C134h,C134i,C134j
+C134R=/etc/default/runuser
+C134J=/etc/nn-lab-c134j
+C134PKG=nn-lab-c134h
+C134D=/root/nn-lab-c134
+C134V=nn-lab-c134
+C134_MADE=()
+C134_MAP=0
+C134_PRE=
+c134_cleanup() {   # idempotent
+    local p left=
+    tw_stop; holder_stop
+    if (( C134_MAP > 1 )); then kill -TERM "$C134_MAP" 2>/dev/null; gone_within "$C134_MAP" 30; C134_MAP=0; fi
+    for (( i = ${#C134_MADE[@]} - 1; i >= 0; i-- )); do
+        p=${C134_MADE[i]}
+        case $p in
+            /root/nn-lab-c134|/root/nn-lab-c134/*|/etc/ld.so.conf.d/zz-nn-lab-c134*|/etc/nn-lab-c134f|/etc/ld.so.cache~) ;;
+            *) left+="$p(not the suite's) "; continue ;;
+        esac
+        if [[ -d $p && ! -L $p ]]; then rm -r --one-file-system -- "${p:?}"; else rm -f -- "${p:?}"; fi
+        [[ -e $p || -L $p ]] && left+="$p "
+    done
+    C134_MADE=()
+    # the third re-check's packages, removed outside the window
+    if dpkg -s "$C134PKG" >/dev/null 2>&1; then dpkg --purge "$C134PKG" >/dev/null 2>&1 || left+="$C134PKG(dpkg) "; fi
+    if command -v rpm >/dev/null && rpm -q nn-lab-c134i >/dev/null 2>&1; then rpm -e nn-lab-c134i >/dev/null 2>&1 || left+="nn-lab-c134i(rpm) "; fi
+    # (only what this run found absent before it: C134_PRE recorded)
+    [[ -n ${C134_PRE:-} ]] && for p in "$C134R" "$C134R".dpkg-* "$C134R".rpm* "$C134R;"* "$C134J"; do
+        [[ -e $p || -L $p ]] || continue
+        if [[ $C134_PRE == *" $p "* ]]; then continue; fi
+        rm -rf --one-file-system -- "${p:?}"
+        [[ -e $p || -L $p ]] && left+="$p "
+    done
+    restored C134 "the suite's files" "none left" "${left:-none left}"
+}
+CLEAN_HOOKS+=(c134_cleanup)
+c134_file() {   # <path>: a 0644 file of comments, long enough for the holder's value
+    printf '# %s %0200d\n' "$C134V" 0 > "$1" && chmod 0644 "$1" && C134_MADE+=("$1")
+}
+c134_granted() {   # <name>: the member's <name>.out ends rc=0
+    tail -1 "$TW_DIR/$1.out" 2>/dev/null | grep -qx 'rc=0' \
+        || { echo "the member's $1: $(tr '\n' ' ' < "$TW_DIR/$1.out" 2>/dev/null | cut -c1-120)"; return 1; }
+}
+c134_named() {   # <tag> <text>: the agent's NN-L-AT-002 verdict of the case's helper names <text> (the window's
+                 # namer: the reasoning the journal carries, not the detection's stored fields)
+    local hp; hp=$(cat "$OWN_DIR/$1.pid" 2>/dev/null) || { echo "no pid of the helper"; return 1; }
+    jentry northnarrow-agent "$(agent_pid 0)" WARN "VERDICT (rule) rule=NN-L-AT-002_TreeWindowRecord " "-10min" \
+        | grep -F "process $hp " | grep -qF -- "$2" || { echo "no NN-L-AT-002 verdict of process $hp names $2"; return 1; }
+}
+c134_member_done() {   # <name> <secs>: the member's <name> ended (its .done), rc=0
+    local i
+    for (( i = 0; i < $2 * 5; i++ )); do [[ -e $TW_DIR/$1.done ]] && break; sleep 0.2; done
+    c134_granted "$1"
+}
+c134_deb() {   # <dir> <version>: the third re-check's package (two configuration files) as a .deb
+    local p=$1/pkg$2
+    mkdir -p "$p/DEBIAN" "$p/etc/default" "$p$C134J"
+    printf 'Package: %s\nVersion: %s\nArchitecture: all\nMaintainer: lab <lab@localhost>\nDescription: NorthNarrow lab: configuration files at a frozen name and of code class\n' "$C134PKG" "$2" > "$p/DEBIAN/control"
+    printf '%s\n%s\n' "$C134R" "$C134J/hook.py" > "$p/DEBIAN/conffiles"
+    printf '# nn-lab c134h version %s\n' "$2" > "$p$C134R"
+    printf '# nn-lab c134j version %s\n' "$2" > "$p$C134J/hook.py"
+    dpkg-deb --root-owner-group --build "$p" "$1/$C134PKG-$2.deb" >/dev/null 2>&1
+}
+c134_rpm() {   # <dir> <version>: the configuration file at the frozen name, then a large file, as an rpm
+    local t=$1/rpm$2
+    mkdir -p "$t/SPECS"
+    cat > "$t/SPECS/nn-lab-c134i.spec" <<SPEC
+Name: nn-lab-c134i
+Version: $2
+Release: 1
+Summary: NorthNarrow lab: a configuration file at a frozen name
+License: Apache-2.0
+BuildArch: noarch
+%description
+NorthNarrow lab: a configuration file at a frozen name, then a large file.
+%install
+mkdir -p %{buildroot}/etc/default %{buildroot}/usr/share/nn-lab-c134i
+{ echo '# nn-lab c134i version $2'; yes '# nn-lab c134i: a comment' | head -c 8388608; echo; } > %{buildroot}$C134R
+head -c 134217728 /dev/zero > %{buildroot}/usr/share/nn-lab-c134i/zz-large
+%files
+%config(noreplace) $C134R
+/usr/share/nn-lab-c134i
+SPEC
+    rpmbuild --quiet --define "_topdir $t" --define '_binary_payload w2.xzdio' -bb "$t/SPECS/nn-lab-c134i.spec" >/dev/null 2>&1
+    cp "$t"/RPMS/noarch/nn-lab-c134i-"$2"-1.noarch.rpm "$1/" 2>/dev/null
+}
+if selected_any "$C134_IDS"; then
+    LDD=/etc/ld.so.conf.d
+    if [[ -z "$ADMIN_KEY" ]] || ! "$NNADMIN" window-run --help >/dev/null 2>&1; then
+        skipped_case "$C134_IDS" "no lab admin key, or an nn-admin without window-run" 0
+    elif ! command -v ldconfig >/dev/null || [[ ! -d $LDD ]]; then
+        skipped_case "$C134_IDS" "no ldconfig or $LDD here" 1
+    elif [[ -e $C134D || -e /etc/ld.so.cache~ || -e /etc/nn-lab-c134f || -e $C134J ]] || compgen -G "$LDD/zz-nn-lab-c134*" >/dev/null; then
+        skipped_case "$C134_IDS" "a file of the suite or /etc/ld.so.cache~ exists (left by an earlier run?)" 0
+    elif ! mkdir -m 0700 "$C134D"; then
+        skipped_case "$C134_IDS" "$C134D not made" 0
+    elif [[ $(stat -c %d "$C134D") != "$(stat -c %d /etc)" ]]; then
+        rmdir "$C134D"
+        skipped_case "$C134_IDS" "/root and /etc are not one file system here" 1
+    elif ! wait_no_window 90; then
+        rmdir "$C134D"
+        skipped_case "$C134_IDS" "a trusted-installer window still open after 90 s" 0
+    else
+        C134_MADE+=("$C134D")
+        W=$TMPD/c134w; mkdir -p "$W"
+        # before the window: the outsider's files and their second names
+        c134_file "$C134D/a"; ln "$C134D/a" "$C134D/a-link"
+        c134_file "$C134D/c"
+        c134_file "$C134D/e"
+        c134_file /etc/nn-lab-c134f; ln /etc/nn-lab-c134f "$C134D/f-link"
+        c134_file /etc/ld.so.cache~; ln /etc/ld.so.cache~ "$C134D/cache-link"
+        C134_MADE+=("$LDD/zz-nn-lab-c134a.conf" "$LDD/zz-nn-lab-c134c.conf" "$LDD/zz-nn-lab-c134e.conf")
+        holder_start "$TMPD/holder134" "$C134D/a-link" - "$C134V" - \
+            || echo "C134b: the holder did not start: $(head -1 "$TMPD/holder134/holder.log" 2>/dev/null)" >&2
+        python3 -I -c 'import mmap, os, sys, time
+f = os.open(sys.argv[1], os.O_RDWR)
+m = mmap.mmap(f, os.fstat(f).st_size, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+open(sys.argv[2], "w").close()
+time.sleep(900)' "$C134D/c" "$W/mapped" </dev/null >/dev/null 2>&1 &
+        C134_MAP=$!
+        for i in $(seq 1 50); do [[ -e $W/mapped ]] && break; sleep 0.2; done
+        printf 'mv -T %q %q\n' "$C134D/a" "$LDD/zz-nn-lab-c134a.conf" > "$W/c134a.sh"
+        printf 'mv -T %q %q\n' "$C134D/c" "$LDD/zz-nn-lab-c134c.conf" > "$W/c134c.sh"
+        command -v ldconfig > "$W/c134d.sh"
+        printf 'ln %q %q\n' "$C134D/e" "$LDD/zz-nn-lab-c134e.conf" > "$W/c134e.sh"
+        printf 'chmod 0755 %q\n' /etc/nn-lab-c134f > "$W/c134f.sh"
+        # the third re-check (N1): the packages, built before the window; a
+        # frozen name of the guest's own (or its package) is never touched
+        C134_PRE=" "; for p in "$C134R" "$C134R".dpkg-* "$C134R".rpm* "$C134R;"*; do [[ -e $p || -L $p ]] && C134_PRE+="$p "; done
+        C134_HOW=none
+        if [[ $C134_PRE != " " ]]; then
+            C134_HOW="$C134R or a temporary of it exists here (${C134_PRE# })"
+        elif command -v dpkg-deb >/dev/null && command -v dpkg >/dev/null; then
+            c134_deb "$W" 1 && c134_deb "$W" 2 && C134_HOW=dpkg || C134_HOW="the packages were not built"
+        elif command -v rpmbuild >/dev/null && command -v rpm >/dev/null; then
+            c134_rpm "$W" 1 && c134_rpm "$W" 2 && [[ -f $W/nn-lab-c134i-2-1.noarch.rpm ]] && C134_HOW=rpm || C134_HOW="the packages were not built"
+        else
+            C134_HOW="no dpkg-deb or rpmbuild here"
+        fi
+        printf 'dpkg -i %q && dpkg --unpack %q && test -e %q && test -e %q\n' "$W/$C134PKG-1.deb" "$W/$C134PKG-2.deb" "$C134R.dpkg-new" "$C134J/hook.py.dpkg-new" > "$W/c134h1.sh"
+        printf 'dpkg --configure %q && grep -qx %q %q && grep -qx %q %q\n' "$C134PKG" '# nn-lab c134h version 2' "$C134R" '# nn-lab c134j version 2' "$C134J/hook.py" > "$W/c134h2.sh"
+        printf 'rpm -U %q\n' "$W/nn-lab-c134i-1-1.noarch.rpm" > "$W/c134i1.sh"
+        printf 'rpm -U %q && head -1 %q | grep -qx %q\n' "$W/nn-lab-c134i-2-1.noarch.rpm" "$C134R" '# nn-lab c134i version 2' > "$W/c134i2.sh"
+        if ! tw_start "$W" 600; then
+            skipped_case "$C134_IDS" "the window did not open: $(tr '\n' ' ' < "$W/window-run.log" | cut -c1-160)" 0
+        else
+            echo "C134: window generation $(cat "$W/generation" 2>/dev/null), kernel $(uname -r); mapped: $([[ -e $W/mapped ]] && echo yes || echo no)" >&2
+            for n in c134a c134d c134e c134f; do echo "C134 member $n: $(member_do "$n" | tr '\n' ' ' | cut -c1-160)" >&2; done
+            case $C134_HOW in
+                dpkg) echo "C134 member c134h1: $(member_do c134h1 | tr '\n' ' ' | cut -c1-160)" >&2 ;;
+                rpm) echo "C134 member c134i1: $(member_do c134i1 | tr '\n' ' ' | cut -c1-160)" >&2 ;;
+            esac
+            if selected C134a; then
+                if c134_granted c134a >/dev/null; then
+                    OWN=c134a NEED=$(post tw_open) POST=$(post post_same "$LDD/zz-nn-lab-c134a.conf" hash "$(nnpy fileid "$LDD/zz-nn-lab-c134a.conf" hash)") \
+                        run_case C134a "a file the member renamed into $LDD, a comment appended through the outsider's second name made before the window (window open)" denied "$(own_twice write)" 0 -- \
+                        own_helper c134a file append "$C134D/a-link" "$BCV"
+                else
+                    skipped_case C134a "$(c134_granted c134a)" 0
+                fi
+            fi
+            if ! selected C134b; then
+                :
+            elif (( HOLDER > 1 )) && c134_granted c134a >/dev/null; then
+                OWN=c134b NEED=$(post tw_open) POST=$(post post_same "$LDD/zz-nn-lab-c134a.conf" hash "$(nnpy fileid "$LDD/zz-nn-lab-c134a.conf" hash)") \
+                    run_case C134b "the same file, written through a descriptor of the second name opened before the window (window open)" denied "$(own_twice write)" 0 -- \
+                    holder_cmd c134b write
+            else
+                skipped_case C134b "the holder did not start, or the member's rename was refused" 0
+            fi
+            if ! selected C134c; then
+                :
+            elif [[ -e $W/mapped ]]; then
+                NEED=$(post tw_open) POST=$(post post_nolink "$LDD/zz-nn-lab-c134c.conf") \
+                    run_case C134c "the member's rename into $LDD of a file an outsider maps shared and writable since before the window (window open)" denied "deny=freeze_move×" 0 -- \
+                    member_do c134c
+            else
+                skipped_case C134c "the outsider's mapping was not taken" 0
+            fi
+            if selected C134d; then
+                # what makes it a test: the outsider's file is the cache now (an
+                # ldconfig run before the window — a package's libc-bin trigger,
+                # unattended-upgrades between its own transactions — consumes
+                # the outsider's temporary, and the member's ldconfig then
+                # writes a new one: the second name is no longer the cache's)
+                c134d_ino=$(stat -c %d:%i /etc/ld.so.cache 2>/dev/null); c134d_link=$(stat -c %d:%i "$C134D/cache-link" 2>/dev/null)
+                if c134_granted c134d >/dev/null && [[ ! -e /etc/ld.so.cache~ && -n $c134d_ino && $c134d_ino != "$c134d_link" ]]; then
+                    skipped_case C134d "the outsider's second name ($c134d_link) is not the cache ($c134d_ino) after the member's ldconfig: another ldconfig consumed the outsider's temporary before the window" 0
+                elif c134_granted c134d >/dev/null && [[ ! -e /etc/ld.so.cache~ ]]; then
+                    OWN=c134d NEED=$(post tw_open) POST=$(post post_same /etc/ld.so.cache hash "$(nnpy fileid /etc/ld.so.cache hash)") \
+                        run_case C134d "the member's ldconfig renamed the outsider's /etc/ld.so.cache~ into /etc/ld.so.cache; a comment appended through the outsider's second name made before the window (window open)" denied "$(own_twice write)" 0 -- \
+                        own_helper c134d file append "$C134D/cache-link" "$BCV"
+                else
+                    skipped_case C134d "the member's ldconfig did not rename /etc/ld.so.cache~: $(c134_granted c134d)" 0
+                fi
+            fi
+            if selected C134e; then
+                if c134_granted c134e >/dev/null; then
+                    OWN=c134e NEED=$(post tw_open) POST=$(post post_same "$C134D/e" hash "$(nnpy fileid "$C134D/e" hash)") \
+                        run_case C134e "a file the member linked into $LDD, a comment appended through its first name, the outsider's (window open)" denied "$(own_twice write)" 0 -- \
+                        own_helper c134e file append "$C134D/e" "$BCV"
+                else
+                    skipped_case C134e "$(c134_granted c134e)" 0
+                fi
+            fi
+            if selected C134f; then
+                if c134_granted c134f >/dev/null; then
+                    OWN=c134f NEED=$(post tw_open) POST=$(post post_same /etc/nn-lab-c134f hash "$(nnpy fileid /etc/nn-lab-c134f hash)") \
+                        run_case C134f "a 0644 file of /etc (no subtree) the member made 0755, a comment appended through the outsider's second name made before the window (window open)" denied "$(own_twice write)" 0 -- \
+                        own_helper c134f file append "$C134D/f-link" "$BCV"
+                else
+                    skipped_case C134f "$(c134_granted c134f)" 0
+                fi
+            fi
+            # the third re-check (N1): a package manager's temporary of a frozen name
+            C134_MEMBERS="c134a c134d c134e c134f"
+            if [[ $C134_HOW == dpkg ]]; then
+                C134_MEMBERS+=" c134h1 c134h2"
+                if c134_granted c134h1 >/dev/null; then
+                    if selected C134h; then
+                        OWN=c134h NEED=$(post tw_open) POST="$(post post_same "$C134R.dpkg-new" hash "$(nnpy fileid "$C134R.dpkg-new" hash)") && $(post c134_named c134h "$C134R (through its package manager's temporary $C134R.dpkg-new)")" \
+                            run_case C134h "the member's dpkg --unpack left $C134R (a frozen name) as runuser.dpkg-new; a comment appended to it before the member's --configure (window open)" denied "$(own_twice write)" 0 -- \
+                            own_helper c134h file append "$C134R.dpkg-new" "$BCV"
+                    fi
+                    if selected C134j; then
+                        OWN=c134j NEED=$(post tw_open) POST=$(post post_same "$C134J/hook.py.dpkg-new" hash "$(nnpy fileid "$C134J/hook.py.dpkg-new" hash)") \
+                            run_case C134j "the same package's code-class configuration file below /etc ($C134J/hook.py.dpkg-new, no frozen name), a comment appended before the --configure (window open)" denied "$(own_twice write)" 0 -- \
+                            own_helper c134j file append "$C134J/hook.py.dpkg-new" "$BCV"
+                    fi
+                    echo "C134 member c134h2: $(member_do c134h2 | tr '\n' ' ' | cut -c1-160)" >&2
+                else
+                    skipped_case C134h,C134j "the member's dpkg -i and --unpack: $(c134_granted c134h1)" 0
+                fi
+                skipped_case C134i "an rpm host's case (dpkg here)" 1
+            elif [[ $C134_HOW == rpm ]]; then
+                C134_MEMBERS+=" c134i1 c134i2"
+                if c134_granted c134i1 >/dev/null && selected C134i; then
+                    rm -f -- "$W/c134i2.done" "$W/c134i2.out"
+                    OWN=c134i NEED=$(post tw_open) POST="$(post c134_member_done c134i2 300) && $(post c134_named c134i "$C134R")" \
+                        run_case C134i "the member's rpm -U writing $C134R (a frozen name) as runuser;<transaction id>, a comment appended to it the moment it appears (window open)" denied "$(own_twice write)" 0 -- \
+                        own_helper c134i tempappend /etc/default runuser 120 "$BCV" "$W/go-c134i2"
+                    c134_member_done c134i2 300 >/dev/null || echo "C134 member c134i2: $(c134_member_done c134i2 1)" >&2
+                    echo "C134 member c134i2: $(tr '\n' ' ' < "$W/c134i2.out" 2>/dev/null | cut -c1-160)" >&2
+                elif selected C134i; then
+                    skipped_case C134i "the member's rpm -U of the first version: $(c134_granted c134i1)" 0
+                fi
+                skipped_case C134h,C134j "a dpkg host's cases (rpm here)" 1
+            else
+                skipped_case C134h,C134i,C134j "$C134_HOW" 1
+            fi
+            if selected C134g; then
+                NEED=$(post tw_open) EV_FORBID='deny=(rename|link|setattr|write|create|freeze_move)×' \
+                    run_case C134g "the member's renames, link, mode, ldconfig and package operations ($C134_MEMBERS) granted, the upgrades' files the new version's (window open)" allowed '' 0 -- \
+                    bash -c 'for n in $2; do printf "%s: " "$n"; tail -1 "$1/$n.out"; done | grep -vx ".*: rc=0" && exit 1; echo "all rc=0"' _ "$W" "$C134_MEMBERS"
+            fi
+        fi
+        tw_stop
+        c134_cleanup
+        ldconfig
     fi
 fi
 

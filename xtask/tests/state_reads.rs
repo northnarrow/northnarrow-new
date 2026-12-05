@@ -511,6 +511,14 @@ const KNOWN: &[(&str, &str, &str)] = &[
         "read_state(proc_root.join(pid.to_string()).join(\"stat\"))",
         PROC,
     ),
+    // lot 2.8g's second re-check (P2): the window root's start and name, for
+    // NN-L-AT-002's text; unread, the record names the root by its tgid and
+    // start
+    (
+        "crates/nn-linux/src/anti_tamper/window_names.rs",
+        "read_state(format!(\"/proc/{tgid}/stat\"))",
+        PROC,
+    ),
     (
         "crates/nn-linux/src/bpf_crossview.rs",
         "read_state(\"/proc/1/stat\")",

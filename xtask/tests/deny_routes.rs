@@ -82,6 +82,9 @@ const GATE_SWITCHES: &[(&str, &str)] = &[
 /// Lot 2.3b (D5): why the freeze of the system code refuses.
 const FROZEN_SYSTEM_CODE: &str = "the system's code frozen against outsiders while a trusted-installer window per process tree is open (D5): a write-open, write, truncate, rename, removal, link, attribute change, new entry or mount (in PID 1's namespace) by a process outside the tree on the default PATH's programs, the loader's and the interpreters' libraries, the code below the system prefixes at any depth, the loader's configuration, the package managers' hook and maintainer-script directories, systemd's manager configuration or binfmt_misc — nothing outside the tree replaces what the tree executes, loads or is configured by (lot 2.3b, the fix round of #654)";
 
+/// Lot 2.8g's second re-check (P1-B).
+const FROZEN_MOVED_IN: &str = "a lifted member's rename or link of a regular file onto the frozen system code, or a mode or owner that makes one code where it is, from a place that does not hold every object (a temporary renamed into place: ldconfig's cache, dpkg's .dpkg-new; a file made 0644 then given its execute bit) while a trusted-installer window per process tree is open — the file marked frozen by its inode for the window (a second name an outsider made of it before judged as the frozen one), the rename refused while the file is mapped shared and writable (a store through the mapping would change the code past every hook) or when its mark cannot be written (lot 2.8g's second re-check of #688, window_tree::member_moves_in)";
+
 const SITES: &[(&str, &str, usize, Route)] = &[
     (
         "bpf_defense.rs",
@@ -438,6 +441,15 @@ const SITES: &[(&str, &str, usize, Route)] = &[
             "a content-changing ioctl while an upgrade's successor is registered — an extent swap or move naming its file in the argument (XFS_IOC_SWAPEXT, EXT4_IOC_MOVE_EXT) refused to every caller, the others (a clone into it, a range or space operation, a new generation) on the successor's own descriptor: its code changed after its hash with no write (lot 2.4b, fix round 2 of #662, N1)",
         ),
     ),
+    // lot 2.8g's fix round (the review of #688: a mark dies with its inode)
+    (
+        "inode_protect.rs",
+        "try_file_ioctl",
+        1,
+        Enforced(
+            "while a tree window is open, an outsider's ioctl that gives a file a new inode generation (FS_IOC_SETVERSION, ext4's SETVERSION and SWAP_BOOT), on any file: the freeze's marks are written for their inodes' generations, and a new one would void the mark of a frozen directory, file or name's directory (lot 2.8g, the review of #688)",
+        ),
+    ),
     (
         "inode_protect.rs",
         "try_protected_open_deny",
@@ -627,6 +639,24 @@ const SITES: &[(&str, &str, usize, Route)] = &[
         "try_inode_rename",
         1,
         Enforced(FROZEN_SYSTEM_CODE),
+    ),
+    (
+        "inode_protect.rs",
+        "try_inode_rename",
+        1,
+        Enforced(FROZEN_MOVED_IN),
+    ),
+    (
+        "inode_protect.rs",
+        "try_inode_setattr",
+        1,
+        Enforced(FROZEN_MOVED_IN),
+    ),
+    (
+        "inode_protect.rs",
+        "protected_link_deny",
+        1,
+        Enforced(FROZEN_MOVED_IN),
     ),
     (
         "inode_protect.rs",

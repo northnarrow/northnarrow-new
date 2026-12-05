@@ -2237,8 +2237,13 @@ sudo NN_ACCEPT_FOREIGN="<sha256>" ./deploy/install.sh --upgrade --grant-key /pat
 
 Each accepted digest is named on the terminal, in the system log and in
 the window's signed record (`accepted_foreign`); a value that is not a
-SHA-256 refuses the window. `nn-admin window-run --accept-foreign <sha256>`
-does the same around a command.
+SHA-256 refuses the window. A symbolic link in those directories (or in
+the boot chain's: `/etc/kernel`, `/etc/grub.d`, `/etc/initramfs-tools` …)
+that leads out of the code the window freezes is refused with no digest to
+accept (since lot 2.8g): replace it with the file it names, or remove it
+(`NN_ADMIN.md`, "The window per process tree", what is checked first).
+`nn-admin window-run --accept-foreign <sha256>` does the same around a
+command.
 
 **A refusal says what to do**: the key's role (`COMBAT_RECOVERY.md`
 section 1.1), another package transaction (wait for it), a foreign file

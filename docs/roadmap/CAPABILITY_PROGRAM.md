@@ -17010,3 +17010,477 @@ no level changed.
     root and its child, each `NN-L-AT-002` record Low, naming its target
     as either and "the hook refused"; an outsider's attach, signal and
     `set-property IOWeight=1` of the slice were refused and High.
+- **Lot 2.8g — the boot chain's configuration frozen in a window; a link
+  judged as the link (stage S2, lane K; no level change).** Two
+  pre-existing gaps the review of #685 declared. While a window per process
+  tree was open, a root process outside the tree could change what the
+  window's members run with its lifts during a kernel upgrade: the shell
+  configuration and hooks `update-initramfs`/`mkinitramfs`, dracut,
+  `update-grub`/`grub-mkconfig` and the kernel's hook directories read
+  (`/etc/initramfs-tools`, `/etc/dracut.conf*`, `/etc/default/grub*`,
+  `/etc/grub.d`, `/etc/kernel`, grub's shell library in `/usr/share/grub`,
+  `/etc/os-release`), none of it code-class, so the freeze let it through.
+  And the pre-grant check vouched for a link in a checked directory by its
+  target (a package's pristine file outside the frozen code passed, a
+  dangling link was skipped) while the target stayed writable in the
+  window. The freeze's list now holds the boot chain's configuration
+  (`/etc/default` itself rename-only: the services that write its other
+  files are not refused); in this first round with no new kernel code and
+  no pinned state changed, two ratchets keeping the list within the
+  kernel's maps (frozen names 63 of 64 in the worst case; the fix round
+  below changed both). A link the check reads, one in the
+  boot chain's frozen directories, and a frozen path that is itself a link
+  are resolved step by step as the kernel resolves them; every place on
+  the way must be held by the window, or, past a directory of a system
+  prefix the freeze does not name, end by plain names at a code-class file
+  (Ubuntu's stock `update-notifier` kernel hook); otherwise the window is
+  refused, signed, the link and the first place that does not hold named,
+  and no digest accepts it. Thirty-four mutants of the new code, each
+  caught by a named test (one after a new test input).
+  - Lab, as measured (2026-12-04, our own guests; phase 1 on `main`'s
+    code with this lot's cases, phase 2 on the lot's; the whole signed
+    record of each round read):
+
+    | case (outsider, window open unless said) | `main` (phase 1: 24.04, AlmaLinux 9) | Ubuntu 22.04 (5.15) | Ubuntu 24.04 (6.8) | Ubuntu 26.04 (7.0) | AlmaLinux 9 (5.14) |
+    |---|---|---|---|---|---|
+    | C129a–d, f–i: `/etc/default/grub`, a file in its `grub.d`, initramfs-tools' `initramfs.conf` and `conf.d`, `/etc/dracut.conf.d` made, a file of `/etc/grub.d` written, a link made in the kernel's hook directory, grub's shell library | known gaps: changed, nothing signed | refused, signed (`deny=write`, `create`, `mkdir`, `symlink`) | the same | the same | the same (initramfs-tools' N/A) |
+    | C129e `/etc/dracut.conf` | known gap on AlmaLinux 9 | N/A | N/A | refused | refused |
+    | C129n, C129o the operator's edit, no window (control) | allowed | allowed | allowed | allowed | allowed (`grub.d` N/A) |
+    | C130a–c a link in `/etc/ld.so.conf.d` out of the frozen code (a file no package owns, a package's pristine file, a missing name), made before | known gaps: the window opened | the window refused, the link named | the same | the same | the same |
+    | C130e a link in the kernel's hook directory to an executable out of the code | known gap (AlmaLinux 9) | the window refused, the link named | the same | the same | the same |
+    | C130d, C130f a link into the frozen code; a link through an unnamed directory of `/usr/share` to a root-owned executable (controls) | the window opens | the window opens | the same | the same | the same |
+    | the whole suite once | | 253 cases OK | 255 OK | 258 OK | 233 OK |
+    | the benign harness: B01–B19, and B20–B23 (the running kernel's package reinstalled, the initramfs and the boot loader's configuration rebuilt, each in a window; the operator's edit outside one) | | every case passed | every case passed | every case passed | every case passed but B03 (below); B15 N/A |
+
+    On Ubuntu 24.04 the whole suite ran on the build before the
+    mini-hunt's change (a frozen path that is itself a link); the lot's
+    cases and the benign harness ran again on the final build. The whole
+    suite's other verdicts are as on `main`: the known gaps
+    C27 (no lockdown on the guests) and C57c, C64's deviation, C106c
+    measured, N/A where the kernel or the distribution lacks the feature.
+    Every signed refusal in the records is a case's own or a known kind
+    (the agent's deny self-test inside a window, needrestart's and
+    journald's reads of the agent's process, the BPF inventory, the cgroup
+    guard's refusal of PID 1 during a `dnf` transaction on AlmaLinux 9),
+    except three. The suites' own wait for the package managers' locks
+    used `fuser`, whose reads of the agent's descriptors were refused and
+    signed (the wait now reads `/proc/locks`). On Ubuntu 26.04 the guest's
+    own unattended upgrade, started while a case's window was open, was
+    refused a new file in the frozen code, by design. On AlmaLinux 9, in
+    both runs of this lot's build, B03 (`dnf reinstall chrony` in a
+    window) failed: systemd's restart of `chronyd` was refused a directory
+    in its new private `/tmp`; root-caused to a pre-existing behaviour of
+    the freeze (reproduced on `main`'s build, not on B03 there by chance),
+    fixed in the fix round below. Outside this lot too, as on
+    `main`: the file-capability rule's response took the capability
+    dracut gives a file of the initramfs it builds in a window (reported).
+    Each guest ended with the agent
+    uninstalled under a tty, no unit, pin root or `.local` left, the guest
+    powered off.
+  - **Fix round (the review of #688).** F4 is closed for the
+    configuration listed and for what the lab's inventory of a real
+    boot-chain upgrade (C131) found the window's members run, or read as
+    code in a shell, Perl or Python, on each distribution; the rest of what
+    it counts is declared in KNOWN_LIMITATIONS, not closed (configuration
+    an ELF member applies it did not count: the re-check, below). Newly
+    frozen: Debian 13's `/usr/share/kernel`,
+    `/etc/initramfs`, `/etc/cryptsetup-initramfs`, `/etc/ucf.conf`,
+    `/etc/needrestart`, EL's `/etc/selinux/config` and `semanage.conf`,
+    `/run/kernel`, and from the inventory `/etc/debconf.conf`,
+    `/etc/kernel-img.conf`, OpenSSL's configuration with EL's crypto
+    policies, `/etc/default`'s `mdadm`, `intel-microcode` and
+    `amd64-microcode`, dpkg's `/var/lib/dpkg/tmp.ci`, EL's
+    `/etc/sysconfig/kernel` and `kdump` and `/etc/selinux/.config_backup`;
+    the new hook places are read for their links. Pinned state changed:
+    the kernel's map of frozen names holds 128 (was 64; a plan past either
+    map is refused before any mark), and every mark carries its inode's
+    generation (ext4, XFS, Btrfs, F2FS) and applies to that inode only —
+    the pre-existing fault behind AlmaLinux 9's B03, a frozen file a member
+    replaced leaving its mark on the next object the file system gave its
+    number to. Inode local storage was weighed and not used: the freeze's
+    walk is a global function per level whose arguments are scalars on
+    5.14 and 5.15 (the storage helper needs the inode as a trusted
+    pointer), and the storage dies with an evicted inode, which a root
+    outsider can force. An object at a frozen name is frozen whatever its
+    inode; an outsider's change of an inode's generation
+    (`FS_IOC_SETVERSION`, ext4's `SWAP_BOOT`) is refused in a window. The
+    directories an accepted link passes through are held for the window
+    (at most 16), an unreadable checked or frozen place refuses the
+    window, a `/dev/null` mask passes only if it is the null device.
+    Forty-nine mutants of the round, each caught by a named test (two after
+    a mutant fixed and a new test), and one after `main` was merged in (the
+    name check inlined again: caught by its ratchet and the stack gate).
+  - Lab of the fix round, as measured (2026-12-04, our own guests; the
+    round's build before `main`'s #687 was merged in, then Debian 13 and
+    AlmaLinux 9 again with it merged in, then the final head on all five;
+    the whole signed record of each round read):
+
+    | case (outsider, window open unless said) | Ubuntu 22.04 (5.15) | Ubuntu 24.04 (6.8) | Ubuntu 26.04 (7.0) | AlmaLinux 9 (5.14) | Debian 13 (6.12) |
+    |---|---|---|---|---|---|
+    | from `main`'s build: an upgrade failed after the predecessor's release, then an upgrade with a handover; a package operation and `ldconfig`, each in a window, after each | | rolled back (`main`'s agent running again on its own set, signed); the upgrade complete, the old set released by the new agent; every window granted, nothing refused | | | |
+    | C129a–i, n, o (first round) | as before | as before | as before | as before | as before (first round on this guest) |
+    | C129j–s: the new frozen places (a file appended or made, the name made where absent); C129t an inode's generation set | refused, signed | the same | the same | the same | the same |
+    | C130g the directory an accepted link passes through, renamed | refused | refused | refused | refused | refused |
+    | C130i a link out of the code in `/usr/share/kernel/postinst.d` | N/A | N/A | the window refused, the link named | N/A | N/A (no such directory on the guest) |
+    | C131 the inventory (every file the members ran; every non-ELF file their shells, Perl or Python read under `/etc`, `/usr/share/kernel`, `/usr/lib/kernel`, `/run`; a kernel package reinstalled, the initramfs and the boot menu rebuilt, needrestart — EL: `kernel-core`, dracut, `grub2-mkconfig`, `selinux-policy`) | 149 files: 138 frozen, 10 declared, dpkg's `tmp.ci/preinst` | 153: 141, 11, `tmp.ci/preinst` | 111: 98, 12, `tmp.ci/preinst` | 149: 80 frozen, 69 declared (the SELinux policy store, dnf's repositories and protected list, the system databases) | 82: 76, 5, `tmp.ci/preinst` |
+    | C132a an outsider's new object on the number of the `/etc/ld.so.cache` a member replaced | not frozen (allowed) | N/A (the number not handed out again in 3,000 names) | allowed | allowed | N/A (likewise) |
+    | C132b the member's new `/etc/ld.so.cache` | refused, signed | the same | the same | the same | the same |
+    | the whole suite once | 266 OK | 267 OK | 272 OK | 246 OK | 267 OK |
+    | the benign harness, B01–B23 | every case passed | every case passed | every case passed | B03 passed (no refusal in the private `/tmp`); PID 1's I/O weight refused once (below) | every case passed |
+
+    The first round's inventory called dpkg's `tmp.ci/preinst` "gone
+    after the window" (its frozen place absent when judged); judged by its
+    frozen name since, it is counted with the frozen above, as measured
+    again on Debian 13. With `main` merged in: on Debian 13, C129u (an
+    outsider making dpkg's `tmp.ci` in a window) refused, signed, C131 82
+    files (77 frozen, 5 declared, no deviation), C132b refused; on
+    AlmaLinux 9, C132a allowed, C132b refused, and the benign harness
+    passed every case with no refusal (B03 included: PID 1's refusal gone
+    with #687) — its first run there was flagged by the COMBAT that
+    C132b's own refusal had started 10 s before, which ended 4 s into the
+    harness (the lab's sequencing; run alone, nothing refused, no COMBAT).
+    With `main` merged in, `protected_open_deny`'s stack chain was 480
+    bytes, over the verifier headroom's 448 (`nn_tree_frozen`'s frame held
+    the fix round's name check): an object's own name is checked in a
+    global function of its own, `nn_tree_name_frozen_at` (448; every other
+    hook's chain 32 bytes lower). Ubuntu 22.04's verifier (5.15) then
+    refused every hook that asks the freeze: with no generation read, LLVM
+    compared a register it never set in that function (`R1 !read_ok`); a
+    mark's generation is now a defined word on every path, through the
+    barrier, before the pure rule. The final head on all five guests:
+    every program through the guest's verifier, every freeze and deny
+    hook loaded (of 157 programs: Ubuntu 22.04 149, 24.04 153, 26.04 152,
+    AlmaLinux 9 154, Debian 13 152; refused only the variants built for
+    another arity of the same function, another variant loaded, and
+    `nn_calib_override` where the kernel has no `bpf_override_return`;
+    absent only the optional hooks a kernel lacks; stack chains within
+    448, the highest count 51.8% of the 900k gate on 5.15); C129a–u,
+    C130a–f and C132b as expected on every guest (N/A where the distribution
+    lacks the place: dracut's `/etc/dracut.conf` on 22.04, 24.04 and
+    Debian 13, initramfs-tools, dpkg and `grub.d` on AlmaLinux 9), C132a
+    allowed on 22.04 and AlmaLinux 9, N/A on the three others (the number
+    not handed out again); in the records, the cases' refusals (19 a guest, 20 on
+    26.04, 17 on AlmaLinux 9, each case's two records its own) and the
+    COMBAT C129a's refusal starts (INVESTIGATE, then NEUTRALIZE of the
+    suite's helper already gone); otherwise only the known kinds below.
+    The benign harness on the final head, Ubuntu 22.04 and AlmaLinux 9:
+    every case passed (B15 N/A on AlmaLinux 9: no container runtime), no
+    finding, no COMBAT; refused only needrestart's reads of the agent's
+    process on 22.04 (Low).
+    The suite's other verdicts are as on `main` (known gaps C27, C57c,
+    C64's deviation, C106c measured, N/A where a kernel or distribution
+    lacks a feature). Every signed refusal or COMBAT in the records is a
+    case's own or a known kind: the cases' refusals (each window case's two
+    records its own, counted), the COMBAT stages of the cases that attack
+    the agent, the agent's deny self-test inside a window (25 High window
+    records a round, the noise #687 removed, merged since), needrestart's,
+    journald's and the suite's own `ps` reads of the agent's process
+    (Low), the BPF inventory and
+    systemd-networkd's sysctl monitor (Low, not refused), on 26.04 a
+    program type systemd loads at boot (Low), the members `ldd` and
+    man-db's sandboxed helpers evicted from the tree (records, nothing
+    refused; as on `main`), `R011`/`R018` of the kernel's module tooling
+    and of COMBAT's own `nft` load, `CHAIN-008` of the package managers'
+    fetches, and on AlmaLinux 9 the file-capability rule on dracut's
+    `arping` and auditd's write of its own log as the agent starts
+    (`FIM-005`, a detection; as on `main`). One more, on
+    AlmaLinux 9: PID 1's write of `io.bfq.weight` during `dnf reinstall
+    chrony` (B03) refused, signed High — the false refusal #687 fixed in
+    `main`.
+    Each guest ended with the agent uninstalled under a tty, no unit, pin
+    root or `.local` left, the guest powered off.
+  - **Its re-check (#688).** The fix round's inventory judged only what
+    shells, Perl and Python read, so configuration that an ELF program a
+    member runs applies as instructions was neither frozen nor declared.
+    Newly frozen (links judged, except `/etc/profile.d`'s: Lmod and
+    environment-modules link their shell code there):
+    - systemd-tmpfiles' `/etc/tmpfiles.d` and `/run/tmpfiles.d`;
+    - the PAM stacks `su` and `runuser` (and `-l`) load, with what they
+      include on each distribution, and `pam_env`'s files;
+    - `login.defs` and `/etc/default/su`, `runuser`, `login`;
+    - a login shell's system start-up;
+    - `/etc/sudo.conf`.
+
+    The rest of that class is declared in KNOWN_LIMITATIONS. The pinned
+    maps of frozen objects and names hold 256 each, with a quarter left
+    over at the worst case (118 names). `look_host` and `generation_of`
+    are unit-tested. The lab's inventory now lists every file under `/etc`
+    an ELF member reads (not judged), and runs `su`, `runuser` and
+    `systemd-tmpfiles` as maintainer scripts do.
+    Mutants: 49, each caught by a named test.
+    Lab, as measured (2026-12-04, our own guests, heads a473bf76 and,
+    on Debian 13, ebede2ff, whose only change is to a test):
+    - **Ubuntu 24.04, from `main`'s build.** A forced failed upgrade after
+      the predecessor's release rolled back: `main`'s agent ran again on
+      its own set, signed. The upgrade with a handover completed: the new
+      agent released the old set. After each, a package operation and
+      `ldconfig` ran in windows, all granted, nothing refused; the records
+      are of the same kinds and counts as the fix round's upgrade.
+    - **The cases, on Ubuntu 24.04, AlmaLinux 9 and Debian 13.**
+      C129v/w (a file made in `/etc/tmpfiles.d` or `/run/tmpfiles.d`) and
+      C133a–f (a comment appended to `/etc/pam.d/su`, to the stack it
+      includes, to `/etc/environment`, `/etc/login.defs`, `/etc/profile`
+      and `/etc/sudo.conf`) were refused and signed in a window. Every
+      earlier case behaved as before.
+    - **C131, every step's return code 0, no deviation.** The selinux-policy
+      reinstall on AlmaLinux 9 ran in a window.
+
+      | guest | files judged | ELF reads under `/etc` (frozen, declared, neither) |
+      |---|---|---|
+      | Ubuntu 24.04 | 161 | 114 (55, 25, 34) |
+      | AlmaLinux 9 | 162 | 68 (19, 21, 28) |
+      | Debian 13 | 85 | 80 (46, 11, 23) |
+
+      The "neither" files are configuration that tools copy into the
+      initramfs or read as data: LVM's, `mdadm.conf`, console-setup's,
+      `limits.conf`, dracut-install's `protocols`, `services` and `rpc`.
+      Files a member made and removed in the window are counted as
+      neither too.
+    - **The benign harness, B01–B27, on a fresh agent, every case passed:**
+      no finding, no COMBAT. This includes the new B24–B27: a package
+      whose maintainer script runs `runuser`, `su` and `systemd-tmpfiles`
+      in windows; `systemd-tmpfiles --create` in a window and outside one;
+      `pam-auth-update` and the operator's edits of the newly frozen files
+      outside a window; a service writing `/run/tmpfiles.d` outside a
+      window. On AlmaLinux 9, authselect manages no stack on the guest,
+      so `authselect apply-changes` did not run.
+    - **Every signed refusal and COMBAT in the records is a case's own or
+      a known kind.**
+      - The cases' refusals: 28 per guest, 26 on AlmaLinux 9.
+      - C130a/b/c/e's refused windows.
+      - The COMBAT that C129a's refusal starts (INVESTIGATE, then
+        NEUTRALIZE of the suite's helper, already gone).
+      - needrestart's reads of the agent's process (Low).
+      - `R011` of the kernel's module tooling.
+      - `CHAIN-008` of the fetches.
+      - On AlmaLinux 9, `R018` and `FIM-005` as the agent starts, and the
+        file-capability rule on `dracut-install`.
+      - On AlmaLinux 9, after that COMBAT had raised the posture,
+        two `R003` kill responses to dracut's loader run from `/var/tmp`:
+        not run, since each target had already exited. Also seen in the
+        fix round; below COMBAT R003 is only logged. Read since as a false
+        kill in waiting (below).
+
+    Each guest ended with the agent uninstalled under a tty, nothing left,
+    the guest powered off.
+  - **The re-check's fix: the verifier's cost on 5.15 (#688's CI).** The
+    privileged suite on Ubuntu 22.04 failed the watchdog's restart-ceiling
+    test (`watchdog_holds_after_the_restart_ceiling`: "the restart ceiling
+    never tripped") from the fix round on. The fix round's rename rule
+    asked a name's code class a third time in `nn_tree_frozen`, inlined:
+    its byte loop was walked again for every state of the caller's, about
+    241,000 more instructions in each of the 17 hooks that ask the freeze
+    on 5.15, and the agent's start in the CI's guest went from about 4 s
+    to about 13 s; a kill loop then respawned it every 14.5 s and never
+    reached the ceiling's 5 restarts in 60 s. The code class is now one
+    global function, `nn_tree_name_is_code`, verified once per program and
+    asked at every call site (the object's own name read once for both the
+    rename rule and the class; a ratchet finds it inlined nowhere). The
+    same predicate on the same name: the same decisions and records. The
+    ceiling and the test's bound are unchanged.
+    Lab, as measured (2026-12-05, our own guests, head 8d8c68df; every
+    program's processed instructions summed, `nn-lab.sh verifier-check`;
+    `main` as lot 2.8h's round measured it):
+
+    | kernel | `main` | before (d60e7d79) | after |
+    |---|---:|---:|---:|
+    | Ubuntu 22.04 (5.15) | 6,850,325 | 10,969,483 | 5,144,865 |
+    | AlmaLinux 9 (5.14) | 5,024,289 | 9,660,234 | 3,518,720 |
+    | Ubuntu 24.04 (6.8) | 4,605,933 | 7,853,266 | 3,218,940 |
+    | Debian 13 (6.12) | not measured | 9,653,054 | 3,511,540 |
+    | Ubuntu 26.04 (7.0) | 4,918,368 | 9,569,061 | 3,402,460 |
+
+    The same programs loaded on every guest as before (22.04 149, 24.04
+    153, 26.04 152, AlmaLinux 9 154, Debian 13 152 of 157; refused only the
+    variants built for another arity and `nn_calib_override`), every stack
+    chain within 448 bytes. On Ubuntu 22.04 the restart-ceiling test
+    passed twice (the agent ready 4.8 to 5.8 s after each respawn, in our
+    nested guest). C129a–w and C133a–f on Ubuntu 22.04 and AlmaLinux 9:
+    as before (refused, signed; N/A where the distribution lacks the
+    place; C129n/o allowed); in the records, only the cases' own refusals
+    (26 on 22.04, 24 on AlmaLinux 9), the COMBAT C129a's refusal starts,
+    and the known kinds above.
+    The `R003` kills of the re-check's AlmaLinux 9 round, read again: the
+    loader's trace run (`LD_TRACE_LOADED_OBJECTS=1`) that glibc's `ldd`
+    makes for each executable `dracut-install -R` resolves in dracut's
+    staging tree (`/var/tmp/dracut.*`), during C131's kernel and initramfs
+    steps in a window. Of 65 such runs, 63 were judged "may run" and only
+    recorded; for 2 the exec pump read no environment (the loader had
+    exited) and the lineage did not name `ldd` as the parent, so R003
+    judged a program run from `/var/tmp` and, in COMBAT, asked for the
+    kill of its tree. The executor found it gone and sent nothing; a
+    loader still running would have been killed and dracut's dependency
+    resolution would have failed. A false kill of benign work, open for
+    lot 2.8j.
+  - **Its second re-check (#688).** Two P1s. The name service's
+    configuration (`/etc/nsswitch.conf`, EL's `/etc/authselect/nsswitch.conf`
+    and `user-nsswitch.conf`) names the `libnss_*` modules every member that
+    resolves an account loads, and was declared as data: it is now frozen
+    and judged as a link at the grant. A temporary a member renames into
+    the frozen code (ldconfig's `/etc/ld.so.cache~`, dpkg's `.dpkg-new`, a
+    `sed -i` temporary) stayed writable through a second name, a
+    descriptor or a shared writable mapping an outsider took of it before:
+    `ld.so.cache~` is frozen by name, and a lifted member's rename or link
+    of a regular file into the frozen code from a place not frozen whole,
+    or a mode that makes one code where it is, marks the file frozen by its
+    inode for the window; while the file is mapped shared and writable, or
+    when the mark finds no room, the member's change is refused, signed
+    `freeze_move` (an impairment). NN-L-AT-002 now names an outsider's
+    refused file (its frozen place) and the window (generation, root).
+    EL 9's `/etc/pki/tls/openssl.d` and `pam_env.conf.d` are frozen; the
+    rest of the class (Lmod's and environment-modules' shell code below
+    `/usr/share`, `sysctl.d`, maintainer-script shell libraries,
+    `/run/modprobe.d`, a directory a member renames into the code) is
+    declared in KNOWN_LIMITATIONS. Mutants: 33, each caught by a named
+    test (one after its ratchet was tightened: a mutant that kept the link
+    rule's call but never took its answer).
+    Lab, as measured (2026-12-05, our own guests; Ubuntu 24.04, Debian 13,
+    22.04 and 26.04 on head 410da1c5, AlmaLinux 9 on ff81e6df — the same
+    eBPF object, the same code but the two P3 entries — and again on the
+    final code, c0d3ca1d; the whole signed record of each round read):
+
+    | case (outsider, window open unless said) | Ubuntu 24.04 (6.8) | AlmaLinux 9 (5.14) | Debian 13 (6.12) |
+    |---|---|---|---|
+    | C129a–w, C130a–i, C132a–b, C133a–f | as before | as before | not run |
+    | C133g a comment appended to `nsswitch.conf` | refused, signed | refused, signed | not run |
+    | C133h a file made in EL 9's `openssl.d`; C133i `pam_env.conf.d` made where absent (its name frozen) | not run | refused, signed | not run |
+    | C134a, b a file the member renamed into `/etc/ld.so.conf.d`, written through the outsider's second name made before, and through a descriptor opened before | refused, signed | refused, signed | refused, signed |
+    | C134c the member's rename of a file the outsider maps shared and writable | the rename refused, signed `freeze_move` | the same | the same |
+    | C134d ldconfig renamed the outsider's `ld.so.cache~` over the cache; a write through the outsider's second name | refused, signed | refused, signed | refused, signed |
+    | C134e, f a file the member linked into the code, or made 0755 in `/usr/local/bin`; a write through the outsider's name | refused, signed | refused, signed | refused, signed |
+    | C134g the member's renames, link, mode and ldconfig (control) | granted | granted | granted |
+    | C131, every step's return code 0, no deviation: files judged (frozen, declared) | 161 (151, 10) | 162 (94, 68) | 85 (81, 4) |
+    | C131 ELF reads under `/etc` (frozen, declared, neither) | 114 (56, 24, 34) | 68 (20, 20, 28) | 80 (47, 10, 23) |
+    | the benign harness on a fresh agent, B01–B30 | every case passed | every case passed (B15, B30 N/A) | every case passed |
+
+    `nsswitch.conf` moved from declared to frozen in every inventory; the
+    "neither" reads are the data and the copies of the round before, and
+    files members made and removed in the window (dpkg's `.dpkg-new`
+    temporaries inside frozen directories; AlmaLinux 9's SELinux policy
+    store, `ld.so.cache~` and a `sed -i` temporary of `/etc/sysconfig`).
+    The new benign cases: B28 an operator's edit of `nsswitch.conf` outside
+    a window (and, on EL, `authselect`), B29 the same by a window's tree,
+    B30 a package's conffile in `/etc/profile.d` upgraded by dpkg (its
+    `.dpkg-new` renamed into place) in a window. On AlmaLinux 9 the first run's B28 and B29
+    failed in the harness, not the agent (nothing refused or signed):
+    authselect 1.2 has no `opt-out`, so the select's files stayed on the
+    guest (put back by hand); the harness now puts the host's files back
+    from a listing taken before, and both passed on the final code.
+    Every program through each guest's verifier (Ubuntu 22.04 149, 24.04
+    153, 26.04 152, AlmaLinux 9 154, Debian 13 152 of 157; refused only the
+    variants built for another arity and `nn_calib_override`), every stack
+    chain within 448 bytes; the processed instructions, summed, against the
+    re-check fix's head:
+
+    | kernel | 8d8c68df | 410da1c5 |
+    |---|---:|---:|
+    | Ubuntu 22.04 (5.15) | 5,144,865 | 5,165,690 (+0.4%) |
+    | AlmaLinux 9 (5.14) | 3,518,720 | 3,548,444 (+0.8%) |
+    | Ubuntu 24.04 (6.8) | 3,218,940 | 3,239,964 (+0.7%) |
+    | Debian 13 (6.12) | 3,511,540 | 3,541,262 (+0.8%) |
+    | Ubuntu 26.04 (7.0) | 3,402,460 | 3,432,312 (+0.9%) |
+
+    On Ubuntu 22.04 the restart-ceiling test passed twice (the agent ready
+    4.6 to 5.5 s after each respawn). Every signed refusal or COMBAT in the
+    records is a case's own or a known kind: the cases' refusals (35 on
+    24.04, 33 on AlmaLinux 9, 6 on Debian 13, C134c's `freeze_move` among
+    them); the COMBAT C129a's refusal starts (on Debian 13, C134a's);
+    `fatal_signal` records (Low, let through, recorded so every end of a
+    protected process has one): the agent's deny self-test ending the
+    helper it registered as protected, as the agent starts and then about
+    every minute (the ones inside C129e's, C129r's and C134f's windows
+    among them), and PID 1 stopping the watchdog for the install's
+    restart; needrestart's reads of the agent's process; the BPF
+    inventory and systemd-networkd's sysctl monitor; `R011`/`R018` of the
+    kernel's module tooling (on AlmaLinux 9 `os-prober`'s `modprobe` in
+    C131's `grub2-mkconfig`) and of COMBAT's own `nft` load; `CHAIN-008`
+    of the fetches; on AlmaLinux 9 `FIM-005` as the agent starts and the
+    file-capability rule on `dracut-install`, and `R003` on dracut's
+    `ldd` trace runs, recorded only this time (lot 2.8j). Each guest ended
+    with the agent uninstalled under a tty, nothing left, the guest
+    powered off.
+  - **Its third re-check (#688).** One P1: a package manager's
+    temporary of a frozen name — dpkg's `<name>.dpkg-new` (a
+    configuration file between its package's unpack and its configure)
+    and `.dpkg-tmp`, rpm's `<name>;<transaction id>` (`;%08x`, read on
+    AlmaLinux 9's librpm) — was judged by its own name, so what a process
+    outside the tree wrote to it before a member renamed it into place
+    became the frozen file's content. While a window is open it is now
+    judged as the frozen name itself for processes outside the tree
+    (refused, signed; NN-L-AT-002 names the frozen name through the
+    temporary), and one of a name of code below a prefix of code as code;
+    the tree's own work is let through. In the eBPF the check is an
+    unsigned global asked once at the walk's start (`nn_tree_temp_frozen`)
+    and a flag that makes the walk refuse the object at its first level,
+    signed by its one signing site. A temporary with any other name
+    (`sed -i`'s, an editor's), a name over 40 bytes, and an executable's
+    temporary before its mode is set are declared (KNOWN_LIMITATIONS,
+    THREAT_MODEL I13); the second re-check's text no longer reads as if
+    the class were closed. P3s: `freeze_move` names the operation refused
+    and the file, a new window record (`member_refused`, wire 10, High,
+    never softened) names the place; a moved file whose inode cannot be
+    read is refused (the hooks are asked of positive dentries only: no
+    benign work refused); the release workflow's apt retries a transient
+    mirror error. Found on the way: a first shape let LLVM fold the
+    hooks' `-EPERM` into a negation, which 6.12's and 5.14's verifiers
+    refuse (10 LSM programs, the agent not started); fixed, and held by
+    `no_lsm_program_s_own_code_negates` (the built object's LSM programs'
+    own code has no negation; it fails on that shape with the same 10).
+    Mutants: 31, each caught by a named test (two after a new test).
+    Lab, as measured (2026-12-05, our own guests, head 23160bc9 — this
+    push's code but the docs and the lab's C134d precondition, which
+    26.04's second C134 run had; the whole signed record of each round
+    read):
+
+    | case (outsider, window open) | Ubuntu 24.04 (6.8) | AlmaLinux 9 (5.14) | Debian 13 (6.12) | Ubuntu 22.04 (5.15) | Ubuntu 26.04 (7.0) |
+    |---|---|---|---|---|---|
+    | C129a–w, C133a–i | each as expected, 30 (C129e, C133h N/A) | 28 (C129c, d, o, u N/A) | 30 (C129e, C133h N/A) | not run | not run |
+    | C134a–f (C134f outside a subtree now) | refused, signed (C134c: the member's rename refused, `freeze_move` naming the rename) | the same | the same | the same | the same |
+    | C134h a comment appended to dpkg's `/etc/default/runuser.dpkg-new` between the member's unpack and configure; C134j the same package's `hook.py.dpkg-new` (code by its stem) | refused, signed (NN-L-AT-002 names the frozen name through the temporary); the upgrade completed with the package's content | N/A (rpm) | the same | the same | the same |
+    | C134i a comment appended to `/etc/default/runuser;<tid>` the moment `rpm -U` writes it | N/A (dpkg) | refused (`runuser;6b142129`), signed; `rpm -U` completed | N/A | N/A | N/A |
+    | C134g the members' renames, link, mode, ldconfig and package operations (control) | granted | granted | granted | granted | granted |
+    | the benign harness on a fresh agent, B01–B31 | not run | every case passed (B15, B30 N/A) | every case passed | not run | not run |
+
+    B31 (new) installs, upgrades with both configuration files changed
+    (the frozen name and a code-class file: dpkg's `.dpkg-new`, rpm's
+    temporaries renamed into place) and removes a package of our own with
+    `apt-get` or `dnf`, each in a window: nothing refused. Every program
+    through each guest's verifier (Ubuntu 22.04 149, 24.04 153, 26.04
+    152, AlmaLinux 9 154, Debian 13 152 of 157; none refused), every
+    stack chain within 448 bytes; the processed instructions, summed:
+
+    | kernel | 4d06a306 | 23160bc9 |
+    |---|---:|---:|
+    | Ubuntu 22.04 (5.15) | 5,165,693 | 4,982,076 (−3.6%) |
+    | AlmaLinux 9 (5.14) | 3,548,447 | 3,484,226 (−1.8%) |
+    | Ubuntu 24.04 (6.8) | 3,239,966 | 3,195,618 (−1.4%) |
+    | Debian 13 (6.12) | 3,541,267 | 3,477,046 (−1.8%) |
+    | Ubuntu 26.04 (7.0) | 3,432,317 | 3,364,864 (−2.0%) |
+
+    (lower: `name_is_code`'s tail, a global function now, is verified
+    once per program instead of in every freeze hook's walk.)
+    On 26.04 C134d's first run let the outsider's write through, to a
+    file that was no longer the cache: unattended-upgrades' `libc-bin`
+    trigger ran `ldconfig` after the case made the outsider's
+    `ld.so.cache~` and before the window opened, so the member's
+    `ldconfig` wrote a new temporary (glibc 2.43 reuses an existing one,
+    probed), and the cache was unchanged (the postcondition held). The
+    case now runs only when the outsider's second name is the cache after
+    the member's `ldconfig`; run again with the apt timers idle: refused,
+    signed.
+    Every signed refusal or COMBAT in the records is a case's own or a
+    known kind: the cases' refusals (36 on 24.04 and Debian 13, 34 on
+    AlmaLinux 9, 8 on 22.04 and 26.04, C134c's `freeze_move` and its
+    `member_refused` among them); the COMBAT the first refusal starts;
+    `fatal_signal` records (Low, let through); the BPF inventory and
+    networkd's sysctl monitor (on 26.04 refused once by the coexistence
+    policy, Low, as designed, when unattended-upgrades restarted networkd
+    during the round); NN-L-EVA-001 (the lab's own stop of the agent);
+    the watchdog's NN-L-BPF-002; needrestart's reads; `R011`/`R018` (on
+    AlmaLinux 9, High, COMBAT's own `nft` modules, as before);
+    `CHAIN-008` (`dnf`; `podman` in B15 on Debian 13, as before); the
+    window's lift-taken records; FIM Low of the package tools; on
+    AlmaLinux 9 `FIM-005` at start, `FIM-025` on `dracut-install` and
+    `R003` on dracut's `ldd` trace runs (recorded only; lot 2.8j). Each
+    guest ended with the agent uninstalled under a tty, nothing left, the
+    guest powered off.

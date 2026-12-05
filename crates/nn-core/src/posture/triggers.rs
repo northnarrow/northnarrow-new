@@ -943,6 +943,7 @@ impl<H: DecisionHost> TriggerDetector<H> {
                     *operation,
                     nn_model::FsProtectOperation::FreezeHold
                         | nn_model::FsProtectOperation::SharedMapUnfollowed
+                        | nn_model::FsProtectOperation::FreezeMove
                 ) {
                     // Its re-check (N5, N2): a second view of `/` unmounted
                     // lazily or moved in a window (a backup's, a chroot
@@ -950,7 +951,11 @@ impl<H: DecisionHost> TriggerDetector<H> {
                     // whole, a shared mapping the freeze could not follow —
                     // refused and signed, ENGAGED, never a COMBAT lock on its
                     // own: benign work meets them; what would take a mount
-                    // that holds the frozen code is `FreezeMount`.
+                    // that holds the frozen code is `FreezeMount`. Lot 2.8g's
+                    // second re-check (P1-B): a member's move of a file into
+                    // the frozen code refused (the file mapped shared and
+                    // writable by someone, or no room for its mark) — the
+                    // member is signed, never the mapping's holder.
                     TriggerType::DefenseImpairment
                 } else if *pid == 1 {
                     TriggerType::RelayedTamperAttempt
@@ -5312,8 +5317,9 @@ mod tests {
         // option is decisive); the review of #685: the freeze's refusal of a
         // change through a handle, one more (its mount refusal is decisive);
         // its re-check: a second view of `/` and a mapping the freeze could
-        // not follow, two more
-        assert_eq!((minor, sole), (32, 7));
+        // not follow, two more; lot 2.8g's second re-check of #688 (P1-B): a
+        // member's move into the frozen code refused, one more
+        assert_eq!((minor, sole), (33, 7));
         use common::wire as w;
         for decisive in [
             w::FS_OP_UNLINK,
@@ -5363,6 +5369,8 @@ mod tests {
             // followed
             w::FS_OP_FREEZE_HOLD,
             w::FS_OP_SHARED_MAP_UNFOLLOWED,
+            // lot 2.8g's second re-check (P1-B): a member's move refused
+            w::FS_OP_FREEZE_MOVE,
             w::FS_OP_KPROBES,
             w::FS_OP_LOCKDOWN,
             w::FS_OP_NICE,
@@ -5648,7 +5656,7 @@ mod tests {
             );
             // its re-check (N5, N2): a second view of `/`, a mapping the
             // freeze could not follow — never COMBAT on their own
-            for op in [Op::FreezeHold, Op::SharedMapUnfollowed] {
+            for op in [Op::FreezeHold, Op::SharedMapUnfollowed, Op::FreezeMove] {
                 assert_eq!(
                     det.detect(&ev(pid, op), &[]),
                     vec![TriggerType::DefenseImpairment],
@@ -5679,6 +5687,8 @@ mod tests {
             seq: 1,
             cpu: 0,
             boot_ns: 1,
+            frozen_place: None,
+            window_root: None,
         };
         assert!(det.detect(&record, &[]).is_empty());
     }

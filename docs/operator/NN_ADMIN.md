@@ -212,6 +212,62 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
     judged), signed as an impairment since the re-check of lot 2.8e (a
     backup's or a chroot helper's copy meets it; never COMBAT on its
     own);
+  - since lot 2.8g: what the tools that rebuild the initramfs and the boot
+    menu read when a package operation runs them inside the window —
+    sourced as shell code or run as hooks, with the window's lifts:
+    `/etc/initramfs-tools` (its configuration, `conf.d`, hooks and
+    scripts), `/etc/dracut.conf` and `/etc/dracut.conf.d`,
+    `/etc/default/grub` and `/etc/default/grub.d`, `/etc/grub.d`, the
+    kernel's hook and install directories (`/etc/kernel`, Debian 13's
+    `/usr/share/kernel`, kernel-install's `/run/kernel`), update-initramfs'
+    `/etc/initramfs` (`post-update.d`), cryptsetup-initramfs' `conf-hook`
+    (`/etc/cryptsetup-initramfs`), grub's shell library
+    (`/usr/share/grub`) and `/etc/os-release` (which Debian's and Ubuntu's
+    `/etc/default/grub` sources); since its fix round also what other
+    members source or evaluate in every window: `/etc/ucf.conf`,
+    needrestart's configuration (`/etc/needrestart`, Perl, evaluated after
+    every apt operation), debconf's `/etc/debconf.conf`, the kernel's
+    `/etc/kernel-img.conf`, OpenSSL's configuration (`/etc/ssl/openssl.cnf`,
+    EL's `/etc/pki/tls/openssl.cnf` and its `openssl.d` and the crypto policies it includes,
+    `/etc/crypto-policies`, `/usr/share/crypto-policies`: it can name a
+    module the library loads into a Python member), the files of
+    `/etc/default` an initramfs hook sources that only their package writes
+    (`mdadm`, `intel-microcode`, `amd64-microcode`), the directory dpkg
+    extracts a package's maintainer scripts to (`/var/lib/dpkg/tmp.ci`),
+    and on EL
+    `/etc/sysconfig/kernel` and `kdump` (sourced by kernel-install's
+    plugins), `/etc/selinux/config`, its scriptlets' copy
+    `/etc/selinux/.config_backup` and `/etc/selinux/semanage.conf` (the
+    selinux-policy scriptlets); since its re-check, what the programs
+    members run apply as instructions: systemd-tmpfiles' `/etc/tmpfiles.d`
+    and `/run/tmpfiles.d`, the PAM stacks `su` and `runuser` load
+    (`/etc/pam.d/su`, `su-l`, `runuser`, `runuser-l`, `other`) with what
+    they include (Debian's and Ubuntu's `common-auth`, `-account`,
+    `-password`, `-session`; EL's `system-auth`, `postlogin` and
+    authselect's own), `pam_env`'s `/etc/security/pam_env.conf` (and EL 9's `pam_env.conf.d`) and
+    `/etc/environment`, `/etc/login.defs` and `login.defs.d`,
+    `/etc/default/su`, `runuser` and `login`, what a login shell sources
+    (`/etc/profile`, `/etc/profile.d`, EL's `/etc/bashrc`) and sudo's
+    `/etc/sudo.conf`; since its second re-check the name service's
+    `/etc/nsswitch.conf` (the `libnss_*` modules every program that
+    resolves an account loads), on EL with `/etc/authselect/nsswitch.conf`
+    and `user-nsswitch.conf`, and ldconfig's `/etc/ld.so.cache~` — run
+    `authselect` and `pam-auth-update` outside
+    windows (`/etc/pam.d`, `/etc/authselect` and `/etc/security`
+    themselves only against a rename). Running `update-crypto-policies` while
+    someone's window is open is refused: run it outside windows. The
+    window's own tree rebuilds and edits them freely, and outside a window
+    you edit them as before; while a window is open, edit them inside it
+    (`nn-admin window-run`) or after it — and run or pause configuration
+    management (Ansible, Puppet, Salt, cloud-init modules) around windows:
+    its edit of `/etc/default/grub`, `/etc/kernel/cmdline` or a
+    `dracut.conf.d` file during someone's window is refused, signed, and
+    under the alpha profile locks COMBAT. `/etc/default` and `/etc/selinux`
+    themselves only against a rename (other files there, `keyboard` or
+    `locale`, are written by system daemons; the SELinux policy store by
+    `semanage` and `setsebool -P`). The boot image and menu the window's
+    tree builds in `/boot` are not frozen: the freeze protects what runs
+    with the window's lifts, not the next boot;
   - since the re-check of lot 2.8e: the mounts the frozen paths lie on in
     PID 1's namespace (a separate `/usr`, `/var` or `/run`, a cover laid
     before the window), held by their identity and by their place: an
@@ -229,7 +285,21 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
     group;
   - every `binfmt_misc` file system, wherever it is mounted.
 
-  Each attempt is refused and signed High. Two more are refused to an
+  Each attempt is refused and signed High; NN-L-AT-002's record names
+  the frozen place the change met (the file, the frozen directory above
+  it, or the directory that holds a frozen name — else its device and
+  inode) and the window (its generation, its root's tgid, name and
+  start), so the owner of a refused edit knows whose window it met. A
+  file a member renames or links into the frozen code from a place not
+  frozen whole (a temporary renamed into place), or makes code where it
+  is, is frozen by its inode for the rest of the window, every other name
+  of it with it; while any process maps it shared and writable, the
+  member's change is refused, signed as an impairment (`freeze_move`, the
+  operation and the file named; NN-L-AT-002 `member_refused` names the
+  place): end the mapping's holder and run the operation again. A package
+  manager's temporary of a frozen name (dpkg's `.dpkg-new` and
+  `.dpkg-tmp`, rpm's `;<transaction id>`) is judged as the frozen name, the
+  record naming both. Two more are refused to an
   outsider while a window is open: `open_by_handle_at` (x86_64), and a
   write to a file whose place the kernel cannot read (a handle's
   disconnected entry) when it is code. Since lot 2.8e the freeze also
@@ -371,6 +441,27 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
     an rpm file trigger, a non-empty `/etc/ld.so.preload` — refuses the
     window. The refusal names each with its SHA-256; once you have checked
     such a file, accept it with `--accept-foreign <sha256>` (repeatable);
+  - since lot 2.8g, a symbolic link there, one in the boot chain's
+    frozen directories above (whose files are your configuration and are
+    not compared), and a frozen path that is itself a link (merged
+    `/usr`'s `/bin`, `/etc/os-release`), is judged as the link: every place its target passes
+    through must be frozen for the window (each directory, each further
+    link, a relative target from the link's own directory), or be code
+    the freeze holds file by file (a root-owned executable below `/usr`,
+    as Ubuntu's `update-notifier` kernel hook); a link to `/dev/null` (a
+    mask) passes. A link that leads elsewhere — to a file outside the
+    frozen code, even one a package owns, to a name that does not exist,
+    through a link that leaves it — refuses the window, named with where
+    its resolution leaves the frozen code. No digest accepts it (what it
+    names could change while the window is open): replace the link with
+    the file it names, or remove it. Since the fix round of lot 2.8g the
+    directories a link that holds passes through without the freeze naming
+    them (`/usr/share/update-notifier`) are held against a rename for the
+    window (at most 16, else the window is refused, named), and a frozen
+    path that is itself a link to a place of your own (`/usr/local` →
+    `/opt/local` or `/srv/local`) is accepted: the places on its way are
+    held for the window and what it names is frozen as the code below
+    `/usr` would be;
   - a configuration file that differs from the package's (a modified
     `50unattended-upgrades`, cloud-init's `20auto-upgrades`, a custom
     `dnf.conf`, a vendor's `ld.so.conf.d` entry, a `.pth` file) is only

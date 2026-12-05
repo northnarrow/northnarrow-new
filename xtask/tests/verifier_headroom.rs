@@ -323,6 +323,21 @@ fn stack_gate() -> (u32, Vec<(String, u32)>) {
 /// `r10`; frames rounded up to 32 bytes (at least 32) and added along the
 /// calls. `None`: the object is not built.
 fn object_stack_chains() -> Option<Vec<(String, u32, String)>> {
+    let mut out = Vec::new();
+    for (name, _, insns, starts) in linked_programs()? {
+        let (chain, path) = chain_of(&insns, &starts);
+        out.push((name, chain, path));
+    }
+    out.sort();
+    Some(out)
+}
+
+/// The object's programs, linked: each its name, whether it is an LSM
+/// program, its instructions (its own function's first, its callees'
+/// after) and the BTF's function boundaries. `None`: the object is not
+/// built.
+#[allow(clippy::type_complexity)]
+fn linked_programs() -> Option<Vec<(String, bool, Vec<[u8; 8]>, Vec<usize>)>> {
     let path =
         repo_root().join("agent-ebpf/target/bpfel-unknown-none/release/northnarrow-agent-ebpf");
     let bytes = match fs::read(&path) {
@@ -355,18 +370,60 @@ fn object_stack_chains() -> Option<Vec<(String, u32, String)>> {
                 b
             })
             .collect();
-        let (chain, path) = chain_of(
-            &insns,
-            &f.func_info
-                .func_info
-                .iter()
-                .map(|fi| fi.insn_off as usize)
-                .collect::<Vec<_>>(),
-        );
-        out.push((name.clone(), chain, path));
+        let starts = f
+            .func_info
+            .func_info
+            .iter()
+            .map(|fi| fi.insn_off as usize)
+            .collect::<Vec<_>>();
+        let lsm = matches!(prog.section, aya_obj::ProgramSection::Lsm { .. });
+        out.push((name.clone(), lsm, insns, starts));
     }
-    out.sort();
     Some(out)
+}
+
+/// Lot 2.8g's third re-check: an LSM program's own code holds no negation
+/// (`BPF_NEG`). LLVM folds a hook's `if refused { return -EPERM } 0` into
+/// `-(refused & 1)` when the refusal reaches it as a 0/1 value, and the
+/// verifier (Debian 13's 6.12 in the lab: ten deny hooks refused at load)
+/// reads a negation's result as any value: "At program exit the register
+/// R0 has unknown scalar value should have been in [-4095, 0]". A global
+/// function's code (after the program's own) returns any value and is not
+/// judged; `exec_check_lsm` returns through `opaque::lsm_ret`, which bounds
+/// its value whatever it computed.
+#[test]
+fn no_lsm_program_s_own_code_negates() {
+    const BOUNDED_BY_LSM_RET: [&str; 1] = ["exec_check_lsm"];
+    let Some(progs) = linked_programs() else {
+        return;
+    };
+    let mut lsm = 0;
+    let mut bad = Vec::new();
+    for (name, is_lsm, insns, starts) in &progs {
+        if !is_lsm {
+            continue;
+        }
+        lsm += 1;
+        let own = starts
+            .iter()
+            .copied()
+            .filter(|s| *s > 0)
+            .min()
+            .unwrap_or(insns.len());
+        let negs = insns[..own.min(insns.len())]
+            .iter()
+            .filter(|i| i[0] == 0x87 || i[0] == 0x84)
+            .count();
+        if negs > 0 && !BOUNDED_BY_LSM_RET.contains(&name.as_str()) {
+            bad.push(format!("{name}: {negs}"));
+        }
+    }
+    assert!(lsm > 30, "{lsm} LSM programs: the scan reads nothing");
+    assert!(
+        bad.is_empty(),
+        "LSM programs whose own code negates (6.12 refuses an unbounded return):\n{}",
+        bad.join("\n")
+    );
 }
 
 /// The deepest chain of the linked program `insns` and its frames

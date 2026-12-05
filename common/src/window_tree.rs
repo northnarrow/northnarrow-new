@@ -810,6 +810,75 @@ pub fn code_name_tail(last: u64, prev: u64, n: usize) -> bool {
         && byte_from_end(last, prev, j + 2) == b'.'
 }
 
+/// Lot 2.8g's third re-check (N1): how long a package manager's temporary
+/// suffix is — dpkg's `.dpkg-new` (a file of a package unpacked and not yet
+/// renamed into place: a configuration file kept so until the package is
+/// configured) and `.dpkg-tmp` (its backup of the file it replaces), rpm's
+/// `;` and the transaction's id in 8 lowercase hexadecimal digits (rpm's
+/// `";%08x"`: each file written so, then renamed into place).
+pub const TEMP_SUFFIX: usize = 9;
+
+/// dpkg's two temporary suffixes after their dot, each as a little-endian
+/// word ([`le`]): the last 8 bytes of a name, as the kernel reads them.
+const DPKG_NEW: u64 = le(b"dpkg-new");
+const DPKG_TMP: u64 = le(b"dpkg-tmp");
+
+/// Lot 2.8g's third re-check (N1): the length of the package manager's
+/// temporary suffix ([`TEMP_SUFFIX`]) a name of `n` bytes whose end is
+/// `last` and `prev` ([`byte_from_end`]) ends with — `.dpkg-new`,
+/// `.dpkg-tmp`, or `;` and 8 lowercase hexadecimal digits — after a stem of
+/// one byte at least; 0 for any other name. The freeze judges such a
+/// temporary of a frozen name as the name itself (the kernel's
+/// `name_frozen_at`), and its stem's class as the code's
+/// ([`code_name_tail`]): a package manager writes the new content there
+/// before it renames it into place, and what another process wrote into it
+/// would be installed as it is.
+#[inline(always)]
+pub fn temp_suffix_len(last: u64, prev: u64, n: usize) -> usize {
+    if n <= TEMP_SUFFIX {
+        return 0;
+    }
+    let mark = byte_from_end(last, prev, 8);
+    if mark == b'.' && (last == DPKG_NEW || last == DPKG_TMP) {
+        return TEMP_SUFFIX;
+    }
+    if mark != b';' {
+        return 0;
+    }
+    let mut j = 0;
+    while j < 8 {
+        let b = byte_from_end(last, prev, j);
+        if !(b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return 0;
+        }
+        j += 1;
+    }
+    TEMP_SUFFIX
+}
+
+/// [`temp_suffix_len`] of `name` as the host reads it: its stem (the name
+/// without the package manager's temporary suffix), `None` for any other
+/// name (the window ring's namer: a refused change of a frozen name's
+/// temporary named with the frozen name).
+pub fn temp_stem(name: &[u8]) -> Option<&[u8]> {
+    let (last, prev, n) = name_words_from_end(name);
+    match temp_suffix_len(last, prev, n) {
+        0 => None,
+        cut => Some(&name[..n - cut]),
+    }
+}
+
+/// Whether the freeze judges `name` as code's (the kernel's
+/// `name_is_code`, the host's tests): [`code_name_tail`] of the name, or of
+/// its stem when it is a package manager's temporary ([`temp_stem`]: dpkg's
+/// `x.py.dpkg-new`, rpm's `x.py;6578abcd`, code below a system prefix
+/// before it is renamed into place).
+pub fn freeze_name_is_code(name: &[u8]) -> bool {
+    let named = temp_stem(name).unwrap_or(name);
+    let (last, prev, n) = name_words_from_end(named);
+    code_name_tail(last, prev, n)
+}
+
 /// [`code_name_tail`]'s two words of `name` (the host's tests, and what
 /// the kernel reads).
 pub const fn name_words_from_end(name: &[u8]) -> (u64, u64, usize) {
@@ -980,6 +1049,65 @@ pub const fn frozen_verdict(
             || (code && v[1] & crate::wire::FROZEN_CODE != 0))
 }
 
+/// Lot 2.8g's fix round (a mark dies with its inode): a mark's value word —
+/// its reach bits (`FROZEN_*`) and, when the file system gives one
+/// (`igen`, `FS_IOC_GETVERSION`), the inode's `i_generation` above
+/// [`crate::wire::FROZEN_IGEN`]. `None`: the mark is by number.
+#[inline(always)]
+pub const fn mark_word(reach: u64, igen: Option<u32>) -> u64 {
+    let reach = reach & 0xffff_ffff & !crate::wire::FROZEN_IGEN;
+    match igen {
+        Some(g) => reach | crate::wire::FROZEN_IGEN | ((g as u64) << 32),
+        None => reach,
+    }
+}
+
+/// Lot 2.8g's fix round: whether a mark whose value word is `word` was
+/// written for the inode the kernel holds, whose `i_generation` reads
+/// `igen` — a number the file system freed (a frozen file a member
+/// replaced in the window) and handed to a new object is another object,
+/// which the mark never freezes. A mark by number (no
+/// [`crate::wire::FROZEN_IGEN`]) applies to the number; a generation the
+/// kernel cannot read applies the mark (fails closed).
+#[inline(always)]
+pub const fn mark_is_this_inode(word: u64, igen: Option<u32>) -> bool {
+    if word & crate::wire::FROZEN_IGEN == 0 {
+        return true;
+    }
+    match igen {
+        Some(g) => (word >> 32) as u32 == g,
+        None => true,
+    }
+}
+
+/// Lot 2.8g's fix round: [`frozen_verdict`] for the inode the kernel holds
+/// (`igen`, its `i_generation`; [`mark_is_this_inode`]).
+#[inline(always)]
+pub const fn frozen_verdict_of(
+    value: Option<&[u64; 2]>,
+    generation: u64,
+    level: u32,
+    code: bool,
+    igen: Option<u32>,
+) -> bool {
+    match value {
+        Some(v) => frozen_verdict(value, generation, level, code) && mark_is_this_inode(v[1], igen),
+        None => false,
+    }
+}
+
+/// Lot 2.8g's fix round: an ioctl that gives a file a new `i_generation`
+/// (`FS_IOC_SETVERSION` `'v'` 2, ext4's own `SETVERSION` `'f'` 4 and
+/// `SWAP_BOOT` `'f'` 17; by type and number: their 32-bit layouts too) —
+/// which would void a mark written for the inode's generation: refused to
+/// a process outside the tree while a window is open, on any file.
+#[inline(always)]
+pub const fn generation_ioctl(cmd: u32) -> bool {
+    let ty = ((cmd >> 8) & 0xff) as u8;
+    let nr = (cmd & 0xff) as u8;
+    matches!((ty, nr), (b'v', 2) | (b'f', 4) | (b'f', 17))
+}
+
 // ── lot 2.8e: the freeze by the inode (D5's alias model) ───────────────
 
 /// Whether `op` changes a file's content or attributes — a write, a
@@ -1055,13 +1183,99 @@ pub const fn inode_rule_signs(op: u8, alias: bool) -> u8 {
 }
 
 /// The review of #685 (F3): whether an alias mark (`FROZEN_ALIASES`'
-/// value: the generation that wrote it) is the window's.
+/// value: the generation that wrote it, and — lot 2.8g's fix round — the
+/// file's own `i_generation`, [`mark_word`]) is the window's, for the inode
+/// the kernel holds (`igen`: [`mark_is_this_inode`] — a hard-linked frozen
+/// file a package replaces in the window frees its number for a new file).
 #[inline(always)]
-pub const fn alias_frozen(value: Option<&u64>, generation: u64) -> bool {
+pub const fn alias_frozen(value: Option<&[u64; 2]>, generation: u64, igen: Option<u32>) -> bool {
     match value {
-        Some(g) => generation != 0 && *g == generation,
+        Some(v) => generation != 0 && v[0] == generation && mark_is_this_inode(v[1], igen),
         None => false,
     }
+}
+
+// ── lot 2.8g's second re-check (P1-B): a member's move into the code ──
+
+/// A freeze question's flag, above the `FS_OP_*` byte of its `operation`
+/// word: the question a lifted member of the open window asks — whether
+/// the change would be frozen for a process outside the tree — answered
+/// with nothing signed.
+pub const FREEZE_ASK: u64 = 1 << 8;
+/// With [`FREEZE_ASK`]: the place only — frozen for any object there (a
+/// subtree's mark met on the walk, a frozen name), whatever the object's
+/// class: no prefix's code mark counts.
+pub const FREEZE_PLACE: u64 = 1 << 9;
+/// Lot 2.8g's third re-check (N1): an outsider's change of an object that is
+/// a package manager's temporary of a frozen name ([`temp_suffix_len`]),
+/// judged so before the walk — refused at the walk's first level as the
+/// frozen name is, signed with the object's own key. Never with
+/// [`FREEZE_ASK`].
+pub const FREEZE_THROUGH: u64 = 1 << 10;
+
+/// [`moved_verdict`]'s answers: nothing to do; mark the moved file by its
+/// inode (`FROZEN_ALIASES`, the window's generation and the file's
+/// `i_generation`); refuse the rename, signed `FS_OP_FREEZE_MOVE`.
+pub const MOVED_LET: u8 = 0;
+pub const MOVED_MARK: u8 = 1;
+pub const MOVED_REFUSE: u8 = 2;
+
+/// Lot 2.8g's second re-check (P1-B): a lifted member's rename of the
+/// object whose `i_mode` is `mode` (0: unread, judged as a regular file)
+/// to a place frozen for it (`into_frozen`: as the freeze judges an
+/// outsider's change there — a frozen name, a subtree, a prefix's code for
+/// a code-class file) from a place that holds every object (`from_frozen`:
+/// a subtree's mark or a frozen name — an earlier name of a file there was
+/// marked by the census, and no outsider can make one inside the window).
+/// A regular file moved from anywhere else may have a second name an
+/// outsider made before the move (ldconfig reuses its temporary cache; a
+/// link made between a temporary's creation and its mode), or a writable
+/// shared mapping of it: once frozen by its new name, a write through the
+/// second name would be judged by that name's place, and a store through
+/// the mapping by nothing. So the file is marked frozen by its inode for
+/// the rest of the window ([`MOVED_MARK`]) — and the move refused when its
+/// count of writable shared mappings (`mapped`, `i_mmap_writable`; `None`
+/// unread) is above 0 or cannot be read ([`MOVED_REFUSE`]). A directory, a
+/// link or a device moves no content another name could change.
+#[inline(always)]
+pub const fn moved_verdict(
+    mode: u16,
+    into_frozen: bool,
+    from_frozen: bool,
+    mapped: Option<u32>,
+) -> u8 {
+    let regular = mode == 0 || mode & S_IFMT == S_IFREG;
+    if !regular || !into_frozen || from_frozen {
+        return MOVED_LET;
+    }
+    match mapped {
+        Some(n) if (n as i32) <= 0 => MOVED_MARK,
+        _ => MOVED_REFUSE,
+    }
+}
+
+/// Lot 2.8g's third re-check (N2): a refused move's record word
+/// (`FS_OP_FREEZE_MOVE`'s `target_dev`): the moved file's device (the
+/// kernel's, 32 bits) and, above it, the member's operation refused —
+/// `FS_OP_RENAME`, `FS_OP_LINK` or `FS_OP_SETATTR` (a mode or an owner that
+/// makes the file code where it is). [`freeze_move_parts`] reads it.
+#[inline(always)]
+pub const fn freeze_move_word(dev: u64, op: u8) -> u64 {
+    (dev & 0xffff_ffff) | ((op as u64) << 32)
+}
+
+/// [`freeze_move_word`]'s device and operation (0: a record of a build
+/// that did not carry it).
+pub const fn freeze_move_parts(word: u64) -> (u32, u8) {
+    ((word & 0xffff_ffff) as u32, ((word >> 32) & 0xff) as u8)
+}
+
+/// Whether the move [`moved_verdict`] answered `verdict` for is refused,
+/// its mark written (`marked`) or not: a mark the kernel could not write
+/// (the map full) refuses — never a file put into the code unmarked.
+#[inline(always)]
+pub const fn moved_refuses(verdict: u8, marked: bool) -> bool {
+    verdict == MOVED_REFUSE || (verdict == MOVED_MARK && !marked)
 }
 
 /// The review of #685 (F1, F9): whether an outsider's unmount (`lazy`:
@@ -2652,10 +2866,10 @@ mod tests {
             );
         }
         // an alias mark is its window's only
-        assert!(alias_frozen(Some(&7), 7));
-        assert!(!alias_frozen(Some(&7), 8), "another window's");
-        assert!(!alias_frozen(Some(&0), 0), "no window");
-        assert!(!alias_frozen(None, 7));
+        assert!(alias_frozen(Some(&[7, 0]), 7, None));
+        assert!(!alias_frozen(Some(&[7, 0]), 8, None), "another window's");
+        assert!(!alias_frozen(Some(&[0, 0]), 0, None), "no window");
+        assert!(!alias_frozen(None, 7, None));
     }
 
     /// The review of #685 (F1, F9): the unmount and move judge — a cover's
@@ -3394,6 +3608,96 @@ mod tests {
         assert_eq!(byte_from_end(l, p, 16), 0);
     }
 
+    /// Lot 2.8g's third re-check (N2, named): a refused move's record word
+    /// carries the moved file's device (the kernel's 32 bits) and the
+    /// member's operation above it, read back whole; a word of a build
+    /// that carried no operation reads 0.
+    #[test]
+    fn a_refused_move_s_word_carries_the_device_and_the_operation() {
+        use crate::wire::{FS_OP_LINK, FS_OP_RENAME, FS_OP_SETATTR};
+        let dev = (259u64 << 20) | 0x1_0002;
+        for op in [FS_OP_RENAME, FS_OP_LINK, FS_OP_SETATTR] {
+            let w = freeze_move_word(dev, op);
+            assert_eq!(freeze_move_parts(w), (dev as u32, op), "{op}");
+            assert_eq!(w & 0xffff_ffff, dev, "{op}");
+        }
+        assert_eq!(freeze_move_parts(dev), (dev as u32, 0));
+        // a device word with high bits set keeps only the kernel's 32
+        assert_eq!(
+            freeze_move_parts(freeze_move_word(u64::MAX, FS_OP_LINK)),
+            (u32::MAX, FS_OP_LINK)
+        );
+    }
+
+    /// Lot 2.8g's third re-check (N1, named): a package manager's
+    /// temporary of a name — dpkg's `.dpkg-new` and `.dpkg-tmp`, rpm's `;`
+    /// and its transaction's id in 8 lowercase hexadecimal digits — is told
+    /// by its last 9 bytes, after a stem of one byte at least, and judged
+    /// by its stem; dpkg's and rpm's final names (`.dpkg-old`,
+    /// `.dpkg-dist`, `.rpmnew`), look-alikes and a suffix alone are not.
+    #[test]
+    fn a_package_manager_s_temporary_is_judged_by_its_stem() {
+        for (n, stem) in [
+            ("su.dpkg-new", "su"),
+            ("login.defs.dpkg-tmp", "login.defs"),
+            ("runuser;6578abcd", "runuser"),
+            ("a;00000000", "a"),
+            ("nsswitch.conf;deadbeef", "nsswitch.conf"),
+            ("x.dpkg-new.dpkg-new", "x.dpkg-new"),
+            (
+                "a-frozen-name-of-thirty-one-byt.dpkg-new",
+                "a-frozen-name-of-thirty-one-byt",
+            ),
+        ] {
+            assert_eq!(temp_stem(n.as_bytes()), Some(stem.as_bytes()), "{n}");
+            let (l, p, k) = words(n);
+            assert_eq!(temp_suffix_len(l, p, k), TEMP_SUFFIX, "{n}");
+        }
+        for n in [
+            "su.dpkg-old",
+            "su.dpkg-dist",
+            "su.rpmnew",
+            "su.rpmsave",
+            "su;6578ABCD",
+            "su;6578abc",
+            "su;6578abcg",
+            "su;;578abcd",
+            "su:6578abcd",
+            ".dpkg-new",
+            ";6578abcd",
+            "dpkg-new",
+            "su.dpkg-newx",
+            "su_dpkg-new",
+            "su-dpkg-tmp",
+            "su.ucf-new",
+            "su",
+            "",
+        ] {
+            assert_eq!(temp_stem(n.as_bytes()), None, "{n}");
+        }
+        // the code class through the temporary: its stem's
+        for n in [
+            "x.py.dpkg-new",
+            "Debconf.pm.dpkg-tmp",
+            "lib.sh;6578abcd",
+            "libx.so.6.dpkg-new",
+            "libstdc++.so.6.0.30;deadbeef",
+            "e1000e.ko.zst.dpkg-new",
+        ] {
+            assert!(freeze_name_is_code(n.as_bytes()), "{n}");
+        }
+        for n in [
+            "README.dpkg-new",
+            "x.json;6578abcd",
+            "x.py.dpkg-old",
+            "x.py.rpmnew",
+            "x.dpkg-new",
+        ] {
+            assert!(!freeze_name_is_code(n.as_bytes()), "{n}");
+        }
+        assert!(freeze_name_is_code(b"x.py") && !freeze_name_is_code(b"x.txt"));
+    }
+
     /// The fix round of #654: a code-class object is a root-owned regular
     /// file, executable or named as code; a name about to be made is
     /// judged by its name.
@@ -3563,5 +3867,143 @@ mod tests {
             false,
             code_object(0o100600, 1000, false)
         ));
+    }
+
+    /// Lot 2.8g's fix round (a mark dies with its inode): a mark written
+    /// for an inode's generation freezes that inode only — a number the
+    /// file system freed (a frozen file a member replaced in the window)
+    /// and handed to a new object (an outsider's directory) is another
+    /// object; a mark by number, and a generation unread, apply as before.
+    #[test]
+    fn a_mark_never_freezes_a_new_object_on_its_freed_number() {
+        use crate::wire::{FROZEN_CODE, FROZEN_IGEN, FROZEN_SELF, FROZEN_SUBTREE};
+        let w = mark_word(FROZEN_SUBTREE, Some(0xdead_beef));
+        assert_eq!(w & 0xffff_ffff, FROZEN_SUBTREE | FROZEN_IGEN);
+        assert_eq!(w >> 32, 0xdead_beef);
+        assert!(mark_is_this_inode(w, Some(0xdead_beef)));
+        assert!(
+            !mark_is_this_inode(w, Some(0xdead_bef0)),
+            "the freed number's new object"
+        );
+        assert!(
+            !mark_is_this_inode(w, Some(0)),
+            "a new object of generation 0"
+        );
+        assert!(mark_is_this_inode(w, None), "unread: fails closed");
+        // by number (a file system with no generation): as before
+        let n = mark_word(FROZEN_SELF, None);
+        assert_eq!(n, FROZEN_SELF);
+        assert!(mark_is_this_inode(n, Some(1)) && mark_is_this_inode(n, None));
+        // the reach is kept whole, the bit never taken from a caller's reach
+        assert_eq!(mark_word(FROZEN_IGEN | FROZEN_CODE, None), FROZEN_CODE);
+        // the walk's verdict: the subtree freezes below it for its own inode only
+        let v = [7u64, w];
+        assert!(frozen_verdict_of(Some(&v), 7, 3, false, Some(0xdead_beef)));
+        assert!(!frozen_verdict_of(Some(&v), 7, 3, false, Some(0x1234)));
+        assert!(
+            !frozen_verdict_of(Some(&v), 8, 3, false, Some(0xdead_beef)),
+            "another window's"
+        );
+        assert!(!frozen_verdict_of(None, 7, 0, true, None));
+        let s = [7u64, mark_word(FROZEN_SELF, Some(5))];
+        assert!(frozen_verdict_of(Some(&s), 7, 0, false, Some(5)));
+        assert!(
+            !frozen_verdict_of(Some(&s), 7, 1, false, Some(5)),
+            "its own place only"
+        );
+        assert!(!frozen_verdict_of(Some(&s), 7, 0, false, Some(6)));
+        // an alias of the file's own inode only
+        let a = [7u64, mark_word(0, Some(9))];
+        assert!(alias_frozen(Some(&a), 7, Some(9)));
+        assert!(
+            !alias_frozen(Some(&a), 7, Some(10)),
+            "a new file on the freed number"
+        );
+        assert!(alias_frozen(Some(&a), 7, None), "unread: fails closed");
+    }
+
+    /// Lot 2.8g's fix round: the ioctls that give a file a new generation —
+    /// which would void a mark — by type and number, whatever the size or
+    /// direction bits (their 32-bit layouts); nothing else.
+    #[test]
+    fn the_ioctls_that_change_an_inode_s_generation_are_named() {
+        // _IOW('v', 2, long), _IOW('v', 2, int)
+        assert!(generation_ioctl(0x4008_7602));
+        assert!(generation_ioctl(0x4004_7602));
+        // ext4: _IOW('f', 4, long) SETVERSION_OLD, its 32-bit form; SWAP_BOOT _IO('f', 17)
+        assert!(generation_ioctl(0x4008_6604));
+        assert!(generation_ioctl(0x4004_6604));
+        assert!(generation_ioctl(0x0000_6611));
+        // reads of it, and the attribute ioctls, are not
+        assert!(!generation_ioctl(0x8008_7601), "FS_IOC_GETVERSION");
+        assert!(!generation_ioctl(0x8008_6603), "EXT4_IOC_GETVERSION");
+        assert!(!generation_ioctl(0x8008_6601), "FS_IOC_GETFLAGS");
+        assert!(!generation_ioctl(0x4008_6602), "FS_IOC_SETFLAGS");
+        assert!(
+            !generation_ioctl(0x4004_9409),
+            "FICLONE: a content ioctl, judged elsewhere"
+        );
+    }
+
+    /// Lot 2.8g's second re-check (P1-B): a lifted member's rename of a
+    /// regular file (or one whose mode is unread) from a place that does not
+    /// hold every object onto a place frozen for it marks the file by its
+    /// inode — refused when it is mapped shared and writable, when that count
+    /// cannot be read, or when the mark cannot be written; a move from a held
+    /// place, a move to a place not frozen for it, and a directory, a link or
+    /// a device are let through unmarked.
+    #[test]
+    fn a_member_s_move_into_the_frozen_code_marks_the_file_or_is_refused() {
+        const DIR: u16 = 0o040_755;
+        const LNK: u16 = 0o120_777;
+        const CHR: u16 = 0o020_644;
+        let reg: u16 = 0o100_644;
+        assert_eq!(moved_verdict(reg, true, false, Some(0)), MOVED_MARK);
+        assert_eq!(
+            moved_verdict(0, true, false, Some(0)),
+            MOVED_MARK,
+            "unread mode"
+        );
+        // a sealed memfd's count is below 0: no writable mapping
+        assert_eq!(moved_verdict(reg, true, false, Some(u32::MAX)), MOVED_MARK);
+        assert_eq!(moved_verdict(reg, true, false, Some(1)), MOVED_REFUSE);
+        assert_eq!(
+            moved_verdict(reg, true, false, None),
+            MOVED_REFUSE,
+            "unread count"
+        );
+        for (mode, into, from) in [
+            (reg, false, false),
+            (reg, true, true),
+            (reg, false, true),
+            (DIR, true, false),
+            (LNK, true, false),
+            (CHR, true, false),
+        ] {
+            assert_eq!(
+                moved_verdict(mode, into, from, Some(1)),
+                MOVED_LET,
+                "{mode:o} {into} {from}"
+            );
+            assert_eq!(
+                moved_verdict(mode, into, from, None),
+                MOVED_LET,
+                "{mode:o} {into} {from}"
+            );
+        }
+        assert!(!moved_refuses(MOVED_LET, false));
+        assert!(!moved_refuses(MOVED_MARK, true));
+        assert!(moved_refuses(MOVED_MARK, false), "no room for the mark");
+        assert!(moved_refuses(MOVED_REFUSE, false));
+        assert!(moved_refuses(MOVED_REFUSE, true));
+        // the question's flags sit above the operation's byte, apart
+        assert_eq!(FREEZE_ASK & 0xff, 0);
+        assert_eq!(FREEZE_PLACE & 0xff, 0);
+        assert_eq!(FREEZE_ASK & FREEZE_PLACE, 0);
+        assert_eq!((FREEZE_ASK | FREEZE_PLACE) >> 16, 0, "both below bit 16");
+        // lot 2.8g's third re-check: and the walk's see-through flag
+        assert_eq!(FREEZE_THROUGH & 0xff, 0);
+        assert_eq!(FREEZE_THROUGH & (FREEZE_ASK | FREEZE_PLACE), 0);
+        assert_eq!(FREEZE_THROUGH >> 16, 0, "below bit 16");
     }
 }

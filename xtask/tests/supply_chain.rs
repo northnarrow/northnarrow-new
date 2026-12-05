@@ -595,6 +595,90 @@ fn str_of<'a>(v: &'a support::yaml::Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(|x| x.as_str())
 }
 
+/// A runner image's apt index is as old as the image: it can name a build
+/// the archive has since removed (the release's package job, 2026-12-05:
+/// a 404 on a superseded `qemu-user`, so no package was built). Every
+/// `apt-get install` / `apt install` a workflow runs follows an
+/// `apt-get update` (or `apt update`) earlier in its job, in the same step
+/// or a step before it.
+#[test]
+fn every_apt_install_follows_an_index_refresh_in_its_job() {
+    let mut bad = Vec::new();
+    let mut installs = 0;
+    for file in workflow_files() {
+        let wf = workflow_yaml(&file);
+        for (name, job) in jobs(&wf) {
+            let mut refreshed = false;
+            for step in steps(&job) {
+                for line in str_of(&step, "run").unwrap_or("").lines() {
+                    let line = line.trim();
+                    if line.starts_with('#') {
+                        continue;
+                    }
+                    if line.contains("apt-get update") || line.contains("apt update") {
+                        refreshed = true;
+                    }
+                    if line.contains("apt-get install") || line.contains("apt install") {
+                        installs += 1;
+                        if !refreshed {
+                            bad.push(format!("{} job `{name}`: {line}", rel(&file)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(installs > 0, "no apt install found: the scan reads nothing");
+    assert!(
+        bad.is_empty(),
+        "apt installs with no `apt-get update` before them in their job:\n{}",
+        bad.join("\n")
+    );
+}
+
+/// Lot 2.8g's third re-check (CI): every `apt-get update` and `apt-get
+/// install` a workflow runs retries a transient mirror error
+/// (`Acquire::Retries`, inline or through lab-vm.yml's `APT_OPTS`): under
+/// `set -e` one failed fetch failed the release job's package build.
+#[test]
+fn every_apt_fetch_retries_a_transient_error() {
+    let mut bad = Vec::new();
+    let mut fetches = 0;
+    for file in workflow_files() {
+        let wf = workflow_yaml(&file);
+        for (name, job) in jobs(&wf) {
+            for step in steps(&job) {
+                let run = str_of(&step, "run").unwrap_or("");
+                let opts = run.contains("APT_OPTS=(") && run.contains("Acquire::Retries=");
+                for line in run.lines() {
+                    let line = line.trim();
+                    if line.starts_with('#') {
+                        continue;
+                    }
+                    if line.contains("apt-get update")
+                        || line.contains("apt-get install")
+                        || line.contains("apt update")
+                        || line.contains("apt install")
+                    {
+                        fetches += 1;
+                        let retries = line.contains("-o Acquire::Retries=")
+                            || (opts && line.contains("\"${APT_OPTS[@]}\""));
+                        if !retries {
+                            bad.push(format!("{} job `{name}`: {line}", rel(&file)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(fetches > 0, "no apt fetch found: the scan reads nothing");
+    assert!(
+        bad.is_empty(),
+        "apt fetches without retries:\n{}",
+        bad.join("\n")
+    );
+}
+
 /// The write scopes a job may hold, by workflow and job (SUP-004).
 const WRITE_ALLOWED: [(&str, &str, &str); 6] = [
     (".github/workflows/release.yml", "publish", "contents"),

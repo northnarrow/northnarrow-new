@@ -1481,12 +1481,156 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
     in_order(
         body(&w, "nn_tree_frozen"),
         &[
-            "outsider_in_window()",
+            // lot 2.8g's second re-check (P1-B): a lifted member's question
+            // answered as an outsider's change would be, unsigned
+            "let ask = operation & FREEZE_ASK != 0;",
+            "let generation = if ask { member_in_window() } else { outsider_in_window() };",
             // the fix round of #654 (P2-3): binfmt_misc by its super block
             "magic0 == BINFMTFS_MAGIC",
-            "name_frozen(d0, parent, generation, op)",
-            "let code = force != 0 || code_object(smode, suid, named)",
+            "if !ask {",
+            "refuse_binfmt(inode0, op);",
+            "name_frozen(d0, parent, generation, op, !ask)",
+            // lot 2.8g's fix round: a rename over code replaces code,
+            // whatever is moved there
+            // lot 2.8g's re-check fix: the object's own name read once,
+            // by the global function
+            "let named0 = opaque(nn_tree_name_is_code(d0 as u64)) != 0;",
+            "let named = named0 || (!subj.is_null() && opaque(nn_tree_name_is_code(subj as u64)) != 0);",
+            "let replaced = !subj.is_null() && inode0.is_some() && code_object(mode0, uid0, named0);",
+            "let code = force != 0 || code_object(smode, suid, named) || replaced;",
+            "let code = code && operation & FREEZE_PLACE == 0;",
             "walk_request(generation, code)",
+        ],
+    )
+    .unwrap();
+    // lot 2.8g's second re-check (P1-B): the member's questions — a lifted
+    // member of an open window only; nothing signed on its way (the name,
+    // each step, an inconclusive walk), and the places only (no inode rule)
+    in_order(
+        body(&w, "member_in_window"),
+        &[
+            "tree_open(g,",
+            "member_now() != MEMBER_LIFT",
+            "Some(g.generation)",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&w, "name_frozen"),
+        &[
+            "nn_tree_name_frozen_at(",
+            "if !sign {",
+            "return 1;",
+            "emit_attempt(",
+        ],
+    )
+    .unwrap();
+    let step = body(&w, "nn_tree_freeze_step");
+    assert_eq!(step.matches("emit_attempt(").count(), 2, "{step}");
+    assert_eq!(
+        step.matches("if op & FREEZE_ASK == 0 {").count(),
+        2,
+        "{step}"
+    );
+    in_order(
+        body(&w, "walk_body"),
+        &[
+            "let ask = operation & FREEZE_ASK != 0;",
+            "if freeze_refuses(false, inconclusive, code) {",
+            "if ask {",
+            "return 1;",
+            "emit_attempt(op, key0);",
+            "if ask {",
+            "return 0;",
+            "nn_tree_inode_rule(",
+        ],
+    )
+    .unwrap();
+    // the rename's member: the destination asked for the moved object, then
+    // the source's place for any object, then the move judged — after the
+    // outsider's own refusal, in the rename hook
+    in_order(
+        body(&w, "member_moves_in"),
+        &[
+            "let ask = u64::from(op) | FREEZE_ASK;",
+            "let moved = if subject == dest { 0 } else { subject };",
+            "if !frozen_now(dest, ask, moved, u64::from(force)) {",
+            "return false;",
+            "if frozen_now(subject, ask | FREEZE_PLACE, 0, 0) {",
+            "return false;",
+            "opaque(nn_tree_moved_in(subject, dest, u64::from(op))) != 0",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&w, "nn_tree_moved_in"),
+        &[
+            "tree_open(g,",
+            // lot 2.8g's third re-check (N5): an unread inode refused as an
+            // unread mapping is (a regular file, mapped), never let through
+            "let inode = read_ptr(d.add(off!(DENTRY_D_INODE_OFFSET)));",
+            "Some(i) => (inode_class(i).0, mapping_count(i)),",
+            "None => (0, None),",
+            "let verdict = moved_verdict(mode, true, false, mapped);",
+            "if verdict == MOVED_LET {",
+            "if verdict == MOVED_MARK && key.ino != 0 {",
+            "let value = [generation, mark_word(0, igen)];",
+            "marked = FROZEN_ALIASES.insert(&key, &value, 0).is_ok();",
+            "if !moved_refuses(verdict, marked) {",
+            // (N2) signed with the member's operation, and the window's
+            // record by the place the file was put
+            "FS_OP_FREEZE_MOVE,",
+            "dev: freeze_move_word(key.dev, op),",
+            "let place = match read_ptr(dd.add(off!(DENTRY_D_INODE_OFFSET))) {",
+            "None => read_ptr(dd.add(off!(DENTRY_D_PARENT_OFFSET)))",
+            "emit_window_event(",
+            "WINDOW_EVENT_MEMBER_REFUSED,",
+            "DENIAL_WINDOW_KEPT,",
+            "pkey.ino,",
+            "pkey.dev as u32,",
+        ],
+    )
+    .unwrap();
+    assert!(
+        !body(&w, "nn_tree_moved_in")
+            .contains("DENTRY_D_INODE_OFFSET))) else {\n            return 0;"),
+        "an unread inode lets the move through"
+    );
+    in_order(
+        body(&ip, "try_inode_rename"),
+        &[
+            "frozen(new_s, FS_OP_RENAME, old_s, false)",
+            "return -EPERM;",
+            "if crate::window_tree::member_moves_in(FS_OP_RENAME, old_s, new_s, false) {",
+            "return -EPERM;",
+        ],
+    )
+    .unwrap();
+    // its mini-hunt: a member's new name in the code, and a mode or an owner
+    // that makes a file code where it is, the same way
+    in_order(
+        body(&ip, "protected_link_deny"),
+        &[
+            "frozen(crate::window_tree::raw_arg(&ctx, 0), FS_OP_LINK, 0, false)",
+            "return -EPERM;",
+            // the call is the condition itself (a mutant `if false && …`
+            // kept the call's text: E06 of the second re-check's round)
+            "if crate::window_tree::member_moves_in(",
+            "FS_OP_LINK,",
+            "crate::window_tree::raw_arg(&ctx, 0),",
+            "crate::window_tree::raw_arg(&ctx, 2),",
+            "return -EPERM;",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&ip, "try_inode_setattr"),
+        &[
+            "if frozen(dentry as u64, FS_OP_SETATTR, 0, setattr_makes_code(setattr_iattr(ctx))) {",
+            "return -EPERM;",
+            "if setattr_makes_code(setattr_iattr(ctx))",
+            "crate::window_tree::member_moves_in(FS_OP_SETATTR, dentry as u64, dentry as u64, true)",
+            "return -EPERM;",
         ],
     )
     .unwrap();
@@ -1495,16 +1639,112 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
         &[
             "outsider_in_window()",
             "magic0 == BINFMTFS_MAGIC",
-            "code_object(mode0, uid0, name_is_code(d0))",
+            "code_object(mode0, uid0, opaque(nn_tree_name_is_code(d0 as u64)) != 0)",
             "walk_request(generation, code)",
         ],
     )
     .unwrap();
+    // lot 2.8g's re-check fix (the 22.04 CI's restart ceiling): a name's
+    // code class is one global function, verified once per program —
+    // inlined, its byte loop was walked again for every state of its
+    // caller's (the fix round's third copy: 5.15's verifier ~241,000 more
+    // instructions in each freeze hook, the agent's start past the restart
+    // ceiling's test). None of the agent's programs inlines it.
+    assert!(w.contains(
+        "#[unsafe(no_mangle)]\n#[inline(never)]\npub extern \"C\" fn nn_tree_name_is_code(dentry: u64) -> u64 {"
+    ));
+    assert!(
+        body(&w, "nn_tree_name_is_code").contains("u64::from(name_is_code(dentry as *const u8))")
+    );
+    let inlined: Vec<usize> = w
+        .match_indices("name_is_code(")
+        .map(|(i, _)| i)
+        .filter(|&i| !w[..i].ends_with("nn_tree_") && !w[..i].ends_with("fn "))
+        .collect();
+    assert_eq!(
+        inlined.len(),
+        1,
+        "name_is_code( outside nn_tree_name_is_code (inlined again: its loop walked per caller state)"
+    );
+    assert!(body(&w, "nn_tree_name_is_code").contains("name_is_code(dentry"));
+    assert!(
+        body(&w, "census")
+            .contains("region == CENSUS_CODE && opaque(nn_tree_name_is_code(dentry as u64)) != 0")
+    );
+    // lot 2.8g's third re-check (N1): a package manager's temporary of a
+    // frozen name judged before the walk, a global function beside it
     assert!(
         body(&w, "frozen_now").contains("r == 1 || (r >= 2 && opaque(nn_tree_frozen_walk(dentry,")
     );
     assert!(
         body(&w, "frozen_write_now").contains("r == 1 || (r >= 2 && unsafe { walk_body(dentry,")
+    );
+    // lot 2.8g's third re-check (N1): the walk asks first whether the
+    // object is a package manager's temporary of a frozen name, a global
+    // function beside its steps, and tells its first step so
+    in_order(
+        body(&w, "walk_body"),
+        &[
+            "if d0.is_null() || request & 2 == 0 {",
+            "let through = opaque(nn_tree_temp_frozen(dentry, operation, request)) != 0;",
+            "let operation = if through { operation | FREEZE_THROUGH } else { operation };",
+            "opaque(nn_tree_freeze_step(d, generation, u64::from(level), u64::from(code), operation))",
+        ],
+    )
+    .unwrap();
+    // the walk refuses such an object at its own level, signed with its key
+    in_order(
+        body(&w, "nn_tree_freeze_step"),
+        &[
+            "let through = op & FREEZE_THROUGH != 0 && opaque(u64::from(level)) == 0;",
+            "if p as u64 != dentry && (through || name_frozen_at(d, p, generation, level)) {",
+            "if op & FREEZE_ASK == 0 {",
+            "emit_attempt(operation, key);",
+            "return STEP_FROZEN;",
+        ],
+    )
+    .unwrap();
+    assert!(w.contains(
+        "#[unsafe(no_mangle)]\n#[inline(never)]\npub extern \"C\" fn nn_tree_temp_frozen(dentry: u64, operation: u64, request: u64) -> u64 {"
+    ));
+    in_order(
+        body(&w, "nn_tree_temp_frozen"),
+        &[
+            // an outsider's change only, in an open window's walk request
+            "if d.is_null() || operation & FREEZE_ASK != 0 || request & 2 == 0 {",
+            "let generation = request >> 2;",
+            "if len <= TEMP_SUFFIX || len > TEMP_SUFFIX + 31 {",
+            "if temp_suffix_len(end_word(name, len), end_word(name, len - 8), len) == 0 {",
+            "let size = (((len - TEMP_SUFFIX) & 31) + 1) as u32;",
+            "bpf_probe_read_kernel_str(key.name.as_mut_ptr() as *mut c_void, size, name as *const c_void)",
+            // the frozen name's own mark, for the directory it was written for
+            "let value = FROZEN_NAMES.get(&key);",
+            "u64::from(frozen_verdict(value, generation, 0, false) && mark_applies(value, pinode))",
+        ],
+    )
+    .unwrap();
+    // nothing signed there: the walk signs (one signing site per program)
+    assert!(!body(&w, "nn_tree_temp_frozen").contains("emit_attempt("));
+    // and its code class: a package manager's temporary by its stem's
+    in_order(
+        body(&w, "name_is_code"),
+        &[
+            "if temp_suffix_len(last, prev, len) != 0 {",
+            "let n = len - TEMP_SUFFIX;",
+            "return opaque(nn_tree_code_tail(end_word(name, n), stem_prev, n as u64)) != 0;",
+            "opaque(nn_tree_code_tail(last, prev, len as u64)) != 0",
+        ],
+    )
+    .unwrap();
+    // the tail's rules a global function of their own, never inlined after
+    // either end (the verifier walked their paths once for each)
+    assert!(!body(&w, "name_is_code").contains("code_name_tail("));
+    assert!(w.contains(
+        "#[unsafe(no_mangle)]\n#[inline(never)]\npub extern \"C\" fn nn_tree_code_tail(last: u64, prev: u64, n: u64) -> u64 {"
+    ));
+    assert!(
+        body(&w, "nn_tree_code_tail")
+            .contains("u64::from(code_name_tail(last, prev, (n & 0xff) as usize))")
     );
     assert!(body(&w, "nn_tree_frozen_walk").contains("walk_body(dentry, operation, request)"));
     in_order(
@@ -1527,17 +1767,96 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
     in_order(
         body(&w, "nn_tree_freeze_step"),
         &[
-            "frozen_verdict(FROZEN_INODES.get(&key), generation, (level & 0xff) as u32, code != 0)",
+            // lot 2.8g's fix round: a mark of the inode it was written for
+            "let value = FROZEN_INODES.get(&key);",
+            "frozen_verdict(value, generation, level, code != 0) && mark_applies(value, inode)",
             "emit_attempt(operation, key)",
             "return STEP_FROZEN;",
-            "Some(p) => p as u64,",
+            "let Some(p) = read_ptr(d.add(off!(DENTRY_D_PARENT_OFFSET))) else {",
+            "return STEP_UNREAD;",
+            // and the object at a frozen name, whatever its inode (a file a
+            // member replaced in the window, a directory it made); lot 2.8g's
+            // third re-check: or a package manager's temporary of one, at its
+            // own level (the walk told so)
+            "if p as u64 != dentry && (through || name_frozen_at(d, p, generation, level)) {",
+            "emit_attempt(operation, key)",
+            "return STEP_FROZEN;",
+            "p as u64",
         ],
     )
     .unwrap();
-    assert!(
-        body(&w, "name_frozen")
-            .contains("frozen_verdict(FROZEN_NAMES.get(&key), generation, 0, false)")
-    );
+    // lot 2.8g's fix round with lot 2.8h merged in: a name's own check is a
+    // global function of its own (its key and its directory's generation in
+    // its frame, off `nn_tree_frozen`'s: `protected_open_deny`'s chain was
+    // 480 of the 448 bytes the gate allows), the same check
+    assert!(w.contains(
+        "#[unsafe(no_mangle)]\n#[inline(never)]\npub extern \"C\" fn nn_tree_name_frozen_at(dentry: u64, parent: u64, generation: u64) -> u64 {"
+    ));
+    assert!(body(&w, "nn_tree_name_frozen_at").contains(
+        "u64::from(name_frozen_at(dentry as *const u8, parent as *const u8, generation, 0))"
+    ));
+    in_order(
+        body(&w, "name_frozen_at"),
+        &[
+            "let value = FROZEN_NAMES.get(&key);",
+            // lot 2.8g's fix round: of the directory it was written for
+            "frozen_verdict(value, generation, level, false) && mark_applies(value, pinode)",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&w, "name_frozen"),
+        &[
+            "if opaque(nn_tree_name_frozen_at(dentry as u64, parent as u64, generation)) == 0 {",
+            "return 0;",
+            "emit_attempt(op, dir)",
+            "1",
+        ],
+    )
+    .unwrap();
+    // lot 2.8g's fix round (a mark dies with its inode): the generation
+    // read only for a mark that carries one, and compared by the pure rule
+    in_order(
+        body(&w, "mark_applies"),
+        &[
+            "if w & FROZEN_IGEN == 0 {",
+            "return true;",
+            "let igen = unsafe { crate::bpf_defense::inode_generation(inode) };",
+            // and a defined word on every path, through the barrier (5.15's
+            // verifier refused the register LLVM left unset with no
+            // generation read)
+            "let word = opaque(match igen {",
+            "Some(g) => u64::from(g),",
+            "None => IGEN_UNREAD,",
+            "mark_is_this_inode(w, if word == IGEN_UNREAD { None } else { Some(word as u32) })",
+            "None => false,",
+        ],
+    )
+    .unwrap();
+    assert!(w.contains("const IGEN_UNREAD: u64 = 1 << 32;"));
+    in_order(
+        body(&w, "nn_tree_generation_ioctl"),
+        &[
+            "outsider_in_window().is_none()",
+            "emit_attempt(FS_OP_IOCTL, key)",
+            "1",
+        ],
+    )
+    .unwrap();
+    {
+        let ip = code("agent-ebpf/src/inode_protect.rs");
+        in_order(
+            body(&ip, "try_file_ioctl"),
+            &[
+                "content_ioctl(cmd)",
+                "successor_refuses(FS_OP_IOCTL, &key, inode)",
+                "northnarrow_common::window_tree::generation_ioctl(cmd)",
+                "nn_tree_generation_ioctl(inode as u64)) != 0",
+                "return -EPERM;",
+            ],
+        )
+        .unwrap();
+    }
     in_order(
         body(&w, "nn_tree_handle_open"),
         &["outsider_in_window()", "is_handle_open(nr)"],
@@ -1623,7 +1942,9 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
         body(&w, "nn_tree_inode_rule"),
         &[
             "!inode_rule_judges(op, disc, true)",
-            "alias_frozen(FROZEN_ALIASES.get(&key), generation)",
+            // lot 2.8g's fix round: the file's own inode only
+            "let av = FROZEN_ALIASES.get(&key);",
+            "alias_frozen(av, generation, igen)",
             "inode_class(inode)",
             "disc && device_frozen(FROZEN_INODES.get(&device_mark_key(key.dev)), generation)",
             "inode_rule_refuses(op, disc, alias, mode, uid, marked)",
@@ -2034,6 +2355,8 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
         &[
             "outsider_in_window()",
             "off!(VFSMOUNT_MNT_ROOT_OFFSET)",
+            // lot 2.8g's fix round: the root's own inode's mark only
+            "(Some(v), Some(i)) if mark_applies(Some(v), i) => Some(v),",
             "held_verdict(value, generation, true, false, false)",
             "moving && opaque(crate::mount_guard::tree_mount_detached(mnt)) != 0",
             "held_verdict(value, generation, lazy, moving, detached)",
@@ -2210,10 +2533,10 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
             "Ok(0) => {",
             "reader.freeze_plan()",
             "maps.put_frozen_inode(key, [generation, reach])",
-            "aliases_before(maps, reader.census(), generation)",
+            "aliases_before(maps, reader, generation)",
             "Err(e) => return Err(withdrawn(maps, e)),",
             "maps.write_grant(pending)",
-            "gate.while_pending()",
+            "gate.while_pending(&mut hold)",
             "census_of(maps, &census)",
             "maps.write_grant(grant)",
         ],
@@ -2225,7 +2548,10 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
             "super::census::run(",
             "census_jobs(&host, &roots, deadline),",
             "None,",
-            "maps.put_frozen_alias(*k, generation)",
+            // lot 2.8g's fix round: with the file's own generation, read
+            // again by its path (another object there: by number)
+            "Ok(Some(l)) if l.key == *k => l.igen,",
+            "maps.put_frozen_alias(*k, [generation, common::window_tree::mark_word(0, igen)])",
         ],
     )
     .unwrap();
@@ -2309,7 +2635,7 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
     .unwrap();
     // the device marks: one per device of a subtree's or a prefix's mark
     let ti = code("crates/nn-linux/src/anti_tamper/trusted_installer.rs");
-    let plan = &ti[ti.find("pub fn freeze_plan(stat").expect("freeze_plan")..];
+    let plan = &ti[ti.find("pub fn freeze_plan(").expect("freeze_plan")..];
     in_order(
         plan,
         &[
@@ -2737,7 +3063,7 @@ fn window_run_sanitises_and_the_member_requests_are_authenticated_first() {
     in_order(
         body(&inst, "while_pending"),
         &[
-            "(self.host.pregrant)()",
+            "(self.host.pregrant)(&mut holder)",
             "Kind::Hook if f.sha256 != [0; 32] && self.accepted_digests.contains(&f.sha256)",
             "Kind::Hook => refused.push(f)",
             "Kind::Config => self.advisory.push(f.clone())",
@@ -2754,7 +3080,7 @@ fn window_run_sanitises_and_the_member_requests_are_authenticated_first() {
             "pid1_env_retried(reader)",
             "first_grant_boot_ns: 0,",
             "maps.write_grant(pending)",
-            "gate.while_pending()",
+            "gate.while_pending(&mut hold)",
             "maps.write_grant(grant)",
         ],
     )

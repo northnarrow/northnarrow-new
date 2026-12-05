@@ -1761,6 +1761,8 @@ mod tests {
             seq: u64::from(tgid),
             cpu: 0,
             boot_ns: 1,
+            frozen_place: None,
+            window_root: None,
         };
         for i in 0..300u32 {
             judge(record(
@@ -2332,6 +2334,8 @@ mod tests {
                 seq: u64::from(pid),
                 cpu: 0,
                 boot_ns: 1,
+                frozen_place: None,
+                window_root: None,
             });
         }
         dispatcher.stop(Duration::from_secs(10));

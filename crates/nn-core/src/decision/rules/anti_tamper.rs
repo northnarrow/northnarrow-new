@@ -20,6 +20,7 @@
 
 use nn_model::{
     Event, FsProtectOperation, ResponseAction, Severity, Verdict, WindowClass, WindowRecordKind,
+    WindowRoot,
 };
 
 use crate::decision::attack::{AttackRef, Tactic};
@@ -707,6 +708,11 @@ impl Rule for NnLAt001AntiTamperDenial {
                  unfollowed, one made before a trusted-installer window could store into the \
                  frozen system code"
             ),
+            // Lot 2.8g's second re-check (P1-B): a member's move of a file
+            // into the frozen code, refused as an impairment.
+            // Its third re-check (N2): the operation refused, by the
+            // record's word, and the file by its device and inode.
+            FsProtectOperation::FreezeMove => freeze_move_text(*target_dev, *target_ino),
             // Lot 2.3: the ancestors of the agent's paths, the block devices
             // under its files.
             FsProtectOperation::AncestorRename => format!(
@@ -890,8 +896,11 @@ impl Rule for NnLAt002TreeWindowRecord {
             class,
             operation,
             detail,
+            target_dev,
             seq,
             cpu,
+            frozen_place,
+            window_root,
             ..
         } = event
         else {
@@ -925,6 +934,31 @@ impl Rule for NnLAt002TreeWindowRecord {
                  NN-L-AT-001's record of the refusal names its caller, and whether the open \
                  of a memory view of the agent's process was refused.",
                 operation.map_or_else(|| "an operation".to_string(), |op| format!("`{op}`"))
+            ),
+            // Lot 2.8g (the review of #688, D): a change of a file — the
+            // freeze of the system code above all — named: the frozen place
+            // and the window's root, as the window's pump found them
+            WindowRecordKind::OutsiderRefused
+                if operation.is_some_and(|op| op.changes_a_file()) =>
+            {
+                outsider_file_text(
+                    &who,
+                    *generation,
+                    operation.map_or("an operation", |op| op.as_str()),
+                    (*target_dev, *detail),
+                    frozen_place.as_deref(),
+                    window_root.as_ref(),
+                )
+            }
+            // Its third re-check (N2): a member's move into the frozen code
+            // refused, by the place it was put
+            WindowRecordKind::MemberRefused => member_refused_text(
+                &who,
+                *generation,
+                operation.map_or("an operation", |op| op.as_str()),
+                (*target_dev, *detail),
+                frozen_place.as_deref(),
+                window_root.as_ref(),
             ),
             WindowRecordKind::OutsiderRefused => format!(
                 "{who}, outside the tree of the open trusted-installer window (generation \
@@ -981,6 +1015,132 @@ impl Rule for NnLAt002TreeWindowRecord {
     }
 }
 
+/// Lot 2.8g's third re-check (N2): what a member's refused move into the
+/// frozen code (`FS_OP_FREEZE_MOVE`) was — its operation and the moved
+/// file's device (the record's word, `window_tree::freeze_move_parts`) and
+/// inode — and what to do; the window's own record of it (NN-L-AT-002)
+/// names the frozen place the file was put.
+fn freeze_move_text(word: u64, ino: u64) -> String {
+    let (dev, op) = common::window_tree::freeze_move_parts(word);
+    let what = match op {
+        common::wire::FS_OP_RENAME => "to rename a file",
+        common::wire::FS_OP_LINK => "to give a file a new name (a hard link)",
+        common::wire::FS_OP_SETATTR => {
+            "to change the mode or the owner of a file in a way that makes it code (an execute \
+             bit, root as its owner)"
+        }
+        _ => "to rename, link or make code a file (this record's build does not say which)",
+    };
+    format!(
+        "{what} (inode {ino} on device {}:{}), as a member of an open trusted-installer \
+         window's tree, onto the frozen system code while the file is mapped shared and \
+         writable (a store through that mapping would change the code past every check), or \
+         with no room left to mark it frozen by its inode — refused as an impairment: the member \
+         is signed, not the mapping's holder. The window's record of the same refusal \
+         (NN-L-AT-002) names the frozen place; the package manager's own error names the file \
+         (`find <its mount> -xdev -inum {ino}` finds it too). Find the process that maps it \
+         shared and writable, end that, and run the package operation again",
+        dev >> 20,
+        dev & 0xf_ffff
+    )
+}
+
+/// Lot 2.8g (the review of #688, D): an outsider's refused change of a
+/// file in the window's ring ([`FsProtectOperation::changes_a_file`]),
+/// named for the one whose change it was — configuration management
+/// (Ansible, Puppet, Salt) editing `/etc/login.defs`, `/etc/pam.d/su` or
+/// `/etc/profile.d` while someone's `unattended-upgrades` or
+/// `dnf-automatic` window is open: the frozen place (`place`, the pump's:
+/// the object itself, the frozen directory the kernel's walk met above it,
+/// or the directory that holds a frozen name), else the object's device
+/// (the kernel's `MKDEV`, major:minor) and inode with what it may be; the
+/// window, by its generation and its root (`root`, the pump's); where the
+/// guide says what to do.
+fn outsider_file_text(
+    who: &str,
+    generation: u64,
+    op: &str,
+    (dev, ino): (u32, u64),
+    place: Option<&str>,
+    root: Option<&WindowRoot>,
+) -> String {
+    let device = format!("device {}:{}", dev >> 20, dev & 0xf_ffff);
+    let window = match root {
+        Some(r) => format!("generation {generation}; its root: {}", window_root_text(r)),
+        None => format!("generation {generation}; its root not read"),
+    };
+    let object = match place {
+        Some(p) => format!(
+            "of the frozen system code at {p} (target {ino} on {device}: the frozen object \
+             itself, the frozen directory above the object changed, the directory that holds \
+             a frozen name, or a package manager's temporary of a frozen name, which it renames \
+             into place as it is) — frozen against every process outside the window's tree while \
+             the window is open"
+        ),
+        None => format!(
+            "(target {ino} on {device}: an inode the agent did not find among the frozen \
+             places — an object below a frozen directory or a system prefix, one put at a frozen \
+             name inside the window, or a file the agent protects outside any window too)"
+        ),
+    };
+    format!(
+        "{who}, outside the tree of the open trusted-installer window ({window}), was refused \
+         `{op}` {object}. What the window lifts for its tree stays refused for every other \
+         process. The refusal is signed by NN-L-AT-001 too, with its caller's name. Run \
+         configuration management (Ansible, Puppet, Salt) outside package windows, or inside \
+         one (`nn-admin window-run`): NN_ADMIN.md, \"The window per process tree\"."
+    )
+}
+
+/// Lot 2.8g's third re-check (N2): a member's move of a file into the
+/// frozen code refused (`member_refused`: the file mapped shared and
+/// writable by some process, or no room to mark it), named for the
+/// operator — its operation, the frozen place the file was put (`place`,
+/// the pump's: the object there, or the directory that holds it), else
+/// the place's device and inode; the window and its root.
+fn member_refused_text(
+    who: &str,
+    generation: u64,
+    op: &str,
+    (dev, ino): (u32, u64),
+    place: Option<&str>,
+    root: Option<&WindowRoot>,
+) -> String {
+    let device = format!("device {}:{}", dev >> 20, dev & 0xf_ffff);
+    let window = match root {
+        Some(r) => format!("generation {generation}; its root: {}", window_root_text(r)),
+        None => format!("generation {generation}; its root not read"),
+    };
+    let at = match place {
+        Some(p) => format!("at {p} (target {ino} on {device}: the object there, or its directory)"),
+        None => format!(
+            "(the place: target {ino} on {device}, the object there or its directory, not found \
+             among the frozen places — below a frozen directory or a system prefix)"
+        ),
+    };
+    format!(
+        "{who}, a member of the open trusted-installer window's tree ({window}), was refused \
+         `{op}` of a file into the frozen system code {at}: the file is mapped shared and \
+         writable by some process (a store through that mapping would change the code past \
+         every check), or could not be marked frozen by its inode — refused as an impairment. \
+         NN-L-AT-001's record of it (deny=freeze_move) names the file's inode and device; find \
+         the process that maps the file shared and writable, end that, and run the package \
+         operation again."
+    )
+}
+
+/// Lot 2.8g (the review of #688, D): a window's root as an outsider's
+/// refusal names it — its tgid, its name when the pump read it, its start.
+fn window_root_text(r: &WindowRoot) -> String {
+    match &r.comm {
+        Some(comm) => format!("process {} `{comm}` (start {})", r.tgid, r.start_ticks),
+        None => format!(
+            "process {} (start {}; its name not read: gone, or another process on its tgid)",
+            r.tgid, r.start_ticks
+        ),
+    }
+}
+
 /// Lot 2.8h: whether `operation` is a read-mode access (`ptrace_read`: a
 /// process's `/proc/<pid>/` links and memory views, `exe`, `ns/*`), which
 /// NN-L-AT-002 signs Low in an outsider's record of the window's ring, as
@@ -1014,6 +1174,7 @@ pub fn window_record_severity(kind: WindowRecordKind, class: WindowClass) -> Sev
         || matches!(
             kind,
             WindowRecordKind::OutsiderRefused
+                | WindowRecordKind::MemberRefused
                 | WindowRecordKind::Eviction
                 | WindowRecordKind::Unknown(_)
         )
@@ -1940,6 +2101,8 @@ mod tests {
             // its re-check
             FsProtectOperation::FreezeHold,
             FsProtectOperation::SharedMapUnfollowed,
+            // its second re-check (P1-B)
+            FsProtectOperation::FreezeMove,
         ] {
             let v = NnLAt001AntiTamperDenial
                 .evaluate(&denial(op))
@@ -2485,6 +2648,11 @@ mod tests {
                 FsProtectOperation::SharedMapUnfollowed,
                 "could not follow the mapping",
             ),
+            // lot 2.8g's second re-check (P1-B)
+            (
+                FsProtectOperation::FreezeMove,
+                "onto the frozen system code while the file is mapped shared and writable",
+            ),
         ] {
             let v = r(&denial(op));
             assert_eq!(v.severity, Severity::High, "{op}");
@@ -2626,6 +2794,248 @@ mod tests {
             seq: 12,
             cpu: 1,
             boot_ns: 5,
+            frozen_place: None,
+            window_root: None,
+        }
+    }
+
+    /// Lot 2.8g: an outsider's refused `write` of inode 1234 on device 8:1
+    /// in window 7, named by the pump as `place` and `root`.
+    fn outsider_write(place: Option<&str>, root: Option<WindowRoot>) -> Event {
+        let mut e = window_record(
+            WindowRecordKind::OutsiderRefused,
+            WindowClass::Outsider,
+            1234,
+        );
+        if let Event::WindowRecord {
+            operation,
+            target_dev,
+            frozen_place,
+            window_root,
+            ..
+        } = &mut e
+        {
+            *operation = Some(FsProtectOperation::Write);
+            *target_dev = (8 << 20) | 1;
+            *frozen_place = place.map(str::to_string);
+            *window_root = root;
+        }
+        e
+    }
+
+    /// Lot 2.8g (the review of #688, D, named): configuration management's
+    /// edit of `/etc/login.defs` refused during someone's
+    /// `unattended-upgrades` window — the record names the file (the
+    /// frozen place, its device and inode), the window (its generation and
+    /// its root's tgid, name and start) and what to do, in the guide's
+    /// section that exists; High as every outsider's refusal.
+    #[test]
+    fn an_outsider_s_refused_change_of_frozen_code_names_the_file_and_the_window() {
+        let v = NnLAt002TreeWindowRecord
+            .evaluate(&outsider_write(
+                Some("/etc/login.defs"),
+                Some(WindowRoot {
+                    tgid: 812,
+                    start_ticks: 4711,
+                    comm: Some("unattended-upgr".to_string()),
+                }),
+            ))
+            .expect("signed");
+        assert_eq!(v.severity, Severity::High);
+        for words in [
+            "process 4242 (start 77), outside the tree of the open trusted-installer window",
+            "(generation 7; its root: process 812 `unattended-upgr` (start 4711))",
+            "was refused `write` of the frozen system code at /etc/login.defs (target 1234 on \
+             device 8:1: the frozen object itself",
+            "while the window is open",
+            "signed by NN-L-AT-001 too",
+            "Run configuration management (Ansible, Puppet, Salt) outside package windows",
+            "NN_ADMIN.md, \"The window per process tree\"",
+            "Context: outsider-during-window.",
+        ] {
+            assert!(v.reasoning.contains(words), "{words}: {}", v.reasoning);
+        }
+        assert!(
+            !v.reasoning.contains("did not find among the frozen places"),
+            "{}",
+            v.reasoning
+        );
+        // the section the text sends the reader to is the guide's: held by
+        // xtask/tests/operator_docs.rs (section_references_after_a_guide_name_exist
+        // reads this file), not by an include here — the privileged suites
+        // are built from nn-core and would rebuild on every guide edit
+    }
+
+    /// Lot 2.8g (the review of #688, D, named): a change the pump could
+    /// not place among the frozen paths (below a frozen directory, at a
+    /// frozen name inside the window, one of the agent's own files) names
+    /// its device as major:minor and its inode, and says what it may be;
+    /// a window whose root was not read says so; a root whose name was not
+    /// read is named by its tgid and start.
+    #[test]
+    fn an_outsider_s_refused_change_of_an_unplaced_file_names_its_device_and_inode() {
+        let v = NnLAt002TreeWindowRecord
+            .evaluate(&outsider_write(None, None))
+            .expect("signed");
+        assert_eq!(v.severity, Severity::High);
+        for words in [
+            "(generation 7; its root not read)",
+            "was refused `write` (target 1234 on device 8:1: an inode the agent did not find \
+             among the frozen places",
+            "below a frozen directory or a system prefix",
+            "at a frozen name inside the window",
+            "a file the agent protects outside any window too",
+            "NN_ADMIN.md, \"The window per process tree\"",
+        ] {
+            assert!(v.reasoning.contains(words), "{words}: {}", v.reasoning);
+        }
+        assert!(
+            !v.reasoning.contains("of the frozen system code at"),
+            "{}",
+            v.reasoning
+        );
+        let v = NnLAt002TreeWindowRecord
+            .evaluate(&outsider_write(
+                None,
+                Some(WindowRoot {
+                    tgid: 812,
+                    start_ticks: 4711,
+                    comm: None,
+                }),
+            ))
+            .expect("signed");
+        assert!(
+            v.reasoning.contains(
+                "its root: process 812 (start 4711; its name not read: gone, or another \
+                 process on its tgid)"
+            ),
+            "{}",
+            v.reasoning
+        );
+        // a large device number decoded as the kernel's MKDEV
+        let mut e = outsider_write(None, None);
+        if let Event::WindowRecord { target_dev, .. } = &mut e {
+            *target_dev = (259 << 20) | 0x1_0002;
+        }
+        let v = NnLAt002TreeWindowRecord.evaluate(&e).expect("signed");
+        assert!(
+            v.reasoning.contains("on device 259:65538"),
+            "{}",
+            v.reasoning
+        );
+    }
+
+    /// Lot 2.8g's third re-check (N2, named): a member's move into the
+    /// frozen code refused names the operation the member was refused — a
+    /// rename, a new name, a mode or an owner that makes the file code (a
+    /// record without one says so) — and the moved file by its device
+    /// (major:minor) and inode; the window's record of it names the
+    /// operation, the frozen place the file was put (or its device and
+    /// inode, not found) and the window's root, High as a kept refusal.
+    #[test]
+    fn a_member_s_refused_move_names_its_operation_the_file_and_the_place() {
+        use common::wire::{FS_OP_LINK, FS_OP_RENAME, FS_OP_SETATTR};
+        let dev = (8u64 << 20) | 1;
+        for (op, words) in [
+            (FS_OP_RENAME, "to rename a file (inode 77 on device 8:1)"),
+            (
+                FS_OP_LINK,
+                "to give a file a new name (a hard link) (inode 77 on device 8:1)",
+            ),
+            (
+                FS_OP_SETATTR,
+                "to change the mode or the owner of a file in a way that makes it code",
+            ),
+            (0, "this record's build does not say which"),
+        ] {
+            let mut e = denial(FsProtectOperation::FreezeMove);
+            if let Event::FsProtectDenial {
+                target_dev,
+                target_ino,
+                ..
+            } = &mut e
+            {
+                *target_dev = common::window_tree::freeze_move_word(dev, op);
+                *target_ino = 77;
+            }
+            let v = NnLAt001AntiTamperDenial.evaluate(&e).expect("signed");
+            assert_eq!(v.severity, Severity::High, "{op}");
+            for w in [
+                words,
+                "onto the frozen system code while the file is mapped shared and writable",
+                "names the frozen place",
+                "-inum 77",
+            ] {
+                assert!(v.reasoning.contains(w), "{op} {w}: {}", v.reasoning);
+            }
+            assert!(!v.reasoning.contains("4294967296"), "{}", v.reasoning);
+        }
+        let member = |place: Option<&str>| {
+            let mut e = window_record(WindowRecordKind::MemberRefused, WindowClass::Kept, 1234);
+            if let Event::WindowRecord {
+                operation,
+                target_dev,
+                frozen_place,
+                window_root,
+                ..
+            } = &mut e
+            {
+                *operation = Some(FsProtectOperation::Rename);
+                *target_dev = (8 << 20) | 1;
+                *frozen_place = place.map(str::to_string);
+                *window_root = Some(WindowRoot {
+                    tgid: 812,
+                    start_ticks: 4711,
+                    comm: Some("dpkg".to_string()),
+                });
+            }
+            NnLAt002TreeWindowRecord.evaluate(&e).expect("signed")
+        };
+        let v = member(Some("/etc/pam.d/su"));
+        assert_eq!(v.severity, Severity::High);
+        for w in [
+            "process 4242 (start 77), a member of the open trusted-installer window's tree",
+            "its root: process 812 `dpkg` (start 4711)",
+            "was refused `rename` of a file into the frozen system code at /etc/pam.d/su (target \
+             1234 on device 8:1",
+            "mapped shared and writable by some process",
+            "deny=freeze_move",
+        ] {
+            assert!(v.reasoning.contains(w), "{w}: {}", v.reasoning);
+        }
+        let v = member(None);
+        assert!(
+            v.reasoning
+                .contains("(the place: target 1234 on device 8:1")
+                && v.reasoning.contains("not found among the frozen places"),
+            "{}",
+            v.reasoning
+        );
+    }
+
+    /// Lot 2.8g (the review of #688, D): a refusal whose target is not a
+    /// file (a signal, an attach, a cgroup move: a process's tgid) keeps
+    /// its text — never a device and inode, never a frozen place.
+    #[test]
+    fn an_outsider_s_refusal_of_a_process_keeps_its_target_text() {
+        for op in [
+            FsProtectOperation::Signal,
+            FsProtectOperation::Ptrace,
+            FsProtectOperation::CgroupMove,
+        ] {
+            let mut e = window_record(WindowRecordKind::OutsiderRefused, WindowClass::Outsider, 9);
+            if let Event::WindowRecord { operation, .. } = &mut e {
+                *operation = Some(op);
+            }
+            let v = NnLAt002TreeWindowRecord.evaluate(&e).expect("signed");
+            assert!(
+                v.reasoning.contains(&format!(
+                    "was refused `{op}` (target 9: an inode number, or a process's tgid)"
+                )),
+                "{op}: {}",
+                v.reasoning
+            );
+            assert!(!v.reasoning.contains("on device"), "{op}: {}", v.reasoning);
         }
     }
 
@@ -2756,6 +3166,7 @@ mod tests {
             WindowRecordKind::Eviction,
             WindowRecordKind::GraceClose,
             WindowRecordKind::OutsiderRefused,
+            WindowRecordKind::MemberRefused,
             WindowRecordKind::Unknown(200),
         ];
         let classes = [
@@ -2778,6 +3189,7 @@ mod tests {
                 ) || matches!(
                     kind,
                     WindowRecordKind::OutsiderRefused
+                        | WindowRecordKind::MemberRefused
                         | WindowRecordKind::Eviction
                         | WindowRecordKind::Unknown(_)
                 );

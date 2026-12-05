@@ -1151,6 +1151,8 @@ fn window_record(
         seq: 1,
         cpu: 0,
         boot_ns: TS,
+        frozen_place: None,
+        window_root: None,
     }
 }
 

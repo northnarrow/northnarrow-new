@@ -686,6 +686,10 @@ impl<G: ExecGuards> SensorMultiplexer<G> {
         let fs_protect_rb = take_ringbuf(&mut ebpf, FS_PROTECT_RING)?;
         // Lot 2.3a: the window's records (NN-L-AT-002).
         let window_rb = take_ringbuf(&mut ebpf, WINDOW_RING)?;
+        // Lot 2.8g (the review of #688, D): what names an outsider's refused
+        // change of a file in them — the window's slot, by a descriptor of
+        // its own of this object's map
+        let window_namer = crate::anti_tamper::window_names::WindowNamer::of_object(&ebpf);
         // BUG-034: module-load observations → Event::ModuleLoad → R018.
         // Maps exist at load time (before attach), so taking it here is safe.
         let module_load_rb = take_ringbuf(&mut ebpf, "MODULE_LOAD_EVENTS")?;
@@ -813,7 +817,10 @@ impl<G: ExecGuards> SensorMultiplexer<G> {
             ),
             // Lot 2.3a: the trusted-installer window's own ring, a second
             // pump of the same source (its records are the deny hooks'),
-            // each record signed by NN-L-AT-002; never coalesced.
+            // each record signed by NN-L-AT-002; never coalesced. Lot 2.8g
+            // (the review of #688, D): an outsider's refused change of a
+            // file named here, before the bus — its frozen place, the
+            // window's root (`anti_tamper::window_names`)
             (
                 "fs_protect",
                 Pump::Thread(spawn_ring_pump::<WindowEventRaw>(
@@ -821,7 +828,10 @@ impl<G: ExecGuards> SensorMultiplexer<G> {
                     window_rb,
                     &tx,
                     &rt,
-                    no_carry,
+                    move |raw: &WindowEventRaw, mut e: Event| {
+                        window_namer.name(&mut e);
+                        no_carry(raw, e)
+                    },
                 )?),
             ),
             (
@@ -3979,6 +3989,16 @@ mod tests {
             args.contains("\"fs_protect\",") && args.contains("window_rb,"),
             "{args}"
         );
+        // lot 2.8g (the review of #688, D): each record named on the pump,
+        // by a namer of this object's window slot
+        let step = &code[pump..pump + 400];
+        assert!(
+            step.contains("window_namer.name(&mut e);"),
+            "the window pump names its records: {step}"
+        );
+        assert!(code.contains(
+            "let window_namer = crate::anti_tamper::window_names::WindowNamer::of_object(&ebpf);"
+        ));
         // the object declares it under that name
         let maps = std::fs::read_to_string(
             std::path::Path::new(env!("NN_REPO_ROOT")).join("agent-ebpf/src/window_maps.rs"),

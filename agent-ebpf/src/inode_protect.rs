@@ -1186,6 +1186,16 @@ unsafe fn try_inode_rename(ctx: &LsmContext) -> i32 {
         if frozen(old_s, FS_OP_RENAME, 0, false) || frozen(new_s, FS_OP_RENAME, old_s, false) {
             return -EPERM;
         }
+        // Lot 2.8g's second re-check (P1-B): a lifted member's rename of a
+        // file onto the frozen code from a place that does not hold it (a
+        // temporary renamed into place: ldconfig's cache, dpkg's
+        // `.dpkg-new`) — the file marked frozen by its inode for the window,
+        // so that a second name an outsider made of it before is judged as
+        // the frozen one; refused, signed, while it is mapped shared and
+        // writable
+        if crate::window_tree::member_moves_in(FS_OP_RENAME, old_s, new_s, false) {
+            return -EPERM;
+        }
         0
     }
 }
@@ -1250,6 +1260,15 @@ unsafe fn try_inode_setattr(ctx: &LsmContext) -> i32 {
         // Lot 2.3b (D5): a truncate, a mode, an owner of the system code
         // (the fix round of #654: or one that makes it code)
         if frozen(dentry as u64, FS_OP_SETATTR, 0, setattr_makes_code(setattr_iattr(ctx))) {
+            return -EPERM;
+        }
+        // Lot 2.8g's second re-check (P1-B, its mini-hunt): a lifted
+        // member's mode or owner that makes a file code where it is (made
+        // 0644, linked by an outsider, then given its execute bit) — marked
+        // frozen by its inode, refused while it is mapped shared and writable
+        if setattr_makes_code(setattr_iattr(ctx))
+            && crate::window_tree::member_moves_in(FS_OP_SETATTR, dentry as u64, dentry as u64, true)
+        {
             return -EPERM;
         }
         0
@@ -1396,6 +1415,14 @@ unsafe fn try_file_ioctl(ctx: &LsmContext, hook: u32) -> i32 {
             };
             if refused {
                 emit_attempt(FS_OP_IOCTL, key);
+                return -EPERM;
+            }
+            // Lot 2.8g's fix round: a new inode generation by a process
+            // outside the tree while a window is open (the freeze's marks
+            // are written for their inodes' generations), signed inside
+            if northnarrow_common::window_tree::generation_ioctl(cmd)
+                && crate::window_tree::opaque(crate::window_tree::nn_tree_generation_ioctl(inode as u64)) != 0
+            {
                 return -EPERM;
             }
             return 0;
@@ -1882,6 +1909,19 @@ pub fn protected_link_deny(ctx: LsmContext) -> i32 {
         // paths, for a frozen object (written through it, it would change
         // the frozen file)
         if frozen(crate::window_tree::raw_arg(&ctx, 0), FS_OP_LINK, 0, false) {
+            return -EPERM;
+        }
+        // Lot 2.8g's second re-check (P1-B, its mini-hunt): a lifted
+        // member's new name in the frozen code for a file whose other name
+        // lies outside it — marked frozen by its inode (a write through that
+        // other name judged as through the frozen one), refused while it is
+        // mapped shared and writable
+        if crate::window_tree::member_moves_in(
+            FS_OP_LINK,
+            crate::window_tree::raw_arg(&ctx, 0),
+            crate::window_tree::raw_arg(&ctx, 2),
+            false,
+        ) {
             return -EPERM;
         }
         // Lot 2.4b (fix round, F2): nor for an upgrade's staged successor,

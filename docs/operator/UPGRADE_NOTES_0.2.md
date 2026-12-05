@@ -1059,3 +1059,158 @@ drop-in that is not a multiple of the page size (a byte count such as
 systemd writes the unrounded bytes again at each later realisation of the
 unit, which the guard refuses as another value. Write memory limits in `M`
 or `G` (systemd's percentages are already page multiples).
+
+## 25. The boot chain's configuration frozen in a window; a link judged as the link (lot 2.8g)
+
+While a window per process tree is open (`nn-admin window-run`,
+`install.sh`, `uninstall.sh`, the package hooks), a process **outside** its
+tree is now refused, signed High, a change of what the rebuild of the boot
+image and the boot menu reads: `/etc/initramfs-tools`, `/etc/dracut.conf`
+and `/etc/dracut.conf.d`, `/etc/default/grub` and `/etc/default/grub.d`,
+`/etc/grub.d`, `/etc/kernel`, `/usr/share/grub` and `/etc/os-release`
+(`/etc/default` itself against a rename only). Nothing changes for the
+window's own tree (a kernel upgrade's `update-initramfs`, dracut,
+`update-grub`, `kernel-install`) nor outside a window: edit
+`/etc/default/grub` when no window is open, or as a command of your own
+window (`nn-admin window-run --key <key> -- <command>`).
+
+A window can now be refused before it opens by a **symbolic link** in a
+directory the pre-grant check reads (`/etc/apt/apt.conf.d`,
+`/etc/ld.so.conf.d`, `/etc/dnf/plugins` …) or in the boot chain's frozen
+directories above, when it leads out of the code the window freezes: to a
+file elsewhere (even one a package owns), to a name that does not exist,
+through a link that leaves it. The refusal names the link and the first
+place that is not frozen; no `--accept-foreign` digest accepts it. Replace
+the link with the file it names, or remove it. A link into the frozen
+directories, to a root-owned executable below `/usr` (Ubuntu's
+`update-notifier` kernel hook), or to `/dev/null` is not refused.
+
+Since the fix round of lot 2.8g (the review of #688):
+
+- More is frozen against processes outside the tree while a window is
+  open: Debian 13's `/usr/share/kernel` (the kernel's hooks), update-initramfs'
+  `/etc/initramfs` (`post-update.d`), `/etc/cryptsetup-initramfs`,
+  `/etc/ucf.conf`, `/etc/needrestart` (needrestart's configuration,
+  evaluated after every apt operation), EL's `/etc/selinux/config` and
+  `/etc/selinux/semanage.conf` (`/etc/selinux` itself against a rename
+  only), `/run/kernel`, and what the lab's inventory of a real boot-chain
+  upgrade found members read as code or naming code: `/etc/debconf.conf`,
+  `/etc/kernel-img.conf`, OpenSSL's configuration (`/etc/ssl/openssl.cnf`,
+  EL's `/etc/pki/tls/openssl.cnf` and its `openssl.d`, `/etc/crypto-policies` and
+  `/usr/share/crypto-policies`), `/etc/default/mdadm`, `intel-microcode`
+  and `amd64-microcode`, dpkg's `/var/lib/dpkg/tmp.ci` (a package's
+  maintainer scripts before they are installed), EL's
+  `/etc/sysconfig/kernel` and `kdump` and
+  `/etc/selinux/.config_backup`. `update-crypto-policies` is refused while
+  someone's window is open. A configuration-management run (Ansible,
+  Puppet, Salt, a cloud-init module) that edits any frozen file during
+  someone's window is refused, signed; run it outside windows, or inside
+  one of its own.
+- The freeze's marks hold their own inode only (its generation, on ext4,
+  XFS, Btrfs and F2FS): a frozen file a package replaces inside its window
+  (`ldconfig` and `/etc/ld.so.cache`) no longer leaves a mark on the next
+  object the file system gives its number to — a service's new private
+  `/tmp` directory was refused a directory inside it (seen on AlmaLinux 9
+  during `dnf reinstall chrony` in a window). While a window is open, a
+  process outside the tree that sets an inode's generation
+  (`FS_IOC_SETVERSION`, ext4's `SETVERSION` and `SWAP_BOOT`) is refused,
+  signed. A frozen place whose generation the agent cannot read for
+  another reason than "this file system keeps none" refuses the window,
+  named.
+- The kernel's map of frozen names holds 128 (was 64), the map of frozen
+  files with other names keeps each one's generation: both are pinned
+  state, set up fresh by the upgrade (as every pinned map of the freeze;
+  a rollback sets up its own).
+- A link the pre-grant check accepts through directories the freeze does
+  not name (`/usr/share/update-notifier`) now holds those directories
+  against a rename for the window (at most 16; past that the window is
+  refused, named). A `/usr/local` (or another frozen path) that is itself
+  a link to a place of your own (`/opt/local`, `/srv/local`) no longer
+  refuses the window: the places on its way are held for the window and
+  what it names is frozen like the code below `/usr`. A link that masks
+  with `/dev/null` passes only if `/dev/null` is the null device.
+
+Since the re-check of that fix round (configuration that the programs a
+window's members run apply as instructions, with the window's lifts):
+
+- Also frozen against processes outside the tree while a window is open:
+  systemd-tmpfiles' `/etc/tmpfiles.d` and `/run/tmpfiles.d` (maintainer
+  scripts and EL's file triggers run `systemd-tmpfiles --create`); the PAM
+  stacks `su` and `runuser` load (`/etc/pam.d/su`, `su-l`, `runuser`,
+  `runuser-l`, `other`) with what they include (Debian's and Ubuntu's
+  `common-auth`, `common-account`, `common-password`, `common-session`;
+  EL's `system-auth` and `postlogin`, and authselect's own files of those
+  names); `pam_env`'s `/etc/security/pam_env.conf` (and EL 9's `pam_env.conf.d`) and `/etc/environment`;
+  `/etc/login.defs` (and `login.defs.d`), `/etc/default/su`, `runuser` and
+  `login` (the `PATH` they give); what a login shell sources
+  (`/etc/profile`, `/etc/profile.d`, EL's `/etc/bashrc`); sudo's
+  `/etc/sudo.conf`. `/etc/pam.d`, `/etc/authselect` and `/etc/security`
+  themselves only against a rename: sshd's and sudo's stacks, `limits.conf`
+  and the other modules' settings stay writable. Run `authselect`,
+  `pam-auth-update` and your own edits of these files outside windows, or
+  as a command of your own window; a service that writes `/run/tmpfiles.d`
+  outside a window (`kmod-static-nodes`) is not affected.
+- A first-boot script that edits a frozen file can meet the first window
+  of `unattended-upgrades` (or `dnf-automatic`): the common cloud-init
+  `runcmd` that seds `/etc/needrestart/needrestart.conf`
+  (`$nrconf{restart}`) while `apt-daily-upgrade` runs is refused, signed
+  High, and under the alpha profile locks COMBAT against the writer. Make
+  such edits before the timers' first run, or inside a window of their own
+  (`nn-admin window-run`).
+- The kernel's maps of frozen objects and frozen names hold 256 each
+  (were 128): pinned state, set up fresh by the upgrade (a rollback sets up
+  its own).
+- A symbolic link in `/etc/tmpfiles.d`, among the PAM stacks above, or any
+  of the files above that is itself a link, is judged at the grant like
+  the boot chain's (EL's `system-auth` and `postlogin`, links to
+  authselect's own files, are held; a mask to `/dev/null` passes). The
+  links of `/etc/profile.d` are not judged (Lmod and environment-modules
+  link their shell code there).
+
+Since its second re-check:
+
+- Also frozen against processes outside the tree while a window is open:
+  the name service's configuration, `/etc/nsswitch.conf` (it names the
+  `libnss_*` modules every program that resolves an account loads, the
+  members' `su` and `sudo` among them), on EL with what it resolves to
+  (`/etc/authselect/nsswitch.conf`) and authselect's own input
+  (`/etc/authselect/user-nsswitch.conf`), each judged as a link at the
+  grant like the PAM stacks; and ldconfig's temporary cache,
+  `/etc/ld.so.cache~`. Run `authselect`, and the edits of configuration
+  management, outside windows or as a command of your own window: the
+  packages that add a name service (`libnss-*`, winbind, sssd) change it
+  inside their own window, as members.
+- A regular file a member renames or links into the frozen code from a
+  place that is not frozen whole, or makes code where it is, is frozen by
+  its inode for the rest of the window (every other name of it with it).
+  While any process maps that file shared and writable, the member's
+  change is refused, signed as an impairment (`freeze_move`, the member
+  named; NN-L-AT-001 High, never COMBAT on its own): end the mapping's
+  holder and run the package operation again.
+- NN-L-AT-002's record of an outsider's refused change of a file now
+  names the frozen place it met (the file itself, the frozen directory
+  above it, or the directory that holds a frozen name; else its device as
+  major:minor and its inode) and the window (its generation, and its
+  root's tgid, name and start). The record's JSON gains two optional
+  fields, `frozen_place` and `window_root`; an older reader ignores them.
+- No pinned map changes size or layout: the marks share the census's
+  table of second names (65,536).
+
+Since its third re-check:
+
+- A package manager's temporary of a frozen name — dpkg's
+  `<name>.dpkg-new` and `<name>.dpkg-tmp`, rpm's `<name>;<transaction id>`
+  — is judged as the frozen name itself while a window is open, and one of
+  a name of code below a prefix of code (`hook.py.dpkg-new`) as code: a
+  process outside the tree that writes, renames or removes it is refused,
+  signed High (NN-L-AT-002 names the frozen name through the temporary);
+  the window's own package operation is let through. A temporary with any
+  other name is not judged so (KNOWN_LIMITATIONS).
+- A member's refused move (`freeze_move`) names the operation refused (a
+  rename, a hard link, a change of mode or owner) and the file's device
+  and inode, and the window ring carries a new record of it,
+  NN-L-AT-002 `member_refused` (High), which names the place the file was
+  being put (an older reader of the window records shows it as an
+  unknown kind, 10). A moved file whose inode the kernel check cannot
+  read is refused, never let into the code unmarked.
+- No pinned map changes size or layout.
