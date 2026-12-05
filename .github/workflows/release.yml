@@ -213,6 +213,10 @@ jobs:
       - name: Build the .deb and .rpm packages
         run: |
           set -e
+          # the image's apt index can name a build the archive no longer
+          # serves (a 404 on a superseded qemu-user, 2026-12-05): refresh it
+          # before the job's first install (supply_chain.rs holds it)
+          sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends rpm >/dev/null
           deploy/release/mk-packages.sh dist
           (cd dist && sha256sum northnarrow_*.deb northnarrow-*.rpm >> SHA256SUMS && cat SHA256SUMS)
@@ -441,7 +445,10 @@ jobs:
         run: cd dist && sha256sum -c SHA256SUMS
 
       - name: Install rpm (rpmsign, rpmkeys)
-        run: sudo apt-get install -y --no-install-recommends rpm >/dev/null
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends rpm >/dev/null
 
       - name: Sign the .rpm with the release key
         env:

@@ -595,6 +595,47 @@ fn str_of<'a>(v: &'a support::yaml::Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(|x| x.as_str())
 }
 
+/// A runner image's apt index is as old as the image: it can name a build
+/// the archive has since removed (the release's package job, 2026-12-05:
+/// a 404 on a superseded `qemu-user`, so no package was built). Every
+/// `apt-get install` / `apt install` a workflow runs follows an
+/// `apt-get update` (or `apt update`) earlier in its job, in the same step
+/// or a step before it.
+#[test]
+fn every_apt_install_follows_an_index_refresh_in_its_job() {
+    let mut bad = Vec::new();
+    let mut installs = 0;
+    for file in workflow_files() {
+        let wf = workflow_yaml(&file);
+        for (name, job) in jobs(&wf) {
+            let mut refreshed = false;
+            for step in steps(&job) {
+                for line in str_of(&step, "run").unwrap_or("").lines() {
+                    let line = line.trim();
+                    if line.starts_with('#') {
+                        continue;
+                    }
+                    if line.contains("apt-get update") || line.contains("apt update") {
+                        refreshed = true;
+                    }
+                    if line.contains("apt-get install") || line.contains("apt install") {
+                        installs += 1;
+                        if !refreshed {
+                            bad.push(format!("{} job `{name}`: {line}", rel(&file)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(installs > 0, "no apt install found: the scan reads nothing");
+    assert!(
+        bad.is_empty(),
+        "apt installs with no `apt-get update` before them in their job:\n{}",
+        bad.join("\n")
+    );
+}
+
 /// The write scopes a job may hold, by workflow and job (SUP-004).
 const WRITE_ALLOWED: [(&str, &str, &str); 6] = [
     (".github/workflows/release.yml", "publish", "contents"),
