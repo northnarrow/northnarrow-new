@@ -17015,7 +17015,12 @@ no level changed.
       for `binfmt_misc`, `NN-L-FIM-005` for auditd's log —, the BPF
       cross-view's baseline after a restart, `deb-systemd-helper`'s
       refused `rmdir` at a purge, `NN-L-AT-002` "lift taken away").
-      SELFTEST_24
+      The sensor self-test check on Ubuntu 24.04, on an idle host: T0–T4
+      PASS — ten rounds, every sensor seen, a round's cost at most
+      14,257 µs of child CPU and 24,427 µs of the agent's checks
+      (budget 50,000 µs), the slowest event 52 ms. An earlier run, while
+      the host was busy building, signed two rounds over the budget
+      (52,893 µs at most); the idle run signed none.
 - **Lot 2.8h — the "wrong comma" rule: a refusal only of what it means,
   a High that means something (stage S2, lane K; no level change).**
   Three false refusals or false Highs of a window per process tree, seen
