@@ -836,25 +836,30 @@ not cause as an incident.
   outcome; at most 32,768 live at once, so idle threads hold none and the
   agent's memory cgroup pays 16 MiB at most, whatever the number of
   threads; past that bound a mapping is treated as one whose record the
-  kernel could not make (above). What does not hold: a local user who
-  keeps many mapping calls in flight at once, of a file of their own on a
-  file system that holds part of what the window freezes (`/var/tmp`
-  lies on one in every layout, and so does a `/tmp` that is not a
-  tmpfs), delays the trusted-installer window for as long as they keep
-  them: meanwhile every grant is refused — your package operations', and
-  both asks of a failed upgrade's rollback, which then stops at exit 4 —
-  and, inside a window, an outsider's shared writable mapping of a file
-  opened for writing on such a file system is refused too (journald's
-  files among them). What holds: no mapping is let through unjudged; each
-  refusal is signed and names its cause ("… past the cap of … mapping
-  calls between their two checks"); the files never recorded (above)
-  take no part of the bound; and once those calls end, a grant asked
-  again opens (as above). *For you:* on such a
-  refusal, find the process holding an unusual number of threads (`ps -eo
+  kernel could not make (above). Since lot 2.8i the callers whose uid is
+  not 0 (outside the agent and a window's tree) share at most 28,672 of
+  those records; the other 4,096 are root's (the package managers', the
+  installer's, journald's). Past that share an unprivileged caller's
+  shared writable mapping of a file opened for writing, on a file system
+  that holds part of what the window freezes (`/var/tmp` lies on one in
+  every layout, and so does a `/tmp` that is not a tmpfs), fails on its
+  own (`EAGAIN`), signed as an impairment, and nothing is counted: a
+  local user who keeps many mapping calls in flight at once no longer
+  delays the trusted-installer window, your package operations or a
+  failed upgrade's rollback. What does not hold: while one user keeps the
+  share full, the other unprivileged users' shared writable mappings of
+  files on those file systems fail the same way (a database's
+  shared-memory file in a home directory on the root file system); and a
+  process of uid 0 (a container's root without a user namespace too) can
+  still keep enough calls in flight to delay the window, as before (root
+  can stop the package manager anyway). What holds: no mapping is let
+  through unjudged; each refusal is signed and names its cause; the files
+  never recorded (above) take no part of the bound; and once those calls
+  end, a grant asked again opens (as above). *For you:* on such a refusal,
+  find the process holding an unusual number of threads (`ps -eo
   pid,user,nlwp,comm --sort=-nlwp | head`), end it, and ask again; a
   rollback stopped at exit 4 is finished as `INSTALL_UPGRADE_UNINSTALL.md`
-  §2 says. A per-user bound on calls in flight, and status naming the
-  largest holders, are planned. A call's end can be skipped — before Linux
+  §2 says. Status naming the largest holders is planned. A call's end can be skipped — before Linux
   6.2 while the same lock is held on its CPU, and on any kernel that can
   preempt a BPF program (fully preemptible or real-time; lazy preemption
   not verified) while another run of the same end program is preempted
@@ -885,7 +890,8 @@ not cause as an incident.
   directories or `/usr` (`findmnt`), keep windows short, and treat root's
   activity during a window as you would outside it. *Evidence:*
   `deploy/lab/adversarial/anti-tamper.sh` C120–C126i (C125, a cgroup's
-  handle, holds since lot 2.8f) and C128;
+  handle, holds since lot 2.8f) and C128 (C128h: the users' share, lot
+  2.8i); `the_users_never_take_root_s_slots`;
   `deploy/lab/adversarial/benign-in-window.sh`;
   `a_lost_mapping_s_check_refuses_the_next_grant_named_and_once`;
   `a_rollback_asks_once_more_after_a_refusal_for_the_lost_mapping_count`;
@@ -896,13 +902,21 @@ not cause as an incident.
   RHEL 9, Ubuntu 22.04 or Debian 12 it is restarted every 2 s, and each
   start pulls the agent's (`Wants=`). A failed upgrade's rollback moves
   the new role binaries aside in its window before it drops their pins
-  (lot 2.8e); an uninstall, or a package operation that stops the agent
+  (lot 2.8e; since lot 2.8i in a handover's take-down too, where it did
+  not before); an uninstall, or a package operation that stops the agent
   for its unpack, does not: once the pins are gone, the agent the loop
-  pulls starts again and attaches, and the operation stops. *For you:* on
+  pulls starts again and attaches, and the operation stops. A rollback
+  killed once the binaries are aside (a `SIGKILL`, a power loss) is
+  finished at the next boot by the watchdog unit's boot-time step (lot
+  2.8i, `INSTALL_UPGRADE_UNINSTALL.md` §2); without a reboot, run its
+  `rollback.sh` by hand (it refuses to run at boot in the boot that wrote
+  it, while the rollback may still be running). *For you:* on
   such a host, boot once with both units masked (the procedure
   `INSTALL_UPGRADE_UNINSTALL.md` §2 gives for an unfinished rollback),
   then uninstall or install. *Evidence:*
   `a_watchdog_restarting_forever_does_not_bring_the_new_agent_back_in_a_rollback`;
+  `a_handover_s_take_down_sets_the_new_role_binaries_aside_before_the_root_goes`;
+  `a_rollback_killed_after_the_move_aside_is_finished_at_the_next_boot`;
   the lab's alma9 (lot 2.8e): the rollbacks of U2 and U3 complete; the
   removal of a release whose watchdog exits at its start left the agent
   active.

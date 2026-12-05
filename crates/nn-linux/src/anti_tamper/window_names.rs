@@ -663,11 +663,12 @@ mod tests {
     #[test]
     fn a_name_not_there_yet_is_named_by_its_directory_s_frozen_names() {
         let tmp = tempfile::tempdir().unwrap();
-        for d in ["one", "many", "self", "other"] {
+        for d in ["one", "many", "self", "other", "eight"] {
             std::fs::create_dir(tmp.path().join(d)).unwrap();
         }
         let at = |d: &str| tmp.path().join(d).to_str().unwrap().to_string();
         let (one, many, own, other) = (at("one"), at("many"), at("self"), at("other"));
+        let eight = at("eight");
         let names: Vec<String> = (0..10).map(|i| format!("n{i}")).collect();
         let dirs = vec![
             (one.as_str(), vec!["runuser"]),
@@ -676,6 +677,10 @@ mod tests {
                 names.iter().map(String::as_str).collect::<Vec<_>>(),
             ),
             (own.as_str(), vec!["su", "login"]),
+            (
+                eight.as_str(),
+                names[..8].iter().map(String::as_str).collect::<Vec<_>>(),
+            ),
         ];
         let key = |p: &str| {
             let k = place_key(Path::new(p)).expect(p);
@@ -704,6 +709,15 @@ mod tests {
             place(key(&own)),
             Some(format!(
                 "{own} (the directory itself, or a new name in it: one of its frozen names ({own}/su, {own}/login) or its package manager's temporary)"
+            ))
+        );
+        // as many as are listed: all of them, no count
+        let all8: Vec<String> = names[..8].iter().map(|n| format!("{eight}/{n}")).collect();
+        assert_eq!(
+            place(key(&eight)),
+            Some(format!(
+                "a new name in {eight}: one of its frozen names ({}) or its package manager's temporary",
+                all8.join(", ")
             ))
         );
         assert_eq!(place(key(&other)), None);
