@@ -30,8 +30,10 @@
 
 use crate::wire::exe::exe_flags::{LOADER_ENV_FOREIGN, LOADER_ENV_READ, LOADER_ENV_TRACE};
 
-/// The bounds of the read: an environment with more variables, more bytes,
-/// or a variable as long as [`LOADER_ENV_VAR_MAX`], is not read.
+/// The bounds of the read: an environment of more bytes, or of more reads
+/// than [`LOADER_ENV_MAX_VARS`] — one per variable, and one more for each
+/// [`LOADER_ENV_VAR_MAX`] − 1 bytes of a longer one (read in pieces, its
+/// head classified, the rest skipped: a long `LS_COLORS`) — is not read.
 pub const LOADER_ENV_MAX_VARS: u32 = 128;
 pub const LOADER_ENV_MAX_BYTES: u64 = 32 * 1024;
 pub const LOADER_ENV_VAR_MAX: u32 = 4096;
@@ -136,13 +138,18 @@ pub fn read_flags<'a>(vars: impl IntoIterator<Item = &'a [u8]>, traced: bool) ->
         return LOADER_ENV_READ | LOADER_ENV_FOREIGN;
     }
     let (mut n, mut bytes, mut trace) = (0u32, 0u64, 0u32);
+    let piece = u64::from(LOADER_ENV_VAR_MAX);
     for v in vars {
-        n += 1;
         bytes += v.len() as u64 + 1;
-        if n > LOADER_ENV_MAX_VARS
-            || bytes > LOADER_ENV_MAX_BYTES
-            || v.len() as u64 + 1 >= u64::from(LOADER_ENV_VAR_MAX)
-        {
+        // the reads of the variable: a piece of `piece` bytes (its NUL
+        // the helper's) moves on `piece` - 1, the last one is shorter
+        let mut left = v.len() as u64 + 1;
+        while left >= piece {
+            n += 1;
+            left -= piece - 1;
+        }
+        n += 1;
+        if n > LOADER_ENV_MAX_VARS || bytes > LOADER_ENV_MAX_BYTES {
             return 0;
         }
         match classify_var(v) {
@@ -255,11 +262,37 @@ mod tests {
         let mut env: Vec<&[u8]> = many.iter().map(|v| &v[..]).collect();
         env.push(b"LD_TRACE_LOADED_OBJECTS=1");
         assert_eq!(read_flags(env.iter().copied(), false), 0, "over the bound");
-        let long = vec![b'A'; LOADER_ENV_VAR_MAX as usize];
+        // a variable longer than a read: its head classified, the rest
+        // skipped, the trace after it still seen; its pieces count
+        let trace = &b"LD_TRACE_LOADED_OBJECTS=1"[..];
+        for len in [4094, 4095, 4096, 4097, 9000] {
+            let long = vec![b'A'; len];
+            assert_eq!(
+                read_flags([&long[..], trace], false),
+                LOADER_ENV_READ | LOADER_ENV_TRACE,
+                "{len}"
+            );
+            let mut preload = b"LD_PRELOAD=".to_vec();
+            preload.resize(len, b'a');
+            assert_eq!(
+                read_flags([&preload[..], trace], false),
+                LOADER_ENV_READ | LOADER_ENV_FOREIGN,
+                "{len}"
+            );
+        }
+        // 4095 bytes and its NUL: one full read and an empty one
+        let full = vec![b'A'; 4095];
+        let mut env: Vec<&[u8]> = vec![&full[..]; 1];
+        env.extend(std::iter::repeat_n(&b"V=1"[..], 125));
+        env.push(trace);
         assert_eq!(
-            read_flags([&long[..], b"LD_TRACE_LOADED_OBJECTS=1"], false),
-            0
+            read_flags(env.iter().copied(), false),
+            LOADER_ENV_READ | LOADER_ENV_TRACE
         );
+        env.insert(0, b"W=1");
+        assert_eq!(read_flags(env.iter().copied(), false), 0, "past the reads");
+        let big = vec![b'A'; LOADER_ENV_MAX_BYTES as usize];
+        assert_eq!(read_flags([&big[..], trace], false), 0, "past the bytes");
     }
 
     #[test]

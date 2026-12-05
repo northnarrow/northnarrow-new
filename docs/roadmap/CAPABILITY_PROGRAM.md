@@ -16958,10 +16958,11 @@ no level changed.
   `dracut-install`, run by root, copying a binary with a package's narrow
   capability into its root-only `/var/tmp/dracut.XXXXXX/initramfs` has no
   verdict (it was High with a strip). (3) `R003`: the loader glibc's
-  `ldd` runs from a subshell that has exited is told by the kernel's
-  anchor of its fork (`AuthSessionTracker::anchor_identity`), recorded and
-  never killed (in COMBAT it was a `KillProcessTree` that could fail the
-  initramfs). (4) `R009`: debconf's packaged preconfigure, run as root
+  `ldd` runs to trace a staged file is told by the eBPF exec program's
+  read of the loader's own environment at its exec (the review of #690
+  replaced the first head's anchor of its fork, which any user could
+  borrow), recorded and never killed (in COMBAT it was a
+  `KillProcessTree` that could fail the initramfs). (4) `R009`: debconf's packaged preconfigure, run as root
   (its own `#!` exec, as apt's hook runs it, or the system perl's),
   running a package's `config` script under the name apt-extracttemplates
   gives it is Low whatever the lineage above it (it was High when the walk
@@ -16979,6 +16980,34 @@ no level changed.
   kernel's record of the agent's own `SIGKILL` of their own target, once,
   within the target's lifetime: about 1,440 `NN-L-AT-001` Low records a
   day per host are gone; any other fatal signal stays signed. The new decisions' mutants were all caught (57 of 57).
+  - The review of #690 (MERGE AFTER FIXES), fixed in the PR. F1/F2: the
+    first head's exemption of the `ldd` trace held for any loader whose
+    fork's anchor (a pid) was an `ldd` shell, and for the pump's argv
+    reading of a listing — a user could borrow both. The trace mode is now
+    the kernel's: the eBPF exec program, for a process whose `comm` is a
+    loader's, reads its environment as laid out at the exec
+    (`nn_loader_env`, a global function; `common::loader_env` classifies
+    each variable: `LD_TRACE_LOADED_OBJECTS` set, `ldd`'s `LD_WARN`,
+    `LD_BIND_NOW`, `LD_LIBRARY_VERSION`, `LD_VERBOSE` empty, any other
+    `LD_` foreign; not read past 128 variables or 32 KiB, refused for a
+    traced task) into `exe.flags`; the rules take a clean trace from those
+    bits alone, whoever the parent, so the anchor (a), the context (b) and
+    the trace mode (c) of the coordinator's decision come down to one fact
+    the kernel reads at the exec — the reviewer's three probes (uid 1000,
+    an intermediate child re-exec'd as `ldd`, a pid reused) are permanent
+    tests and kill; an injection into `ldd`'s subshells (F2) leaves a
+    variable the read refuses. F3: `NN-L-CHAIN-008` spares a root package
+    transaction's own fetcher (apt's methods, dnf itself, by their files),
+    no longer its whole lineage — GTFOBins' shell from `sudo apt-get` and
+    its `curl` fire again. F4: the utempter exemption needs the kernel's
+    one-writer record (`FimEvent::one_writer`); dracut's staging directory
+    must be 0700, and the packaged `cp` the helper runs when it cannot
+    clone is spared under the same conditions (F5); R009's preconfigure
+    must run with no perl option but `-w` and no `PERL5*` (the pump now
+    reads the environment of the `#!` exec too); `podman` is spared only
+    when asked to fetch; the soft egress check at start refuses to run
+    under a modprobe hook or a foreign module helper, waits 3 s, and signs
+    the modules loaded beyond its own.
   - Lab, as measured (2026-12-05, our own guests; each case on `main`
     first, then on the lot's build):
 

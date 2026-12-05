@@ -1259,7 +1259,12 @@ fn ldd_s_trace_mode_is_the_kernel_s_read_at_the_exec_alone() {
             "end - start > LOADER_ENV_MAX_BYTES",
             "while vars <= LOADER_ENV_MAX_VARS",
             "bpf_probe_read_user_str",
+            // a piece of a long variable is not classified as a new one
+            "if core::ptr::read_volatile(&(*s).cont) == 0 {",
             "match classify(&head)",
+            "core::ptr::write_volatile(&mut (*s).cont, piece as u64);",
+            "p += len as u64 - piece as u64;",
+            "vars += 1;",
         ],
     )
     .unwrap();

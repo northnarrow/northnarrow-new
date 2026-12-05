@@ -441,34 +441,51 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   - `NN-L-FIM-019` (wtmp/btmp tampered): the packaged `utempter` helper
     (libutempter's, which `script`, `tmux` and `screen` run to record a
     session) appending whole login records to `wtmp` is no longer High
-    with a kill. A write by any other program, by a copy or a replaced
-    file at its path, or one that is not an append of whole records keeps
-    the High and the kill. `systemd-update-utmp` stays exempt;
+    with a kill when the kernel's record says the helper made every write
+    since the file's last record. A write by any other program, by a copy
+    or a replaced file at its path, one that is not an append of whole
+    records, or the helper's append after another writer's write in the
+    same record keeps the High and the kill. `systemd-update-utmp` stays exempt;
     `logrotate`'s scheduled rotation stays Low, by hand High (lot 2.8a).
   - `NN-L-FIM-025` (file capability granted): `dracut-install`, the
     packaged binary run as root, copying a binary that carries a
     capability (`arping`) into the image it builds under
-    `/var/tmp/dracut.XXXXXX/initramfs/` (or `/tmp`), in a directory only
-    root can write, is no longer High with `StripFileCapability`. A
-    `setcap` there, a grant by any other program, outside such a tree or
-    of a namespaced capability keeps the strip.
-  - `R003_ExecFromVarTmp`: the dynamic loader that glibc's `ldd` runs to
-    trace a library list (`dracut-install -R` traces every file it stages
-    in `/var/tmp/dracut.*`) is recognised by the kernel's anchor of its
-    fork — the `ldd` script's shell — when the loader's parent subshell
-    has already exited: recorded, never killed. In COMBAT R003 asked a
-    `KillProcessTree` for it, and a live trace would have failed the
-    initramfs. A loader exec anchored anywhere else, or none, and any
-    direct exec from `/var/tmp`, is killed as before.
-  - `NN-L-CHAIN-008` (sudo then egress): a package transaction's download
-    (`sudo apt-get`'s `http` method, `sudo dnf`) and the packaged `podman`'s
-    own pull of an image have no verdict here; `NN-L-NET-008` still records
-    the transaction's flow. A `curl` or a shell under sudo, a container's
-    own process, a copy of podman, a package manager run by a user keep the
-    record.
+    `/var/tmp/dracut.XXXXXX/initramfs/` (or `/tmp`), in a staging
+    directory root's and open to no one else (`mktemp -d`'s 0700), is no
+    longer High with `StripFileCapability` — nor the packaged `cp` that
+    such a run forks and executes when the file system cannot clone the
+    file (ext4). A `setcap` there, a grant by any other program (a `cp` the
+    helper did not run), into a staging directory others can reach,
+    outside such a tree or of a namespaced capability keeps the strip.
+  - `R003_ExecFromVarTmp`/`R004`: the dynamic loader that glibc's `ldd`
+    runs to trace a library list (`dracut-install -R` traces every file it
+    stages in `/var/tmp/dracut.*`) is told by the kernel's read of the
+    loader's own environment at its exec (the eBPF exec program, before
+    its first instruction): `LD_TRACE_LOADED_OBJECTS` set, `ldd`'s own
+    variables empty, no other `LD_` variable (`LD_PRELOAD`, `LD_AUDIT`,
+    `LD_LIBRARY_PATH`, …), the environment read whole and the process not
+    traced. Such a trace maps the file and runs none of its code: recorded
+    Medium, never killed — in COMBAT R003 asked a `KillProcessTree` for
+    it, and a live trace would have failed the initramfs. Any other loader
+    exec of a file in `/var/tmp` or `/dev/shm` — whatever its parent or
+    lineage, whoever runs it (a user's copy of `ldd`, an `ldd` whose
+    subshell another variable reaches), and any direct exec from
+    `/var/tmp` — is killed as before. The pump's argv reading of a
+    listing no longer counts (any user could write that argv).
+  - `NN-L-CHAIN-008` (sudo then egress): a root package transaction's own
+    download — apt's method binaries, `dnf` itself, by the files the
+    kernel executed — and the packaged `podman` asked to fetch an image
+    (`pull`, `run`, `create`, `build`) have no verdict here. Every other
+    process of the transaction keeps the record (a shell a pager or a hook
+    of `sudo apt-get` escaped to, the `curl` it runs, a scriptlet), and so
+    do a `curl` or a shell under sudo, `podman push`/`login`/a remote
+    engine, a container's own process, a copy of podman, a package manager
+    run by a user. (`NN-L-NET-008` records only a staging image's flow: it
+    does not record these.)
   - `R009_RootExecFromUserPath`: debconf's preconfigure (the packaged
     `/usr/sbin/dpkg-preconfigure`, run by its path as apt's hook runs it or
-    by the system's perl, as root)
+    by the system's perl with no option but `-w`, as root, with no
+    `PERL5OPT`/`PERL5LIB` in its environment)
     running a package's `config` script as apt extracts it
     (`/tmp/<package>.config.XXXXXX`) is recorded at Low, whatever the
     lineage above it — the High of an apt run whose lineage walk broke (an
@@ -492,7 +509,14 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   agent now has `nft --check` the drop ruleset at its start, before its
   programs attach: the kernel loads what the rule needs while no judge
   runs, nothing is applied, and a rejection is the boot's signed
-  degradation (`soft egress unavailable: …`).
+  degradation (`soft egress unavailable: …`). The check runs only when the
+  kernel's module helper is the system's `modprobe` and the modprobe
+  configuration hooks none of its modules (an `install`, a `softdep`, an
+  `alias` of the kernel's requests for them: otherwise not run, signed
+  `soft egress not checked at the agent's start: …`); `nft` is waited for
+  3 s at most (past it: the same signed degradation, the start goes on);
+  a module loaded while it ran beyond the ones the drop rule needs is
+  named in a signed record.
 - Lot 2.8h: **systemd's default I/O weight is no longer refused in the
   agent's slice.** On AlmaLinux 9 (systemd 252, BFQ registered) a package
   transaction made systemd enable the `io` controller at the root for a

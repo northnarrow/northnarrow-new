@@ -466,9 +466,11 @@ pub(super) const DOCS: &[RuleDoc] = &[
             systemd-update-utmp, getty and agetty, display managers, su, sudo, lastlog) is exempt \
             by kernel-resolved exe. Lot 2.8j: libutempter's helper (the packaged `utempter`, \
             which `script`, `tmux` and `screen` run to record a session) appending whole login \
-            records is no tamper (no record); another program that writes login records, a copy \
-            or a replaced file at the helper's path, or a write that is not an append of whole \
-            records is killed. Lot 373: the packaged \
+            records, the kernel's record saying it made every write since the file's last \
+            record, is no tamper (no record); another program that writes login records, a copy \
+            or a replaced file at the helper's path, a write that is not an append of whole \
+            records, or the helper's append after another writer's write in the same record is \
+            killed. Lot 373: the packaged \
             systemd-update-utmp's shutdown record, its process gone by the judgement, is told by \
             what the kernel recorded at the write (its image, root, the file's only writer — one \
             process running one image at every write — its unit's cgroup or a cgroup removed \
@@ -637,9 +639,11 @@ pub(super) const DOCS: &[RuleDoc] = &[
             recorded and kept; a namespaced capability (a rootless container build) is recorded \
             at Medium. Lot 2.8j: the packaged `dracut-install`, run by root, copying a binary \
             with a narrow capability (`arping`) into the image it builds \
-            (`/var/tmp/dracut.XXXXXX/initramfs/…`, or under `/tmp`, a directory only root can \
-            write) is no grant (no record, kept); `setcap` there, another program, another tree \
-            or a wider capability keep the strip.",
+            (`/var/tmp/dracut.XXXXXX/initramfs/…`, or under `/tmp`, in a staging directory \
+            root's and open to no one else: 0700) is no grant (no record, kept), nor is the \
+            packaged `cp` such a run forks and executes when the file system cannot clone the \
+            file (ext4); `setcap` there, another program, a staging directory others can reach, \
+            another tree or a wider capability keep the strip.",
         how_to_test: "`cp /usr/bin/python3 /tmp/nn-py && sudo systemd-run --wait setcap \
             cap_setuid+ep /tmp/nn-py`; `getcap /tmp/nn-py` then prints nothing; expect Critical, \
             StripFileCapability.",

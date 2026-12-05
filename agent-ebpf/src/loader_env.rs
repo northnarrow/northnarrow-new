@@ -20,12 +20,14 @@ use crate::btf_offsets::{
     MM_STRUCT_ENV_END_OFFSET, MM_STRUCT_ENV_START_OFFSET, TASK_STRUCT_MM_OFFSET, TASK_STRUCT_PTRACE_OFFSET,
 };
 
-/// One variable read whole (the classification reads its first 32 bytes),
-/// and the trace variable seen — in map memory, so the verifier's states
-/// of the loop do not double with it.
+/// One read of a variable (the classification reads its first 32 bytes),
+/// the trace variable seen, and whether the last read was a piece of a
+/// longer variable — in map memory, so the verifier's states of the loop
+/// do not double with them.
 #[repr(C)]
 pub struct LoaderEnvScratch {
     pub trace: u64,
+    pub cont: u64,
     pub var: [u8; LOADER_ENV_VAR_MAX as usize],
 }
 
@@ -103,6 +105,7 @@ unsafe fn loader_env() -> u64 {
             return 0;
         };
         core::ptr::write_volatile(&mut (*s).trace, 0);
+        core::ptr::write_volatile(&mut (*s).cont, 0);
         let var = (*s).var.as_mut_ptr();
         let mut p = start;
         let mut vars = 0u32;
@@ -111,21 +114,27 @@ unsafe fn loader_env() -> u64 {
                 return LOADER_ENV_READ as u64 | core::ptr::read_volatile(&(*s).trace);
             }
             let len = generated::bpf_probe_read_user_str(var as *mut c_void, LOADER_ENV_VAR_MAX, p as *const c_void);
-            if len <= 0 || len as u32 >= LOADER_ENV_VAR_MAX {
+            if len <= 0 {
                 return 0;
             }
-            let head = [
-                core::ptr::read_volatile(var as *const u64),
-                core::ptr::read_volatile(var.add(8) as *const u64),
-                core::ptr::read_volatile(var.add(16) as *const u64),
-                core::ptr::read_volatile(var.add(24) as *const u64),
-            ];
-            match classify(&head) {
-                VAR_FOREIGN => return (LOADER_ENV_READ | LOADER_ENV_FOREIGN) as u64,
-                VAR_TRACE => core::ptr::write_volatile(&mut (*s).trace, LOADER_ENV_TRACE as u64),
-                _ => {}
+            // a read as long as the buffer is a piece of a longer variable:
+            // its NUL the helper's, the next read goes on from its last byte
+            let piece = len as u32 >= LOADER_ENV_VAR_MAX;
+            if core::ptr::read_volatile(&(*s).cont) == 0 {
+                let head = [
+                    core::ptr::read_volatile(var as *const u64),
+                    core::ptr::read_volatile(var.add(8) as *const u64),
+                    core::ptr::read_volatile(var.add(16) as *const u64),
+                    core::ptr::read_volatile(var.add(24) as *const u64),
+                ];
+                match classify(&head) {
+                    VAR_FOREIGN => return (LOADER_ENV_READ | LOADER_ENV_FOREIGN) as u64,
+                    VAR_TRACE => core::ptr::write_volatile(&mut (*s).trace, LOADER_ENV_TRACE as u64),
+                    _ => {}
+                }
             }
-            p += len as u64;
+            core::ptr::write_volatile(&mut (*s).cont, piece as u64);
+            p += len as u64 - piece as u64;
             vars += 1;
         }
         0

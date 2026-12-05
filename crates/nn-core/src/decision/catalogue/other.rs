@@ -304,16 +304,19 @@ pub(super) const DOCS: &[RuleDoc] = &[
                    never shadows a blocking rule on the same flow.",
         false_positives: "Routine administration: configuration management with `become: \
                           sudo`, any sudo'd tool that reaches the network. Hence Medium and Log \
-                          only. Lot 2.8j: a package transaction's download (`sudo apt-get`'s \
-                          `http` method, `sudo dnf`: NN-L-NET-008 records it) and the packaged \
-                          `podman`'s own pull (its file at /usr/bin/podman, no interpreter) \
-                          have no verdict here; a container's process, a copy of podman, a \
-                          package manager run by a user keep the record.",
+                          only. Lot 2.8j: a root package transaction's own download (apt's \
+                          method binaries, `dnf` itself, by the files the kernel executed) and \
+                          the packaged `podman` asked to fetch an image (`pull`, `run`, \
+                          `create`, `build`; its file at /usr/bin/podman) have no verdict here; \
+                          any other process of the transaction (a shell escaped from `sudo \
+                          apt-get`, its `curl`), `podman push`, a container's process, a copy of \
+                          podman, a package manager run by a user keep the record (NN-L-NET-008 \
+                          records only a staging image's flow).",
         how_to_test: "`sudo curl -s http://example.org/ >/dev/null` from a login shell.",
         tests: &[
             "crates/nn-core/src/decision/rules/chain.rs::chain008_cross_pid_privesc_exfil_fires",
             "crates/nn-core/src/decision/rules/chain.rs::chain008_is_informational_log_not_kill",
-            "crates/nn-core/src/decision/rules/chain.rs::chain008_spares_a_package_transaction_s_download",
+            "crates/nn-core/src/decision/rules/chain.rs::chain008_spares_a_package_transaction_s_own_download_only",
             "crates/nn-core/src/decision/rules/chain.rs::chain008_spares_only_the_packaged_podman_s_pull_and_the_transaction",
             "agent/tests/detection_rules_at_scale_privileged_e2e.rs::chain_privesc_then_descendant_egress_trips_chain_008",
         ],

@@ -1662,6 +1662,31 @@ not cause as an incident.
   `a_listed_program_s_auditing_libraries_are_read_from_the_file_it_maps`;
   `a_loader_operand_through_a_symbolic_link_is_placed_where_the_kernel_finds_it`;
   lot 370.
+- **`ldd`'s trace of a staged file is told by the loader's environment
+  at its exec (lot 2.8j).** glibc's `ldd` runs the dynamic loader in its
+  trace mode (`LD_TRACE_LOADED_OBJECTS`), which maps the file and runs
+  none of its code; dracut traces every file it stages in
+  `/var/tmp/dracut.*` so. The eBPF exec program reads the environment of
+  a process whose name is a loader's (`ld-*`) as the kernel laid it out,
+  before its first instruction: the trace variable set, `ldd`'s own
+  variables empty, no other `LD_` variable. Such an exec of a file in
+  `/var/tmp` or `/dev/shm` is recorded Medium, never killed; any other is
+  judged as run, whoever runs it. What remains: a process allowed to
+  write the loader's memory (`ptrace` or `/proc/<pid>/mem` over it: its
+  own user where Yama allows it — its parent, under Yama's default — or
+  root) could change the environment between the exec and the loader's
+  read of it, a race of microseconds — a process traced at its exec is
+  refused, a write after it is not seen; an environment past 32 KiB or 128
+  variables (one longer than 4 KiB counts once a piece), or a loader run
+  under another name, is never a trace (judged
+  as run: a false kill, not a miss); a library a traced program names as
+  its auditor (`DT_AUDIT`) runs in the trace mode too and is recorded
+  Medium, not killed. *Evidence:*
+  `dracut_s_ldd_trace_is_told_by_the_kernel_s_read_of_its_environment`;
+  `a_loader_exec_from_var_tmp_not_read_as_ldd_s_is_killed_whatever_its_lineage`;
+  `a_loader_s_environment_not_ldd_s_alone_is_no_trace`;
+  `only_ldd_s_own_environment_is_a_clean_trace`;
+  `ldd_s_trace_mode_is_the_kernel_s_read_at_the_exec_alone`; lot 2.8j.
 - **A file of the FIM watch list absent at the start.** Its creation is an
   event with its writer, judged as a change of the file would be. Some ways
   a watched file first appears are reported later with no writer, or not
@@ -1878,12 +1903,45 @@ lists the known false positives of each rule.
   install, took the posture to COMBAT, and NEUTRALIZE signed attempted
   kills and quarantines of benign processes (the targets had already
   exited). The `utempter` helper of `script -qec` (the terminal
-  `install.sh` needs) was a kill target too (`NN-L-FIM-019`). The
-  `alpha` profile records instead of acting, by design
+  `install.sh` needs) was a kill target too (`NN-L-FIM-019`) until lot
+  2.8j, which spares the packaged helper's own append (the entry below).
+  The `alpha` profile records instead of acting, by design
   ([`ALPHA_PROFILE.md`](ALPHA_PROFILE.md)); the harness itself ran only
-  `enforcing`. The noise and
-  COMBAT-safety work that fixes them is planned right after
-  `v0.1.2-alpha`. *Evidence:* lot 2.8a.
+  `enforcing`. The rest of the noise and COMBAT-safety work is planned
+  right after `v0.1.2-alpha`. *Evidence:* lot 2.8a;
+  `the_packaged_utempter_appending_login_records_is_no_tamper`.
+- **The exemptions of lot 2.8j trust a process's own identity, and what
+  it may still be made to do.** Each holds for one packaged program, by
+  the file the kernel executed (its device and inode at its packaged
+  path), as root where root runs it — never for a lineage or a name.
+  What remains, each needing root (or, for wtmp, the `utmp` group):
+  - `NN-L-FIM-019`: the packaged `utempter`'s append of whole records is
+    spared when the kernel's record says it made every write since the
+    file's last record; the marker is not atomic, so a write racing the
+    helper's can be lost from it. A login's own write in the same record
+    as a terminal's helper keeps the High (two writers). Other login
+    writers (`sddm-helper`, `cockpit-session`, `xrdp-sesman`, `dropbear`,
+    FTP and Samba sessions, `pppd`) are not yet known to the rule: under
+    `enforcing`, each draws High and a kill.
+  - `NN-L-FIM-025`: `dracut-install` (or the packaged `cp` it runs) copies
+    a file with the capability the file already carries; nothing compares
+    the copy's capability with the source's — a capability binary root
+    placed where dracut picks it up is copied into the image unrecorded
+    (the image is root's, in a 0700 directory).
+  - `R009`: the packaged preconfigure judges no package of its own: root
+    running it on a crafted package gets Low for the `config` script it
+    names.
+  - `NN-L-CHAIN-008`: code loaded into the package manager's own process
+    (a dnf plugin, an apt method or configuration of root's) or into
+    `podman pull` (a registry of root's choosing) leaves the host
+    unrecorded by this rule; `skopeo` and `buildah` under `sudo` still
+    draw the Medium record.
+  *Evidence:* `a_write_of_wtmp_that_is_not_the_packaged_utempter_s_append_keeps_the_kill`;
+  `a_grant_that_is_not_dracut_s_own_copy_keeps_the_strip`;
+  `a_root_exec_from_tmp_that_is_not_debconf_s_preconfigure_keeps_the_kill`;
+  `chain008_spares_a_package_transaction_s_own_download_only`;
+  `chain008_spares_only_the_packaged_podman_s_pull_and_the_transaction`;
+  lot 2.8j.
 - **Expected on a quiet host, at Low:** one `NN-L-BPF-002` at each start
   of the agent or the watchdog; records at boot for systemd's own BPF
   programs; logrotate's daily run; on Debian 13 and Ubuntu 26.04 cloud
@@ -2321,10 +2379,20 @@ lists the known false positives of each rule.
   is the boot's signed degradation `soft egress unavailable: …`, and each
   COMBAT reports its soft egress failed, as before; a module removed
   after the start (`modprobe -r nft_socket`) is refused again at the next
-  COMBAT, until the agent restarts. ISOLATE's modules are not checked
-  this way (the entry above). *Evidence:*
+  COMBAT, until the agent restarts. The check loads `nft_socket` at every
+  start, whether COMBAT ever comes or not. It is not run (signed `soft
+  egress not checked at the agent's start: …`) when the kernel's module
+  helper is not the system's `modprobe` or the modprobe configuration has
+  an `install`, `softdep` or `alias` line on its modules — a hook
+  elsewhere (`modules-load.d`, a helper a `.conf` file outside those
+  directories names) is not looked for; `nft` is waited for 3 s; a module
+  loaded while it ran beyond the drop rule's is signed by name (another
+  process's load at the same moment is named too). ISOLATE's modules are
+  not checked this way (the entry above). *Evidence:*
   `the_start_check_carries_the_drop_rulesets_expressions`;
-  `the_soft_egress_is_checked_before_the_programs_attach`; lot 2.8j.
+  `the_soft_egress_is_checked_before_the_programs_attach`;
+  `the_start_s_check_runs_no_hook_and_names_what_it_loaded`;
+  `a_modprobe_hook_on_the_check_s_modules`; lot 2.8j.
 - **Prerequisites.** Kernel BTF (`/sys/kernel/btf/vmlinux`), `bpf` in the
   active LSM list, bpffs at `/sys/fs/bpf`, systemd, `nft`. Without the BPF
   LSM the agent refuses to start. Only the override
