@@ -1163,7 +1163,12 @@ pub const MOVED_REFUSE: u8 = 2;
 /// unread) is above 0 or cannot be read ([`MOVED_REFUSE`]). A directory, a
 /// link or a device moves no content another name could change.
 #[inline(always)]
-pub const fn moved_verdict(mode: u16, into_frozen: bool, from_frozen: bool, mapped: Option<u32>) -> u8 {
+pub const fn moved_verdict(
+    mode: u16,
+    into_frozen: bool,
+    from_frozen: bool,
+    mapped: Option<u32>,
+) -> u8 {
     let regular = mode == 0 || mode & S_IFMT == S_IFREG;
     if !regular || !into_frozen || from_frozen {
         return MOVED_LET;
@@ -3773,11 +3778,19 @@ mod tests {
         const CHR: u16 = 0o020_644;
         let reg: u16 = 0o100_644;
         assert_eq!(moved_verdict(reg, true, false, Some(0)), MOVED_MARK);
-        assert_eq!(moved_verdict(0, true, false, Some(0)), MOVED_MARK, "unread mode");
+        assert_eq!(
+            moved_verdict(0, true, false, Some(0)),
+            MOVED_MARK,
+            "unread mode"
+        );
         // a sealed memfd's count is below 0: no writable mapping
         assert_eq!(moved_verdict(reg, true, false, Some(u32::MAX)), MOVED_MARK);
         assert_eq!(moved_verdict(reg, true, false, Some(1)), MOVED_REFUSE);
-        assert_eq!(moved_verdict(reg, true, false, None), MOVED_REFUSE, "unread count");
+        assert_eq!(
+            moved_verdict(reg, true, false, None),
+            MOVED_REFUSE,
+            "unread count"
+        );
         for (mode, into, from) in [
             (reg, false, false),
             (reg, true, true),
@@ -3786,8 +3799,16 @@ mod tests {
             (LNK, true, false),
             (CHR, true, false),
         ] {
-            assert_eq!(moved_verdict(mode, into, from, Some(1)), MOVED_LET, "{mode:o} {into} {from}");
-            assert_eq!(moved_verdict(mode, into, from, None), MOVED_LET, "{mode:o} {into} {from}");
+            assert_eq!(
+                moved_verdict(mode, into, from, Some(1)),
+                MOVED_LET,
+                "{mode:o} {into} {from}"
+            );
+            assert_eq!(
+                moved_verdict(mode, into, from, None),
+                MOVED_LET,
+                "{mode:o} {into} {from}"
+            );
         }
         assert!(!moved_refuses(MOVED_LET, false));
         assert!(!moved_refuses(MOVED_MARK, true));

@@ -1785,7 +1785,8 @@ impl FsProtectOperation {
             | Self::AncestorRename
             | Self::FreezeMount
             | Self::FreezeHandle
-            | Self::FreezeHold => true,
+            | Self::FreezeHold
+            | Self::FreezeMove => true,
             Self::BpfMap
             | Self::BpfLink
             | Self::Signal
@@ -3121,10 +3122,11 @@ mod tests {
     fn a_change_of_a_file_is_the_freeze_s_operations() {
         use crate::wire::{
             FS_OP_BPF_MAP, FS_OP_CGROUP_MOVE, FS_OP_CREATE, FS_OP_FREEZE_HANDLE, FS_OP_FREEZE_HOLD,
-            FS_OP_FREEZE_MOUNT, FS_OP_IOCTL, FS_OP_LINK, FS_OP_MKDIR, FS_OP_MKNOD, FS_OP_MOUNT,
-            FS_OP_OOM_ADJ, FS_OP_PTRACE, FS_OP_PTRACE_READ, FS_OP_READ, FS_OP_RENAME, FS_OP_RMDIR,
-            FS_OP_SETATTR, FS_OP_SHARED_MAP, FS_OP_SHARED_MAP_UNFOLLOWED, FS_OP_SIGNAL,
-            FS_OP_SYMLINK, FS_OP_SYSCTL_VALUE, FS_OP_UNLINK, FS_OP_WRITE, FS_OP_XATTR,
+            FS_OP_FREEZE_MOUNT, FS_OP_FREEZE_MOVE, FS_OP_IOCTL, FS_OP_LINK, FS_OP_MKDIR,
+            FS_OP_MKNOD, FS_OP_MOUNT, FS_OP_OOM_ADJ, FS_OP_PTRACE, FS_OP_PTRACE_READ, FS_OP_READ,
+            FS_OP_RENAME, FS_OP_RMDIR, FS_OP_SETATTR, FS_OP_SHARED_MAP,
+            FS_OP_SHARED_MAP_UNFOLLOWED, FS_OP_SIGNAL, FS_OP_SYMLINK, FS_OP_SYSCTL_VALUE,
+            FS_OP_UNLINK, FS_OP_WRITE, FS_OP_XATTR,
         };
         for byte in [
             FS_OP_UNLINK,
@@ -3144,6 +3146,7 @@ mod tests {
             FS_OP_FREEZE_MOUNT,
             FS_OP_FREEZE_HANDLE,
             FS_OP_FREEZE_HOLD,
+            FS_OP_FREEZE_MOVE,
         ] {
             assert!(
                 FsProtectOperation::from_wire(byte).changes_a_file(),

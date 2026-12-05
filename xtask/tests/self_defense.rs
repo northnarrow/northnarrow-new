@@ -1517,12 +1517,21 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
     .unwrap();
     in_order(
         body(&w, "name_frozen"),
-        &["nn_tree_name_frozen_at(", "if !sign {", "return 1;", "emit_attempt("],
+        &[
+            "nn_tree_name_frozen_at(",
+            "if !sign {",
+            "return 1;",
+            "emit_attempt(",
+        ],
     )
     .unwrap();
     let step = body(&w, "nn_tree_freeze_step");
     assert_eq!(step.matches("emit_attempt(").count(), 2, "{step}");
-    assert_eq!(step.matches("if op & FREEZE_ASK == 0 {").count(), 2, "{step}");
+    assert_eq!(
+        step.matches("if op & FREEZE_ASK == 0 {").count(),
+        2,
+        "{step}"
+    );
     in_order(
         body(&w, "walk_body"),
         &[
