@@ -228,7 +228,7 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
     needrestart's configuration (`/etc/needrestart`, Perl, evaluated after
     every apt operation), debconf's `/etc/debconf.conf`, the kernel's
     `/etc/kernel-img.conf`, OpenSSL's configuration (`/etc/ssl/openssl.cnf`,
-    EL's `/etc/pki/tls/openssl.cnf` and the crypto policies it includes,
+    EL's `/etc/pki/tls/openssl.cnf` and its `openssl.d` and the crypto policies it includes,
     `/etc/crypto-policies`, `/usr/share/crypto-policies`: it can name a
     module the library loads into a Python member), the files of
     `/etc/default` an initramfs hook sources that only their package writes
@@ -244,7 +244,7 @@ and runs a command in it (`nn-admin window-run --key <key> -- <command>
     (`/etc/pam.d/su`, `su-l`, `runuser`, `runuser-l`, `other`) with what
     they include (Debian's and Ubuntu's `common-auth`, `-account`,
     `-password`, `-session`; EL's `system-auth`, `postlogin` and
-    authselect's own), `pam_env`'s `/etc/security/pam_env.conf` and
+    authselect's own), `pam_env`'s `/etc/security/pam_env.conf` (and EL 9's `pam_env.conf.d`) and
     `/etc/environment`, `/etc/login.defs` and `login.defs.d`,
     `/etc/default/su`, `runuser` and `login`, what a login shell sources
     (`/etc/profile`, `/etc/profile.d`, EL's `/etc/bashrc`) and sudo's

@@ -658,10 +658,12 @@ not cause as an incident.
   kernel-install plugin reads: the tuned daemon writes it), dkms's configuration
   and the module sources it
   builds from (`/etc/dkms`, `/usr/src`), and the module loader's
-  configuration (`/etc/modprobe.d`, copied into the image, read by a
-  member's `modprobe`) — not frozen, so a change of them
+  configuration (`/etc/modprobe.d`, `/run/modprobe.d`, copied into the
+  image, read by a member's `modprobe`) — not frozen, so a change of them
   outside the tree during a window runs when a member rebuilds the boot
-  image (a kernel upgrade); likewise the hook directories of other
+  image (a kernel upgrade), and a `modprobe` a maintainer script runs
+  carries out the `install` lines of the module loader's configuration at
+  once; likewise the hook directories of other
   packages' tools a maintainer script runs (`/etc/ca-certificates/update.d`,
   run by `update-ca-certificates`: the lab's inventory of what members run
   and read covers the boot chain's upgrade, needrestart, EL's SELinux

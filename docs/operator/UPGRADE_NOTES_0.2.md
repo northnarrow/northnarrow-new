@@ -1096,7 +1096,7 @@ Since the fix round of lot 2.8g (the review of #688):
   only), `/run/kernel`, and what the lab's inventory of a real boot-chain
   upgrade found members read as code or naming code: `/etc/debconf.conf`,
   `/etc/kernel-img.conf`, OpenSSL's configuration (`/etc/ssl/openssl.cnf`,
-  EL's `/etc/pki/tls/openssl.cnf`, `/etc/crypto-policies` and
+  EL's `/etc/pki/tls/openssl.cnf` and its `openssl.d`, `/etc/crypto-policies` and
   `/usr/share/crypto-policies`), `/etc/default/mdadm`, `intel-microcode`
   and `amd64-microcode`, dpkg's `/var/lib/dpkg/tmp.ci` (a package's
   maintainer scripts before they are installed), EL's
@@ -1140,7 +1140,7 @@ window's members run apply as instructions, with the window's lifts):
   `runuser-l`, `other`) with what they include (Debian's and Ubuntu's
   `common-auth`, `common-account`, `common-password`, `common-session`;
   EL's `system-auth` and `postlogin`, and authselect's own files of those
-  names); `pam_env`'s `/etc/security/pam_env.conf` and `/etc/environment`;
+  names); `pam_env`'s `/etc/security/pam_env.conf` (and EL 9's `pam_env.conf.d`) and `/etc/environment`;
   `/etc/login.defs` (and `login.defs.d`), `/etc/default/su`, `runuser` and
   `login` (the `PATH` they give); what a login shell sources
   (`/etc/profile`, `/etc/profile.d`, EL's `/etc/bashrc`); sudo's

@@ -533,6 +533,9 @@ pub const FROZEN: &[(&str, Freeze)] = &[
     ("/etc/pki", Freeze::SelfOnly),
     ("/etc/pki/tls", Freeze::SelfOnly),
     ("/etc/pki/tls/openssl.cnf", Freeze::Subtree),
+    // lot 2.8g's second re-check (G): the drop-ins EL 9's openssl.cnf
+    // includes (absent: frozen by its name)
+    ("/etc/pki/tls/openssl.d", Freeze::Subtree),
     ("/etc/crypto-policies", Freeze::Subtree),
     ("/usr/share/crypto-policies", Freeze::Subtree),
     ("/etc/sysconfig", Freeze::SelfOnly),
@@ -588,6 +591,9 @@ pub const FROZEN: &[(&str, Freeze)] = &[
     ("/etc/authselect/postlogin", Freeze::Subtree),
     ("/etc/security", Freeze::SelfOnly),
     ("/etc/security/pam_env.conf", Freeze::Subtree),
+    // lot 2.8g's second re-check (G): pam_env's drop-ins, which EL 9's
+    // libpam reads through libeconf (absent: frozen by its name)
+    ("/etc/security/pam_env.conf.d", Freeze::Subtree),
     ("/etc/environment", Freeze::Subtree),
     ("/etc/login.defs", Freeze::Subtree),
     ("/etc/login.defs.d", Freeze::Subtree),
@@ -1123,6 +1129,7 @@ mod window_flow_tests {
             "/etc/kernel-img.conf",
             "/etc/ssl/openssl.cnf",
             "/etc/pki/tls/openssl.cnf",
+            "/etc/pki/tls/openssl.d",
             "/etc/crypto-policies",
             "/usr/share/crypto-policies",
             "/etc/sysconfig/kernel",
@@ -1226,6 +1233,7 @@ mod window_flow_tests {
             "/etc/authselect/system-auth",
             "/etc/authselect/postlogin",
             "/etc/security/pam_env.conf",
+            "/etc/security/pam_env.conf.d",
             "/etc/environment",
             "/etc/login.defs",
             "/etc/login.defs.d",
