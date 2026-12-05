@@ -1592,7 +1592,8 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
     )
     .unwrap();
     assert!(
-        !body(&w, "nn_tree_moved_in").contains("DENTRY_D_INODE_OFFSET))) else {\n            return 0;"),
+        !body(&w, "nn_tree_moved_in")
+            .contains("DENTRY_D_INODE_OFFSET))) else {\n            return 0;"),
         "an unread inode lets the move through"
     );
     in_order(
@@ -1741,7 +1742,10 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
     assert!(w.contains(
         "#[unsafe(no_mangle)]\n#[inline(never)]\npub extern \"C\" fn nn_tree_code_tail(last: u64, prev: u64, n: u64) -> u64 {"
     ));
-    assert!(body(&w, "nn_tree_code_tail").contains("u64::from(code_name_tail(last, prev, (n & 0xff) as usize))"));
+    assert!(
+        body(&w, "nn_tree_code_tail")
+            .contains("u64::from(code_name_tail(last, prev, (n & 0xff) as usize))")
+    );
     assert!(body(&w, "nn_tree_frozen_walk").contains("walk_body(dentry, operation, request)"));
     in_order(
         body(&w, "walk_body"),

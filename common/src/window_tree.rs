@@ -3623,7 +3623,10 @@ mod tests {
         }
         assert_eq!(freeze_move_parts(dev), (dev as u32, 0));
         // a device word with high bits set keeps only the kernel's 32
-        assert_eq!(freeze_move_parts(freeze_move_word(u64::MAX, FS_OP_LINK)), (u32::MAX, FS_OP_LINK));
+        assert_eq!(
+            freeze_move_parts(freeze_move_word(u64::MAX, FS_OP_LINK)),
+            (u32::MAX, FS_OP_LINK)
+        );
     }
 
     /// Lot 2.8g's third re-check (N1, named): a package manager's
@@ -3641,7 +3644,10 @@ mod tests {
             ("a;00000000", "a"),
             ("nsswitch.conf;deadbeef", "nsswitch.conf"),
             ("x.dpkg-new.dpkg-new", "x.dpkg-new"),
-            ("a-frozen-name-of-thirty-one-byt.dpkg-new", "a-frozen-name-of-thirty-one-byt"),
+            (
+                "a-frozen-name-of-thirty-one-byt.dpkg-new",
+                "a-frozen-name-of-thirty-one-byt",
+            ),
         ] {
             assert_eq!(temp_stem(n.as_bytes()), Some(stem.as_bytes()), "{n}");
             let (l, p, k) = words(n);
@@ -3680,7 +3686,13 @@ mod tests {
         ] {
             assert!(freeze_name_is_code(n.as_bytes()), "{n}");
         }
-        for n in ["README.dpkg-new", "x.json;6578abcd", "x.py.dpkg-old", "x.py.rpmnew", "x.dpkg-new"] {
+        for n in [
+            "README.dpkg-new",
+            "x.json;6578abcd",
+            "x.py.dpkg-old",
+            "x.py.rpmnew",
+            "x.dpkg-new",
+        ] {
             assert!(!freeze_name_is_code(n.as_bytes()), "{n}");
         }
         assert!(freeze_name_is_code(b"x.py") && !freeze_name_is_code(b"x.txt"));

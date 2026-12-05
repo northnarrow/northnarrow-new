@@ -404,7 +404,12 @@ fn no_lsm_program_s_own_code_negates() {
             continue;
         }
         lsm += 1;
-        let own = starts.iter().copied().filter(|s| *s > 0).min().unwrap_or(insns.len());
+        let own = starts
+            .iter()
+            .copied()
+            .filter(|s| *s > 0)
+            .min()
+            .unwrap_or(insns.len());
         let negs = insns[..own.min(insns.len())]
             .iter()
             .filter(|i| i[0] == 0x87 || i[0] == 0x84)

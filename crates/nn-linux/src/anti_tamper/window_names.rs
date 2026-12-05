@@ -525,7 +525,13 @@ mod tests {
     fn a_frozen_name_s_temporary_is_named_with_the_frozen_name() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_str().unwrap().to_string();
-        for n in ["su", "su.dpkg-new", "runuser;6578abcd", "other.dpkg-new", "su.dpkg-old"] {
+        for n in [
+            "su",
+            "su.dpkg-new",
+            "runuser;6578abcd",
+            "other.dpkg-new",
+            "su.dpkg-old",
+        ] {
             std::fs::write(tmp.path().join(n), n).unwrap();
         }
         let dirs = vec![(dir.as_str(), vec!["su", "runuser"])];
@@ -553,12 +559,19 @@ mod tests {
             assert_eq!(name(key(n)), None, "{n}");
         }
         let k = key("su.dpkg-new");
-        assert_eq!(name(InodeKey { dev: k.dev ^ 1, ino: k.ino }), None);
+        assert_eq!(
+            name(InodeKey {
+                dev: k.dev ^ 1,
+                ino: k.ino
+            }),
+            None
+        );
         assert_eq!(name(InodeKey { dev: 0, ino: 0 }), None);
         // the record's place: the frozen path that is the object, else the
         // frozen name through its temporary
         let su = format!("{dir}/su");
-        let place = |k: InodeKey| place_of(k, &[su.as_str()], &dirs, &place_key, &is_link, &list_names);
+        let place =
+            |k: InodeKey| place_of(k, &[su.as_str()], &dirs, &place_key, &is_link, &list_names);
         assert_eq!(place(key("su")), Some(su.clone()));
         assert_eq!(
             place(key("su.dpkg-new")),
@@ -575,7 +588,9 @@ mod tests {
         let host = frozen_name_dirs();
         let at = |d: &str| host.iter().find(|(x, _)| *x == d).map(|(_, n)| n.clone());
         assert!(at("/etc/pam.d").is_some_and(|n| n.contains(&"su") && n.contains(&"other")));
-        assert!(at("/etc").is_some_and(|n| n.contains(&"login.defs") && n.contains(&"nsswitch.conf")));
+        assert!(
+            at("/etc").is_some_and(|n| n.contains(&"login.defs") && n.contains(&"nsswitch.conf"))
+        );
         assert_eq!(host.iter().filter(|(d, _)| *d == "/etc").count(), 1);
     }
 

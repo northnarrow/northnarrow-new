@@ -2938,8 +2938,14 @@ mod tests {
         let dev = (8u64 << 20) | 1;
         for (op, words) in [
             (FS_OP_RENAME, "to rename a file (inode 77 on device 8:1)"),
-            (FS_OP_LINK, "to give a file a new name (a hard link) (inode 77 on device 8:1)"),
-            (FS_OP_SETATTR, "to change the mode or the owner of a file in a way that makes it code"),
+            (
+                FS_OP_LINK,
+                "to give a file a new name (a hard link) (inode 77 on device 8:1)",
+            ),
+            (
+                FS_OP_SETATTR,
+                "to change the mode or the owner of a file in a way that makes it code",
+            ),
             (0, "this record's build does not say which"),
         ] {
             let mut e = denial(FsProtectOperation::FreezeMove);
@@ -2999,7 +3005,8 @@ mod tests {
         }
         let v = member(None);
         assert!(
-            v.reasoning.contains("(the place: target 1234 on device 8:1")
+            v.reasoning
+                .contains("(the place: target 1234 on device 8:1")
                 && v.reasoning.contains("not found among the frozen places"),
             "{}",
             v.reasoning

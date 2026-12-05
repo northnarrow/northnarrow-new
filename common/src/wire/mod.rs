@@ -3985,8 +3985,14 @@ mod tests {
         assert_eq!(window_event_kind_name(0), None);
         // the first number past the kinds (lot 2.8g's third re-check named
         // 10, `member_refused`)
-        assert_eq!(window_event_kind_name(WINDOW_EVENT_KINDS.len() as u8 + 1), None);
-        assert_eq!(window_event_kind_name(WINDOW_EVENT_MEMBER_REFUSED), Some("member_refused"));
+        assert_eq!(
+            window_event_kind_name(WINDOW_EVENT_KINDS.len() as u8 + 1),
+            None
+        );
+        assert_eq!(
+            window_event_kind_name(WINDOW_EVENT_MEMBER_REFUSED),
+            Some("member_refused")
+        );
         assert_eq!(core::mem::size_of::<WindowEventRaw>(), 56);
         // lot 2.8h: the refusal's device took four bytes of the padding —
         // the size and every older field's place unchanged
