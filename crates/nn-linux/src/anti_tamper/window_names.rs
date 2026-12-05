@@ -567,6 +567,10 @@ mod tests {
             ))
         );
         assert_eq!(place(key("other.dpkg-new")), None);
+        // dpkg's `.dpkg-tmp` is a second name of the frozen file itself: the
+        // object is named by its frozen path, not through the temporary
+        std::fs::hard_link(tmp.path().join("su"), tmp.path().join("su.dpkg-tmp")).unwrap();
+        assert_eq!(place(key("su")), Some(su.clone()));
         // the window's own frozen names, by their directories
         let host = frozen_name_dirs();
         let at = |d: &str| host.iter().find(|(x, _)| *x == d).map(|(_, n)| n.clone());
