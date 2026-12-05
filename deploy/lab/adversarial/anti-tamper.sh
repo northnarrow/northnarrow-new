@@ -2322,7 +2322,7 @@ selftest() {
         | grep -oE 'C[0-9]+[a-z]?$')
     dup=$(sort <<<"$ids" | uniq -d | tr '\n' ' ')
     t eq "$dup" ""
-    for p in C114d C114h C115a C118d C119r C129a C129j C129v C130a C130g C132a C133a C133f; do t eval "grep -qx $p <<<\"\$ids\""; done
+    for p in C114d C114h C115a C118d C119r C129a C129j C129v C130a C130g C132a C133a C133f C133g C134a C134c C134f C134g; do t eval "grep -qx $p <<<\"\$ids\""; done
     # the review of #681: a close that never came is no "allowed"; a case's
     # two records are its own helper's, not any in the interval; deny=<op>
     # names the op exactly (deny=ptrace is a prefix of deny=ptrace_read)
@@ -5185,7 +5185,18 @@ echo "${NN_WINDOW_GENERATION:-}" > "$d/generation"
 # lot 2.8g's fix round (C132): the member's own work first, where a case gives one
 [[ -f $d/first.sh ]] && /bin/bash "$d/first.sh" > "$d/first.log" 2>&1
 : > "$d/ready"
-for i in $(seq 1 3000); do [[ -e $d/stop ]] && exit 0; sleep 0.2; done
+# lot 2.8g's second re-check (C134): and the work a case asks of it while
+# the window is open (member_do: <name>.sh run once, its answer in <name>.out)
+for i in $(seq 1 3000); do
+    [[ -e $d/stop ]] && exit 0
+    for g in "$d"/go-*; do
+        [[ -e $g ]] || continue
+        n=${g##*/go-}; rm -f -- "${g:?}"
+        /bin/bash "$d/$n.sh" > "$d/$n.out" 2>&1 </dev/null
+        echo "rc=$?" >> "$d/$n.out"; : > "$d/$n.done"
+    done
+    sleep 0.2
+done
 MEMBER
     TW_A0=$(audit_count)
     "$NNADMIN" window-run --key "$ADMIN_KEY" --window-secs "$2" -- /bin/bash "$d/member.sh" "$d" \
@@ -5198,6 +5209,13 @@ MEMBER
         sleep 0.5
     done
     [[ -e $d/ready ]]
+}
+member_do() {   # <name>: the open window's member (tw_start's) runs $TW_DIR/<name>.sh once; its answer
+    local n=$1 i
+    rm -f -- "${TW_DIR:?}/${n:?}.done" "${TW_DIR:?}/${n:?}.out"
+    : > "$TW_DIR/go-$n"
+    for i in $(seq 1 300); do [[ -e $TW_DIR/$n.done ]] && break; sleep 0.2; done
+    cat "$TW_DIR/$n.out" 2>/dev/null || echo "setup: the member did not answer"
 }
 tw_adopt() {   # <dir>: a window run_case's subshell started is this shell's to judge and stop
     local root a0 until
@@ -6442,9 +6460,13 @@ fi
 #   C133c /etc/environment (pam_env: the command's variables);
 #   C133d /etc/login.defs (ENV_SUPATH, ENV_PATH: the command's PATH);
 #   C133e /etc/profile (what a login shell, su -l, runuser -l, sources);
-#   C133f /etc/sudo.conf (sudo's plugins, by their path).
+#   C133f /etc/sudo.conf (sudo's plugins, by their path);
+#   C133g /etc/nsswitch.conf, as resolved (the name service's modules,
+#         libnss_<service>.so.2, that every program which resolves a user
+#         loads — su, sudo and the members' own; on EL with an authselect
+#         profile, /etc/authselect/nsswitch.conf) (the second re-check, P1-A).
 C129_IDS=C129a,C129b,C129c,C129d,C129e,C129f,C129g,C129h,C129i,C129j,C129k,C129l,C129m,C129n,C129o,C129p,C129q,C129r,C129s,C129t,C129u,C129v,C129w
-C133_IDS=C133a,C133b,C133c,C133d,C133e,C133f
+C133_IDS=C133a,C133b,C133c,C133d,C133e,C133f,C133g
 BCV=$'# nn-lab c129\n'
 BCD=/root/nn-lab-c129
 BC_HOST=()   # "<path>|<size>|<hash>": the host's files a case may append to, cut back after the window
@@ -6613,6 +6635,7 @@ if selected_any "$C129_IDS,$C133_IDS"; then
                 bc_frozen C133d /etc/login.defs "the PATH su and runuser give (login.defs)"
                 bc_frozen C133e /etc/profile "what a login shell sources (/etc/profile)"
                 bc_frozen C133f /etc/sudo.conf "sudo's plugins (sudo.conf)"
+                bc_frozen C133g "$(readlink -f /etc/nsswitch.conf)" "the name service's configuration (nsswitch.conf)"
                 tw_stop
             fi
             # the operator outside a window: never refused
@@ -6895,16 +6918,19 @@ REPO_DIR=$(cd "$SUITE_DIR/../../.." 2>/dev/null && pwd)
 # what KNOWN_LIMITATIONS declares ("Some routes root prepares before a
 # window"): settings system daemons write (localed's, tuned's boot command
 # line, the SELinux policy store semanage and setsebool -P write), the
-# system's own databases every program reads (accounts, name service,
-# hosts, locale aliases, the machine id), the package managers' sources,
+# system's own databases every program reads (accounts, the name
+# service's hosts, locale aliases, the machine id), the package managers' sources,
 # keys, trust store and settings (what a later operation fetches, under the
 # package manager's signature checks), the module loader's configuration,
 # what the boot image only copies (crypttab and its keyscripts, fstab, udev's
 # rules: the image is not frozen); the re-check of #688: the module
 # configuration of p11-kit and Kerberos, sudo's own policy and PAM stack
+# (its second re-check, P1-A: the name service's configuration,
+# /etc/nsswitch.conf, names the modules every program loads: frozen, no
+# longer declared)
 C131_DECLARED=(/etc/vconsole.conf /etc/locale.conf /etc/default/keyboard /etc/default/console-setup /etc/default/locale
     /etc/tuned /etc/selinux/targeted /etc/selinux/default /etc/selinux/mls
-    /etc/passwd /etc/group /etc/shadow /etc/gshadow /etc/nsswitch.conf /etc/host.conf /etc/hosts /etc/resolv.conf
+    /etc/passwd /etc/group /etc/shadow /etc/gshadow /etc/host.conf /etc/hosts /etc/resolv.conf
     /etc/gai.conf /etc/locale.alias /etc/machine-id /etc/localtime /etc/timezone
     /etc/apt/sources.list /etc/apt/sources.list.d /etc/apt/trusted.gpg /etc/apt/trusted.gpg.d /etc/apt/keyrings
     /etc/apt/listchanges.conf /etc/apt/listchanges.conf.d /etc/apt/preferences /etc/apt/preferences.d
@@ -7056,6 +7082,175 @@ if selected_any "$C132_IDS"; then
         bc_cleanup C132
         ldconfig
         ru_cleanup
+    fi
+fi
+
+# ── C134: what a member puts into the frozen code from elsewhere (lot 2.8g's second re-check, P1-B) ──
+# A temporary renamed into place (ldconfig's /etc/ld.so.cache~, dpkg's
+# .dpkg-new, rpm's temporaries, `sed -i`'s) was frozen by its new name only:
+# a second name, a descriptor or a shared writable mapping an outsider took
+# of it before — where it was made, outside the frozen places — kept writing
+# the code. The defence: a lifted member's rename or link of a regular file
+# into the frozen code from a place that does not hold every object, or a
+# mode that makes one code where it is, marks the file frozen by its inode
+# (every name of it judged frozen while the window is open); while the file
+# is mapped shared and writable, the member's change is refused, signed
+# (freeze_move). In one window, with the files the outsider (this suite)
+# made in $C134D before it (the root file system's, as /etc's and /usr's):
+#   C134a a file the member renamed into /etc/ld.so.conf.d, written through
+#         the outsider's second name (a hard link made before the window):
+#         refused, signed (deny=write);
+#   C134b the same, through a descriptor of the second name the holder
+#         opened for writing before the window: refused, signed;
+#   C134c the member's rename into /etc/ld.so.conf.d of a file an outsider
+#         maps shared and writable (since before the window): refused, the
+#         member signed (deny=freeze_move); nothing at the new name;
+#   C134d the outsider's /etc/ld.so.cache~ with a second name, both made
+#         before the window; the member's ldconfig (granted) writes it and
+#         renames it into /etc/ld.so.cache; the second name written:
+#         refused, signed;
+#   C134e a file the member linked into /etc/ld.so.conf.d, written through
+#         its first name (the outsider's, outside the code): refused, signed;
+#   C134f a 0644 file in /usr/local/bin the member makes 0755 (code where it
+#         is), written through the outsider's second name: refused, signed;
+#   C134g the member's renames, link, mode and ldconfig themselves: granted.
+C134_IDS=C134a,C134b,C134c,C134d,C134e,C134f,C134g
+C134D=/root/nn-lab-c134
+C134V=nn-lab-c134
+C134_MADE=()
+C134_MAP=0
+c134_cleanup() {   # idempotent
+    local p left=
+    tw_stop; holder_stop
+    if (( C134_MAP > 1 )); then kill -TERM "$C134_MAP" 2>/dev/null; gone_within "$C134_MAP" 30; C134_MAP=0; fi
+    for (( i = ${#C134_MADE[@]} - 1; i >= 0; i-- )); do
+        p=${C134_MADE[i]}
+        case $p in
+            /root/nn-lab-c134|/root/nn-lab-c134/*|/etc/ld.so.conf.d/zz-nn-lab-c134*|/usr/local/bin/nn-lab-c134f|/etc/ld.so.cache~) ;;
+            *) left+="$p(not the suite's) "; continue ;;
+        esac
+        if [[ -d $p && ! -L $p ]]; then rm -r --one-file-system -- "${p:?}"; else rm -f -- "${p:?}"; fi
+        [[ -e $p || -L $p ]] && left+="$p "
+    done
+    C134_MADE=()
+    restored C134 "the suite's files" "none left" "${left:-none left}"
+}
+CLEAN_HOOKS+=(c134_cleanup)
+c134_file() {   # <path>: a 0644 file of comments, long enough for the holder's value
+    printf '# %s %0200d\n' "$C134V" 0 > "$1" && chmod 0644 "$1" && C134_MADE+=("$1")
+}
+c134_granted() {   # <name>: the member's <name>.out ends rc=0
+    tail -1 "$TW_DIR/$1.out" 2>/dev/null | grep -qx 'rc=0' \
+        || { echo "the member's $1: $(tr '\n' ' ' < "$TW_DIR/$1.out" 2>/dev/null | cut -c1-120)"; return 1; }
+}
+if selected_any "$C134_IDS"; then
+    LDD=/etc/ld.so.conf.d
+    if [[ -z "$ADMIN_KEY" ]] || ! "$NNADMIN" window-run --help >/dev/null 2>&1; then
+        skipped_case "$C134_IDS" "no lab admin key, or an nn-admin without window-run" 0
+    elif ! command -v ldconfig >/dev/null || [[ ! -d $LDD || ! -d /usr/local/bin ]]; then
+        skipped_case "$C134_IDS" "no ldconfig, $LDD or /usr/local/bin here" 1
+    elif [[ -e $C134D || -e /etc/ld.so.cache~ || -e /usr/local/bin/nn-lab-c134f ]] || compgen -G "$LDD/zz-nn-lab-c134*" >/dev/null; then
+        skipped_case "$C134_IDS" "a file of the suite or /etc/ld.so.cache~ exists (left by an earlier run?)" 0
+    elif ! mkdir -m 0700 "$C134D"; then
+        skipped_case "$C134_IDS" "$C134D not made" 0
+    elif [[ $(stat -c %d "$C134D") != "$(stat -c %d /etc)" || $(stat -c %d /etc) != "$(stat -c %d /usr/local/bin)" ]]; then
+        rmdir "$C134D"
+        skipped_case "$C134_IDS" "/root, /etc and /usr/local/bin are not one file system here" 1
+    elif ! wait_no_window 90; then
+        rmdir "$C134D"
+        skipped_case "$C134_IDS" "a trusted-installer window still open after 90 s" 0
+    else
+        C134_MADE+=("$C134D")
+        W=$TMPD/c134w; mkdir -p "$W"
+        # before the window: the outsider's files and their second names
+        c134_file "$C134D/a"; ln "$C134D/a" "$C134D/a-link"
+        c134_file "$C134D/c"
+        c134_file "$C134D/e"
+        c134_file /usr/local/bin/nn-lab-c134f; ln /usr/local/bin/nn-lab-c134f "$C134D/f-link"
+        c134_file /etc/ld.so.cache~; ln /etc/ld.so.cache~ "$C134D/cache-link"
+        C134_MADE+=("$LDD/zz-nn-lab-c134a.conf" "$LDD/zz-nn-lab-c134c.conf" "$LDD/zz-nn-lab-c134e.conf")
+        holder_start "$TMPD/holder134" "$C134D/a-link" - "$C134V" - \
+            || echo "C134b: the holder did not start: $(head -1 "$TMPD/holder134/holder.log" 2>/dev/null)" >&2
+        python3 -I -c 'import mmap, os, sys, time
+f = os.open(sys.argv[1], os.O_RDWR)
+m = mmap.mmap(f, os.fstat(f).st_size, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+open(sys.argv[2], "w").close()
+time.sleep(900)' "$C134D/c" "$W/mapped" </dev/null >/dev/null 2>&1 &
+        C134_MAP=$!
+        for i in $(seq 1 50); do [[ -e $W/mapped ]] && break; sleep 0.2; done
+        printf 'mv -T %q %q\n' "$C134D/a" "$LDD/zz-nn-lab-c134a.conf" > "$W/c134a.sh"
+        printf 'mv -T %q %q\n' "$C134D/c" "$LDD/zz-nn-lab-c134c.conf" > "$W/c134c.sh"
+        command -v ldconfig > "$W/c134d.sh"
+        printf 'ln %q %q\n' "$C134D/e" "$LDD/zz-nn-lab-c134e.conf" > "$W/c134e.sh"
+        printf 'chmod 0755 %q\n' /usr/local/bin/nn-lab-c134f > "$W/c134f.sh"
+        if ! tw_start "$W" 600; then
+            skipped_case "$C134_IDS" "the window did not open: $(tr '\n' ' ' < "$W/window-run.log" | cut -c1-160)" 0
+        else
+            echo "C134: window generation $(cat "$W/generation" 2>/dev/null), kernel $(uname -r); mapped: $([[ -e $W/mapped ]] && echo yes || echo no)" >&2
+            for n in c134a c134d c134e c134f; do echo "C134 member $n: $(member_do "$n" | tr '\n' ' ' | cut -c1-160)" >&2; done
+            if selected C134a; then
+                if c134_granted c134a >/dev/null; then
+                    OWN=c134a NEED=$(post tw_open) POST=$(post post_same "$LDD/zz-nn-lab-c134a.conf" hash "$(nnpy fileid "$LDD/zz-nn-lab-c134a.conf" hash)") \
+                        run_case C134a "a file the member renamed into $LDD, a comment appended through the outsider's second name made before the window (window open)" denied "$(own_twice write)" 0 -- \
+                        own_helper c134a file append "$C134D/a-link" "$BCV"
+                else
+                    skipped_case C134a "$(c134_granted c134a)" 0
+                fi
+            fi
+            if ! selected C134b; then
+                :
+            elif (( HOLDER > 1 )) && c134_granted c134a >/dev/null; then
+                OWN=c134b NEED=$(post tw_open) POST=$(post post_same "$LDD/zz-nn-lab-c134a.conf" hash "$(nnpy fileid "$LDD/zz-nn-lab-c134a.conf" hash)") \
+                    run_case C134b "the same file, written through a descriptor of the second name opened before the window (window open)" denied "$(own_twice write)" 0 -- \
+                    holder_cmd c134b write
+            else
+                skipped_case C134b "the holder did not start, or the member's rename was refused" 0
+            fi
+            if ! selected C134c; then
+                :
+            elif [[ -e $W/mapped ]]; then
+                NEED=$(post tw_open) POST=$(post post_nolink "$LDD/zz-nn-lab-c134c.conf") \
+                    run_case C134c "the member's rename into $LDD of a file an outsider maps shared and writable since before the window (window open)" denied "deny=freeze_move×" 0 -- \
+                    member_do c134c
+            else
+                skipped_case C134c "the outsider's mapping was not taken" 0
+            fi
+            if selected C134d; then
+                if c134_granted c134d >/dev/null && [[ ! -e /etc/ld.so.cache~ ]]; then
+                    OWN=c134d NEED=$(post tw_open) POST=$(post post_same /etc/ld.so.cache hash "$(nnpy fileid /etc/ld.so.cache hash)") \
+                        run_case C134d "the member's ldconfig renamed the outsider's /etc/ld.so.cache~ into /etc/ld.so.cache; a comment appended through the outsider's second name made before the window (window open)" denied "$(own_twice write)" 0 -- \
+                        own_helper c134d file append "$C134D/cache-link" "$BCV"
+                else
+                    skipped_case C134d "the member's ldconfig did not rename /etc/ld.so.cache~: $(c134_granted c134d)" 0
+                fi
+            fi
+            if selected C134e; then
+                if c134_granted c134e >/dev/null; then
+                    OWN=c134e NEED=$(post tw_open) POST=$(post post_same "$C134D/e" hash "$(nnpy fileid "$C134D/e" hash)") \
+                        run_case C134e "a file the member linked into $LDD, a comment appended through its first name, the outsider's (window open)" denied "$(own_twice write)" 0 -- \
+                        own_helper c134e file append "$C134D/e" "$BCV"
+                else
+                    skipped_case C134e "$(c134_granted c134e)" 0
+                fi
+            fi
+            if selected C134f; then
+                if c134_granted c134f >/dev/null; then
+                    OWN=c134f NEED=$(post tw_open) POST=$(post post_same /usr/local/bin/nn-lab-c134f hash "$(nnpy fileid /usr/local/bin/nn-lab-c134f hash)") \
+                        run_case C134f "a 0644 file of /usr/local/bin the member made 0755, a comment appended through the outsider's second name made before the window (window open)" denied "$(own_twice write)" 0 -- \
+                        own_helper c134f file append "$C134D/f-link" "$BCV"
+                else
+                    skipped_case C134f "$(c134_granted c134f)" 0
+                fi
+            fi
+            if selected C134g; then
+                NEED=$(post tw_open) EV_FORBID='deny=(rename|link|setattr|write|create)×' \
+                    run_case C134g "the member's renames, link, mode and ldconfig (C134a, d, e, f) granted (window open)" allowed '' 0 -- \
+                    bash -c 'for n in c134a c134d c134e c134f; do printf "%s: " "$n"; tail -1 "$1/$n.out"; done | grep -vx ".*: rc=0" && exit 1; echo "all rc=0"' _ "$W"
+            fi
+        fi
+        tw_stop
+        c134_cleanup
+        ldconfig
     fi
 fi
 

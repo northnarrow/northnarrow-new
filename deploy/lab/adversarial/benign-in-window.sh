@@ -290,6 +290,79 @@ if command -v systemd-tmpfiles >/dev/null; then
 else
     b25=N/A
 fi
+
+# ── lot 2.8g's second re-check (P1-A, P1-B): the name service's
+# configuration is frozen against outsiders while a window is open; the
+# window's tree changes it freely, as the packages that add a name service
+# do (libnss-*, winbind, sssd: an in-place edit of /etc/nsswitch.conf, a
+# temporary renamed over it) and as authselect does on EL — and an operator
+# outside any window too (B28). NSS_EDIT adds a source to the hosts line and
+# takes it away (the file as it was, its links followed); NSS_AUTH, where
+# authselect exists: where it manages a profile, its apply-changes; where it
+# manages none (the lab's EL guest), a profile selected (local, or minimal on
+# older EL, the files backed up), the backup restored and authselect's own state dropped
+# (opt-out): the host's files as they were, as authselect leaves them.
+# A package with a conffile in a frozen directory (/etc/profile.d),
+# upgraded in a window to a version that changes it (dpkg's .dpkg-new
+# renamed into place) (B30)
+NSS_EDIT='f=$(readlink -f /etc/nsswitch.conf)
+s=$(sha256sum < "$f")
+sed -i --follow-symlinks -E "s/^(hosts:.*)$/\1 nnlabb28/" /etc/nsswitch.conf
+grep -q nnlabb28 "$f"
+sed -i --follow-symlinks -E "s/ nnlabb28$//" /etc/nsswitch.conf
+test "$(sha256sum < "$f")" = "$s"'
+NSS_AUTH='command -v authselect >/dev/null || exit 0
+if authselect current >/dev/null 2>&1; then
+    authselect apply-changes
+else
+    prof=$(authselect list 2>/dev/null | sed -nE "s/^- (local|minimal)[[:space:]].*/\1/p" | head -1)
+    [ -n "$prof" ] || { echo "authselect: no local or minimal profile"; exit 1; }
+    authselect select "$prof" --force --backup=nn-lab-$1 \
+        && authselect backup-restore nn-lab-$1 && authselect opt-out
+    rc=$?; authselect backup-remove nn-lab-$1 >/dev/null 2>&1; exit $rc
+fi'
+nss_sums() { sha256sum /etc/nsswitch.conf /etc/pam.d/system-auth /etc/pam.d/password-auth 2>/dev/null; stat -c '%F %n' /etc/nsswitch.conf; ls /etc/authselect 2>/dev/null; }
+nss_back() {   # <log>: the host's name service and PAM files as they were (B28/B29 failed to leave them so)
+    echo "the name service's files differ after the run: put back from $W/nss-etc.tar" >> "$1"
+    if command -v authselect >/dev/null && [[ ! -e $W/nss-had-profile ]]; then authselect opt-out </dev/null >> "$1" 2>&1; fi
+    tar -C / -xpf "$W/nss-etc.tar" >> "$1" 2>&1
+}
+if [[ -f /etc/nsswitch.conf ]]; then
+    NSS0=$(nss_sums)
+    tar -C / -cpf "$W/nss-etc.tar" etc/nsswitch.conf $(cd / && ls -d etc/pam.d etc/authselect 2>/dev/null) 2>/dev/null
+    command -v authselect >/dev/null && authselect current >/dev/null 2>&1 && : > "$W/nss-had-profile"
+    printf '%s\n' "$NSS_EDIT" > "$W/b29-edit.sh"; printf '%s\n' "$NSS_AUTH" > "$W/b29-auth.sh"
+    window 300 /bin/sh "$W/b29-edit.sh" > "$W/b29.log" 2>&1
+    rc=$?
+    window 300 /bin/sh "$W/b29-auth.sh" b29 >> "$W/b29.log" 2>&1 || rc=${rc/#0/7}
+    [[ $(nss_sums) == "$NSS0" ]] || { rc=${rc/#0/6}; nss_back "$W/b29.log"; }
+    did="an in-place edit of /etc/nsswitch.conf (sed -i: a temporary renamed over it)"
+    command -v authselect >/dev/null && did+=", authselect ($(authselect current >/dev/null 2>&1 && echo apply-changes || echo 'a profile selected, the backup restored, opt-out'))"
+    say B29 "$rc" "the name service's configuration changed by the window's tree: $did, each in a window $(grep -m1 -iE 'error|fail|denied|not permitted|differ' "$W/b29.log" | head -c 120)"
+else
+    say B29 N/A "no /etc/nsswitch.conf here"
+fi
+if command -v dpkg-deb >/dev/null; then
+    rc=0
+    for v in 1 2; do
+        p=$W/pkgcf$v
+        mkdir -p "$p/DEBIAN" "$p/etc/profile.d"
+        printf 'Package: nn-lab-benign-cf\nVersion: %s\nArchitecture: all\nMaintainer: lab <lab@localhost>\nDescription: NorthNarrow lab: a conffile in a frozen directory\n' "$v" > "$p/DEBIAN/control"
+        printf '/etc/profile.d/nn-lab-benign-cf.sh\n' > "$p/DEBIAN/conffiles"
+        printf '# nn-lab benign B30, version %s\n' "$v" > "$p/etc/profile.d/nn-lab-benign-cf.sh"
+        dpkg-deb --root-owner-group --build "$p" "$W/nn-lab-benign-cf_${v}_all.deb" >/dev/null 2>&1 || rc=5
+    done
+    if (( rc == 0 )); then
+        window 300 /usr/bin/dpkg -i "$W/nn-lab-benign-cf_1_all.deb" > "$W/b30.log" 2>&1 || rc=4
+        window 300 /usr/bin/dpkg --force-confnew -i "$W/nn-lab-benign-cf_2_all.deb" >> "$W/b30.log" 2>&1 || rc=${rc/#0/3}
+        grep -qx '# nn-lab benign B30, version 2' /etc/profile.d/nn-lab-benign-cf.sh 2>/dev/null || rc=${rc/#0/2}
+        window 180 /usr/bin/dpkg --purge nn-lab-benign-cf >> "$W/b30.log" 2>&1 || rc=${rc/#0/1}
+        [[ ! -e /etc/profile.d/nn-lab-benign-cf.sh ]] || rc=${rc/#0/9}
+    fi
+    say B30 "$rc" "a package's conffile in /etc/profile.d upgraded by dpkg (the new version's .dpkg-new renamed into place), installed, upgraded and purged, each in a window $(grep -m1 -iE 'error|fail|denied' "$W/b30.log" | head -c 120)"
+else
+    say B30 N/A "no dpkg-deb on this guest"
+fi
 # outside any window: every tree window this run opened has its close row
 for _ in $(seq 1 120); do
     o=$(tail -n +"$(( a0 + 1 ))" "$AUDIT" 2>/dev/null | grep -c '"op":"trusted_installer_tree_window_open"')
@@ -451,6 +524,7 @@ done
 if (( c < o )); then
     say B26 1 "a window of this run still open: the operator's PAM tools not tried"
     say B27 1 "a window of this run still open: the service writing /run/tmpfiles.d not tried"
+    say B28 1 "a window of this run still open: the operator's name service change not tried"
 else
     rc=0; did=
     if command -v pam-auth-update >/dev/null; then
@@ -484,6 +558,18 @@ else
         </dev/null >> "$W/b27.log" 2>&1 || rc=1
     did+="a transient unit's own file made, applied and removed"
     say B27 "$rc" "a service outside a window writing /run/tmpfiles.d: $did $(head -c 120 "$W/b27.log")"
+    if [[ -f /etc/nsswitch.conf ]]; then
+        NSS0=$(nss_sums)
+        /bin/sh "$W/b29-edit.sh" </dev/null > "$W/b28.log" 2>&1
+        rc=$?
+        /bin/sh "$W/b29-auth.sh" b28 </dev/null >> "$W/b28.log" 2>&1 || rc=${rc/#0/7}
+        [[ $(nss_sums) == "$NSS0" ]] || { rc=${rc/#0/6}; nss_back "$W/b28.log"; }
+        did="an in-place edit of /etc/nsswitch.conf"
+        command -v authselect >/dev/null && did+=", authselect"
+        say B28 "$rc" "the operator outside a window: $did $(grep -m1 -iE 'error|fail|denied|not permitted|differ' "$W/b28.log" | head -c 120)"
+    else
+        say B28 N/A "no /etc/nsswitch.conf here"
+    fi
 fi
 sleep 5
 
