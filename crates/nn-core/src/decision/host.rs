@@ -288,6 +288,48 @@ mod testing {
             super::classify_account(uid, super::DEFAULT_UID_MIN, None)
         }
     }
+
+    /// Lot 2.8j: [`IdTestHost`] as the engine's host — [`TestHost`]'s in
+    /// every call, its files' identities the test's.
+    impl DecisionHost for crate::posture::host::testing::IdTestHost {
+        fn off_the_runtime<T>(f: impl FnOnce() -> T) -> T {
+            TestHost::off_the_runtime(f)
+        }
+        fn rpm_owns(path: &str) -> Result<Option<bool>, String> {
+            TestHost::rpm_owns(path)
+        }
+        fn on_host_path<T>(path: &Path, op: impl Fn(&Path) -> io::Result<T>) -> io::Result<T> {
+            TestHost::on_host_path(path, op)
+        }
+        fn host_lstat(path: &Path) -> io::Result<(bool, std::time::SystemTime)> {
+            TestHost::host_lstat(path)
+        }
+        fn installer_grant(window: &TestWindow) -> Option<WindowGrant> {
+            TestHost::installer_grant(window)
+        }
+        fn inert_installer_window() -> Arc<TestWindow> {
+            TestHost::inert_installer_window()
+        }
+        type DefenderMap = BTreeSet<u32>;
+        fn defender_map_insert(map: &mut BTreeSet<u32>, pid: u32) -> Result<(), String> {
+            TestHost::defender_map_insert(map, pid)
+        }
+        fn defender_map_remove(map: &mut BTreeSet<u32>, pid: u32) {
+            TestHost::defender_map_remove(map, pid)
+        }
+        fn actor_facts(proc_root: &Path) -> Arc<dyn ActorFacts> {
+            TestHost::actor_facts(proc_root)
+        }
+        fn sampler() -> Arc<dyn Sampler> {
+            TestHost::sampler()
+        }
+        type DnsIngest = ();
+        type FlowNotify = ();
+        fn notify_flow_waiters(_notify: &()) {}
+        fn account_kind(uid: u32) -> super::AccountKind {
+            TestHost::account_kind(uid)
+        }
+    }
 }
 
 #[cfg(test)]

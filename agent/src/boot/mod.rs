@@ -351,6 +351,11 @@ async fn run(
     let export_loaded = northnarrow_agent::export::load(&overlay_gate);
     let export = northnarrow_agent::export::ExportHandle::new(&export_loaded);
     northnarrow_agent::export::report_load(&export_loaded);
+    // Lot 2.8j: COMBAT's soft egress drop ruleset checked by `nft` before
+    // the programs attach — the kernel loads the modules it needs (EL9's
+    // `nft_socket`) while no module-load judge runs yet; a rejection is the
+    // boot's signed degradation (`response::build`)
+    let soft_egress_check = northnarrow_agent::response::block_outbound::check_at_start(&exec_cfg);
     let attach::Attached {
         lineage,
         flow_tracker,
@@ -485,6 +490,7 @@ async fn run(
         &audit_log,
         &overlay_gate,
         &exploit_guard,
+        soft_egress_check,
     )?;
     let posture::Posture {
         ladder_slot,
@@ -1508,6 +1514,33 @@ mod tests {
             assert!(!released);
         }
         assert!(live.iter().enumerate().all(|(i, v)| *v == i as u64));
+    }
+
+    /// Named test (lot 2.8j; AlmaLinux 9, every COMBAT round of the lab:
+    /// the soft egress's `nft` load failed, the module its drop rule needs
+    /// refused by the module-load judge once the agent ran, and R018 signed
+    /// the refusal as a High of the agent's own block): the drop ruleset is
+    /// checked by `nft` once, at the start, BEFORE the programs attach (the
+    /// kernel loads the module while no judge runs), its result handed to
+    /// the response's build, which signs a rejection. Fails on main: no
+    /// check.
+    #[test]
+    fn the_soft_egress_is_checked_before_the_programs_attach() {
+        let src = include_str!(concat!(env!("NN_REPO_ROOT"), "/agent/src/boot/mod.rs"));
+        let run = function(src, "async fn run(");
+        let at = |needle: &str| {
+            run.find(needle)
+                .unwrap_or_else(|| panic!("run: `{needle}` not found"))
+        };
+        assert_eq!(run.matches("block_outbound::check_at_start(").count(), 1);
+        assert!(at("block_outbound::check_at_start(") < at("attach::load("));
+        assert!(at("attach::load(") < at("soft_egress_check,"));
+        let response = include_str!(concat!(env!("NN_REPO_ROOT"), "/agent/src/boot/response.rs"));
+        let build = function(response, "pub(crate) fn build(");
+        let signed = build
+            .find("attest_degraded(audit_log.as_ref(), why)")
+            .expect("a rejection is signed");
+        assert!(build.find("Err(why) => {").expect("matched") < signed);
     }
 
     /// Named test (lot 2.4b, the fix round of #662, F4): the handover's

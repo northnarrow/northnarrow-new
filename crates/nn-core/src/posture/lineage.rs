@@ -2943,6 +2943,37 @@ impl<H: PostureHost> AuthSessionTracker<H> {
                 .is_some_and(|m| m.start_ns <= me.start_ns && is_manager(&m))
     }
 
+    /// Lot 2.8j (dracut's `ldd` trace killed by R003 in COMBAT, AlmaLinux 9):
+    /// what the kernel's anchor of `pid`'s fork executed — the nearest
+    /// process up the forks that had executed when `pid` was forked
+    /// ([`Entry::fork_anchor`], with `fork_parent`: every fork between them
+    /// executed nothing, running the anchor's image), by its exec record,
+    /// started no later than `pid`. A shell's subshells (glibc's `ldd`
+    /// runs the loader from a command substitution in a subshell) exit in a
+    /// millisecond and leave no record of their own: the loader's parent can
+    /// no longer be read, its anchor still can. `None` when the cache holds
+    /// no exec of `pid` with an anchor, or none of the anchor started before
+    /// it.
+    pub fn anchor_identity(&self, pid: u32, as_of: AsOf) -> Option<ExecIdentity> {
+        let me = self.hop(pid, as_of)?;
+        let anchor = self.fork_anchor(pid, as_of);
+        // PID 1 (init, a reparented orphan's) is no anchor
+        if anchor <= 1 {
+            return None;
+        }
+        // the anchor's image at the fork (a later exec of its is not what
+        // the fork runs): a judgement at the fork's start answers from the
+        // cache, or a fork of a cached process `/proc` shows — never a
+        // `/proc` image
+        let up = self.hop(anchor, AsOf::judged(me.start_ns))?;
+        // a fork read from `/proc` is placed within two clock ticks: one
+        // started after `pid`'s is not its anchor. `me` read from `/proc`
+        // (a live walk past a record the pid no longer names) has no start
+        // (0), and every cached start is later: the anchor of a stale
+        // record is not lent to the process the pid names now
+        (up.start_ns <= me.start_ns).then(|| self.hop_identity(&up))
+    }
+
     /// The review of #585 (F3): the kernel's anchor of `pid`'s fork
     /// ([`Entry::fork_anchor`]) when the exec the cache holds as of `as_of`
     /// was its first since that fork; 0 when not known.
@@ -12443,5 +12474,109 @@ mod tests {
         assert!(!pam(891, packaged), "an earlier process's exec at its pid");
         IdTestHost::set_file_id(systemd, None);
         IdTestHost::set_dir_root_only("/usr/lib/systemd", false);
+    }
+
+    /// Lot 2.8j (the mutants of `anchor_identity`, named): the anchor of a
+    /// fork is read with the exec the cache holds of the process the pid
+    /// names. A live walk at a time the pid named the cached process, while
+    /// `/proc` shows a later one (reused by a fork since, no exec event),
+    /// reads that later process: no anchor is lent to it. PID 1 is never an
+    /// anchor (a reparented orphan's).
+    #[test]
+    fn the_anchor_of_a_fork_is_its_cached_exec_s_only() {
+        let tmp = TempDir::new().unwrap();
+        let t = AuthSessionTracker::live_on(tmp.path(), 0);
+        let ticks = |ns: u64| ns / H::clock_tick_ns();
+        let b = 1_000_000_000 * S;
+        let exec = |pid: u32, exe: &str, argv: &[&str], start: u64, anchor: u32| {
+            let e = Event::ProcessSpawn {
+                pid,
+                ppid: anchor.max(1),
+                uid: 0,
+                gid: 0,
+                comm: "x".into(),
+                filename: exe.into(),
+                timestamp_ns: start + 1,
+                argv: argv.iter().map(|a| a.to_string()).collect(),
+                parent_comm: String::new(),
+                parent_start_ns: 0,
+                start_ns: start,
+                parent_is_kthread: false,
+                exe: nn_model::ExeIdentity {
+                    path: exe.into(),
+                    flags: common::wire::exe::exe_flags::KNOWN,
+                    fork_parent: anchor.max(1),
+                    fork_anchor: anchor,
+                    ..Default::default()
+                },
+                argv_truncated: false,
+                filename_truncated: false,
+                stdio: Default::default(),
+            };
+            assert!(t.ingest_spawn_event(&e));
+        };
+        let ldd: &[&str] = &["/bin/bash", "/usr/bin/ldd", "/var/tmp/x"];
+        let loader: &[&str] = &["/lib64/ld-linux-x86-64.so.2", "/var/tmp/x"];
+        exec(690, "/usr/bin/bash", ldd, b, 1);
+        exec(700, "/usr/lib64/ld-linux-x86-64.so.2", loader, b + S, 690);
+        write_started(tmp.path(), "690", 1, ticks(b));
+        write_started(tmp.path(), "700", 690, ticks(b + S));
+        let script = |pid: u32, as_of: AsOf| {
+            t.anchor_identity(pid, as_of)
+                .and_then(|id| id.script().map(str::to_string))
+        };
+        assert_eq!(
+            script(700, AsOf::live(b + 2 * S)).as_deref(),
+            Some("/usr/bin/ldd")
+        );
+        // the pid reused since by a fork of another program
+        write_started(tmp.path(), "700", 1, ticks(b + 100 * S));
+        write_exe(tmp.path(), 700, "/usr/bin/sleep");
+        write_status(tmp.path(), 700, 1);
+        assert_eq!(script(700, AsOf::live(b + 2 * S)), None, "a reused pid");
+        // the same, below an anchor whose start is not known (0: no start
+        // to order the two by)
+        exec(689, "/usr/bin/bash", ldd, 0, 1);
+        exec(703, "/usr/lib64/ld-linux-x86-64.so.2", loader, b + S, 689);
+        write_started(tmp.path(), "703", 689, ticks(b + S));
+        assert_eq!(
+            script(703, AsOf::live(b + 2 * S)).as_deref(),
+            Some("/usr/bin/ldd")
+        );
+        write_started(tmp.path(), "703", 1, ticks(b + 100 * S));
+        write_exe(tmp.path(), 703, "/usr/bin/sleep");
+        write_status(tmp.path(), 703, 1);
+        assert_eq!(
+            script(703, AsOf::live(b + 2 * S)),
+            None,
+            "a reused pid, no start"
+        );
+        // PID 1 as the anchor, whatever its record says
+        exec(1, "/usr/bin/bash", ldd, b, 0);
+        exec(701, "/usr/lib64/ld-linux-x86-64.so.2", loader, b + S, 1);
+        write_started(tmp.path(), "1", 0, ticks(b));
+        write_started(tmp.path(), "701", 1, ticks(b + S));
+        assert_eq!(script(701, AsOf::judged(b + S + 1)), None, "PID 1");
+        // an anchor `/proc` shows forked (of a cached make) one tick after
+        // the fork it would anchor
+        exec(799, "/usr/bin/make", &["make"], b - 10 * S, 1);
+        write_started(tmp.path(), "799", 1, ticks(b - 10 * S));
+        write_started(tmp.path(), "800", 799, ticks(b + S) + 1);
+        write_exe(tmp.path(), 800, "/usr/bin/make");
+        write_status(tmp.path(), 800, 799);
+        exec(702, "/usr/lib64/ld-linux-x86-64.so.2", loader, b + S, 800);
+        write_started(tmp.path(), "702", 800, ticks(b + S));
+        assert_eq!(
+            t.anchor_identity(702, AsOf::judged(b + S + 1)),
+            None,
+            "later"
+        );
+        write_started(tmp.path(), "800", 799, ticks(b + S) - 1);
+        assert_eq!(
+            t.anchor_identity(702, AsOf::judged(b + S + 1))
+                .map(|i| i.exe),
+            Some(PathBuf::from("/usr/bin/make")),
+            "the same fork, one tick before"
+        );
     }
 }

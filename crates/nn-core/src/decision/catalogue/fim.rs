@@ -464,8 +464,11 @@ pub(super) const DOCS: &[RuleDoc] = &[
             machinery.",
         false_positives: "The login machinery (login, sshd, sshd-session, systemd-logind, \
             systemd-update-utmp, getty and agetty, display managers, su, sudo, lastlog) is exempt \
-            by kernel-resolved exe. Another program that writes login records through the utmp API \
-            (a terminal multiplexer's helper) is killed. Lot 373: the packaged \
+            by kernel-resolved exe. Lot 2.8j: libutempter's helper (the packaged `utempter`, \
+            which `script`, `tmux` and `screen` run to record a session) appending whole login \
+            records is no tamper (no record); another program that writes login records, a copy \
+            or a replaced file at the helper's path, or a write that is not an append of whole \
+            records is killed. Lot 373: the packaged \
             systemd-update-utmp's shutdown record, its process gone by the judgement, is told by \
             what the kernel recorded at the write (its image, root, the file's only writer — one \
             process running one image at every write — its unit's cgroup or a cgroup removed \
@@ -482,6 +485,8 @@ pub(super) const DOCS: &[RuleDoc] = &[
         tests: &[
             "crates/nn-core/src/fim/rules.rs::d3_fim_rules_table",
             "crates/nn-core/src/fim/rules.rs::own_clients_are_told_by_their_exec",
+            "crates/nn-core/src/fim/rules.rs::the_packaged_utempter_appending_login_records_is_no_tamper",
+            "crates/nn-core/src/fim/rules.rs::a_write_of_wtmp_that_is_not_the_packaged_utempter_s_append_keeps_the_kill",
         ],
         attack_note: "T1685.006, as NN-L-FIM-018; the reasoning text names T1070.",
     },
@@ -630,7 +635,11 @@ pub(super) const DOCS: &[RuleDoc] = &[
             package's own root maintainer script decides what the transaction vouches for. A grant in an \
             interactive sudo or su session, or while the trusted-installer window is open, is \
             recorded and kept; a namespaced capability (a rootless container build) is recorded \
-            at Medium.",
+            at Medium. Lot 2.8j: the packaged `dracut-install`, run by root, copying a binary \
+            with a narrow capability (`arping`) into the image it builds \
+            (`/var/tmp/dracut.XXXXXX/initramfs/…`, or under `/tmp`, a directory only root can \
+            write) is no grant (no record, kept); `setcap` there, another program, another tree \
+            or a wider capability keep the strip.",
         how_to_test: "`cp /usr/bin/python3 /tmp/nn-py && sudo systemd-run --wait setcap \
             cap_setuid+ep /tmp/nn-py`; `getcap /tmp/nn-py` then prints nothing; expect Critical, \
             StripFileCapability.",
@@ -639,6 +648,8 @@ pub(super) const DOCS: &[RuleDoc] = &[
             "crates/nn-core/src/fim/rules.rs::fim025_keeps_a_grant_inside_the_trusted_installer_window",
             "crates/nn-core/src/fim/rules.rs::fim025_package_manager_and_interactive_admin_keep_the_capability",
             "crates/nn-core/src/fim/rules.rs::fim025_a_root_equivalent_grant_in_a_package_transaction_stays_high",
+            "crates/nn-core/src/fim/rules.rs::dracut_copying_a_capability_into_its_image_is_no_grant",
+            "crates/nn-core/src/fim/rules.rs::a_grant_that_is_not_dracut_s_own_copy_keeps_the_strip",
         ],
         attack_note: "T1548: ATT&CK has no sub-technique for Linux file capabilities (T1548.001 is \
             the set-id bits).",

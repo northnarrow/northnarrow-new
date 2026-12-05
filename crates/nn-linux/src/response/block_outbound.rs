@@ -345,6 +345,52 @@ pub fn block_ruleset(cfg: &ExecutorConfig) -> String {
     )
 }
 
+/// Lot 2.8j: the ruleset [`check_at_start`] has `nft` check — the drop
+/// ruleset's statements and expressions (the agent's table, its output base
+/// chain, the cgroup v2 socket match, the drop), the match naming the
+/// agent's own slice at level 1 (it exists while the agent runs) instead of
+/// the blocked scope (made at the first block).
+pub fn start_check_ruleset(cfg: &ExecutorConfig) -> String {
+    format!(
+        "add table inet {table}\n\
+         add chain inet {table} output_blocked {{ type filter hook output priority 0; policy accept; }}\n\
+         add rule inet {table} output_blocked socket cgroupv2 level 1 \"{slice}\" drop comment \"NN-BlockOutbound\"\n",
+        table = cfg.nft_table,
+        slice = cfg.cgroup_slice,
+    )
+}
+
+/// Lot 2.8j (AlmaLinux 9, every COMBAT round of the lab: the soft egress's
+/// `nft` load failed with `No such file or directory` on the cgroup v2
+/// match): the drop rule's `socket` expression is a module (`nft_socket`)
+/// the kernel loads on demand, by `modprobe`, at the first rule that uses
+/// it. On EL9 kmod hands the kernel a buffer (`init_module`), which the
+/// module-load judge refuses outside a trusted-installer window once the
+/// agent runs (`KNOWN_LIMITATIONS.md`) — and R018 recorded the refusal as a
+/// High of the agent's own block. Checked here, at the agent's start before
+/// its programs attach: `nft --check` hands the kernel the drop ruleset's
+/// expressions in a transaction it aborts (nothing is applied), and the
+/// kernel loads what they need — through the system's `modprobe`, its
+/// configuration honoured — while no judge runs yet. `Err`: the reason the
+/// soft egress cannot drop a process's traffic on this host (the boot's
+/// signed degradation). `Ok` with nothing checked when there is no trusted
+/// `nft` ([`nft_gap`] says so) or no agent slice (not run by its unit).
+pub fn check_at_start(cfg: &ExecutorConfig) -> Result<(), String> {
+    let slice = cfg.cgroup_root.join(&cfg.cgroup_slice);
+    if crate::trusted_bin::resolve("nft").is_err()
+        || !antitamper_bpf::kernel_roots::metadata(&slice).is_ok_and(|m| m.is_dir())
+    {
+        return Ok(());
+    }
+    nft_run(true, &start_check_ruleset(cfg)).map_err(|e| {
+        format!(
+            "soft egress unavailable: nft rejected the drop ruleset at the agent's start ({e}) — \
+             the COMBAT soft egress block and a BlockOutbound verdict cannot drop a process's \
+             traffic; each episode records the failure and shortens INVESTIGATE to 10 s"
+        )
+    })
+}
+
 fn ensure_blocked_cgroup(cfg: &ExecutorConfig) -> std::io::Result<()> {
     let dir = cfg.blocked_cgroup_dir();
     create_cgroup_dir(&dir)
@@ -431,17 +477,32 @@ pub(crate) fn trusted_nft() -> std::io::Result<crate::trusted_bin::SystemBin> {
 /// [`crate::bounded_cmd::EXTERNAL_CMD_TIMEOUT`] — a hung `nft` fails the
 /// block (`ETIMEDOUT`) instead of holding the ladder's worker.
 pub(crate) fn nft_apply(ruleset: &str) -> std::io::Result<()> {
+    nft_run(false, ruleset)
+}
+
+/// `nft`'s arguments: a ruleset read from stdin, applied, or (`check`)
+/// only checked — the kernel handed it in a transaction it aborts.
+fn nft_args(check: bool) -> &'static [&'static str] {
+    const ARGS: &[&str] = &["--check", "-f", "-"];
+    &ARGS[usize::from(!check)..]
+}
+
+/// `nft -f -` with `ruleset` on its stdin ([`nft_apply`]'s); lot 2.8j: with
+/// `--check` first when `check` (the start's: nothing applied).
+fn nft_run(check: bool, ruleset: &str) -> std::io::Result<()> {
+    let args = nft_args(check);
     let mut cmd = trusted_nft()?.command();
-    cmd.arg("-f").arg("-");
+    cmd.args(args);
+    let what = format!("nft {}", args.join(" "));
     let out = crate::bounded_cmd::run_bounded(
         cmd,
         Some(ruleset.as_bytes()),
         crate::bounded_cmd::EXTERNAL_CMD_TIMEOUT,
-        "nft -f -",
+        &what,
     )?;
     if !out.status.success() {
         return Err(std::io::Error::other(format!(
-            "nft -f failed (exit {:?}): {}",
+            "{what} failed (exit {:?}): {}",
             out.status.code(),
             String::from_utf8_lossy(&out.stderr)
         )));
@@ -460,6 +521,14 @@ fn io_failed(pid: u32, step: &str, e: &std::io::Error) -> ExecutionOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lot 2.8j: the start's check only checks the drop ruleset (nothing
+    /// applied before the agent's programs attach); a block applies it.
+    #[test]
+    fn the_start_s_check_applies_nothing_and_a_block_applies() {
+        assert_eq!(nft_args(true), ["--check", "-f", "-"]);
+        assert_eq!(nft_args(false), ["-f", "-"]);
+    }
     use std::collections::HashSet;
     use std::path::PathBuf;
     use tempfile::TempDir;
@@ -1110,5 +1179,30 @@ mod review_f2 {
             ),
             nn_core::combat::actuator::SoftBlock::Partial(_)
         ));
+    }
+
+    /// Lot 2.8j: the start's check hands `nft` the drop ruleset's table,
+    /// base chain, cgroup v2 socket match and drop — what the block applies,
+    /// so the kernel loads what the block will need — matching the agent's
+    /// slice at level 1 (the blocked scope is made at the first block); no
+    /// flush (a check applies nothing).
+    #[test]
+    fn the_start_check_carries_the_drop_rulesets_expressions() {
+        let cfg = ExecutorConfig::default();
+        let check = start_check_ruleset(&cfg);
+        let block = block_ruleset(&cfg);
+        for line in [
+            "add table inet northnarrow",
+            "add chain inet northnarrow output_blocked { type filter hook output priority 0; policy accept; }",
+        ] {
+            assert!(check.lines().any(|l| l.trim() == line), "{line}: {check}");
+            assert!(block.lines().any(|l| l.trim() == line), "{line}: {block}");
+        }
+        assert!(check.contains(
+            "add rule inet northnarrow output_blocked socket cgroupv2 level 1 \"northnarrow.slice\" drop comment \"NN-BlockOutbound\""
+        ));
+        assert!(block.contains("socket cgroupv2 level 2 \"northnarrow.slice/blocked.scope\" drop"));
+        assert!(!check.contains("flush"));
+        assert_eq!(check.lines().count(), 3);
     }
 }

@@ -102,12 +102,18 @@ pub(super) const DOCS: &[RuleDoc] = &[
                           one) is killed; run as root in a package transaction or an \
                           administrator's session it is R009's Low record. Lot 369: the \
                           packaged `go`'s own build output in `/var/tmp` (`TMPDIR=/var/tmp`) as \
-                          R001's: a person's, linked and run by that `go`.",
+                          R001's: a person's, linked and run by that `go`. Lot 2.8j: the \
+                          loader glibc's `ldd` runs to trace a staged file (`dracut-install -R` \
+                          in `/var/tmp/dracut.*`), told by the kernel's anchor of its fork (the \
+                          `ldd` script's shell) once its parent subshell is gone: recorded, \
+                          never killed.",
         how_to_test: "As an unprivileged user: `cp /bin/true /var/tmp/nn-r003 && \
                       /var/tmp/nn-r003`.",
         tests: &[
             "crates/nn-core/src/decision/rules/r003_exec_from_var_tmp.rs::fires_on_var_tmp",
             "crates/nn-core/src/decision/rules/r003_exec_from_var_tmp.rs::r003_kills_the_process_tree",
+            "crates/nn-core/src/decision/rules/r003_exec_from_var_tmp.rs::dracut_s_ldd_trace_is_told_by_the_anchor_of_its_fork",
+            "crates/nn-core/src/decision/rules/r003_exec_from_var_tmp.rs::a_loader_exec_from_var_tmp_anchored_anywhere_else_is_killed",
         ],
         attack_note: "T1059 as for R001.",
     },
@@ -306,12 +312,20 @@ pub(super) const DOCS: &[RuleDoc] = &[
                           run or a CI job that executes a file from a home or `/tmp`, the \
                           installer's own exec) is recorded at High; the kill of its tree runs \
                           only in COMBAT, or in every posture under a signed `enforce R009` \
-                          (lot 278).",
+                          (lot 278). Lot 2.8j: debconf's preconfigure (the packaged \
+                          `/usr/sbin/dpkg-preconfigure`, its own exec or the system's perl's, as root) \
+                          running a package's `config` script as apt extracts it \
+                          (`/tmp/<package>.config.XXXXXX`) is recorded at Low, whatever the \
+                          lineage above it.",
         how_to_test: "`cp /bin/sleep /tmp/nn-r009 && sudo systemd-run --wait /tmp/nn-r009 1` \
                       (root, outside a terminal session): a High record, the kill held below \
                       COMBAT.",
         tests: &[
             "crates/nn-core/src/decision/rules/r009_root_exec_from_user_path.rs::fires_on_root_in_user_path",
+            "crates/nn-core/src/decision/rules/r009_root_exec_from_user_path.rs::\
+             debconf_s_preconfigure_running_a_config_script_is_recorded_low",
+            "crates/nn-core/src/decision/rules/r009_root_exec_from_user_path.rs::\
+             a_root_exec_from_tmp_that_is_not_debconf_s_preconfigure_keeps_the_kill",
             "crates/nn-core/src/decision/rules/r009_root_exec_from_user_path.rs::\
              sudo_session_at_a_terminal_is_recorded_not_killed",
             "crates/nn-core/src/decision/rules/r009_root_exec_from_user_path.rs::\

@@ -1214,3 +1214,47 @@ Since its third re-check:
   unknown kind, 10). A moved file whose inode the kernel check cannot
   read is refused, never let into the code unmarked.
 - No pinned map changes size or layout.
+
+## 27. Fewer false alarms on ordinary system work; soft egress on AlmaLinux 9 (lot 2.8j)
+
+Nothing to do at the upgrade. What changes in the signed records and in
+COMBAT:
+
+- **Terminal sessions no longer draw `NN-L-FIM-019` High.** `script`,
+  `tmux`, `screen` and terminal emulators run libutempter's packaged
+  helper, which appends the session's login record to `wtmp`; that append
+  was High with a kill of the helper (under `enforcing`, of the
+  terminal's own helper). The packaged helper's append of whole records
+  has no verdict now. Any other writer, a copy of the helper, or a write
+  that is not an append of whole records keeps the High and the kill.
+- **An initramfs build no longer draws `NN-L-FIM-025` or an R003 kill.**
+  `dracut-install` copying a binary with its file capability (`arping`)
+  into its staging tree (`/var/tmp/dracut.XXXXXX/initramfs/`, root's
+  only) is no grant; the dynamic loader `ldd` runs to trace each staged
+  file is recorded, never killed (in COMBAT it was a `KillProcessTree`
+  that could fail the initramfs). A `setcap` in that tree, or an exec from
+  `/var/tmp` by anything other than the system `ldd`'s trace, is judged as
+  before.
+- **apt's debconf step is Low.** A package's `config` script run by
+  debconf's preconfigure from `/tmp` during an apt run is recorded at Low
+  by `R009_RootExecFromUserPath`, even when the apt run started before the
+  agent; any other root exec from `/tmp` is High as before.
+- **Package downloads and `podman pull` no longer draw
+  `NN-L-CHAIN-008`.** The download of a package transaction run under
+  `sudo` (apt's `http` method, dnf) and the packaged `podman`'s own pull
+  are not "a privilege escalation followed by egress"; `curl` or a shell
+  under `sudo` still are.
+- **The telemetry probe's own kill is not signed.** About 1,440
+  `NN-L-AT-001` `fatal_signal` Low records a day per host (the probe's
+  `SIGKILL` of its own target, every round) no longer appear; a fatal
+  signal by any other sender, to another target, or a second record still
+  is signed. A SIEM query that counted them sees none.
+- **AlmaLinux 9: COMBAT's soft egress now blocks.** At its start the
+  agent has `nft --check` its drop ruleset, so the kernel loads the
+  module the rule needs (`nft_socket`) before the module-load judge runs.
+  Before, every COMBAT on AlmaLinux 9 reported the soft egress failed and
+  `R018` signed the refused load as High. A new journal line at start says
+  the ruleset was checked; if `nft` rejects it, the boot signs the
+  degradation `soft egress unavailable: …` and COMBAT reports the soft
+  egress failed, as before. ISOLATE's own modules are unchanged
+  (`KNOWN_LIMITATIONS.md`: load them at boot on such a host).

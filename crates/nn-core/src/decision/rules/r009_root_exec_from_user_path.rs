@@ -12,6 +12,38 @@ use crate::posture::AuthSessionTracker;
 use crate::posture::host::PostureAgent;
 use crate::posture::lineage::AsOf;
 
+/// Lot 2.8j: debconf's preconfigure, the program apt runs before it
+/// unpacks (`DPkg::Pre-Install-Pkgs`): it extracts each package's `config`
+/// script to `/tmp/<package>.config.XXXXXX` (`apt-extracttemplates`) and
+/// runs it as root to ask the package's questions early.
+pub const DEBCONF_PRECONFIGURE: &str = "/usr/sbin/dpkg-preconfigure";
+
+/// Lot 2.8j: the system's perl, which runs [`DEBCONF_PRECONFIGURE`].
+const PERL_EXES: &[&str] = &["/usr/bin/perl"];
+
+/// Lot 2.8j: `path` is a name `apt-extracttemplates` gives a package's
+/// `config` script: `/tmp/<package>.config.<six letters or digits>`, the
+/// package name a Debian one (lower-case letters, digits, `+`, `-`, `.`;
+/// two characters at least, starting with a letter or digit), directly in
+/// `/tmp`.
+pub fn is_debconf_config_name(path: &str) -> bool {
+    let Some(name) = path.strip_prefix("/tmp/") else {
+        return false;
+    };
+    let Some((package, suffix)) = name.rsplit_once(".config.") else {
+        return false;
+    };
+    let package_ok = package.len() >= 2
+        && package
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && package
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "+-.".contains(c));
+    package_ok && suffix.len() == 6 && suffix.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
 /// Path prefixes that are user-writable on a typical Linux system.
 const USER_WRITABLE_PREFIXES: &[&str] = &["/home/", "/tmp/", "/var/tmp/"];
 
@@ -88,6 +120,33 @@ impl<H: DecisionHost> R009RootExecFromUserPath<H> {
         })
     }
 
+    /// Lot 2.8j: `pid`'s exec of `filename` at `exec_ns` is debconf's
+    /// preconfigure running a package's `config` script, as apt has it before
+    /// unpacking ([`DEBCONF_PRECONFIGURE`]): its parent ran the host's file
+    /// of the preconfigure (its `#!` exec) or of the system's perl running
+    /// it, as root, from a directory root's alone.
+    fn debconf_preconfigure(&self, pid: u32, ppid: u32, exec_ns: u64, filename: &str) -> bool {
+        let Some(l) = self.lineage.as_ref() else {
+            return false;
+        };
+        if !is_debconf_config_name(filename) {
+            return false;
+        }
+        let as_of = AsOf::judged(exec_ns);
+        let Some(parent) = l.parent_identity(pid, as_of) else {
+            return false;
+        };
+        let exe = parent.exe.to_string_lossy();
+        // the kernel's exec of the `#!` script itself, as the LSM hook names
+        // one (apt's hook runs it by its path; the 22.04 lab), or the
+        // system's perl running it (tracepoint mode reads the interpreter)
+        (exe == DEBCONF_PRECONFIGURE
+            || (parent.script() == Some(DEBCONF_PRECONFIGURE) && PERL_EXES.contains(&exe.as_ref())))
+            && l.ran_host_file(ppid, as_of, &exe)
+            && l.exec_uid(ppid, as_of) == Some(0)
+            && l.is_root_only_host_dir("/usr/sbin")
+    }
+
     /// Lot 278: the open window whose installer `pid` is, or descends
     /// from, for an exec at `exec_ns` after the grant.
     fn installer_window(&self, pid: u32, exec_ns: u64) -> Option<WindowGrant> {
@@ -124,6 +183,7 @@ impl<H: DecisionHost> Rule for R009RootExecFromUserPath<H> {
     fn evaluate(&self, event: &Event) -> Option<Verdict> {
         let Event::ProcessSpawn {
             pid,
+            ppid,
             uid,
             filename,
             exe,
@@ -159,7 +219,11 @@ impl<H: DecisionHost> Rule for R009RootExecFromUserPath<H> {
                 ),
             ));
         }
-        if self.sanctioned(*pid, *timestamp_ns) {
+        // lot 2.8j: debconf's preconfigure, told by its own identity (the
+        // lineage above it may not be read at the agent's start)
+        if self.sanctioned(*pid, *timestamp_ns)
+            || self.debconf_preconfigure(*pid, *ppid, *timestamp_ns, filename)
+        {
             return Some(build_verdict(
                 self,
                 event,
@@ -754,5 +818,244 @@ mod tests {
             exec(&nobody, 901, 900, agent, 52 * S).action,
             ResponseAction::KillProcessTree
         );
+    }
+
+    /// A process of the debconf cases: pid, parent, uid, exe, inode, argv.
+    type DebconfExec<'a> = (u32, u32, u32, &'a str, u64, &'a [&'a str]);
+
+    /// Lot 2.8j: the debconf cases on a host whose files have identities —
+    /// `perl` (inode 21), the preconfigure's script (41) — and the processes
+    /// `execs` ([`DebconfExec`]), each executed at 1 s.
+    fn debconf_rule(
+        execs: &[DebconfExec<'_>],
+    ) -> (
+        tempfile::TempDir,
+        super::R009RootExecFromUserPath<crate::posture::host::testing::IdTestHost>,
+    ) {
+        use crate::posture::host::testing::IdTestHost;
+        use common::wire::exe::exe_flags::{KNOWN, ROOT_DIR};
+        const STAT_DEV: u64 = 64769;
+        const KDEV: u64 = common::wire::exe::kernel_dev(STAT_DEV);
+        const S: u64 = 1_000_000_000;
+        IdTestHost::set_file_id("/usr/bin/perl", Some((STAT_DEV, 21)));
+        IdTestHost::set_file_id(super::DEBCONF_PRECONFIGURE, Some((STAT_DEV, 41)));
+        // a preconfigure elsewhere: the host's file (its place is refused)
+        IdTestHost::set_file_id("/usr/local/sbin/dpkg-preconfigure", Some((STAT_DEV, 41)));
+        IdTestHost::set_dir_root_only("/usr/sbin", true);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let lineage = crate::posture::lineage::AuthSessionTracker::<IdTestHost>::new(tmp.path());
+        for &(pid, ppid, uid, exe, ino, argv) in execs {
+            let e = Event::ProcessSpawn {
+                pid,
+                ppid,
+                uid,
+                gid: uid,
+                comm: "x".into(),
+                filename: exe.into(),
+                timestamp_ns: S + 1,
+                argv: argv.iter().map(|a| a.to_string()).collect(),
+                parent_comm: String::new(),
+                parent_start_ns: 0,
+                start_ns: S,
+                parent_is_kthread: false,
+                exe: nn_model::ExeIdentity {
+                    path: exe.into(),
+                    dev: KDEV,
+                    ino,
+                    flags: KNOWN | ROOT_DIR,
+                    fork_parent: ppid,
+                    fork_anchor: ppid,
+                    ..Default::default()
+                },
+                argv_truncated: false,
+                filename_truncated: false,
+                stdio: Default::default(),
+            };
+            assert!(lineage.ingest_spawn_event(&e));
+        }
+        (tmp, super::R009RootExecFromUserPath::new(lineage))
+    }
+
+    /// The `config` script `file` run by root as pid `pid` (parent `ppid`),
+    /// at 2 s.
+    fn config_run(pid: u32, ppid: u32, file: &str) -> Event {
+        let mut e = spawn_as(0, "ca-certificates", file);
+        if let Event::ProcessSpawn {
+            pid: p,
+            ppid: pp,
+            timestamp_ns,
+            start_ns,
+            argv,
+            exe,
+            ..
+        } = &mut e
+        {
+            (*p, *pp, *timestamp_ns, *start_ns) = (pid, ppid, 2_000_000_001, 2_000_000_000);
+            *argv = vec!["/bin/sh".into(), file.into(), "configure".into()];
+            exe.path = file.into();
+            exe.flags = common::wire::exe::exe_flags::KNOWN;
+            (exe.fork_parent, exe.fork_anchor) = (ppid, ppid);
+        }
+        e
+    }
+
+    /// `e` as the agent judges it: the exec cached first.
+    fn judged(
+        rule: &super::R009RootExecFromUserPath<crate::posture::host::testing::IdTestHost>,
+        e: &Event,
+    ) -> Verdict {
+        assert!(rule.lineage.as_ref().unwrap().ingest_spawn_event(e));
+        rule.evaluate(e).expect("recorded")
+    }
+
+    /// Named test (lot 2.8j; the 22.04 lab, lot 2.8g's round 13: apt's
+    /// debconf preconfigure ran `/tmp/ca-certificates.config.XXXXXX` as
+    /// root and R009 signed it High, "no sudo or su in its lineage", its
+    /// kill held below COMBAT — in COMBAT the package's questions would have
+    /// been killed). The packaged `dpkg-preconfigure`, run by the system's
+    /// perl as root, running a package's `config` script under the name
+    /// apt-extracttemplates gives it, is recorded Low whatever the lineage
+    /// above it (here: none). Fails on main: High, KillProcessTree.
+    #[test]
+    fn debconf_s_preconfigure_running_a_config_script_is_recorded_low() {
+        let preconfigure: &[&str] = &[
+            "/usr/bin/perl",
+            "-w",
+            "/usr/sbin/dpkg-preconfigure",
+            "--apt",
+        ];
+        // the 22.04 lab: apt's hook (or a shell) runs the script by its path
+        // — the LSM hook names the `#!` script, its inode the script's
+        let (_t, rule) = debconf_rule(&[
+            (4108, 4107, 0, "/usr/bin/perl", 21, preconfigure),
+            (4109, 4107, 0, DEBCONF_PRECONFIGURE, 41, preconfigure),
+        ]);
+        for (pid, (ppid, file)) in (4131..).zip([
+            (4108, "/tmp/ca-certificates.config.gKcdiv"),
+            (4108, "/tmp/libc6.config.Ab12Cd"),
+            (4108, "/tmp/g++-12.config.zzzzzz"),
+            (4109, "/tmp/ca-certificates.config.uIh98r"),
+        ]) {
+            let v = judged(&rule, &config_run(pid, ppid, file));
+            assert_eq!(
+                (v.severity, v.action),
+                (Severity::Low, ResponseAction::Log),
+                "{file} under {ppid}"
+            );
+        }
+        crate::posture::host::testing::IdTestHost::set_file_id("/usr/bin/perl", None);
+        crate::posture::host::testing::IdTestHost::set_file_id(DEBCONF_PRECONFIGURE, None);
+        crate::posture::host::testing::IdTestHost::set_file_id(
+            "/usr/local/sbin/dpkg-preconfigure",
+            None,
+        );
+    }
+
+    /// Lot 2.8j (named): what is not debconf's preconfigure keeps R009's
+    /// High and its kill — another script run by perl, the preconfigure run
+    /// by another interpreter (the packaged python) or by a copy of perl, by
+    /// a user, a preconfigure of another place, a file of another name or
+    /// place, and the preconfigure's script directory not root's alone.
+    #[test]
+    fn a_root_exec_from_tmp_that_is_not_debconf_s_preconfigure_keeps_the_kill() {
+        use crate::posture::host::testing::IdTestHost;
+        let pre: &[&str] = &[
+            "/usr/bin/perl",
+            "-w",
+            "/usr/sbin/dpkg-preconfigure",
+            "--apt",
+        ];
+        let (_t, rule) = debconf_rule(&[
+            (4108, 4107, 0, "/usr/bin/perl", 21, pre),
+            (
+                4200,
+                1,
+                0,
+                "/usr/bin/perl",
+                21,
+                &["/usr/bin/perl", "/tmp/dpkg-preconfigure"],
+            ),
+            (
+                4201,
+                1,
+                0,
+                "/usr/bin/perl",
+                21,
+                &["/usr/bin/perl", "-e", "exec @ARGV"],
+            ),
+            (
+                4202,
+                1,
+                0,
+                "/usr/bin/python3",
+                31,
+                &["python3", "/usr/sbin/dpkg-preconfigure"],
+            ),
+            (
+                4205,
+                1,
+                0,
+                "/usr/bin/perl",
+                21,
+                &["/usr/bin/perl", "-w", "/tmp/dpkg-preconfigure"],
+            ),
+            (4203, 1, 0, "/usr/bin/perl", 99, pre),
+            (4204, 1, 1000, "/usr/bin/perl", 21, pre),
+            (4206, 1, 0, DEBCONF_PRECONFIGURE, 98, pre),
+            (4207, 1, 0, "/usr/local/sbin/dpkg-preconfigure", 41, pre),
+            (4208, 1, 1000, DEBCONF_PRECONFIGURE, 41, pre),
+        ]);
+        let high = |e: &Event, what: &str| {
+            let v = judged(&rule, e);
+            assert_eq!(
+                (v.severity, v.action),
+                (Severity::High, ResponseAction::KillProcessTree),
+                "{what}"
+            );
+        };
+        // the packaged python (its own file): still no perl
+        IdTestHost::set_file_id("/usr/bin/python3", Some((64769, 31)));
+        let file = "/tmp/ca-certificates.config.gKcdiv";
+        // each case its own process (a pid's parent is its fork's)
+        for (pid, ppid, what) in [
+            (4300, 4200, "perl running another script"),
+            (4301, 4201, "perl's inline program"),
+            (4302, 4202, "the packaged python running the preconfigure"),
+            (4303, 4203, "a copy of perl (another inode)"),
+            (4304, 4204, "the preconfigure run by a user"),
+            (4305, 4205, "a preconfigure of another place"),
+            (4306, 4999, "a parent never seen"),
+            (
+                4307,
+                4206,
+                "a copy of the preconfigure's script (another inode)",
+            ),
+            (4308, 4207, "a preconfigure script of another place"),
+            (4309, 4208, "the preconfigure's script run by a user"),
+        ] {
+            high(&config_run(pid, ppid, file), what);
+        }
+        for (pid, name) in (4320..).zip([
+            "/tmp/payload",
+            "/tmp/x/ca-certificates.config.gKcdiv",
+            "/var/tmp/ca-certificates.config.gKcdiv",
+            "/tmp/Ca-certificates.config.gKcdiv",
+            "/tmp/ca_certificates.config.gKcdiv",
+            "/tmp/.ca.config.gKcdiv",
+            "/tmp/a.config.gKcdiv",
+            "/tmp/ca-certificates.config.gKcdi",
+            "/tmp/ca-certificates.config.gKcd-v",
+            "/tmp/ca-certificates.config.gKcd/v",
+            "/tmp/.config.gKcdiv",
+            "/home/alice/ca-certificates.config.gKcdiv",
+        ]) {
+            high(&config_run(pid, 4108, name), name);
+        }
+        IdTestHost::set_dir_root_only("/usr/sbin", false);
+        high(&config_run(4340, 4108, file), "/usr/sbin not root's alone");
+        IdTestHost::set_file_id("/usr/bin/python3", None);
+        IdTestHost::set_file_id("/usr/bin/perl", None);
+        IdTestHost::set_file_id(DEBCONF_PRECONFIGURE, None);
+        IdTestHost::set_file_id("/usr/local/sbin/dpkg-preconfigure", None);
     }
 }

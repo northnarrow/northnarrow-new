@@ -16945,6 +16945,82 @@ no level changed.
       `utempter`, the login-record helper of the harness's tty sessions (a
       false positive outside this lot). AlmaLinux 9's record again holds
       R3 (outside this lot).
+- **Lot 2.8j — false alarms and false kills on ordinary system work
+  (stage S2, lane K; no level change).** Nine cases seen in the lab
+  rounds of lots 2.8e–2.8h and present on `main`, each narrowed by the
+  identity and the context of the program doing the work (its packaged
+  binary, by device and inode; its parent; its staging directory), never
+  by silencing the rule, each with a named test that the benign case is
+  quiet and one that the malicious variants of the same rule still fire.
+  (1) `NN-L-FIM-019`: libutempter's packaged helper appending whole login
+  records to `wtmp` (`script -qec`, `tmux`, `screen`) has no verdict (it
+  was High with a kill of the helper). (2) `NN-L-FIM-025`: the packaged
+  `dracut-install`, run by root, copying a binary with a package's narrow
+  capability into its root-only `/var/tmp/dracut.XXXXXX/initramfs` has no
+  verdict (it was High with a strip). (3) `R003`: the loader glibc's
+  `ldd` runs from a subshell that has exited is told by the kernel's
+  anchor of its fork (`AuthSessionTracker::anchor_identity`), recorded and
+  never killed (in COMBAT it was a `KillProcessTree` that could fail the
+  initramfs). (4) `R009`: debconf's packaged preconfigure, run as root
+  (its own `#!` exec, as apt's hook runs it, or the system perl's),
+  running a package's `config` script under the name apt-extracttemplates
+  gives it is Low whatever the lineage above it (it was High when the walk
+  found no package manager or sudo; the lab caught that the LSM hook names
+  the `#!` script, not perl, and the rule takes both). (5)
+  `NN-L-CHAIN-008`: the packaged `podman`'s own pull has no verdict, as a
+  package transaction's download already had none. (6, 9) On AlmaLinux 9
+  the agent has `nft --check` its drop ruleset at its start, before its
+  programs attach, so the kernel loads `nft_socket` while no module judge
+  runs: COMBAT's soft egress now blocks there (it failed in every round,
+  and `R018` signed the refused load as High); a rejection at start is the
+  boot's signed degradation; ISOLATE's own modules stay a documented
+  limitation. (7) `NN-L-BPF-002` on the watchdog was already Low on
+  `main`. (8) The telemetry probe's round and the deny self-test take the
+  kernel's record of the agent's own `SIGKILL` of their own target, once,
+  within the target's lifetime: about 1,440 `NN-L-AT-001` Low records a
+  day per host are gone; any other fatal signal stays signed. The new decisions' mutants were all caught (57 of 57).
+  - Lab, as measured (2026-12-05, our own guests; each case on `main`
+    first, then on the lot's build):
+
+    - AlmaLinux 9 (5.14, SELinux enforcing), ENGAGED then COMBAT: (1)
+      `script -qec` and `tmux` — `main`: `NN-L-FIM-019` High with the
+      kill of `utempter` ×4; the lot: none. (2, 3) `dracut -f` ×3, two in
+      COMBAT — `main`: `NN-L-FIM-025` ×3; the lot: no `FIM-025`, `R003`
+      Log only (Low/Medium), the image complete (238 libraries). (5)
+      `dnf makecache` — `main`: `NN-L-CHAIN-008` ×12; the lot: none. (6,
+      9) COMBAT's soft egress — `main`: failed, `R018` High on the nft
+      modules; the lot: blocked, its table present, no `R018`. (8) 150 s
+      idle — `main`: `NN-L-AT-001` Low ×5; the lot: none. Kept: a python
+      append of a login record to `wtmp` (`FIM-019` High, killed), a
+      `setcap` on a staged copy (`FIM-025` and `R012`), a root exec from
+      `/var/tmp` in COMBAT (`R003` and `R009`, the tree killed), `sudo curl`
+      (`CHAIN-008`), `modprobe dummy` (`R018` High and `R011`, refused).
+      A second round on the lot's final tree gave each AlmaLinux 9 result
+      above again.
+    - Ubuntu 22.04 (5.15): (4) `dpkg-preconfigure` from a root service —
+      `main`: `R009` High; the lot: `R001` Medium (as an apt run's). Kept
+      as High: a copy of the preconfigure elsewhere, a root service's exec
+      from `/tmp`, debconf's name forged by `perl -e`. (5) `apt-get update`
+      over http under `sudo` — `main`: `CHAIN-008` Medium ×2; the lot:
+      none (`sudo curl`: kept). (8) idle — `main`: `AT-001` Low ×3; the
+      lot: none.
+    - Ubuntu 24.04 (6.8): the benign harness's `podman pull` and the
+      probe's — `CHAIN-008` on `main` (the harness of 2026-11-30); the lot:
+      none; a copy of podman pulling: `CHAIN-008` (kept). debconf there
+      extracts to `/var/cache/debconf/tmp.ci`: no exec from `/tmp`.
+    - The benign harness (B01–B31) passed on AlmaLinux 9 and Ubuntu 24.04;
+      the deny self-test check on both, `pkgmgr-check` on 22.04. Every
+      signed record of each round was read: the cases' own, or kinds
+      already known on `main` (the agent's start on AlmaLinux 9 — `R018`
+      for `binfmt_misc`, `NN-L-FIM-005` for auditd's log —, the BPF
+      cross-view's baseline after a restart, `deb-systemd-helper`'s
+      refused `rmdir` at a purge, `NN-L-AT-002` "lift taken away").
+      The sensor self-test check on Ubuntu 24.04, on an idle host: T0–T4
+      PASS — ten rounds, every sensor seen, a round's cost at most
+      14,257 µs of child CPU and 24,427 µs of the agent's checks
+      (budget 50,000 µs), the slowest event 52 ms. An earlier run, while
+      the host was busy building, signed two rounds over the budget
+      (52,893 µs at most); the idle run signed none.
 - **Lot 2.8h — the "wrong comma" rule: a refusal only of what it means,
   a High that means something (stage S2, lane K; no level change).**
   Three false refusals or false Highs of a window per process tree, seen
