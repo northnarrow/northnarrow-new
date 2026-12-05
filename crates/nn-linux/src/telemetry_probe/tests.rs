@@ -1396,6 +1396,8 @@ fn fatal_signal(sender: u32, target: u32, sig: u64, ts: u64) -> Event {
 /// signal, a second record of the end.
 #[test]
 fn the_agent_s_own_end_of_the_round_s_target_is_the_round_s() {
+    // the round's end reports its unseen steps to the registry
+    let _g = degradation::TEST_LOCK.lock();
     let probe = probe_with_round(&make_nonce().unwrap());
     for (what, e) in [
         ("PID 1", fatal_signal(1, TARGET, 9, TS)),
@@ -1420,4 +1422,5 @@ fn the_agent_s_own_end_of_the_round_s_target_is_the_round_s() {
     let none = TelemetryProbe::for_tests(Duration::from_secs(60));
     none.open_round_for_tests(&make_nonce().unwrap(), AGENT, EXE, window(), None);
     assert!(!none.observe(&fatal_signal(AGENT, TARGET, 9, TS)));
+    degradation::reset_for_tests();
 }
