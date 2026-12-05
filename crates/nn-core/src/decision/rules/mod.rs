@@ -165,8 +165,8 @@ impl LoaderUse {
 ///
 /// This reading knows no host: `ldd`'s trace mode is never taken in it (the
 /// coordinator's defence in depth after the review of #690, [`LddTrace`]:
-/// the staging rules that can meet dracut's trace read it with
-/// [`loader_code_with`]).
+/// the staging rules that can meet dracut's trace read it through
+/// [`loader_staged`]).
 ///
 /// [`exe_flags::LOADER_AUDITS`]: common::wire::exe::exe_flags::LOADER_AUDITS
 pub fn loader_code(event: &Event) -> Vec<(&str, LoaderUse)> {
@@ -175,7 +175,7 @@ pub fn loader_code(event: &Event) -> Vec<(&str, LoaderUse)> {
 
 /// [`loader_code`], `ldd`'s trace mode taken in the context `ldd` allows
 /// ([`LddTrace`]).
-pub fn loader_code_with<'e>(event: &'e Event, ldd: &LddTrace) -> Vec<(&'e str, LoaderUse)> {
+fn loader_code_with<'e>(event: &'e Event, ldd: &LddTrace) -> Vec<(&'e str, LoaderUse)> {
     let Event::ProcessSpawn { argv, .. } = event else {
         return Vec::new();
     };

@@ -218,6 +218,15 @@ mod tests {
         t: &crate::posture::lineage::AuthSessionTracker<crate::posture::host::testing::IdTestHost>,
         e: &Event,
     ) -> Option<Verdict> {
+        rule_on(t, "R003_ExecFromVarTmp", e)
+    }
+
+    /// The rule `id` as production wires it (as [`r003_on`]).
+    fn rule_on(
+        t: &crate::posture::lineage::AuthSessionTracker<crate::posture::host::testing::IdTestHost>,
+        id: &str,
+        e: &Event,
+    ) -> Option<Verdict> {
         type H = crate::posture::host::testing::IdTestHost;
         super::super::spawn_rules::<H>(
             std::sync::Arc::new(crate::config::comm_allowlist::CommAllowlist::<H>::default()),
@@ -226,8 +235,8 @@ mod tests {
             None,
         )
         .into_iter()
-        .find(|r| r.id() == "R003_ExecFromVarTmp")
-        .expect("R003 wired")
+        .find(|r| r.id() == id)
+        .expect("wired")
         .evaluate(e)
     }
 
@@ -580,6 +589,21 @@ mod tests {
         // the control, unchanged after the above
         let (a, s, why) = judged(&[ld, file], 0, TRACED, false);
         assert_eq!((a, s), (Log, Medium), "the control: {why}");
+        // R001 as production wires it takes the same context under /tmp
+        // (dracut's `tmpdir`), and only it (mutation round 6, G8)
+        IdTestHost::set_dir_root_private("/tmp/dracut.Ab12Cd", true);
+        let in_tmp = "/tmp/dracut.Ab12Cd/initramfs/usr/bin/arping";
+        for (uid, want) in [(0, (Log, Medium)), (1000, (KillProcessTree, Medium))] {
+            let e = trace(900 + uid, in_tmp, 1, 11 * S, uid, TRACED);
+            assert!(t.ingest_spawn_event(&e));
+            let v = rule_on(&t, "R001_ExecFromTmp", &e).expect("R001 fires");
+            assert_eq!(
+                (v.action, v.severity),
+                want,
+                "R001, uid {uid}: {}",
+                v.reasoning
+            );
+        }
     }
 
     /// The kernel read the loader's environment whole and found no trace

@@ -1324,9 +1324,8 @@ fn ldd_s_trace_mode_is_the_kernel_s_read_at_the_exec_alone() {
     )
     .unwrap();
     in_order(
-        &rules,
+        body(&rules, "spawn_rules<H: DecisionHost>"),
         &[
-            "fn spawn_rules<H: DecisionHost>(",
             "R001ExecFromTmp::default()",
             ".with_ldd_trace(ldd.clone())",
             "R003ExecFromVarTmp::default()",

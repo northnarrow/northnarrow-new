@@ -54,7 +54,10 @@ impl R001ExecFromTmp {
     /// on the way, `/usr/tmp` → `/var/tmp`).
     fn through_the_loader(&self, event: &Event) -> Option<Verdict> {
         use crate::decision::rules::LoaderUse;
-        let code = crate::decision::rules::loader_code_with(event, &self.ldd);
+        // the names judged here unplaced never take `ldd`'s trace: a name
+        // dracut's context accepts is absolute and never climbs, so it is
+        // always placed (mutation round 6, G11) — `loader_staged` reads it
+        let code = crate::decision::rules::loader_code(event);
         let staged = crate::decision::rules::loader_staged(event, "/tmp/", &self.ldd)
             .filter(|(p, _)| !TMP_WHITELIST.contains(&p.as_str()));
         if let Some((p, LoaderUse::Runs)) = &staged {
