@@ -16,7 +16,7 @@ use crate::posture::lineage::AsOf;
 /// unpacks (`DPkg::Pre-Install-Pkgs`): it extracts each package's `config`
 /// script to `/tmp/<package>.config.XXXXXX` (`apt-extracttemplates`) and
 /// runs it as root to ask the package's questions early.
-pub const DEBCONF_PRECONFIGURE: &str = "/usr/sbin/dpkg-preconfigure";
+pub use crate::posture::script_args::DEBCONF_PRECONFIGURE;
 
 /// Lot 2.8j: the system's perl, which runs [`DEBCONF_PRECONFIGURE`].
 const PERL_EXES: &[&str] = &["/usr/bin/perl"];
@@ -124,8 +124,14 @@ impl<H: DecisionHost> R009RootExecFromUserPath<H> {
     /// preconfigure running a package's `config` script, as apt has it before
     /// unpacking ([`DEBCONF_PRECONFIGURE`]): its parent ran the host's file
     /// of the preconfigure (its `#!` exec) or of the system's perl running
-    /// it, as root, from a directory root's alone.
+    /// it, as root, from a directory root's alone. The review of #690
+    /// (F4c, CM-25): and run as its `#!` line has it — the `#!` exec with no
+    /// environment that loads code into perl (`PERL5OPT`, `PERL5LIB`, …:
+    /// the pump's read, [`kept::ENV_LOADS`]), perl with no option before
+    /// the script but `-w` ([`kept::PLAIN_INTERPRETER`]: not `-I/tmp`,
+    /// `-M`; its environment already takes the script's identity away).
     fn debconf_preconfigure(&self, pid: u32, ppid: u32, exec_ns: u64, filename: &str) -> bool {
+        use crate::posture::lineage::kept;
         let Some(l) = self.lineage.as_ref() else {
             return false;
         };
@@ -140,8 +146,11 @@ impl<H: DecisionHost> R009RootExecFromUserPath<H> {
         // the kernel's exec of the `#!` script itself, as the LSM hook names
         // one (apt's hook runs it by its path; the 22.04 lab), or the
         // system's perl running it (tracepoint mode reads the interpreter)
-        (exe == DEBCONF_PRECONFIGURE
-            || (parent.script() == Some(DEBCONF_PRECONFIGURE) && PERL_EXES.contains(&exe.as_ref())))
+        let shebang = exe == DEBCONF_PRECONFIGURE && !l.exec_has(ppid, as_of, kept::ENV_LOADS);
+        let perl = parent.script() == Some(DEBCONF_PRECONFIGURE)
+            && PERL_EXES.contains(&exe.as_ref())
+            && l.exec_has(ppid, as_of, kept::PLAIN_INTERPRETER);
+        (shebang || perl)
             && l.ran_host_file(ppid, as_of, &exe)
             && l.exec_uid(ppid, as_of) == Some(0)
             && l.is_root_only_host_dir("/usr/sbin")
@@ -832,8 +841,20 @@ mod tests {
         tempfile::TempDir,
         super::R009RootExecFromUserPath<crate::posture::host::testing::IdTestHost>,
     ) {
+        debconf_rule_loading(execs, &[])
+    }
+
+    /// [`debconf_rule`], the pump having read an environment that loads
+    /// code (`ENV_LOADS`: `PERL5OPT`, `PERL5LIB`) for the processes `loads`.
+    fn debconf_rule_loading(
+        execs: &[DebconfExec<'_>],
+        loads: &[u32],
+    ) -> (
+        tempfile::TempDir,
+        super::R009RootExecFromUserPath<crate::posture::host::testing::IdTestHost>,
+    ) {
         use crate::posture::host::testing::IdTestHost;
-        use common::wire::exe::exe_flags::{KNOWN, ROOT_DIR};
+        use common::wire::exe::exe_flags::{ENV_LOADS, KNOWN, ROOT_DIR};
         const STAT_DEV: u64 = 64769;
         const KDEV: u64 = common::wire::exe::kernel_dev(STAT_DEV);
         const S: u64 = 1_000_000_000;
@@ -862,7 +883,7 @@ mod tests {
                     path: exe.into(),
                     dev: KDEV,
                     ino,
-                    flags: KNOWN | ROOT_DIR,
+                    flags: KNOWN | ROOT_DIR | if loads.contains(&pid) { ENV_LOADS } else { 0 },
                     fork_parent: ppid,
                     fork_anchor: ppid,
                     ..Default::default()
@@ -955,7 +976,11 @@ mod tests {
     /// High and its kill — another script run by perl, the preconfigure run
     /// by another interpreter (the packaged python) or by a copy of perl, by
     /// a user, a preconfigure of another place, a file of another name or
-    /// place, and the preconfigure's script directory not root's alone.
+    /// place, and the preconfigure's script directory not root's alone. The
+    /// review of #690 (F4c, CM-25): the real preconfigure run by perl with
+    /// an option that loads the caller's code (`-I/tmp`, `-M`, after `-w`
+    /// too), or with `PERL5OPT`/`PERL5LIB` in its environment, in the perl
+    /// form or the `#!` form (Low on 9dd1c456).
     #[test]
     fn a_root_exec_from_tmp_that_is_not_debconf_s_preconfigure_keeps_the_kill() {
         use crate::posture::host::testing::IdTestHost;
@@ -965,46 +990,65 @@ mod tests {
             "/usr/sbin/dpkg-preconfigure",
             "--apt",
         ];
-        let (_t, rule) = debconf_rule(&[
-            (4108, 4107, 0, "/usr/bin/perl", 21, pre),
-            (
-                4200,
-                1,
-                0,
-                "/usr/bin/perl",
-                21,
-                &["/usr/bin/perl", "/tmp/dpkg-preconfigure"],
-            ),
-            (
-                4201,
-                1,
-                0,
-                "/usr/bin/perl",
-                21,
-                &["/usr/bin/perl", "-e", "exec @ARGV"],
-            ),
-            (
-                4202,
-                1,
-                0,
-                "/usr/bin/python3",
-                31,
-                &["python3", "/usr/sbin/dpkg-preconfigure"],
-            ),
-            (
-                4205,
-                1,
-                0,
-                "/usr/bin/perl",
-                21,
-                &["/usr/bin/perl", "-w", "/tmp/dpkg-preconfigure"],
-            ),
-            (4203, 1, 0, "/usr/bin/perl", 99, pre),
-            (4204, 1, 1000, "/usr/bin/perl", 21, pre),
-            (4206, 1, 0, DEBCONF_PRECONFIGURE, 98, pre),
-            (4207, 1, 0, "/usr/local/sbin/dpkg-preconfigure", 41, pre),
-            (4208, 1, 1000, DEBCONF_PRECONFIGURE, 41, pre),
-        ]);
+        let perl_with = |opts: &'static [&'static str]| -> Vec<&'static str> {
+            let mut a = vec!["/usr/bin/perl"];
+            a.extend_from_slice(opts);
+            a.extend_from_slice(&["/usr/sbin/dpkg-preconfigure", "--apt"]);
+            a
+        };
+        let (inc, module, late) = (
+            perl_with(&["-I/tmp"]),
+            perl_with(&["-Mx"]),
+            perl_with(&["-w", "-I", "/tmp"]),
+        );
+        let (_t, rule) = debconf_rule_loading(
+            &[
+                (4108, 4107, 0, "/usr/bin/perl", 21, pre),
+                (4209, 1, 0, "/usr/bin/perl", 21, &inc),
+                (4210, 1, 0, "/usr/bin/perl", 21, &module),
+                (4211, 1, 0, "/usr/bin/perl", 21, &late),
+                (4212, 1, 0, DEBCONF_PRECONFIGURE, 41, pre),
+                (4213, 1, 0, "/usr/bin/perl", 21, pre),
+                (
+                    4200,
+                    1,
+                    0,
+                    "/usr/bin/perl",
+                    21,
+                    &["/usr/bin/perl", "/tmp/dpkg-preconfigure"],
+                ),
+                (
+                    4201,
+                    1,
+                    0,
+                    "/usr/bin/perl",
+                    21,
+                    &["/usr/bin/perl", "-e", "exec @ARGV"],
+                ),
+                (
+                    4202,
+                    1,
+                    0,
+                    "/usr/bin/python3",
+                    31,
+                    &["python3", "/usr/sbin/dpkg-preconfigure"],
+                ),
+                (
+                    4205,
+                    1,
+                    0,
+                    "/usr/bin/perl",
+                    21,
+                    &["/usr/bin/perl", "-w", "/tmp/dpkg-preconfigure"],
+                ),
+                (4203, 1, 0, "/usr/bin/perl", 99, pre),
+                (4204, 1, 1000, "/usr/bin/perl", 21, pre),
+                (4206, 1, 0, DEBCONF_PRECONFIGURE, 98, pre),
+                (4207, 1, 0, "/usr/local/sbin/dpkg-preconfigure", 41, pre),
+                (4208, 1, 1000, DEBCONF_PRECONFIGURE, 41, pre),
+            ],
+            &[4212, 4213],
+        );
         let high = |e: &Event, what: &str| {
             let v = judged(&rule, e);
             assert_eq!(
@@ -1032,6 +1076,11 @@ mod tests {
             ),
             (4308, 4207, "a preconfigure script of another place"),
             (4309, 4208, "the preconfigure's script run by a user"),
+            (4310, 4209, "perl -I/tmp running the preconfigure"),
+            (4311, 4210, "perl -M running the preconfigure"),
+            (4312, 4211, "perl -w -I /tmp running the preconfigure"),
+            (4313, 4212, "PERL5OPT in the #! form"),
+            (4314, 4213, "PERL5LIB in the perl form"),
         ] {
             high(&config_run(pid, ppid, file), what);
         }

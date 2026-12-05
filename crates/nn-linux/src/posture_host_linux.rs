@@ -124,6 +124,16 @@ impl PostureHost for LinuxHost {
         .is_some()
     }
 
+    fn dir_is_root_private<P: AsRef<Path>>(path: P) -> bool {
+        host_bounded(path.as_ref(), |p| {
+            use std::os::unix::fs::MetadataExt;
+            antitamper_bpf::kernel_roots::metadata(p)
+                .is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o077 == 0)
+                .then_some(())
+        })
+        .is_some()
+    }
+
     fn suspended_ns() -> u64 {
         let now = |clock| {
             let mut ts = libc::timespec {

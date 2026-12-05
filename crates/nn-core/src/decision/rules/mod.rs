@@ -220,7 +220,6 @@ fn program_use(event: &Event, code: &crate::posture::script_args::LoaderCode<'_>
     }
 }
 
-
 /// The review of #578 (N1): where a file the dynamic loader was given for
 /// an exec lies, as the staging rules judge it ([`placed`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -879,12 +878,8 @@ fn spawn_rules<H: DecisionHost>(
         Box::new(R013NamespaceEscapeTooling::new(al())),
         Box::new(R017ShellFromNonstandardPath::new(al())),
         Box::new(R002ExecFromDevShm::default()),
-        Box::new(
-            R001ExecFromTmp::default().with_go_builds(go.clone()),
-        ),
-        Box::new(
-            R003ExecFromVarTmp::default().with_go_builds(go),
-        ),
+        Box::new(R001ExecFromTmp::default().with_go_builds(go.clone())),
+        Box::new(R003ExecFromVarTmp::default().with_go_builds(go)),
         // Records, the High ones first.
         Box::new(R005NetcatExec::default().with_lineage(r005_lineage)),
         Box::new(R007CryptoMiner::name_fragments(al())),

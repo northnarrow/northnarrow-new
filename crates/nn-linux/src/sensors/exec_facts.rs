@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 use common::wire::exe::exe_flags;
 use nn_core::impair::reads_posixly_correct;
 use nn_core::posture::lineage::{ExecIdentity, Runs, in_system_tree};
-use nn_core::posture::script_args::{node_options_load, reads_a_program};
+use nn_core::posture::script_args::{TRUSTED_SHEBANG_PROGRAMS, node_options_load, reads_a_program};
 use nn_model::Event;
 
 /// The environment variables that load code into an interpreter beside any
@@ -166,7 +166,11 @@ pub fn read_judged(proc_root: &Path, event: &mut Event, judge: &super::pump_read
         matches!(&id.runs, Runs::Script(s) if s.starts_with('/') && in_system_tree(s));
     // an interpreter, or busybox running one of its shells (N9)
     let names_nothing = id.runs == Runs::Inline && reads_a_program(Path::new(&path), argv);
-    if (names_a_system_script || names_nothing) && environ_loads(&dir, names_nothing) {
+    // the review of #690 (F4c): a `#!` script a rule trusts by its file
+    let trusted_shebang = TRUSTED_SHEBANG_PROGRAMS.contains(&path.as_str());
+    if (names_a_system_script || names_nothing || trusted_shebang)
+        && environ_loads(&dir, names_nothing)
+    {
         exe.flags |= exe_flags::ENV_LOADS;
     }
     if names_nothing && stdin_is_a_program(&dir) {
@@ -204,7 +208,8 @@ pub fn not_read(event: &mut Event) {
     let names_a_system_script =
         matches!(&id.runs, Runs::Script(s) if s.starts_with('/') && in_system_tree(s));
     let names_nothing = id.runs == Runs::Inline && reads_a_program(Path::new(&path), argv);
-    if names_a_system_script || names_nothing {
+    let trusted_shebang = TRUSTED_SHEBANG_PROGRAMS.contains(&path.as_str());
+    if names_a_system_script || names_nothing || trusted_shebang {
         exe.flags |= exe_flags::ENV_LOADS;
     }
 }
@@ -544,6 +549,12 @@ mod tests {
                 true,
             ),
             ("/usr/bin/true", &["true"][..], false),
+            // the review of #690 (F4c): a `#!` script a rule trusts
+            (
+                "/usr/sbin/dpkg-preconfigure",
+                &["/usr/sbin/dpkg-preconfigure", "--apt"][..],
+                true,
+            ),
         ] {
             let mut e = spawn(40, Default::default(), path, argv);
             not_read(&mut e);
@@ -757,6 +768,36 @@ mod tests {
         assert!(!has(
             read(44, bash, &[], Some(file.path()), &["bash", "/tmp/s"]),
             exe_flags::STDIN_PROGRAM
+        ));
+        // the review of #690 (F4c, named): the kernel's exec of a `#!`
+        // script a rule trusts by its file names no interpreter — its
+        // environment is read all the same (fails on 9dd1c456: not read)
+        let pre = Path::new("/usr/sbin/dpkg-preconfigure");
+        let pre_argv = &["/usr/sbin/dpkg-preconfigure", "--apt"][..];
+        for (pid, env) in [
+            (45, &["PERL5OPT=-Mx"][..]),
+            (48, &["PERL5LIB=/tmp"]),
+            (49, &["PERLLIB=/tmp"]),
+        ] {
+            assert!(
+                has(read(pid, pre, env, None, pre_argv), exe_flags::ENV_LOADS),
+                "{env:?}"
+            );
+        }
+        assert!(!has(
+            read(46, pre, &["LANG=C"], None, pre_argv),
+            exe_flags::ENV_LOADS
+        ));
+        // another program by its file: its environment is not read
+        assert!(!has(
+            read(
+                47,
+                Path::new("/usr/sbin/other"),
+                &["PERL5OPT=-Mx"],
+                None,
+                &["other"]
+            ),
+            exe_flags::ENV_LOADS
         ));
         // the lineage reads the facts: Unknown and Code
         let mut e = spawn(

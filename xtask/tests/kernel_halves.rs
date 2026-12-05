@@ -1237,7 +1237,9 @@ fn the_e2e_tests_take_the_ring_drop_lines_by_their_field() {
 #[test]
 fn ldd_s_trace_mode_is_the_kernel_s_read_at_the_exec_alone() {
     let m = code("agent-ebpf/src/main.rs");
-    let exec = &m[m.find("fn try_sched_process_exec<").expect("the exec program")..];
+    let exec = &m[m
+        .find("fn try_sched_process_exec<")
+        .expect("the exec program")..];
     in_order(
         exec,
         &[
@@ -1263,7 +1265,12 @@ fn ldd_s_trace_mode_is_the_kernel_s_read_at_the_exec_alone() {
     .unwrap();
     let mut uses = Vec::new();
     for (rel, text) in support::product_code(&repo_root()) {
-        for name in ["LOADER_ENV_READ", "LOADER_ENV_TRACE", "LOADER_ENV_FOREIGN", "LOADER_LISTS"] {
+        for name in [
+            "LOADER_ENV_READ",
+            "LOADER_ENV_TRACE",
+            "LOADER_ENV_FOREIGN",
+            "LOADER_LISTS",
+        ] {
             for (at, _) in text.match_indices(name) {
                 let from = text[..at].rfind('\n').map_or(0, |i| i + 1);
                 let to = text[at..].find('\n').map_or(text.len(), |i| at + i);
@@ -1284,7 +1291,10 @@ fn ldd_s_trace_mode_is_the_kernel_s_read_at_the_exec_alone() {
                     || rel == "agent-ebpf/src/loader_env.rs"
             }
         };
-        assert!(allowed, "{name} named outside the kernel's read and its decision: {rel}: {line}");
+        assert!(
+            allowed,
+            "{name} named outside the kernel's read and its decision: {rel}: {line}"
+        );
     }
     let rules = code("crates/nn-core/src/decision/rules/mod.rs");
     in_order(

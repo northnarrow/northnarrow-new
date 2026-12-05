@@ -375,20 +375,168 @@ pub fn start_check_ruleset(cfg: &ExecutorConfig) -> String {
 /// soft egress cannot drop a process's traffic on this host (the boot's
 /// signed degradation). `Ok` with nothing checked when there is no trusted
 /// `nft` ([`nft_gap`] says so) or no agent slice (not run by its unit).
-pub fn check_at_start(cfg: &ExecutorConfig) -> Result<(), String> {
+///
+/// The review of #690 (F4e): what the kernel's `modprobe` would run then is
+/// judged before — no check (`Err`, signed) when the kernel's helper is not
+/// the system's `modprobe` or the modprobe configuration hooks a module the
+/// check loads ([`modprobe_hook`]: an `install`, a `softdep`, an `alias` of
+/// the kernel's requests for them); `nft` waited for
+/// [`START_CHECK_TIMEOUT`] at most (`Err` past it: the start goes on,
+/// degraded and signed); `Ok` names the modules loaded while the check
+/// ran beyond the ones it needs ([`START_CHECK_MODULES`], `/proc/modules`
+/// before and after), which the boot signs.
+pub fn check_at_start(cfg: &ExecutorConfig) -> Result<Vec<String>, String> {
     let slice = cfg.cgroup_root.join(&cfg.cgroup_slice);
     if crate::trusted_bin::resolve("nft").is_err()
         || !antitamper_bpf::kernel_roots::metadata(&slice).is_ok_and(|m| m.is_dir())
     {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    nft_run(true, &start_check_ruleset(cfg)).map_err(|e| {
+    let ruleset = start_check_ruleset(cfg);
+    start_check_under(Path::new("/"), || {
+        nft_run_for(true, &ruleset, START_CHECK_TIMEOUT)
+    })
+}
+
+/// The review of #690 (F4e): how long the start's check waits for `nft`
+/// (a commit mutex held elsewhere): the agent's start is not held longer.
+pub const START_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The review of #690 (F4e): the modules the start's check may have the
+/// kernel load — nf_tables and its netlink, the `socket` expression and
+/// what it depends on, the base chain's type (a module of its own on older
+/// kernels), the checksum the defragmentation needs.
+pub const START_CHECK_MODULES: &[&str] = &[
+    "nf_tables",
+    "nfnetlink",
+    "nft_socket",
+    "nf_socket_ipv4",
+    "nf_socket_ipv6",
+    "nf_defrag_ipv4",
+    "nf_defrag_ipv6",
+    "nft_chain_filter",
+    "nf_tables_inet",
+    "libcrc32c",
+    "crc32c_generic",
+    "crc32c_intel",
+];
+
+/// The kernel's module helpers that are the system's `modprobe`
+/// (`/proc/sys/kernel/modprobe`).
+const SYSTEM_MODPROBE: &[&str] = &["/sbin/modprobe", "/usr/sbin/modprobe", "/usr/bin/modprobe"];
+
+/// Where kmod reads its configuration (under the host's root).
+const MODPROBE_CONFIG: &[&str] = &[
+    "etc/modprobe.d",
+    "run/modprobe.d",
+    "usr/local/lib/modprobe.d",
+    "usr/lib/modprobe.d",
+    "lib/modprobe.d",
+];
+
+/// A module's name as kmod compares it (`-` and `_` alike).
+fn module_name(m: &str) -> String {
+    m.replace('-', "_")
+}
+
+/// The review of #690 (F4e): the first line of the modprobe configuration
+/// `conf` that would run a command or load another module when the start's
+/// check has the kernel load one of [`START_CHECK_MODULES`] — `install` or
+/// `softdep` naming one, or an `alias` whose pattern is one, a wildcard, or
+/// one of the kernel's requests for nf_tables' parts (`nft-…`, `nf-…`,
+/// `nfnetlink…`, `net-pf-16…`). Comments and every other line: none.
+pub fn modprobe_hook(conf: &str) -> Option<&str> {
+    let ours = |m: &str| START_CHECK_MODULES.contains(&module_name(m).as_str());
+    conf.lines().map(str::trim).find(|line| {
+        let mut w = line.split_whitespace();
+        match (w.next(), w.next()) {
+            (Some("install" | "softdep"), Some(m)) => ours(m),
+            (Some("alias"), Some(p)) => {
+                let p = module_name(p);
+                ours(&p)
+                    || p.contains(['*', '?', '['])
+                    || ["nft_", "nf_", "nfnetlink", "net_pf_16"]
+                        .iter()
+                        .any(|pre| p.starts_with(pre))
+            }
+            _ => false,
+        }
+    })
+}
+
+/// The review of #690 (F4e): the start's check under the host's root
+/// `root`, `run` running `nft`: refused (`Err`) when the kernel's module
+/// helper is not the system's `modprobe` or the configuration hooks one of
+/// the check's modules; `Ok` with the modules loaded meanwhile beyond
+/// [`START_CHECK_MODULES`].
+fn start_check_under(
+    root: &Path,
+    run: impl FnOnce() -> std::io::Result<()>,
+) -> Result<Vec<String>, String> {
+    let refused = |why: String| {
+        format!(
+            "soft egress not checked at the agent's start: {why} — not run before the \
+             module-load judge attaches; the COMBAT soft egress block loads what it needs at \
+             the first block, which the judge may refuse"
+        )
+    };
+    match std::fs::read_to_string(root.join("proc/sys/kernel/modprobe")) {
+        Ok(helper) if !SYSTEM_MODPROBE.contains(&helper.trim()) => {
+            return Err(refused(format!(
+                "the kernel's module helper is {:?}, not the system's modprobe",
+                helper.trim()
+            )));
+        }
+        _ => {}
+    }
+    for dir in MODPROBE_CONFIG {
+        let Ok(names) = std::fs::read_dir(root.join(dir)) else {
+            continue;
+        };
+        let mut names: Vec<_> = names.flatten().map(|e| e.path()).collect();
+        names.sort();
+        for file in names
+            .iter()
+            .filter(|f| f.extension().is_some_and(|x| x == "conf"))
+        {
+            let Ok(conf) = std::fs::read_to_string(file) else {
+                continue;
+            };
+            if let Some(line) = modprobe_hook(&conf) {
+                return Err(refused(format!(
+                    "the modprobe configuration hooks a module the check loads ({}: {line:?})",
+                    file.display()
+                )));
+            }
+        }
+    }
+    let before = loaded_modules(root);
+    run().map_err(|e| {
         format!(
             "soft egress unavailable: nft rejected the drop ruleset at the agent's start ({e}) — \
              the COMBAT soft egress block and a BlockOutbound verdict cannot drop a process's \
              traffic; each episode records the failure and shortens INVESTIGATE to 10 s"
         )
-    })
+    })?;
+    let after = loaded_modules(root);
+    Ok(after
+        .difference(&before)
+        .filter(|m| !START_CHECK_MODULES.contains(&m.as_str()))
+        .cloned()
+        .collect())
+}
+
+/// The modules loaded now (`/proc/modules`' first field); none when it
+/// cannot be read.
+fn loaded_modules(root: &Path) -> std::collections::BTreeSet<String> {
+    std::fs::read_to_string(root.join("proc/modules"))
+        .map(|t| {
+            t.lines()
+                .filter_map(|l| l.split_whitespace().next())
+                .map(module_name)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn ensure_blocked_cgroup(cfg: &ExecutorConfig) -> std::io::Result<()> {
@@ -490,16 +638,16 @@ fn nft_args(check: bool) -> &'static [&'static str] {
 /// `nft -f -` with `ruleset` on its stdin ([`nft_apply`]'s); lot 2.8j: with
 /// `--check` first when `check` (the start's: nothing applied).
 fn nft_run(check: bool, ruleset: &str) -> std::io::Result<()> {
+    nft_run_for(check, ruleset, crate::bounded_cmd::EXTERNAL_CMD_TIMEOUT)
+}
+
+/// [`nft_run`], waited for `timeout` at most.
+fn nft_run_for(check: bool, ruleset: &str, timeout: std::time::Duration) -> std::io::Result<()> {
     let args = nft_args(check);
     let mut cmd = trusted_nft()?.command();
     cmd.args(args);
     let what = format!("nft {}", args.join(" "));
-    let out = crate::bounded_cmd::run_bounded(
-        cmd,
-        Some(ruleset.as_bytes()),
-        crate::bounded_cmd::EXTERNAL_CMD_TIMEOUT,
-        &what,
-    )?;
+    let out = crate::bounded_cmd::run_bounded(cmd, Some(ruleset.as_bytes()), timeout, &what)?;
     if !out.status.success() {
         return Err(std::io::Error::other(format!(
             "{what} failed (exit {:?}): {}",
@@ -528,6 +676,106 @@ mod tests {
     fn the_start_s_check_applies_nothing_and_a_block_applies() {
         assert_eq!(nft_args(true), ["--check", "-f", "-"]);
         assert_eq!(nft_args(false), ["-f", "-"]);
+    }
+
+    /// The review of #690 (F4e, named): a modprobe configuration line that
+    /// runs a command or loads another module when the check has the
+    /// kernel load one of its modules is a hook; any other line is not.
+    #[test]
+    fn a_modprobe_hook_on_the_check_s_modules() {
+        for conf in [
+            "install nft_socket /bin/sh -c 'id > /tmp/x'",
+            "install nft-socket /tmp/x",
+            "softdep nft_socket pre: evil",
+            "  softdep nf_tables post: evil",
+            "alias nft-expr-socket evil",
+            "alias net-pf-16-proto-12 evil",
+            "alias nfnetlink-subsys-10 evil",
+            "alias * evil",
+            "alias nf_tables evil",
+        ] {
+            assert!(modprobe_hook(conf).is_some(), "{conf}");
+        }
+        for conf in [
+            "# install nft_socket /bin/x",
+            "options nf_tables x=1",
+            "blacklist pcspkr",
+            "install pcspkr /bin/true",
+            "softdep e1000e pre: ptp",
+            "alias char-major-10-237 loop",
+            "",
+        ] {
+            assert!(modprobe_hook(conf).is_none(), "{conf}");
+        }
+    }
+
+    /// The review of #690 (F4e, named): the start's check runs `nft` only
+    /// when the kernel's helper is the system's modprobe and its
+    /// configuration hooks none of the check's modules (refused and
+    /// reported otherwise: on 9dd1c456 it ran whatever they named); it
+    /// names the modules loaded meanwhile beyond the ones it needs; a
+    /// failure of `nft` (its timeout's too) is the signed degradation.
+    #[test]
+    fn the_start_s_check_runs_no_hook_and_names_what_it_loaded() {
+        use std::cell::Cell;
+        let root = tempfile::tempdir().unwrap();
+        let r = root.path();
+        std::fs::create_dir_all(r.join("proc/sys/kernel")).unwrap();
+        std::fs::create_dir_all(r.join("etc/modprobe.d")).unwrap();
+        std::fs::write(r.join("proc/sys/kernel/modprobe"), "/sbin/modprobe\n").unwrap();
+        std::fs::write(
+            r.join("etc/modprobe.d/ok.conf"),
+            "options loop max_loop=8\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("proc/modules"), "ext4 1 0 - Live 0x0\n").unwrap();
+        // the check loads its modules and one more
+        let ran = Cell::new(0);
+        let loads = |extra: &'static str| {
+            let ran = &ran;
+            move || {
+                ran.set(ran.get() + 1);
+                let mods = format!("ext4 1 0\nnf_tables 1 0\nnft_socket 1 0\n{extra}");
+                std::fs::write(r.join("proc/modules"), mods).unwrap();
+                Ok(())
+            }
+        };
+        assert_eq!(start_check_under(r, loads("")), Ok(vec![]));
+        std::fs::write(r.join("proc/modules"), "ext4 1 0 - Live 0x0\n").unwrap();
+        assert_eq!(
+            start_check_under(r, loads("evil_mod 1 0\n")),
+            Ok(vec!["evil_mod".to_string()])
+        );
+        // nft failed or timed out: the degradation
+        let failed = start_check_under(r, || {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "nft timed out",
+            ))
+        });
+        assert!(failed.unwrap_err().contains("nft timed out"));
+        // a hook in a file kmod reads (not in a file it does not), and a
+        // module helper of another's: refused, nft never run
+        std::fs::write(
+            r.join("etc/modprobe.d/x.conf.bak"),
+            "install nft_socket /x\n",
+        )
+        .unwrap();
+        assert!(start_check_under(r, loads("")).is_ok());
+        let runs = ran.get();
+        std::fs::write(
+            r.join("etc/modprobe.d/x.conf"),
+            "softdep nft_socket pre: evil\n",
+        )
+        .unwrap();
+        let e = start_check_under(r, loads("")).unwrap_err();
+        assert!(e.contains("x.conf") && e.contains("softdep"), "{e}");
+        std::fs::remove_file(r.join("etc/modprobe.d/x.conf")).unwrap();
+        std::fs::write(r.join("proc/sys/kernel/modprobe"), "/tmp/helper\n").unwrap();
+        let e = start_check_under(r, loads("")).unwrap_err();
+        assert!(e.contains("/tmp/helper"), "{e}");
+        assert_eq!(ran.get(), runs, "nft run past a refusal");
+        assert!(START_CHECK_TIMEOUT < crate::bounded_cmd::EXTERNAL_CMD_TIMEOUT);
     }
     use std::collections::HashSet;
     use std::path::PathBuf;

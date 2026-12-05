@@ -268,9 +268,24 @@ mod tests {
         const S: u64 = 1_000_000_000;
         let file = "/var/tmp/payload";
         let (_p, t) = dracut_tracker(&[
-            (690, "/usr/bin/bash", &["/bin/bash", "/usr/bin/ldd", file], 10 * S),
-            (691, "/usr/bin/bash", &["/bin/bash", "/tmp/ldd", file], 10 * S),
-            (692, "/usr/bin/python3", &["python3", "/usr/bin/ldd", file], 10 * S),
+            (
+                690,
+                "/usr/bin/bash",
+                &["/bin/bash", "/usr/bin/ldd", file],
+                10 * S,
+            ),
+            (
+                691,
+                "/usr/bin/bash",
+                &["/bin/bash", "/tmp/ldd", file],
+                10 * S,
+            ),
+            (
+                692,
+                "/usr/bin/python3",
+                &["python3", "/usr/bin/ldd", file],
+                10 * S,
+            ),
             (693, "/usr/bin/bash", &["bash", "-c", "ldd x"], 10 * S),
         ]);
         let killed = |e: &Event, what: &str| {
@@ -297,14 +312,42 @@ mod tests {
         // R1 (and R1u): the anchor ran python when it forked the
         // intermediate, then executed the system `ldd`; the intermediate
         // forks the loader after that
-        exec_at(&t, 696, "/usr/bin/python3", &["python3", "/home/u/x.py"], 10 * S, 10 * S + 1);
-        exec_at(&t, 696, "/usr/bin/bash", &["/bin/bash", "/usr/bin/ldd", "/bin/true"], 10 * S, 11 * S);
+        exec_at(
+            &t,
+            696,
+            "/usr/bin/python3",
+            &["python3", "/home/u/x.py"],
+            10 * S,
+            10 * S + 1,
+        );
+        exec_at(
+            &t,
+            696,
+            "/usr/bin/bash",
+            &["/bin/bash", "/usr/bin/ldd", "/bin/true"],
+            10 * S,
+            11 * S,
+        );
         killed(&trace(707, file, 696, 12 * S, 0, 0), "R1");
         killed(&trace(708, file, 696, 12 * S, 1000, 0), "R1u");
         // R2: the anchor's pid reused by the system `ldd` before the
         // loader's fork
-        exec_at(&t, 697, "/usr/bin/python3", &["python3", "/home/u/x.py"], 5 * S, 5 * S + 1);
-        exec_at(&t, 697, "/usr/bin/bash", &["/bin/bash", "/usr/bin/ldd", "/bin/true"], 9 * S, 9 * S + 1);
+        exec_at(
+            &t,
+            697,
+            "/usr/bin/python3",
+            &["python3", "/home/u/x.py"],
+            5 * S,
+            5 * S + 1,
+        );
+        exec_at(
+            &t,
+            697,
+            "/usr/bin/bash",
+            &["/bin/bash", "/usr/bin/ldd", "/bin/true"],
+            9 * S,
+            9 * S + 1,
+        );
         killed(&trace(709, file, 697, 11 * S, 0, 0), "R2");
         // the system `ldd` shell as the loader's parent
         let mut by_parent = trace(710, file, 690, 11 * S, 0, 0);
@@ -313,7 +356,10 @@ mod tests {
             exe.fork_parent = 690;
         }
         killed(&by_parent, "the ldd shell its parent");
-        killed(&spawn("arping", "/var/tmp/dracut.Ab12Cd/initramfs/usr/bin/arping"), "direct");
+        killed(
+            &spawn("arping", "/var/tmp/dracut.Ab12Cd/initramfs/usr/bin/arping"),
+            "direct",
+        );
     }
 
     /// The review of #690 (F2, and the pump's read, named): what the kernel
@@ -343,7 +389,11 @@ mod tests {
         );
         assert_eq!(foreign, LOADER_ENV_READ | LOADER_ENV_FOREIGN);
         for (pid, env, what) in [
-            (711, LOADER_ENV_READ | LOADER_ENV_TRACE | LOADER_ENV_FOREIGN, "trace and foreign"),
+            (
+                711,
+                LOADER_ENV_READ | LOADER_ENV_TRACE | LOADER_ENV_FOREIGN,
+                "trace and foreign",
+            ),
             (712, foreign, "a preload"),
             (713, LOADER_ENV_READ, "read, no trace variable"),
             (714, LOADER_ENV_TRACE, "not read whole"),

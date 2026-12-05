@@ -193,12 +193,7 @@ mod tests {
             (b"PATH=/usr/bin", VAR_OTHER),
             (b"", VAR_OTHER),
         ] {
-            assert_eq!(
-                classify_var(var),
-                class,
-                "{}",
-                String::from_utf8_lossy(var)
-            );
+            assert_eq!(classify_var(var), class, "{}", String::from_utf8_lossy(var));
         }
     }
 
@@ -253,10 +248,7 @@ mod tests {
             );
         }
         let no_trace: Vec<&[u8]> = vec![b"PATH=/usr/bin", b"LD_WARN="];
-        assert_eq!(
-            read_flags(no_trace.iter().copied(), false),
-            LOADER_ENV_READ
-        );
+        assert_eq!(read_flags(no_trace.iter().copied(), false), LOADER_ENV_READ);
         let many: Vec<Vec<u8>> = (0..=LOADER_ENV_MAX_VARS)
             .map(|i| format!("V{i}=1").into_bytes())
             .collect();
@@ -264,7 +256,10 @@ mod tests {
         env.push(b"LD_TRACE_LOADED_OBJECTS=1");
         assert_eq!(read_flags(env.iter().copied(), false), 0, "over the bound");
         let long = vec![b'A'; LOADER_ENV_VAR_MAX as usize];
-        assert_eq!(read_flags([&long[..], b"LD_TRACE_LOADED_OBJECTS=1"], false), 0);
+        assert_eq!(
+            read_flags([&long[..], b"LD_TRACE_LOADED_OBJECTS=1"], false),
+            0
+        );
     }
 
     #[test]
