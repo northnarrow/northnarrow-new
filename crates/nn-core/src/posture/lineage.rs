@@ -2943,6 +2943,29 @@ impl<H: PostureHost> AuthSessionTracker<H> {
                 .is_some_and(|m| m.start_ns <= me.start_ns && is_manager(&m))
     }
 
+    /// Lot 2.8j (dracut's `ldd` trace killed by R003 in COMBAT, AlmaLinux 9):
+    /// what the kernel's anchor of `pid`'s fork executed — the nearest
+    /// process up the forks that had executed when `pid` was forked
+    /// ([`Entry::fork_anchor`], with `fork_parent`: every fork between them
+    /// executed nothing, running the anchor's image), by its exec record,
+    /// started no later than `pid`. A shell's subshells (glibc's `ldd`
+    /// runs the loader from a command substitution in a subshell) exit in a
+    /// millisecond and leave no record of their own: the loader's parent can
+    /// no longer be read, its anchor still can. `None` when the cache holds
+    /// no exec of `pid` with an anchor, or none of the anchor started before
+    /// it.
+    pub fn anchor_identity(&self, pid: u32, as_of: AsOf) -> Option<ExecIdentity> {
+        let me = self.hop(pid, as_of)?;
+        let anchor = self.fork_anchor(pid, as_of);
+        if anchor <= 1 || anchor == pid || !me.cached {
+            return None;
+        }
+        // the anchor's image at the fork (a later exec of its is not what
+        // the fork runs)
+        let up = self.hop(anchor, AsOf::judged(me.start_ns))?;
+        (up.cached && up.start_ns <= me.start_ns).then(|| self.hop_identity(&up))
+    }
+
     /// The review of #585 (F3): the kernel's anchor of `pid`'s fork
     /// ([`Entry::fork_anchor`]) when the exec the cache holds as of `as_of`
     /// was its first since that fork; 0 when not known.

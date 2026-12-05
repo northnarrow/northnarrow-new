@@ -240,15 +240,24 @@ pub struct LoaderListing(Option<LddCheck>);
 type LddCheck = Arc<dyn Fn(&Event) -> bool + Send + Sync>;
 
 impl LoaderListing {
-    /// The predicate, on `lineage`.
+    /// The predicate, on `lineage`. Lot 2.8j (dracut's trace killed by R003
+    /// in COMBAT): the parent, or the kernel's anchor of the loader's fork
+    /// ([`AuthSessionTracker::anchor_identity`](crate::posture::lineage::AuthSessionTracker::anchor_identity))
+    /// — `ldd` runs the loader from a subshell's subshell, gone with no
+    /// record of its own once the loader exits, while the script's shell
+    /// above them is in the records.
     pub fn of<H: DecisionHost>(lineage: crate::posture::lineage::AuthSessionTracker<H>) -> Self {
         LoaderListing(Some(Arc::new(move |event: &Event| {
             let Event::ProcessSpawn { pid, .. } = event else {
                 return false;
             };
+            let as_of = crate::posture::lineage::AsOf::of_event(event);
             lineage
-                .parent_identity(*pid, crate::posture::lineage::AsOf::of_event(event))
+                .parent_identity(*pid, as_of)
                 .is_some_and(|id| runs_the_ldd_script(&id))
+                || lineage
+                    .anchor_identity(*pid, as_of)
+                    .is_some_and(|id| runs_the_ldd_script(&id))
         })))
     }
 

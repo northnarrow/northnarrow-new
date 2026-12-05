@@ -214,6 +214,25 @@ impl ExpectedDenial {
         });
     }
 
+    /// Lot 2.8j (the re-check of #688: a signed `fatal_signal` Low at every
+    /// start): the agent's own `SIGKILL` of a self-test's protected `target`
+    /// at its end, which the kernel lets through as the agent's family's and
+    /// records — the agent (its tgid) the sender, that pid the target, from
+    /// just before the kill, for at most [`END_RECORD_SECS`]. Armed before
+    /// the kill, so the event loop cannot judge the record first.
+    fn arm_end(&self, target: u32) {
+        let from_ns = monotonic_ns();
+        self.0.lock().push(Expected {
+            operation: FsProtectOperation::FatalSignal,
+            child: std::process::id(),
+            detail: libc::SIGKILL as u64,
+            target,
+            from_ns,
+            until_ns: from_ns + END_RECORD_SECS * 1_000_000_000,
+            proof: false,
+        });
+    }
+
     /// Lot 273b: the move guard's self-test denial too (its mover `child`,
     /// the moved `target`).
     fn arm_move(&self, child: u32, target: u32, from_ns: u64, until_ns: u64) {
@@ -375,6 +394,10 @@ pub const MOVE_TARGET_FLAG: &str = crate::telemetry_probe::deny::TARGET_FLAG;
 pub const MOVE_FLAG: &str = "--move-guard-self-test";
 /// The throwaway cgroup the mover writes to, at the hierarchy's root.
 pub const MOVE_SELFTEST_CGROUP: &str = "northnarrow-move-selftest";
+/// Lot 2.8j: how long after the agent's kill of a self-test's target its
+/// record is still the self-test's (the kill and the reap take milliseconds).
+const END_RECORD_SECS: u64 = 10;
+
 /// How long the target waits to be killed, at most.
 const MOVE_TARGET_LIFETIME_SECS: u32 = 30;
 
@@ -511,7 +534,9 @@ pub fn run_move(
             }
         }
     };
-    // The agent is exempt: it ends its own worker-registered child.
+    // The agent is exempt: it ends its own worker-registered child (lot
+    // 2.8j: the kernel's record of that end is the self-test's).
+    expected.arm_end(target_pid);
     let _ = target.kill();
     let _ = target.wait();
     if let Err(e) = roles.evict(target_pid) {
@@ -617,6 +642,8 @@ pub fn run_handover(
             }
         }
     };
+    // lot 2.8j: the kernel's record of the target's end is the self-test's
+    expected.arm_end(target_pid);
     let _ = helper.kill();
     let _ = helper.wait();
     if let Err(e) = roles.evict(target_pid) {
@@ -769,6 +796,53 @@ mod tests {
             operation: FsProtectOperation::Signal,
             timestamp_ns: ts,
         }
+    }
+
+    /// Named test (lot 2.8j; the re-check of #688: a signed `fatal_signal`
+    /// Low at every start): the kernel's record of the agent's own SIGKILL
+    /// of a self-test's protected target is the self-test's — taken once,
+    /// never judged (fails on main: no expectation). Another sender (PID 1),
+    /// another target, another signal, a refusal of the same target, a
+    /// second record of the end, one past the bound: judged.
+    #[test]
+    fn the_agent_s_own_end_of_a_self_test_target_is_the_self_test_s() {
+        let me = std::process::id();
+        let end = |pid: u32, sig: u64, target: u64, ts: u64| {
+            let Event::FsProtectDenial {
+                pid: p,
+                target_dev,
+                target_ino,
+                timestamp_ns,
+                ..
+            } = denial(pid, sig, target, ts)
+            else {
+                unreachable!()
+            };
+            Event::FsProtectDenial {
+                pid: p,
+                uid: 0,
+                comm: "northnarrow-age".into(),
+                target_dev,
+                target_ino,
+                operation: FsProtectOperation::FatalSignal,
+                timestamp_ns,
+            }
+        };
+        let expected = ExpectedDenial::default();
+        expected.arm_end(4300);
+        let now = monotonic_ns();
+        let past_bound = now + (END_RECORD_SECS + 1) * 1_000_000_000;
+        for (what, e) in [
+            ("PID 1", end(1, 9, 4300, now)),
+            ("another target", end(me, 9, 4301, now)),
+            ("SIGTERM", end(me, 15, 4300, now)),
+            ("a refusal", denial(me, 9, 4300, now)),
+            ("past the bound", end(me, 9, 4300, past_bound)),
+        ] {
+            assert!(!expected.take(&e), "{what}: taken");
+        }
+        assert!(expected.take(&end(me, 9, 4300, now)));
+        assert!(!expected.take(&end(me, 9, 4300, now)), "taken once");
     }
 
     /// Named test (lot 2.4b, lab round r7 on alma9: a proof lost under

@@ -1372,3 +1372,52 @@ fn a_window_record_of_anyone_else_or_of_another_target_stays_signed() {
     // the child's own, last: taken
     assert!(probe.observe(&ours(CHILD, CHILD_START, e.op, target)));
 }
+
+/// Lot 2.8j: the kernel's record of a fatal signal `sig` from `sender` to
+/// the protected `target` at `ts`, let through.
+fn fatal_signal(sender: u32, target: u32, sig: u64, ts: u64) -> Event {
+    Event::FsProtectDenial {
+        pid: sender,
+        uid: 0,
+        comm: "tokio-rt-worker".into(),
+        target_dev: sig,
+        target_ino: u64::from(target),
+        operation: FsProtectOperation::FatalSignal,
+        timestamp_ns: ts,
+    }
+}
+
+/// Named test (lot 2.8j; the re-check of #688: the agent signed a
+/// `fatal_signal` Low at every round, ~1,440 a day per host): the agent's
+/// own `SIGKILL` of the round's deny target is the round's — taken, never
+/// judged (fails on main: not taken, signed), and also once the round is
+/// over (a late record). Any other fatal signal to a protected process
+/// stays judged: another sender (PID 1, the child), another target, another
+/// signal, a second record of the end.
+#[test]
+fn the_agent_s_own_end_of_the_round_s_target_is_the_round_s() {
+    let probe = probe_with_round(&make_nonce().unwrap());
+    for (what, e) in [
+        ("PID 1", fatal_signal(1, TARGET, 9, TS)),
+        ("the child", fatal_signal(CHILD, TARGET, 9, TS)),
+        ("another target", fatal_signal(AGENT, TARGET + 1, 9, TS)),
+        ("SIGTERM", fatal_signal(AGENT, TARGET, 15, TS)),
+        ("SIGSTOP", fatal_signal(AGENT, TARGET, 19, TS)),
+    ] {
+        assert!(!probe.observe(&e), "{what}: taken");
+    }
+    assert!(probe.observe(&fatal_signal(AGENT, TARGET, 9, TS)));
+    assert!(
+        !probe.observe(&fatal_signal(AGENT, TARGET, 9, TS + 1)),
+        "a second end is judged"
+    );
+    // a late record of the round before (its round closed)
+    let late = TelemetryProbe::for_tests(Duration::from_secs(60));
+    late.open_round_for_tests(&make_nonce().unwrap(), AGENT, EXE, window(), Some(deny()));
+    late.end_round_for_tests(&full_report(), &checks_ok(), Duration::ZERO, None);
+    assert!(late.observe(&fatal_signal(AGENT, TARGET, 9, TS)), "late");
+    // no deny run this round: no target, nothing is the round's
+    let none = TelemetryProbe::for_tests(Duration::from_secs(60));
+    none.open_round_for_tests(&make_nonce().unwrap(), AGENT, EXE, window(), None);
+    assert!(!none.observe(&fatal_signal(AGENT, TARGET, 9, TS)));
+}

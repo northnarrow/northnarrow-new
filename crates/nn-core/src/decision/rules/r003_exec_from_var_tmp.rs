@@ -129,6 +129,143 @@ mod tests {
         );
     }
 
+    /// Lot 2.8j: a tracker with the processes of the dracut cases (an empty
+    /// `/proc`): each `(pid, exe, argv, start)` an exec of PID 1's fork.
+    fn dracut_tracker(
+        execs: &[(u32, &str, &[&str], u64)],
+    ) -> (
+        tempfile::TempDir,
+        crate::posture::lineage::AuthSessionTracker<crate::posture::host::testing::TestHost>,
+    ) {
+        let proc = tempfile::TempDir::new().unwrap();
+        let t = crate::posture::lineage::AuthSessionTracker::new(proc.path());
+        for &(pid, exe, argv, start) in execs {
+            let e = Event::ProcessSpawn {
+                pid,
+                ppid: 1,
+                uid: 0,
+                gid: 0,
+                comm: "bash".into(),
+                filename: exe.into(),
+                timestamp_ns: start + 1,
+                argv: argv.iter().map(|a| a.to_string()).collect(),
+                parent_comm: String::new(),
+                parent_start_ns: 0,
+                start_ns: start,
+                parent_is_kthread: false,
+                exe: nn_model::ExeIdentity {
+                    path: exe.into(),
+                    flags: common::wire::exe::exe_flags::KNOWN,
+                    fork_parent: 1,
+                    fork_anchor: 1,
+                    ..Default::default()
+                },
+                argv_truncated: false,
+                filename_truncated: false,
+                stdio: Default::default(),
+            };
+            assert!(t.ingest_spawn_event(&e));
+        }
+        (proc, t)
+    }
+
+    /// The loader's trace of `file` as glibc's `ldd` runs it: forked by
+    /// pid 699 (a subshell's subshell, which left no record), the kernel's
+    /// anchor of its fork `anchor`, started at `start`; the pump read no
+    /// environment (the loader was gone in a millisecond).
+    fn trace(pid: u32, file: &str, anchor: u32, start: u64) -> Event {
+        let mut e = crate::decision::rules::testutil::via_loader(&[
+            "/lib64/ld-linux-x86-64.so.2",
+            file,
+        ]);
+        if let Event::ProcessSpawn {
+            pid: p,
+            ppid,
+            uid,
+            start_ns,
+            timestamp_ns,
+            exe,
+            ..
+        } = &mut e
+        {
+            (*p, *ppid, *uid, *start_ns, *timestamp_ns) = (pid, 699, 0, start, start + 1);
+            exe.fork_parent = 699;
+            exe.fork_anchor = anchor;
+        }
+        e
+    }
+
+    /// Named test (lot 2.8j, AlmaLinux 9 in COMBAT: `dracut-install -R`
+    /// traces each file it staged with `ldd`, whose loader runs from a
+    /// subshell's subshell; neither the loader's environment nor its parent
+    /// could be read once it exited, and R003 asked a `KillProcessTree` —
+    /// a live loader's would have failed the initramfs). The kernel's anchor
+    /// of the loader's fork, the `ldd` script's shell, tells the trace:
+    /// recorded (Medium, glibc's trace of a staged program), never killed
+    /// (fails on main: KillProcessTree).
+    #[test]
+    fn dracut_s_ldd_trace_is_told_by_the_anchor_of_its_fork() {
+        const S: u64 = 1_000_000_000;
+        let file = "/var/tmp/dracut.Ab12Cd/initramfs/usr/bin/arping";
+        let (_p, t) = dracut_tracker(&[(
+            690,
+            "/usr/bin/bash",
+            &["/bin/bash", "/usr/bin/ldd", file],
+            10 * S,
+        )]);
+        let e = trace(700, file, 690, 11 * S);
+        assert!(t.ingest_spawn_event(&e));
+        let r = R003ExecFromVarTmp::default()
+            .with_loader_listing(crate::decision::rules::LoaderListing::of(t.clone()));
+        let v = r.evaluate(&e).expect("recorded");
+        assert_eq!(
+            (v.action, v.severity),
+            (ResponseAction::Log, Severity::Medium),
+            "{}",
+            v.reasoning
+        );
+    }
+
+    /// Lot 2.8j (named): an exec through the loader from /var/tmp that is
+    /// not the system `ldd`'s trace keeps R003's kill — anchored at a shell
+    /// running another `ldd` script, at python running the system's, at a
+    /// shell's inline program, a later process at the anchor's pid, no
+    /// anchor at all; and a direct exec from /var/tmp.
+    #[test]
+    fn a_loader_exec_from_var_tmp_anchored_anywhere_else_is_killed() {
+        const S: u64 = 1_000_000_000;
+        let file = "/var/tmp/dracut.Ab12Cd/initramfs/usr/bin/arping";
+        let (_p, t) = dracut_tracker(&[
+            (691, "/usr/bin/bash", &["/bin/bash", "/tmp/ldd", file], 10 * S),
+            (692, "/usr/bin/python3", &["python3", "/usr/bin/ldd", file], 10 * S),
+            (693, "/usr/bin/bash", &["bash", "-c", "ldd x"], 10 * S),
+            (694, "/usr/bin/bash", &["/bin/bash", "/usr/bin/ldd", file], 20 * S),
+        ]);
+        let r = R003ExecFromVarTmp::default()
+            .with_loader_listing(crate::decision::rules::LoaderListing::of(t.clone()));
+        for (pid, anchor, what) in [
+            (701, 691, "another ldd script"),
+            (702, 692, "python running ldd"),
+            (703, 693, "a shell's inline program"),
+            (704, 694, "a later process at the anchor's pid"),
+            (705, 0, "no anchor"),
+        ] {
+            let e = trace(pid, file, anchor, 11 * S);
+            assert!(t.ingest_spawn_event(&e));
+            let v = r.evaluate(&e).expect("fires");
+            assert_eq!(
+                (v.action, v.severity),
+                (ResponseAction::KillProcessTree, Severity::Medium),
+                "{what}: {}",
+                v.reasoning
+            );
+        }
+        let v = r
+            .evaluate(&spawn("arping", "/var/tmp/dracut.Ab12Cd/initramfs/usr/bin/arping"))
+            .expect("fires");
+        assert_eq!(v.action, ResponseAction::KillProcessTree);
+    }
+
     #[test]
     fn does_not_match_var_root_or_lookalikes() {
         assert!(
