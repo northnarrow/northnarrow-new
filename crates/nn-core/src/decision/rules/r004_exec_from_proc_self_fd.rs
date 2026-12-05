@@ -473,8 +473,6 @@ pub struct R004ExecFromProcSelfFd<H: PostureHost> {
     own: Option<OwnWorkerLaunch>,
     /// Lot 310: systemd's executor, by its identities (empty: none known).
     executor: ExecutorImages,
-    /// The review of #578 (P3): the system's `ldd` running the loader.
-    listing: super::LoaderListing,
 }
 
 impl<H: PostureHost> R004ExecFromProcSelfFd<H> {
@@ -483,14 +481,7 @@ impl<H: PostureHost> R004ExecFromProcSelfFd<H> {
             lineage: Some(lineage),
             own: None,
             executor: ExecutorImages::default(),
-            listing: super::LoaderListing::default(),
         }
-    }
-
-    /// This rule with the lineage's identity of `ldd` (the review of #578).
-    pub fn with_loader_listing(mut self, listing: super::LoaderListing) -> Self {
-        self.listing = listing;
-        self
     }
 
     /// Lot 370 (05-3.3): fileless code the dynamic loader runs for `event`
@@ -505,7 +496,7 @@ impl<H: PostureHost> R004ExecFromProcSelfFd<H> {
     fn loader_fileless(&self, event: &Event) -> Option<(String, super::LoaderUse)> {
         use super::{LoaderUse, Placement};
         let mut found: Option<(String, LoaderUse)> = None;
-        for (text, use_) in super::loader_code(event, self.listing.lists(event)) {
+        for (text, use_) in super::loader_code(event) {
             let fileless = match super::placed(event, text) {
                 Some(Placement::Fileless(p)) => Some(format!("{text}: {p}")),
                 Some(Placement::File(_)) => None,

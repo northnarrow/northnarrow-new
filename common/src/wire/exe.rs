@@ -54,6 +54,22 @@ pub mod exe_flags {
     /// by the LSM program only — never in tracepoint mode, never by the
     /// exec pump — and only with both `shmem_inode_info` offsets resolved.
     pub const MEMFD_SEALED: u32 = 1 << 7;
+    /// Lot 2.8j (the review of #690, F1/F2): the exec program read the
+    /// environment of an exec of the dynamic loader (by its `comm`) whole,
+    /// at `sched_process_exec` — before the loader's first instruction —
+    /// within [`crate::loader_env`]'s bounds, its process not traced. Set
+    /// by the eBPF exec program alone ([`crate::loader_env`]); in
+    /// tracepoint mode too (the read needs no LSM).
+    pub const LOADER_ENV_READ: u32 = 1 << 8;
+    /// With [`LOADER_ENV_READ`]: `LD_TRACE_LOADED_OBJECTS` was set (any
+    /// value): `ldd`'s trace mode.
+    pub const LOADER_ENV_TRACE: u32 = 1 << 9;
+    /// With [`LOADER_ENV_READ`]: an `LD_` variable not `ldd`'s own
+    /// (`LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`, `LD_DEBUG`, …), a
+    /// relocation asked (`LD_WARN` or `LD_BIND_NOW` with a value), or the
+    /// process traced: no trace mode is taken
+    /// ([`crate::loader_env::clean_trace`]).
+    pub const LOADER_ENV_FOREIGN: u32 = 1 << 10;
 
     // Lot 310 (the review of #539): what the agent's exec pump adds in
     // userland, never the kernel programs (bits 16 and up).
@@ -97,6 +113,10 @@ pub mod exe_flags {
     /// `LD_TRACE_LOADED_OBJECTS` (any value, as glibc's loader reads it:
     /// `ldd`'s): the loader lists its program and libraries, runs none of
     /// their code. Not read: not set, and the program is judged as run.
+    /// Lot 2.8j (the review of #690): informational only — the rules take
+    /// the trace mode from the kernel's read ([`LOADER_ENV_TRACE`]): a
+    /// program the loader runs can write this environment before the pump
+    /// reads it.
     pub const LOADER_LISTS: u32 = 1 << 23;
     /// The review of #578 (re-check 1, R1-1): an exec of the dynamic loader
     /// whose program the exec pump read — the file the loader maps (by the

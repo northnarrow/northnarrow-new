@@ -229,7 +229,7 @@ fn read_judged(
     }
     let env_audits = env.map(|set| set[1]);
     // N1, R1-2: every file the loader was given, its program first
-    let texts: Vec<String> = rules::loader_code(event, false)
+    let texts: Vec<String> = rules::loader_code(event)
         .into_iter()
         .map(|(t, _)| t.to_string())
         .collect();

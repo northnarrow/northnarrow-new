@@ -142,12 +142,14 @@ impl LoaderUse {
 /// staged program unjudged, and `ld.so /proc/self/fd/3` fileless code.
 ///
 /// The review of #578 (P3) and its re-check (R1-1): the program and its
-/// preloads are only listed or checked — `--list`, `--verify`;
-/// `LD_TRACE_LOADED_OBJECTS` in its environment as the exec pump read it
-/// ([`exe_flags::LOADER_LISTS`]); musl's loader run as `ldd`; or `listing`:
-/// the exec's parent runs the system's `ldd` script ([`LoaderListing`]) —
-/// and what that means is told by whose loader it is
-/// ([`program_identity::system_loader`]):
+/// preloads are only listed or checked — `--list`, `--verify`; `ldd`'s
+/// trace mode as the KERNEL read the loader's environment at its exec
+/// ([`common::loader_env::clean_trace`], lot 2.8j: the review of #690 —
+/// neither the exec pump's later read of `/proc`, which the program can
+/// have written, nor the exec's parent or the anchor of its fork running
+/// the system `ldd` script, whose environment injects into its subshells,
+/// tells it any more); musl's loader run as `ldd` — and what that means is
+/// told by whose loader it is ([`program_identity::system_loader`]):
 /// - glibc's: `--verify` (the last of `--list` and `--verify`) loads
 ///   nothing; its list and trace modes still load and run the libraries the
 ///   program names for auditing (`DT_AUDIT`, `DT_DEPAUDIT`: verified on
@@ -161,9 +163,8 @@ impl LoaderUse {
 ///
 /// An auditing library `--audit` names runs in every mode.
 ///
-/// [`exe_flags::LOADER_LISTS`]: common::wire::exe::exe_flags::LOADER_LISTS
 /// [`exe_flags::LOADER_AUDITS`]: common::wire::exe::exe_flags::LOADER_AUDITS
-pub fn loader_code(event: &Event, listing: bool) -> Vec<(&str, LoaderUse)> {
+pub fn loader_code(event: &Event) -> Vec<(&str, LoaderUse)> {
     let Event::ProcessSpawn { argv, .. } = event else {
         return Vec::new();
     };
@@ -172,7 +173,7 @@ pub fn loader_code(event: &Event, listing: bool) -> Vec<(&str, LoaderUse)> {
     }
     // the one reader of the loader's options (`posture::script_args`)
     let code = crate::posture::script_args::loader_code(argv);
-    let program = program_use(event, &code, listing);
+    let program = program_use(event, &code);
     code.runs
         .into_iter()
         .map(|p| (p, program))
@@ -182,18 +183,14 @@ pub fn loader_code(event: &Event, listing: bool) -> Vec<(&str, LoaderUse)> {
 
 /// The re-check of #578 (R1-1): what the loader of `event` does with its
 /// program and preloads ([`loader_code`]).
-fn program_use(
-    event: &Event,
-    code: &crate::posture::script_args::LoaderCode<'_>,
-    listing: bool,
-) -> LoaderUse {
-    use common::wire::exe::exe_flags::{LOADER_AUDITS, LOADER_LISTS};
+fn program_use(event: &Event, code: &crate::posture::script_args::LoaderCode<'_>) -> LoaderUse {
+    use common::wire::exe::exe_flags::LOADER_AUDITS;
     use program_identity::SystemLoader;
     let Event::ProcessSpawn { exe, .. } = event else {
         return LoaderUse::Runs;
     };
-    // `ldd`'s trace mode: the environment's, or the system's script running it
-    let traced = listing || exe.has(LOADER_LISTS);
+    // `ldd`'s trace mode: the kernel's read of the environment at the exec
+    let traced = common::loader_env::clean_trace(exe.flags);
     let musl_ldd = program_identity::musl_ldd(event);
     if !code.lists && !traced && !musl_ldd {
         return LoaderUse::Runs;
@@ -223,71 +220,6 @@ fn program_use(
     }
 }
 
-/// The review of #578 (P3): glibc's `ldd`, a shell script, runs the loader
-/// in its trace mode (`LD_TRACE_LOADED_OBJECTS=1 <loader> <file>`): it maps
-/// the file and its libraries and runs none of their code (its relocation
-/// checks, `-d` and `-r`, call no resolver of the program). That loader's
-/// process is gone in a millisecond, often before the pump reads its
-/// environment; its parent — the script's subshell, which the lineage's
-/// judgement knows by the script's exec — tells it: a shell in a root-owned
-/// system tree running the system's `ldd` script, its environment loading
-/// no code into it (else what it runs is not known: never). Without a
-/// lineage (tests, the boot-time rule set): never.
-#[derive(Clone, Default)]
-pub struct LoaderListing(Option<LddCheck>);
-
-/// [`LoaderListing`]'s predicate: the exec's parent runs the system's `ldd`.
-type LddCheck = Arc<dyn Fn(&Event) -> bool + Send + Sync>;
-
-impl LoaderListing {
-    /// The predicate, on `lineage`. Lot 2.8j (dracut's trace killed by R003
-    /// in COMBAT): the parent, or the kernel's anchor of the loader's fork
-    /// ([`AuthSessionTracker::anchor_identity`](crate::posture::lineage::AuthSessionTracker::anchor_identity))
-    /// — `ldd` runs the loader from a subshell's subshell, gone with no
-    /// record of its own once the loader exits, while the script's shell
-    /// above them is in the records.
-    pub fn of<H: DecisionHost>(lineage: crate::posture::lineage::AuthSessionTracker<H>) -> Self {
-        LoaderListing(Some(Arc::new(move |event: &Event| {
-            let Event::ProcessSpawn { pid, .. } = event else {
-                return false;
-            };
-            let as_of = crate::posture::lineage::AsOf::of_event(event);
-            lineage
-                .parent_identity(*pid, as_of)
-                .is_some_and(|id| runs_the_ldd_script(&id))
-                || lineage
-                    .anchor_identity(*pid, as_of)
-                    .is_some_and(|id| runs_the_ldd_script(&id))
-        })))
-    }
-
-    /// A predicate given as is (tests).
-    #[cfg(any(test, feature = "test-util"))]
-    pub fn of_fn(f: impl Fn(&Event) -> bool + Send + Sync + 'static) -> Self {
-        LoaderListing(Some(Arc::new(f)))
-    }
-
-    /// `event`, an exec of the loader, was run by the system's `ldd`.
-    pub fn lists(&self, event: &Event) -> bool {
-        self.0.as_ref().is_some_and(|f| f(event))
-    }
-}
-
-impl std::fmt::Debug for LoaderListing {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(if self.0.is_some() {
-            "LoaderListing(lineage)"
-        } else {
-            "LoaderListing(none)"
-        })
-    }
-}
-
-/// The review of #578 (P3): `id` is a shell running the system's `ldd`
-/// script ([`program_identity::runs_the_ldd_script`]).
-pub fn runs_the_ldd_script(id: &crate::posture::lineage::ExecIdentity) -> bool {
-    program_identity::runs_the_ldd_script(id)
-}
 
 /// The review of #578 (N1): where a file the dynamic loader was given for
 /// an exec lies, as the staging rules judge it ([`placed`]).
@@ -371,9 +303,9 @@ pub fn placements(event: &Event, path: &str) -> Vec<Placement> {
 /// Lot 370 (05-3.3): a file the loader runs or lists for this exec under
 /// `prefix` (a staging directory), placed ([`placements`]), and what the
 /// loader does with it — one it runs first, then one it may run.
-pub fn loader_staged(event: &Event, prefix: &str, listing: bool) -> Option<(String, LoaderUse)> {
+pub fn loader_staged(event: &Event, prefix: &str) -> Option<(String, LoaderUse)> {
     let mut found: Option<(String, LoaderUse)> = None;
-    for (text, use_) in loader_code(event, listing) {
+    for (text, use_) in loader_code(event) {
         for place in placements(event, text) {
             if let Placement::File(p) = place {
                 if p.starts_with(prefix) && found.as_ref().is_none_or(|f| f.1.rank() < use_.rank())
@@ -921,8 +853,6 @@ fn spawn_rules<H: DecisionHost>(
     let r005_lineage = lineage.clone();
     // lot 369: lot 346's identity of the packaged go's own build output
     let go = lineage.clone().map(GoBuilds::of).unwrap_or_default();
-    // the review of #578 (P3): the system's ldd running the loader
-    let listing = lineage.clone().map(LoaderListing::of).unwrap_or_default();
     let (r004, r009) = match lineage {
         Some(l) => (
             R004ExecFromProcSelfFd::new(l.clone()),
@@ -932,9 +862,7 @@ fn spawn_rules<H: DecisionHost>(
     };
     // R14a: the agent's own worker launch is not a fileless exec; lot 310:
     // nor systemd's executor left unlinked by an upgrade
-    let r004 = r004
-        .with_launches(launches)
-        .with_loader_listing(listing.clone());
+    let r004 = r004.with_launches(launches);
     let al = || Arc::clone(&allowlist);
     vec![
         // Kills (and R009's exceptions).
@@ -950,16 +878,12 @@ fn spawn_rules<H: DecisionHost>(
         Box::new(R012SetcapTooling::new(al())),
         Box::new(R013NamespaceEscapeTooling::new(al())),
         Box::new(R017ShellFromNonstandardPath::new(al())),
-        Box::new(R002ExecFromDevShm::default().with_loader_listing(listing.clone())),
+        Box::new(R002ExecFromDevShm::default()),
         Box::new(
-            R001ExecFromTmp::default()
-                .with_go_builds(go.clone())
-                .with_loader_listing(listing.clone()),
+            R001ExecFromTmp::default().with_go_builds(go.clone()),
         ),
         Box::new(
-            R003ExecFromVarTmp::default()
-                .with_go_builds(go)
-                .with_loader_listing(listing),
+            R003ExecFromVarTmp::default().with_go_builds(go),
         ),
         // Records, the High ones first.
         Box::new(R005NetcatExec::default().with_lineage(r005_lineage)),
@@ -1360,7 +1284,7 @@ mod tests {
             &["cat", "/tmp/x"],
             "bash",
         ));
-        assert!(super::loader_code(&e, false).is_empty());
+        assert!(super::loader_code(&e).is_empty());
         assert!(r001.evaluate(&e).is_none());
     }
 
@@ -1377,23 +1301,39 @@ mod tests {
         e
     }
 
-    /// The verdicts R001..R004 give `e` (`listing`: the system's `ldd`
-    /// runs the loader): rule, action, severity.
+    /// Lot 2.8j (the review of #690): `ldd`'s trace mode as the kernel read
+    /// the loader's environment at its exec — the one the rules take
+    /// (`common::loader_env::clean_trace`).
+    const KERNEL_TRACE: u32 = common::wire::exe::exe_flags::LOADER_ENV_READ
+        | common::wire::exe::exe_flags::LOADER_ENV_TRACE;
+
+    /// The verdicts R001..R004 give `e` (`traced`: the system's `ldd` runs
+    /// the loader — lot 2.8j: its trace mode as the kernel read it,
+    /// [`KERNEL_TRACE`], which the routes through the parent's identity
+    /// gave before): rule, action, severity.
     fn staging_verdicts(
         e: &nn_model::Event,
-        listing: bool,
+        traced: bool,
     ) -> Vec<(String, nn_model::ResponseAction, nn_model::Severity, String)> {
         use super::*;
         type H = crate::posture::host::testing::TestHost;
-        let l = || LoaderListing::of_fn(move |_| listing);
-        let r001 = R001ExecFromTmp::default().with_loader_listing(l());
-        let r002 = R002ExecFromDevShm::default().with_loader_listing(l());
-        let r003 = R003ExecFromVarTmp::default().with_loader_listing(l());
-        let r004 = R004ExecFromProcSelfFd::<H>::default().with_loader_listing(l());
-        let rules: [&dyn Rule; 4] = [&r001, &r002, &r003, &r004];
+        let mut e = e.clone();
+        if let nn_model::Event::ProcessSpawn { exe, .. } = &mut e {
+            if traced {
+                exe.flags |= KERNEL_TRACE;
+            }
+        }
+        let r002 = R002ExecFromDevShm::default();
+        let r004 = R004ExecFromProcSelfFd::<H>::default();
+        let rules: [&dyn Rule; 4] = [
+            &R001ExecFromTmp::default(),
+            &r002,
+            &R003ExecFromVarTmp::default(),
+            &r004,
+        ];
         rules
             .iter()
-            .filter_map(|r| r.evaluate(e))
+            .filter_map(|r| r.evaluate(&e))
             .map(|v| (v.rule_id, v.action, v.severity, v.reasoning))
             .collect()
     }
@@ -1536,8 +1476,9 @@ mod tests {
 
     /// The review of #578 (P3, named): a loader that only lists or checks
     /// its program — `--list`, `--verify`, `LD_TRACE_LOADED_OBJECTS` in its
-    /// environment as the pump read it, musl's loader run as `ldd`, glibc's
-    /// `ldd` script its parent — runs none of its code: a staged program is
+    /// environment (lot 2.8j: as the kernel read it at the exec, which
+    /// `ldd`'s runs carry too; the pump's read and the parent's identity
+    /// before), musl's loader run as `ldd` — runs none of its code: a staged program is
     /// recorded Low, never killed (`ldd /tmp/x` was R001's kill on
     /// 382be007). A loader that runs it stays judged, and an auditing
     /// library runs in every mode.
@@ -1550,7 +1491,7 @@ mod tests {
     /// rest).
     #[test]
     fn a_loader_that_only_lists_is_recorded_low_and_one_that_runs_stays_judged() {
-        use common::wire::exe::exe_flags::{LOADER_LISTS, LOADER_NO_AUDIT};
+        use common::wire::exe::exe_flags::LOADER_NO_AUDIT;
         use nn_model::{ResponseAction::*, Severity};
         let ld = "/lib64/ld-linux-x86-64.so.2";
         let only = |e: &nn_model::Event, listing: bool, rule: &str, action, sev| {
@@ -1562,12 +1503,12 @@ mod tests {
                 "{got:?}"
             );
         };
-        // the pump read the trace mode, and the program naming no library
-        // for auditing (R1-1)
+        // the kernel read the trace mode (lot 2.8j), the pump the program
+        // naming no library for auditing (R1-1)
         let traced = |key: u32, argv: &[&str]| {
             let mut e = loader_exec(key, argv);
             if let nn_model::Event::ProcessSpawn { exe, .. } = &mut e {
-                exe.flags |= LOADER_LISTS | LOADER_NO_AUDIT;
+                exe.flags |= KERNEL_TRACE | LOADER_NO_AUDIT;
             }
             e
         };
@@ -1607,7 +1548,7 @@ mod tests {
             Log,
             Severity::Medium,
         );
-        // the system's ldd its parent (the lineage's identity)
+        // the system's ldd running it: its trace mode, the kernel's read
         let mut by_ldd = loader_exec(57_826, &[ld, "/tmp/x"]);
         if let nn_model::Event::ProcessSpawn { exe, .. } = &mut by_ldd {
             exe.flags |= LOADER_NO_AUDIT;
@@ -1730,7 +1671,7 @@ mod tests {
     /// mode was Low, "runs none of its code".
     #[test]
     fn a_staged_program_glibc_lists_is_never_low_whatever_the_pump_read() {
-        use common::wire::exe::exe_flags::{LOADER_AUDITS, LOADER_LISTS, LOADER_NO_AUDIT};
+        use common::wire::exe::exe_flags::{LOADER_AUDITS, LOADER_NO_AUDIT};
         use nn_model::{ResponseAction::*, Severity};
         let ld = "/lib64/ld-linux-x86-64.so.2";
         let with = |key: u32, argv: &[&str], flags: u32| {
@@ -1771,7 +1712,7 @@ mod tests {
             (
                 57_841,
                 &[ld, "/tmp/x"][..],
-                LOADER_LISTS | LOADER_AUDITS,
+                KERNEL_TRACE | LOADER_AUDITS,
                 false,
             ),
             (57_842, &[ld, "--list", "/tmp/x"], LOADER_AUDITS, false),
@@ -1786,7 +1727,7 @@ mod tests {
                 false,
             );
         }
-        let traced_audits = LOADER_LISTS | LOADER_AUDITS;
+        let traced_audits = KERNEL_TRACE | LOADER_AUDITS;
         only(
             &with(57_844, &[ld, "/dev/shm/x"], traced_audits),
             false,
@@ -1814,7 +1755,7 @@ mod tests {
         // not read (the process gone, the budget spent, the file changed):
         // recorded Medium, not killed, never "runs no code"
         for (key, argv, flags, listing) in [
-            (57_847, &[ld, "/tmp/x"][..], LOADER_LISTS, false),
+            (57_847, &[ld, "/tmp/x"][..], KERNEL_TRACE, false),
             (57_848, &[ld, "--list", "/tmp/x"], 0, false),
             (57_849, &[ld, "/tmp/x"], 0, true),
         ] {
@@ -1828,7 +1769,7 @@ mod tests {
             );
         }
         only(
-            &with(57_850, &[ld, "/dev/shm/x"], LOADER_LISTS),
+            &with(57_850, &[ld, "/dev/shm/x"], KERNEL_TRACE),
             false,
             r2,
             Log,
@@ -1836,7 +1777,7 @@ mod tests {
             false,
         );
         only(
-            &with(57_851, &[ld, "/var/tmp/x"], LOADER_LISTS),
+            &with(57_851, &[ld, "/var/tmp/x"], KERNEL_TRACE),
             false,
             r3,
             Log,
@@ -1844,7 +1785,7 @@ mod tests {
             false,
         );
         only(
-            &with(57_852, &[ld, "/proc/self/fd/3"], LOADER_LISTS),
+            &with(57_852, &[ld, "/proc/self/fd/3"], KERNEL_TRACE),
             false,
             r4,
             Log,
@@ -1852,7 +1793,7 @@ mod tests {
             false,
         );
         only(
-            &with(57_853, &[ld, "./x"], LOADER_LISTS),
+            &with(57_853, &[ld, "./x"], KERNEL_TRACE),
             false,
             r1,
             Log,
@@ -1866,7 +1807,7 @@ mod tests {
             (
                 57_870,
                 &[ld, "/tmp/x"][..],
-                LOADER_LISTS | LOADER_NO_AUDIT,
+                KERNEL_TRACE | LOADER_NO_AUDIT,
                 false,
                 r1,
             ),
@@ -1881,21 +1822,21 @@ mod tests {
             (
                 57_873,
                 &[ld, "./x"],
-                LOADER_LISTS | LOADER_NO_AUDIT,
+                KERNEL_TRACE | LOADER_NO_AUDIT,
                 false,
                 r1,
             ),
             (
                 57_874,
                 &[ld, "/dev/shm/x"],
-                LOADER_LISTS | LOADER_NO_AUDIT,
+                KERNEL_TRACE | LOADER_NO_AUDIT,
                 false,
                 r2,
             ),
             (
                 57_875,
                 &[ld, "/proc/self/fd/3"],
-                LOADER_LISTS | LOADER_NO_AUDIT,
+                KERNEL_TRACE | LOADER_NO_AUDIT,
                 false,
                 r4,
             ),
@@ -1975,7 +1916,7 @@ mod tests {
         let mut env_traced = with(
             57_859,
             &[musl, "/dev/shm/x"],
-            LOADER_LISTS | LOADER_NO_AUDIT,
+            KERNEL_TRACE | LOADER_NO_AUDIT,
         );
         if let nn_model::Event::ProcessSpawn { exe, filename, .. } = &mut env_traced {
             exe.path = musl.into();
@@ -2101,44 +2042,6 @@ mod tests {
             got,
             [("R003_ExecFromVarTmp".to_string(), Log, Severity::Medium)]
         );
-    }
-
-    /// The review of #578 (P3, named): the system's `ldd` is a shell in a
-    /// root-owned tree running the `ldd` script of one, by an absolute
-    /// path — not a script of that name elsewhere, not another program,
-    /// not a shell whose environment loads code into it.
-    #[test]
-    fn the_system_s_ldd_is_a_shell_running_its_script_from_a_system_tree() {
-        use crate::posture::lineage::{ExecIdentity, Runs};
-        let id = |exe: &str, argv: &[&str]| {
-            ExecIdentity::of_exec(exe, &argv.iter().map(|a| a.to_string()).collect::<Vec<_>>())
-        };
-        assert!(super::runs_the_ldd_script(&id(
-            "/usr/bin/bash",
-            &["/bin/bash", "/usr/bin/ldd", "/tmp/x"]
-        )));
-        assert!(super::runs_the_ldd_script(&id(
-            "/bin/sh",
-            &["/bin/sh", "/usr/bin/ldd", "-r", "/tmp/x"]
-        )));
-        for (exe, argv) in [
-            ("/usr/bin/bash", &["bash", "/tmp/ldd", "/tmp/x"][..]),
-            ("/usr/bin/bash", &["bash", "./ldd", "/tmp/x"]),
-            ("/usr/bin/bash", &["bash", "-c", "ldd /tmp/x"]),
-            ("/usr/bin/python3", &["python3", "/usr/bin/ldd"]),
-            ("/home/u/bash", &["bash", "/usr/bin/ldd"]),
-            ("/usr/bin/bash", &["bash", "/usr/bin/lddx"]),
-        ] {
-            assert!(
-                !super::runs_the_ldd_script(&id(exe, argv)),
-                "{exe} {argv:?}"
-            );
-        }
-        // an environment that loads code into the shell: what it runs is
-        // not known
-        let mut loaded = id("/usr/bin/bash", &["bash", "/usr/bin/ldd", "/tmp/x"]);
-        loaded.runs = Runs::Unknown(Some("/usr/bin/ldd".into()));
-        assert!(!super::runs_the_ldd_script(&loaded));
     }
 
     /// External audit PROC-012: the service-uid class at each boundary.

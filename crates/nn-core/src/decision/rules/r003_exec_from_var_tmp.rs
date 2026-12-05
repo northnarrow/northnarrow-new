@@ -12,20 +12,12 @@ use crate::decision::{Rule, rules::build_verdict};
 pub struct R003ExecFromVarTmp {
     /// Lot 369: the packaged `go`'s own build output, recorded Low.
     go: super::GoBuilds,
-    /// The review of #578 (P3): the system's `ldd` running the loader.
-    listing: super::LoaderListing,
 }
 
 impl R003ExecFromVarTmp {
     /// This rule with lot 346's identity of `go`'s build output (lot 369).
     pub fn with_go_builds(mut self, go: super::GoBuilds) -> Self {
         self.go = go;
-        self
-    }
-
-    /// This rule with the lineage's identity of `ldd` (the review of #578).
-    pub fn with_loader_listing(mut self, listing: super::LoaderListing) -> Self {
-        self.listing = listing;
         self
     }
 }
@@ -51,9 +43,7 @@ impl Rule for R003ExecFromVarTmp {
         };
         // Lot 370 (05-3.3): a program the dynamic loader runs from it (the
         // review of #578: one it only lists, Low)
-        let listing = self.listing.lists(event);
-        if let Some((p, use_)) = crate::decision::rules::loader_staged(event, "/var/tmp/", listing)
-        {
+        if let Some((p, use_)) = crate::decision::rules::loader_staged(event, "/var/tmp/") {
             if let Some(v) =
                 crate::decision::rules::loader_listed_record(self, event, "/var/tmp/", &p, use_)
             {
@@ -182,40 +172,67 @@ mod tests {
         assert!(t.ingest_spawn_event(&e));
     }
 
-    /// The loader's trace of `file` as glibc's `ldd` runs it: forked by
-    /// pid 699 (a subshell's subshell, which left no record), the kernel's
-    /// anchor of its fork `anchor`, started at `start`; the pump read no
-    /// environment (the loader was gone in a millisecond).
-    fn trace(pid: u32, file: &str, anchor: u32, start: u64) -> Event {
+    /// The loader's run on `file` as glibc's `ldd` runs it: forked by pid
+    /// 699 (a subshell's subshell, which left no record), the kernel's
+    /// anchor of its fork `anchor`, started at `start`, as `uid`; `env` the
+    /// kernel's read of its environment at the exec (`exe_flags::LOADER_ENV_*`,
+    /// 0: not read); the pump read nothing (the loader was gone in a
+    /// millisecond).
+    fn trace(pid: u32, file: &str, anchor: u32, start: u64, uid: u32, env: u32) -> Event {
         let mut e =
             crate::decision::rules::testutil::via_loader(&["/lib64/ld-linux-x86-64.so.2", file]);
         if let Event::ProcessSpawn {
             pid: p,
             ppid,
-            uid,
+            uid: u,
             start_ns,
             timestamp_ns,
             exe,
             ..
         } = &mut e
         {
-            (*p, *ppid, *uid, *start_ns, *timestamp_ns) = (pid, 699, 0, start, start + 1);
+            (*p, *ppid, *u, *start_ns, *timestamp_ns) = (pid, 699, uid, start, start + 1);
             exe.fork_parent = 699;
             exe.fork_anchor = anchor;
+            exe.flags |= env;
         }
         e
     }
+
+    /// R003 as production wires it: the spawn rules built on the lineage
+    /// `t` (no route of its may tell a trace).
+    fn r003_on(
+        t: &crate::posture::lineage::AuthSessionTracker<crate::posture::host::testing::TestHost>,
+        e: &Event,
+    ) -> Option<Verdict> {
+        type H = crate::posture::host::testing::TestHost;
+        super::super::spawn_rules::<H>(
+            std::sync::Arc::new(crate::config::comm_allowlist::CommAllowlist::<H>::default()),
+            Some(t.clone()),
+            Default::default(),
+            None,
+        )
+        .into_iter()
+        .find(|r| r.id() == "R003_ExecFromVarTmp")
+        .expect("R003 wired")
+        .evaluate(e)
+    }
+
+    /// `ldd`'s environment, as the kernel read it at the loader's exec.
+    const TRACED: u32 = common::wire::exe::exe_flags::LOADER_ENV_READ
+        | common::wire::exe::exe_flags::LOADER_ENV_TRACE;
 
     /// Named test (lot 2.8j, AlmaLinux 9 in COMBAT: `dracut-install -R`
     /// traces each file it staged with `ldd`, whose loader runs from a
     /// subshell's subshell; neither the loader's environment nor its parent
     /// could be read once it exited, and R003 asked a `KillProcessTree` —
-    /// a live loader's would have failed the initramfs). The kernel's anchor
-    /// of the loader's fork, the `ldd` script's shell, tells the trace:
-    /// recorded (Medium, glibc's trace of a staged program), never killed
-    /// (fails on main: KillProcessTree).
+    /// a live loader's would have failed the initramfs). The review of #690
+    /// (F1): the trace is the kernel's read of the loader's environment at
+    /// its exec, before its first instruction — recorded (Medium, glibc's
+    /// trace of a staged program), never killed (fails on main:
+    /// KillProcessTree; on 9dd1c456 the anchor of the fork told it).
     #[test]
-    fn dracut_s_ldd_trace_is_told_by_the_anchor_of_its_fork() {
+    fn dracut_s_ldd_trace_is_told_by_the_kernel_s_read_of_its_environment() {
         const S: u64 = 1_000_000_000;
         let file = "/var/tmp/dracut.Ab12Cd/initramfs/usr/bin/arping";
         let (_p, t) = dracut_tracker(&[(
@@ -224,11 +241,9 @@ mod tests {
             &["/bin/bash", "/usr/bin/ldd", file],
             10 * S,
         )]);
-        let e = trace(700, file, 690, 11 * S);
+        let e = trace(700, file, 690, 11 * S, 0, TRACED);
         assert!(t.ingest_spawn_event(&e));
-        let r = R003ExecFromVarTmp::default()
-            .with_loader_listing(crate::decision::rules::LoaderListing::of(t.clone()));
-        let v = r.evaluate(&e).expect("recorded");
+        let v = r003_on(&t, &e).expect("recorded");
         assert_eq!(
             (v.action, v.severity),
             (ResponseAction::Log, Severity::Medium),
@@ -237,49 +252,106 @@ mod tests {
         );
     }
 
-    /// Lot 2.8j (named): an exec through the loader from /var/tmp that is
-    /// not the system `ldd`'s trace keeps R003's kill — anchored at a shell
-    /// running another `ldd` script, at python running the system's, at a
-    /// shell's inline program, a later process at the anchor's pid, no
-    /// anchor at all, an anchor that became the `ldd` shell only after the
-    /// fork; and a direct exec from /var/tmp.
+    /// The review of #690 (F1, its probes R1, R2 and R1u, named): no
+    /// lineage tells a trace. A loader run from /var/tmp whose environment
+    /// the kernel did not read as `ldd`'s is killed whatever runs above it:
+    /// the system `ldd` shell as the anchor of its fork (the real one, a
+    /// later exec of a process that forked the loader's forker while it ran
+    /// python — R1, by root and by uid 1000 — or a later process at the
+    /// anchor's pid, started before the loader's fork — R2), or as its
+    /// parent; another `ldd` script, python running the system's, a shell's
+    /// inline program, no anchor; and a direct exec from /var/tmp. The
+    /// control: the same run by uid 1000 with no anchor. On 9dd1c456 R1,
+    /// R1u and R2 were (Log, Medium).
     #[test]
-    fn a_loader_exec_from_var_tmp_anchored_anywhere_else_is_killed() {
+    fn a_loader_exec_from_var_tmp_not_read_as_ldd_s_is_killed_whatever_its_lineage() {
         const S: u64 = 1_000_000_000;
-        let file = "/var/tmp/dracut.Ab12Cd/initramfs/usr/bin/arping";
+        let file = "/var/tmp/payload";
         let (_p, t) = dracut_tracker(&[
-            (
-                691,
-                "/usr/bin/bash",
-                &["/bin/bash", "/tmp/ldd", file],
-                10 * S,
-            ),
-            (
-                692,
-                "/usr/bin/python3",
-                &["python3", "/usr/bin/ldd", file],
-                10 * S,
-            ),
+            (690, "/usr/bin/bash", &["/bin/bash", "/usr/bin/ldd", file], 10 * S),
+            (691, "/usr/bin/bash", &["/bin/bash", "/tmp/ldd", file], 10 * S),
+            (692, "/usr/bin/python3", &["python3", "/usr/bin/ldd", file], 10 * S),
             (693, "/usr/bin/bash", &["bash", "-c", "ldd x"], 10 * S),
-            (
-                694,
-                "/usr/bin/bash",
-                &["/bin/bash", "/usr/bin/ldd", file],
-                20 * S,
-            ),
         ]);
-        let r = R003ExecFromVarTmp::default()
-            .with_loader_listing(crate::decision::rules::LoaderListing::of(t.clone()));
+        let killed = |e: &Event, what: &str| {
+            assert!(t.ingest_spawn_event(e));
+            let v = r003_on(&t, e).expect("fires");
+            assert_eq!(
+                (v.action, v.severity),
+                (ResponseAction::KillProcessTree, Severity::Medium),
+                "{what}: {}",
+                v.reasoning
+            );
+        };
+        // the control: uid 1000, no anchor
+        killed(&trace(706, file, 1, 12 * S, 1000, 0), "the control");
         for (pid, anchor, what) in [
-            (701, 691, "another ldd script"),
-            (702, 692, "python running ldd"),
-            (703, 693, "a shell's inline program"),
-            (704, 694, "a later process at the anchor's pid"),
+            (701, 690, "the system ldd's shell, not read as a trace"),
+            (702, 691, "another ldd script"),
+            (703, 692, "python running ldd"),
+            (704, 693, "a shell's inline program"),
             (705, 0, "no anchor"),
         ] {
-            let e = trace(pid, file, anchor, 11 * S);
+            killed(&trace(pid, file, anchor, 11 * S, 0, 0), what);
+        }
+        // R1 (and R1u): the anchor ran python when it forked the
+        // intermediate, then executed the system `ldd`; the intermediate
+        // forks the loader after that
+        exec_at(&t, 696, "/usr/bin/python3", &["python3", "/home/u/x.py"], 10 * S, 10 * S + 1);
+        exec_at(&t, 696, "/usr/bin/bash", &["/bin/bash", "/usr/bin/ldd", "/bin/true"], 10 * S, 11 * S);
+        killed(&trace(707, file, 696, 12 * S, 0, 0), "R1");
+        killed(&trace(708, file, 696, 12 * S, 1000, 0), "R1u");
+        // R2: the anchor's pid reused by the system `ldd` before the
+        // loader's fork
+        exec_at(&t, 697, "/usr/bin/python3", &["python3", "/home/u/x.py"], 5 * S, 5 * S + 1);
+        exec_at(&t, 697, "/usr/bin/bash", &["/bin/bash", "/usr/bin/ldd", "/bin/true"], 9 * S, 9 * S + 1);
+        killed(&trace(709, file, 697, 11 * S, 0, 0), "R2");
+        // the system `ldd` shell as the loader's parent
+        let mut by_parent = trace(710, file, 690, 11 * S, 0, 0);
+        if let Event::ProcessSpawn { ppid, exe, .. } = &mut by_parent {
+            *ppid = 690;
+            exe.fork_parent = 690;
+        }
+        killed(&by_parent, "the ldd shell its parent");
+        killed(&spawn("arping", "/var/tmp/dracut.Ab12Cd/initramfs/usr/bin/arping"), "direct");
+    }
+
+    /// The review of #690 (F2, and the pump's read, named): what the kernel
+    /// read in the loader's environment beside the trace variable — a
+    /// preload, an auditing library, a library path, a debug option (ldd's
+    /// `unused` injection), a relocation (`LD_WARN`, IFUNC resolvers run), a
+    /// tracer — or an environment it could not read whole leaves no trace
+    /// mode: killed. Nor does the exec pump's read of `/proc` alone
+    /// (`LOADER_LISTS`), which the program the loader ran can have written
+    /// first: on 9dd1c456 that was (Log, Medium) for any user.
+    #[test]
+    fn a_loader_s_environment_not_ldd_s_alone_is_no_trace() {
+        use common::wire::exe::exe_flags::{
+            LOADER_ENV_FOREIGN, LOADER_ENV_READ, LOADER_ENV_TRACE, LOADER_LISTS, LOADER_NO_AUDIT,
+        };
+        const S: u64 = 1_000_000_000;
+        let file = "/var/tmp/dracut.Ab12Cd/initramfs/usr/bin/arping";
+        let (_p, t) = dracut_tracker(&[(
+            690,
+            "/usr/bin/bash",
+            &["/bin/bash", "/usr/bin/ldd", file],
+            10 * S,
+        )]);
+        let foreign = common::loader_env::read_flags(
+            [&b"LD_TRACE_LOADED_OBJECTS=1"[..], b"LD_PRELOAD=/tmp/x.so"],
+            false,
+        );
+        assert_eq!(foreign, LOADER_ENV_READ | LOADER_ENV_FOREIGN);
+        for (pid, env, what) in [
+            (711, LOADER_ENV_READ | LOADER_ENV_TRACE | LOADER_ENV_FOREIGN, "trace and foreign"),
+            (712, foreign, "a preload"),
+            (713, LOADER_ENV_READ, "read, no trace variable"),
+            (714, LOADER_ENV_TRACE, "not read whole"),
+            (715, LOADER_LISTS | LOADER_NO_AUDIT, "the pump's read alone"),
+        ] {
+            let e = trace(pid, file, 690, 11 * S, 0, env);
             assert!(t.ingest_spawn_event(&e));
-            let v = r.evaluate(&e).expect("fires");
+            let v = r003_on(&t, &e).expect("fires");
             assert_eq!(
                 (v.action, v.severity),
                 (ResponseAction::KillProcessTree, Severity::Medium),
@@ -287,32 +359,6 @@ mod tests {
                 v.reasoning
             );
         }
-        // python at the fork, executed into an `ldd` shell before the
-        // loader's exec: the fork runs python's image, not the script's
-        exec_at(
-            &t,
-            695,
-            "/usr/bin/python3",
-            &["python3", "x.py"],
-            10 * S,
-            10 * S + 1,
-        );
-        let ldd: &[&str] = &["/bin/bash", "/usr/bin/ldd", file];
-        exec_at(&t, 695, "/usr/bin/bash", ldd, 10 * S, 11 * S + S / 2);
-        let mut e = trace(706, file, 695, 11 * S);
-        if let Event::ProcessSpawn { timestamp_ns, .. } = &mut e {
-            *timestamp_ns = 12 * S;
-        }
-        assert!(t.ingest_spawn_event(&e));
-        let v = r.evaluate(&e).expect("fires");
-        assert_eq!(v.action, ResponseAction::KillProcessTree, "{}", v.reasoning);
-        let v = r
-            .evaluate(&spawn(
-                "arping",
-                "/var/tmp/dracut.Ab12Cd/initramfs/usr/bin/arping",
-            ))
-            .expect("fires");
-        assert_eq!(v.action, ResponseAction::KillProcessTree);
     }
 
     #[test]
