@@ -16995,7 +16995,8 @@ no level changed.
       `setcap` on a staged copy (`FIM-025` and `R012`), a root exec from
       `/var/tmp` in COMBAT (`R003` and `R009`, the tree killed), `sudo curl`
       (`CHAIN-008`), `modprobe dummy` (`R018` High and `R011`, refused).
-      FINAL_ALMA9
+      A second round on the lot's final tree gave each AlmaLinux 9 result
+      above again.
     - Ubuntu 22.04 (5.15): (4) `dpkg-preconfigure` from a root service —
       `main`: `R009` High; the lot: `R001` Medium (as an apt run's). Kept
       as High: a copy of the preconfigure elsewhere, a root service's exec
