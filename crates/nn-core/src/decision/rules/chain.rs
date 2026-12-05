@@ -1159,7 +1159,7 @@ impl<H: PostureHost> NnLChain008CrossPidPrivEscExfil<H> {
 pub const CONTAINER_ENGINE_EXES: &[&str] = &["/usr/bin/podman"];
 
 /// Lot 2.8j: `pid`'s flow at `event_ns` is the packaged container engine's
-/// own — the process runs `podman` itself (no interpreter, no script) at its
+/// own — the process executed `podman` (a binary, no interpreter) at its
 /// packaged path ([`CONTAINER_ENGINE_EXES`]), and the image the kernel
 /// executed is the file there (its device and inode:
 /// [`AuthSessionTracker::ran_host_file`]): a copy, a renamed or replaced
@@ -1169,7 +1169,7 @@ fn registry_client<H: PostureHost>(
     pid: u32,
     event_ns: u64,
 ) -> bool {
-    use crate::posture::lineage::{AsOf, Runs};
+    use crate::posture::lineage::AsOf;
     let Some(l) = lineage else {
         return false;
     };
@@ -1178,9 +1178,7 @@ fn registry_client<H: PostureHost>(
         return false;
     };
     let exe = id.exe.to_string_lossy();
-    id.runs == Runs::Inline
-        && CONTAINER_ENGINE_EXES.contains(&exe.as_ref())
-        && l.ran_host_file(pid, as_of, &exe)
+    CONTAINER_ENGINE_EXES.contains(&exe.as_ref()) && l.ran_host_file(pid, as_of, &exe)
 }
 
 impl<H: PostureHost> Rule for NnLChain008CrossPidPrivEscExfil<H> {

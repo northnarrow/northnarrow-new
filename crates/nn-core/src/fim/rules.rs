@@ -3709,8 +3709,8 @@ pub const UTEMPTER_EXES: &[&str] = &[
 /// NN-L-FIM-019 High and a kill of the helper — under `enforcing`, the
 /// terminal's own helper. The write has no verdict when both hold:
 ///
-/// - the writer runs the helper itself (no interpreter, no other program)
-///   at its packaged path ([`UTEMPTER_EXES`]), and the image the kernel
+/// - the writer executed the helper (a binary, no interpreter) at its
+///   packaged path ([`UTEMPTER_EXES`]), and the image the kernel
 ///   executed is the file there — its device and inode
 ///   ([`AuthSessionTracker::ran_host_file`]): a copy, a renamed or a
 ///   replaced binary is not;
@@ -3737,7 +3737,7 @@ impl<H: PostureHost> UtmpHelperAppend<H> {
 
     /// `fe` is the packaged `utempter`'s append of whole records.
     fn helper_append(&self, fe: &FimEvent) -> bool {
-        use crate::posture::lineage::{AsOf, Runs};
+        use crate::posture::lineage::AsOf;
         if !super::unit_writers::appended_whole_records(fe) {
             return false;
         }
@@ -3746,8 +3746,7 @@ impl<H: PostureHost> UtmpHelperAppend<H> {
             return false;
         };
         let exe = id.exe.to_string_lossy();
-        id.runs == Runs::Inline
-            && UTEMPTER_EXES.contains(&exe.as_ref())
+        UTEMPTER_EXES.contains(&exe.as_ref())
             && self.lineage.ran_host_file(fe.modifier_pid, as_of, &exe)
     }
 }
@@ -3846,7 +3845,7 @@ impl<H: PostureHost> InitramfsStagingCopy<H> {
 
     /// `fe` is dracut's own copy of a capability into its image.
     fn dracut_copy(&self, fe: &FimEvent) -> bool {
-        use crate::posture::lineage::{AsOf, Runs};
+        use crate::posture::lineage::AsOf;
         if fe.op != FimOp::CapabilitySet {
             return false;
         }
@@ -3864,8 +3863,7 @@ impl<H: PostureHost> InitramfsStagingCopy<H> {
             return false;
         };
         let exe = id.exe.to_string_lossy();
-        id.runs == Runs::Inline
-            && DRACUT_INSTALL_EXES.contains(&exe.as_ref())
+        DRACUT_INSTALL_EXES.contains(&exe.as_ref())
             && self.lineage.ran_host_file(fe.modifier_pid, as_of, &exe)
             && self.lineage.exec_uid(fe.modifier_pid, as_of) == Some(0)
             && self.lineage.is_root_only_host_dir(staging)
