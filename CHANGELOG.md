@@ -442,6 +442,11 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     (`EAGAIN`), signed as an impairment, never counted against a grant.
     A local user holding many mapping calls in flight on `/var/tmp` no
     longer gets every grant refused, a rollback's included (exit 4).
+  - The agent's start and an upgrade's handover no longer wait on a
+    process whose memory map is held: its command line (the start's scan
+    of the running processes) and its mappings (the check of the new
+    binaries) are read within half a second, else known unread — the
+    process known by its image, the handover refused, signed.
   - `rollback.sh` is self-contained (its variables and every function of
     `install.sh`, the package flow's kept files included) and is written
     before the take-down; a handover's take-down now moves the new role

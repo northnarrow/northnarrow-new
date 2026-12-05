@@ -412,15 +412,35 @@ pub fn register_in(
 /// shared (`/proc/<pid>/maps`: an `s` mapping of its device and inode), as
 /// "pid <n>".
 pub fn shared_mappings(key: &InodeKey) -> Vec<String> {
+    shared_mappings_under(Path::new("/proc"), key)
+}
+
+/// [`shared_mappings`] under the process table `proc`. Lot 2.8i: each
+/// `maps` read bounded ([`nn_core::posture::host::read_memory_view_with`]):
+/// a process whose memory-map lock is held (a user's FUSE fault) is
+/// unread — named, the successors refused — never waited on.
+fn shared_mappings_under(proc: &Path, key: &InodeKey) -> Vec<String> {
     let mut out = Vec::new();
-    let Ok(pids) = antitamper_bpf::kernel_roots::read_dir("/proc") else {
-        return vec!["/proc unreadable".to_string()];
+    let Ok(pids) = antitamper_bpf::kernel_roots::read_dir(proc) else {
+        return vec![format!("{} unreadable", proc.display())];
     };
     for pid in pids {
         let Some(pid) = pid.to_str().and_then(|p| p.parse::<u32>().ok()) else {
             continue;
         };
-        match antitamper_bpf::kernel_roots::read_to_string(format!("/proc/{pid}/maps")) {
+        let read = nn_core::posture::host::read_memory_view_with(
+            &proc.join(pid.to_string()).join("maps"),
+            |p: &Path| antitamper_bpf::kernel_roots::read_all(p),
+        )
+        .and_then(|bytes| {
+            String::from_utf8(bytes).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "stream did not contain valid UTF-8",
+                )
+            })
+        });
+        match read {
             Ok(text) if maps_share(&text, key) => out.push(format!("pid {pid}")),
             Ok(_) => {}
             // gone meanwhile: it maps nothing any more
@@ -1411,6 +1431,55 @@ mod tests {
         assert!(!maps_share(&line("r-xp", "fd:01", 1234), &key));
         assert!(!maps_share(&line("rw-s", "fd:02", 1234), &key));
         assert!(!maps_share(&line("rw-s", "fd:01", 1235), &key));
+    }
+
+    /// Lot 2.8i: the scan for a shared mapping never waits on a process
+    /// whose `maps` cannot be read now (its memory-map lock held: here a
+    /// FIFO no one writes) — named unread within the bounded wait (the
+    /// successors refused), the others still read.
+    #[test]
+    fn a_process_whose_mappings_are_held_is_named_unread_never_waited_on() {
+        let proc = tempfile::tempdir().unwrap();
+        let key = InodeKey {
+            dev: 0xfd << 20 | 1,
+            ino: 1234,
+        };
+        for pid in ["123", "124", "125"] {
+            std::fs::create_dir_all(proc.path().join(pid)).unwrap();
+        }
+        let fifo = proc.path().join("123/maps");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        std::fs::write(
+            proc.path().join("124/maps"),
+            "7f00-7f10 r--s 00000000 fd:01 1234 /usr/local/bin/x.nn-new\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proc.path().join("125/maps"),
+            "7f00-7f10 r-xp 00000000 fd:01 1234 /usr/local/bin/x.nn-new\n",
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let root = proc.path().to_path_buf();
+        std::thread::spawn(move || {
+            let _ = tx.send(shared_mappings_under(&root, &key));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+        // the reader given up waits in the FIFO's open: let it end
+        std::fs::write(&fifo, b"").unwrap();
+        let mut got = got.expect("the scan ends within the bounded wait");
+        got.sort();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(
+            got[0].starts_with("pid 123 (its mappings unread: "),
+            "{got:?}"
+        );
+        assert!(got[0].contains("not read within 500 ms"), "{got:?}");
+        assert_eq!(got[1], "pid 124");
     }
 
     /// Named test (lot 2.4b, the hardened design's item 3): one successor

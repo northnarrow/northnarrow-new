@@ -846,7 +846,13 @@ not cause as an incident.
   own (`EAGAIN`), signed as an impairment, and nothing is counted: a
   local user who keeps many mapping calls in flight at once no longer
   delays the trusted-installer window, your package operations or a
-  failed upgrade's rollback. What does not hold: while one user keeps the
+  failed upgrade's rollback. Nor does a process whose memory map such a
+  call holds stall the agent (lot 2.8i): the agent's start reads each
+  running process's command line within half a second (one not read: the
+  process is known by its image), and an upgrade's check of the new
+  binaries names such a process unread — the handover is refused, signed,
+  and the upgrade goes on without it (a gap until the new agent attaches,
+  as for any refused handover). What does not hold: while one user keeps the
   share full, the other unprivileged users' shared writable mappings of
   files on those file systems fail the same way (a database's
   shared-memory file in a home directory on the root file system); and a

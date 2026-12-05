@@ -1228,7 +1228,12 @@ Since its third re-check:
   user holding many calls in flight no longer gets your package
   operations' windows, or a failed upgrade's rollback, refused. Ordinary
   work never comes near the share (each record lives for one mapping
-  call). The pinned map `TREE_MMAP_LIVE_USER` is new: set up fresh by the
+  call). A process whose memory map such a call holds no longer stalls
+  the agent either: the start reads each running process's command line
+  within half a second (one not read: the process is known by its
+  image), and the upgrade's check of the new binaries names such a
+  process unread — the handover is refused, signed, and the upgrade goes
+  on without it. The pinned map `TREE_MMAP_LIVE_USER` is new: set up fresh by the
   upgrade, as every pinned map of the freeze.
 - **The rollback.** A failed upgrade's rollback writes
   `/var/lib/northnarrow-upgrade/<time>-<pid>/rollback.sh` before it takes
