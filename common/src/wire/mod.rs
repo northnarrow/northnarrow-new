@@ -2428,6 +2428,12 @@ pub const TREE_MMAP_INTENT_MAP_NAME: &str = "TREE_MMAP_INTENT";
 /// there once its own set is attached.
 pub const TREE_MMAP_LIVE_MAP_NAME: &str = "TREE_MMAP_LIVE";
 
+/// Lot 2.8i (the fifth re-check of #685, R-1): the unprivileged callers'
+/// share of [`TREE_MMAP_LIVE_MAP_NAME`]'s entries (their tasks, at most
+/// `window_tree::MMAP_INTENT_USER_MAX`; `window_tree::intent_user_share`),
+/// pinned beside it.
+pub const TREE_MMAP_LIVE_USER_MAP_NAME: &str = "TREE_MMAP_LIVE_USER";
+
 /// The fourth re-check of #685 (NEW-B, lot 2.8e): the devices that hold a
 /// mark of the freeze (`window_tree::intent_device_judged`), keyed by the
 /// inode key's `dev`, with `window_tree::CODE_DEVS_WRITTEN` once the agent

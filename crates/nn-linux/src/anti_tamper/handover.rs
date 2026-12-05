@@ -1813,16 +1813,21 @@ impl DrainSummary {
 /// consulted here: a refusal by the predecessor's hooks is no proof of
 /// this start's (`agent/src/boot/deny_selftest.rs`, `handover_proof`).
 pub fn describe_record(ring: &str, bytes: &[u8]) -> Option<String> {
+    let mut s = format!("{:?}", decode_record(ring, bytes)?);
+    s.truncate(1024);
+    Some(s)
+}
+
+/// One predecessor record of the ring `ring` as this build reads it
+/// (`None`: another size, or not a handed-over ring).
+fn decode_record(ring: &str, bytes: &[u8]) -> Option<nn_model::Event> {
     use common::wire::{BpfSyscallRaw, FsProtectDenialRaw, WindowEventRaw};
     use nn_model::Event;
-    fn one<T: bytemuck::Pod>(bytes: &[u8]) -> Option<String>
+    fn one<T: bytemuck::Pod>(bytes: &[u8]) -> Option<Event>
     where
         for<'a> Event: From<&'a T>,
     {
-        let raw = bytemuck::try_from_bytes::<T>(bytes).ok()?;
-        let mut s = format!("{:?}", Event::from(raw));
-        s.truncate(1024);
-        Some(s)
+        bytemuck::try_from_bytes::<T>(bytes).ok().map(Event::from)
     }
     match ring {
         "FS_PROTECT_EVENTS" => one::<FsProtectDenialRaw>(bytes),
@@ -1832,20 +1837,66 @@ pub fn describe_record(ring: &str, bytes: &[u8]) -> Option<String> {
     }
 }
 
-/// The signed fields of one drained record (`n`: its rank in the drain).
+/// Lot 2.8i (the fifth re-check of #685, P3-d): what an operator reads
+/// beside two kinds of the predecessor's refusals every handover meets —
+/// its hooks still enforce while the new set starts:
+/// - a read of a process's state refused (`ptrace_read`): journald reads
+///   the metadata of each process that logs, the agent's included, and
+///   the predecessor's hooks refuse it for the agent's processes;
+/// - a directory's removal refused (`rmdir`): the predecessor's hooks
+///   still hold the identities (device, inode) of the files the installer
+///   has just replaced, and a directory that took one of those numbers
+///   (systemd's or a timer's temporary) is refused its removal.
+///
+/// `None` for any other record: no record is softened or dropped, the
+/// note is beside it.
+pub fn predecessor_note(e: &nn_model::Event) -> Option<&'static str> {
+    use nn_model::{Event, FsProtectOperation as Op};
+    let op = match e {
+        Event::FsProtectDenial { operation, .. } => *operation,
+        Event::WindowRecord {
+            operation: Some(operation),
+            ..
+        } => *operation,
+        _ => return None,
+    };
+    match op {
+        Op::PtraceRead => Some(
+            "a read of a process's state refused by the predecessor's hooks during the handover: \
+             journald's read of the metadata of the agent's processes (the fields of their log \
+             lines) meets it at every upgrade, harmless; any other reader is not that",
+        ),
+        Op::Rmdir => Some(
+            "a directory's removal refused by the predecessor's hooks during the handover: they \
+             still hold the identities (device, inode) of the files the installer has just \
+             replaced, and a directory that took one of those numbers (systemd's or a timer's \
+             temporary) is refused, left in place, harmless; a directory of the agent's is not that",
+        ),
+        _ => None,
+    }
+}
+
+/// The signed fields of one drained record (`n`: its rank in the drain);
+/// lot 2.8i: with a `note` for a kind every handover meets
+/// ([`predecessor_note`]).
 pub fn record_fields(generation: u64, ring: &str, n: u64, bytes: &[u8]) -> serde_json::Value {
+    let event = decode_record(ring, bytes);
     let (decoded, detail) = match describe_record(ring, bytes) {
         Some(d) => (true, d),
         None => (false, hex::encode(&bytes[..bytes.len().min(256)])),
     };
-    serde_json::json!({
+    let mut v = serde_json::json!({
         "source": "predecessor",
         "generation": generation,
         "ring": ring,
         "rank": n,
         "decoded": decoded,
         "record": detail,
-    })
+    });
+    if let Some(note) = event.as_ref().and_then(predecessor_note) {
+        v["note"] = serde_json::Value::from(note);
+    }
+    v
 }
 
 /// The predecessor's rings, opened read from their adopted pins.
@@ -3355,6 +3406,49 @@ mod tests {
         assert_eq!(dir_key(&root), mine, "kept");
     }
 
+    /// Lot 2.8i (the fifth re-check of #685, P3-d): the two refusals of
+    /// the predecessor's hooks every handover meets — journald's read of
+    /// the agent's processes, a directory's removal on a number the
+    /// installer's replaced files held — are signed with a note beside the
+    /// record, in either ring; nothing else is.
+    #[test]
+    fn the_handover_s_known_refusals_are_signed_with_a_note() {
+        use common::wire::{
+            FS_OP_PTRACE_READ, FS_OP_RMDIR, FS_OP_UNLINK, FsProtectDenialRaw,
+            WINDOW_EVENT_OUTSIDER_REFUSED, WindowEventRaw,
+        };
+        let fs = |op: u8| {
+            let mut raw = <FsProtectDenialRaw as bytemuck::Zeroable>::zeroed();
+            raw.operation = op;
+            record_fields(9, "FS_PROTECT_EVENTS", 1, bytemuck::bytes_of(&raw))
+        };
+        let win = |op: u8| {
+            let mut raw = <WindowEventRaw as bytemuck::Zeroable>::zeroed();
+            raw.kind = WINDOW_EVENT_OUTSIDER_REFUSED;
+            raw.operation = op;
+            record_fields(9, "WINDOW_EVENTS", 1, bytemuck::bytes_of(&raw))
+        };
+        for v in [fs(FS_OP_PTRACE_READ), win(FS_OP_PTRACE_READ)] {
+            assert!(v["note"].as_str().unwrap().contains("journald"), "{v}");
+            assert_eq!(v["decoded"], true);
+        }
+        for v in [fs(FS_OP_RMDIR), win(FS_OP_RMDIR)] {
+            let note = v["note"].as_str().unwrap();
+            assert!(note.contains("directory's removal"), "{v}");
+            assert!(note.contains("(device, inode)"), "{v}");
+        }
+        for v in [fs(FS_OP_UNLINK), win(FS_OP_UNLINK)] {
+            assert!(v.get("note").is_none(), "{v}");
+        }
+        // the record itself is kept whole beside the note
+        assert!(
+            fs(FS_OP_RMDIR)["record"]
+                .as_str()
+                .unwrap()
+                .contains("Rmdir")
+        );
+    }
+
     /// Named test (lot 2.4b, requirement 1): a predecessor record is
     /// signed marked as the predecessor's, decoded as this build reads its
     /// ring — a record of another size is signed as bytes and counted as
@@ -3368,8 +3462,10 @@ mod tests {
         assert_eq!(v["generation"], 9);
         assert_eq!(v["decoded"], true, "{v}");
         assert!(v["record"].as_str().unwrap().contains("FsProtect"), "{v}");
+        assert!(v.get("note").is_none(), "{v}");
         let v = record_fields(9, "FS_PROTECT_EVENTS", 2, &bytes[..bytes.len() - 1]);
         assert_eq!(v["decoded"], false);
+        assert!(v.get("note").is_none(), "{v}");
         assert!(
             describe_record("EVENTS", bytes).is_none(),
             "not a handed-over ring"

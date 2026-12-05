@@ -61,8 +61,8 @@
 use aya_ebpf::{
     cty::{c_int, c_void},
     helpers::{
-        bpf_get_current_pid_tgid, bpf_get_current_task, bpf_ktime_get_boot_ns, bpf_ktime_get_ns,
-        bpf_probe_read_kernel, generated,
+        bpf_get_current_pid_tgid, bpf_get_current_task, bpf_get_current_uid_gid, bpf_ktime_get_boot_ns,
+        bpf_ktime_get_ns, bpf_probe_read_kernel, generated,
     },
     bindings::BPF_NOEXIST,
     macros::{btf_tracepoint, fexit, lsm, map},
@@ -88,8 +88,8 @@ use northnarrow_common::window_tree::{
     CENSUS_TID_CODE, CENSUS_TID_SUBTREE, CENSUS_UNREAD, FREEZE_WALK, MMAP_INTENT_NR_UNKNOWN,
 };
 use northnarrow_common::window_tree::{
-    intent_device_judged, intent_end_releases, intent_may_follow, intent_reserved, intent_unrecorded,
-    intent_unreserved, lost_cause, CODE_DEVS_WRITTEN, INTENT_RESERVED_NEW, INTENT_UNRECORDED_COUNT,
+    intent_device_judged, intent_end_releases, intent_may_follow, intent_reserved, intent_share_refuses,
+    intent_unrecorded, intent_unreserved, intent_user_share, lost_cause, INTENT_SHARE_REFUSED, CODE_DEVS_WRITTEN, INTENT_RESERVED_NEW, INTENT_UNRECORDED_COUNT,
     INTENT_UNRECORDED_REFUSE, LOST_CAUSE_CAP, LOST_CAUSE_ERR, MMAP_LOST_CAP, MMAP_LOST_COUNT, MMAP_LOST_ERR,
     MMAP_LOST_ERRNO,
 };
@@ -118,10 +118,13 @@ use crate::btf_offsets::{
 };
 use crate::window_maps::{
     emit_window_event, FROZEN_ALIASES, FROZEN_CENSUS, FROZEN_INODES, FROZEN_NAMES, FS_GRANT_V2, TREE_MMAP_INTENT, TREE_CGROUP_FILES, TREE_MEMBERS, TREE_PENDING,
-    TREE_CODE_DEVS, TREE_MMAP_LIVE, TREE_MMAP_LOST, WINDOW_LEASES,
+    TREE_CODE_DEVS, TREE_MMAP_LIVE, TREE_MMAP_LIVE_USER, TREE_MMAP_LOST, WINDOW_LEASES,
 };
 
 const EPERM: c_int = 1;
+/// Lot 2.8i (R-1): `EAGAIN`, an unprivileged mapping call refused for the
+/// users' share of the live intents (`common::window_tree::INTENT_SHARE_REFUSED`).
+const EAGAIN: c_int = 11;
 /// `ENOENT`: no value for the task (the kernel's delete).
 const ENOENT: i64 = 2;
 /// `PROT_EXEC`, `VM_EXEC`.
@@ -1367,7 +1370,14 @@ pub extern "C" fn nn_tree_freeze_step(dentry: u64, generation: u64, level: u64, 
         let through = op & FREEZE_THROUGH != 0 && opaque(u64::from(level)) == 0;
         if p as u64 != dentry && (through || name_frozen_at(d, p, generation, level)) {
             if op & FREEZE_ASK == 0 {
+                // lot 2.8i (the re-check of #688, P3-1): a name that does
+                // not exist yet (a frozen name's, or its package manager's
+                // temporary's, made, linked or renamed to) has no inode:
+                // signed with its directory's key, as `name_frozen` signs a
+                // frozen name's create — the record names the frozen name
+                // (`window_names::dir_place_of`), never 0:0
                 let key = match read_ptr(d.add(off!(DENTRY_D_INODE_OFFSET)))
+                    .or_else(|| read_ptr(p.add(off!(DENTRY_D_INODE_OFFSET))))
                     .and_then(|i| crate::inode_protect::read_inode_key(i as *const c_void))
                 {
                     Some(k) => k,
@@ -2167,6 +2177,10 @@ pub fn tree_task_free(ctx: LsmContext) -> i32 {
         if TREE_MMAP_LIVE.get(&(task as u64)).is_some() {
             let _ = TREE_MMAP_LIVE.remove(&(task as u64));
         }
+        // lot 2.8i (R-1): and its place in the users' share
+        if TREE_MMAP_LIVE_USER.get(&(task as u64)).is_some() {
+            let _ = TREE_MMAP_LIVE_USER.remove(&(task as u64));
+        }
         // a fork that failed after `task_alloc` (or a task freed before its
         // confirmation): its span goes, while a tree grant is armed
         if matches!(grant_now(), Some(g) if g.generation != 0) {
@@ -2470,18 +2484,38 @@ fn intent_unrecorded_refuses(rc: i64) -> bool {
 /// kernel's errno: `-E2BIG` past the cap, its fourth re-check (P3-1): or
 /// another one), or `Some(0)`: the value not made (memory; before 6.2, the
 /// kernel's lock of task storage held on this CPU), a reservation made for
-/// it given back.
+/// it given back. Lot 2.8i (the fifth re-check of #685, R-1): an
+/// unprivileged caller's (`user`: `common::window_tree::intent_user_share`)
+/// is reserved in the users' share first (`TREE_MMAP_LIVE_USER`, short of
+/// root's reserve of the cap): refused there, `Some(INTENT_SHARE_REFUSED)`
+/// — the call is refused on its own, never counted against a grant; each
+/// failure after it gives that place back.
 #[inline(always)]
-unsafe fn intent_record(intent: u64) -> Option<i64> {
-    // SAFETY: the running thread's own value and its own task's entry.
+unsafe fn intent_record(intent: u64, user: bool) -> Option<i64> {
+    // SAFETY: the running thread's own value and its own task's entries.
     unsafe {
         let task = bpf_get_current_task();
+        let mut placed = false;
+        if user {
+            let urc = match TREE_MMAP_LIVE_USER.insert(&task, &0u8, u64::from(BPF_NOEXIST)) {
+                Ok(()) => 0,
+                Err(e) => e as i64,
+            };
+            let ureserved = intent_reserved(urc);
+            if intent_unreserved(ureserved) {
+                return Some(INTENT_SHARE_REFUSED);
+            }
+            placed = ureserved == INTENT_RESERVED_NEW;
+        }
         let rc = match TREE_MMAP_LIVE.insert(&task, &0u8, u64::from(BPF_NOEXIST)) {
             Ok(()) => 0,
             Err(e) => e as i64,
         };
         let reserved = intent_reserved(rc);
         if intent_unreserved(reserved) {
+            if placed {
+                let _ = TREE_MMAP_LIVE_USER.remove(&task);
+            }
             return Some(rc);
         }
         match TREE_MMAP_INTENT.current(true) {
@@ -2492,6 +2526,9 @@ unsafe fn intent_record(intent: u64) -> Option<i64> {
             None => {
                 if reserved == INTENT_RESERVED_NEW {
                     let _ = TREE_MMAP_LIVE.remove(&task);
+                }
+                if placed {
+                    let _ = TREE_MMAP_LIVE_USER.remove(&task);
                 }
                 Some(0)
             }
@@ -2544,6 +2581,8 @@ fn intent_end() -> i64 {
         // SAFETY: a helper call with no argument.
         let task = unsafe { bpf_get_current_task() };
         let _ = TREE_MMAP_LIVE.remove(&task);
+        // lot 2.8i (R-1): its place in the users' share with it
+        let _ = TREE_MMAP_LIVE_USER.remove(&task);
     }
     rc
 }
@@ -2613,7 +2652,21 @@ pub fn tree_mmap_file(ctx: LsmContext) -> i32 {
         // (R1): in the thread's own storage, no table to fill; its third
         // (NEW-1): under the cap of live intents, until the call's end
         if intent != 0 {
-            if let Some(rc) = intent_record(intent) {
+            // lot 2.8i (the fifth re-check of #685, R-1): an unprivileged
+            // caller's in the users' share first — past it refused on its
+            // own (it maps nothing), signed, never counted: what users hold
+            // never refuses a grant (a failed upgrade's rollback)
+            let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
+            let user = intent_user_share(
+                bpf_get_current_uid_gid() as u32,
+                crate::task_kill::is_exempt_pid(tgid),
+                TREE_MEMBERS.get(&tgid).is_some(),
+            );
+            if let Some(rc) = intent_record(intent, user) {
+                if intent_share_refuses(rc) {
+                    crate::inode_protect::emit_attempt(FS_OP_SHARED_MAP_UNFOLLOWED, file_key(intent));
+                    return -EAGAIN;
+                }
                 // not followed to its end: refused and signed inside a
                 // window only; outside one, counted for the next grant
                 if intent_unrecorded_refuses(rc) {

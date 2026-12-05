@@ -1699,6 +1699,11 @@ fn the_freeze_is_asked_at_every_mutation_hook_and_judges_outsiders_only() {
             "let through = op & FREEZE_THROUGH != 0 && opaque(u64::from(level)) == 0;",
             "if p as u64 != dentry && (through || name_frozen_at(d, p, generation, level)) {",
             "if op & FREEZE_ASK == 0 {",
+            // lot 2.8i (the re-check of #688, P3-1): a name not there yet
+            // signed with its directory's key, never 0:0 while it is read
+            "let key = match read_ptr(d.add(off!(DENTRY_D_INODE_OFFSET)))",
+            ".or_else(|| read_ptr(p.add(off!(DENTRY_D_INODE_OFFSET))))",
+            ".and_then(|i| crate::inode_protect::read_inode_key(i as *const c_void))",
             "emit_attempt(operation, key);",
             "return STEP_FROZEN;",
         ],
@@ -1973,7 +1978,17 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
             // (NEW-1): under the cap of live intents (`intent_record`), and
             // a call that records none ends what its thread kept; its
             // fourth (P3-1): the kernel's answer kept, its cause named
-            "if let Some(rc) = intent_record(intent) {",
+            // lot 2.8i (the fifth re-check of #685, R-1): an unprivileged
+            // caller's call reserved in the users' share first, refused on
+            // its own past it (never counted against a grant)
+            "let user = intent_user_share(",
+            "bpf_get_current_uid_gid() as u32,",
+            "crate::task_kill::is_exempt_pid(tgid),",
+            "TREE_MEMBERS.get(&tgid).is_some(),",
+            "if let Some(rc) = intent_record(intent, user) {",
+            "if intent_share_refuses(rc) {",
+            "emit_attempt(FS_OP_SHARED_MAP_UNFOLLOWED, file_key(intent))",
+            "return -EAGAIN;",
             "if intent_unrecorded_refuses(rc) {",
             "emit_attempt(FS_OP_SHARED_MAP_UNFOLLOWED, file_key(intent))",
             "return -EPERM;",
@@ -2015,10 +2030,41 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
             "if intent_end_releases(rc) {",
             "let task = unsafe { bpf_get_current_task() };",
             "let _ = TREE_MMAP_LIVE.remove(&task);",
+            // lot 2.8i (R-1): its place in the users' share with it
+            "let _ = TREE_MMAP_LIVE_USER.remove(&task);",
             "rc",
         ],
     )
     .unwrap();
+    // lot 2.8i (the fifth re-check of #685, R-1): a user's place in the
+    // share is reserved before its entry of the cap — refused there, the
+    // call refused on its own — and given back on each failure after it
+    in_order(
+        body(&w, "intent_record"),
+        &[
+            "let task = bpf_get_current_task();",
+            "if user {",
+            "TREE_MMAP_LIVE_USER.insert(&task, &0u8, u64::from(BPF_NOEXIST))",
+            "let ureserved = intent_reserved(urc);",
+            "if intent_unreserved(ureserved) {",
+            "return Some(INTENT_SHARE_REFUSED);",
+            "placed = ureserved == INTENT_RESERVED_NEW;",
+            "TREE_MMAP_LIVE.insert(&task, &0u8, u64::from(BPF_NOEXIST))",
+            "if intent_unreserved(reserved) {",
+            "if placed {",
+            "let _ = TREE_MMAP_LIVE_USER.remove(&task);",
+            "return Some(rc);",
+            "None => {",
+            "if reserved == INTENT_RESERVED_NEW {",
+            "let _ = TREE_MMAP_LIVE.remove(&task);",
+            "if placed {",
+            "let _ = TREE_MMAP_LIVE_USER.remove(&task);",
+            "Some(0)",
+        ],
+    )
+    .unwrap();
+    // nothing else reserves or gives back a place in the share
+    assert_eq!(w.matches("TREE_MMAP_LIVE_USER.insert(").count(), 1);
     // at the end of every call that can record one, whatever its outcome
     // (`security_mmap_file`'s callers' returns), the 32-bit entry's too
     for (prog, function) in [
@@ -2068,6 +2114,9 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
         &[
             "if TREE_MMAP_LIVE.get(&(task as u64)).is_some() {",
             "let _ = TREE_MMAP_LIVE.remove(&(task as u64));",
+            // lot 2.8i (R-1)
+            "if TREE_MMAP_LIVE_USER.get(&(task as u64)).is_some() {",
+            "let _ = TREE_MMAP_LIVE_USER.remove(&(task as u64));",
         ],
     )
     .unwrap();
@@ -2125,7 +2174,10 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
     }
     for l in [
         "if intent_device_now(file) {",
-        "if let Some(rc) = intent_record(intent) {",
+        "if let Some(rc) = intent_record(intent, user) {",
+        // lot 2.8i (R-1)
+        "if intent_share_refuses(rc) {",
+        "return -EAGAIN;",
         "if intent_unrecorded_refuses(rc) {",
         "} else {",
         "let _ = intent_end();",
@@ -2137,6 +2189,13 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
         "if intent_unreserved(reserved) {",
         "return Some(rc);",
         "if reserved == INTENT_RESERVED_NEW {",
+        // lot 2.8i (R-1)
+        "if user {",
+        "let ureserved = intent_reserved(urc);",
+        "if intent_unreserved(ureserved) {",
+        "return Some(INTENT_SHARE_REFUSED);",
+        "placed = ureserved == INTENT_RESERVED_NEW;",
+        "if placed {",
     ] {
         line("intent_record", l);
     }
@@ -2243,6 +2302,8 @@ fn the_freeze_judges_the_inode_the_shared_mappings_and_the_mounts_that_hold_the_
             "#[btf_map]\npub static TREE_MMAP_INTENT: TaskStorage<[u64; MMAP_INTENT_WORDS]> = TaskStorage::new();",
             // its NEW-1: the cap of live intents, a map the kernel bounds
             "#[map]\npub static TREE_MMAP_LIVE: HashMap<u64, u8> = HashMap::pinned(MMAP_INTENT_LIVE_MAX, BPF_F_NO_PREALLOC);",
+            // lot 2.8i (R-1): the users' share of it, short of root's reserve
+            "#[map]\npub static TREE_MMAP_LIVE_USER: HashMap<u64, u8> = HashMap::pinned(MMAP_INTENT_USER_MAX, BPF_F_NO_PREALLOC);",
             // its fourth re-check (NEW-B): the devices a file records on
             "#[map]\npub static TREE_CODE_DEVS: HashMap<u64, u64> = HashMap::pinned(TREE_CODE_DEVS_MAX, 0);",
             "#[map]\npub static TREE_MMAP_LOST: PerCpuArray<u64> = PerCpuArray::pinned(MMAP_LOST_SLOTS, 0);",

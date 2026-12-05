@@ -12049,7 +12049,10 @@ fn resume_case(name: &str, aside: bool) -> (PathBuf, PathBuf, [u64; 3]) {
     let txn = dir.join("txn/20261205T000000Z-1");
     fs::create_dir_all(txn.join(format!("backup{t}/bin"))).unwrap();
     let mut kept = [0u64; 3];
-    for (i, r) in ["northnarrow-agent", "northnarrow-watchdog"].iter().enumerate() {
+    for (i, r) in ["northnarrow-agent", "northnarrow-watchdog"]
+        .iter()
+        .enumerate()
+    {
         let inst = dir.join("bin").join(r);
         fs::copy(&inst, txn.join(format!("backup{t}/bin/{r}"))).unwrap();
         fs::hard_link(&inst, dir.join("bin").join(format!(".{r}.nn-prev"))).unwrap();
@@ -12063,7 +12066,11 @@ fn resume_case(name: &str, aside: bool) -> (PathBuf, PathBuf, [u64; 3]) {
         fs::write(now, format!("new {r}")).unwrap();
     }
     let unit = dir.join("units/northnarrow-agent.service");
-    fs::write(dir.join("units/.northnarrow-agent.service.nn-keep"), "old unit").unwrap();
+    fs::write(
+        dir.join("units/.northnarrow-agent.service.nn-keep"),
+        "old unit",
+    )
+    .unwrap();
     kept[2] = ino(&dir.join("units/.northnarrow-agent.service.nn-keep"));
     fs::write(&unit, "new unit").unwrap();
     fs::write(
@@ -12075,12 +12082,19 @@ fn resume_case(name: &str, aside: bool) -> (PathBuf, PathBuf, [u64; 3]) {
         fs::write(txn.join(f), "").unwrap();
     }
     fs::write(txn.join("enabled"), "northnarrow-agent.service\n").unwrap();
-    fs::write(txn.join("keep"), format!("{t}/units/northnarrow-agent.service\n")).unwrap();
+    fs::write(
+        txn.join("keep"),
+        format!("{t}/units/northnarrow-agent.service\n"),
+    )
+    .unwrap();
     write_exec(
         &dir.join("stub/systemctl"),
         "echo \"systemctl $*\" >> \"$T/calls\"; [ \"$1\" = is-active ] && exit 3; [ \"$1\" = is-enabled ] && exit 0; exit 0",
     );
-    write_exec(&dir.join("stub/logger"), "echo \"logger $*\" >> \"$T/calls\"");
+    write_exec(
+        &dir.join("stub/logger"),
+        "echo \"logger $*\" >> \"$T/calls\"",
+    );
     // pkg_run's systemctl: no agent running
     fs::write(dir.join("agent-down"), "").unwrap();
     (dir, txn, kept)
@@ -12103,12 +12117,21 @@ fn write_resume(dir: &Path, txn: &Path, flags: &str) -> (i32, String, String) {
         shell_fn("deploy/install.sh", "txn_new_roles_aside"),
         block("deploy/install.sh", "masked_boot"),
     );
-    pkg_run(dir, &prelude, "txn_write_resume health_check 'the watchdog did not start'; echo rc=$?")
+    pkg_run(
+        dir,
+        &prelude,
+        "txn_write_resume health_check 'the watchdog did not start'; echo rc=$?",
+    )
 }
 
 /// The written rollback.sh, its root check left out, run in a clean
 /// environment (only what it carries, the stub systemctl and logger).
-fn run_resume(dir: &Path, script: &Path, args: &[&str], boot: Option<&str>) -> (i32, String, String) {
+fn run_resume(
+    dir: &Path,
+    script: &Path,
+    args: &[&str],
+    boot: Option<&str>,
+) -> (i32, String, String) {
     let text = fs::read_to_string(script).unwrap();
     let n = text.matches("[[ $EUID != 0 ]]").count();
     assert!(n <= 1, "{text}");
@@ -12151,7 +12174,10 @@ fn rollback_sh_puts_a_package_handover_s_files_back_by_their_own_inodes() {
     assert!(out.contains("rc=0"), "{out}{err}");
     let script = txn.join("rollback.sh");
     let text = fs::read_to_string(&script).unwrap();
-    assert!(text.contains("pkg_keep_restore_all ()"), "every helper carried");
+    assert!(
+        text.contains("pkg_keep_restore_all ()"),
+        "every helper carried"
+    );
     let (st, out, err) = run_resume(&dir, &script, &[], None);
     assert_eq!(st, 0, "{out}{err}");
     assert!(
@@ -12159,16 +12185,26 @@ fn rollback_sh_puts_a_package_handover_s_files_back_by_their_own_inodes() {
         "{err}"
     );
     assert!(out.contains("rolled back to agent 0.1"), "{out}{err}");
-    for (i, r) in ["northnarrow-agent", "northnarrow-watchdog"].iter().enumerate() {
+    for (i, r) in ["northnarrow-agent", "northnarrow-watchdog"]
+        .iter()
+        .enumerate()
+    {
         let p = dir.join("bin").join(r);
         assert_eq!(ino(&p), kept[i], "{r}: back by its own inode");
         assert_eq!(fs::read_to_string(&p).unwrap(), format!("old {r}"));
         assert!(!dir.join("bin").join(format!(".{r}.nn-prev")).exists());
     }
     let unit = dir.join("units/northnarrow-agent.service");
-    assert_eq!(ino(&unit), kept[2], "the package's unit back by its own inode");
+    assert_eq!(
+        ino(&unit),
+        kept[2],
+        "the package's unit back by its own inode"
+    );
     assert_eq!(fs::read_to_string(&unit).unwrap(), "old unit");
-    assert!(!dir.join("units/.northnarrow-agent.service.nn-keep").exists());
+    assert!(
+        !dir.join("units/.northnarrow-agent.service.nn-keep")
+            .exists()
+    );
     let rolled = fs::read_to_string(dir.join("txn/package-rolled-back")).unwrap();
     assert!(
         rolled.contains("failed=agent 0.2") && rolled.contains("restored=agent 0.1"),
@@ -12207,8 +12243,14 @@ fn an_interrupted_rollback_is_finished_at_the_next_boot_only() {
     // the next boot
     let (st, out, err) = run_resume(&dir, &script, &["--at-boot"], Some("boot-b"));
     assert_eq!(st, 0, "{out}{err}");
-    assert!(out.contains("rolled back to agent 0.1 at boot"), "{out}{err}");
-    for (i, r) in ["northnarrow-agent", "northnarrow-watchdog"].iter().enumerate() {
+    assert!(
+        out.contains("rolled back to agent 0.1 at boot"),
+        "{out}{err}"
+    );
+    for (i, r) in ["northnarrow-agent", "northnarrow-watchdog"]
+        .iter()
+        .enumerate()
+    {
         let p = dir.join("bin").join(r);
         assert_eq!(ino(&p), kept[i], "{r}: back by its own inode");
         assert!(!dir.join("bin").join(format!("{r}.nn-down")).exists());
@@ -12255,7 +12297,10 @@ fn the_watchdog_unit_finishes_an_interrupted_rollback_only_without_a_role_binary
     let run = |cmd: &str| {
         let cmd = cmd
             .replace("/usr/local/bin/", &format!("{}/bin/", dir.display()))
-            .replace("/var/lib/northnarrow-upgrade/", &format!("{}/txn/", dir.display()));
+            .replace(
+                "/var/lib/northnarrow-upgrade/",
+                &format!("{}/txn/", dir.display()),
+            );
         let out = Command::new("/bin/bash")
             .arg("-c")
             .arg(cmd)
@@ -12266,7 +12311,10 @@ fn the_watchdog_unit_finishes_an_interrupted_rollback_only_without_a_role_binary
             fs::read_to_string(dir.join("ran")).unwrap_or_default(),
         )
     };
-    for (i, name) in ["20261204T000000Z-9", "20261205T000000Z-1"].iter().enumerate() {
+    for (i, name) in ["20261204T000000Z-9", "20261205T000000Z-1"]
+        .iter()
+        .enumerate()
+    {
         let t = dir.join("txn").join(name);
         fs::create_dir_all(&t).unwrap();
         fs::write(
@@ -12295,7 +12343,9 @@ fn the_watchdog_unit_finishes_an_interrupted_rollback_only_without_a_role_binary
 #[test]
 fn nothing_is_set_aside_before_the_rollback_s_rollback_sh_is_written() {
     let rollback = shell_fn("deploy/install.sh", "txn_rollback");
-    let written = rollback.find("txn_write_resume \"$stage\" \"$reason\"").unwrap();
+    let written = rollback
+        .find("txn_write_resume \"$stage\" \"$reason\"")
+        .unwrap();
     assert!(written < rollback.find("handover_take_down").unwrap());
     assert!(written < rollback.find("txn_take_down_new ||").unwrap());
     let dir = case_dir("aside-needs-resume");
@@ -12308,7 +12358,9 @@ fn nothing_is_set_aside_before_the_rollback_s_rollback_sh_is_written() {
     let run = || {
         Command::new("bash")
             .arg("-c")
-            .arg(format!("BIN_DIR=$1/bin\nTXN_DIR=$1/txn\n{aside}\ntxn_new_roles_aside"))
+            .arg(format!(
+                "BIN_DIR=$1/bin\nTXN_DIR=$1/txn\n{aside}\ntxn_new_roles_aside"
+            ))
             .arg("bash")
             .arg(&dir)
             .output()
@@ -12337,7 +12389,8 @@ fn a_handover_s_take_down_sets_the_new_role_binaries_aside_before_the_root_goes(
     let dir = handover_case("handover-take-down-aside", 0);
     fs::create_dir_all(dir.join("bpf/northnarrow-handover")).unwrap();
     fs::write(dir.join("handover.state"), "signed kept 7 no proof\n").unwrap();
-    let down = "HANDOVER_EXIT_WAIT=1\nsystemctl() { [ \"$1\" = is-active ] && return 3; return 0; }";
+    let down =
+        "HANDOVER_EXIT_WAIT=1\nsystemctl() { [ \"$1\" = is-active ] && return 3; return 0; }";
     let (_, out, err) = handover_run(
         &dir,
         down,
@@ -12422,7 +12475,11 @@ fn a_rollback_killed_after_the_move_aside_is_finished_at_the_next_boot() {
     }
     let r2 = boot(Some("another-boot"));
     assert_eq!(r2.status, 0, "{r2:#?}");
-    assert!(r2.stdout.contains("rolled back to northnarrow-agent 0.0.1 at boot"), "{r2:#?}");
+    assert!(
+        r2.stdout
+            .contains("rolled back to northnarrow-agent 0.0.1 at boot"),
+        "{r2:#?}"
+    );
     assert_eq!(
         started(&r2, "northnarrow-agent"),
         ["northnarrow-agent 0.0.1"],
