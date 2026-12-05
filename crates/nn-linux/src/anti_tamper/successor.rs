@@ -1469,8 +1469,15 @@ mod tests {
             let _ = tx.send(shared_mappings_under(&root, &key));
         });
         let got = rx.recv_timeout(std::time::Duration::from_secs(5));
-        // the reader given up waits in the FIFO's open: let it end
-        std::fs::write(&fifo, b"").unwrap();
+        // the reader given up waits in the FIFO's open: let it end — a
+        // non-blocking open, which waits for no reader when none was started
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo);
+        }
         let mut got = got.expect("the scan ends within the bounded wait");
         got.sort();
         assert_eq!(got.len(), 2, "{got:?}");

@@ -3362,7 +3362,7 @@ mod tests {
             MMAP_INTENT_USER_MAX + MMAP_INTENT_ROOT_RESERVE,
             MMAP_INTENT_LIVE_MAX
         );
-        assert!(MMAP_INTENT_USER_MAX < MMAP_INTENT_LIVE_MAX);
+        assert!(std::hint::black_box(MMAP_INTENT_USER_MAX) < MMAP_INTENT_LIVE_MAX);
         // at most 64 bytes a user's entry: 2 MiB more
         assert!(u64::from(MMAP_INTENT_USER_MAX) * 64 <= 2 << 20);
         // who reserves in the share: a uid other than 0, neither the

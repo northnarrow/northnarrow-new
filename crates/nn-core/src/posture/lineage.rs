@@ -10983,8 +10983,16 @@ mod tests {
             let _ = tx.send(asked.exec_identity(210, AsOf::Now));
         });
         let got = rx.recv_timeout(std::time::Duration::from_secs(5));
-        // the reader given up waits in the FIFO's open: let it end
-        fs::write(&fifo, b"").unwrap();
+        // the reader given up waits in the FIFO's open: let it end — a
+        // non-blocking open (`O_NONBLOCK`, 0o4000 on Linux), which waits
+        // for no reader when none was started
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(0o4000)
+                .open(&fifo);
+        }
         let got =
             got.expect("the identity within the bounded wait, the command line not waited on");
         assert_eq!(
