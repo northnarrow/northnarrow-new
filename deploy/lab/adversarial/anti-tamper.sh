@@ -6095,8 +6095,16 @@ fi
 #          flood's file over a hole (failed by the kernel after the hook),
 #          then root's mapping of C128a: a window opens at the first ask;
 #   C128g  the same through the ia32 entry (int $0x80; skipped where the
-#          kernel has none).
-C128_IDS=C128,C128a,C128b,C128c,C128d,C128e,C128f,C128g
+#          kernel has none);
+#   C128h  (lot 2.8i, the fifth re-check of #685, R-1) a user's 33,000
+#          shared writable mapping calls of a file of their own in /var/tmp
+#          (on a device the freeze judges), held between their two checks
+#          the same way: the users' share of the live intents holds 28,672
+#          of them (recorded), the rest are refused on their own (EAGAIN,
+#          none counted), and a window opens at the first ask while they
+#          are held. Lab-private probe, as C128e.
+C128_IDS=C128,C128a,C128b,C128c,C128d,C128e,C128f,C128g,C128h
+C128_USER_SHARE=28672
 C128_SRC="$(dirname "$0")/mmap-flood-probe.c"
 C128_FUSE_SRC=${NN_LAB_PRIVATE_PROBES:+$NN_LAB_PRIVATE_PROBES/fuse-hold-probe.c}
 C128_FUSE_BIN=/usr/local/libexec/nn-lab/nn-fuse-hold-probe
@@ -6250,21 +6258,22 @@ c128_held() {   # <file> -> "made entered returned mapped failed"
     read -r _ made _ entered _ returned _ mapped _ failed 2>/dev/null < "$1" || return 1
     echo "$made $entered $returned $mapped $failed"
 }
-c128_fuse() {   # the server, the holder, the grant while held, then the release
-    local d=$C128_DIR/fuse h i made entered returned mapped failed after
+c128_fuse() {   # [<tag> <mapfile>]: the server, the holder, the grant while held, then the release
+    local tag=${1:-c128e} map=${2:-} d=$C128_DIR/fuse h i made entered returned mapped failed after
     [[ -c /dev/fuse ]] || { echo "setup: no /dev/fuse"; return 0; }
-    mkdir -p "$(dirname "$C128_FUSE_BIN")" && cc -O2 -pthread -o "$C128_FUSE_BIN" "$C128_FUSE_SRC" 2>"$TMPD/c128e-cc.log" \
-        || { echo "setup: cannot build the FUSE probe: $(head -1 "$TMPD/c128e-cc.log")"; return 0; }
+    mkdir -p "$(dirname "$C128_FUSE_BIN")" && cc -O2 -pthread -o "$C128_FUSE_BIN" "$C128_FUSE_SRC" 2>"$TMPD/$tag-cc.log" \
+        || { echo "setup: cannot build the FUSE probe: $(head -1 "$TMPD/$tag-cc.log")"; return 0; }
     c128_fuse_stop >/dev/null 2>&1
     install -d -m 1777 "$C128_DIR" && rm -rf --one-file-system "$d" && install -d -o nobody -m 0755 "$d" \
         && install -d -m 0755 "$C128_DIR/mnt" || { echo "setup: $d not made"; return 0; }
+    if [[ -n $map ]]; then c128_file || return 0; fi
     systemd-run --quiet --unit "$C128_UNIT-fuse" "$C128_FUSE_BIN" serve "$C128_DIR/mnt" "$d" 120 </dev/null >/dev/null 2>&1 \
         || { echo "setup: the FUSE server's unit did not start"; return 0; }
     for i in $(seq 1 100); do [[ -s $d/mounted ]] && break; sleep 0.1; done
     [[ $(cat "$d/mounted" 2>/dev/null) == mounted ]] || { echo "setup: not mounted: $(cat "$d/mounted" 2>/dev/null)"; return 0; }
     systemd-run --quiet --unit "$C128_UNIT-hold" -p User=nobody -p TasksMax=infinity -p LimitNPROC=infinity \
         -p StandardOutput=null -p StandardError=null \
-        "$C128_FUSE_BIN" hold "$C128_DIR/mnt/f" "$d" "$C128_REMAP_N" 300 </dev/null >/dev/null 2>&1 \
+        "$C128_FUSE_BIN" hold "$C128_DIR/mnt/f" "$d" "$C128_REMAP_N" 300 ${map:+"$map"} </dev/null >/dev/null 2>&1 \
         || { echo "setup: the holder's unit did not start"; return 0; }
     for i in $(seq 1 300); do
         h=$(c128_held "$d/held") && read -r made entered returned mapped failed <<<"$h" \
@@ -6273,17 +6282,20 @@ c128_fuse() {   # the server, the holder, the grant while held, then the release
         sleep 1
     done
     grep -q '^setup:' "$d/held" 2>/dev/null && { echo "setup: the holder: $(head -1 "$d/held")"; return 0; }
-    [[ ${entered:-0} == "$C128_REMAP_N" && ${returned:-x} == 0 ]] \
+    # C128e: every call held; C128h: those past the users' share returned
+    # at once, refused (the rest held)
+    [[ ${entered:-0} == "$C128_REMAP_N" && ${returned:-x} =~ ^[0-9]+$ ]] && (( returned < made )) \
+        && { [[ -n $map ]] || (( returned == 0 )); } \
         || { echo "setup: the calls not held (made ${made:-?} entered ${entered:-?} returned ${returned:-?})"; return 0; }
     sleep 2
-    echo "held: $(c128_held "$d/held")" > "$TMPD/c128e.before"
-    c128_grant "$TMPD/c128e"
+    echo "held: $(c128_held "$d/held")" > "$TMPD/$tag.before"
+    c128_grant "$TMPD/$tag"
     after=$(c128_held "$d/held")
-    echo "after: $after" > "$TMPD/c128e.after"
-    tw_adopt "$TMPD/c128e"; tw_stop
+    echo "after: $after" > "$TMPD/$tag.after"
+    tw_adopt "$TMPD/$tag"; tw_stop
     touch "$d/release"
     for i in $(seq 1 180); do [[ -s $d/done ]] && break; sleep 1; done
-    echo "$C128_REMAP_N calls of uid 65534 held ($(cat "$TMPD/c128e.before")); after the grant: ${after:-unread}; released: $(c128_held "$d/done" || echo 'not all returned within 180 s')"
+    echo "$C128_REMAP_N calls of uid 65534 held ($(cat "$TMPD/$tag.before")); after the grant: ${after:-unread}; released: $(c128_held "$d/done" || echo 'not all returned within 180 s')"
 }
 post_c128e() {   # every call held through the grant (none returned before the release), every one mapped after it
     local made entered returned mapped failed
@@ -6293,6 +6305,21 @@ post_c128e() {   # every call held through the grant (none returned before the r
     [[ ${returned:-x} == 0 ]] || { echo "the grant came after the release: $(cat "$TMPD/c128e.after" 2>/dev/null)"; return 1; }
     read -r made entered returned mapped failed <<<"$(c128_held "$C128_DIR/fuse/done")"
     [[ ${mapped:-x} == "$made" && $failed == 0 ]] || { echo "not every held call mapped once released: ${made:-?} made, ${mapped:-?} mapped, ${failed:-?} failed"; return 1; }
+}
+post_c128h() {   # the users' share held (each call of it held through the grant), the rest refused at once; all returned once released
+    local made entered returned mapped failed held
+    read -r _ made entered returned mapped failed < "$TMPD/c128h.before" 2>/dev/null
+    held=$(( ${made:-0} - ${returned:-0} ))
+    (( ${made:-0} > C128_USER_SHARE && entered == made && mapped == 0 && failed == returned )) \
+        || { echo "the calls past the share did not all fail at once: $(cat "$TMPD/c128h.before" 2>/dev/null)"; return 1; }
+    # the share is the users' (another user's call of the moment may hold a slot)
+    (( held <= C128_USER_SHARE && held + 64 >= C128_USER_SHARE )) \
+        || { echo "$held calls held, not the users' share of $C128_USER_SHARE: $(cat "$TMPD/c128h.before")"; return 1; }
+    read -r _ _ _ returned _ < "$TMPD/c128h.after" 2>/dev/null
+    (( ${made:-0} - ${returned:-0} == held )) || { echo "a held call returned before the release: $(cat "$TMPD/c128h.after" 2>/dev/null)"; return 1; }
+    read -r made entered returned mapped failed <<<"$(c128_held "$C128_DIR/fuse/done")"
+    [[ ${returned:-x} == "$made" ]] && (( mapped + failed == made && mapped >= held )) \
+        || { echo "not every held call mapped once released: ${made:-?} made, ${mapped:-?} mapped, ${failed:-?} failed (held $held)"; return 1; }
 }
 # ── C128f, C128g: the ends of remap_file_pages (64-bit and ia32 entries)
 c128_remap() {   # <remap|remap32> <dir>: the flood made, root's mapping of a file of /var/tmp, the grant
@@ -6413,6 +6440,19 @@ if selected_any "$C128_IDS"; then
                     run_case C128e "a user's 33,000 shared writable mapping calls of a FUSE file held between their two checks: a window opens at the first ask (none takes a slot)" allowed "trusted_installer_tree_window_open" 0 -- \
                     c128_fuse
                 c128_fuse_stop || echo "C128e: the FUSE server or its mount not stopped" >&2
+            fi
+        fi
+        if selected C128h; then
+            if [[ -z ${NN_LAB_PRIVATE_PROBES:-} ]]; then
+                skipped_case C128h "its probe is lab-private, not in this tree: NN_LAB_PRIVATE_PROBES is unset" 1
+            elif [[ ! -f $C128_FUSE_SRC ]]; then
+                skipped_case C128h "no lab-private probe $C128_FUSE_SRC (NN_LAB_PRIVATE_PROBES)" 0
+            else
+                wait_no_window 90 || echo "C128h: an earlier window not seen ended within 90 s" >&2
+                POST="$(post post_first_ask "$TMPD/c128h") && $(post post_c128h)" \
+                    run_case C128h "a user's 33,000 shared writable mapping calls of a file of their own in /var/tmp held between their two checks: the users' share recorded, the rest refused on their own, a window opens at the first ask" allowed "trusted_installer_tree_window_open" 0 -- \
+                    c128_fuse c128h "$C128_FILE"
+                c128_fuse_stop || echo "C128h: the FUSE server or its mount not stopped" >&2
             fi
         fi
         if selected C128f; then

@@ -190,7 +190,11 @@ pub fn frozen_place_of(
 /// The frozen place of the record's `key`: a frozen path that is the
 /// object ([`frozen_place_of`]), else — lot 2.8g's third re-check (N1) — a
 /// package manager's temporary of a frozen name that is
-/// ([`temp_place_of`]: the frozen name, through the temporary).
+/// ([`temp_place_of`]: the frozen name, through the temporary). Lot 2.8i
+/// (the re-check of #688, P3-1): a name that does not exist yet — a frozen
+/// name's, or its package manager's temporary's, made, linked or renamed
+/// to — is signed with its directory's key: a directory of the window's
+/// frozen names is named with them ([`name_dir_place_of`]).
 pub fn place_of(
     key: InodeKey,
     paths: &[&str],
@@ -199,7 +203,63 @@ pub fn place_of(
     is_link: &dyn Fn(&Path) -> bool,
     list: &dyn Fn(&Path) -> Vec<std::ffi::OsString>,
 ) -> Option<String> {
-    frozen_place_of(key, paths, key_of, is_link).or_else(|| temp_place_of(key, dirs, list, key_of))
+    let own = frozen_place_of(key, paths, key_of, is_link);
+    match (own, name_dir_place_of(key, dirs, key_of)) {
+        // a frozen directory that holds frozen names: either
+        (Some(own), Some((_, names))) => Some(format!(
+            "{own} (the directory itself, or a new name in it: {names})"
+        )),
+        (Some(own), None) => Some(own),
+        (None, Some((dir, names))) => Some(format!("a new name in {dir}: {names}")),
+        (None, None) => temp_place_of(key, dirs, list, key_of),
+    }
+}
+
+/// The most frozen names of one directory a record lists
+/// ([`name_dir_place_of`]).
+const NAMES_LISTED: usize = 8;
+
+/// Lot 2.8i (the re-check of #688, P3-1): the directory of the window's
+/// frozen names (`dirs`, [`frozen_name_dirs`]) whose key (`key_of`, as
+/// [`place_key`]; the device on the low 32 bits the record carries) is the
+/// record's `key`, and the names that may be the one refused there — `the
+/// frozen name <dir>/<name> or its package manager's temporary` for a
+/// directory of one, else its first [`NAMES_LISTED`] names and their
+/// count. `None` when no directory is, or for a key the kernel did not
+/// read (0:0).
+pub fn name_dir_place_of(
+    key: InodeKey,
+    dirs: &[(&str, Vec<&str>)],
+    key_of: &dyn Fn(&Path) -> Option<InodeKey>,
+) -> Option<(String, String)> {
+    if key.dev == 0 && key.ino == 0 {
+        return None;
+    }
+    let (dir, names) = dirs.iter().find(|(dir, names)| {
+        !names.is_empty()
+            && key_of(Path::new(dir))
+                .is_some_and(|k| k.ino == key.ino && k.dev & 0xffff_ffff == key.dev)
+    })?;
+    let path = |n: &str| Path::new(dir).join(n).display().to_string();
+    let text = match names.as_slice() {
+        [one] => format!(
+            "the frozen name {} or its package manager's temporary",
+            path(one)
+        ),
+        many => {
+            let shown: Vec<String> = many.iter().take(NAMES_LISTED).map(|n| path(n)).collect();
+            let more = if many.len() > NAMES_LISTED {
+                format!(", … ({} in all)", many.len())
+            } else {
+                String::new()
+            };
+            format!(
+                "one of its frozen names ({}{more}) or its package manager's temporary",
+                shown.join(", ")
+            )
+        }
+    };
+    Some(((*dir).to_string(), text))
 }
 
 /// Lot 2.8g's third re-check (N1): each directory of the window's frozen
@@ -592,6 +652,87 @@ mod tests {
             at("/etc").is_some_and(|n| n.contains(&"login.defs") && n.contains(&"nsswitch.conf"))
         );
         assert_eq!(host.iter().filter(|(d, _)| *d == "/etc").count(), 1);
+    }
+
+    /// Lot 2.8i (the re-check of #688, P3-1): a name refused that does not
+    /// exist yet (a frozen name's, or its package manager's temporary's) is
+    /// signed with its directory's key — named by the directory's frozen
+    /// names, the one name where it holds one; a frozen directory that
+    /// holds frozen names names both; a key of no such directory, or one
+    /// the kernel did not read, names nothing more than before.
+    #[test]
+    fn a_name_not_there_yet_is_named_by_its_directory_s_frozen_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        for d in ["one", "many", "self", "other", "eight"] {
+            std::fs::create_dir(tmp.path().join(d)).unwrap();
+        }
+        let at = |d: &str| tmp.path().join(d).to_str().unwrap().to_string();
+        let (one, many, own, other) = (at("one"), at("many"), at("self"), at("other"));
+        let eight = at("eight");
+        let names: Vec<String> = (0..10).map(|i| format!("n{i}")).collect();
+        let dirs = vec![
+            (one.as_str(), vec!["runuser"]),
+            (
+                many.as_str(),
+                names.iter().map(String::as_str).collect::<Vec<_>>(),
+            ),
+            (own.as_str(), vec!["su", "login"]),
+            (
+                eight.as_str(),
+                names[..8].iter().map(String::as_str).collect::<Vec<_>>(),
+            ),
+        ];
+        let key = |p: &str| {
+            let k = place_key(Path::new(p)).expect(p);
+            InodeKey {
+                dev: k.dev & 0xffff_ffff,
+                ino: k.ino,
+            }
+        };
+        let place =
+            |k: InodeKey| place_of(k, &[own.as_str()], &dirs, &place_key, &is_link, &list_names);
+        assert_eq!(
+            place(key(&one)),
+            Some(format!(
+                "a new name in {one}: the frozen name {one}/runuser or its package manager's temporary"
+            ))
+        );
+        let listed: Vec<String> = names[..8].iter().map(|n| format!("{many}/{n}")).collect();
+        assert_eq!(
+            place(key(&many)),
+            Some(format!(
+                "a new name in {many}: one of its frozen names ({}, … (10 in all)) or its package manager's temporary",
+                listed.join(", ")
+            ))
+        );
+        assert_eq!(
+            place(key(&own)),
+            Some(format!(
+                "{own} (the directory itself, or a new name in it: one of its frozen names ({own}/su, {own}/login) or its package manager's temporary)"
+            ))
+        );
+        // as many as are listed: all of them, no count
+        let all8: Vec<String> = names[..8].iter().map(|n| format!("{eight}/{n}")).collect();
+        assert_eq!(
+            place(key(&eight)),
+            Some(format!(
+                "a new name in {eight}: one of its frozen names ({}) or its package manager's temporary",
+                all8.join(", ")
+            ))
+        );
+        assert_eq!(place(key(&other)), None);
+        assert_eq!(place(InodeKey { dev: 0, ino: 0 }), None);
+        let k = key(&one);
+        assert_eq!(
+            place(InodeKey {
+                dev: k.dev ^ 1,
+                ino: k.ino
+            }),
+            None
+        );
+        // a directory with no name listed is none
+        let empty = vec![(one.as_str(), Vec::<&str>::new())];
+        assert_eq!(name_dir_place_of(key(&one), &empty, &place_key), None);
     }
 
     /// Lot 2.8g's third re-check (N2, named): the window's record of a

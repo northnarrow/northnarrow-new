@@ -428,6 +428,29 @@ not pass the health check itself; the copies stay for inspection. A later
 `install.sh` run warns while a `rollback.sh` is pending; `uninstall.sh
 --purge` removes `/var/lib/northnarrow-upgrade`.
 
+**A rollback interrupted at its worst moment (lot 2.8i).** A failed
+upgrade's rollback writes `rollback.sh` before it takes the new version
+down, then moves the new role binaries aside (`<binary>.nn-down`) so that
+nothing restarts them, then restores the previous files. Killed between
+those two steps (a `SIGKILL`, a power loss), the host used to boot with
+no agent binary and no way back but the copies. Now `rollback.sh` carries
+everything it needs (its variables and every function it calls, the
+package flow's kept files included: run as `sudo bash …/rollback.sh` on
+its own, it restores those by their own inodes too), and the watchdog
+unit's boot-time step (`ExecStartPre=`, as root, before the watchdog)
+finishes it at the next boot: only when a role binary is missing, and
+only with a `rollback.sh` written in an earlier boot (the newest one).
+It restores the previous files, writes the rollback marker, reloads
+systemd and starts the previous agent, which signs `upgrade_rolled_back`;
+the system log names it (`rollback.sh: rolled back to <version> at boot`).
+The rollback runs in a transient scope of its own
+(`northnarrow-boot-rollback.scope`; one at a time), never under the
+watchdog unit's task, CPU and memory limits, and waits up to 30 s for the
+restored agent's start, so that the watchdog starts after it.
+On every ordinary start (both role binaries there) the step does nothing.
+The transaction directory stays (`rollback.sh.done` beside the copies):
+remove it once you have read the record.
+
 Preserved across the upgrade: `admin.pub`, `agent.sig.key`, `agent_id`,
 `audit.log` (the new agent appends a signed `agent_boot` entry — review
 it with `nn-admin audit verify`), every chain log under
@@ -701,7 +724,15 @@ neither.
    one trivial refusal, or of one ring's records, cannot hide another —
    and signs one `upgrade_handover` record: the span (old stop → new
    attach → release), the time both sets were attached, what was
-   released, how many of the old set's records were drained. Its word
+   released, how many of the old set's records were drained. Two of
+   the old set's refusals meet every handover and are harmless; their
+   signed record carries a `note` that says so (lot 2.8i): journald's read
+   of the state of the agent's processes (`ptrace_read`, the metadata of
+   their log lines), and a directory's removal (`rmdir`) by systemd or a
+   timer's cleanup on an inode number that one of the files the installer
+   has just replaced held (the old set still holds those numbers until
+   its release; the directory is left in place). Any other reader, or a
+   directory of the agent's, is not that. Its word
    `released <window>` goes into `/run/northnarrow/handover.state`, and
    the script goes on (the watchdog, the health check).
 

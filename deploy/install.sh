@@ -1528,6 +1528,12 @@ txn_lost_count_refusal() {   # <exit status> <the refusal's text> <try>
 # own check still finds a unit started again.
 txn_new_roles_aside() {
     local r
+    # lot 2.8i: only with the transaction's rollback.sh written — the next
+    # boot's recovery of a rollback killed past this point
+    if [[ -n ${TXN_DIR:-} && ! -f $TXN_DIR/rollback.sh ]]; then
+        echo "install.sh: the new role binaries are not set aside: no rollback.sh in $TXN_DIR to finish this rollback at the next boot were it killed" >&2
+        return 0
+    fi
     for r in northnarrow-agent northnarrow-watchdog; do
         [[ -e "$BIN_DIR/$r" ]] || continue
         mv -fT -- "$BIN_DIR/$r" "$BIN_DIR/$r.nn-down" \
@@ -1557,7 +1563,7 @@ txn_new_window() {
         return 1
     fi
     if nn_admin_knows window-run && ! under_our_scriptlet && ! script_is_packaged; then
-        code="$(declare -p BIN_DIR BPFFS_ROOT; declare -f nn_unit_has_procs rm_pin_root txn_new_roles_aside)
+        code="$(declare -p BIN_DIR BPFFS_ROOT TXN_DIR; declare -f nn_unit_has_procs rm_pin_root txn_new_roles_aside)
 set -u
 \"\$BIN_DIR/nn-admin\" window-stop || exit 1
 for ((i = 0; i < 20; i++)); do
@@ -1628,8 +1634,23 @@ txn_take_down_new() {
 # $TXN_DIR/rollback.sh, to run once nothing protects the files any more: in
 # a boot with both units masked on the kernel command line (lot 2.4c:
 # `systemctl disable` is refused while the hooks are pinned, lot 2.3a).
+# Lot 2.8i (the fifth re-check of #685, a): EVERY function of this file
+# (`declare -f`: a helper the restore path reaches — the package's kept
+# files, a role binary back by its own inode — is never missing from it)
+# and the handover's values (HANDOVER, PKG_HANDOVER: without them a written
+# rollback.sh put the role binaries back as new inodes and left the
+# package's kept files the new ones). Written in the boot it names
+# (NN_RESUME_BOOT): its boot-time run (`--at-boot`, the watchdog unit's
+# ExecStartPre) acts only in another boot — never beside the rollback that
+# wrote it (lot 2.8i, the `.nn-down` recovery).
 txn_write_resume() {   # <stage> <reason>
-    local f="$TXN_DIR/rollback.sh"
+    local f="$TXN_DIR/rollback.sh" NN_RESUME_BOOT
+    # what its run reaches first, there before anything is written: the
+    # resume, the restore (the role binaries and the package's kept files
+    # by their own inodes) and the masked boot it names
+    declare -F nn_rollback_resume txn_restore handover_restore_role pkg_keep_restore_all \
+        masked_boot_help nn_units_masked_at_boot >/dev/null || return 1
+    NN_RESUME_BOOT=$(pkg_boot_id)
     printf '%s\n' ${UNITS_TO_RESTART[@]+"${UNITS_TO_RESTART[@]}"} > "$TXN_DIR/units"
     {
         echo '#!/usr/bin/env bash'
@@ -1638,23 +1659,35 @@ txn_write_resume() {   # <stage> <reason>
         echo "#   systemd.mask=northnarrow-agent.service systemd.mask=northnarrow-watchdog.service), then"
         echo "#   sudo bash $f; then reboot normally."
         echo "# It restores the previous files and enables the previous units; in a boot where they are not"
-        echo "# masked it also starts them and checks them."
+        echo "# masked it also starts them and checks them. Run with --at-boot (the watchdog unit's boot-time"
+        echo "# step, in another boot than this one) it restores and leaves the start to the boot."
         echo 'set -uo pipefail'
-        declare -p TXN_DIR BIN_DIR UNIT_DIR ETC_DIR RUN_DIR STATE_DIR BPFFS_ROOT ADMIN_SOCKET ROLLBACK_MARKER HEALTH_TIMEOUT NN_TS_RE NN_SELF
-        declare -f txn_restore json_str write_rollback_marker unit_main_pid own_events agent_deny_hooks \
-            watchdog_registered health_once upgrade_health_check nn_rollback_resume nn_units_masked_at_boot \
-            masked_boot_help
-        printf 'nn_rollback_resume %q %q %q %q\n' "$1" "$2" "$new_ver" "$old_ver"
-    } > "$f" && chmod 0700 "$f"
+        declare -p TXN_DIR BIN_DIR UNIT_DIR ETC_DIR RUN_DIR STATE_DIR BPFFS_ROOT ADMIN_SOCKET ROLLBACK_MARKER HEALTH_TIMEOUT NN_TS_RE NN_SELF \
+            UPGRADE_TXN_ROOT PKG_HANDOVER_FILE PKG_ROLLED_BACK_FILE HANDOVER_ROLES NN_RESUME_BOOT
+        printf 'HANDOVER=%q\nPKG_HANDOVER=%q\nHEALTH_FAILURE=\nHEALTH_NOTE=\n' "${HANDOVER:-0}" "${PKG_HANDOVER:-0}"
+        declare -f
+        printf 'nn_rollback_resume %q %q %q %q "$@"\n' "$1" "$2" "$new_ver" "$old_ver"
+    } > "$f.tmp" && chmod 0700 "$f.tmp" && mv -fT "$f.tmp" "$f"
 }
-nn_rollback_resume() {   # (rollback.sh) <stage> <reason> <failed version> <restored version>
-    local u
+nn_rollback_resume() {   # (rollback.sh) <stage> <reason> <failed version> <restored version> [--at-boot]
+    local u at_boot=0 now
     local -a units=()
     if [[ $EUID != 0 ]]; then
         echo "rollback.sh: must run as root" >&2
         return 1
     fi
     local NN_SELF=rollback.sh
+    # lot 2.8i: what pkg_handover_rolled_back names
+    local new_ver=$3 old_ver=$4
+    if [[ ${5:-} == --at-boot ]]; then
+        at_boot=1
+        # never beside the rollback that wrote it: only in another boot
+        now=$(pkg_boot_id)
+        if [[ -z $now || $now == "${NN_RESUME_BOOT:-}" ]]; then
+            echo "rollback.sh: written in this boot (${now:-boot unread}): the rollback that wrote it may still run — not run at boot" >&2
+            return 1
+        fi
+    fi
     for u in northnarrow-agent northnarrow-watchdog; do
         if systemctl is-active --quiet "$u.service"; then
             echo "rollback.sh: $u is running and its hooks protect the files:" >&2
@@ -1669,15 +1702,48 @@ nn_rollback_resume() {   # (rollback.sh) <stage> <reason> <failed version> <rest
     fi
     if ! txn_restore; then
         echo "rollback.sh: some files could not be restored (above); $TXN_DIR keeps the copies" >&2
+        logger -p auth.crit -t northnarrow-install -- "rollback.sh: $3 -> $4: some files could not be restored; $TXN_DIR keeps the copies" 2>/dev/null || true
         return 1
     fi
+    # lot 2.8i (the fifth re-check of #685, a): a package's transaction
+    # rolled back here too is said where its package manager's next run
+    # reads it
+    if (( ${PKG_HANDOVER:-0} )); then pkg_handover_rolled_back "$1" "$2"; fi
     systemctl daemon-reload
     while IFS= read -r u; do
         if [[ -n "$u" ]]; then
             systemctl enable "$u" || echo "rollback.sh: WARNING: systemctl enable $u failed (masked in this boot: its enablement links were never removed)" >&2
         fi
     done < "$TXN_DIR/enabled"
-    mapfile -t units < "$TXN_DIR/units"
+    # lot 2.8i: none running before the upgrade is an empty list (its file
+    # holds one empty line), never one unit named ""
+    mapfile -t units < <(grep . "$TXN_DIR/units")
+    if (( at_boot )); then
+        # Lot 2.8i (the `.nn-down` recovery): run by the watchdog unit's
+        # start in the boot after a rollback that was killed (SIGKILL, a
+        # power loss) once the new role binaries were set aside — the boot
+        # then had no agent. The files are the previous version's again;
+        # this boot's start of the units (the watchdog's, going on from its
+        # step, and the agent's) is the restored version's, whose agent
+        # signs the marker (upgrade_rolled_back). The agent's own start of
+        # this boot already failed (its binary was set aside): asked again,
+        # and waited for a bounded time — the watchdog's start goes on from
+        # here, and a watchdog started before the agent is up cannot
+        # register (the lab's recovery boots: it failed once, 30 s later,
+        # then started). Never the watchdog's (this runs inside its start).
+        write_rollback_marker "$1" "$2" "$3" "$4" "$(basename "$TXN_DIR")" || echo "rollback.sh: WARNING: $ROLLBACK_MARKER not written" >&2
+        mv -fT -- "$TXN_DIR/rollback.sh" "$TXN_DIR/rollback.sh.done" 2>/dev/null || rm -f -- "$TXN_DIR/rollback.sh"
+        if systemctl is-enabled --quiet northnarrow-agent.service 2>/dev/null; then
+            local wait=30
+            # test knob: honoured only off root, never on a real host
+            [[ $EUID == 0 ]] || wait=${NN_TEST_BOOT_AGENT_WAIT:-$wait}
+            systemctl reset-failed northnarrow-agent.service 2>/dev/null || true
+            timeout "$wait" systemctl start northnarrow-agent.service || echo "rollback.sh: WARNING: northnarrow-agent.service not started within ${wait}s (its start goes on; the watchdog starts beside it)" >&2
+        fi
+        logger -p auth.warning -t northnarrow-install -- "rollback.sh: $3 rolled back to $4 ($1: $2) at boot, after a rollback that was interrupted; the restored units start now (their copies stay in $TXN_DIR)" 2>/dev/null || true
+        echo "rollback.sh: rolled back to $4 at boot (an interrupted rollback of $3); the restored units start now; then remove $TXN_DIR"
+        return 0
+    fi
     if (( ${#units[@]} )) && nn_units_masked_at_boot; then
         # the marker lives in the run directory, which the reboot empties:
         # the system log keeps this rollback instead (not signed)
@@ -1738,6 +1804,14 @@ txn_rollback() {   # <exit status of the failure>
             if (( ${HANDOVER:-0} )); then handover_root_back || true; fi
             ;;
         start|health_check)
+            # Lot 2.8i (the fifth re-check of #685, P3-c): rollback.sh is
+            # written before anything is taken down — killed (SIGKILL, a
+            # power loss) once the new role binaries were set aside, the
+            # next boot finishes this rollback with it (the watchdog unit's
+            # boot-time step); unwritten, nothing is set aside
+            # (txn_new_roles_aside)
+            txn_write_resume "$stage" "$reason" ||
+                echo "install.sh: WARNING: $TXN_DIR/rollback.sh could not be written (disk space?): the new role binaries are not set aside during the take-down" >&2
             # lot 2.4b: a handover the new agent did not complete leaves it
             # stopped and the old set enforcing (handover_take_down)
             if (( ${HANDOVER:-0} )) && handover_take_down; then
@@ -3498,6 +3572,12 @@ handover_take_down() {
     fi
     # its exit 78 leaves the unit failed: `systemctl --failed` stays empty
     systemctl reset-failed northnarrow-agent.service 2>/dev/null || true
+    # Lot 2.8i (the fifth re-check of #685, b): the new role binaries set
+    # aside before the new set's root is emptied, as on the take-down's
+    # other paths — a watchdog restarting forever (systemd older than 254)
+    # pulls the agent's start before the files are back: it finds no binary
+    # and attaches nothing (txn_restore puts the previous ones back)
+    txn_new_roles_aside
     handover_empty_root
     echo "$NN_SELF: the new agent kept the old set in $(handover_dir): the restored agent adopts it again"
     return 0

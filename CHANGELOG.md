@@ -433,6 +433,38 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     other services no longer takes the units' share (one half at most
     against both default slices, two thirds against one).
 #### Fixed
+- Lot 2.8i: **a failed upgrade's rollback no longer fails for what users
+  hold, and finishes after a kill or a power loss.**
+  - The mapping calls of callers whose uid is not 0 share at most 28,672
+    of the 32,768 records the window's freeze keeps between a mapping
+    call's two checks (`TREE_MMAP_LIVE_USER`, pinned beside
+    `TREE_MMAP_LIVE`); past that share such a call fails on its own
+    (`EAGAIN`), signed as an impairment, never counted against a grant.
+    A local user holding many mapping calls in flight on `/var/tmp` no
+    longer gets every grant refused, a rollback's included (exit 4).
+  - The agent's start and an upgrade's handover no longer wait on a
+    process whose memory map is held: its command line (the start's scan
+    of the running processes) and its mappings (the check of the new
+    binaries) are read within half a second, else known unread — the
+    process known by its image, the handover refused, signed.
+  - `rollback.sh` is self-contained (its variables and every function of
+    `install.sh`, the package flow's kept files included) and is written
+    before the take-down; a handover's take-down now moves the new role
+    binaries aside too; the watchdog unit's boot-time step
+    (`ExecStartPre=-+`) finishes, at the next boot, a rollback killed
+    once the binaries were aside (only when a role binary is missing,
+    with a `rollback.sh` of an earlier boot; in a scope of its own, not
+    under the watchdog unit's limits, waiting up to 30 s for the restored
+    agent before the watchdog starts), and the restored agent signs
+    `upgrade_rolled_back`.
+  - A frozen name's new temporary (made, linked or renamed to while a
+    window is open) is signed with its directory's key and named by its
+    directory's frozen names, never `0:0`; a predecessor's journald read
+    and its `rmdir` on a reused inode number at a handover carry a `note`
+    in their signed record.
+  - ldconfig's auxiliary cache (`/var/cache/ldconfig/aux-cache` and its
+    temporary) is frozen in a window: ldconfig takes each unchanged
+    library's name from it.
 - Lot 2.8h: **systemd's default I/O weight is no longer refused in the
   agent's slice.** On AlmaLinux 9 (systemd 252, BFQ registered) a package
   transaction made systemd enable the `io` controller at the root for a
