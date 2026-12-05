@@ -219,7 +219,8 @@ impl ExpectedDenial {
     /// at its end, which the kernel lets through as the agent's family's and
     /// records — the agent (its tgid) the sender, that pid the target, from
     /// just before the kill, for at most [`END_RECORD_SECS`]. Armed before
-    /// the kill, so the event loop cannot judge the record first.
+    /// the kill, with the self-test's other expectations (which reach the
+    /// event loop as theirs do).
     fn arm_end(&self, target: u32) {
         let from_ns = monotonic_ns();
         self.0.lock().push(Expected {
@@ -329,11 +330,20 @@ fn take_expected_denial(expected: &Mutex<Vec<Expected>>, event: &Event) -> Optio
             && (e.from_ns..=e.until_ns).contains(timestamp_ns)
     })?;
     let e = slot.remove(i);
-    info!(
-        child = pid,
-        operation = %operation,
-        "deny self-test: its refused attempt reached the evidence ring (expected, not an attempt)"
-    );
+    if e.operation == FsProtectOperation::FatalSignal {
+        // lot 2.8j: the agent's own end of its target
+        info!(
+            target = e.target,
+            "deny self-test: the agent's own end of its target let through (expected, not an \
+             attempt)"
+        );
+    } else {
+        info!(
+            child = pid,
+            operation = %operation,
+            "deny self-test: its refused attempt reached the evidence ring (expected, not an attempt)"
+        );
+    }
     Some(e.proof)
 }
 
