@@ -417,8 +417,8 @@ const KNOWN: &[(&str, usize, &str)] = &[
     ),
     (
         "crates/nn-linux/src/response/block_outbound.rs",
-        1,
-        "nft's `-f`: a command built",
+        2,
+        "nft's `-f` and (lot 2.8j, the start's check) `--check`: a command built",
     ),
     (
         "agent/src/removed_settings.rs",

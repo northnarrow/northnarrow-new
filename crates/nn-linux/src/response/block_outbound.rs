@@ -376,12 +376,13 @@ pub fn start_check_ruleset(cfg: &ExecutorConfig) -> String {
 /// signed degradation). `Ok` with nothing checked when there is no trusted
 /// `nft` ([`nft_gap`] says so) or no agent slice (not run by its unit).
 pub fn check_at_start(cfg: &ExecutorConfig) -> Result<(), String> {
+    let slice = cfg.cgroup_root.join(&cfg.cgroup_slice);
     if crate::trusted_bin::resolve("nft").is_err()
-        || !cfg.cgroup_root.join(&cfg.cgroup_slice).is_dir()
+        || !antitamper_bpf::kernel_roots::metadata(&slice).is_ok_and(|m| m.is_dir())
     {
         return Ok(());
     }
-    nft_run(&["--check", "-f", "-"], &start_check_ruleset(cfg)).map_err(|e| {
+    nft_run(true, &start_check_ruleset(cfg)).map_err(|e| {
         format!(
             "soft egress unavailable: nft rejected the drop ruleset at the agent's start ({e}) — \
              the COMBAT soft egress block and a BlockOutbound verdict cannot drop a process's \
@@ -476,12 +477,14 @@ pub(crate) fn trusted_nft() -> std::io::Result<crate::trusted_bin::SystemBin> {
 /// [`crate::bounded_cmd::EXTERNAL_CMD_TIMEOUT`] — a hung `nft` fails the
 /// block (`ETIMEDOUT`) instead of holding the ladder's worker.
 pub(crate) fn nft_apply(ruleset: &str) -> std::io::Result<()> {
-    nft_run(&["-f", "-"], ruleset)
+    nft_run(false, ruleset)
 }
 
-/// `nft <args>` with `ruleset` on its stdin ([`nft_apply`]'s; lot 2.8j: the
-/// start's `--check` too).
-fn nft_run(args: &[&str], ruleset: &str) -> std::io::Result<()> {
+/// `nft -f -` with `ruleset` on its stdin ([`nft_apply`]'s); lot 2.8j: with
+/// `--check` first when `check` (the start's: nothing applied).
+fn nft_run(check: bool, ruleset: &str) -> std::io::Result<()> {
+    const ARGS: [&str; 3] = ["--check", "-f", "-"];
+    let args = &ARGS[usize::from(!check)..];
     let mut cmd = trusted_nft()?.command();
     cmd.args(args);
     let what = format!("nft {}", args.join(" "));
