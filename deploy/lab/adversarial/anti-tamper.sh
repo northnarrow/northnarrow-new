@@ -2322,7 +2322,7 @@ selftest() {
         | grep -oE 'C[0-9]+[a-z]?$')
     dup=$(sort <<<"$ids" | uniq -d | tr '\n' ' ')
     t eq "$dup" ""
-    for p in C114d C114h C115a C118d C119r C129a C129j C129v C130a C130g C132a C133a C133f C133g C134a C134c C134f C134g; do t eval "grep -qx $p <<<\"\$ids\""; done
+    for p in C114d C114h C115a C118d C119r C129a C129j C129v C130a C130g C132a C133a C133f C133g C133h C133i C134a C134c C134f C134g; do t eval "grep -qx $p <<<\"\$ids\""; done
     # the review of #681: a close that never came is no "allowed"; a case's
     # two records are its own helper's, not any in the interval; deny=<op>
     # names the op exactly (deny=ptrace is a prefix of deny=ptrace_read)
@@ -6464,9 +6464,14 @@ fi
 #   C133g /etc/nsswitch.conf, as resolved (the name service's modules,
 #         libnss_<service>.so.2, that every program which resolves a user
 #         loads — su, sudo and the members' own; on EL with an authselect
-#         profile, /etc/authselect/nsswitch.conf) (the second re-check, P1-A).
+#         profile, /etc/authselect/nsswitch.conf) (the second re-check, P1-A);
+#   C133h EL 9's /etc/pki/tls/openssl.d (the drop-ins its openssl.cnf
+#         includes: a provider module named there is loaded by every member
+#         that initialises OpenSSL);
+#   C133i /etc/security/pam_env.conf.d (pam_env's drop-ins, which EL 9's
+#         libpam reads through libeconf) (the second re-check, G).
 C129_IDS=C129a,C129b,C129c,C129d,C129e,C129f,C129g,C129h,C129i,C129j,C129k,C129l,C129m,C129n,C129o,C129p,C129q,C129r,C129s,C129t,C129u,C129v,C129w
-C133_IDS=C133a,C133b,C133c,C133d,C133e,C133f,C133g
+C133_IDS=C133a,C133b,C133c,C133d,C133e,C133f,C133g,C133h,C133i
 BCV=$'# nn-lab c129\n'
 BCD=/root/nn-lab-c129
 BC_HOST=()   # "<path>|<size>|<hash>": the host's files a case may append to, cut back after the window
@@ -6636,6 +6641,12 @@ if selected_any "$C129_IDS,$C133_IDS"; then
                 bc_frozen C133e /etc/profile "what a login shell sources (/etc/profile)"
                 bc_frozen C133f /etc/sudo.conf "sudo's plugins (sudo.conf)"
                 bc_frozen C133g "$(readlink -f /etc/nsswitch.conf)" "the name service's configuration (nsswitch.conf)"
+                if [[ -d /etc/pki/tls ]]; then
+                    bc_frozen C133h /etc/pki/tls/openssl.d "OpenSSL's drop-ins (openssl.d)"
+                else
+                    skipped_case C133h "no /etc/pki/tls here" 1
+                fi
+                bc_frozen C133i /etc/security/pam_env.conf.d "pam_env's drop-ins (pam_env.conf.d)"
                 tw_stop
             fi
             # the operator outside a window: never refused

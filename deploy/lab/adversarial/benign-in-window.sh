@@ -300,8 +300,7 @@ fi
 # takes it away (the file as it was, its links followed); NSS_AUTH, where
 # authselect exists: where it manages a profile, its apply-changes; where it
 # manages none (the lab's EL guest), a profile selected (local, or minimal on
-# older EL, the files backed up), the backup restored and authselect's own state dropped
-# (opt-out): the host's files as they were, as authselect leaves them.
+# older EL), then the host's files put back as they were (NSS_RESTORE).
 # A package with a conffile in a frozen directory (/etc/profile.d),
 # upgraded in a window to a version that changes it (dpkg's .dpkg-new
 # renamed into place) (B30)
@@ -317,27 +316,45 @@ if authselect current >/dev/null 2>&1; then
 else
     prof=$(authselect list 2>/dev/null | sed -nE "s/^- (local|minimal)[[:space:]].*/\1/p" | head -1)
     [ -n "$prof" ] || { echo "authselect: no local or minimal profile"; exit 1; }
-    authselect select "$prof" --force --backup=nn-lab-$1 \
-        && authselect backup-restore nn-lab-$1 && authselect opt-out
-    rc=$?; authselect backup-remove nn-lab-$1 >/dev/null 2>&1; exit $rc
+    authselect select "$prof" --force --backup=nn-lab-$1
+    rc=$?
+    [ $rc -ne 0 ] || { [ -L /etc/nsswitch.conf ] && authselect current >/dev/null 2>&1; } \
+        || { echo "authselect: the profile not selected (rc $rc)"; rc=1; }
+    /bin/sh /var/tmp/nn-lab-benign/nss-restore.sh || rc=1
+    exit $rc
 fi'
-nss_sums() { sha256sum /etc/nsswitch.conf /etc/pam.d/system-auth /etc/pam.d/password-auth 2>/dev/null; stat -c '%F %n' /etc/nsswitch.conf; ls /etc/authselect 2>/dev/null; }
+# The host's name service and PAM files put back as they were, by the
+# tree's own process (in B29, a member): what authselect added to its
+# directories (its profile's files, its backup, dconf's) removed by the
+# listing taken before, the files themselves from the archive. authselect
+# before 1.3 (EL 9's 1.2) has no opt-out (r11 on alma9: B29's opt-out
+# failed and its select stayed on the host); this needs none.
+NSS_DIRS="etc/authselect var/lib/authselect etc/dconf"   # the restore below lists the same
+NSS_RESTORE='cd / || exit 1
+W=/var/tmp/nn-lab-benign
+find etc/authselect var/lib/authselect etc/dconf 2>/dev/null | LC_ALL=C sort > "$W/nss-after.list"
+LC_ALL=C comm -13 "$W/nss-before.list" "$W/nss-after.list" | LC_ALL=C sort -r | while read -r p; do
+    if [ -d "$p" ] && [ ! -L "$p" ]; then rmdir "$p"; else rm -f "$p"; fi
+done
+tar -C / -xpf "$W/nss-etc.tar"'
+nss_sums() { sha256sum /etc/nsswitch.conf /etc/pam.d/system-auth /etc/pam.d/password-auth 2>/dev/null; stat -c '%F %n' /etc/nsswitch.conf; (cd / && find $NSS_DIRS 2>/dev/null | LC_ALL=C sort); }
 nss_back() {   # <log>: the host's name service and PAM files as they were (B28/B29 failed to leave them so)
-    echo "the name service's files differ after the run: put back from $W/nss-etc.tar" >> "$1"
-    if command -v authselect >/dev/null && [[ ! -e $W/nss-had-profile ]]; then authselect opt-out </dev/null >> "$1" 2>&1; fi
-    tar -C / -xpf "$W/nss-etc.tar" >> "$1" 2>&1
+    echo "the name service's files differ after the run: put back by $W/nss-restore.sh" >> "$1"
+    /bin/sh "$W/nss-restore.sh" >> "$1" 2>&1
+    [[ $(nss_sums) == "$NSS0" ]] || echo "the name service's files STILL differ: the host's state changed" >> "$1"
 }
 if [[ -f /etc/nsswitch.conf ]]; then
     NSS0=$(nss_sums)
-    tar -C / -cpf "$W/nss-etc.tar" etc/nsswitch.conf $(cd / && ls -d etc/pam.d etc/authselect 2>/dev/null) 2>/dev/null
-    command -v authselect >/dev/null && authselect current >/dev/null 2>&1 && : > "$W/nss-had-profile"
+    tar -C / -cpf "$W/nss-etc.tar" etc/nsswitch.conf $(cd / && ls -d etc/pam.d $NSS_DIRS 2>/dev/null) 2>/dev/null
+    (cd / && find $NSS_DIRS 2>/dev/null | LC_ALL=C sort) > "$W/nss-before.list"
     printf '%s\n' "$NSS_EDIT" > "$W/b29-edit.sh"; printf '%s\n' "$NSS_AUTH" > "$W/b29-auth.sh"
+    printf '%s\n' "$NSS_RESTORE" > "$W/nss-restore.sh"
     window 300 /bin/sh "$W/b29-edit.sh" > "$W/b29.log" 2>&1
     rc=$?
     window 300 /bin/sh "$W/b29-auth.sh" b29 >> "$W/b29.log" 2>&1 || rc=${rc/#0/7}
     [[ $(nss_sums) == "$NSS0" ]] || { rc=${rc/#0/6}; nss_back "$W/b29.log"; }
     did="an in-place edit of /etc/nsswitch.conf (sed -i: a temporary renamed over it)"
-    command -v authselect >/dev/null && did+=", authselect ($(authselect current >/dev/null 2>&1 && echo apply-changes || echo 'a profile selected, the backup restored, opt-out'))"
+    command -v authselect >/dev/null && did+=", authselect ($(authselect current >/dev/null 2>&1 && echo apply-changes || echo 'a profile selected, the host'\''s files put back'))"
     say B29 "$rc" "the name service's configuration changed by the window's tree: $did, each in a window $(grep -m1 -iE 'error|fail|denied|not permitted|differ' "$W/b29.log" | head -c 120)"
 else
     say B29 N/A "no /etc/nsswitch.conf here"
