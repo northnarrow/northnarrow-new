@@ -694,6 +694,10 @@ mod tests {
             "alias nfnetlink-subsys-10 evil",
             "alias * evil",
             "alias nf_tables evil",
+            // a module of the check named by no nf prefix (mutation round 5, N2)
+            "alias libcrc32c evil",
+            "alias crc32c-intel evil",
+            "softdep crc32c_generic pre: evil",
         ] {
             assert!(modprobe_hook(conf).is_some(), "{conf}");
         }
