@@ -3846,9 +3846,7 @@ impl<H: PostureHost> InitramfsStagingCopy<H> {
     /// `fe` is dracut's own copy of a capability into its image.
     fn dracut_copy(&self, fe: &FimEvent) -> bool {
         use crate::posture::lineage::AsOf;
-        if fe.op != FimOp::CapabilitySet {
-            return false;
-        }
+        // a grant's capability (the rule judges no other operation)
         let Some(cap) = fe.capability else {
             return false;
         };
