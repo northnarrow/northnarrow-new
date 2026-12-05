@@ -443,6 +443,10 @@ only with a `rollback.sh` written in an earlier boot (the newest one).
 It restores the previous files, writes the rollback marker, reloads
 systemd and starts the previous agent, which signs `upgrade_rolled_back`;
 the system log names it (`rollback.sh: rolled back to <version> at boot`).
+The rollback runs in a transient scope of its own
+(`northnarrow-boot-rollback.scope`; one at a time), never under the
+watchdog unit's task, CPU and memory limits, and waits up to 30 s for the
+restored agent's start, so that the watchdog starts after it.
 On every ordinary start (both role binaries there) the step does nothing.
 The transaction directory stays (`rollback.sh.done` beside the copies):
 remove it once you have read the record.

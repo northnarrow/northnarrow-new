@@ -1228,12 +1228,14 @@ Since its third re-check:
   user holding many calls in flight no longer gets your package
   operations' windows, or a failed upgrade's rollback, refused. Ordinary
   work never comes near the share (each record lives for one mapping
-  call). A process whose memory map such a call holds no longer stalls
-  the agent either: the start reads each running process's command line
-  within half a second (one not read: the process is known by its
-  image), and the upgrade's check of the new binaries names such a
-  process unread — the handover is refused, signed, and the upgrade goes
-  on without it. The pinned map `TREE_MMAP_LIVE_USER` is new: set up fresh by the
+  call); calls still held at an upgrade's handover are counted there
+  once, as before (the rollback asks once more and its window opens). A
+  process whose memory map such a call holds no longer stalls the agent
+  either: the start reads each running process's command line within
+  half a second (one not read: the process is known by its image), and
+  where reading a process's mappings waits on that lock, the upgrade's
+  check of the new binaries names such a process unread — the handover
+  is refused, signed, and the upgrade goes on without it. The pinned map `TREE_MMAP_LIVE_USER` is new: set up fresh by the
   upgrade, as every pinned map of the freeze.
 - **The rollback.** A failed upgrade's rollback writes
   `/var/lib/northnarrow-upgrade/<time>-<pid>/rollback.sh` before it takes
@@ -1244,7 +1246,10 @@ Since its third re-check:
   rollback killed once the binaries are aside, or cut by a power loss, is
   finished at the next boot: the watchdog unit's new boot-time step
   (`ExecStartPre=-+…`) runs the newest `rollback.sh` of an earlier boot
-  when a role binary is missing, and does nothing otherwise. The restored
+  when a role binary is missing, and does nothing otherwise — in a scope
+  of its own (`northnarrow-boot-rollback.scope`), not under the watchdog
+  unit's limits, waiting up to 30 s for the restored agent so that the
+  watchdog starts after it. The restored
   agent signs `upgrade_rolled_back`; the transaction directory stays
   (`rollback.sh.done`): remove it once read. A unit drop-in that replaces
   the watchdog's `ExecStartPre=` list removes that step.

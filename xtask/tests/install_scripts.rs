@@ -2336,8 +2336,6 @@ case "$cmd" in
         fi ;;
     disable) for a; do /bin/rm -f "$T/enabled.${{a%.service}}" "$T/links/multi-user.target.wants/${{a%.service}}.service"; done ;;
     start)
-        # lot 2.8i: the boot-time recovery's `start --no-block`
-        [ "${{1:-}}" = --no-block ] && shift
         u=${{1%.service}}
         [ "$(cat "$T/state.$u" 2>/dev/null)" = active ] && exit 0
         exe=$(sed -n 's/^ExecStart=\([^ ]*\).*/\1/p' "$T/units/$u.service" 2>/dev/null)
@@ -12089,7 +12087,9 @@ fn resume_case(name: &str, aside: bool) -> (PathBuf, PathBuf, [u64; 3]) {
     .unwrap();
     write_exec(
         &dir.join("stub/systemctl"),
-        "echo \"systemctl $*\" >> \"$T/calls\"; [ \"$1\" = is-active ] && exit 3; [ \"$1\" = is-enabled ] && exit 0; exit 0",
+        // lot 2.8i: a start that takes time (`slow-start`: the boot-time
+        // recovery's bounded wait)
+        "echo \"systemctl $*\" >> \"$T/calls\"; [ \"$1\" = is-active ] && exit 3; [ \"$1\" = is-enabled ] && exit 0; [ \"$1\" = start ] && [ -e \"$T/slow-start\" ] && sleep \"$(cat \"$T/slow-start\")\"; exit 0",
     );
     write_exec(
         &dir.join("stub/logger"),
@@ -12132,6 +12132,15 @@ fn run_resume(
     args: &[&str],
     boot: Option<&str>,
 ) -> (i32, String, String) {
+    run_resume_env(dir, script, args, boot, &[])
+}
+fn run_resume_env(
+    dir: &Path,
+    script: &Path,
+    args: &[&str],
+    boot: Option<&str>,
+    env: &[(&str, &str)],
+) -> (i32, String, String) {
     let text = fs::read_to_string(script).unwrap();
     let n = text.matches("[[ $EUID != 0 ]]").count();
     assert!(n <= 1, "{text}");
@@ -12147,6 +12156,7 @@ fn run_resume(
         fs::write(dir.join("boot_id"), format!("{b}\n")).unwrap();
         cmd.env("NN_TEST_BOOT_ID_FILE", dir.join("boot_id"));
     }
+    cmd.envs(env.iter().copied());
     let out = cmd.output().unwrap();
     (
         out.status.code().unwrap_or(-1),
@@ -12265,8 +12275,8 @@ fn an_interrupted_rollback_is_finished_at_the_next_boot_only() {
     let calls = fs::read_to_string(dir.join("calls")).unwrap();
     let reload = calls.find("systemctl daemon-reload").expect("reloaded");
     let start = calls
-        .find("systemctl start --no-block northnarrow-agent.service")
-        .expect("the agent started, not waited for");
+        .find("systemctl start northnarrow-agent.service")
+        .expect("the agent started (and waited for, boundedly)");
     assert!(reload < start, "{calls}");
     assert!(!calls.contains("start northnarrow-watchdog"), "{calls}");
     assert!(calls.contains("-p auth.warning"), "{calls}");
@@ -12274,11 +12284,69 @@ fn an_interrupted_rollback_is_finished_at_the_next_boot_only() {
     assert!(!script.exists() && txn.join("rollback.sh.done").exists());
 }
 
+/// Named test (lot 2.8i; the lab's recovery boots): the boot-time
+/// rollback waits for the restored agent's start — the watchdog's start
+/// goes on from it, and a watchdog started before the agent is up cannot
+/// register (it failed once, 30 s later) — but never longer than its
+/// bound: an agent slow to start is left starting, the rollback done.
+#[test]
+fn a_recovery_boot_waits_for_the_restored_agent_boundedly() {
+    let (dir, txn, _) = resume_case("rollback-sh-at-boot-wait", true);
+    fs::write(dir.join("boot_id"), "boot-a\n").unwrap();
+    let (_, out, err) = write_resume(&dir, &txn, "HANDOVER=1\nPKG_HANDOVER=1");
+    assert!(out.contains("rc=0"), "{out}{err}");
+    assert!(dir.join("bin/northnarrow-agent.nn-down").exists());
+    fs::write(dir.join("slow-start"), "20\n").unwrap();
+    let script = txn.join("rollback.sh");
+    let t0 = std::time::Instant::now();
+    let (st, out, err) = run_resume_env(
+        &dir,
+        &script,
+        &["--at-boot"],
+        Some("boot-b"),
+        &[("NN_TEST_BOOT_AGENT_WAIT", "1")],
+    );
+    let took = t0.elapsed();
+    assert_eq!(st, 0, "{out}{err}");
+    assert!(
+        took < std::time::Duration::from_secs(10),
+        "{took:?}: not bounded"
+    );
+    assert!(
+        err.contains("northnarrow-agent.service not started within 1s"),
+        "{err}"
+    );
+    assert!(
+        out.contains("rolled back to agent 0.1 at boot"),
+        "{out}{err}"
+    );
+    assert!(dir.join("run/upgrade-rolled-back.json").exists());
+    assert!(!script.exists() && txn.join("rollback.sh.done").exists());
+}
+
+/// A stand-in for systemd-run (lot 2.8i): records what it was asked in
+/// `<dir>/ran`, then runs the command after `--`.
+fn fake_systemd_run(dir: &Path) -> PathBuf {
+    let scope = dir.join("systemd-run");
+    fs::write(
+        &scope,
+        format!(
+            "#!/bin/bash\no=()\nwhile [[ $# -gt 0 && $1 != -- ]]; do o+=(\"$1\"); shift; done\nshift\necho \"systemd-run ${{o[*]}}\" >> \"{}/ran\"\nexec \"$@\"\n",
+            dir.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&scope, fs::Permissions::from_mode(0o755)).unwrap();
+    scope
+}
+
 /// Named test (lot 2.8i): the watchdog unit's boot-time step runs the
 /// newest pending rollback.sh `--at-boot` only when a role binary is
 /// missing — every ordinary start finds both and does nothing — and never
 /// fails the start (`-`), outside the unit's sandbox (`+`); a newest
 /// rollback.sh that is not a regular file of its own (a link) is not run.
+/// It runs in a scope of its own, one name (never two at once), never under
+/// the watchdog unit's limits; only without systemd-run in the unit itself.
 #[test]
 fn the_watchdog_unit_finishes_an_interrupted_rollback_only_without_a_role_binary() {
     let body = read("deploy/systemd/northnarrow-watchdog.service");
@@ -12301,6 +12369,10 @@ fn the_watchdog_unit_finishes_an_interrupted_rollback_only_without_a_role_binary
             .replace(
                 "/var/lib/northnarrow-upgrade/",
                 &format!("{}/txn/", dir.display()),
+            )
+            .replace(
+                "/usr/bin/systemd-run",
+                &format!("{}/systemd-run", dir.display()),
             );
         let out = Command::new("/bin/bash")
             .arg("-c")
@@ -12324,13 +12396,27 @@ fn the_watchdog_unit_finishes_an_interrupted_rollback_only_without_a_role_binary
         )
         .unwrap();
     }
+    // systemd-run: what it was asked, then the command after `--`
+    let scope = fake_systemd_run(&dir);
     // both binaries: nothing run
     for r in ["northnarrow-agent", "northnarrow-watchdog"] {
         fs::write(dir.join("bin").join(r), "").unwrap();
     }
     assert_eq!(run(&cmd), (0, String::new()));
-    // one missing: the newest, with --at-boot; its failure fails nothing
+    // one missing: the newest, with --at-boot, in its own scope; its
+    // failure fails nothing
     fs::remove_file(dir.join("bin/northnarrow-watchdog")).unwrap();
+    assert_eq!(
+        run(&cmd),
+        (
+            0,
+            "systemd-run --quiet --scope --collect --unit=northnarrow-boot-rollback\n1 --at-boot\n"
+                .to_string()
+        )
+    );
+    // no systemd-run: run by the step itself, once
+    fs::remove_file(&scope).unwrap();
+    let _ = fs::remove_file(dir.join("ran"));
     assert_eq!(run(&cmd), (0, "1 --at-boot\n".to_string()));
     // the newest a symbolic link (to a script elsewhere), or a directory:
     // never run, nothing else run in its place
@@ -12463,6 +12549,10 @@ fn a_rollback_killed_after_the_move_aside_is_finished_at_the_next_boot() {
         .replace(
             "/var/lib/northnarrow-upgrade/",
             &format!("{}/", lab.root.join("txn").display()),
+        )
+        .replace(
+            "/usr/bin/systemd-run",
+            &fake_systemd_run(&lab.case).display().to_string(),
         );
     let boot = |id: Option<&str>| {
         let mut cmd = Command::new("/bin/bash");
@@ -12500,6 +12590,11 @@ fn a_rollback_killed_after_the_move_aside_is_finished_at_the_next_boot() {
     let rows = lab.audit_rows("upgrade_rolled_back");
     assert_eq!(rows.len(), 1, "signed by the restored agent");
     assert_eq!(rows[0]["extra"]["stage"], "health_check");
+    // each run in its own scope, never under the watchdog unit's limits
+    assert_eq!(
+        fs::read_to_string(lab.case.join("ran")).unwrap(),
+        "systemd-run --quiet --scope --collect --unit=northnarrow-boot-rollback\n".repeat(2)
+    );
     // the previous files, byte for byte
     let diff = snapshot_diff(&before, &lab.snapshot());
     assert!(diff.is_empty(), "{diff:#?}");

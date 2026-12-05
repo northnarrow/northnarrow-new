@@ -88,8 +88,13 @@ UnsetEnvironment=RES_OPTIONS TZDIR
 # agent signs (upgrade_rolled_back), reloads the units and starts the
 # agent; this start then goes on with the restored watchdog. With both
 # binaries in place (every ordinary start) it does nothing. `+`: outside
-# this unit's sandbox; `-`: it never fails the start.
-ExecStartPre=-+/bin/bash -c 'shopt -s nullglob; [[ -e /usr/local/bin/northnarrow-agent && -e /usr/local/bin/northnarrow-watchdog ]] && exit 0; set -- /var/lib/northnarrow-upgrade/*/rollback.sh; (( $$# )) || exit 0; f=$${!#}; [[ -f $$f && ! -L $$f ]] || exit 0; /bin/bash -- "$$f" --at-boot </dev/null; exit 0'
+# this unit's sandbox; `-`: it never fails the start. The rollback runs in
+# a scope of its own (northnarrow-boot-rollback.scope), never under this
+# unit's limits (TasksMax=8, CPUQuota=10%, MemoryMax=32M: the lab's
+# recovery boots had its forks refused and its restore slowed); the fixed
+# name keeps it to one run at a time. Only where systemd-run is absent is
+# it run here.
+ExecStartPre=-+/bin/bash -c 'shopt -s nullglob; [[ -e /usr/local/bin/northnarrow-agent && -e /usr/local/bin/northnarrow-watchdog ]] && exit 0; set -- /var/lib/northnarrow-upgrade/*/rollback.sh; (( $$# )) || exit 0; f=$${!#}; [[ -f $$f && ! -L $$f ]] || exit 0; if [[ -x /usr/bin/systemd-run ]]; then /usr/bin/systemd-run --quiet --scope --collect --unit=northnarrow-boot-rollback -- /bin/bash -- "$$f" --at-boot; else /bin/bash -- "$$f" --at-boot; fi </dev/null; exit 0'
 ExecStart=/usr/local/bin/northnarrow-watchdog \
     --agent-bin /usr/local/bin/northnarrow-agent \
     --agent-pidfile /run/northnarrow/agent.pid \

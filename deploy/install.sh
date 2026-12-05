@@ -1727,12 +1727,18 @@ nn_rollback_resume() {   # (rollback.sh) <stage> <reason> <failed version> <rest
         # step, and the agent's) is the restored version's, whose agent
         # signs the marker (upgrade_rolled_back). The agent's own start of
         # this boot already failed (its binary was set aside): asked again,
-        # without waiting — never the watchdog's (this runs inside its start).
+        # and waited for a bounded time — the watchdog's start goes on from
+        # here, and a watchdog started before the agent is up cannot
+        # register (the lab's recovery boots: it failed once, 30 s later,
+        # then started). Never the watchdog's (this runs inside its start).
         write_rollback_marker "$1" "$2" "$3" "$4" "$(basename "$TXN_DIR")" || echo "rollback.sh: WARNING: $ROLLBACK_MARKER not written" >&2
         mv -fT -- "$TXN_DIR/rollback.sh" "$TXN_DIR/rollback.sh.done" 2>/dev/null || rm -f -- "$TXN_DIR/rollback.sh"
         if systemctl is-enabled --quiet northnarrow-agent.service 2>/dev/null; then
+            local wait=30
+            # test knob: honoured only off root, never on a real host
+            [[ $EUID == 0 ]] || wait=${NN_TEST_BOOT_AGENT_WAIT:-$wait}
             systemctl reset-failed northnarrow-agent.service 2>/dev/null || true
-            systemctl start --no-block northnarrow-agent.service || echo "rollback.sh: WARNING: systemctl start --no-block northnarrow-agent.service failed" >&2
+            timeout "$wait" systemctl start northnarrow-agent.service || echo "rollback.sh: WARNING: northnarrow-agent.service not started within ${wait}s (its start goes on; the watchdog starts beside it)" >&2
         fi
         logger -p auth.warning -t northnarrow-install -- "rollback.sh: $3 rolled back to $4 ($1: $2) at boot, after a rollback that was interrupted; the restored units start now (their copies stay in $TXN_DIR)" 2>/dev/null || true
         echo "rollback.sh: rolled back to $4 at boot (an interrupted rollback of $3); the restored units start now; then remove $TXN_DIR"

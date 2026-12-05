@@ -453,8 +453,10 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     binaries aside too; the watchdog unit's boot-time step
     (`ExecStartPre=-+`) finishes, at the next boot, a rollback killed
     once the binaries were aside (only when a role binary is missing,
-    with a `rollback.sh` of an earlier boot), and the restored agent
-    signs `upgrade_rolled_back`.
+    with a `rollback.sh` of an earlier boot; in a scope of its own, not
+    under the watchdog unit's limits, waiting up to 30 s for the restored
+    agent before the watchdog starts), and the restored agent signs
+    `upgrade_rolled_back`.
   - A frozen name's new temporary (made, linked or renamed to while a
     window is open) is signed with its directory's key and named by its
     directory's frozen names, never `0:0`; a predecessor's journald read
