@@ -3223,7 +3223,10 @@ mod tests {
 
     /// Lot 2.8j: `sudo` (100) and its children, as the chains observe them.
     fn sudo_children(rules: &[Box<dyn Rule>], children: &[(u32, u32, &str)]) {
-        fire_ids(rules, &proc_spawn(100, 1, "sudo", "/usr/bin/sudo", 10 * SEC));
+        fire_ids(
+            rules,
+            &proc_spawn(100, 1, "sudo", "/usr/bin/sudo", 10 * SEC),
+        );
         for &(pid, ppid, exe) in children {
             let comm = exe.rsplit('/').next().unwrap_or(exe);
             fire_ids(rules, &proc_spawn(pid, ppid, comm, exe, 12 * SEC));
@@ -3241,7 +3244,15 @@ mod tests {
         let lineage = AuthSessionTracker::new(tmp.path());
         lineage.ingest_exec(100, 1, "/usr/bin/sudo", &[], 10 * SEC, 10 * SEC, 0);
         lineage.ingest_exec(200, 100, "/usr/bin/apt-get", &[], 11 * SEC, 11 * SEC, 0);
-        lineage.ingest_exec(300, 200, "/usr/lib/apt/methods/http", &[], 12 * SEC, 12 * SEC, 0);
+        lineage.ingest_exec(
+            300,
+            200,
+            "/usr/lib/apt/methods/http",
+            &[],
+            12 * SEC,
+            12 * SEC,
+            0,
+        );
         lineage.ingest_exec(210, 100, "/usr/bin/dnf", &[], 11 * SEC, 11 * SEC, 0);
         for running in ["200", "210"] {
             std::fs::create_dir_all(tmp.path().join(running)).unwrap();
@@ -3312,13 +3323,35 @@ mod tests {
         image(401, 100, "/tmp/podman", &["podman", "pull"], 78, 0);
         image(402, 100, PODMAN, &["podman", "pull"], 79, 0);
         image(403, 400, "/usr/bin/wget", &["wget", "x"], 80, 0);
-        image(404, 100, "/usr/bin/python3", &["python3", "/tmp/podman"], 81, 0);
+        image(
+            404,
+            100,
+            "/usr/bin/python3",
+            &["python3", "/tmp/podman"],
+            81,
+            0,
+        );
         image(405, 100, "/usr/bin/curl", &["curl", "x"], 82, 0);
         image(406, 100, "/usr/bin/bash", &["bash"], 83, 0);
-        image(407, 100, "/usr/bin/apt-get", &["apt-get", "update"], 84, 1000);
+        image(
+            407,
+            100,
+            "/usr/bin/apt-get",
+            &["apt-get", "update"],
+            84,
+            1000,
+        );
         // root's apt-get, exited long before the flow (not running)
         lineage.ingest_exec(408, 100, "/usr/bin/apt-get", &[], 10 * SEC, 10 * SEC, 0);
-        lineage.ingest_exec(409, 408, "/usr/lib/apt/methods/http", &[], 11 * SEC, 11 * SEC, 0);
+        lineage.ingest_exec(
+            409,
+            408,
+            "/usr/lib/apt/methods/http",
+            &[],
+            11 * SEC,
+            11 * SEC,
+            0,
+        );
         let rules = chain_rules_on(lineage);
         sudo_children(
             &rules,
@@ -3343,7 +3376,10 @@ mod tests {
         }
         IdTestHost::set_file_id(PODMAN, None);
         let fired = fire_ids(&rules, &flow(400, 443, 200 * SEC));
-        assert!(fired.iter().any(|id| id == C008), "no packaged file: {fired:?}");
+        assert!(
+            fired.iter().any(|id| id == C008),
+            "no packaged file: {fired:?}"
+        );
         IdTestHost::set_file_id("/usr/bin/curl", None);
         IdTestHost::set_file_id("/usr/bin/wget", None);
     }

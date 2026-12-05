@@ -1403,8 +1403,14 @@ fn the_agent_s_own_end_of_the_round_s_target_is_the_round_s() {
     let probe = probe_with_round(&make_nonce().unwrap());
     probe.set_target_window_for_tests(FROM, UNTIL);
     for (what, e) in [
-        ("before the target", fatal_signal(AGENT, TARGET, 9, FROM - 1)),
-        ("after the target", fatal_signal(AGENT, TARGET, 9, UNTIL + 1)),
+        (
+            "before the target",
+            fatal_signal(AGENT, TARGET, 9, FROM - 1),
+        ),
+        (
+            "after the target",
+            fatal_signal(AGENT, TARGET, 9, UNTIL + 1),
+        ),
         ("PID 1", fatal_signal(1, TARGET, 9, TS)),
         ("the child", fatal_signal(CHILD, TARGET, 9, TS)),
         ("another target", fatal_signal(AGENT, TARGET + 1, 9, TS)),
@@ -1428,10 +1434,16 @@ fn the_agent_s_own_end_of_the_round_s_target_is_the_round_s() {
     none.open_round_for_tests(&make_nonce().unwrap(), AGENT, EXE, window(), None);
     assert!(!none.observe(&fatal_signal(AGENT, TARGET, 9, TS)));
     none.set_target_window_for_tests(0, u64::MAX);
-    assert!(!none.observe(&fatal_signal(AGENT, 0, 9, TS)), "pid 0 is no target");
+    assert!(
+        !none.observe(&fatal_signal(AGENT, 0, 9, TS)),
+        "pid 0 is no target"
+    );
     // a round with no agent pid: the kernel's own signal (pid 0) is not it
     let kernel = TelemetryProbe::for_tests(Duration::from_secs(60));
     kernel.open_round_for_tests(&make_nonce().unwrap(), 0, EXE, window(), Some(deny()));
-    assert!(!kernel.observe(&fatal_signal(0, TARGET, 9, TS)), "no agent pid");
+    assert!(
+        !kernel.observe(&fatal_signal(0, TARGET, 9, TS)),
+        "no agent pid"
+    );
     degradation::reset_for_tests();
 }

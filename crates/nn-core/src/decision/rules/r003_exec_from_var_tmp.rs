@@ -187,10 +187,8 @@ mod tests {
     /// anchor of its fork `anchor`, started at `start`; the pump read no
     /// environment (the loader was gone in a millisecond).
     fn trace(pid: u32, file: &str, anchor: u32, start: u64) -> Event {
-        let mut e = crate::decision::rules::testutil::via_loader(&[
-            "/lib64/ld-linux-x86-64.so.2",
-            file,
-        ]);
+        let mut e =
+            crate::decision::rules::testutil::via_loader(&["/lib64/ld-linux-x86-64.so.2", file]);
         if let Event::ProcessSpawn {
             pid: p,
             ppid,
@@ -250,10 +248,25 @@ mod tests {
         const S: u64 = 1_000_000_000;
         let file = "/var/tmp/dracut.Ab12Cd/initramfs/usr/bin/arping";
         let (_p, t) = dracut_tracker(&[
-            (691, "/usr/bin/bash", &["/bin/bash", "/tmp/ldd", file], 10 * S),
-            (692, "/usr/bin/python3", &["python3", "/usr/bin/ldd", file], 10 * S),
+            (
+                691,
+                "/usr/bin/bash",
+                &["/bin/bash", "/tmp/ldd", file],
+                10 * S,
+            ),
+            (
+                692,
+                "/usr/bin/python3",
+                &["python3", "/usr/bin/ldd", file],
+                10 * S,
+            ),
             (693, "/usr/bin/bash", &["bash", "-c", "ldd x"], 10 * S),
-            (694, "/usr/bin/bash", &["/bin/bash", "/usr/bin/ldd", file], 20 * S),
+            (
+                694,
+                "/usr/bin/bash",
+                &["/bin/bash", "/usr/bin/ldd", file],
+                20 * S,
+            ),
         ]);
         let r = R003ExecFromVarTmp::default()
             .with_loader_listing(crate::decision::rules::LoaderListing::of(t.clone()));
@@ -276,7 +289,14 @@ mod tests {
         }
         // python at the fork, executed into an `ldd` shell before the
         // loader's exec: the fork runs python's image, not the script's
-        exec_at(&t, 695, "/usr/bin/python3", &["python3", "x.py"], 10 * S, 10 * S + 1);
+        exec_at(
+            &t,
+            695,
+            "/usr/bin/python3",
+            &["python3", "x.py"],
+            10 * S,
+            10 * S + 1,
+        );
         let ldd: &[&str] = &["/bin/bash", "/usr/bin/ldd", file];
         exec_at(&t, 695, "/usr/bin/bash", ldd, 10 * S, 11 * S + S / 2);
         let mut e = trace(706, file, 695, 11 * S);
@@ -287,7 +307,10 @@ mod tests {
         let v = r.evaluate(&e).expect("fires");
         assert_eq!(v.action, ResponseAction::KillProcessTree, "{}", v.reasoning);
         let v = r
-            .evaluate(&spawn("arping", "/var/tmp/dracut.Ab12Cd/initramfs/usr/bin/arping"))
+            .evaluate(&spawn(
+                "arping",
+                "/var/tmp/dracut.Ab12Cd/initramfs/usr/bin/arping",
+            ))
             .expect("fires");
         assert_eq!(v.action, ResponseAction::KillProcessTree);
     }

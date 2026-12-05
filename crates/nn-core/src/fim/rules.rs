@@ -3795,7 +3795,11 @@ pub fn dracut_staging_dir(path: &str) -> Option<&str> {
         return None;
     }
     let file = image.strip_prefix("/initramfs/")?;
-    if file.is_empty() || file.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
+    if file.is_empty()
+        || file
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == "..")
+    {
         return None;
     }
     path.get(..tmp_len + "dracut.".len() + 6)
@@ -8225,7 +8229,10 @@ mod tests {
                 ("/dracut.Ab12Cd", "outside the temporary directories"),
             ] {
                 IdTestHost::set_dir_root_only(dir, true);
-                strip(&grant(&format!("{dir}/initramfs/usr/bin/arping"), 570, 1 << 13), what);
+                strip(
+                    &grant(&format!("{dir}/initramfs/usr/bin/arping"), 570, 1 << 13),
+                    what,
+                );
                 IdTestHost::set_dir_root_only(dir, false);
             }
             // a namespaced grant there: the rule's own record, not dropped
@@ -8234,7 +8241,10 @@ mod tests {
                 fe.capability.as_mut().unwrap().namespaced = true;
             }
             let v = r.evaluate(&ns).expect("namespaced: recorded");
-            assert_eq!((v.action, v.severity), (ResponseAction::Log, Severity::Medium));
+            assert_eq!(
+                (v.action, v.severity),
+                (ResponseAction::Log, Severity::Medium)
+            );
             IdTestHost::set_dir_root_only(STAGING, false);
             strip(&grant(&arping, 570, 1 << 13), "a staging dir others write");
             IdTestHost::set_dir_root_only(STAGING, true);

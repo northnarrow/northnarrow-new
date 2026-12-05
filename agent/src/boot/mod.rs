@@ -355,8 +355,7 @@ async fn run(
     // the programs attach — the kernel loads the modules it needs (EL9's
     // `nft_socket`) while no module-load judge runs yet; a rejection is the
     // boot's signed degradation (`response::build`)
-    let soft_egress_check =
-        northnarrow_agent::response::block_outbound::check_at_start(&exec_cfg);
+    let soft_egress_check = northnarrow_agent::response::block_outbound::check_at_start(&exec_cfg);
     let attach::Attached {
         lineage,
         flow_tracker,

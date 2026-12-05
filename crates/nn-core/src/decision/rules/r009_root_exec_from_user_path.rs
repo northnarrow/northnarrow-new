@@ -907,7 +907,12 @@ mod tests {
     /// above it (here: none). Fails on main: High, KillProcessTree.
     #[test]
     fn debconf_s_preconfigure_running_a_config_script_is_recorded_low() {
-        let preconfigure: &[&str] = &["/usr/bin/perl", "-w", "/usr/sbin/dpkg-preconfigure", "--apt"];
+        let preconfigure: &[&str] = &[
+            "/usr/bin/perl",
+            "-w",
+            "/usr/sbin/dpkg-preconfigure",
+            "--apt",
+        ];
         let (_t, rule) = debconf_rule(&[(4108, 4107, 0, "/usr/bin/perl", 21, preconfigure)]);
         for file in [
             "/tmp/ca-certificates.config.gKcdiv",
@@ -932,13 +937,46 @@ mod tests {
     #[test]
     fn a_root_exec_from_tmp_that_is_not_debconf_s_preconfigure_keeps_the_kill() {
         use crate::posture::host::testing::IdTestHost;
-        let pre: &[&str] = &["/usr/bin/perl", "-w", "/usr/sbin/dpkg-preconfigure", "--apt"];
+        let pre: &[&str] = &[
+            "/usr/bin/perl",
+            "-w",
+            "/usr/sbin/dpkg-preconfigure",
+            "--apt",
+        ];
         let (_t, rule) = debconf_rule(&[
             (4108, 4107, 0, "/usr/bin/perl", 21, pre),
-            (4200, 1, 0, "/usr/bin/perl", 21, &["/usr/bin/perl", "/tmp/dpkg-preconfigure"]),
-            (4201, 1, 0, "/usr/bin/perl", 21, &["/usr/bin/perl", "-e", "exec @ARGV"]),
-            (4202, 1, 0, "/usr/bin/python3", 31, &["python3", "/usr/sbin/dpkg-preconfigure"]),
-            (4205, 1, 0, "/usr/bin/perl", 21, &["/usr/bin/perl", "-w", "/tmp/dpkg-preconfigure"]),
+            (
+                4200,
+                1,
+                0,
+                "/usr/bin/perl",
+                21,
+                &["/usr/bin/perl", "/tmp/dpkg-preconfigure"],
+            ),
+            (
+                4201,
+                1,
+                0,
+                "/usr/bin/perl",
+                21,
+                &["/usr/bin/perl", "-e", "exec @ARGV"],
+            ),
+            (
+                4202,
+                1,
+                0,
+                "/usr/bin/python3",
+                31,
+                &["python3", "/usr/sbin/dpkg-preconfigure"],
+            ),
+            (
+                4205,
+                1,
+                0,
+                "/usr/bin/perl",
+                21,
+                &["/usr/bin/perl", "-w", "/tmp/dpkg-preconfigure"],
+            ),
             (4203, 1, 0, "/usr/bin/perl", 99, pre),
             (4204, 1, 1000, "/usr/bin/perl", 21, pre),
         ]);
