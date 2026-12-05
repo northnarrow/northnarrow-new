@@ -17399,3 +17399,88 @@ no level changed.
     `ldd` trace runs, recorded only this time (lot 2.8j). Each guest ended
     with the agent uninstalled under a tty, nothing left, the guest
     powered off.
+  - **Its third re-check (#688).** One P1: a package manager's
+    temporary of a frozen name — dpkg's `<name>.dpkg-new` (a
+    configuration file between its package's unpack and its configure)
+    and `.dpkg-tmp`, rpm's `<name>;<transaction id>` (`;%08x`, read on
+    AlmaLinux 9's librpm) — was judged by its own name, so what a process
+    outside the tree wrote to it before a member renamed it into place
+    became the frozen file's content. While a window is open it is now
+    judged as the frozen name itself for processes outside the tree
+    (refused, signed; NN-L-AT-002 names the frozen name through the
+    temporary), and one of a name of code below a prefix of code as code;
+    the tree's own work is let through. In the eBPF the check is an
+    unsigned global asked once at the walk's start (`nn_tree_temp_frozen`)
+    and a flag that makes the walk refuse the object at its first level,
+    signed by its one signing site. A temporary with any other name
+    (`sed -i`'s, an editor's), a name over 40 bytes, and an executable's
+    temporary before its mode is set are declared (KNOWN_LIMITATIONS,
+    THREAT_MODEL I13); the second re-check's text no longer reads as if
+    the class were closed. P3s: `freeze_move` names the operation refused
+    and the file, a new window record (`member_refused`, wire 10, High,
+    never softened) names the place; a moved file whose inode cannot be
+    read is refused (the hooks are asked of positive dentries only: no
+    benign work refused); the release workflow's apt retries a transient
+    mirror error. Found on the way: a first shape let LLVM fold the
+    hooks' `-EPERM` into a negation, which 6.12's and 5.14's verifiers
+    refuse (10 LSM programs, the agent not started); fixed, and held by
+    `no_lsm_program_s_own_code_negates` (the built object's LSM programs'
+    own code has no negation; it fails on that shape with the same 10).
+    Mutants: 31, each caught by a named test (two after a new test).
+    Lab, as measured (2026-12-05, our own guests, head 23160bc9 — this
+    push's code but the docs and the lab's C134d precondition, which
+    26.04's second C134 run had; the whole signed record of each round
+    read):
+
+    | case (outsider, window open) | Ubuntu 24.04 (6.8) | AlmaLinux 9 (5.14) | Debian 13 (6.12) | Ubuntu 22.04 (5.15) | Ubuntu 26.04 (7.0) |
+    |---|---|---|---|---|---|
+    | C129a–w, C133a–i | each as expected, 30 (C129e, C133h N/A) | 28 (C129c, d, o, u N/A) | 30 (C129e, C133h N/A) | not run | not run |
+    | C134a–f (C134f outside a subtree now) | refused, signed (C134c: the member's rename refused, `freeze_move` naming the rename) | the same | the same | the same | the same |
+    | C134h a comment appended to dpkg's `/etc/default/runuser.dpkg-new` between the member's unpack and configure; C134j the same package's `hook.py.dpkg-new` (code by its stem) | refused, signed (NN-L-AT-002 names the frozen name through the temporary); the upgrade completed with the package's content | N/A (rpm) | the same | the same | the same |
+    | C134i a comment appended to `/etc/default/runuser;<tid>` the moment `rpm -U` writes it | N/A (dpkg) | refused (`runuser;6b142129`), signed; `rpm -U` completed | N/A | N/A | N/A |
+    | C134g the members' renames, link, mode, ldconfig and package operations (control) | granted | granted | granted | granted | granted |
+    | the benign harness on a fresh agent, B01–B31 | not run | every case passed (B15, B30 N/A) | every case passed | not run | not run |
+
+    B31 (new) installs, upgrades with both configuration files changed
+    (the frozen name and a code-class file: dpkg's `.dpkg-new`, rpm's
+    temporaries renamed into place) and removes a package of our own with
+    `apt-get` or `dnf`, each in a window: nothing refused. Every program
+    through each guest's verifier (Ubuntu 22.04 149, 24.04 153, 26.04
+    152, AlmaLinux 9 154, Debian 13 152 of 157; none refused), every
+    stack chain within 448 bytes; the processed instructions, summed:
+
+    | kernel | 4d06a306 | 23160bc9 |
+    |---|---:|---:|
+    | Ubuntu 22.04 (5.15) | 5,165,693 | 4,982,076 (−3.6%) |
+    | AlmaLinux 9 (5.14) | 3,548,447 | 3,484,226 (−1.8%) |
+    | Ubuntu 24.04 (6.8) | 3,239,966 | 3,195,618 (−1.4%) |
+    | Debian 13 (6.12) | 3,541,267 | 3,477,046 (−1.8%) |
+    | Ubuntu 26.04 (7.0) | 3,432,317 | 3,364,864 (−2.0%) |
+
+    (lower: `name_is_code`'s tail, a global function now, is verified
+    once per program instead of in every freeze hook's walk.)
+    On 26.04 C134d's first run let the outsider's write through, to a
+    file that was no longer the cache: unattended-upgrades' `libc-bin`
+    trigger ran `ldconfig` after the case made the outsider's
+    `ld.so.cache~` and before the window opened, so the member's
+    `ldconfig` wrote a new temporary (glibc 2.43 reuses an existing one,
+    probed), and the cache was unchanged (the postcondition held). The
+    case now runs only when the outsider's second name is the cache after
+    the member's `ldconfig`; run again with the apt timers idle: refused,
+    signed.
+    Every signed refusal or COMBAT in the records is a case's own or a
+    known kind: the cases' refusals (36 on 24.04 and Debian 13, 34 on
+    AlmaLinux 9, 8 on 22.04 and 26.04, C134c's `freeze_move` and its
+    `member_refused` among them); the COMBAT the first refusal starts;
+    `fatal_signal` records (Low, let through); the BPF inventory and
+    networkd's sysctl monitor (on 26.04 refused once by the coexistence
+    policy, Low, as designed, when unattended-upgrades restarted networkd
+    during the round); NN-L-EVA-001 (the lab's own stop of the agent);
+    the watchdog's NN-L-BPF-002; needrestart's reads; `R011`/`R018` (on
+    AlmaLinux 9, High, COMBAT's own `nft` modules, as before);
+    `CHAIN-008` (`dnf`; `podman` in B15 on Debian 13, as before); the
+    window's lift-taken records; FIM Low of the package tools; on
+    AlmaLinux 9 `FIM-005` at start, `FIM-025` on `dracut-install` and
+    `R003` on dracut's `ldd` trace runs (recorded only; lot 2.8j). Each
+    guest ended with the agent uninstalled under a tty, nothing left, the
+    guest powered off.

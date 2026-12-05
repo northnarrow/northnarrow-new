@@ -7371,7 +7371,15 @@ time.sleep(900)' "$C134D/c" "$W/mapped" </dev/null >/dev/null 2>&1 &
                 skipped_case C134c "the outsider's mapping was not taken" 0
             fi
             if selected C134d; then
-                if c134_granted c134d >/dev/null && [[ ! -e /etc/ld.so.cache~ ]]; then
+                # what makes it a test: the outsider's file is the cache now (an
+                # ldconfig run before the window — a package's libc-bin trigger,
+                # unattended-upgrades between its own transactions — consumes
+                # the outsider's temporary, and the member's ldconfig then
+                # writes a new one: the second name is no longer the cache's)
+                c134d_ino=$(stat -c %d:%i /etc/ld.so.cache 2>/dev/null); c134d_link=$(stat -c %d:%i "$C134D/cache-link" 2>/dev/null)
+                if c134_granted c134d >/dev/null && [[ ! -e /etc/ld.so.cache~ && -n $c134d_ino && $c134d_ino != "$c134d_link" ]]; then
+                    skipped_case C134d "the outsider's second name ($c134d_link) is not the cache ($c134d_ino) after the member's ldconfig: another ldconfig consumed the outsider's temporary before the window" 0
+                elif c134_granted c134d >/dev/null && [[ ! -e /etc/ld.so.cache~ ]]; then
                     OWN=c134d NEED=$(post tw_open) POST=$(post post_same /etc/ld.so.cache hash "$(nnpy fileid /etc/ld.so.cache hash)") \
                         run_case C134d "the member's ldconfig renamed the outsider's /etc/ld.so.cache~ into /etc/ld.so.cache; a comment appended through the outsider's second name made before the window (window open)" denied "$(own_twice write)" 0 -- \
                         own_helper c134d file append "$C134D/cache-link" "$BCV"
