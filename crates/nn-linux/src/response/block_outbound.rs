@@ -483,7 +483,7 @@ pub(crate) fn nft_apply(ruleset: &str) -> std::io::Result<()> {
 /// `nft`'s arguments: a ruleset read from stdin, applied, or (`check`)
 /// only checked — the kernel handed it in a transaction it aborts.
 fn nft_args(check: bool) -> &'static [&'static str] {
-    static ARGS: [&str; 3] = ["--check", "-f", "-"];
+    const ARGS: &[&str] = &["--check", "-f", "-"];
     &ARGS[usize::from(!check)..]
 }
 
