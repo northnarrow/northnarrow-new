@@ -363,6 +363,29 @@ pub(crate) mod testing {
         type UnlockToken = ();
     }
 
+    /// Lot 2.8j: [`IdTestHost`] as the engine's host too — [`TestHost`]'s
+    /// window and unlock, with the files' identities a test gives them (a
+    /// rule judged on the image a packaged program ran).
+    impl PostureAgent for IdTestHost {
+        type InstallerWindow = TestWindow;
+
+        fn installer_window_open(window: &TestWindow) -> bool {
+            TestHost::installer_window_open(window)
+        }
+
+        type UnlockToken = ();
+    }
+
+    /// Lot 2.8j: [`TestHost`]'s reads.
+    impl crate::content_host::ContentHost for IdTestHost {
+        fn open_read_nofollow(path: &Path) -> io::Result<std::fs::File> {
+            TestHost::open_read_nofollow(path)
+        }
+        fn is_symlink_refusal(err: &io::Error) -> bool {
+            TestHost::is_symlink_refusal(err)
+        }
+    }
+
     /// R08b (lab PR 251): the engine's tests read shipped lists through the
     /// same host: plain `std` (a final symlink followed, no refusal of its
     /// own), as the content code's portable test host.
