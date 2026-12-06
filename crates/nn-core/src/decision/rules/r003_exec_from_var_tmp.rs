@@ -641,18 +641,24 @@ mod tests {
                 for name in ["ld.so", "ld-linux-x86-64.so.2"] {
                     let exe = format!("{dir}/{name}");
                     let arg = format!("{dir}/x");
+                    // a staged operand, and one outside the staging dirs
                     for argv in [
                         vec![exe.as_str(), "--list", arg.as_str()],
                         vec![exe.as_str(), "--verify", arg.as_str()],
                         vec![exe.as_str(), arg.as_str()],
+                        vec![exe.as_str(), "--list", "/usr/bin/true"],
+                        vec![exe.as_str(), "--verify", "/usr/bin/true"],
                     ] {
                         let mut e = kernel_exe(spawn_full(name, &exe, uid, &argv, "bash"));
                         if let Event::ProcessSpawn { exe, .. } = &mut e {
                             exe.flags |= TRACED;
                         }
+                        // killed, by the image the kernel executed
                         let v = rule_on(&t, id, &e);
                         if v.as_ref().map(|v| v.action.clone())
                             != Some(ResponseAction::KillProcessTree)
+                            || v.as_ref()
+                                .is_some_and(|v| v.reasoning.contains("dynamic loader"))
                         {
                             missed.push(format!("{id} uid {uid} {argv:?}: {v:?}"));
                         }
@@ -666,6 +672,11 @@ mod tests {
                     "/dev/fd/3",
                     "/memfd:x/ld-linux-x86-64.so.2 (deleted)",
                     &["x", "--list", "/proc/self/fd/4"][..],
+                ),
+                (
+                    "/dev/fd/3",
+                    "/memfd:x/ld-linux-x86-64.so.2 (deleted)",
+                    &["x", "--list", "/usr/bin/true"],
                 ),
                 (
                     "/home/u/ld.so",
@@ -691,6 +702,8 @@ mod tests {
                 let v = rule_on(&t, "R004_ExecFromProcSelfFd", &e);
                 if v.as_ref().map(|v| (v.action.clone(), v.severity))
                     != Some((ResponseAction::KillProcessTree, Severity::Critical))
+                    || v.as_ref()
+                        .is_some_and(|v| v.reasoning.contains("dynamic loader"))
                 {
                     missed.push(format!("R004 uid {uid} {path} {argv:?}: {v:?}"));
                 }
@@ -715,7 +728,10 @@ mod tests {
         }
         assert!(t.ingest_spawn_event(&e));
         let v = r003_on(&t, &e);
-        if v.as_ref().map(|v| v.action.clone()) != Some(ResponseAction::KillProcessTree) {
+        if v.as_ref().map(|v| v.action.clone()) != Some(ResponseAction::KillProcessTree)
+            || v.as_ref()
+                .is_some_and(|v| v.reasoning.contains("dynamic loader"))
+        {
             missed.push(format!("R003 root's fake loader in dracut's tree: {v:?}"));
         }
         assert!(missed.is_empty(), "not killed:\n{}", missed.join("\n"));

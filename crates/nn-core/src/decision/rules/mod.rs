@@ -2241,6 +2241,65 @@ mod tests {
         only(&listed, false, r2, Log, Severity::Low, true);
     }
 
+    /// Named test (lot 2.8j, the re-check 1 of #690, N1): the system's
+    /// loader is the installed file by its identity, in a system tree, and
+    /// neither a memfd nor unlinked — an identity recorded for a file a
+    /// binary directory's link reaches in a home (`/usr/local/bin/ld.so` →
+    /// `/home/u/ld.so`), or an exec whose image is a memfd or unlinked, is
+    /// not, so its `--verify` of a staged file is judged as a run; musl's is
+    /// told by its installed file, whatever name the exec used.
+    #[test]
+    fn the_system_loader_is_the_installed_file_by_its_identity() {
+        use super::program_identity::{InstalledImage, ProgramKind, record_installed};
+        use crate::decision::Rule;
+        use common::wire::exe::exe_flags::{DELETED, MEMFD};
+        use nn_model::{ResponseAction::*, Severity};
+        let r001 = |e: &nn_model::Event| {
+            super::R001ExecFromTmp::default()
+                .evaluate(e)
+                .map(|v| (v.action, v.severity))
+        };
+        // a link of a binary directory to a user's file, recorded as the
+        // loader by its name
+        let id = (0x10ad, 0x0e5e_0001);
+        record_installed(InstalledImage {
+            id,
+            len: 0,
+            path: "/home/u/ld.so".into(),
+            kind: ProgramKind::Loader,
+        });
+        let mut e = loader_exec(57_880, &["/usr/local/bin/ld.so", "--verify", "/tmp/x"]);
+        if let nn_model::Event::ProcessSpawn { exe, .. } = &mut e {
+            exe.path = "/usr/local/bin/ld.so".into();
+            (exe.dev, exe.ino) = id;
+        }
+        assert_eq!(r001(&e), Some((KillProcessTree, Severity::Medium)));
+        // the installed loader's identity, the image a memfd or unlinked
+        for (key, flag) in [(57_881, MEMFD | DELETED), (57_882, DELETED)] {
+            let mut e = loader_exec(key, &["/lib64/ld-linux-x86-64.so.2", "--verify", "/tmp/x"]);
+            assert_eq!(r001(&e), Some((Log, Severity::Low)), "the control");
+            if let nn_model::Event::ProcessSpawn { exe, .. } = &mut e {
+                exe.flags |= flag;
+            }
+            assert_eq!(
+                r001(&e),
+                Some((KillProcessTree, Severity::Medium)),
+                "{flag:#x}"
+            );
+        }
+        // musl's installed loader run by another name (a hard link): its list
+        let mut musl = loader_exec(57_883, &["/lib/ld-musl-x86_64.so.1", "--list", "/tmp/x"]);
+        if let nn_model::Event::ProcessSpawn { exe, filename, .. } = &mut musl {
+            exe.path = "/lib/ld-musl-x86_64.so.1".into();
+            *filename = exe.path.clone();
+        }
+        let mut e = super::testutil::installed_loader(musl);
+        if let nn_model::Event::ProcessSpawn { exe, .. } = &mut e {
+            exe.path = "/usr/bin/ld.so".into();
+        }
+        assert_eq!(r001(&e), Some((Log, Severity::Low)));
+    }
+
     /// The re-check of #578 (R1-2, named): a loader operand whose text
     /// reaches a staging directory through a symbolic link — the RHEL
     /// family's `/usr/tmp -> ../var/tmp` — is judged where the exec pump
