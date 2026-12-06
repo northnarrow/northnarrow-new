@@ -434,12 +434,14 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     against both default slices, two thirds against one).
 #### Fixed
 - Lot 2.8i: **a failed upgrade's rollback no longer fails for what users
-  hold, and finishes after a kill or a power loss.**
+  hold, and finishes after a kill or a power cut.**
   - The mapping calls of callers whose uid is not 0 share at most 28,672
     of the 32,768 records the window's freeze keeps between a mapping
     call's two checks (`TREE_MMAP_LIVE_USER`, pinned beside
     `TREE_MMAP_LIVE`); past that share such a call fails on its own
-    (`EAGAIN`), signed as an impairment, never counted against a grant.
+    (`EAGAIN`), signed as an impairment, not counted against a grant —
+    except once at a handover (its drain counts every predecessor intent
+    still present after 1 s; the second ask succeeds).
     A local user holding many mapping calls in flight on `/var/tmp` no
     longer gets every grant refused, a rollback's included (exit 4).
   - The agent's start and an upgrade's handover no longer wait on a
@@ -450,13 +452,23 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   - `rollback.sh` is self-contained (its variables and every function of
     `install.sh`, the package flow's kept files included) and is written
     before the take-down; a handover's take-down now moves the new role
-    binaries aside too; the watchdog unit's boot-time step
-    (`ExecStartPre=-+`) finishes, at the next boot, a rollback killed
-    once the binaries were aside (only when a role binary is missing,
-    with a `rollback.sh` of an earlier boot; in a scope of its own, not
-    under the watchdog unit's limits, waiting up to 30 s for the restored
-    agent before the watchdog starts), and the restored agent signs
-    `upgrade_rolled_back`.
+    binaries aside too. Before anything goes aside the rollback arms the
+    watchdog unit's boot-time step (`/etc/northnarrow/upgrade-rollback.sh`,
+    empty otherwise, protected by the agent; `ExecStartPre=-+/bin/bash -p`)
+    with it, its state on disk first; the agent's unit does not start while
+    the step is armed; the restore puts the role binaries back after every
+    other file, then the units, and empties the step last. At the next boot
+    the step finishes a rollback killed or cut anywhere in between (in a
+    scope of its own, not under the watchdog unit's limits, waiting up to
+    30 s for the restored agent), once the transaction's state, copies and
+    role binaries match the digests it carries — otherwise nothing is
+    restored and the agent signs `upgrade_rollback_refused` (High); the
+    restored agent signs `upgrade_rolled_back`.
+  - Our units unset bash's start-up variables (`BASH_ENV`, `SHELLOPTS`…)
+    with the loader's, and every bash a unit or a package hook of ours
+    starts runs with `-p`; such a variable (or the loader's injection) set
+    for our units — a drop-in, `DefaultEnvironment=`, `systemctl
+    set-environment` — is signed High (`unit_env_hostile`).
   - A frozen name's new temporary (made, linked or renamed to while a
     window is open) is signed with its directory's key and named by its
     directory's frozen names, never `0:0`; a predecessor's journald read

@@ -1242,17 +1242,38 @@ Since its third re-check:
   the new version down (it was written only on exit 4), and the script is
   self-contained: run on its own it also restores the package flow's kept
   files by their own inodes. A handover's take-down now moves the new
-  role binaries aside (`.nn-down`) as the other take-down does. A
-  rollback killed once the binaries are aside, or cut by a power loss, is
-  finished at the next boot: the watchdog unit's new boot-time step
-  (`ExecStartPre=-+…`) runs the newest `rollback.sh` of an earlier boot
-  when a role binary is missing, and does nothing otherwise — in a scope
-  of its own (`northnarrow-boot-rollback.scope`), not under the watchdog
-  unit's limits, waiting up to 30 s for the restored agent so that the
-  watchdog starts after it. The restored
-  agent signs `upgrade_rolled_back`; the transaction directory stays
-  (`rollback.sh.done`): remove it once read. A unit drop-in that replaces
-  the watchdog's `ExecStartPre=` list removes that step.
+  role binaries aside (`.nn-down`) as the other take-down does. Before
+  anything goes aside the rollback arms the watchdog unit's new boot-time
+  step with its `rollback.sh`: `/etc/northnarrow/upgrade-rollback.sh`, a
+  new file every install leaves empty, protected by the agent with its
+  configuration (`ExecStartPre=-+/bin/bash -p … --at-boot`: no `bash -c`,
+  bash in privileged mode). Its copies, state and script are on disk
+  first. While it is armed the agent's unit does not start (a new
+  `ExecStartPre=+/usr/bin/test ! -s …`); the restore puts the role
+  binaries back after every other file, then the agent's unit, then the
+  watchdog's, and empties the step last. A rollback killed or cut by a
+  power cut anywhere in between is finished at the next boot by that
+  step, in a scope of its own (`northnarrow-boot-rollback.scope`), not
+  under the watchdog unit's limits, waiting up to 30 s for the restored
+  agent so that the watchdog starts after it, once it checked the
+  transaction's state, copies and role binaries against the digests it
+  carries — otherwise nothing is restored and the agent signs
+  `upgrade_rollback_refused` (High). The restored agent signs
+  `upgrade_rolled_back`; the transaction directory stays
+  (`rollback.sh.done` — also once a manual run, or a restore whose
+  version is not healthy, put the files back): remove it once read. An
+  `install.sh` run is refused while the step is armed (reboot first). A
+  unit drop-in that replaces the watchdog's `ExecStartPre=` list removes
+  that step.
+- **The units' environment.** Every unit of ours also unsets bash's
+  start-up variables (`BASH_ENV ENV SHELLOPTS BASHOPTS PS4 CDPATH
+  GLOBIGNORE`), and every bash a unit or a package hook of ours starts
+  runs with `-p` (`uninstall.sh`'s at-boot finish unit, the package hooks'
+  `bash -p install.sh`, the scripts' own re-runs). One of these variables
+  or the loader's injection (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`)
+  set for our units — a drop-in's `Environment=`/`EnvironmentFile=`,
+  PID 1's `DefaultEnvironment=`, `systemctl set-environment` — is a new
+  High record, `unit_env_hostile` (held while found).
 - **Records.** A frozen name's temporary that does not exist yet (an
   outsider's create, link or rename to it while a window is open) is now
   signed with its directory's key, and the record names the directory's
