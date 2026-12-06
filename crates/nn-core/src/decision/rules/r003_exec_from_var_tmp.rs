@@ -632,7 +632,7 @@ mod tests {
         IdTestHost::set_dir_root_private(STAGING, true);
         let (_p, t) = dracut_tracker(&[]);
         let mut missed = Vec::new();
-        for uid in [1000, 0] {
+        for (who, uid) in [("a user", 1000), ("root", 0)] {
             for (dir, id) in [
                 ("/tmp", "R001_ExecFromTmp"),
                 ("/var/tmp", "R003_ExecFromVarTmp"),
@@ -660,7 +660,7 @@ mod tests {
                             || v.as_ref()
                                 .is_some_and(|v| v.reasoning.contains("dynamic loader"))
                         {
-                            missed.push(format!("{id} uid {uid} {argv:?}: {v:?}"));
+                            missed.push(format!("{id} {who} {argv:?}: {v:?}"));
                         }
                     }
                 }
@@ -716,7 +716,7 @@ mod tests {
                     || v.as_ref()
                         .is_some_and(|v| v.reasoning.contains("dynamic loader"))
                 {
-                    missed.push(format!("R004 uid {uid} {path} {argv:?}: {v:?}"));
+                    missed.push(format!("R004 {who} {path} {argv:?}: {v:?}"));
                 }
             }
         }
@@ -782,7 +782,7 @@ mod tests {
         let (_p, t) = dracut_tracker(&[]);
         let ld = "/lib64/ld-linux-x86-64.so.2";
         let mut wrong = Vec::new();
-        for uid in [1000, 0] {
+        for (who, uid) in [("a user", 1000), ("root", 0)] {
             for (file, id, sev) in [
                 ("/tmp/x", "R001_ExecFromTmp", Severity::Medium),
                 ("/var/tmp/x", "R003_ExecFromVarTmp", Severity::Medium),
@@ -810,7 +810,7 @@ mod tests {
                         }
                         let got = rule_on(&t, id, &e).map(|v| (v.action, v.severity));
                         if got != Some(want.clone()) {
-                            wrong.push(format!("uid {uid} {mode} {file} {pump:#x}: {got:?}"));
+                            wrong.push(format!("{who} {mode} {file} {pump:#x}: {got:?}"));
                         }
                     }
                 }
