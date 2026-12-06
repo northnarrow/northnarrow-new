@@ -1257,7 +1257,10 @@ COMBAT:
   stays a Low record. **Note:** a user's `ldd`, or `ld.so --list`, of a
   file in `/tmp`, `/var/tmp` or `/dev/shm` was recorded Medium since #578;
   it is killed again where the posture kills (run `ldd` on a copy outside
-  those directories).
+  those directories). Build initramfs images under plain `sudo`: dracut's
+  own environment is about 90 variables (measured), and a `sudo -E` from
+  a session of about 50 variables or more passes the read's 128, so its
+  traces are judged as runs.
 - **apt's debconf step is Low.** A package's `config` script run by
   debconf's preconfigure from `/tmp` during an apt run is recorded at Low
   by `R009_RootExecFromUserPath`, even when the apt run started before the
