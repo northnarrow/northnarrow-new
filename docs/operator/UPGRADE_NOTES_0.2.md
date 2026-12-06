@@ -1214,3 +1214,85 @@ Since its third re-check:
   unknown kind, 10). A moved file whose inode the kernel check cannot
   read is refused, never let into the code unmarked.
 - No pinned map changes size or layout.
+
+## 27. Fewer false alarms on ordinary system work; soft egress on AlmaLinux 9 (lot 2.8j)
+
+Nothing to do at the upgrade. What changes in the signed records and in
+COMBAT:
+
+- **Terminal sessions no longer draw `NN-L-FIM-019` High.** `script`,
+  `tmux`, `screen` and terminal emulators run libutempter's packaged
+  helper, which appends the session's login record to `wtmp`; that append
+  was High with a kill of the helper (under `enforcing`, of the
+  terminal's own helper). The packaged helper's append of whole records,
+  when the kernel's record says it made every write since the file's
+  last record, has no verdict now. Any other writer, a copy of the
+  helper, a write that is not an append of whole records, or the
+  helper's append after another process's write in the same record keeps
+  the High and the kill.
+- **An initramfs build no longer draws `NN-L-FIM-025` or an R003 kill.**
+  `dracut-install` copying a binary with its file capability (`arping`)
+  into its staging tree (`/var/tmp/dracut.XXXXXX/initramfs/`, or
+  dracut-ng's `dracut.dXXXXXX`; root's and 0700) is no grant — nor the
+  packaged `cp` it runs when the file system cannot clone the file
+  (ext4). The dynamic loader `ldd` runs to trace each staged file is
+  recorded Medium, never killed (in COMBAT it was a `KillProcessTree`
+  that could fail the initramfs): the eBPF exec program reads the
+  loader's environment at its exec and finds `ldd`'s trace mode and no
+  other `LD_` variable, and the run is dracut's own — root's, `ldd`'s
+  command line (the loader and the one file), the file in that root 0700
+  staging tree, and the file names no library for auditing
+  (`DT_AUDIT`/`DT_DEPAUDIT`, read by the agent from the file; one it
+  cannot read or parse gets no exemption). A `setcap` in that tree, a
+  staging directory others can reach, and any other loader exec of a
+  staged file (an `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `LD_DEBUG`,
+  `LD_WARN`/`LD_BIND_NOW` with a value, `GLIBC_TUNABLES`, a loader option,
+  an environment past 32 KiB or 128 reads, a traced process, a user's
+  `ldd`, root's outside a dracut tree, a traced file naming an auditing
+  library) is judged as a run and killed where the posture kills; a
+  program staged in `/var/tmp` or `/dev/shm`, or a memfd, named as the
+  loader is judged as the staged exec it is, whatever its arguments.
+  The loader's `--list` of a staged or fileless file is judged as a run
+  too (it runs the libraries the file names for auditing); `--verify`
+  stays a Low record. **Note:** a user's `ldd`, or `ld.so --list`, of a
+  file in `/tmp`, `/var/tmp` or `/dev/shm` was recorded Medium since #578;
+  it is killed again where the posture kills (run `ldd` on a copy outside
+  those directories). Build initramfs images under plain `sudo`: dracut's
+  own environment is about 90 variables (measured), and a `sudo -E` from
+  a session of about 50 variables or more passes the read's 128, so its
+  traces are judged as runs.
+- **apt's debconf step is Low.** A package's `config` script run by
+  debconf's preconfigure from `/tmp` during an apt run is recorded at Low
+  by `R009_RootExecFromUserPath`, even when the apt run started before the
+  agent; any other root exec from `/tmp` is High as before — so is the
+  preconfigure's run by perl with an option (`-I`, `-M`) or with
+  `PERL5OPT`/`PERL5LIB` in its environment.
+- **Package downloads and `podman pull` no longer draw
+  `NN-L-CHAIN-008`.** The download of a package transaction run under
+  `sudo` — by apt's method binaries or dnf itself, the files the kernel
+  executed — and the packaged `podman` asked to fetch an image (`pull`,
+  `run`, `create`, `build`) are not "a privilege escalation followed by
+  egress". Every other process of the transaction (a shell escaped from
+  `sudo apt-get`'s pager or hook, the `curl` it runs), `curl` or a shell
+  under `sudo`, and `podman push` still are. `NN-L-NET-008` does not
+  record these flows (it records a staging image's).
+- **The telemetry probe's own kill is not signed.** About 1,440
+  `NN-L-AT-001` `fatal_signal` Low records a day per host (the probe's
+  `SIGKILL` of its own target, every round) no longer appear; a fatal
+  signal by any other sender, to another target, or a second record still
+  is signed. A SIEM query that counted them sees none.
+- **AlmaLinux 9: COMBAT's soft egress now blocks.** At its start the
+  agent has `nft --check` its drop ruleset, so the kernel loads the
+  module the rule needs (`nft_socket`) before the module-load judge runs.
+  Before, every COMBAT on AlmaLinux 9 reported the soft egress failed and
+  `R018` signed the refused load as High. A new journal line at start says
+  the ruleset was checked; if `nft` rejects it, the boot signs the
+  degradation `soft egress unavailable: …` and COMBAT reports the soft
+  egress failed, as before. The check is not run — signed `soft egress not
+  checked at the agent's start: …` — when the kernel's module helper
+  (`/proc/sys/kernel/modprobe`) is not the system's `modprobe` or the
+  modprobe configuration has an `install`, `softdep` or `alias` line on
+  the modules it loads, or when either (or `/proc/modules`) cannot be
+  read; `nft` is waited for 3 s at most; a module loaded
+  meanwhile beyond the drop rule's is named in a signed record. ISOLATE's own modules are unchanged
+  (`KNOWN_LIMITATIONS.md`: load them at boot on such a host).

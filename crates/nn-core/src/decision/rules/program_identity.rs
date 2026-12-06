@@ -195,35 +195,33 @@ pub enum SystemLoader {
 
 /// The review of #578 (re-check 1, R1-1): whose loader the kernel executed
 /// for `event` — its file (the LSM hook's, or the pump's
-/// `/proc/<pid>/exe`) in a root-owned system tree: musl's by that file's
-/// name (`ld-musl-*`), glibc's any other. `None` for a file known by the
-/// caller's name only, or one outside the system's trees (a copy): what
-/// such a loader does with its options is not known.
+/// `/proc/<pid>/exe`) by its IDENTITY: the device and inode of a dynamic
+/// loader the system installed ([`installed_image`]: the distributions'
+/// loader paths, recorded at the agent's start, every minute and when an
+/// exec of a loader not known yet is read), in a root-owned system tree,
+/// neither a memfd nor unlinked — musl's by the installed file's name
+/// (`ld-musl-*`), glibc's any other. Lot 2.8j (the re-check 1 of #690,
+/// N1): it was the executed file's PATH in a system tree — a program named
+/// `ld.so` where a user can place one (`/nix/store`, `/opt`) passed. `None`
+/// for any other file, one known by its name only: what such a program
+/// does with a loader's options is not known — it is judged as running
+/// what it was given ([`super::loader_code`]).
 pub fn system_loader(event: &Event) -> Option<SystemLoader> {
-    use common::wire::exe::exe_flags::{KNOWN, PROC_EXE};
+    use common::wire::exe::exe_flags::{DELETED, KNOWN, MEMFD, PROC_EXE};
     let Event::ProcessSpawn { exe, .. } = event else {
         return None;
     };
-    let image = exe.path_or("");
-    (exe.flags & (KNOWN | PROC_EXE) != 0 && crate::posture::lineage::in_system_tree(image)).then(
-        || {
-            if base_of(image).starts_with("ld-musl-") {
-                SystemLoader::Musl
-            } else {
-                SystemLoader::Glibc
-            }
-        },
-    )
-}
-
-/// The review of #578 (P3): `id` is a shell running the system's `ldd`
-/// script — both in a root-owned system tree, the script named by an
-/// absolute path, nothing loaded into the shell by its environment
-/// ([`crate::posture::lineage::ExecIdentity::is_installed_program`]).
-pub fn runs_the_ldd_script(id: &crate::posture::lineage::ExecIdentity) -> bool {
-    id.is_installed_program()
-        && ProgramKind::of_name(&id.exe.to_string_lossy()) == Some(ProgramKind::Shell)
-        && id.script().is_some_and(|s| base_of(s) == "ldd")
+    if exe.flags & (KNOWN | PROC_EXE) == 0 || exe.flags & (MEMFD | DELETED) != 0 {
+        return None;
+    }
+    let image = installed_image((exe.dev, exe.ino)).filter(|i| {
+        i.kind == ProgramKind::Loader && crate::posture::lineage::in_system_tree(&i.path)
+    })?;
+    Some(if base_of(&image.path).starts_with("ld-musl-") {
+        SystemLoader::Musl
+    } else {
+        SystemLoader::Glibc
+    })
 }
 
 /// A word of a command line names a shell (`/bin/sh`, `bash`): by name —

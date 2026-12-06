@@ -79,6 +79,7 @@ mod inbound;
 mod inet_csk_listen;
 mod inode_dev;
 mod inode_protect;
+mod loader_env;
 mod io_uring;
 mod module_load;
 mod mount_guard;
@@ -455,6 +456,17 @@ fn try_sched_process_exec<const STDIO: bool>(ctx: &TracePointContext) -> Result<
             let (dev, ino) = unsafe { ((*v).dev, (*v).ino) };
             let _ = crate::exec_lsm::EXEC_HANDOFF.remove(&key);
             let _ = crate::module_load::nn_module_note_exec(task as u64, dev, ino);
+        }
+
+        // Lot 2.8j (the review of #690, F1/F2): the environment of an exec
+        // of the dynamic loader (by its `comm`), read here, before the
+        // loader's first instruction: `ldd`'s trace mode as the rules take
+        // it (`loader_env`). A global function; its answer ORed into the
+        // record's flags (after the identity's copy above).
+        let comm4 = unsafe { core::ptr::read_volatile((*raw_ptr).comm.as_ptr() as *const u32) };
+        if northnarrow_common::loader_env::is_loader_comm(comm4) {
+            let f = crate::loader_env::nn_loader_env();
+            unsafe { (*raw_ptr).exe.flags |= f as u32 };
         }
     }
 

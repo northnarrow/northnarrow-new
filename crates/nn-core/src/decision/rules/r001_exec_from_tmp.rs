@@ -20,8 +20,9 @@ const TMP_WHITELIST: &[&str] = &[];
 pub struct R001ExecFromTmp {
     /// Lot 369: the packaged `go`'s own build output, recorded Low.
     go: super::GoBuilds,
-    /// The review of #578 (P3): the system's `ldd` running the loader.
-    listing: super::LoaderListing,
+    /// Lot 2.8j: the context `ldd`'s trace of a staged file is taken in
+    /// (dracut's: [`super::LddTrace`]).
+    ldd: super::LddTrace,
 }
 
 impl R001ExecFromTmp {
@@ -31,9 +32,10 @@ impl R001ExecFromTmp {
         self
     }
 
-    /// This rule with the lineage's identity of `ldd` (the review of #578).
-    pub fn with_loader_listing(mut self, listing: super::LoaderListing) -> Self {
-        self.listing = listing;
+    /// This rule taking `ldd`'s trace of a staged file in dracut's context
+    /// (lot 2.8j; without it, never).
+    pub fn with_ldd_trace(mut self, ldd: super::LddTrace) -> Self {
+        self.ldd = ldd;
         self
     }
 }
@@ -52,9 +54,11 @@ impl R001ExecFromTmp {
     /// on the way, `/usr/tmp` → `/var/tmp`).
     fn through_the_loader(&self, event: &Event) -> Option<Verdict> {
         use crate::decision::rules::LoaderUse;
-        let listing = self.listing.lists(event);
-        let code = crate::decision::rules::loader_code(event, listing);
-        let staged = crate::decision::rules::loader_staged(event, "/tmp/", listing)
+        // the names judged here unplaced never take `ldd`'s trace: a name
+        // dracut's context accepts is absolute and never climbs, so it is
+        // always placed (mutation round 6, G11) — `loader_staged` reads it
+        let code = crate::decision::rules::loader_code(event);
+        let staged = crate::decision::rules::loader_staged(event, "/tmp/", &self.ldd)
             .filter(|(p, _)| !TMP_WHITELIST.contains(&p.as_str()));
         if let Some((p, LoaderUse::Runs)) = &staged {
             return Some(build_verdict(

@@ -1964,6 +1964,7 @@ fn fim(op: nn_model::telemetry::FimOp, path: &str, pid: u32) -> Event {
         is_dir: false,
         moved_in: false,
         appends_only: false,
+        one_writer: false,
         truncated_by_another: false,
         unchanged_since_read: false,
         renamed_away: false,

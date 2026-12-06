@@ -2427,6 +2427,52 @@ fn crypt_mode(table: &CryptTable, args: &[&str]) -> bool {
     mode.unwrap_or(table.default)
 }
 
+/// Lot 2.8j: debconf's preconfigure, the program apt runs before it
+/// unpacks (`DPkg::Pre-Install-Pkgs`): a perl script, run by its `#!`.
+pub const DEBCONF_PRECONFIGURE: &str = "/usr/sbin/dpkg-preconfigure";
+
+/// Lot 2.8j (the review of #690, F4c): the `#!` scripts a rule trusts by
+/// their file — the exec pump reads their environment as an
+/// interpreter's naming a system script (`exe_flags::ENV_LOADS`: `PERL5OPT`,
+/// `PERL5LIB`, …), which the kernel's exec of a `#!` script does not name.
+pub const TRUSTED_SHEBANG_PROGRAMS: &[&str] = &[DEBCONF_PRECONFIGURE];
+
+/// Lot 2.8j (the review of #690, F4c): `argv` runs an interpreter on its
+/// script with no option before it but `-w` (a `#!` line's: `perl -w
+/// /usr/sbin/dpkg-preconfigure --apt`) — the first argument that is not
+/// `-w` is no option. `perl -I/tmp …`, `-M`, `-d`, `-x`, `--`, an empty
+/// argv: `false`.
+pub fn plain_interpreter(argv: &[String]) -> bool {
+    argv.get(1..)
+        .and_then(|rest| rest.iter().find(|a| a.as_str() != "-w"))
+        .is_some_and(|a| !a.starts_with('-'))
+}
+
+/// Lot 2.8j (the review of #690, F4d): `argv` asks the container engine
+/// (`argv[0]` by its basename, `podman`) to fetch an image and no more: its
+/// first argument is `pull`, `run`, `create` or `build` (or `image pull`,
+/// `image build`, `container run`, `container create`), with no global
+/// option before it (`--remote`, `--url`, `--connection` send the work —
+/// a build's context — to another host's service). `push`, `image scp`,
+/// `login` (its password from standard input), `cp`, `save`, anything else:
+/// `false`.
+pub fn container_engine_fetches(argv: &[String]) -> bool {
+    let Some((first, rest)) = argv.split_first() else {
+        return false;
+    };
+    if first.rsplit('/').next() != Some("podman") {
+        return false;
+    }
+    match rest {
+        [verb, ..] if matches!(verb.as_str(), "pull" | "run" | "create" | "build") => true,
+        [group, verb, ..] => matches!(
+            (group.as_str(), verb.as_str()),
+            ("image", "pull" | "build") | ("container", "run" | "create")
+        ),
+        _ => false,
+    }
+}
+
 /// Lot 376 (the review of #583, F1): root's configuration of logrotate —
 /// the main file and the files of its drop-in directory, both root's.
 const LOGROTATE_ROOT_CONFIG: &str = "/etc/logrotate.conf";
@@ -3275,6 +3321,72 @@ mod tests {
             &["logrotate2", "/etc/logrotate.conf"],
         ] {
             assert!(!rotates_with_root_config(&argv(not)), "{not:?}");
+        }
+    }
+
+    /// The review of #690 (F4c, named): an interpreter naming its script
+    /// with no option but `-w` before it.
+    #[test]
+    fn an_interpreter_with_no_option_but_w() {
+        let argv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for ok in [
+            &[
+                "/usr/bin/perl",
+                "-w",
+                "/usr/sbin/dpkg-preconfigure",
+                "--apt",
+            ][..],
+            &["perl", "/usr/sbin/dpkg-preconfigure"],
+            &["perl", "-w", "-w", "/s", "-I/tmp"],
+        ] {
+            assert!(plain_interpreter(&argv(ok)), "{ok:?}");
+        }
+        for not in [
+            &["perl", "-I/tmp", "/usr/sbin/dpkg-preconfigure"][..],
+            &["perl", "-w", "-Mx", "/s"],
+            &["perl", "-d", "/s"],
+            &["perl", "-x", "/s"],
+            &["perl", "--", "/s"],
+            &["perl", "-w"],
+            &["perl"],
+            &[],
+        ] {
+            assert!(!plain_interpreter(&argv(not)), "{not:?}");
+        }
+    }
+
+    /// The review of #690 (F4d, named): the container engine asked to fetch
+    /// an image, no more.
+    #[test]
+    fn the_container_engine_asked_to_fetch_only() {
+        let argv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for ok in [
+            &["podman", "pull", "alpine"][..],
+            &["/usr/bin/podman", "run", "--rm", "alpine", "true"],
+            &["podman", "create", "x"],
+            &["podman", "build", "."],
+            &["podman", "image", "pull", "x"],
+            &["podman", "image", "build", "."],
+            &["podman", "container", "run", "x"],
+        ] {
+            assert!(container_engine_fetches(&argv(ok)), "{ok:?}");
+        }
+        for not in [
+            &["podman", "push", "x"][..],
+            &["podman", "image", "push", "x"],
+            &["podman", "manifest", "push", "x"],
+            &["podman", "image", "scp", "x", "h::"],
+            &["podman", "login", "r"],
+            &["podman", "cp", "/etc/shadow", "c:/"],
+            &["podman", "--remote", "build", "."],
+            &["podman", "--url", "ssh://h", "pull", "x"],
+            &["podman", "-c", "h", "pull", "x"],
+            &["podman"],
+            &[],
+            &["docker", "pull", "x"],
+            &["podman2", "pull", "x"],
+        ] {
+            assert!(!container_engine_fetches(&argv(not)), "{not:?}");
         }
     }
 
