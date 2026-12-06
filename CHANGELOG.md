@@ -474,9 +474,10 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     library for auditing (`DT_AUDIT`, `DT_DEPAUDIT`), as the agent reads
     its dynamic section from the host's file; a file it cannot read or
     parse gets no exemption. `GLIBC_TUNABLES` in the loader's environment
-    is refused like any other `LD_` variable. Such a trace maps the file
-    and runs none of its code or of its libraries' (the loader still loads
-    an auditing library the file names, hence that read): recorded Medium,
+    is refused like any other `LD_` variable. Such a trace, of a file
+    naming no auditing library, maps the file and its libraries and runs
+    none of their code (glibc's list mode loads and runs the auditing
+    libraries a file names, and only those: hence that read): recorded Medium,
     never killed — in COMBAT R003 asked a `KillProcessTree` for it, and a
     live trace would have failed the initramfs. Any other loader exec of a
     staged file — whatever its parent or lineage, whoever runs it (a

@@ -1249,9 +1249,9 @@ COMBAT:
   `LD_WARN`/`LD_BIND_NOW` with a value, `GLIBC_TUNABLES`, a loader option,
   an environment past 32 KiB or 128 reads, a traced process, a user's
   `ldd`, root's outside a dracut tree, a traced file naming an auditing
-  library) is judged as a run and killed where the posture kills — and
-  so is any direct exec from `/var/tmp` or `/dev/shm`, a program named
-  as the loader there or in a memfd included, whatever its arguments.
+  library) is judged as a run and killed where the posture kills; a
+  program staged in `/var/tmp` or `/dev/shm`, or a memfd, named as the
+  loader is judged as the staged exec it is, whatever its arguments.
   The loader's `--list` of a staged or fileless file is judged as a run
   too (it runs the libraries the file names for auditing); `--verify`
   stays a Low record. **Note:** a user's `ldd`, or `ld.so --list`, of a
