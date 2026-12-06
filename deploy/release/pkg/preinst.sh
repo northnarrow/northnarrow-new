@@ -91,7 +91,7 @@ cat > "$script" <<'NN_INSTALL_SH'
 @INSTALL_SH@
 NN_INSTALL_SH
 rc=0
-NN_PKG_PENDING="$pending" BIN_DIR="$bindir" REPO_ROOT=/nonexistent bash "$script" "$step" || rc=$?
+NN_PKG_PENDING="$pending" BIN_DIR="$bindir" REPO_ROOT=/nonexistent bash -p "$script" "$step" || rc=$?
 rm -f "$script"
 if [ "$rc" -ne 0 ]; then
     echo "northnarrow: could not stop the running agent for the package operation (the reason above); nothing was replaced." >&2
