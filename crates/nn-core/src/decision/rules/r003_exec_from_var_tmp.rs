@@ -693,11 +693,22 @@ mod tests {
                     "/home/u/ld.so",
                     &["/home/u/ld.so", "/proc/self/fd/4"],
                 ),
+                // an unlinked file (O_TMPFILE) named as the loader, run
+                // through its descriptor
+                (
+                    "/dev/fd/3",
+                    "/home/u/ld-linux-x86-64.so.2 (deleted)",
+                    &["ld.so", "--list", "/proc/self/fd/4"],
+                ),
             ] {
                 let mut e = spawn_full("ld.so", filename, uid, argv, "bash");
                 if let Event::ProcessSpawn { exe, .. } = &mut e {
                     exe.path = path.into();
-                    exe.flags = KNOWN | MEMFD | DELETED | TRACED;
+                    exe.flags = KNOWN | DELETED | TRACED;
+                    // a memfd, but for the unlinked file's own exec
+                    if !path.starts_with("/home/u/ld-linux") {
+                        exe.flags |= MEMFD;
+                    }
                 }
                 let v = rule_on(&t, "R004_ExecFromProcSelfFd", &e);
                 if v.as_ref().map(|v| (v.action.clone(), v.severity))

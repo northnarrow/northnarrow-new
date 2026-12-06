@@ -289,8 +289,11 @@ pub struct LddTrace(Option<LddTraceHost>);
 #[derive(Clone)]
 struct LddTraceHost {
     tree: Arc<dyn Fn(&str) -> bool + Send + Sync>,
-    names_an_auditor: Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>,
+    names_an_auditor: AuditorRead,
 }
+
+/// [`LddTraceHost`]'s read of a file's auditing libraries.
+type AuditorRead = Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>;
 
 impl LddTrace {
     /// The check on `lineage`'s host.
