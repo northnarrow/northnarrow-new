@@ -624,11 +624,9 @@ mod tests {
     /// boot-time step's refusal — once its audit log exists.
     #[test]
     fn the_agent_s_start_signs_the_rollback_and_the_refusal() {
-        let src = std::fs::read_to_string(concat!(
-            env!("NN_REPO_ROOT"),
-            "/agent/src/boot/evidence.rs"
-        ))
-        .unwrap();
+        let src =
+            std::fs::read_to_string(concat!(env!("NN_REPO_ROOT"), "/agent/src/boot/evidence.rs"))
+                .unwrap();
         let flat = src.split_whitespace().collect::<Vec<_>>().join(" ");
         let at = |call: &str| {
             flat.find(&format!(

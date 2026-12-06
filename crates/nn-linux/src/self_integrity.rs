@@ -2734,6 +2734,9 @@ impl Checker {
                 Finding {
                     kind: if m.to.is_some() {
                         "own_dropin_moved"
+                    } else if crate::host_dropins::why_sets_hostile_env(&m.detail()) {
+                        // lot 2.8i (the review of #689, F1): kept, and hostile
+                        UNIT_ENV_HOSTILE
                     } else {
                         "own_dropin_not_moved"
                     },
@@ -2769,7 +2772,14 @@ impl Checker {
         ) {
             self.report_once(
                 Finding {
-                    kind: "own_dropin_preinstall_harmful",
+                    // lot 2.8i (the review of #689, F1; its lab): bash's
+                    // start-up variables or the loader's injection set by
+                    // such a drop-in of ours — high, as the round's
+                    kind: if crate::host_dropins::why_sets_hostile_env(&h.why) {
+                        UNIT_ENV_HOSTILE
+                    } else {
+                        "own_dropin_preinstall_harmful"
+                    },
                     detail: format!(
                         "{}: {}; not moved (it predates the install): remove it, or move it out \
                          inside a trusted-installer window (UPGRADE_NOTES_WAVE4.md §9)",
@@ -8687,6 +8697,24 @@ mod tests {
             .find("crate::host_dropins::manager_env_findings(")
             .expect("the manager's environment read by the round");
         assert!(body[m..].contains("kind: UNIT_ENV_HOSTILE,"));
+        // a drop-in of our own units' directories the round does not move
+        // (from before the install, or not movable): high too (the lab of
+        // the review of #689: one written while the agent was down was
+        // signed `own_dropin_preinstall_harmful`, not high)
+        let flat = code.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains(
+            "kind: if crate::host_dropins::why_sets_hostile_env(&h.why) { UNIT_ENV_HOSTILE } else { \"own_dropin_preinstall_harmful\" },"
+        ));
+        assert!(flat.contains(
+            "} else if crate::host_dropins::why_sets_hostile_env(&m.detail()) { // lot 2.8i (the review of #689, F1): kept, and hostile UNIT_ENV_HOSTILE } else { \"own_dropin_not_moved\" },"
+        ));
+        assert!(crate::host_dropins::why_sets_hostile_env(
+            "at the agent's start, there before the agent was installed, sets \
+             Environment=BASH_ENV=/x SHELLOPTS=noexec: BASH_ENV set in our units' environment"
+        ));
+        assert!(!crate::host_dropins::why_sets_hostile_env(
+            "sets Environment=FOO=1: FOO set in our units' environment"
+        ));
     }
 
     /// Fix round 3 of #567: the round reads the held pins outside a window

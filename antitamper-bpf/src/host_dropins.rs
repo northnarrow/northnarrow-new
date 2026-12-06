@@ -285,14 +285,20 @@ pub fn dangerous_env(var: &str) -> bool {
 /// `DefaultEnvironment=`: hostile, signed high (`unit_env_hostile`), not
 /// only harmful. Our units unset them all the same.
 pub fn sets_shell_env(h: &Harm) -> bool {
-    // the reason [`harms`] gives: "<var> set in our units' environment",
-    // after "as PID 1's DefaultEnvironment=, " for the manager's
     h.kind == Kind::Harmful
         && matches!(h.directive.as_str(), "Environment" | "EnvironmentFile")
-        && h.why
-            .find(" set in our units' environment")
-            .and_then(|i| h.why[..i].rsplit(' ').next())
-            .is_some_and(|var| HOSTILE_ENV.contains(&var))
+        && why_sets_hostile_env(&h.why)
+}
+
+/// Whether a harm's words name one of [`HOSTILE_ENV`] set for our units:
+/// the reason [`harms`] gives, "<var> set in our units' environment"
+/// (after "as PID 1's DefaultEnvironment=, " for the manager's) — also
+/// inside the record of a drop-in of our own units' directories that the
+/// round does not move (one from before the install).
+pub fn why_sets_hostile_env(why: &str) -> bool {
+    why.find(" set in our units' environment")
+        .and_then(|i| why[..i].rsplit(' ').next())
+        .is_some_and(|var| HOSTILE_ENV.contains(&var))
 }
 
 /// The names [`sets_shell_env`] and [`manager_env_hostile`] judge hostile.

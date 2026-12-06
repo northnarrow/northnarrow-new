@@ -922,10 +922,13 @@ not cause as an incident.
   pinned (it refuses then), in the masked boot it names. Killed before
   the step is armed, nothing is aside: the new version starts at the next
   boot and its `rollback.sh` stays pending (a later `install.sh` warns).
-  Killed (or a power cut) in the few seconds between the restore's last
-  file and the restored agent's start, the previous version starts at the
-  next boot with no `upgrade_rolled_back` record: the record is the
-  system log's line, when it reached the disk. Rolled back to a version
+  Killed (or a power cut, or a reboot) in the few seconds between the
+  restore's last file and the restored agent's start, the previous
+  version starts at the next boot with no `upgrade_rolled_back` record:
+  the record is the system log's line, when it reached the disk. (A
+  reboot asked while a rollback runs can let it finish during the
+  shutdown, with the same result — the files back, no record: measured in
+  the lab, lot 2.8i.) Rolled back to a version
   older than lot 2.8i, whose agent's unit does not wait for the step, a
   kill between the restore of the agent's unit and the watchdog's lets the
   restored agent start beside the new version's watchdog unit; the step
