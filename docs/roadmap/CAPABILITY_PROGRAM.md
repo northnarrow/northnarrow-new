@@ -17520,7 +17520,9 @@ no level changed.
   anything goes aside (the round-2 lab found the step's write refused in
   7 take-downs of 7 once the new agent stood down: its pinned hooks keep
   its directories closed to a new entry; on AlmaLinux 9 the rollback was
-  then left incomplete by the watchdog's restart loop); the unit
+  then left incomplete by the watchdog's restart loop — and, once armed,
+  by the take-down's single look at the units falling on one of that
+  loop's starts: it now waits up to 10 s for a quiet moment); the unit
   runs it as `ExecStartPre=-+/bin/bash -p` (no `bash -c`); the agent's
   unit does not start while it is armed; the restore puts the role
   binaries back after every other file, then the units, and empties the
@@ -17533,7 +17535,10 @@ no level changed.
   loader's injection — set for our units (a drop-in,
   `DefaultEnvironment=`, `systemctl set-environment`) is signed High
   (`unit_env_hostile`), a drop-in of our units' own directories that the
-  round keeps (one from before the install) included. Also: the handover's two known refusals of the
+  round keeps (one from before the install) included. A watchdog started
+  while the new agent releases the predecessor's set is no longer signed
+  `upgrade_handover_family` `refused` (the set's pins already going: the
+  release says so first, the family thread stops). Also: the handover's two known refusals of the
   old set carry a note in their record; a frozen name's temporary that
   does not exist yet is signed with its directory's key and named by its
   directory's frozen names (no more `0:0`); ldconfig's auxiliary cache,

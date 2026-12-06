@@ -465,7 +465,14 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     30 s for the restored agent), once the transaction's state, copies and
     role binaries match the digests it carries — otherwise nothing is
     restored and the agent signs `upgrade_rollback_refused` (High); the
-    restored agent signs `upgrade_rolled_back`.
+    restored agent signs `upgrade_rolled_back`. The take-down waits up to
+    10 s for a moment when neither new unit has a process (a watchdog that
+    does not start is restarted every 2 s on systemd older than 254, each
+    start running the armed step for a moment) instead of looking once.
+  - A watchdog that starts while the new agent releases the predecessor's
+    set is no longer signed `upgrade_handover_family` `refused` (the set's
+    pins already going): the release says so before its first unlink, and
+    the handover's family thread then admits no more there.
   - Our units unset bash's start-up variables (`BASH_ENV`, `SHELLOPTS`…)
     with the loader's, and every bash a unit or a package hook of ours
     starts runs with `-p`; such a variable (or the loader's injection) set

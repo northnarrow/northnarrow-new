@@ -479,7 +479,16 @@ goes aside:
   back to <version> at boot`). A restore that fails or is cut again
   leaves the step armed for the next boot.
 
-LAB_PLACEHOLDER_POWER_CUT
+Measured in the lab (lot 2.8i, Ubuntu 24.04 and AlmaLinux 9, the file
+systems' periodic flushes held off so that only the rollback's own
+`fsync`s carried its state): the guest's power cut — QEMU stopped from
+the host, nothing flushed — right after the role binaries went aside and
+in the middle of the restore, and an immediate reboot (SysRq `b`, no
+sync) while the boot-time step restored: each time the following boot
+finished the rollback, both units came back with the previous version,
+and the restored agent signed `upgrade_rolled_back` once. A rollback
+left incomplete with the step armed (its exit 4) was finished the same
+way by a plain reboot.
 
 The transaction directory stays (`rollback.sh.done` beside the copies):
 remove it once you have read the record. What this does not cover (a cut

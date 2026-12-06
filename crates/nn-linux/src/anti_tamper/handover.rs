@@ -1040,21 +1040,30 @@ pub fn open_family_log(
     }));
 }
 
-/// Lot 2.8i (the lab of #689, round 2): set by this start's release of the
-/// predecessor's set before its first unlink ([`mark_releasing`]): the
-/// family thread then admits no more there, and an admission that failed
-/// because the set's pins were going is not a refusal (no record).
-static PREDECESSOR_RELEASING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+/// Lot 2.8i (the lab of #689, round 2): said by this start's release of
+/// the predecessor's set before its first unlink ([`ReleaseBegun::mark`]):
+/// the family thread then admits no more there, and an admission that
+/// failed because the set's pins were going is not a refusal (no record).
+/// A handle handed on (no static): the start makes it, the family thread
+/// and the release hold it.
+#[derive(Debug, Default)]
+pub struct ReleaseBegun(std::sync::atomic::AtomicBool);
 
-/// Lot 2.8i: the predecessor's set is being released by this start (said
-/// before its first unlink).
-pub fn mark_releasing() {
-    PREDECESSOR_RELEASING.store(true, std::sync::atomic::Ordering::SeqCst);
-}
+impl ReleaseBegun {
+    /// Not begun.
+    pub fn new() -> ReleaseBegun {
+        ReleaseBegun::default()
+    }
 
-fn releasing() -> bool {
-    PREDECESSOR_RELEASING.load(std::sync::atomic::Ordering::SeqCst)
+    /// The release begins (before its first unlink).
+    pub fn mark(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the release began.
+    pub fn begun(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// Lot 2.8i (the lab of #689, round 2: a watchdog started while this start
@@ -1072,7 +1081,7 @@ pub enum FamilyFailure {
 }
 
 /// [`FamilyFailure`] for an admission of `p` that failed: `releasing`, the
-/// release begun ([`mark_releasing`]); `failed`, the pid already signed.
+/// release begun ([`ReleaseBegun`]); `failed`, the pid already signed.
 pub fn family_failure(releasing: bool, failed: Option<u32>, p: u32) -> FamilyFailure {
     if releasing {
         FamilyFailure::Stop
@@ -1099,6 +1108,7 @@ pub fn spawn_handover_family(
     dir: PathBuf,
     watchdog: Option<super::ExeIdentity>,
     sink: Arc<FamilySink>,
+    release: Arc<ReleaseBegun>,
 ) {
     let spawned = std::thread::Builder::new()
         .name("nn-handover-fam".into())
@@ -1109,7 +1119,7 @@ pub fn spawn_handover_family(
             let attached = std::time::Instant::now();
             let mut done: Option<u32> = None;
             let mut failed: Option<u32> = None;
-            while !releasing()
+            while !release.begun()
                 && antitamper_bpf::kernel_roots::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
             {
                 let slot = || {
@@ -1157,7 +1167,7 @@ pub fn spawn_handover_family(
                             );
                             done = Some(p);
                         }
-                        Err(why) => match family_failure(releasing(), failed, p) {
+                        Err(why) => match family_failure(release.begun(), failed, p) {
                             FamilyFailure::Sign => {
                                 tracing::warn!(watchdog_pid = p, dir = %set, error = %why, "anti-tamper handover: the watchdog NOT made family in the handover's set (retried)");
                                 sink.record(
@@ -3293,12 +3303,12 @@ mod tests {
         let src = include_str!("handover.rs");
         let spawn = &src[src.find("pub fn spawn_handover_family(").unwrap()..];
         let spawn = &spawn[..spawn.find("\n}\n").unwrap()];
-        assert!(spawn.contains("while !releasing()"));
-        assert!(spawn.contains("Err(why) => match family_failure(releasing(), failed, p) {"));
+        assert!(spawn.contains("while !release.begun()"));
+        assert!(spawn.contains("Err(why) => match family_failure(release.begun(), failed, p) {"));
         assert!(spawn.contains("FamilyFailure::Stop => {"));
         let attach = include_str!(concat!(env!("NN_REPO_ROOT"), "/agent/src/boot/attach.rs"));
         let mark = attach
-            .find("nn_linux::anti_tamper::handover::mark_releasing();")
+            .find("if let Some(r) = &release_begun {\n                r.mark();\n            }")
             .expect("the release marks itself");
         let word = attach
             .find("ho::write_state(state_path, &ho::State::Releasing(g))")
