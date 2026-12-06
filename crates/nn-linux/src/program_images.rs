@@ -515,16 +515,11 @@ pub fn refresh_under(root: &Path) -> usize {
 /// initramfs build runs `ldd` with it. At most once a second (an exec of a
 /// program named as the loader costs no more).
 pub fn record_loaders_if_unknown(root: &Path, id: (u64, u64)) -> usize {
-    if id == (0, 0) || program_identity::installed_kind(id) == Some(ProgramKind::Loader) {
-        return 0;
-    }
+    if id == (0, 0)
+        || program_identity::installed_kind(id) == Some(ProgramKind::Loader)
+        || !loaders_due()
     {
-        let mut last = LOADERS_RECORDED.lock();
-        let now = Instant::now();
-        if last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1)) {
-            return 0;
-        }
-        *last = Some(now);
+        return 0;
     }
     LOADER_PATHS
         .iter()
@@ -537,6 +532,19 @@ pub fn record_loaders_if_unknown(root: &Path, id: (u64, u64)) -> usize {
 
 /// When [`record_loaders_if_unknown`] last read the loaders.
 static LOADERS_RECORDED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Whether [`record_loaders_if_unknown`] may read the loaders now (none
+/// read in the last second), the time taken if so: the lock is held to look
+/// and to publish only, never across the read.
+fn loaders_due() -> bool {
+    let mut last = LOADERS_RECORDED.lock();
+    let now = Instant::now();
+    if last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1)) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
 
 /// [`refresh_under`] the host's root: the agent's start and every minute.
 /// Lot 2.7: and [`judge_next_start`].

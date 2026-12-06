@@ -1319,7 +1319,10 @@ fn ldd_s_trace_mode_is_the_kernel_s_read_at_the_exec_alone() {
             "let [_, file] = argv.as_slice() else",
             "*uid == 0",
             "!*argv_truncated",
-            "tree(file)",
+            "(h.tree)(file)",
+            // the traced file names no auditing library, as the agent read
+            // it: an unread file (`None`) is no exemption
+            "(h.names_an_auditor)(file) == Some(false)",
         ],
     )
     .unwrap();
@@ -1336,9 +1339,10 @@ fn ldd_s_trace_mode_is_the_kernel_s_read_at_the_exec_alone() {
     in_order(
         &rules,
         &[
-            "pub fn of<H: DecisionHost>(lineage: crate::posture::lineage::AuthSessionTracker<H>) -> Self {\n        LddTrace(",
+            "pub fn of<H: DecisionHost>(lineage: crate::posture::lineage::AuthSessionTracker<H>) -> Self {\n        let read = lineage.clone();\n        LddTrace(Some(LddTraceHost {",
             "crate::fim::rules::dracut_staging_dir(file)",
             ".is_some_and(|dir| lineage.is_root_private_host_dir(dir))",
+            "names_an_auditor: Arc::new(move |file| read.host_file_names_an_auditor(file)),",
             "let ldd = lineage.clone().map(LddTrace::of).unwrap_or_default();",
         ],
     )
