@@ -625,8 +625,8 @@ mod tests {
     #[test]
     fn the_agent_s_start_signs_the_rollback_and_the_refusal() {
         let src = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../agent/src/boot/evidence.rs"
+            env!("NN_REPO_ROOT"),
+            "/agent/src/boot/evidence.rs"
         ))
         .unwrap();
         let flat = src.split_whitespace().collect::<Vec<_>>().join(" ");

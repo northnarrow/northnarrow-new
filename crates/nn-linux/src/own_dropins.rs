@@ -1951,7 +1951,16 @@ mod tests {
                 "XTABLES_LIBDIR",
                 "IPTABLES_LIB_DIR",
                 "RPM_CONFIGDIR",
-                "NOTIFY_SOCKET"
+                "NOTIFY_SOCKET",
+                // lot 2.8i (the review of #689, F1): bash's start-up
+                // variables, unset by every unit of ours
+                "BASH_ENV",
+                "ENV",
+                "SHELLOPTS",
+                "BASHOPTS",
+                "PS4",
+                "CDPATH",
+                "GLOBIGNORE"
             ]
         );
         // the last review of #497 (RC2)
