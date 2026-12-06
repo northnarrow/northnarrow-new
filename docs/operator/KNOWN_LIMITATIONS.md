@@ -1703,7 +1703,16 @@ not cause as an incident.
   shows at that name) — root can run its code in many other ways. An
   environment past 32 KiB or 128 reads (one per variable, one more for
   each further 4 KiB of a long one), or a loader run under another name,
-  is never a trace (judged as run: a false kill, not a miss). __ENVMARGIN__
+  is never a trace (judged as run: a false kill, not a miss). Measured
+  on a real dracut build (lab of lot 2.8j's second fix round): the
+  loader's environment in dracut's runs holds 92 reads (3.4 KiB) under
+  `sudo` on AlmaLinux 9 and 105 (3.8 KiB) under `sudo -E` from a
+  26-variable shell__U24MARGIN__ — dracut exports some 80 variables of
+  its own. The bytes have ample room; the count does not: a `sudo -E`
+  (of `dracut`, or of a package manager whose kernel package runs it)
+  from a session of about 50 variables or more crosses 128, and dracut's
+  traces are then judged as runs (killed in COMBAT, an initramfs left
+  without some libraries) — run such builds under plain `sudo`.
   *Evidence:*
   `dracut_s_trace_of_a_file_naming_an_auditing_library_is_judged_as_a_run`;
   `a_host_file_s_auditing_libraries_are_read_from_its_dynamic_section`;
