@@ -651,7 +651,9 @@ mod tests {
                             exe.flags |= TRACED;
                         }
                         let v = rule_on(&t, id, &e);
-                        if v.as_ref().map(|v| v.action.clone()) != Some(ResponseAction::KillProcessTree) {
+                        if v.as_ref().map(|v| v.action.clone())
+                            != Some(ResponseAction::KillProcessTree)
+                        {
                             missed.push(format!("{id} uid {uid} {argv:?}: {v:?}"));
                         }
                     }
@@ -763,15 +765,18 @@ mod tests {
                     Severity::Medium,
                 ),
                 ("/dev/shm/x", "R002_ExecFromDevShm", Severity::High),
-                ("/proc/self/fd/3", "R004_ExecFromProcSelfFd", Severity::Critical),
+                (
+                    "/proc/self/fd/3",
+                    "R004_ExecFromProcSelfFd",
+                    Severity::Critical,
+                ),
             ] {
                 for (mode, want) in [
                     ("--list", (ResponseAction::KillProcessTree, sev)),
                     ("--verify", (ResponseAction::Log, Severity::Low)),
                 ] {
                     for pump in [0, LOADER_NO_AUDIT] {
-                        let mut e =
-                            crate::decision::rules::testutil::via_loader(&[ld, mode, file]);
+                        let mut e = crate::decision::rules::testutil::via_loader(&[ld, mode, file]);
                         if let Event::ProcessSpawn { uid: u, exe, .. } = &mut e {
                             *u = uid;
                             exe.flags |= pump | TRACED;

@@ -1156,12 +1156,9 @@ pub mod testutil {
         if let Event::ProcessSpawn { exe, filename, .. } = &mut e {
             let path = exe.path_or(filename).to_string();
             // one identity per path, never (0, 0)
-            let ino = path
-                .bytes()
-                .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-                    (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
-                })
-                | 1;
+            let ino = path.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+            }) | 1;
             record_installed(InstalledImage {
                 id: (0x10ad, ino),
                 len: 0,
@@ -2067,7 +2064,12 @@ mod tests {
         let listed: [(u32, &[&str], &str, Severity); 3] = [
             (57_871, &[ld, "--list", "/tmp/x"], r1, Severity::Medium),
             (57_874, &[ld, "--list", "/dev/shm/x"], r2, Severity::High),
-            (57_875, &[ld, "--list", "/proc/self/fd/3"], r4, Severity::Critical),
+            (
+                57_875,
+                &[ld, "--list", "/proc/self/fd/3"],
+                r4,
+                Severity::Critical,
+            ),
         ];
         for (key, argv, rule, sev) in listed {
             only(
@@ -2188,7 +2190,14 @@ mod tests {
             if let nn_model::Event::ProcessSpawn { exe, .. } = &mut by_name {
                 exe.flags &= !common::wire::exe::exe_flags::KNOWN;
             }
-            only(&by_name, false, r1, KillProcessTree, Severity::Medium, false);
+            only(
+                &by_name,
+                false,
+                r1,
+                KillProcessTree,
+                Severity::Medium,
+                false,
+            );
         }
         // … or a file a user placed in a system tree under the loader's name
         // (`/nix/store`, `/opt`): its path is no identity

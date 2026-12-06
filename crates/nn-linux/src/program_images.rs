@@ -1646,6 +1646,32 @@ mod tests {
     /// its process's root or working directory, each mount judged by that
     /// process's own table when no host table shows it (a container's
     /// mounts) — opened when the host's tables show its file system.
+    /// Named test (lot 2.8j, the re-check 1 of #690, N1): the rules take
+    /// the system's loader by its identity, so an exec of a loader not known
+    /// yet (the C library upgraded a moment before a kernel's initramfs
+    /// build) records the distributions' loaders again at once — at most
+    /// once a second, and never for an identity already known.
+    #[test]
+    fn a_loader_not_known_yet_is_recorded_at_its_exec() {
+        let root = tempfile::TempDir::new().unwrap();
+        let r = root.path();
+        std::fs::create_dir_all(r.join("lib64")).unwrap();
+        std::fs::write(r.join("lib64/ld-linux-x86-64.so.2"), b"\x7fELF loader").unwrap();
+        let m = std::fs::metadata(r.join("lib64/ld-linux-x86-64.so.2")).unwrap();
+        let id = kernel_id(&m);
+        // a second's turn of its own: the clock may have been taken
+        std::thread::sleep(Duration::from_millis(1100));
+        assert_eq!(record_loaders_if_unknown(r, (id.0, id.1 ^ 0x5eed)), 1);
+        assert_eq!(
+            program_identity::installed_kind(id),
+            Some(ProgramKind::Loader)
+        );
+        // known now: nothing read
+        assert_eq!(record_loaders_if_unknown(r, id), 0);
+        // no identity: nothing read
+        assert_eq!(record_loaders_if_unknown(r, (0, 0)), 0);
+    }
+
     #[test]
     fn a_loader_s_operand_is_judged_by_its_process_s_own_mounts() {
         let t = tempfile::tempdir().unwrap();
