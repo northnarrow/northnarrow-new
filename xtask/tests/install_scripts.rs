@@ -12920,6 +12920,56 @@ fn a_rollback_killed_after_the_move_aside_is_finished_at_the_next_boot() {
     }
 }
 
+/// Named test (lot 2.8i; the review of #689, F2): a boot-time run's restore
+/// is on disk (the restored files' directory synced) before its step is
+/// emptied, and the step's emptying on disk before its rollback.sh is
+/// marked done: a power cut anywhere in it leaves the step armed (the next
+/// boot runs it again) or every file back.
+#[test]
+fn a_boot_restore_is_on_disk_before_its_step_is_emptied_and_marked_done() {
+    let (dir, txn, _) = resume_case("rollback-boot-durable", true);
+    fs::write(dir.join("boot_id"), "boot-a\n").unwrap();
+    let (_, out, err) = write_resume(&dir, &txn, "HANDOVER=1\nPKG_HANDOVER=1");
+    assert!(out.contains("armed=0"), "{out}{err}");
+    stub_sync(&dir, &txn);
+    let step = step_of(&dir);
+    let (st, out, err) = run_resume(&dir, &step, &["--at-boot"], Some("boot-b"));
+    assert_eq!(st, 0, "{out}{err}");
+    let log = fs::read_to_string(dir.join("synced")).unwrap();
+    let lines: Vec<&str> = log.lines().collect();
+    let bin = dir.join("bin").display().to_string();
+    let etc = dir.join("etc").display().to_string();
+    let t = txn.display().to_string();
+    let args = |l: &str| -> Vec<String> {
+        l.split(" | ")
+            .next()
+            .unwrap_or("")
+            .split(' ')
+            .map(str::to_string)
+            .collect()
+    };
+    let emptied = lines
+        .iter()
+        .position(|l| args(l).contains(&etc) && l.contains(" step=0 "))
+        .unwrap_or_else(|| panic!("the step's emptying not synced:\n{log}"));
+    let done = lines
+        .iter()
+        .position(|l| args(l).contains(&t) && l.contains("rollback.sh=n"))
+        .unwrap_or_else(|| panic!("rollback.sh's `.done` not synced:\n{log}"));
+    assert!(
+        lines[..emptied]
+            .iter()
+            .any(|l| args(l).contains(&bin) && l.ends_with("agent=y")),
+        "the restored role binaries' directory not synced before the step's emptying:\n{log}"
+    );
+    assert!(emptied < done, "{log}");
+    assert!(
+        lines[..emptied].iter().all(|l| l.contains("rollback.sh=y")),
+        "{log}"
+    );
+    assert_eq!(fs::read(&step).unwrap(), b"");
+}
+
 /// Named test (lot 2.8i; the review of #689, F2): the rollback's state is
 /// on disk before anything goes aside — the backups and the state (their
 /// filesystem), then rollback.sh before its name, its directory after; the
