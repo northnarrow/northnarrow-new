@@ -409,7 +409,7 @@ const PROC_MODULES: &str = "/proc/modules";
 /// `m` (kmod's form of a module's name) is one of [`START_CHECK_MODULES`],
 /// the whole name.
 fn is_check_module(m: &str) -> bool {
-    START_CHECK_MODULES.iter().any(|k| *k == m)
+    START_CHECK_MODULES.contains(&m)
 }
 
 /// The review of #690 (F4e): how long the start's check waits for `nft`
