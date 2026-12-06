@@ -17544,7 +17544,7 @@ no level changed.
   directory's frozen names (no more `0:0`); ldconfig's auxiliary cache,
   read by ldconfig as the libraries' names and kinds, is frozen in a
   window. Sixty-three mutants of the new decisions, each caught by a named
-  test (one after a new test input).
+  test (one after a new test input); after the review, forty-four more.
   - Lab, as measured (2026-12-05, our own guests; on Ubuntu 24.04 and
     AlmaLinux 9 `main`'s build installed first, then the lot's release
     tree; on Ubuntu 26.04 the lot's build only; the whole signed record of
@@ -17586,3 +17586,39 @@ no level changed.
     on AlmaLinux 9 the soft egress's `nft` failure. Each guest ended with
     the agent uninstalled under a tty, nothing left, the guest powered
     off.
+  - Lab after the review of #689, as measured (2026-12-06, our own
+    guests, one at a time; Ubuntu 24.04 and AlmaLinux 9 with `main`'s
+    build installed first, before the last two fixes; Debian 13 (6.12)
+    with the lot's build on the final code):
+
+    | case | Ubuntu 24.04 (6.8) | AlmaLinux 9 (5.14) | Debian 13 (6.12) |
+    |---|---|---|---|
+    | U1 the upgrade from `main`'s build, with a handover; then the benign harness | complete; every case passed | the same | (the lot's build); every case passed |
+    | ENVSET `BASH_ENV`, `ENV`, `SHELLOPTS=noexec` set in the manager's environment, then a watchdog start | none in the watchdog's environment, the hostile file never run; `unit_env_hostile` High (3), cleared once unset | the same | the same |
+    | U2 a forced failed upgrade | rolled back (exit 3), the step armed before the stop | exit 4: the take-down's one look at the units fell on a start of the watchdog's restart loop (the reason for the wait); a plain reboot finished it, signed | rolled back (exit 3) |
+    | R1 a user's 33,000 mapping calls held; a window asked; U2R the forced failure while held | 28,672 held, 4,328 refused (`EAGAIN`); the window granted at its first ask; rolled back (exit 3), signed | (the agent down after U2: not measured) | the same as Ubuntu 24.04 |
+    | KILL with a hostile drop-in on our watchdog (`BASH_ENV`, `ENV`), then a boot | finished at the boot, in its scope, no fork refused; the hostile file never run; the drop-in `unit_env_hostile` High | the same (the boot that finished U2, and two kills of `install.sh` after the aside) | the same |
+    | a power cut after the aside (QEMU stopped from the host, nothing flushed) | the next boot finished it, signed once | the same | the same |
+    | a power cut in the middle of the restore (the same) | the same | the same | — |
+    | SysRq `b` (no sync) while the boot-time step restores | the next boot finished it, signed once | the same | — |
+    | STALE the step put back for a finished transaction (Ubuntu) or with a changed copy (AlmaLinux) | refused, `upgrade_rollback_refused` High once, nothing restored | the same | — |
+
+    The probe printed the window of R1 as refused: its check that the
+    `sudo` it started was alive failed while `sudo` ran as root for a
+    moment, and it stopped its own window; the signed records show the
+    grant at the first ask. On Ubuntu 24.04 the clean-up's upgrade signed
+    one `upgrade_handover_family` `refused` (the race fixed above). Every
+    other signed record is a case's own (`unit_env_hostile`,
+    `upgrade_rolled_back`, `upgrade_rollback_refused`, `boots_without_agent`
+    of the boot cut before the agent started, `watchdog_gone` and
+    `subsystem_degraded` of U2's stops, the predecessor's refusals carried
+    across each handover) or a known kind (the R1 flood's losses,
+    `capability_manifest_change`, `admin_key_on_host`, on Debian 13
+    systemd-networkd's sysctl monitor's `cgroup_bpf_foreign` once per
+    agent run); detections of
+    known kinds only (on AlmaLinux 9 `R003` ×128 from dracut's
+    `/var/tmp/dracut.*` and one `NN-L-FIM-025` High from
+    dracut-install's `arping` capability, `FIM-019`, `FIM-005`, `R011`,
+    `R018`, `CHAIN-008`, cloud-init's `R005`, one `NN-L-AT-001` per R1
+    hold). Each guest ended with the agent uninstalled
+    under a tty, nothing left, the guest powered off.
