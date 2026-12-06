@@ -506,6 +506,35 @@ pub fn refresh_under(root: &Path) -> usize {
         .count()
 }
 
+/// Lot 2.8j (the re-check 1 of #690, N1): the distributions' dynamic
+/// loaders under `root` recorded again now when `id`, an exec's image the
+/// rules may take as the loader, is no installed loader known — the rules
+/// take the system's loader by its identity only
+/// (`program_identity::system_loader`), and an upgrade of the C library
+/// replaces the loader's file a moment before a kernel package's
+/// initramfs build runs `ldd` with it. At most once a second (an exec of a
+/// program named as the loader costs no more).
+pub fn record_loaders_if_unknown(root: &Path, id: (u64, u64)) -> usize {
+    static LAST_SECOND: AtomicU64 = AtomicU64::new(u64::MAX);
+    if id == (0, 0) || program_identity::installed_kind(id) == Some(ProgramKind::Loader) {
+        return 0;
+    }
+    let now = START.elapsed().as_secs();
+    if LAST_SECOND.swap(now, Ordering::Relaxed) == now {
+        return 0;
+    }
+    LOADER_PATHS
+        .iter()
+        .map(|p| root.join(p.trim_start_matches('/')))
+        .filter_map(|p| kind_of(&p).and_then(|k| image_of(&p, k, root)))
+        .filter(|i| i.kind == ProgramKind::Loader)
+        .filter(|i| program_identity::record_installed(i.clone()))
+        .count()
+}
+
+/// The clock [`record_loaders_if_unknown`] counts its seconds by.
+static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
 /// [`refresh_under`] the host's root: the agent's start and every minute.
 /// Lot 2.7: and [`judge_next_start`].
 pub fn refresh() -> usize {

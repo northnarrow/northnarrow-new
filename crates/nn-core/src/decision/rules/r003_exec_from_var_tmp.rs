@@ -51,11 +51,19 @@ impl Rule for R003ExecFromVarTmp {
         let Event::ProcessSpawn { filename, exe, .. } = event else {
             return None;
         };
-        // Lot 370 (05-3.3): a program the dynamic loader runs from it (the
-        // review of #578: one it only lists, Low)
-        if let Some((p, use_)) =
-            crate::decision::rules::loader_staged(event, "/var/tmp/", &self.ldd)
-        {
+        // Review 61: the file the kernel executed, not the caller's string.
+        // Lot 355: a file of a user's program image (an AppImage's) is the
+        // image's, not staged in its mount point's directory.
+        // Lot 2.8j (the re-check 1 of #690, N1): the image first, as R001
+        // judges it — a staged program named as the loader (`ld.so`,
+        // `ld-linux-x86-64.so.2`) given `--list`, `--verify` or `ldd`'s
+        // environment is a staged exec, whatever its arguments say
+        let staged = crate::decision::rules::staging_judged_path(exe, filename)
+            .filter(|f| f.starts_with("/var/tmp/"));
+        let Some(filename) = staged else {
+            // Lot 370 (05-3.3): a program the dynamic loader runs from it
+            // (the review of #578: one it only checks, Low)
+            let (p, use_) = crate::decision::rules::loader_staged(event, "/var/tmp/", &self.ldd)?;
             if let Some(v) =
                 crate::decision::rules::loader_listed_record(self, event, "/var/tmp/", &p, use_)
             {
@@ -71,14 +79,7 @@ impl Rule for R003ExecFromVarTmp {
                      persistent staging location"
                 ),
             ));
-        }
-        // Review 61: the file the kernel executed, not the caller's string.
-        // Lot 355: a file of a user's program image (an AppImage's) is the
-        // image's, not staged in its mount point's directory.
-        let filename = crate::decision::rules::staging_judged_path(exe, filename)?;
-        if !filename.starts_with("/var/tmp/") {
-            return None;
-        }
+        };
         // lot 369: `go test`'s binary and `go run`'s program, by identity
         if self.go.runs(event, filename) {
             return Some(super::go_build_record(self, event, "/var/tmp/"));
@@ -208,6 +209,9 @@ mod tests {
             exe.fork_anchor = anchor;
             exe.flags |= env;
         }
+        // lot 2.8j (the re-check 1 of #690, R1): the file names no library
+        // for auditing as the host reads it (a test says otherwise)
+        crate::posture::host::testing::IdTestHost::set_file_names_an_auditor(file, Some(false));
         e
     }
 
@@ -607,6 +611,224 @@ mod tests {
     /// The kernel read the loader's environment whole and found no trace
     /// variable (`ldd`'s `--verify` run).
     const LOADER_READ_NO_TRACE: u32 = common::wire::exe::exe_flags::LOADER_ENV_READ;
+
+    /// Named test (lot 2.8j, the re-check 1 of #690, N1 — its probes P-A,
+    /// P-B, P-B2 and P-C made permanent): a program named as the loader
+    /// (`ld.so`, `ld-linux-x86-64.so.2`: lot 313's name rule), itself staged
+    /// in /tmp, /var/tmp or /dev/shm, or fileless (a memfd named as the
+    /// loader, by its own name or through a link in a home), run with
+    /// `--list`, `--verify` or nothing, by a user or by root — and root's
+    /// in a root-private dracut tree with `ldd`'s clean environment — is
+    /// judged by the image the kernel executed: killed (R001..R003), the
+    /// Critical kill (R004). On a72307a3 (and main 8dd5dd41) R002, R003
+    /// and R004 gave Log, Medium with `--list`/`--verify`. The control: the
+    /// system's loader (by identity) on a staged file keeps its verdicts
+    /// (`--verify` Low; dracut's trace Medium, no kill).
+    #[test]
+    fn a_staged_or_fileless_program_named_as_the_loader_is_judged_by_its_image() {
+        use crate::decision::rules::testutil::{kernel_exe, spawn_full};
+        use common::wire::exe::exe_flags::{DELETED, KNOWN, MEMFD};
+        const S: u64 = 1_000_000_000;
+        IdTestHost::set_dir_root_private(STAGING, true);
+        let (_p, t) = dracut_tracker(&[]);
+        let mut missed = Vec::new();
+        for uid in [1000, 0] {
+            for (dir, id) in [
+                ("/tmp", "R001_ExecFromTmp"),
+                ("/var/tmp", "R003_ExecFromVarTmp"),
+                ("/dev/shm", "R002_ExecFromDevShm"),
+            ] {
+                for name in ["ld.so", "ld-linux-x86-64.so.2"] {
+                    let exe = format!("{dir}/{name}");
+                    let arg = format!("{dir}/x");
+                    for argv in [
+                        vec![exe.as_str(), "--list", arg.as_str()],
+                        vec![exe.as_str(), "--verify", arg.as_str()],
+                        vec![exe.as_str(), arg.as_str()],
+                    ] {
+                        let mut e = kernel_exe(spawn_full(name, &exe, uid, &argv, "bash"));
+                        if let Event::ProcessSpawn { exe, .. } = &mut e {
+                            exe.flags |= TRACED;
+                        }
+                        let v = rule_on(&t, id, &e);
+                        if v.as_ref().map(|v| v.action.clone()) != Some(ResponseAction::KillProcessTree) {
+                            missed.push(format!("{id} uid {uid} {argv:?}: {v:?}"));
+                        }
+                    }
+                }
+            }
+            // fileless: a memfd named as the loader, by its own name (P-B)
+            // and through a link in a home (P-B2)
+            for (filename, path, argv) in [
+                (
+                    "/dev/fd/3",
+                    "/memfd:x/ld-linux-x86-64.so.2 (deleted)",
+                    &["x", "--list", "/proc/self/fd/4"][..],
+                ),
+                (
+                    "/home/u/ld.so",
+                    "/home/u/ld.so",
+                    &["/home/u/ld.so", "--list", "/proc/self/fd/4"],
+                ),
+                (
+                    "/home/u/ld.so",
+                    "/home/u/ld.so",
+                    &["/home/u/ld.so", "--verify", "/proc/self/fd/4"],
+                ),
+                (
+                    "/home/u/ld.so",
+                    "/home/u/ld.so",
+                    &["/home/u/ld.so", "/proc/self/fd/4"],
+                ),
+            ] {
+                let mut e = spawn_full("ld.so", filename, uid, argv, "bash");
+                if let Event::ProcessSpawn { exe, .. } = &mut e {
+                    exe.path = path.into();
+                    exe.flags = KNOWN | MEMFD | DELETED | TRACED;
+                }
+                let v = rule_on(&t, "R004_ExecFromProcSelfFd", &e);
+                if v.as_ref().map(|v| (v.action.clone(), v.severity))
+                    != Some((ResponseAction::KillProcessTree, Severity::Critical))
+                {
+                    missed.push(format!("R004 uid {uid} {path} {argv:?}: {v:?}"));
+                }
+            }
+        }
+        // root's program named as the loader in a root-private dracut tree,
+        // `ldd`'s command line and clean environment (P-C)
+        let fake = "/var/tmp/dracut.Ab12Cd/initramfs/ld-linux-x86-64.so.2";
+        let file = "/var/tmp/dracut.Ab12Cd/initramfs/usr/bin/arping";
+        let mut e = trace(950, file, 1, 11 * S, 0, TRACED);
+        if let Event::ProcessSpawn {
+            argv,
+            filename,
+            exe,
+            ..
+        } = &mut e
+        {
+            *argv = vec![fake.to_string(), file.to_string()];
+            *filename = fake.into();
+            exe.path = fake.into();
+            exe.ino ^= 0x5eed;
+        }
+        assert!(t.ingest_spawn_event(&e));
+        let v = r003_on(&t, &e);
+        if v.as_ref().map(|v| v.action.clone()) != Some(ResponseAction::KillProcessTree) {
+            missed.push(format!("R003 root's fake loader in dracut's tree: {v:?}"));
+        }
+        assert!(missed.is_empty(), "not killed:\n{}", missed.join("\n"));
+        // the control: the system's loader on a staged file
+        let v = rule_on(
+            &t,
+            "R003_ExecFromVarTmp",
+            &crate::decision::rules::testutil::via_loader(&[
+                "/lib64/ld-linux-x86-64.so.2",
+                "--verify",
+                "/var/tmp/x",
+            ]),
+        )
+        .expect("recorded");
+        assert_eq!((v.action, v.severity), (ResponseAction::Log, Severity::Low));
+        let e = trace(951, file, 1, 12 * S, 0, TRACED);
+        assert!(t.ingest_spawn_event(&e));
+        let v = r003_on(&t, &e).expect("recorded");
+        assert_eq!(
+            (v.action, v.severity),
+            (ResponseAction::Log, Severity::Medium),
+            "{}",
+            v.reasoning
+        );
+    }
+
+    /// Named test (lot 2.8j, the re-check 1 of #690, N2): glibc's `--list`
+    /// loads and runs the libraries its program names for auditing
+    /// (`DT_AUDIT`, `DT_DEPAUDIT`) — so the system loader's `--list` of a
+    /// staged or fileless file is judged as a run, for any user, whatever
+    /// the exec pump read of the file (`LOADER_NO_AUDIT` too: the code that
+    /// ran can make that read false); `--verify`, which exits before any
+    /// such library is loaded, stays Low. On a72307a3: Log, Medium.
+    #[test]
+    fn the_system_loader_s_list_mode_of_a_staged_file_is_judged_as_a_run() {
+        use common::wire::exe::exe_flags::LOADER_NO_AUDIT;
+        let (_p, t) = dracut_tracker(&[]);
+        let ld = "/lib64/ld-linux-x86-64.so.2";
+        let mut wrong = Vec::new();
+        for uid in [1000, 0] {
+            for (file, id, sev) in [
+                ("/tmp/x", "R001_ExecFromTmp", Severity::Medium),
+                ("/var/tmp/x", "R003_ExecFromVarTmp", Severity::Medium),
+                (
+                    "/var/tmp/dracut.Ab12Cd/initramfs/x",
+                    "R003_ExecFromVarTmp",
+                    Severity::Medium,
+                ),
+                ("/dev/shm/x", "R002_ExecFromDevShm", Severity::High),
+                ("/proc/self/fd/3", "R004_ExecFromProcSelfFd", Severity::Critical),
+            ] {
+                for (mode, want) in [
+                    ("--list", (ResponseAction::KillProcessTree, sev)),
+                    ("--verify", (ResponseAction::Log, Severity::Low)),
+                ] {
+                    for pump in [0, LOADER_NO_AUDIT] {
+                        let mut e =
+                            crate::decision::rules::testutil::via_loader(&[ld, mode, file]);
+                        if let Event::ProcessSpawn { uid: u, exe, .. } = &mut e {
+                            *u = uid;
+                            exe.flags |= pump | TRACED;
+                        }
+                        let got = rule_on(&t, id, &e).map(|v| (v.action, v.severity));
+                        if got != Some(want.clone()) {
+                            wrong.push(format!("uid {uid} {mode} {file} {pump:#x}: {got:?}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Named test (lot 2.8j, the re-check 1 of #690, R1 — the coordinator's
+    /// full rigour): glibc's trace mode loads and runs the libraries the
+    /// traced file names for auditing, so dracut's exemption holds only
+    /// when the file's dynamic section, read by the agent from the host's
+    /// file, names none. A file naming one, or one the agent cannot read or
+    /// parse, under every other condition of dracut's context (root, `ldd`'s
+    /// command line, a root-private dracut tree, the kernel's clean read of
+    /// the environment), is judged as a run: killed in COMBAT. On a72307a3:
+    /// Log, Medium for both.
+    #[test]
+    fn dracut_s_trace_of_a_file_naming_an_auditing_library_is_judged_as_a_run() {
+        const S: u64 = 1_000_000_000;
+        IdTestHost::set_dir_root_private(STAGING, true);
+        let (_p, t) = dracut_tracker(&[]);
+        let file = "/var/tmp/dracut.Ab12Cd/initramfs/usr/lib64/libaudited.so.1";
+        for (pid, read, want) in [
+            (960, Some(true), ResponseAction::KillProcessTree),
+            (961, None, ResponseAction::KillProcessTree),
+            (962, Some(false), ResponseAction::Log),
+        ] {
+            let e = trace(pid, file, 1, 11 * S, 0, TRACED);
+            // after `trace`, which says the file names none
+            IdTestHost::set_file_names_an_auditor(file, read);
+            assert!(t.ingest_spawn_event(&e));
+            let v = r003_on(&t, &e).expect("judged");
+            assert_eq!(v.action, want, "{read:?}: {}", v.reasoning);
+        }
+        // … and in R001's /tmp tree as production wires it
+        let tmp_file = "/tmp/dracut.Ab12Cd/initramfs/usr/lib64/libaudited.so.1";
+        IdTestHost::set_dir_root_private("/tmp/dracut.Ab12Cd", true);
+        for (pid, read, want) in [
+            (963, Some(true), ResponseAction::KillProcessTree),
+            (964, None, ResponseAction::KillProcessTree),
+            (965, Some(false), ResponseAction::Log),
+        ] {
+            let e = trace(pid, tmp_file, 1, 12 * S, 0, TRACED);
+            IdTestHost::set_file_names_an_auditor(tmp_file, read);
+            assert!(t.ingest_spawn_event(&e));
+            let v = rule_on(&t, "R001_ExecFromTmp", &e).expect("judged");
+            assert_eq!(v.action, want, "{read:?}: {}", v.reasoning);
+        }
+    }
 
     #[test]
     fn does_not_match_var_root_or_lookalikes() {

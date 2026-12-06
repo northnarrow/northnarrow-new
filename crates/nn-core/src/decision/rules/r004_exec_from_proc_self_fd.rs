@@ -828,8 +828,20 @@ impl<H: PostureHost> Rule for R004ExecFromProcSelfFd<H> {
         // descriptor's link not placed: the image the kernel executed is the
         // loader, in `/lib`. The review of #578 (P3): one it only lists, Low;
         // its re-check (R1-1): one it may run while it lists, Medium — never
-        // killed, never said to run nothing
-        if let Some((p, use_)) = self.loader_fileless(event) {
+        // killed, never said to run nothing. Lot 2.8j (the re-check 1 of
+        // #690, N1): only when the image the kernel executed is not itself
+        // fileless — a memfd (or an unlinked file) named as the loader,
+        // through a link or by its own name, given `--list` or `--verify`, is
+        // judged as the fileless image it is, below
+        let image_fileless = if exe.flags & (KNOWN | PROC_EXE) != 0 {
+            exe.flags & (MEMFD | DELETED) != 0
+        } else {
+            Self::is_proc_fd_path(filename)
+        };
+        if let Some((p, use_)) = (!image_fileless)
+            .then(|| self.loader_fileless(event))
+            .flatten()
+        {
             use crate::decision::rules::LoaderUse;
             let listed = match use_ {
                 LoaderUse::Runs => None,

@@ -33,15 +33,24 @@ impl Rule for R002ExecFromDevShm {
         let Event::ProcessSpawn { filename, exe, .. } = event else {
             return None;
         };
-        // Lot 370 (05-3.3): a program the dynamic loader runs from it (the
-        // review of #578: one it only lists, Low)
-        // lot 2.8j: no dracut staging tree in /dev/shm — `ldd`'s trace of a
-        // file there is never taken (`LddTrace`'s default)
-        if let Some((p, use_)) = crate::decision::rules::loader_staged(
-            event,
-            "/dev/shm/",
-            &crate::decision::rules::LddTrace::default(),
-        ) {
+        // Review 61: the file the kernel executed, not the caller's string.
+        // Lot 355: a file of a user's program image (an AppImage's) is the
+        // image's, not staged in its mount point's directory.
+        // Lot 2.8j (the re-check 1 of #690, N1): the image first, as R001
+        // judges it — a staged program named as the loader given `--list`
+        // or `--verify` is a staged exec, whatever its arguments say
+        let staged = crate::decision::rules::staging_judged_path(exe, filename)
+            .is_some_and(|f| f.starts_with("/dev/shm/"));
+        if !staged {
+            // Lot 370 (05-3.3): a program the dynamic loader runs from it
+            // (the review of #578: one it only checks, Low); lot 2.8j: no
+            // dracut staging tree in /dev/shm — `ldd`'s trace of a file there
+            // is never taken (`LddTrace`'s default)
+            let (p, use_) = crate::decision::rules::loader_staged(
+                event,
+                "/dev/shm/",
+                &crate::decision::rules::LddTrace::default(),
+            )?;
             if let Some(v) =
                 crate::decision::rules::loader_listed_record(self, event, "/dev/shm/", &p, use_)
             {
@@ -57,13 +66,6 @@ impl Rule for R002ExecFromDevShm {
                      malware indicator"
                 ),
             ));
-        }
-        // Review 61: the file the kernel executed, not the caller's string.
-        // Lot 355: a file of a user's program image (an AppImage's) is the
-        // image's, not staged in its mount point's directory.
-        let filename = crate::decision::rules::staging_judged_path(exe, filename)?;
-        if !filename.starts_with("/dev/shm/") {
-            return None;
         }
         Some(build_verdict(
             self,

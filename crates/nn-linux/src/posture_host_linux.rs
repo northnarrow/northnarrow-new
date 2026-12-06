@@ -134,6 +134,22 @@ impl PostureHost for LinuxHost {
         .is_some()
     }
 
+    fn file_names_an_auditor<P: AsRef<Path>>(path: P) -> Option<bool> {
+        host_bounded(path.as_ref(), |p| {
+            use std::os::unix::fs::FileExt;
+            let f = antitamper_bpf::kernel_roots::open(
+                p,
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY,
+            )
+            .ok()?;
+            // a regular file only: never a FIFO or a device the read blocks on
+            if !f.metadata().ok()?.is_file() {
+                return None;
+            }
+            crate::sensors::elf_audit::names_an_auditor(&mut |off, buf| f.read_at(buf, off))
+        })
+    }
+
     fn suspended_ns() -> u64 {
         let now = |clock| {
             let mut ts = libc::timespec {
