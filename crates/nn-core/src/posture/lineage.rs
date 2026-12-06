@@ -727,6 +727,11 @@ struct Entry {
     /// fork, an orphan, the start's scan). Meaningful only with the exe's
     /// gate ([`AuthSessionTracker::exec_rotates_with_root_config`]).
     root_rotation: bool,
+    /// Lot 2.8j (the review of #690, F4c/F4d): what the exec's argv asks
+    /// and what the pump read of its environment ([`kept`]'s bits),
+    /// precomputed at ingest as [`Self::root_rotation`] is; 0 for an ingest
+    /// that is no exec event's. Meaningful only with the exe's gate.
+    facts: u8,
     /// Review 85: what an interpreter `exe` runs ([`runs_of`]): a script
     /// path or a `-m` module; [`Runs::Inline`] for a binary or an inline
     /// program; lot 292: [`Runs::Unknown`] for an argv its table could not
@@ -809,6 +814,39 @@ pub struct HostProgram {
     /// inode.
     pub file: (u64, u64),
     pub runs: Option<Runs>,
+}
+
+/// Lot 2.8j (the review of #690): the facts the lineage keeps of an exec
+/// beside its identity ([`AuthSessionTracker::exec_has`]).
+pub mod kept {
+    use common::wire::exe::exe_flags;
+
+    /// The container engine asked to fetch an image and no more
+    /// ([`container_engine_fetches`](crate::posture::script_args::container_engine_fetches)).
+    pub const ENGINE_FETCH: u8 = 1 << 0;
+    /// An interpreter naming its script with no option before it but
+    /// `-w` ([`plain_interpreter`](crate::posture::script_args::plain_interpreter)).
+    pub const PLAIN_INTERPRETER: u8 = 1 << 1;
+    /// The pump read an environment that loads the caller's code
+    /// (`exe_flags::ENV_LOADS`).
+    pub const ENV_LOADS: u8 = 1 << 2;
+
+    /// The facts of an exec of `argv` (cut by the sensor: `truncated`)
+    /// whose record's flags are `flags`. An argv cut asks nothing.
+    pub fn of_exec(argv: &[String], truncated: bool, flags: u32) -> u8 {
+        use crate::posture::script_args::{container_engine_fetches, plain_interpreter};
+        let mut facts = 0;
+        if !truncated && container_engine_fetches(argv) {
+            facts |= ENGINE_FETCH;
+        }
+        if !truncated && plain_interpreter(argv) {
+            facts |= PLAIN_INTERPRETER;
+        }
+        if flags & exe_flags::ENV_LOADS != 0 {
+            facts |= ENV_LOADS;
+        }
+        facts
+    }
 }
 
 /// Review 85: what the kernel executed for a process — its exe and, for
@@ -1570,7 +1608,7 @@ impl<H: PostureHost> AuthSessionTracker<H> {
             pid,
             ppid,
             exe,
-            (None, false, None, false),
+            (None, false, None, false, 0),
             Runs::Inline,
             spawn_ns,
             (0, None),
@@ -1601,7 +1639,7 @@ impl<H: PostureHost> AuthSessionTracker<H> {
             pid,
             ppid,
             exe,
-            (None, false, None, false),
+            (None, false, None, false, 0),
             Runs::Inline,
             spawn_ns,
             (start_ns, None),
@@ -1619,7 +1657,7 @@ impl<H: PostureHost> AuthSessionTracker<H> {
             pid,
             ppid,
             exe,
-            (None, false, None, false),
+            (None, false, None, false, 0),
             Runs::Inline,
             spawn_ns,
             (0, None),
@@ -1696,6 +1734,9 @@ impl<H: PostureHost> AuthSessionTracker<H> {
         // the review of #583 (F1): logrotate run with root's configuration
         let root_rotation =
             !*argv_truncated && crate::posture::script_args::rotates_with_root_config(argv);
+        // the review of #690 (F4c/F4d): the argv's asks, the environment's
+        // load as the pump read it
+        let facts = kept::of_exec(argv, *argv_truncated, exe.flags);
         let runs = with_pump_facts(
             runs_of(Path::new(path), argv),
             Path::new(path),
@@ -1713,7 +1754,7 @@ impl<H: PostureHost> AuthSessionTracker<H> {
             *pid,
             *ppid,
             path,
-            (js_pm, encrypts, digest, root_rotation),
+            (js_pm, encrypts, digest, root_rotation, facts),
             runs,
             *timestamp_ns,
             (*start_ns, None),
@@ -1831,6 +1872,7 @@ impl<H: PostureHost> AuthSessionTracker<H> {
                 encrypts,
                 self.argv_digest(argv),
                 crate::posture::script_args::rotates_with_root_config(argv),
+                kept::of_exec(argv, false, 0),
             ),
             runs,
             spawn_ns,
@@ -1966,6 +2008,7 @@ impl<H: PostureHost> AuthSessionTracker<H> {
                 encrypts: parent.encrypts,
                 argv: None,
                 root_rotation: false,
+                facts: 0,
                 runs: parent.runs,
                 start_ticks: None,
                 uid: k.uid,
@@ -2080,7 +2123,7 @@ impl<H: PostureHost> AuthSessionTracker<H> {
                 pid,
                 ppid,
                 &exe,
-                (None, false, None, false),
+                (None, false, None, false, 0),
                 runs,
                 0,
                 (start_ns, Some(ticks)),
@@ -2184,7 +2227,7 @@ impl<H: PostureHost> AuthSessionTracker<H> {
         pid: u32,
         ppid: u32,
         exe: &str,
-        flags: (Option<JsPm>, bool, Option<u64>, bool),
+        flags: (Option<JsPm>, bool, Option<u64>, bool, u8),
         runs: Runs,
         spawn_ns: u64,
         start: (u64, Option<u64>),
@@ -2202,7 +2245,7 @@ impl<H: PostureHost> AuthSessionTracker<H> {
         pid: u32,
         ppid: u32,
         exe: &str,
-        (js_pm, encrypts, argv, root_rotation): (Option<JsPm>, bool, Option<u64>, bool),
+        (js_pm, encrypts, argv, root_rotation, facts): (Option<JsPm>, bool, Option<u64>, bool, u8),
         runs: Runs,
         spawn_ns: u64,
         (start_ns, start_ticks): (u64, Option<u64>),
@@ -2222,6 +2265,7 @@ impl<H: PostureHost> AuthSessionTracker<H> {
             encrypts,
             argv,
             root_rotation,
+            facts,
             runs,
             start_ticks,
             uid,
@@ -2505,7 +2549,7 @@ impl<H: PostureHost> AuthSessionTracker<H> {
                     pid,
                     e.ppid,
                     &e.exe.to_string_lossy(),
-                    (e.js_pm, e.encrypts, e.argv, e.root_rotation),
+                    (e.js_pm, e.encrypts, e.argv, e.root_rotation, e.facts),
                     e.runs,
                     e.spawn_ns,
                     (e.start_ns, e.start_ticks),
@@ -2599,6 +2643,7 @@ impl<H: PostureHost> AuthSessionTracker<H> {
             // the review of #552 (F1): its own argv is not known
             argv: None,
             root_rotation: false,
+            facts: 0,
             runs: first.runs.clone(),
             start_ticks: Some(ticks),
             uid,
@@ -2743,6 +2788,7 @@ impl<H: PostureHost> AuthSessionTracker<H> {
             // the review of #552 (F1): an exec's argv is its own process's
             argv: None,
             root_rotation: false,
+            facts: 0,
             runs: parent.runs,
             start_ticks: Some(ticks),
             uid,
@@ -2941,37 +2987,6 @@ impl<H: PostureHost> AuthSessionTracker<H> {
             && self
                 .hop(anchor, as_of)
                 .is_some_and(|m| m.start_ns <= me.start_ns && is_manager(&m))
-    }
-
-    /// Lot 2.8j (dracut's `ldd` trace killed by R003 in COMBAT, AlmaLinux 9):
-    /// what the kernel's anchor of `pid`'s fork executed — the nearest
-    /// process up the forks that had executed when `pid` was forked
-    /// ([`Entry::fork_anchor`], with `fork_parent`: every fork between them
-    /// executed nothing, running the anchor's image), by its exec record,
-    /// started no later than `pid`. A shell's subshells (glibc's `ldd`
-    /// runs the loader from a command substitution in a subshell) exit in a
-    /// millisecond and leave no record of their own: the loader's parent can
-    /// no longer be read, its anchor still can. `None` when the cache holds
-    /// no exec of `pid` with an anchor, or none of the anchor started before
-    /// it.
-    pub fn anchor_identity(&self, pid: u32, as_of: AsOf) -> Option<ExecIdentity> {
-        let me = self.hop(pid, as_of)?;
-        let anchor = self.fork_anchor(pid, as_of);
-        // PID 1 (init, a reparented orphan's) is no anchor
-        if anchor <= 1 {
-            return None;
-        }
-        // the anchor's image at the fork (a later exec of its is not what
-        // the fork runs): a judgement at the fork's start answers from the
-        // cache, or a fork of a cached process `/proc` shows — never a
-        // `/proc` image
-        let up = self.hop(anchor, AsOf::judged(me.start_ns))?;
-        // a fork read from `/proc` is placed within two clock ticks: one
-        // started after `pid`'s is not its anchor. `me` read from `/proc`
-        // (a live walk past a record the pid no longer names) has no start
-        // (0), and every cached start is later: the anchor of a stale
-        // record is not lent to the process the pid names now
-        (up.start_ns <= me.start_ns).then(|| self.hop_identity(&up))
     }
 
     /// The review of #585 (F3): the kernel's anchor of `pid`'s fork
@@ -3905,6 +3920,13 @@ impl<H: PostureHost> AuthSessionTracker<H> {
     /// writable by no one else ([`PostureHost::dir_is_root_only`]).
     pub fn is_root_only_host_dir(&self, dir: &str) -> bool {
         H::dir_is_root_only(self.inner.host_root.join(dir.trim_start_matches('/')))
+    }
+
+    /// Lot 2.8j (the review of #690, F4b): the directory `dir` under the
+    /// host's root is root's and open to no one else
+    /// ([`PostureHost::dir_is_root_private`]: 0700).
+    pub fn is_root_private_host_dir(&self, dir: &str) -> bool {
+        H::dir_is_root_private(self.inner.host_root.join(dir.trim_start_matches('/')))
     }
 
     /// Lot 373: the uid of the local account `name`, from the host's
@@ -4860,6 +4882,17 @@ impl<H: PostureHost> AuthSessionTracker<H> {
         let want = self.argv_digest(argv);
         match self.cached_live(pid, as_of.time()) {
             CachedAt::Current(e) | CachedAt::Past(e) => e.argv.is_some() && e.argv == want,
+            CachedAt::LaterOnly | CachedAt::Absent => false,
+        }
+    }
+
+    /// Lot 2.8j (the review of #690, F4c/F4d): `pid`'s exec, as of
+    /// `as_of`, has every bit of `bits` among the facts the lineage kept of
+    /// it ([`kept`]). From the spawn cache only: `false` when it does not
+    /// hold the exec. The caller checks the exec's identity.
+    pub fn exec_has(&self, pid: u32, as_of: AsOf, bits: u8) -> bool {
+        match self.cached_live(pid, as_of.time()) {
+            CachedAt::Current(e) | CachedAt::Past(e) => e.facts & bits == bits,
             CachedAt::LaterOnly | CachedAt::Absent => false,
         }
     }
@@ -6506,6 +6539,37 @@ fn parse_real_uid(status_text: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The review of #690 (F4c/F4d, named): what the lineage keeps of an
+    /// exec — an argv the sensor cut asks nothing; the environment's load
+    /// is the pump's record.
+    #[test]
+    fn the_facts_kept_of_an_exec() {
+        use common::wire::exe::exe_flags::ENV_LOADS;
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // (a plain argv too: meaningful only beside an interpreter's gate)
+        let pull = a(&["podman", "pull", "x"]);
+        assert_eq!(
+            kept::of_exec(&pull, false, 0),
+            kept::ENGINE_FETCH | kept::PLAIN_INTERPRETER
+        );
+        assert_eq!(kept::of_exec(&pull, true, 0), 0);
+        assert_eq!(
+            kept::of_exec(&a(&["podman", "push", "x"]), false, 0) & kept::ENGINE_FETCH,
+            0
+        );
+        let perl = a(&["/usr/bin/perl", "-w", "/usr/sbin/dpkg-preconfigure"]);
+        assert_eq!(kept::of_exec(&perl, false, 0), kept::PLAIN_INTERPRETER);
+        assert_eq!(kept::of_exec(&perl, true, 0), 0);
+        assert_eq!(
+            kept::of_exec(&perl, false, ENV_LOADS),
+            kept::PLAIN_INTERPRETER | kept::ENV_LOADS
+        );
+        assert_eq!(
+            kept::of_exec(&a(&["true"]), true, ENV_LOADS),
+            kept::ENV_LOADS
+        );
+    }
     use std::fs;
     use tempfile::TempDir;
 
@@ -9748,7 +9812,7 @@ mod tests {
             pid,
             ppid,
             exe,
-            (None, false, None, false),
+            (None, false, None, false, 0),
             Runs::Inline,
             spawn_ns,
             (start_ns, None),
@@ -10446,7 +10510,7 @@ mod tests {
             270,
             100,
             "/usr/bin/bash",
-            (None, false, None, false),
+            (None, false, None, false, 0),
             Runs::Inline,
             0,
             (3, Some(0)),
@@ -10460,7 +10524,7 @@ mod tests {
             280,
             100,
             "/home/alice/askpass",
-            (None, false, None, false),
+            (None, false, None, false, 0),
             Runs::Inline,
             0,
             (3, Some(0)),
@@ -10479,7 +10543,7 @@ mod tests {
                 pid,
                 ppid,
                 exe,
-                (None, false, None, false),
+                (None, false, None, false, 0),
                 Runs::Inline,
                 0,
                 (3, Some(0)),
@@ -10671,7 +10735,7 @@ mod tests {
             500,
             50,
             "/usr/bin/sudo",
-            (None, false, None, false),
+            (None, false, None, false, 0),
             Runs::Inline,
             0,
             (3, Some(0)),
@@ -11739,6 +11803,7 @@ mod tests {
             encrypts: false,
             argv: None,
             root_rotation: false,
+            facts: 0,
             runs: Runs::Inline,
             start_ticks,
             uid: 0,
@@ -12474,109 +12539,5 @@ mod tests {
         assert!(!pam(891, packaged), "an earlier process's exec at its pid");
         IdTestHost::set_file_id(systemd, None);
         IdTestHost::set_dir_root_only("/usr/lib/systemd", false);
-    }
-
-    /// Lot 2.8j (the mutants of `anchor_identity`, named): the anchor of a
-    /// fork is read with the exec the cache holds of the process the pid
-    /// names. A live walk at a time the pid named the cached process, while
-    /// `/proc` shows a later one (reused by a fork since, no exec event),
-    /// reads that later process: no anchor is lent to it. PID 1 is never an
-    /// anchor (a reparented orphan's).
-    #[test]
-    fn the_anchor_of_a_fork_is_its_cached_exec_s_only() {
-        let tmp = TempDir::new().unwrap();
-        let t = AuthSessionTracker::live_on(tmp.path(), 0);
-        let ticks = |ns: u64| ns / H::clock_tick_ns();
-        let b = 1_000_000_000 * S;
-        let exec = |pid: u32, exe: &str, argv: &[&str], start: u64, anchor: u32| {
-            let e = Event::ProcessSpawn {
-                pid,
-                ppid: anchor.max(1),
-                uid: 0,
-                gid: 0,
-                comm: "x".into(),
-                filename: exe.into(),
-                timestamp_ns: start + 1,
-                argv: argv.iter().map(|a| a.to_string()).collect(),
-                parent_comm: String::new(),
-                parent_start_ns: 0,
-                start_ns: start,
-                parent_is_kthread: false,
-                exe: nn_model::ExeIdentity {
-                    path: exe.into(),
-                    flags: common::wire::exe::exe_flags::KNOWN,
-                    fork_parent: anchor.max(1),
-                    fork_anchor: anchor,
-                    ..Default::default()
-                },
-                argv_truncated: false,
-                filename_truncated: false,
-                stdio: Default::default(),
-            };
-            assert!(t.ingest_spawn_event(&e));
-        };
-        let ldd: &[&str] = &["/bin/bash", "/usr/bin/ldd", "/var/tmp/x"];
-        let loader: &[&str] = &["/lib64/ld-linux-x86-64.so.2", "/var/tmp/x"];
-        exec(690, "/usr/bin/bash", ldd, b, 1);
-        exec(700, "/usr/lib64/ld-linux-x86-64.so.2", loader, b + S, 690);
-        write_started(tmp.path(), "690", 1, ticks(b));
-        write_started(tmp.path(), "700", 690, ticks(b + S));
-        let script = |pid: u32, as_of: AsOf| {
-            t.anchor_identity(pid, as_of)
-                .and_then(|id| id.script().map(str::to_string))
-        };
-        assert_eq!(
-            script(700, AsOf::live(b + 2 * S)).as_deref(),
-            Some("/usr/bin/ldd")
-        );
-        // the pid reused since by a fork of another program
-        write_started(tmp.path(), "700", 1, ticks(b + 100 * S));
-        write_exe(tmp.path(), 700, "/usr/bin/sleep");
-        write_status(tmp.path(), 700, 1);
-        assert_eq!(script(700, AsOf::live(b + 2 * S)), None, "a reused pid");
-        // the same, below an anchor whose start is not known (0: no start
-        // to order the two by)
-        exec(689, "/usr/bin/bash", ldd, 0, 1);
-        exec(703, "/usr/lib64/ld-linux-x86-64.so.2", loader, b + S, 689);
-        write_started(tmp.path(), "703", 689, ticks(b + S));
-        assert_eq!(
-            script(703, AsOf::live(b + 2 * S)).as_deref(),
-            Some("/usr/bin/ldd")
-        );
-        write_started(tmp.path(), "703", 1, ticks(b + 100 * S));
-        write_exe(tmp.path(), 703, "/usr/bin/sleep");
-        write_status(tmp.path(), 703, 1);
-        assert_eq!(
-            script(703, AsOf::live(b + 2 * S)),
-            None,
-            "a reused pid, no start"
-        );
-        // PID 1 as the anchor, whatever its record says
-        exec(1, "/usr/bin/bash", ldd, b, 0);
-        exec(701, "/usr/lib64/ld-linux-x86-64.so.2", loader, b + S, 1);
-        write_started(tmp.path(), "1", 0, ticks(b));
-        write_started(tmp.path(), "701", 1, ticks(b + S));
-        assert_eq!(script(701, AsOf::judged(b + S + 1)), None, "PID 1");
-        // an anchor `/proc` shows forked (of a cached make) one tick after
-        // the fork it would anchor
-        exec(799, "/usr/bin/make", &["make"], b - 10 * S, 1);
-        write_started(tmp.path(), "799", 1, ticks(b - 10 * S));
-        write_started(tmp.path(), "800", 799, ticks(b + S) + 1);
-        write_exe(tmp.path(), 800, "/usr/bin/make");
-        write_status(tmp.path(), 800, 799);
-        exec(702, "/usr/lib64/ld-linux-x86-64.so.2", loader, b + S, 800);
-        write_started(tmp.path(), "702", 800, ticks(b + S));
-        assert_eq!(
-            t.anchor_identity(702, AsOf::judged(b + S + 1)),
-            None,
-            "later"
-        );
-        write_started(tmp.path(), "800", 799, ticks(b + S) - 1);
-        assert_eq!(
-            t.anchor_identity(702, AsOf::judged(b + S + 1))
-                .map(|i| i.exe),
-            Some(PathBuf::from("/usr/bin/make")),
-            "the same fork, one tick before"
-        );
     }
 }

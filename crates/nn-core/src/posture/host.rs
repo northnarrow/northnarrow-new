@@ -110,6 +110,15 @@ pub trait PostureHost: Copy + Default + Debug + Send + Sync + 'static {
         false
     }
 
+    /// Lot 2.8j (the review of #690, F4b): the directory `path` names
+    /// (followed) is root's and open to no one else — no bit for its group
+    /// or the others (`mktemp -d`'s 0700): no user can even reach a file in
+    /// it. `false` when it cannot be read; the portable hosts know no
+    /// owners.
+    fn dir_is_root_private<P: AsRef<Path>>(_path: P) -> bool {
+        false
+    }
+
     /// The time the host has spent suspended so far, ns: the boot clock
     /// less the monotonic clock (`CLOCK_BOOTTIME` − `CLOCK_MONOTONIC`).
     fn suspended_ns() -> u64;
@@ -279,6 +288,8 @@ pub(crate) mod testing {
     thread_local! {
         static ROOT_ONLY_DIRS: std::cell::RefCell<std::collections::HashSet<PathBuf>> =
             std::cell::RefCell::new(std::collections::HashSet::new());
+        static ROOT_PRIVATE_DIRS: std::cell::RefCell<std::collections::HashSet<PathBuf>> =
+            std::cell::RefCell::new(std::collections::HashSet::new());
     }
 
     impl IdTestHost {
@@ -293,6 +304,22 @@ pub(crate) mod testing {
                     m.remove(path.as_ref());
                 }
             });
+        }
+
+        /// Lot 2.8j: the directory `path` is root's and open to no one
+        /// else (`true`: 0700, and root-only too), or not (this thread's).
+        pub(crate) fn set_dir_root_private(path: impl AsRef<Path>, private: bool) {
+            ROOT_PRIVATE_DIRS.with(|m| {
+                let mut m = m.borrow_mut();
+                if private {
+                    m.insert(path.as_ref().to_path_buf());
+                } else {
+                    m.remove(path.as_ref());
+                }
+            });
+            if private {
+                Self::set_dir_root_only(path, true);
+            }
         }
 
         /// The file at `path` has the identity `id` (`None`: none).
@@ -333,6 +360,9 @@ pub(crate) mod testing {
         }
         fn dir_is_root_only<P: AsRef<Path>>(path: P) -> bool {
             ROOT_ONLY_DIRS.with(|m| m.borrow().contains(path.as_ref()))
+        }
+        fn dir_is_root_private<P: AsRef<Path>>(path: P) -> bool {
+            ROOT_PRIVATE_DIRS.with(|m| m.borrow().contains(path.as_ref()))
         }
         fn dir_ino<P: AsRef<Path>>(path: P) -> Option<u64> {
             TestHost::dir_ino(path)

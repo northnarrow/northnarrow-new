@@ -37,7 +37,7 @@ pub(crate) fn build(
     audit_log: &AuditHandle,
     overlay_gate: &Arc<northnarrow_agent::config::overlay_auth::OverlayGate>,
     exploit_guard: &Option<northnarrow_agent::sensors::epg::ExploitGuard>,
-    soft_egress_check: Result<(), String>,
+    soft_egress_check: Result<Vec<String>, String>,
 ) -> Result<Response> {
     // Tappa 7 task 6 #2b-verify: optional PID file. `attach_anti_tamper`
     // above is fully synchronous (anti_tamper::attach attempts AND pins
@@ -188,10 +188,22 @@ pub(crate) fn build(
             error!("{why}");
             attest_degraded(audit_log.as_ref(), why);
         }
-        Ok(()) if nft_gap.is_none() => {
-            info!("COMBAT soft egress: the drop ruleset checked by nft at the agent's start")
+        Ok(beyond) => {
+            if nft_gap.is_none() {
+                info!("COMBAT soft egress: the drop ruleset checked by nft at the agent's start");
+            }
+            // the review of #690 (F4e): modules loaded while the check ran
+            // beyond the ones it needs (a hook's, or another's meanwhile)
+            if !beyond.is_empty() {
+                let why = format!(
+                    "modules loaded while the soft egress check ran at the agent's start, \
+                     beyond the drop ruleset's: {}",
+                    beyond.join(", ")
+                );
+                error!("{why}");
+                attest_degraded(audit_log.as_ref(), &why);
+            }
         }
-        Ok(()) => {}
     }
     info!(
         own_pid = executor.own_pid(),

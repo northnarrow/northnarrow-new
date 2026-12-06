@@ -216,16 +216,6 @@ pub fn system_loader(event: &Event) -> Option<SystemLoader> {
     )
 }
 
-/// The review of #578 (P3): `id` is a shell running the system's `ldd`
-/// script — both in a root-owned system tree, the script named by an
-/// absolute path, nothing loaded into the shell by its environment
-/// ([`crate::posture::lineage::ExecIdentity::is_installed_program`]).
-pub fn runs_the_ldd_script(id: &crate::posture::lineage::ExecIdentity) -> bool {
-    id.is_installed_program()
-        && ProgramKind::of_name(&id.exe.to_string_lossy()) == Some(ProgramKind::Shell)
-        && id.script().is_some_and(|s| base_of(s) == "ldd")
-}
-
 /// A word of a command line names a shell (`/bin/sh`, `bash`): by name —
 /// a command line holds names, no executed file.
 pub fn names_a_shell(word: &str) -> bool {

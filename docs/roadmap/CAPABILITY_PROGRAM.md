@@ -16958,10 +16958,11 @@ no level changed.
   `dracut-install`, run by root, copying a binary with a package's narrow
   capability into its root-only `/var/tmp/dracut.XXXXXX/initramfs` has no
   verdict (it was High with a strip). (3) `R003`: the loader glibc's
-  `ldd` runs from a subshell that has exited is told by the kernel's
-  anchor of its fork (`AuthSessionTracker::anchor_identity`), recorded and
-  never killed (in COMBAT it was a `KillProcessTree` that could fail the
-  initramfs). (4) `R009`: debconf's packaged preconfigure, run as root
+  `ldd` runs to trace a staged file is told by the eBPF exec program's
+  read of the loader's own environment at its exec (the review of #690
+  replaced the first head's anchor of its fork, which any user could
+  borrow), recorded and never killed (in COMBAT it was a
+  `KillProcessTree` that could fail the initramfs). (4) `R009`: debconf's packaged preconfigure, run as root
   (its own `#!` exec, as apt's hook runs it, or the system perl's),
   running a package's `config` script under the name apt-extracttemplates
   gives it is Low whatever the lineage above it (it was High when the walk
@@ -16979,6 +16980,42 @@ no level changed.
   kernel's record of the agent's own `SIGKILL` of their own target, once,
   within the target's lifetime: about 1,440 `NN-L-AT-001` Low records a
   day per host are gone; any other fatal signal stays signed. The new decisions' mutants were all caught (57 of 57).
+  - The review of #690 (MERGE AFTER FIXES), fixed in the PR. F1/F2: the
+    first head's exemption of the `ldd` trace held for any loader whose
+    fork's anchor (a pid) was an `ldd` shell, and for the pump's argv
+    reading of a listing — a user could borrow both. The trace mode is now
+    the kernel's: the eBPF exec program, for a process whose `comm` is a
+    loader's, reads its environment as laid out at the exec
+    (`nn_loader_env`, a global function; `common::loader_env` classifies
+    each variable: `LD_TRACE_LOADED_OBJECTS` set, `ldd`'s `LD_WARN`,
+    `LD_BIND_NOW`, `LD_LIBRARY_VERSION`, `LD_VERBOSE` empty, any other
+    `LD_` foreign; not read past 128 variables or 32 KiB, refused for a
+    traced task) into `exe.flags`; the rules take a clean trace from those
+    bits, whoever the parent, so the anchor (a) is gone and the trace mode
+    (c) is one fact the kernel reads at the exec; the context (b) is kept
+    as defence in depth (the coordinator): the trace is taken only for
+    root, by `ldd`'s own command line (the loader and the one file, no
+    loader option), on a file in a dracut staging tree whose directory is
+    root's and 0700 (`LddTrace`; R002 and R004 never take it) — dracut
+    always runs so; a user's `ldd` of a staged file is judged as run again
+    (Medium, recorded, since #578). The reviewer's three probes (uid 1000,
+    an intermediate child re-exec'd as `ldd`, a pid reused) are permanent
+    tests and kill; an injection into `ldd`'s subshells (F2) leaves a
+    variable the read refuses. The lab found dracut-ng's staging name
+    (`dracut.dXXXXXX`, Ubuntu 26.04) unmatched: both exemptions take it
+    now. F3: `NN-L-CHAIN-008` spares a root package
+    transaction's own fetcher (apt's methods, dnf itself, by their files),
+    no longer its whole lineage — GTFOBins' shell from `sudo apt-get` and
+    its `curl` fire again. F4: the utempter exemption needs the kernel's
+    one-writer record (`FimEvent::one_writer`); dracut's staging directory
+    must be 0700, and the packaged `cp` the helper runs when it cannot
+    clone is spared under the same conditions (F5); R009's preconfigure
+    must run with no perl option but `-w` and no `PERL5*` (the pump now
+    reads the environment of the `#!` exec too); `podman` is spared only
+    when asked to fetch; the soft egress check at start refuses to run
+    under a modprobe hook or a foreign module helper, or when it cannot
+    read them or the module list (the kernel's views beneath their roots),
+    waits 3 s, and signs the modules loaded beyond its own.
   - Lab, as measured (2026-12-05, our own guests; each case on `main`
     first, then on the lot's build):
 
@@ -17021,6 +17058,44 @@ no level changed.
       (budget 50,000 µs), the slowest event 52 ms. An earlier run, while
       the host was busy building, signed two rounds over the budget
       (52,893 µs at most); the idle run signed none.
+  - Lab of the fix round, as measured (2026-12-05/06, our own guests, the
+    fix round's builds):
+
+    - AlmaLinux 9, ENGAGED then COMBAT: `dracut -f` ×3 — `R003` Log only
+      (Low for `ldd`'s `--verify`, Medium for its trace), the image
+      complete (238 libraries); kept as kills in COMBAT: root's loader run
+      and direct exec of a `/var/tmp` file (`R003`, `R009`), a user's
+      loader run of it (also named `ldd`, or traced with
+      `LD_LIBRARY_PATH`), and, on the final tree, root's `ldd` of a file
+      outside a dracut tree, in a 0755 one, with `-r` or `-u`, a trace
+      with a loader option, and a user's `ldd` (the context's price);
+      root's `ldd` in a root 0700 dracut tree: Log. Items 1, 5, 6, 8, 9 as
+      in the first round; `FIM-019`'s python append and `FIM-025`'s
+      `setcap` (also into a 0755 staging dir) kept. The benign
+      harness (B01–B31) on the final tree, the agent fresh: OK — no kill,
+      no refusal, no COMBAT; kernel-install's and dracut's traces Log.
+    - Ubuntu 22.04: debconf's preconfigure from a root service — `R001`
+      Medium only (`R009` Low); `perl -I`, `perl -M`, `PERL5OPT`,
+      `PERL5LIB` running the same script: `R009` High; a shell from an apt
+      hook and its `curl`: `CHAIN-008` Medium; `apt-get update`: none.
+    - Ubuntu 26.04 (7.0): dracut-ng (110) names its staging directory
+      `dracut.dXXXXXX` — neither dracut exemption matched it; both do
+      now. Its coreutils are uutils' (a multi-call binary): dracut's own
+      build staged the capability binary without its capability (nothing
+      recorded), while the helper run by hand into a root 0700 tree had
+      its `cp` draw `FIM-025` and the strip — the `cp` fallback is known
+      by its file at `/usr/bin/cp` only (a documented limitation); a 0755
+      tree and root's own `cp`: `FIM-025` (kept); a user's `ldd`: judged
+      as a run.
+    - Ubuntu 24.04 (GNU coreutils, ext4): `dracut-install` run by root
+      into a root 0700 tree of either name copied the capability binary
+      through `cp` with its capability, nothing recorded (F5); into a 0755
+      tree, and root's own `cp`: `FIM-025` and the strip (kept).
+    - The eBPF read (`nn_loader_env`) on five kernels (5.14, 5.15, 6.8,
+      6.12, 7.0): every program loads as on `main`; the processed
+      instructions grow by 1.34–1.85% in total, all in the two exec
+      programs (about +30,000 each, under 5% of the gate); the deepest stack
+      chain is `main`'s (448 of 512).
 - **Lot 2.8h — the "wrong comma" rule: a refusal only of what it means,
   a High that means something (stage S2, lane K; no level change).**
   Three false refusals or false Highs of a window per process tree, seen

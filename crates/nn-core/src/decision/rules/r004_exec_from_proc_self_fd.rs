@@ -473,8 +473,6 @@ pub struct R004ExecFromProcSelfFd<H: PostureHost> {
     own: Option<OwnWorkerLaunch>,
     /// Lot 310: systemd's executor, by its identities (empty: none known).
     executor: ExecutorImages,
-    /// The review of #578 (P3): the system's `ldd` running the loader.
-    listing: super::LoaderListing,
 }
 
 impl<H: PostureHost> R004ExecFromProcSelfFd<H> {
@@ -483,14 +481,7 @@ impl<H: PostureHost> R004ExecFromProcSelfFd<H> {
             lineage: Some(lineage),
             own: None,
             executor: ExecutorImages::default(),
-            listing: super::LoaderListing::default(),
         }
-    }
-
-    /// This rule with the lineage's identity of `ldd` (the review of #578).
-    pub fn with_loader_listing(mut self, listing: super::LoaderListing) -> Self {
-        self.listing = listing;
-        self
     }
 
     /// Lot 370 (05-3.3): fileless code the dynamic loader runs for `event`
@@ -501,11 +492,13 @@ impl<H: PostureHost> R004ExecFromProcSelfFd<H> {
     /// a descriptor's link (or a memfd's name) the pump could not place —
     /// with what the loader does with it (one it runs first, then one it may
     /// run). The re-check of #578 (R1-2): a name not through a link of
-    /// `/proc` the pump found unlinked is fileless too.
+    /// `/proc` the pump found unlinked is fileless too. Lot 2.8j: `ldd`'s
+    /// trace of fileless code is never taken (no dracut staging tree:
+    /// [`super::loader_code`] knows no host).
     fn loader_fileless(&self, event: &Event) -> Option<(String, super::LoaderUse)> {
         use super::{LoaderUse, Placement};
         let mut found: Option<(String, LoaderUse)> = None;
-        for (text, use_) in super::loader_code(event, self.listing.lists(event)) {
+        for (text, use_) in super::loader_code(event) {
             let fileless = match super::placed(event, text) {
                 Some(Placement::Fileless(p)) => Some(format!("{text}: {p}")),
                 Some(Placement::File(_)) => None,

@@ -9,18 +9,7 @@ use crate::decision::attack::{AttackRef, Tactic};
 use crate::decision::{Rule, rules::build_verdict};
 
 #[derive(Debug, Default)]
-pub struct R002ExecFromDevShm {
-    /// The review of #578 (P3): the system's `ldd` running the loader.
-    listing: super::LoaderListing,
-}
-
-impl R002ExecFromDevShm {
-    /// This rule with the lineage's identity of `ldd` (the review of #578).
-    pub fn with_loader_listing(mut self, listing: super::LoaderListing) -> Self {
-        self.listing = listing;
-        self
-    }
-}
+pub struct R002ExecFromDevShm {}
 
 impl Rule for R002ExecFromDevShm {
     fn id(&self) -> &'static str {
@@ -46,9 +35,13 @@ impl Rule for R002ExecFromDevShm {
         };
         // Lot 370 (05-3.3): a program the dynamic loader runs from it (the
         // review of #578: one it only lists, Low)
-        let listing = self.listing.lists(event);
-        if let Some((p, use_)) = crate::decision::rules::loader_staged(event, "/dev/shm/", listing)
-        {
+        // lot 2.8j: no dracut staging tree in /dev/shm — `ldd`'s trace of a
+        // file there is never taken (`LddTrace`'s default)
+        if let Some((p, use_)) = crate::decision::rules::loader_staged(
+            event,
+            "/dev/shm/",
+            &crate::decision::rules::LddTrace::default(),
+        ) {
             if let Some(v) =
                 crate::decision::rules::loader_listed_record(self, event, "/dev/shm/", &p, use_)
             {

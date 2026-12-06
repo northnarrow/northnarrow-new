@@ -1224,3 +1224,142 @@ fn the_e2e_tests_take_the_ring_drop_lines_by_their_field() {
         }
     }
 }
+
+/// Lot 2.8j (the review of #690, F1/F2): `ldd`'s trace mode is the
+/// kernel's read of the loader's environment AT ITS EXEC — the
+/// `exe_flags::LOADER_ENV_*` bits are set by the eBPF exec program alone
+/// (`nn_loader_env`, asked for a loader's `comm`), and the staging rules
+/// take the trace mode from them only (`loader_env::clean_trace`). No
+/// userland code sets them, and no rule takes the exec pump's later read of
+/// `/proc` (`LOADER_LISTS`: the program the loader ran can have written that
+/// environment first) or a lineage (the parent's or the fork anchor's `ldd`
+/// script: its environment injects into its subshells) for one.
+#[test]
+fn ldd_s_trace_mode_is_the_kernel_s_read_at_the_exec_alone() {
+    let m = code("agent-ebpf/src/main.rs");
+    let exec = &m[m
+        .find("fn try_sched_process_exec<")
+        .expect("the exec program")..];
+    in_order(
+        exec,
+        &[
+            "crate::exec_lsm::EXEC_HANDOFF.remove(&key);",
+            "northnarrow_common::loader_env::is_loader_comm(comm4)",
+            "let f = crate::loader_env::nn_loader_env();",
+            "(*raw_ptr).exe.flags |= f as u32",
+        ],
+    )
+    .unwrap();
+    let l = code("agent-ebpf/src/loader_env.rs");
+    in_order(
+        body(&l, "loader_env"),
+        &[
+            "off_opt!(TASK_STRUCT_PTRACE_OFFSET)",
+            "Some(_) => return (LOADER_ENV_READ | LOADER_ENV_FOREIGN) as u64",
+            "end - start > LOADER_ENV_MAX_BYTES",
+            "while vars <= LOADER_ENV_MAX_VARS",
+            "bpf_probe_read_user_str",
+            // a piece of a long variable is not classified as a new one
+            "if core::ptr::read_volatile(&(*s).cont) == 0 {",
+            "match classify(&head)",
+            "core::ptr::write_volatile(&mut (*s).cont, piece as u64);",
+            "p += len as u64 - piece as u64;",
+            "vars += 1;",
+        ],
+    )
+    .unwrap();
+    let mut uses = Vec::new();
+    for (rel, text) in support::product_code(&repo_root()) {
+        for name in [
+            "LOADER_ENV_READ",
+            "LOADER_ENV_TRACE",
+            "LOADER_ENV_FOREIGN",
+            "LOADER_LISTS",
+        ] {
+            for (at, _) in text.match_indices(name) {
+                let from = text[..at].rfind('\n').map_or(0, |i| i + 1);
+                let to = text[at..].find('\n').map_or(text.len(), |i| at + i);
+                uses.push((name, rel.clone(), text[from..to].trim().to_string()));
+            }
+        }
+    }
+    for (name, rel, line) in &uses {
+        let allowed = match *name {
+            "LOADER_LISTS" => {
+                rel == "common/src/wire/exe.rs" && line.starts_with("pub const LOADER_LISTS")
+                    || rel == "crates/nn-linux/src/sensors/loader_files.rs"
+                        && line == "exe.flags |= exe_flags::LOADER_LISTS;"
+            }
+            _ => {
+                rel == "common/src/wire/exe.rs"
+                    || rel == "common/src/loader_env.rs"
+                    || rel == "agent-ebpf/src/loader_env.rs"
+            }
+        };
+        assert!(
+            allowed,
+            "{name} named outside the kernel's read and its decision: {rel}: {line}"
+        );
+    }
+    let rules = code("crates/nn-core/src/decision/rules/mod.rs");
+    in_order(
+        body(&rules, "program_use"),
+        &[
+            "let traced =",
+            "common::loader_env::clean_trace(exe.flags) && ldd.in_dracut_s_context(event);",
+        ],
+    )
+    .unwrap();
+    // the coordinator's defence in depth: the trace is taken in dracut's
+    // context only — root, `ldd`'s own command line, a root-private dracut
+    // staging tree — and the production rule set builds that check
+    in_order(
+        body(&rules, "in_dracut_s_context"),
+        &[
+            "let [_, file] = argv.as_slice() else",
+            "*uid == 0",
+            "!*argv_truncated",
+            "tree(file)",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&rules, "spawn_rules<H: DecisionHost>"),
+        &[
+            "R001ExecFromTmp::default()",
+            ".with_ldd_trace(ldd.clone())",
+            "R003ExecFromVarTmp::default()",
+            ".with_ldd_trace(ldd)",
+        ],
+    )
+    .unwrap();
+    in_order(
+        &rules,
+        &[
+            "pub fn of<H: DecisionHost>(lineage: crate::posture::lineage::AuthSessionTracker<H>) -> Self {\n        LddTrace(",
+            "crate::fim::rules::dracut_staging_dir(file)",
+            ".is_some_and(|dir| lineage.is_root_private_host_dir(dir))",
+            "let ldd = lineage.clone().map(LddTrace::of).unwrap_or_default();",
+        ],
+    )
+    .unwrap();
+    for (rule, call) in [
+        (
+            "r001_exec_from_tmp.rs",
+            "loader_staged(event, \"/tmp/\", &self.ldd)",
+        ),
+        (
+            "r003_exec_from_var_tmp.rs",
+            "loader_staged(event, \"/var/tmp/\", &self.ldd)",
+        ),
+    ] {
+        assert!(
+            code(&format!("crates/nn-core/src/decision/rules/{rule}")).contains(call),
+            "{rule}: the staged file judged without the trace's context"
+        );
+    }
+    assert!(
+        !rules.contains("parent_identity") && !rules.contains("anchor_identity"),
+        "a staging rule's trace mode told by a lineage"
+    );
+}
