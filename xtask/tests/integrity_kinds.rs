@@ -804,6 +804,8 @@ fn every_integrity_kind_the_product_signs_has_a_class() {
         "sysctl_opted_out",
         "quarantine_index_rebuilt",
         "unit_dropin_harmful",
+        // lot 2.8i (the review of #689, F1)
+        "unit_env_hostile",
         "config_overlay",
         "unauthorized_overlay",
         "chain_truncated",

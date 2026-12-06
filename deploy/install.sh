@@ -69,7 +69,7 @@ set -euo pipefail
 # own main pid).
 NN_HOST_ENV=(REPO_ROOT TARGET_DIR BIN_DIR UNIT_DIR EXPORT_DIR NN_AUDIT_GROUP)
 NN_TEST_ENV=(DROPIN_ROOT ETC_DIR STATE_DIR BPFFS_ROOT RUN_DIR JOURNALD_NS_CONF JOURNALD_NS_RUNTIME UPGRADE_TXN_ROOT
-    HEALTH_TIMEOUT ROLLBACK_MARKER PKG_RESTART_FILE HOST_BTF HOST_LSM HOST_SYSTEMD_DIR HOST_OS_RELEASE HOST_BPFFS
+    HEALTH_TIMEOUT ROLLBACK_MARKER ROLLBACK_REFUSED PKG_RESTART_FILE HOST_BTF HOST_LSM HOST_SYSTEMD_DIR HOST_OS_RELEASE HOST_BPFFS
     LOGIN_DEFS PROC_ROOT NFT_DIRS ADMIN_SOCKET ADMIN_SOCKET_WAIT BCC_TOOL_GLOBS BPF_TOOL_PATH OWN_IDS_FILE
     LSM_DRAIN_TIMEOUT ENABLE_LINK_ROOT STAGE_ROOT FINISH_DIR ANSWER_TIMEOUT SELF_SCRIPT HANDOVER_EXIT_WAIT PKG_HANDOVER_FILE PKG_ROLLED_BACK_FILE)
 NN_TEST_HARNESS=0
@@ -91,7 +91,7 @@ fi
 NN_ARGS=("$@")
 NN_SCRIPT_PATH=$(readlink -f -- "$0")
 NN_SCRIPT_ENV=(REPO_ROOT TARGET_DIR BIN_DIR UNIT_DIR DROPIN_ROOT ETC_DIR STATE_DIR BPFFS_ROOT RUN_DIR
-    JOURNALD_NS_CONF UPGRADE_TXN_ROOT HEALTH_TIMEOUT ROLLBACK_MARKER PKG_RESTART_FILE NN_AUDIT_GROUP HOST_BTF
+    JOURNALD_NS_CONF UPGRADE_TXN_ROOT HEALTH_TIMEOUT ROLLBACK_MARKER ROLLBACK_REFUSED PKG_RESTART_FILE NN_AUDIT_GROUP HOST_BTF
     HOST_LSM HOST_SYSTEMD_DIR HOST_OS_RELEASE HOST_BPFFS LOGIN_DEFS PROC_ROOT NFT_DIRS ADMIN_SOCKET
     ADMIN_SOCKET_WAIT BCC_TOOL_GLOBS BPF_TOOL_PATH OWN_IDS_FILE LSM_DRAIN_TIMEOUT EXPORT_DIR ENABLE_LINK_ROOT
     STAGE_ROOT HANDOVER_EXIT_WAIT PKG_HANDOVER_FILE PKG_ROLLED_BACK_FILE)
@@ -128,6 +128,11 @@ HEALTH_TIMEOUT=${HEALTH_TIMEOUT:-60}
 # What a rolled-back upgrade leaves for the restored agent to sign
 # (crates/nn-linux/src/upgrade_rollback.rs, DEFAULT_MARKER_PATH).
 ROLLBACK_MARKER=${ROLLBACK_MARKER:-$RUN_DIR/upgrade-rolled-back.json}
+# Lot 2.8i (the review of #689): what the boot-time step leaves for the
+# agent when it refuses a pending rollback (REFUSED_MARKER_PATH), and the
+# step's name in $ETC_DIR (PENDING_STEP_PATH; the "rollback_step" block).
+ROLLBACK_REFUSED=${ROLLBACK_REFUSED:-$RUN_DIR/upgrade-rollback-refused.json}
+ROLLBACK_STEP_NAME=upgrade-rollback.sh
 
 AGENT_BIN="$TARGET_DIR/northnarrow-agent"
 WATCHDOG_BIN="$TARGET_DIR/northnarrow-watchdog"
@@ -1277,6 +1282,195 @@ fsync_paths() {
     fi
 }
 # <<< fsync_paths
+# >>> rollback_step (run by xtask/tests/install_scripts.rs)
+# Lot 2.8i (the review of #689, F3–F5): the watchdog unit's boot-time step,
+# `ExecStartPre=-+/bin/bash -p /etc/northnarrow/upgrade-rollback.sh
+# --at-boot`. Every install leaves it EMPTY (bash then runs nothing);
+# while an upgrade's rollback is pending it is that rollback's rollback.sh,
+# armed (txn_arm_step) inside the take-down's window before the new role
+# binaries go aside, and emptied — or removed, rolled back to a version
+# that had none — as the restore's last step (txn_reset_step). The agent's
+# unit does not start while it is not empty (its ExecStartPre), and the
+# agent protects it with its configuration (ETC_PROTECTED_FILES, written
+# only in a window): while the agent runs, nothing arms it. The transaction
+# directory is not protected (a rollback writes rollback.sh there while
+# the new agent runs): the step carries the digest of its state
+# (NN_STATE_SUMS) and of the new role binaries (NN_NEW_SUMS), and its run
+# at boot checks them before it restores anything (nn_resume_mismatch).
+rollback_step() { printf '%s/%s' "$ETC_DIR" "$ROLLBACK_STEP_NAME"; }
+# The step there and empty: written beside it, on disk, then renamed over it.
+rollback_step_empty() {
+    local s
+    s=$(rollback_step)
+    [[ -f $s && ! -L $s && ! -s $s ]] && return 0
+    rm -f -- "$s.nn-new"
+    if ! { : > "$s.nn-new" && chmod 0600 "$s.nn-new"; }; then
+        rm -f -- "$s.nn-new"
+        return 1
+    fi
+    fsync_paths "$s.nn-new"
+    mv -fT -- "$s.nn-new" "$s" || return 1
+    fsync_paths "$ETC_DIR"
+}
+# The digest of a transaction's state: its list files and the shape of its
+# backup tree (each entry's type, path and link target; the bytes of its
+# regular files are what `sums`, one of the lists, names).
+txn_state_digest() {
+    local f
+    {
+        for f in targets absent absent-dirs operator-before sums enabled units keep; do
+            printf '== %s\n' "$f"
+            if [[ -f $TXN_DIR/$f ]]; then cat -- "$TXN_DIR/$f"; fi
+        done
+        printf '== backup\n'
+        if [[ -d $TXN_DIR/backup ]]; then
+            (cd -- "$TXN_DIR/backup" && LC_ALL=C find . -printf '%y %p %l\n' | LC_ALL=C sort)
+        fi
+    } | sha256sum | cut -d' ' -f1
+}
+# The role binaries the rollback takes down, `<role> <sha256>` per line: in
+# place, or set aside (.nn-down).
+txn_new_role_sums() {
+    local r f
+    for r in northnarrow-agent northnarrow-watchdog; do
+        for f in "$BIN_DIR/$r" "$BIN_DIR/$r.nn-down"; do
+            [[ -f $f && ! -L $f ]] || continue
+            printf '%s %s\n' "$r" "$(sha256sum < "$f" | cut -d' ' -f1)"
+            break
+        done
+    done
+}
+# Armed: the transaction's rollback.sh — the one this run wrote, by its
+# digest (NN_RESUME_SHA, held in memory) — copied over the step, on disk
+# before its name, the directory after. 1: not armed (nothing is set aside).
+txn_arm_step() {
+    local f="$TXN_DIR/rollback.sh" s h
+    s=$(rollback_step)
+    [[ -f $f && ! -L $f && -n ${NN_RESUME_SHA:-} ]] || return 1
+    # armed already (the take-down's window arms it before the new agent
+    # stands down): nothing written again
+    if [[ -f $s && ! -L $s ]] && h=$(sha256sum < "$s" 2>/dev/null) && [[ ${h%% *} == "$NN_RESUME_SHA" ]]; then
+        return 0
+    fi
+    rm -f -- "$s.nn-new"
+    if ! { cp -- "$f" "$s.nn-new" && chmod 0600 "$s.nn-new"; }; then
+        rm -f -- "$s.nn-new"
+        return 1
+    fi
+    h=$(sha256sum < "$s.nn-new" | cut -d' ' -f1)
+    if [[ $h != "$NN_RESUME_SHA" ]]; then
+        echo "install.sh: $f is not the rollback.sh this run wrote: the boot-time step is not armed with it" >&2
+        rm -f -- "$s.nn-new"
+        return 1
+    fi
+    fsync_paths "$s.nn-new"
+    mv -fT -- "$s.nn-new" "$s" || return 1
+    fsync_paths "$ETC_DIR"
+}
+# Emptied (or removed: the restored version had none), once every file is
+# the backed-up one: the restore's last step. Put back as it was backed up
+# (empty, its owner, mode and times), on disk before its name.
+txn_reset_step() {
+    local s b
+    [[ -n ${ETC_DIR:-} && -n ${TXN_DIR:-} ]] || return 0
+    s=$(rollback_step)
+    b=$TXN_DIR/backup$s
+    if [[ -e $b || -L $b ]]; then
+        [[ -f $s && ! -L $s && ! -s $s ]] && return 0
+        rm -f -- "$s.nn-new"
+        if [[ -f $b && ! -L $b && ! -s $b ]] && cp -a -- "$b" "$s.nn-new"; then
+            fsync_paths "$s.nn-new"
+            mv -fT -- "$s.nn-new" "$s" && fsync_paths "$ETC_DIR" && return 0
+        else
+            rm -f -- "$s.nn-new"
+            rollback_step_empty && return 0
+        fi
+    elif [[ -e $s || -L $s ]]; then
+        rm -f -- "$s" && fsync_paths "$ETC_DIR" && return 0
+    else
+        return 0
+    fi
+    echo "$NN_SELF: the boot-time step $s could not be emptied: it finishes this rollback again at the next boot" >&2
+    return 1
+}
+# Why the step's transaction is not the one it was armed for (said, 0), or
+# 1: its rollback.sh still pending, its state the digest the step carries,
+# every backup the copy its sums name, every role binary in place or set
+# aside the new version's or the backed-up one.
+nn_resume_mismatch() {
+    local r f h old new line
+    if [[ ! -f $TXN_DIR/rollback.sh || -L $TXN_DIR/rollback.sh ]]; then
+        echo "no pending rollback.sh in $TXN_DIR (done, refused or gone): a stale step"
+        return 0
+    fi
+    if [[ $(txn_state_digest) != "${NN_STATE_SUMS:-}" ]]; then
+        echo "the state in $TXN_DIR is not the one the step was armed with"
+        return 0
+    fi
+    while IFS= read -r line; do
+        [[ -n $line ]] || continue
+        if [[ $(sha256sum < "$TXN_DIR/backup${line#*  }" 2>/dev/null) != "${line%% *}  -" ]]; then
+            echo "the copy of ${line#*  } in $TXN_DIR is not the one backed up"
+            return 0
+        fi
+    done < "$TXN_DIR/sums"
+    for r in northnarrow-agent northnarrow-watchdog; do
+        old="" new=""
+        while IFS= read -r line; do
+            if [[ ${line#*  } == "$BIN_DIR/$r" ]]; then old=${line%% *}; fi
+        done < "$TXN_DIR/sums"
+        while read -r f h; do
+            if [[ $f == "$r" ]]; then new=$h; fi
+        done <<< "${NN_NEW_SUMS:-}"
+        for f in "$BIN_DIR/$r" "$BIN_DIR/$r.nn-down"; do
+            [[ -e $f || -L $f ]] || continue
+            h=$(sha256sum < "$f" 2>/dev/null | cut -d' ' -f1)
+            if [[ -z $h || ( $h != "$new" && $h != "$old" ) ]]; then
+                echo "$f is neither the version this rollback takes down nor the one it restores"
+                return 0
+            fi
+        done
+    done
+    return 1
+}
+# Its run at boot, not this transaction's: nothing restored. Left for the
+# agent to sign (upgrade_rollback_refused, high: $ROLLBACK_REFUSED), the
+# step emptied, the transaction's rollback.sh set aside (.refused), a new
+# role binary set aside put back (the agent in place starts and signs).
+nn_resume_refuse() {   # <why> <stage> <failed version> <restored version>
+    local r h ROLLBACK_MARKER=$ROLLBACK_REFUSED
+    echo "rollback.sh: REFUSED at boot — $1: nothing is restored" >&2
+    write_rollback_marker "$2" "$1" "$3" "$4" "$(basename "$TXN_DIR")" || echo "rollback.sh: WARNING: $ROLLBACK_MARKER not written" >&2
+    txn_reset_step || true
+    if [[ -f $TXN_DIR/rollback.sh ]]; then mv -fT -- "$TXN_DIR/rollback.sh" "$TXN_DIR/rollback.sh.refused"; fi
+    for r in northnarrow-agent northnarrow-watchdog; do
+        [[ ! -e $BIN_DIR/$r && -f $BIN_DIR/$r.nn-down ]] || continue
+        h=$(sha256sum < "$BIN_DIR/$r.nn-down" | cut -d' ' -f1)
+        if [[ $'\n'${NN_NEW_SUMS:-}$'\n' == *$'\n'"$r $h"$'\n'* ]]; then mv -fT -- "$BIN_DIR/$r.nn-down" "$BIN_DIR/$r"; fi
+    done
+    fsync_paths "$BIN_DIR"
+    logger -p auth.crit -t northnarrow-install -- "rollback.sh: a pending upgrade rollback was refused at boot ($1): nothing restored" 2>/dev/null || true
+    nn_boot_start_agent
+}
+# The restored (or, refused, the installed) agent asked to start, bounded:
+# this runs inside the watchdog's start, which goes on from here (a
+# watchdog started before the agent is up cannot register: the lab's
+# recovery boots). Never the watchdog's.
+nn_boot_start_agent() {
+    local wait=30
+    systemctl is-enabled --quiet northnarrow-agent.service 2>/dev/null || return 0
+    # test knob: honoured only off root, never on a real host
+    [[ $EUID == 0 ]] || wait=${NN_TEST_BOOT_AGENT_WAIT:-$wait}
+    systemctl reset-failed northnarrow-agent.service 2>/dev/null || true
+    timeout "$wait" systemctl start northnarrow-agent.service || echo "rollback.sh: WARNING: northnarrow-agent.service not started within ${wait}s (its start goes on; the watchdog starts beside it)" >&2
+}
+# The transaction's rollback.sh done with: the files are back.
+txn_resume_done() {
+    [[ -f $TXN_DIR/rollback.sh ]] || return 0
+    mv -fT -- "$TXN_DIR/rollback.sh" "$TXN_DIR/rollback.sh.done" 2>/dev/null || rm -f -- "$TXN_DIR/rollback.sh"
+    fsync_paths "$TXN_DIR"
+}
+# <<< rollback_step
 
 # ── upgrade transaction (rollback.sh carries a copy: txn_write_resume) ──
 # Lab PR 220 (static review of baf4c25 P0 C-45 / G-07 / TD-09): `--upgrade`
@@ -1298,8 +1492,9 @@ fsync_paths() {
 # runs (or, nothing having run, its files are back); 4: the rollback could not
 # finish — the new hooks still protect the files ($TXN_DIR/rollback.sh does
 # the rest once nothing protects them), a restored file is not the one backed
-# up, or the restored version fails its own health check (no rollback.sh: the
-# files are back, the previous units are not healthy).
+# up, or the restored version fails its own health check (the files are back,
+# the previous units are not healthy: rollback.sh is marked done,
+# rollback.sh.done — lot 2.8i, the review of #689, F4).
 # Stages: prepared, stop, switch, start, health_check, committed. start_units
 # does not fail on a unit that does not start: the health check finds it, so
 # such a failure is reported at health_check.
@@ -1309,6 +1504,7 @@ TXN_T0=""
 TXN_PHASE=""        # prepared, stop, switch, start, health_check, committed
 TXN_REASON=""
 TXN_SUMS=""         # the SHA-256 of every backed-up regular file, kept in memory too
+NN_RESUME_SHA=""    # lot 2.8i: the SHA-256 of the rollback.sh this run wrote (txn_arm_step)
 UNITS_TO_RESTART=()
 old_ver=unknown
 new_ver=unknown
@@ -1327,6 +1523,9 @@ txn_targets() {
     echo "$DROPIN_ROOT/northnarrow-agent.service.d/20-cow-guard.conf"
     echo "$JOURNALD_NS_CONF"
     echo "$ETC_DIR/install-manifest.json"
+    # lot 2.8i: the boot-time step (its backup is empty, never its content:
+    # the restore empties it last — txn_reset_step)
+    rollback_step; echo
     for f in fim-paths netflow-blocklist netflow-ja3-blocklist process-comm-allowlist netflow-comm-allowlist \
              security-tools daemon-data; do
         echo "$ETC_DIR/$f.v1"
@@ -1363,7 +1562,11 @@ txn_backup() {
     : > "$TXN_DIR/sums"
     while IFS= read -r p; do
         [[ -n "$p" ]] || continue
-        if [[ -e "$p" || -L "$p" ]]; then
+        if [[ $p == "$(rollback_step)" && ( -e "$p" || -L "$p" ) ]]; then
+            # lot 2.8i: there — its owner, mode and times, never its bytes
+            # (empty: txn_begin saw to that)
+            mkdir -p "$TXN_DIR/backup$(dirname "$p")" && cp -a --attributes-only -- "$p" "$TXN_DIR/backup$p" || return 1
+        elif [[ -e "$p" || -L "$p" ]]; then
             mkdir -p "$TXN_DIR/backup$(dirname "$p")" && cp -a "$p" "$TXN_DIR/backup$p" || return 1
             if [[ -f "$p" && ! -L "$p" ]]; then sha256sum "$p" >> "$TXN_DIR/sums" || return 1; fi
         else
@@ -1376,12 +1579,34 @@ txn_backup() {
         if [[ -e "$p" ]]; then echo "$p"; fi
     done > "$TXN_DIR/operator-before"
 }
-# Put every target back as the backup holds it — a copy beside it, then
-# rename(2) over it, so a target is the old file or the new one and never
-# half of either — and remove what the run created. Non-zero when any path
-# could not be restored (each one named).
+# Put every target back as the backup holds it — a copy beside it, on disk,
+# then rename(2) over it, so a target is the old file or the new one and
+# never half of either — and remove what the run created. Non-zero when any
+# path could not be restored (each one named).
+# >>> restore_order (run by xtask/tests/install_scripts.rs)
+# Lot 2.8i (the review of #689, F3): in phases — every other file (the
+# package's kept files and what the run created included), then the role
+# binaries, then the agent's unit, then the watchdog's — each phase's
+# copies on disk before their renames, its directories after them; the
+# boot-time step emptied last, once every file is the backed-up one. Killed
+# (a power cut) anywhere before that, the step stays armed: at the next
+# boot the agent's unit does not start (its ExecStartPre) and the
+# watchdog's step finishes the restore. The agent's unit before the
+# watchdog's: the step is the watchdog unit's, and the agent's unit of a
+# version older than lot 2.8i does not wait for it (KNOWN_LIMITATIONS).
+txn_restore_phase() {   # <path>
+    case $1 in
+        "$BIN_DIR/northnarrow-agent"|"$BIN_DIR/northnarrow-watchdog") echo role ;;
+        */northnarrow-agent.service) echo agent-unit ;;
+        */northnarrow-watchdog.service) echo watchdog-unit ;;
+        "$(rollback_step)") echo step ;;
+        *) echo other ;;
+    esac
+}
+# <<< restore_order
 txn_restore() {
-    local p bad=0
+    local p ph bad=0
+    local -a moved synced dirs
     # lot 2.4d: the files are the previous version's again — a pending
     # manifest of the new ones goes
     [[ -z ${ETC_DIR:-} ]] || rm -f -- "$ETC_DIR/install-manifest.pending.json" || pending_name_left
@@ -1395,55 +1620,92 @@ txn_restore() {
         echo "$NN_SELF: $STATE_DIR is immutable (set by the new agent) — lifting it for the restore" >&2
         chattr -i "$STATE_DIR" || bad=1
     fi
-    while IFS= read -r p; do
-        [[ -n "$p" ]] || continue
-        rm -f "$p.nn-new"
-        # the new role binaries moved aside by the take-down (txn_new_roles_aside)
-        rm -f -- "$p.nn-down"
-        # lot 2.4b: a role binary back by its own inode (`.nn-prev`), the
-        # one the old set knows
-        if (( ${HANDOVER:-0} || ${PKG_HANDOVER:-0} )) && handover_restore_role "$p"; then continue; fi
-        # lot 2.4c: the package flow's files back by their own inodes too
-        if (( ${PKG_HANDOVER:-0} )) && pkg_keep_restore "$p"; then continue; fi
-        [[ -e "$TXN_DIR/backup$p" || -L "$TXN_DIR/backup$p" ]] || continue
-        rm -f "$p.nn-rollback"
-        if ! { mkdir -p "$(dirname "$p")" && cp -a "$TXN_DIR/backup$p" "$p.nn-rollback" && mv -fT "$p.nn-rollback" "$p"; }; then
-            echo "$NN_SELF: could not restore $p from $TXN_DIR/backup$p" >&2
-            bad=1
+    for ph in other role agent-unit watchdog-unit; do
+        moved=() synced=() dirs=()
+        while IFS= read -r p; do
+            [[ -n "$p" ]] || continue
+            [[ $(txn_restore_phase "$p") == "$ph" ]] || continue
+            dirs+=("$(dirname "$p")")
+            rm -f "$p.nn-new"
+            # the new role binaries moved aside by the take-down (txn_new_roles_aside)
+            rm -f -- "$p.nn-down"
+            # lot 2.4b: a role binary back by its own inode (`.nn-prev`), the
+            # one the old set knows
+            if (( ${HANDOVER:-0} || ${PKG_HANDOVER:-0} )) && handover_restore_role "$p"; then continue; fi
+            # lot 2.4c: the package flow's files back by their own inodes too
+            if (( ${PKG_HANDOVER:-0} )) && pkg_keep_restore "$p"; then continue; fi
+            if [[ -e "$TXN_DIR/backup$p" || -L "$TXN_DIR/backup$p" ]]; then
+                rm -f "$p.nn-rollback"
+                if mkdir -p "$(dirname "$p")" && cp -a "$TXN_DIR/backup$p" "$p.nn-rollback"; then
+                    moved+=("$p")
+                    if [[ -f "$p.nn-rollback" && ! -L "$p.nn-rollback" ]]; then synced+=("$p.nn-rollback"); fi
+                else
+                    echo "$NN_SELF: could not restore $p from $TXN_DIR/backup$p" >&2
+                    bad=1
+                fi
+            elif grep -qxF -- "$p" "$TXN_DIR/absent" && [[ -e "$p" || -L "$p" ]] && ! rm -f "$p"; then
+                echo "$NN_SELF: could not remove $p (the upgrade created it)" >&2
+                bad=1
+            fi
+        done < "$TXN_DIR/targets"
+        # the fourth re-check of #685 (rev5 lab, U3): the package's other
+        # files (its units, its data tree) back by their own inodes here,
+        # before the restored agent starts (pkg_keep_restore_all) — each in
+        # its phase
+        if (( ${PKG_HANDOVER:-0} )); then pkg_keep_restore_all "$ph" || bad=1; fi
+        if (( ${#synced[@]} )); then fsync_paths "${synced[@]}"; fi
+        for p in ${moved[@]+"${moved[@]}"}; do
+            if ! mv -fT "$p.nn-rollback" "$p"; then
+                echo "$NN_SELF: could not restore $p from $TXN_DIR/backup$p" >&2
+                bad=1
+            fi
+        done
+        if [[ $ph == other ]]; then
+            # a copy of an edited list the run kept: the restored list holds the same lines
+            for p in "$ETC_DIR"/*.v1.operator*; do
+                [[ -e "$p" ]] || continue
+                grep -qxF -- "$p" "$TXN_DIR/operator-before" || rm -f "$p" || bad=1
+            done
+            while IFS= read -r p; do
+                [[ -n "$p" ]] && rmdir "$p" 2>/dev/null
+            done < <(sort -r "$TXN_DIR/absent-dirs")
         fi
-    done < "$TXN_DIR/targets"
-    # the fourth re-check of #685 (rev5 lab, U3): the package's other files
-    # (its units, its data tree) back by their own inodes here, before the
-    # restored agent starts (pkg_keep_restore_all)
-    if (( ${PKG_HANDOVER:-0} )); then pkg_keep_restore_all || bad=1; fi
-    while IFS= read -r p; do
-        [[ -n "$p" ]] || continue
-        if [[ -e "$p" || -L "$p" ]] && ! rm -f "$p"; then
-            echo "$NN_SELF: could not remove $p (the upgrade created it)" >&2
-            bad=1
-        fi
-    done < "$TXN_DIR/absent"
-    # a copy of an edited list the run kept: the restored list holds the same lines
-    for p in "$ETC_DIR"/*.v1.operator*; do
-        [[ -e "$p" ]] || continue
-        grep -qxF -- "$p" "$TXN_DIR/operator-before" || rm -f "$p" || bad=1
+        mapfile -t dirs < <(for p in ${dirs[@]+"${dirs[@]}"}; do if [[ -d $p ]]; then printf '%s\n' "$p"; fi; done | sort -u)
+        if (( ${#dirs[@]} )); then fsync_paths "${dirs[@]}"; fi
     done
-    while IFS= read -r p; do
-        [[ -n "$p" ]] && rmdir "$p" 2>/dev/null
-    done < <(sort -r "$TXN_DIR/absent-dirs")
     # The bytes now in place are the ones hashed before the stop — against
     # the hashes this run holds in memory (a copy changed under it since is
-    # caught); rollback.sh, a later process, has the file only. A restored
-    # agent whose files were changed would also fail its own install
-    # manifest check at boot.
+    # caught); rollback.sh, a later process, has the file only (its run at
+    # boot checked the file against the digest its step carries:
+    # nn_resume_mismatch). A restored agent whose files were changed would
+    # also fail its own install manifest check at boot.
     if [[ -s "$TXN_DIR/sums" ]] && ! sha256sum -c --quiet --strict <(printf '%s\n' "${TXN_SUMS:-$(cat "$TXN_DIR/sums")}") >&2; then
         echo "$NN_SELF: a restored file is not the one backed up (named above)" >&2
         bad=1
     fi
+    # lot 2.8i: the boot-time step last, and only once every file is back
+    if (( ! bad )); then txn_reset_step || bad=1; fi
     return "$bad"
 }
 txn_begin() {
-    local d u
+    local d u s
+    # Lot 2.8i (the review of #689): an armed boot-time step is a rollback
+    # in progress — its files half restored, its new role binaries set
+    # aside: not backed up as an installation. With the agent running it is
+    # stale (the agent's unit starts only with the step empty: a version
+    # older than lot 2.8i restored, KNOWN_LIMITATIONS) and emptied.
+    s=$(rollback_step)
+    if [[ -s $s ]]; then
+        if systemctl is-active --quiet northnarrow-agent.service 2>/dev/null && : 2>/dev/null > "$s"; then
+            echo "install.sh: WARNING: the boot-time step of an earlier rollback ($s) was armed beside a running agent: emptied" >&2
+            logger -p auth.warning -t northnarrow-install -- "install.sh: a stale armed upgrade-rollback step was emptied ($s)" 2>/dev/null || true
+        else
+            echo "install.sh: REFUSED — the rollback of an earlier upgrade is pending ($s is armed): reboot (the" >&2
+            echo "install.sh: watchdog unit's boot-time step finishes it and starts the restored agent), then install again" >&2
+            echo "install.sh: (docs/operator/INSTALL_UPGRADE_UNINSTALL.md §2). Nothing was changed." >&2
+            exit 1
+        fi
+    fi
     for d in "$UPGRADE_TXN_ROOT"/*/; do
         if [[ -e "${d}rollback.sh" ]]; then
             echo "install.sh: WARNING: the rollback of an earlier upgrade is still pending: ${d}rollback.sh (its header says" >&2
@@ -1528,11 +1790,20 @@ txn_lost_count_refusal() {   # <exit status> <the refusal's text> <try>
 # own check still finds a unit started again.
 txn_new_roles_aside() {
     local r
+    # lot 2.8i: only with the transaction's rollback.sh written and armed as
+    # the watchdog unit's boot-time step (txn_arm_step: on disk, with its
+    # state, before anything goes aside) — the next boot's recovery of a
+    # rollback killed (or a power cut) past this point
+    if [[ -n ${TXN_DIR:-} ]] && ! txn_arm_step; then
+        echo "install.sh: the new role binaries are not set aside: no rollback.sh in $TXN_DIR armed as the boot-time step ($(rollback_step)) to finish this rollback at the next boot were it killed" >&2
+        return 0
+    fi
     for r in northnarrow-agent northnarrow-watchdog; do
         [[ -e "$BIN_DIR/$r" ]] || continue
         mv -fT -- "$BIN_DIR/$r" "$BIN_DIR/$r.nn-down" \
             || echo "install.sh: the new $r could not be moved aside ($BIN_DIR/$r.nn-down): a start before the files are back could run it" >&2
     done
+    fsync_paths "$BIN_DIR"
     return 0
 }
 # The new units down, through the new agent's own window: the files are
@@ -1557,8 +1828,11 @@ txn_new_window() {
         return 1
     fi
     if nn_admin_knows window-run && ! under_our_scriptlet && ! script_is_packaged; then
-        code="$(declare -p BIN_DIR BPFFS_ROOT; declare -f nn_unit_has_procs rm_pin_root txn_new_roles_aside)
+        code="$(declare -p BIN_DIR BPFFS_ROOT TXN_DIR ETC_DIR ROLLBACK_STEP_NAME NN_RESUME_SHA; declare -f nn_unit_has_procs rm_pin_root txn_new_roles_aside txn_arm_step rollback_step fsync_paths)
 set -u
+# armed while the window lifts: once the new agent stood down, its pinned
+# hooks keep its directories closed to a new entry (the lab of #689)
+[[ -z \${TXN_DIR:-} ]] || txn_arm_step || true
 \"\$BIN_DIR/nn-admin\" window-stop || exit 1
 for ((i = 0; i < 20; i++)); do
     nn_unit_has_procs northnarrow-agent || nn_unit_has_procs northnarrow-watchdog || break
@@ -1572,7 +1846,7 @@ rm_pin_root
         for try in 1 2; do
             rc=0
             # (its output read whole, then said: a refusal's words are read)
-            out=$("$BIN_DIR/nn-admin" window-run --key "$GRANT_KEY" --window-secs 120 -- /bin/bash -c "$code" 2>&1) || rc=$?
+            out=$("$BIN_DIR/nn-admin" window-run --key "$GRANT_KEY" --window-secs 120 -- /bin/bash -p -c "$code" 2>&1) || rc=$?
             [[ -n $out ]] && printf '%s\n' "$out" >&2
             if (( rc == 0 )); then
                 nn_record_window window-run "the new agent's take-down"
@@ -1603,6 +1877,12 @@ txn_take_down_new() {
             txn_new_window || return 1
         fi
     fi
+    # lot 2.8i (the lab of #689): the boot-time step armed before the new
+    # units stop, while the window lifts (the window-run path armed it
+    # inside its command)
+    if [[ -n ${TXN_DIR:-} && $WINDOW_PATH != window-run ]]; then
+        txn_arm_step || true
+    fi
     case "$WINDOW_PATH" in
         window-run) ;;
         tree)
@@ -1622,39 +1902,109 @@ txn_take_down_new() {
     txn_new_roles_aside
     purge_pin_root || return 1
     wait_own_programs_unloaded "$ids" || return 1
-    ! nn_unit_has_procs northnarrow-agent && ! nn_unit_has_procs northnarrow-watchdog
+    txn_units_quiet
+}
+# Both new units without a process at one moment within 10 s. Lot 2.8i (the
+# lab of #689, alma9, systemd 252): a new watchdog that does not start is
+# restarted every 2 s, and each start runs the armed step's bash for a
+# moment (its ExecStartPre=: written in this boot, it does nothing) — one
+# look could fall on it. A start finds no binary (set aside) and the armed
+# step refuses the agent's: the units are quiet between two starts.
+txn_units_quiet() {
+    local i
+    for ((i = 0; i < 50; i++)); do
+        if ! nn_unit_has_procs northnarrow-agent && ! nn_unit_has_procs northnarrow-watchdog; then
+            return 0
+        fi
+        sleep 0.2
+    done
+    return 1
 }
 # A pending rollback: this file's functions and the transaction's values in
 # $TXN_DIR/rollback.sh, to run once nothing protects the files any more: in
 # a boot with both units masked on the kernel command line (lot 2.4c:
 # `systemctl disable` is refused while the hooks are pinned, lot 2.3a).
+# Lot 2.8i (the fifth re-check of #685, a): EVERY function of this file
+# (`declare -f`: a helper the restore path reaches — the package's kept
+# files, a role binary back by its own inode — is never missing from it)
+# and the handover's values (HANDOVER, PKG_HANDOVER: without them a written
+# rollback.sh put the role binaries back as new inodes and left the
+# package's kept files the new ones). Written in the boot it names
+# (NN_RESUME_BOOT): its boot-time run (`--at-boot`, the watchdog unit's
+# ExecStartPre, once the take-down armed it as the step: txn_arm_step) acts
+# only in another boot — never beside the rollback that wrote it.
+# Lot 2.8i (the review of #689): bash in privileged mode (`#!/bin/bash -p`:
+# no BASH_ENV, ENV, SHELLOPTS, BASHOPTS, CDPATH, GLOBIGNORE, no function
+# from the environment) and, as root, its own PATH; the digests its run at
+# boot checks (NN_STATE_SUMS, NN_NEW_SUMS: nn_resume_mismatch); the state,
+# the backups and the file itself on disk before its name is (F2).
 txn_write_resume() {   # <stage> <reason>
-    local f="$TXN_DIR/rollback.sh"
-    printf '%s\n' ${UNITS_TO_RESTART[@]+"${UNITS_TO_RESTART[@]}"} > "$TXN_DIR/units"
+    local f="$TXN_DIR/rollback.sh" NN_RESUME_BOOT NN_STATE_SUMS NN_NEW_SUMS
+    # what its run reaches first, there before anything is written: the
+    # resume, the restore (the role binaries and the package's kept files
+    # by their own inodes), the step's checks and the masked boot it names
+    declare -F nn_rollback_resume txn_restore handover_restore_role pkg_keep_restore_all \
+        masked_boot_help nn_units_masked_at_boot nn_resume_mismatch nn_resume_refuse txn_reset_step \
+        txn_resume_done nn_boot_start_agent fsync_paths >/dev/null || return 1
+    NN_RESUME_BOOT=$(pkg_boot_id)
+    printf '%s\n' ${UNITS_TO_RESTART[@]+"${UNITS_TO_RESTART[@]}"} > "$TXN_DIR/units" || return 1
+    NN_STATE_SUMS=$(txn_state_digest)
+    NN_NEW_SUMS=$(txn_new_role_sums)
     {
-        echo '#!/usr/bin/env bash'
+        echo '#!/bin/bash -p'
         echo "# install.sh, $(date -u +%Y-%m-%dT%H:%M:%SZ): the upgrade $old_ver -> $new_ver failed ($1)"
         echo "# and its rollback could not finish. Boot once with both units masked (kernel command line:"
         echo "#   systemd.mask=northnarrow-agent.service systemd.mask=northnarrow-watchdog.service), then"
-        echo "#   sudo bash $f; then reboot normally."
+        echo "#   sudo bash -p $f; then reboot normally."
         echo "# It restores the previous files and enables the previous units; in a boot where they are not"
-        echo "# masked it also starts them and checks them."
+        echo "# masked it also starts them and checks them. Armed as the watchdog unit's boot-time step"
+        echo "# ($(rollback_step), run with --at-boot in another boot than this one) it checks the"
+        echo "# transaction's state first, restores and starts the restored agent."
         echo 'set -uo pipefail'
-        declare -p TXN_DIR BIN_DIR UNIT_DIR ETC_DIR RUN_DIR STATE_DIR BPFFS_ROOT ADMIN_SOCKET ROLLBACK_MARKER HEALTH_TIMEOUT NN_TS_RE NN_SELF
-        declare -f txn_restore json_str write_rollback_marker unit_main_pid own_events agent_deny_hooks \
-            watchdog_registered health_once upgrade_health_check nn_rollback_resume nn_units_masked_at_boot \
-            masked_boot_help
-        printf 'nn_rollback_resume %q %q %q %q\n' "$1" "$2" "$new_ver" "$old_ver"
-    } > "$f" && chmod 0700 "$f"
+        echo 'if (( EUID == 0 )); then PATH=/usr/sbin:/usr/bin:/sbin:/bin; fi'
+        declare -p TXN_DIR BIN_DIR UNIT_DIR ETC_DIR RUN_DIR STATE_DIR BPFFS_ROOT ADMIN_SOCKET ROLLBACK_MARKER HEALTH_TIMEOUT NN_TS_RE NN_SELF \
+            UPGRADE_TXN_ROOT PKG_HANDOVER_FILE PKG_ROLLED_BACK_FILE HANDOVER_ROLES NN_RESUME_BOOT NN_STATE_SUMS NN_NEW_SUMS \
+            ROLLBACK_REFUSED ROLLBACK_STEP_NAME
+        printf 'HANDOVER=%q\nPKG_HANDOVER=%q\nHEALTH_FAILURE=\nHEALTH_NOTE=\n' "${HANDOVER:-0}" "${PKG_HANDOVER:-0}"
+        declare -f
+        printf 'nn_rollback_resume %q %q %q %q "$@"\n' "$1" "$2" "$new_ver" "$old_ver"
+    } > "$f.tmp" && chmod 0700 "$f.tmp" || return 1
+    # (F2) the backups and the state (their filesystem), then this file, on
+    # disk before its name; its directory after
+    if ! timeout "${NN_SYNC_TIMEOUT:-120}" sync -f -- "$TXN_DIR"; then
+        echo "install.sh: WARNING — the sync of $TXN_DIR did not complete within ${NN_SYNC_TIMEOUT:-120}s" >&2
+    fi
+    fsync_paths "$f.tmp"
+    mv -fT "$f.tmp" "$f" || return 1
+    fsync_paths "$TXN_DIR"
+    NN_RESUME_SHA=$(sha256sum < "$f" | cut -d' ' -f1)
 }
-nn_rollback_resume() {   # (rollback.sh) <stage> <reason> <failed version> <restored version>
-    local u
+nn_rollback_resume() {   # (rollback.sh) <stage> <reason> <failed version> <restored version> [--at-boot [--in-scope]]
+    local u at_boot=0 now why
     local -a units=()
     if [[ $EUID != 0 ]]; then
         echo "rollback.sh: must run as root" >&2
         return 1
     fi
     local NN_SELF=rollback.sh
+    # lot 2.8i: what pkg_handover_rolled_back names
+    local new_ver=$3 old_ver=$4
+    if [[ ${5:-} == --at-boot ]]; then
+        at_boot=1
+        # never beside the rollback that wrote it: only in another boot
+        now=$(pkg_boot_id)
+        if [[ -z $now || $now == "${NN_RESUME_BOOT:-}" ]]; then
+            echo "rollback.sh: written in this boot (${now:-boot unread}): the rollback that wrote it may still run — not run at boot" >&2
+            return 1
+        fi
+        # Lot 2.8i (the review of #689): out of the watchdog's start (its
+        # TimeoutStartSec=, TasksMax=, MemoryMax= would cut the restore),
+        # in a scope of its own; the fixed name refuses a second run beside
+        # it (a restart of the watchdog's start)
+        if [[ ${6:-} != --in-scope ]] && command -v systemd-run >/dev/null 2>&1; then
+            exec systemd-run --quiet --scope --collect --unit=northnarrow-boot-rollback -- /bin/bash -p "$0" --at-boot --in-scope </dev/null
+        fi
+    fi
     for u in northnarrow-agent northnarrow-watchdog; do
         if systemctl is-active --quiet "$u.service"; then
             echo "rollback.sh: $u is running and its hooks protect the files:" >&2
@@ -1667,17 +2017,53 @@ nn_rollback_resume() {   # (rollback.sh) <stage> <reason> <failed version> <rest
         masked_boot_help "run this again" >&2
         return 1
     fi
-    if ! txn_restore; then
-        echo "rollback.sh: some files could not be restored (above); $TXN_DIR keeps the copies" >&2
+    # Lot 2.8i (the review of #689, F4/F5): at boot, the transaction is the
+    # one the step was armed for — or nothing is restored, and that is signed
+    if (( at_boot )) && why=$(nn_resume_mismatch); then
+        nn_resume_refuse "$why" "$1" "$3" "$4"
         return 1
     fi
+    # a failure (or a kill) leaves the step armed and this file pending:
+    # the next boot's run finishes it
+    if ! txn_restore; then
+        echo "rollback.sh: some files could not be restored (above); $TXN_DIR keeps the copies" >&2
+        logger -p auth.crit -t northnarrow-install -- "rollback.sh: $3 -> $4: some files could not be restored; $TXN_DIR keeps the copies" 2>/dev/null || true
+        return 1
+    fi
+    # lot 2.8i (the fifth re-check of #685, a): a package's transaction
+    # rolled back here too is said where its package manager's next run
+    # reads it
+    if (( ${PKG_HANDOVER:-0} )); then pkg_handover_rolled_back "$1" "$2"; fi
     systemctl daemon-reload
     while IFS= read -r u; do
         if [[ -n "$u" ]]; then
             systemctl enable "$u" || echo "rollback.sh: WARNING: systemctl enable $u failed (masked in this boot: its enablement links were never removed)" >&2
         fi
     done < "$TXN_DIR/enabled"
-    mapfile -t units < "$TXN_DIR/units"
+    # lot 2.8i: none running before the upgrade is an empty list (its file
+    # holds one empty line), never one unit named ""
+    mapfile -t units < <(grep . "$TXN_DIR/units")
+    if (( at_boot )); then
+        # Lot 2.8i (the `.nn-down` recovery): run by the watchdog unit's
+        # start in the boot after a rollback that was killed (SIGKILL, a
+        # power cut) once its step was armed — the agent's start of this
+        # boot did not run (its unit's ExecStartPre: the step armed). The
+        # files are the previous version's again, the step empty; this
+        # boot's start of the units (the watchdog's, going on from its
+        # step, and the agent's) is the restored version's, whose agent
+        # signs the marker (upgrade_rolled_back). Done once the files are
+        # back (the restore synced them), never before (a kill until then:
+        # the next boot runs it again).
+        write_rollback_marker "$1" "$2" "$3" "$4" "$(basename "$TXN_DIR")" || echo "rollback.sh: WARNING: $ROLLBACK_MARKER not written" >&2
+        txn_resume_done
+        nn_boot_start_agent
+        logger -p auth.warning -t northnarrow-install -- "rollback.sh: $3 rolled back to $4 ($1: $2) at boot, after a rollback that was interrupted; the restored units start now (their copies stay in $TXN_DIR)" 2>/dev/null || true
+        echo "rollback.sh: rolled back to $4 at boot (an interrupted rollback of $3); the restored units start now; then remove $TXN_DIR"
+        return 0
+    fi
+    # lot 2.8i (the review of #689, F4): the files are back — this file is
+    # done with, whatever the units do next
+    txn_resume_done
     if (( ${#units[@]} )) && nn_units_masked_at_boot; then
         # the marker lives in the run directory, which the reboot empties:
         # the system log keeps this rollback instead (not signed)
@@ -1719,7 +2105,7 @@ txn_stuck() {   # <stage> <reason> <why>
     echo "install.sh: ROLLBACK INCOMPLETE — $3." >&2
     echo "install.sh: the upgrade $old_ver -> $new_ver failed ($1: $2), and the previous files are not all" >&2
     echo "install.sh: back ($st): this host may be without a working NorthNarrow agent. To finish:" >&2
-    masked_boot_help "run: sudo bash $TXN_DIR/rollback.sh (it restores the previous files from $TXN_DIR and enables the previous units)" >&2
+    masked_boot_help "run: sudo bash -p $TXN_DIR/rollback.sh (it restores the previous files from $TXN_DIR and enables the previous units)" >&2
     echo "install.sh: (docs/operator/INSTALL_UPGRADE_UNINSTALL.md §2)." >&2
     logger -p auth.crit -t northnarrow-install -- "upgrade rollback incomplete ($3): boot once with systemd.mask=northnarrow-agent.service systemd.mask=northnarrow-watchdog.service, run $TXN_DIR/rollback.sh, reboot" 2>/dev/null || true
     exit 4
@@ -1738,6 +2124,14 @@ txn_rollback() {   # <exit status of the failure>
             if (( ${HANDOVER:-0} )); then handover_root_back || true; fi
             ;;
         start|health_check)
+            # Lot 2.8i (the fifth re-check of #685, P3-c): rollback.sh is
+            # written before anything is taken down — killed (SIGKILL, a
+            # power cut) once the new role binaries were set aside, the
+            # next boot finishes this rollback with it (the watchdog unit's
+            # boot-time step, armed with it before the aside: the review of
+            # #689); unwritten, nothing is set aside (txn_new_roles_aside)
+            txn_write_resume "$stage" "$reason" ||
+                echo "install.sh: WARNING: $TXN_DIR/rollback.sh could not be written (disk space?): the new role binaries are not set aside during the take-down" >&2
             # lot 2.4b: a handover the new agent did not complete leaves it
             # stopped and the old set enforcing (handover_take_down)
             if (( ${HANDOVER:-0} )) && handover_take_down; then
@@ -1748,6 +2142,10 @@ txn_rollback() {   # <exit status of the failure>
             ;;
     esac
     txn_restore || txn_stuck "$stage" "$reason" "some files could not be restored (named above)"
+    # lot 2.8i (the review of #689, F4): the files are back — a rollback.sh
+    # written for this rollback is done with (kept, as .done, with the
+    # copies when the restored version is not healthy: exit 4 below)
+    txn_resume_done
     n_restored=$(find "$TXN_DIR/backup" \( -type f -o -type l \) 2>/dev/null | wc -l)
     n_removed=$(grep -c . "$TXN_DIR/absent")
     systemctl daemon-reload
@@ -2944,7 +3342,7 @@ nn_reexec() {   # <command and its options, before this script's own run>...
         rm -rf "$TXN_DIR"
     fi
     if [[ -n ${TREE_AGENT:-} ]]; then rm -rf "${TREE_AGENT%/*}"; fi
-    exec "$@" "${NN_KEPT[@]}" /bin/bash "$NN_SCRIPT_PATH" ${NN_ARGS[@]+"${NN_ARGS[@]}"} ${NN_REEXEC_ARGS[@]+"${NN_REEXEC_ARGS[@]}"}
+    exec "$@" "${NN_KEPT[@]}" /bin/bash -p "$NN_SCRIPT_PATH" ${NN_ARGS[@]+"${NN_ARGS[@]}"} ${NN_REEXEC_ARGS[@]+"${NN_REEXEC_ARGS[@]}"}
 }
 # a root login shell's environment (RHEL: BASH_FUNC_which%%): run again with
 # the kept variables only, before the grant
@@ -3040,7 +3438,7 @@ open_trusted_installer_window() {
         nn_reexec "$BIN_DIR/nn-admin" window-run --key "$key" --window-secs 600 ${NN_ACCEPT[@]+"${NN_ACCEPT[@]}"} -- /usr/bin/env NN_WINDOW_RUN_AGAIN=1
     else
         echo "$NN_SELF: this copy of $NN_SELF is not the package's: run it under" >&2
-        echo "$NN_SELF:   $BIN_DIR/nn-admin window-run --key $key -- bash $NN_SCRIPT_PATH ..." >&2
+        echo "$NN_SELF:   $BIN_DIR/nn-admin window-run --key $key -- bash -p $NN_SCRIPT_PATH ..." >&2
         return 1
     fi
     clean_env_before_grant || return 1
@@ -3498,6 +3896,12 @@ handover_take_down() {
     fi
     # its exit 78 leaves the unit failed: `systemctl --failed` stays empty
     systemctl reset-failed northnarrow-agent.service 2>/dev/null || true
+    # Lot 2.8i (the fifth re-check of #685, b): the new role binaries set
+    # aside before the new set's root is emptied, as on the take-down's
+    # other paths — a watchdog restarting forever (systemd older than 254)
+    # pulls the agent's start before the files are back: it finds no binary
+    # and attaches nothing (txn_restore puts the previous ones back)
+    txn_new_roles_aside
     handover_empty_root
     echo "$NN_SELF: the new agent kept the old set in $(handover_dir): the restored agent adopts it again"
     return 0
@@ -3624,19 +4028,29 @@ pkg_keep_restore() {   # <path>: back by its own inode
 # the four moves were refused, signed High against our own installer, and
 # the units stayed the new version's. Every kept file goes back by its own
 # inode in txn_restore, before the units start (the set of the restored
-# agent then names those); 1 when one could not.
-pkg_keep_restore_all() {
+# agent then names those); 1 when one could not. Lot 2.8i (the review of
+# #689, F3): given a phase of the restore (txn_restore_phase), only that
+# phase's files — the units after the role binaries — their directories on
+# disk after the renames.
+pkg_keep_restore_all() {   # [<phase>]
     local f k bad=0
+    local -a dirs=()
     [[ -n ${TXN_DIR:-} && -f $TXN_DIR/keep ]] || return 0
     while IFS= read -r f; do
         [[ -n $f ]] || continue
+        if [[ -n ${1:-} && $(txn_restore_phase "$f") != "$1" ]]; then continue; fi
         k=$(pkg_keep_of "$f")
         [[ -f $k && ! -L $k ]] || continue
         if ! mv -fT -- "$k" "$f"; then
             echo "$NN_SELF: could not put $f back by its own inode ($k)" >&2
             bad=1
         fi
+        dirs+=("${f%/*}")
     done < "$TXN_DIR/keep"
+    if (( ${#dirs[@]} )); then
+        mapfile -t dirs < <(printf '%s\n' "${dirs[@]}" | sort -u)
+        fsync_paths "${dirs[@]}"
+    fi
     return "$bad"
 }
 pkg_keep_drop() {
@@ -5252,6 +5666,12 @@ record_made_dirs() {   # <record> <dir>...
 }
 # <<< record_made_dirs
 record_made_dirs "$ETC_DIR/made-dirs" /etc/systemd/system.control
+# Lot 2.8i (the review of #689): the watchdog unit's boot-time step, empty
+# (the "rollback_step" block): its ExecStartPre runs it at every start.
+if ! rollback_step_empty; then
+    echo "install.sh: $(rollback_step) could not be written (the watchdog unit's boot-time step)" >&2
+    exit 1
+fi
 
 echo "install.sh: reloading systemd unit catalogue"
 write_install_manifest

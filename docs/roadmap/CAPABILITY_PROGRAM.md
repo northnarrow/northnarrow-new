@@ -17484,3 +17484,141 @@ no level changed.
     `R003` on dracut's `ldd` trace runs (recorded only; lot 2.8j). Each
     guest ended with the agent uninstalled under a tty, nothing left, the
     guest powered off.
+
+- **Lot 2.8i — a failed upgrade's rollback that finishes (stage S2, lane
+  K; no level change).** The fifth re-check of #685 left one P2 residual
+  (R-1): a local user who keeps many shared writable mapping calls in
+  flight, of a file of their own on a file system that holds part of the
+  frozen code (`/var/tmp`), filled the freeze's 32,768 records, and every
+  grant was refused — both asks of a failed upgrade's rollback included
+  (exit 4). The callers whose uid is not 0 (outside the agent and a
+  window's tree) now share at most 28,672 of those records
+  (`TREE_MMAP_LIVE_USER`); past the share such a call fails on its own
+  (`EAGAIN`), signed as an impairment, not counted (except once at a
+  handover, whose drain counts the predecessor's intents still present
+  after 1 s); 4,096 stay root's.
+  The lab case of R-1 found a second way the same hold stopped a rollback,
+  not through a grant: the running agent's check of the new binaries read
+  every process's `maps` and the new agent's start every process's
+  `cmdline`, and both waited on the holder's memory-map lock (no handover;
+  then no agent, so no window for the rollback). Both reads are now
+  bounded (half a second, eight at once): a command line not read leaves
+  the process known by its image, mappings not read refuse the handover,
+  signed, and the upgrade goes on without it. The rollback itself:
+  `rollback.sh` is written before the take-down and is self-contained (the
+  package flow's kept files restored by their own inodes), a handover's
+  take-down sets the new role binaries aside as the other take-down does,
+  and a rollback killed or cut anywhere from the aside to its end is
+  finished at the next boot by the watchdog unit's boot-time step (in a
+  scope of its own, not under the watchdog unit's limits; the restored
+  agent waited for, up to 30 s, before the watchdog starts), the restored
+  agent signing `upgrade_rolled_back`. After the review of #689 (round
+  2): the step is a protected file of its own,
+  `/etc/northnarrow/upgrade-rollback.sh`, empty after every install and
+  armed with the transaction's `rollback.sh` (its copies, state and
+  script on disk first, `fsync`) before the new units stop, so before
+  anything goes aside (the round-2 lab found the step's write refused in
+  7 take-downs of 7 once the new agent stood down: its pinned hooks keep
+  its directories closed to a new entry; on AlmaLinux 9 the rollback was
+  then left incomplete by the watchdog's restart loop — and, once armed,
+  by the take-down's single look at the units falling on one of that
+  loop's starts: it now waits up to 10 s for a quiet moment); the unit
+  runs it as `ExecStartPre=-+/bin/bash -p` (no `bash -c`); the agent's
+  unit does not start while it is armed; the restore puts the role
+  binaries back after every other file, then the units, and empties the
+  step last; at the boot it runs only if the transaction is the one it
+  was armed for (state, copies and role binaries against the digests it
+  carries), else it restores nothing and the agent signs
+  `upgrade_rollback_refused` (High). Every unit of ours unsets bash's
+  start-up variables, every bash a unit or a package hook of ours starts
+  runs with `-p` (an xtask ratchet), and such a variable — or the
+  loader's injection — set for our units (a drop-in,
+  `DefaultEnvironment=`, `systemctl set-environment`) is signed High
+  (`unit_env_hostile`), a drop-in of our units' own directories that the
+  round keeps (one from before the install) included. A watchdog started
+  while the new agent releases the predecessor's set is no longer signed
+  `upgrade_handover_family` `refused` (the set's pins already going: the
+  release says so first, the family thread stops). Also: the handover's two known refusals of the
+  old set carry a note in their record; a frozen name's temporary that
+  does not exist yet is signed with its directory's key and named by its
+  directory's frozen names (no more `0:0`); ldconfig's auxiliary cache,
+  read by ldconfig as the libraries' names and kinds, is frozen in a
+  window. Sixty-three mutants of the new decisions, each caught by a named
+  test (one after a new test input); after the review, forty-four more.
+  - Lab, as measured (2026-12-05, our own guests; on Ubuntu 24.04 and
+    AlmaLinux 9 `main`'s build installed first, then the lot's release
+    tree; on Ubuntu 26.04 the lot's build only; the whole signed record of
+    each round read):
+
+    | case | Ubuntu 24.04 (6.8) | AlmaLinux 9 (5.14) | Ubuntu 26.04 (7.0) |
+    |---|---|---|---|
+    | U1 the upgrade from `main`'s build, with a handover | complete, the old set released by the new agent | the same | — |
+    | the benign harness (B01–B31: package installs, upgrades and purges in windows, the kernel's package reinstalled, the operator's edits outside one) | every case passed | every case passed (B15, B30 not applicable: no container runtime, no `dpkg-deb`) | every case passed |
+    | LDC ldconfig in a window: an outsider's change of the auxiliary cache; the member's run | refused, signed (the record names the frozen name's directory); ldconfig rc 0 | the same | the same |
+    | U2 a forced failed upgrade (the predecessor's set released, then the health check fails) | rolled back (exit 3), signed, the previous agent running | the same | the same |
+    | R1 a user's 33,000 mapping calls held (a file of their own in `/var/tmp`, the lock held by a FUSE fault) | 28,672 held, 4,328 refused at once (one signed record); a window at the first ask | the same | the same |
+    | U2R the forced failure while they are held | rolled back (exit 3), signed; the handover refused (the holder's mappings unread), the upgrade went on without it | the same | rolled back (exit 3), signed; the mappings read (this kernel does not wait on the lock), the handover taken, the rollback's window at its second ask (the calls carried over counted once) |
+    | C128h the same as a suite case | allowed | allowed | allowed |
+    | KILL install.sh killed (SIGKILL) right after the move-aside, then a power-off and a boot | the boot's step finished the rollback; both units active, the previous agent back, `upgrade_rolled_back` signed | the same | the same |
+    | KILL again after the boot step's scope and bounded wait | the same; the rollback in its scope, no fork refused, the watchdog started once | the same | — |
+    | the verifier, `main`'s object then the lot's | total +0.07 %, deepest chain 448 both | +0.06 %, 448 | +0.05 %, 448 |
+
+    The verifier on Ubuntu 22.04 (5.15) and Debian 13 (6.12): totals
+    +0.04 % and +0.06 %, deepest chain 448 on both, the same programs
+    loaded. The first three KILL boots (before the scope) finished the
+    rollback too, but its forks were refused and retried in the watchdog
+    unit's cgroup and the restored watchdog, started before the agent was
+    up, failed once 30 s later (one Low `ptrace_read` of its read of the
+    agent) before its restart: the reason for the scope and the wait.
+    Every signed refusal or COMBAT in the records is a case's own or a
+    known kind: the cases' refusals (LDC's outsider writes and the one
+    COMBAT the first starts; one `shared_map_unfollowed` per hold, never
+    COMBAT); `fatal_signal` records (Low, let through: the windows' stops);
+    the BPF inventory (`hid_tail_call`, and `bpf_prog_type` on 26.04,
+    Low); the watchdog's NN-L-BPF-002; needrestart's reads; `R011` and
+    `R018` (B20's kernel modules; on AlmaLinux 9 also the modules the
+    agent's own firewall check loads at its start); `CHAIN-008` (`podman`
+    in B15); the window's lift-taken records; FIM Low of the package tools;
+    on AlmaLinux 9 `FIM-005` (auditd at the agent's start) and `FIM-019`
+    (`utempter`); `R009` of
+    the lab's own `install.sh` run from a home directory; on 26.04 `R005`
+    (cloud-init's final phase asked over its own socket, recorded Low);
+    on AlmaLinux 9 the soft egress's `nft` failure. Each guest ended with
+    the agent uninstalled under a tty, nothing left, the guest powered
+    off.
+  - Lab after the review of #689, as measured (2026-12-06, our own
+    guests, one at a time; Ubuntu 24.04 and AlmaLinux 9 with `main`'s
+    build installed first, before the last two fixes; Debian 13 (6.12),
+    and AlmaLinux 9 again, with the lot's build on the final code):
+
+    | case | Ubuntu 24.04 (6.8) | AlmaLinux 9 (5.14) | Debian 13 (6.12) |
+    |---|---|---|---|
+    | U1 the upgrade from `main`'s build, with a handover; then the benign harness | complete; every case passed | the same | (the lot's build); every case passed |
+    | ENVSET `BASH_ENV`, `ENV`, `SHELLOPTS=noexec` set in the manager's environment, then a watchdog start | none in the watchdog's environment, the hostile file never run; `unit_env_hostile` High (3), cleared once unset | the same | the same |
+    | U2 a forced failed upgrade | rolled back (exit 3), the step armed before the stop | exit 4: the take-down's one look at the units fell on a start of the watchdog's restart loop (the reason for the wait); a plain reboot finished it, signed. On the final code: rolled back (exit 3) | rolled back (exit 3) |
+    | R1 a user's 33,000 mapping calls held; a window asked; U2R the forced failure while held | 28,672 held, 4,328 refused (`EAGAIN`); the window granted at its first ask; rolled back (exit 3), signed | (the agent down after U2: not measured); on the final code, 28,672 held and the window opened at its first ask | the same as Ubuntu 24.04 |
+    | KILL with a hostile drop-in on our watchdog (`BASH_ENV`, `ENV`), then a boot | finished at the boot, in its scope, no fork refused; the hostile file never run; the drop-in `unit_env_hostile` High | the same (the boot that finished U2, and two kills of `install.sh` after the aside) | the same |
+    | a power cut after the aside (QEMU stopped from the host, nothing flushed) | the next boot finished it, signed once | the same | the same |
+    | a power cut in the middle of the restore (the same) | the same | the same | — |
+    | SysRq `b` (no sync) while the boot-time step restores | the next boot finished it, signed once | the same | — |
+    | STALE the step put back for a finished transaction (Ubuntu) or with a changed copy (AlmaLinux) | refused, `upgrade_rollback_refused` High once, nothing restored | the same | — |
+
+    The probe printed the window of R1 as refused: its check that the
+    `sudo` it started was alive failed while `sudo` ran as root for a
+    moment, and it stopped its own window; the signed records show the
+    grant at the first ask. On Ubuntu 24.04 the clean-up's upgrade signed
+    one `upgrade_handover_family` `refused` (the race fixed above). Every
+    other signed record is a case's own (`unit_env_hostile`,
+    `upgrade_rolled_back`, `upgrade_rollback_refused`, `boots_without_agent`
+    of the boot cut before the agent started, `watchdog_gone` and
+    `subsystem_degraded` of U2's stops, the predecessor's refusals carried
+    across each handover) or a known kind (the R1 flood's losses,
+    `capability_manifest_change`, `admin_key_on_host`, on Debian 13
+    systemd-networkd's sysctl monitor's `cgroup_bpf_foreign` once per
+    agent run); detections of
+    known kinds only (on AlmaLinux 9 `R003` ×128 from dracut's
+    `/var/tmp/dracut.*` and one `NN-L-FIM-025` High from
+    dracut-install's `arping` capability, `FIM-019`, `FIM-005`, `R011`,
+    `R018`, `CHAIN-008`, cloud-init's `R005`, one `NN-L-AT-001` per R1
+    hold). Each guest ended with the agent uninstalled
+    under a tty, nothing left, the guest powered off.

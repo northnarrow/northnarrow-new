@@ -1542,6 +1542,52 @@ pub const fn intent_may_follow(now_nr: u64, compat: Option<bool>) -> bool {
 /// ([`intent_device_judged`]).
 pub const MMAP_INTENT_LIVE_MAX: u32 = 32_768;
 
+/// Lot 2.8i (the fifth re-check of #685, R-1): the live intents kept for
+/// the callers of uid 0 — the unprivileged callers' calls share the rest
+/// ([`MMAP_INTENT_USER_MAX`]). A user who held every slot (threads kept
+/// between the two checks of a mapping of a file of their own on a device
+/// the freeze judges, `/var/tmp`) made every later call's record fail, so
+/// every grant was refused while they held them — a failed upgrade's
+/// rollback included. Now the users' calls never take these slots: root's
+/// (the package managers', the installer's, journald's) are recorded
+/// whatever users hold, and a lost mapping is never a user's.
+pub const MMAP_INTENT_ROOT_RESERVE: u32 = 4_096;
+
+/// Lot 2.8i (R-1): at most this many of the live intents are unprivileged
+/// callers' at once (`TREE_MMAP_LIVE_USER`, a hash of their tasks whose
+/// entry count the kernel keeps, reserved before the one of every intent:
+/// [`intent_user_share`]). Past it the call is refused on its own
+/// ([`INTENT_SHARE_REFUSED`]) — never let through unfollowed, never counted
+/// against a grant. Its entries cost the agent's memory cgroup at most
+/// 64 bytes each (2 MiB more).
+pub const MMAP_INTENT_USER_MAX: u32 = MMAP_INTENT_LIVE_MAX - MMAP_INTENT_ROOT_RESERVE;
+
+/// Lot 2.8i (R-1): whether a shared writable mapping call's intent is
+/// reserved in the unprivileged callers' share first — a caller whose real
+/// uid (the initial namespace's: a user namespace's root is its owner's
+/// uid) is not 0, neither one of the agent's family nor a member of a
+/// window's tree (a maintainer script run as another user keeps the path
+/// it had: its mapping is never refused for the share).
+#[inline(always)]
+pub const fn intent_user_share(uid: u32, family: bool, member: bool) -> bool {
+    uid != 0 && !family && !member
+}
+
+/// Lot 2.8i (R-1): `intent_record`'s answer when the unprivileged callers'
+/// share refused the reservation (full: `-E2BIG`, or the kernel's insert
+/// failed): the call is refused on its own (`-EAGAIN`), signed
+/// `FS_OP_SHARED_MAP_UNFOLLOWED` — never counted (`TREE_MMAP_LOST`). A
+/// positive value, which no kernel errno and no other answer (0, an
+/// errno's negative) is.
+pub const INTENT_SHARE_REFUSED: i64 = 1;
+
+/// Lot 2.8i (R-1): whether `intent_record`'s answer refuses the call for
+/// the unprivileged callers' share ([`INTENT_SHARE_REFUSED`]).
+#[inline(always)]
+pub const fn intent_share_refuses(rc: i64) -> bool {
+    rc == INTENT_SHARE_REFUSED
+}
+
 /// The third re-check of #685 (NEW-1): a thread's reservation of one of
 /// the [`MMAP_INTENT_LIVE_MAX`] live intents, from the kernel's answer to
 /// the insert of its task (`BPF_NOEXIST`): made now ([`INTENT_RESERVED_NEW`]:
@@ -3301,6 +3347,41 @@ mod tests {
         assert_eq!(MMAP_INTENT_LIVE_MAX, 32_768);
         let bound = u64::from(MMAP_INTENT_LIVE_MAX) * 512;
         assert_eq!(bound, 16 << 20, "{bound} bytes at most: 16 MiB");
+    }
+
+    /// Lot 2.8i (the fifth re-check of #685, R-1): the unprivileged
+    /// callers share the live intents short of root's reserve — a user who
+    /// holds all of their share leaves root's calls their slots, so a
+    /// grant (a failed upgrade's rollback) is never refused for what users
+    /// hold; past the share a user's call is refused on its own, never
+    /// counted.
+    #[test]
+    fn the_users_never_take_root_s_slots() {
+        assert_eq!(MMAP_INTENT_ROOT_RESERVE, 4_096);
+        assert_eq!(
+            MMAP_INTENT_USER_MAX + MMAP_INTENT_ROOT_RESERVE,
+            MMAP_INTENT_LIVE_MAX
+        );
+        assert!(std::hint::black_box(MMAP_INTENT_USER_MAX) < MMAP_INTENT_LIVE_MAX);
+        // at most 64 bytes a user's entry: 2 MiB more
+        assert!(u64::from(MMAP_INTENT_USER_MAX) * 64 <= 2 << 20);
+        // who reserves in the share: a uid other than 0, neither the
+        // agent's family nor a member of a window's tree
+        assert!(intent_user_share(1000, false, false));
+        assert!(intent_user_share(65_534, false, false));
+        assert!(!intent_user_share(0, false, false), "root: the whole cap");
+        assert!(!intent_user_share(1000, true, false), "the agent's family");
+        assert!(
+            !intent_user_share(1000, false, true),
+            "a member keeps its path"
+        );
+        assert!(!intent_user_share(0, true, true));
+        // the share's refusal: no kernel answer is it
+        assert!(intent_share_refuses(INTENT_SHARE_REFUSED));
+        for rc in [0i64, -E2BIG, -EEXIST, -12, -16, -1, E2BIG, EEXIST] {
+            assert!(!intent_share_refuses(rc), "{rc}");
+        }
+        assert_eq!(intent_reserved(INTENT_SHARE_REFUSED), INTENT_RESERVE_FAILED);
     }
 
     /// The fourth re-check of #685 (P3-1): a record not made is named by

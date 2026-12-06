@@ -1154,7 +1154,12 @@ fn the_reloads_and_the_floors_are_asked_where_they_must_be() {
             "let (kind, alert) = n.record();",
             "if alert {\n                self.report_once(f, at_boot);\n            } else {\n                self.record_once(f, at_boot);",
             "crate::own_dropins::preinstall_harmful(",
-            "kind: \"own_dropin_preinstall_harmful\",",
+            // lot 2.8i (the review of #689, F1; its lab): bash's start-up
+            // variables or the loader's injection set by such a drop-in are
+            // signed high, as the round's
+            "kind: if crate::host_dropins::why_sets_hostile_env(&h.why) {",
+            "UNIT_ENV_HOSTILE",
+            "\"own_dropin_preinstall_harmful\"",
         ],
     )
     .unwrap();

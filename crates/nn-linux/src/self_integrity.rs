@@ -1104,10 +1104,18 @@ fn refused_views(why: Vec<String>) -> Vec<Finding> {
 /// The review of #567: the mount guard's drift kinds signed High (beside
 /// lot 353's, `Checker::record_detected_since`; the rest are the audit chain's
 /// default).
+/// Lot 2.8i (the review of #689, F1): bash's start-up variables or the
+/// loader's injection set for our units — a drop-in's `Environment=` /
+/// `EnvironmentFile=`, PID 1's `DefaultEnvironment=`, the service
+/// manager's own environment (`systemctl set-environment`). Our units
+/// unset them and run bash with `-p`: an attempt, signed high.
+pub const UNIT_ENV_HOSTILE: &str = "unit_env_hostile";
+
 fn high_kind(kind: &str) -> bool {
     matches!(
         kind,
         "own_dropin_weakening"
+            | UNIT_ENV_HOSTILE
             | REMOVED_SETTING_ENV_KIND
             | "mount_attrs_changed"
             | "mount_not_canonical"
@@ -2726,6 +2734,9 @@ impl Checker {
                 Finding {
                     kind: if m.to.is_some() {
                         "own_dropin_moved"
+                    } else if crate::host_dropins::why_sets_hostile_env(&m.detail()) {
+                        // lot 2.8i (the review of #689, F1): kept, and hostile
+                        UNIT_ENV_HOSTILE
                     } else {
                         "own_dropin_not_moved"
                     },
@@ -2761,7 +2772,14 @@ impl Checker {
         ) {
             self.report_once(
                 Finding {
-                    kind: "own_dropin_preinstall_harmful",
+                    // lot 2.8i (the review of #689, F1; its lab): bash's
+                    // start-up variables or the loader's injection set by
+                    // such a drop-in of ours — high, as the round's
+                    kind: if crate::host_dropins::why_sets_hostile_env(&h.why) {
+                        UNIT_ENV_HOSTILE
+                    } else {
+                        "own_dropin_preinstall_harmful"
+                    },
                     detail: format!(
                         "{}: {}; not moved (it predates the install): remove it, or move it out \
                          inside a trusted-installer window (UPGRADE_NOTES_WAVE4.md §9)",
@@ -3015,14 +3033,31 @@ impl Checker {
         // the manifest, the heartbeat — and the warning the window's grant
         // gives (`nn-admin trusted-installer-grant`).
         crate::host_dropins::note_degradation(&harms);
+        // lot 2.8i (the review of #689, F1): bash's start-up variables, the
+        // loader's injection — hostile, signed high
+        let env_hostile = crate::host_dropins::sets_shell_env;
         c.extend(harms.into_iter().map(|h| Finding {
             kind: match h.kind {
+                crate::host_dropins::Kind::Harmful if env_hostile(&h) => UNIT_ENV_HOSTILE,
                 crate::host_dropins::Kind::Harmful => "unit_dropin_harmful",
                 crate::host_dropins::Kind::BreaksAgent => "unit_dropin_breaks_agent",
             },
             detail: h.detail(),
         }));
         c.extend(unit_shadows(&search));
+        // Lot 2.8i (the review of #689, F1): the same variables in the
+        // service manager's own environment (`systemctl set-environment`),
+        // which every unit started after gets — read over its private
+        // socket, bounded; not read, nothing found
+        if let Some(lines) = crate::host_dropins::manager_env_findings(
+            Path::new(antitamper_bpf::systemd_bus::PRIVATE_SOCKET),
+            Duration::from_secs(1),
+        ) {
+            c.extend(lines.into_iter().map(|detail| Finding {
+                kind: UNIT_ENV_HOSTILE,
+                detail,
+            }));
+        }
         // Lot 273d (the review of #492): the guarded sysctls; a harmful
         // value the kernel could not refuse (set before the start, inside
         // a window) put back.
@@ -8631,6 +8666,55 @@ mod tests {
             nn_evidence::held::hold_of("sysrq_keyboard_signals", "detected"),
             nn_evidence::held::Hold::Advisory
         );
+    }
+
+    /// Named test (lot 2.8i, the review of #689, F1): bash's start-up
+    /// variables or the loader's injection set for our units — a drop-in,
+    /// PID 1's `DefaultEnvironment=`, the manager's runtime environment —
+    /// are signed high (`unit_env_hostile`) by the round, held while found;
+    /// a drop-in's other harms stay `unit_dropin_harmful`.
+    #[test]
+    fn the_round_signs_hostile_environment_for_our_units_high() {
+        assert!(high_kind(UNIT_ENV_HOSTILE));
+        assert!(!high_kind("unit_dropin_harmful"));
+        assert_eq!(
+            nn_evidence::held::hold_of(UNIT_ENV_HOSTILE, "detected"),
+            nn_evidence::held::Hold::WhileFound
+        );
+        let code = include_str!("self_integrity.rs");
+        let at = code.find("fn collect_round(").unwrap();
+        let end = at + code[at..].find("fn apply(").unwrap();
+        let body = &code[at..end];
+        let guard = body
+            .find("crate::host_dropins::Kind::Harmful if env_hostile(&h) => UNIT_ENV_HOSTILE,")
+            .expect("the hostile arm");
+        let plain = body
+            .find("crate::host_dropins::Kind::Harmful => \"unit_dropin_harmful\",")
+            .unwrap();
+        assert!(guard < plain, "the guard before the plain arm");
+        assert!(body.contains("let env_hostile = crate::host_dropins::sets_shell_env;"));
+        let m = body
+            .find("crate::host_dropins::manager_env_findings(")
+            .expect("the manager's environment read by the round");
+        assert!(body[m..].contains("kind: UNIT_ENV_HOSTILE,"));
+        // a drop-in of our own units' directories the round does not move
+        // (from before the install, or not movable): high too (the lab of
+        // the review of #689: one written while the agent was down was
+        // signed `own_dropin_preinstall_harmful`, not high)
+        let flat = code.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains(
+            "kind: if crate::host_dropins::why_sets_hostile_env(&h.why) { UNIT_ENV_HOSTILE } else { \"own_dropin_preinstall_harmful\" },"
+        ));
+        assert!(flat.contains(
+            "} else if crate::host_dropins::why_sets_hostile_env(&m.detail()) { // lot 2.8i (the review of #689, F1): kept, and hostile UNIT_ENV_HOSTILE } else { \"own_dropin_not_moved\" },"
+        ));
+        assert!(crate::host_dropins::why_sets_hostile_env(
+            "at the agent's start, there before the agent was installed, sets \
+             Environment=BASH_ENV=/x SHELLOPTS=noexec: BASH_ENV set in our units' environment"
+        ));
+        assert!(!crate::host_dropins::why_sets_hostile_env(
+            "sets Environment=FOO=1: FOO set in our units' environment"
+        ));
     }
 
     /// Fix round 3 of #567: the round reads the held pins outside a window

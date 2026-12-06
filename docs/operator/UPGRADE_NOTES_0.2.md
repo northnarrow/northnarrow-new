@@ -1214,3 +1214,80 @@ Since its third re-check:
   unknown kind, 10). A moved file whose inode the kernel check cannot
   read is refused, never let into the code unmarked.
 - No pinned map changes size or layout.
+
+## 26. A rollback that finishes: what users hold, a kill, a power cut (lot 2.8i)
+
+- **Mapping calls of unprivileged users.** The callers whose uid is not 0
+  (outside the agent and a window's tree) now share at most 28,672 of the
+  32,768 records the window's freeze keeps between a shared writable
+  mapping call's two checks; the other 4,096 stay root's. Past that share
+  such a call, of a file opened for writing on a file system that holds
+  part of the frozen code (`/var/tmp`, a disk-backed `/tmp`, a home
+  directory on the root file system), fails with `EAGAIN`, signed as an
+  impairment (`shared_map_unfollowed`), and nothing is counted: a local
+  user holding many calls in flight no longer gets your package
+  operations' windows, or a failed upgrade's rollback, refused. Ordinary
+  work never comes near the share (each record lives for one mapping
+  call); calls still held at an upgrade's handover are counted there
+  once, as before (the rollback asks once more and its window opens). A
+  process whose memory map such a call holds no longer stalls the agent
+  either: the start reads each running process's command line within
+  half a second (one not read: the process is known by its image), and
+  where reading a process's mappings waits on that lock, the upgrade's
+  check of the new binaries names such a process unread — the handover
+  is refused, signed, and the upgrade goes on without it. The pinned map `TREE_MMAP_LIVE_USER` is new: set up fresh by the
+  upgrade, as every pinned map of the freeze.
+- **The rollback.** A failed upgrade's rollback writes
+  `/var/lib/northnarrow-upgrade/<time>-<pid>/rollback.sh` before it takes
+  the new version down (it was written only on exit 4), and the script is
+  self-contained: run on its own it also restores the package flow's kept
+  files by their own inodes. A handover's take-down now moves the new
+  role binaries aside (`.nn-down`) as the other take-down does. Before
+  the new units stop (so before anything goes aside) the rollback arms the
+  watchdog unit's new boot-time
+  step with its `rollback.sh`: `/etc/northnarrow/upgrade-rollback.sh`, a
+  new file every install leaves empty, protected by the agent with its
+  configuration (`ExecStartPre=-+/bin/bash -p … --at-boot`: no `bash -c`,
+  bash in privileged mode). Its copies, state and script are on disk
+  first. While it is armed the agent's unit does not start (a new
+  `ExecStartPre=+/usr/bin/test ! -s …`); the restore puts the role
+  binaries back after every other file, then the agent's unit, then the
+  watchdog's, and empties the step last. A rollback killed or cut by a
+  power cut anywhere in between is finished at the next boot by that
+  step, in a scope of its own (`northnarrow-boot-rollback.scope`), not
+  under the watchdog unit's limits, waiting up to 30 s for the restored
+  agent so that the watchdog starts after it, once it checked the
+  transaction's state, copies and role binaries against the digests it
+  carries — otherwise nothing is restored and the agent signs
+  `upgrade_rollback_refused` (High). The restored agent signs
+  `upgrade_rolled_back`; the transaction directory stays
+  (`rollback.sh.done` — also once a manual run, or a restore whose
+  version is not healthy, put the files back): remove it once read. An
+  `install.sh` run is refused while the step is armed (reboot first). A
+  unit drop-in that replaces the watchdog's `ExecStartPre=` list removes
+  that step.
+- **The units' environment.** Every unit of ours also unsets bash's
+  start-up variables (`BASH_ENV ENV SHELLOPTS BASHOPTS PS4 CDPATH
+  GLOBIGNORE`), and every bash a unit or a package hook of ours starts
+  runs with `-p` (`uninstall.sh`'s at-boot finish unit, the package hooks'
+  `bash -p install.sh`, the scripts' own re-runs). One of these variables
+  or the loader's injection (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`)
+  set for our units — a drop-in's `Environment=`/`EnvironmentFile=`,
+  PID 1's `DefaultEnvironment=`, `systemctl set-environment` — is a new
+  High record, `unit_env_hostile` (held while found) — a drop-in in our
+  own units' directories that the round keeps (one from before the
+  install) too, no longer `own_dropin_preinstall_harmful`.
+- **Records.** A frozen name's temporary that does not exist yet (an
+  outsider's create, link or rename to it while a window is open) is now
+  signed with its directory's key, and the record names the directory's
+  frozen names (`a new name in <dir>: …`) instead of `0:0`. Two
+  refusals of the old set that every handover meets — journald's read of
+  the agent's processes, and a directory's removal on an inode number one
+  of the replaced files held — carry a `note` in their
+  `upgrade_handover_predecessor_record`.
+- **ldconfig's auxiliary cache.** While a window is open, a process
+  outside its tree is refused, signed High, a change of
+  `/var/cache/ldconfig/aux-cache` or `aux-cache~` (ldconfig takes each
+  unchanged library's name and kind from it when it rebuilds
+  `/etc/ld.so.cache`); `/var/cache/ldconfig` and `/var/cache` only
+  against a rename. The window's own `ldconfig` is not affected.

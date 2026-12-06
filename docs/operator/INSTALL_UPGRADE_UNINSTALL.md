@@ -406,7 +406,7 @@ copies and the functions that restore them. Then:
 # boot once with both units masked: at the boot menu, add to the kernel
 # command line
 #   systemd.mask=northnarrow-agent.service systemd.mask=northnarrow-watchdog.service
-sudo bash /var/lib/northnarrow-upgrade/<time>-<pid>/rollback.sh
+sudo bash -p /var/lib/northnarrow-upgrade/<time>-<pid>/rollback.sh
 sudo reboot                                      # a normal boot: the masks end
 ```
 
@@ -424,9 +424,77 @@ check. When the new agent was refused for its install manifest (exit 78),
 "Recovering from a refused boot" in §5.1 opens its window without a reboot:
 start it once with the override, then re-run `install.sh --upgrade` from the
 previous release's tree. Exit 4 is also the answer when the previous version, restored, does
-not pass the health check itself; the copies stay for inspection. A later
-`install.sh` run warns while a `rollback.sh` is pending; `uninstall.sh
---purge` removes `/var/lib/northnarrow-upgrade`.
+not pass the health check itself; the copies stay for inspection (its
+`rollback.sh` is marked done, `rollback.sh.done`: the files are back). A
+later `install.sh` run warns while a `rollback.sh` is pending, and refuses
+while a rollback is in progress (its boot-time step armed, below: reboot
+first); `uninstall.sh --purge` removes `/var/lib/northnarrow-upgrade`.
+
+**A rollback interrupted at its worst moment (lot 2.8i).** A failed
+upgrade's rollback writes `rollback.sh` before it takes the new version
+down, then moves the new role binaries aside (`<binary>.nn-down`) so that
+nothing restarts them, then restores the previous files. Killed between
+those steps (a `SIGKILL`, a power cut), the host used to boot with no
+agent binary and no way back but the copies. Now `rollback.sh` carries
+everything it needs (its variables and every function it calls, the
+package flow's kept files included: run as `sudo bash -p …/rollback.sh`
+on its own, it restores those by their own inodes too), and the
+rollback arms it as the watchdog unit's boot-time step before anything
+goes aside:
+
+- **The step.** `/etc/northnarrow/upgrade-rollback.sh` — empty after
+  every install, protected by the agent with its configuration — runs at
+  every start of the watchdog unit (`ExecStartPre=-+/bin/bash -p …
+  --at-boot`: as root, outside the unit's sandbox, never failing its
+  start); empty, it runs nothing. Bash runs in privileged mode, and every
+  unit of ours unsets bash's start-up variables (`BASH_ENV`, `SHELLOPTS`…)
+  with the loader's: nothing of the service manager's environment reaches
+  it, and such a variable set for our units (`systemctl set-environment`,
+  a drop-in — one from before the install included —,
+  `DefaultEnvironment=`) is signed High (`unit_env_hostile`).
+- **Armed.** Inside the take-down's window, before the new units stop
+  (once the new agent stood down, its pinned hooks keep its directories
+  closed to a new entry until its pins go), the rollback copies its
+  `rollback.sh` over the step; the transaction's copies and state, the
+  script and the step are on disk (`fsync`) before the role binaries go
+  aside. While the step is armed the agent's unit does not start (its
+  `ExecStartPre=` fails the start). The restore puts every other file back
+  first, then the role binaries, then the agent's unit, then the
+  watchdog's, each on disk before the next phase, and empties the step
+  last.
+- **At the next boot.** Killed (or a power cut) anywhere from the arming
+  to the step's emptying, the next boot's watchdog start runs the armed
+  step: only in another boot than the one that armed it, in a transient
+  scope of its own (`northnarrow-boot-rollback.scope`; one at a time;
+  never under the watchdog unit's task, CPU and memory limits). It first
+  checks that the transaction is the one it was armed for — the
+  transaction's state and copies by the digests the step carries, each
+  role binary either the new version's or the backed-up one, its
+  `rollback.sh` still pending; otherwise it restores nothing, empties the
+  step, and the agent that starts signs `upgrade_rollback_refused`
+  (High). Then it restores the previous files, writes the rollback
+  marker, reloads systemd and starts the previous agent (waiting up to
+  30 s, so that the watchdog starts after it), which signs
+  `upgrade_rolled_back`; the system log names it (`rollback.sh: rolled
+  back to <version> at boot`). A restore that fails or is cut again
+  leaves the step armed for the next boot.
+
+Measured in the lab (lot 2.8i, Ubuntu 24.04 and AlmaLinux 9, the file
+systems' periodic flushes held off so that only the rollback's own
+`fsync`s carried its state): the guest's power cut — QEMU stopped from
+the host, nothing flushed — right after the role binaries went aside and
+in the middle of the restore, and an immediate reboot (SysRq `b`, no
+sync) while the boot-time step restored: each time the following boot
+finished the rollback, both units came back with the previous version,
+and the restored agent signed `upgrade_rolled_back` once (on Debian 13
+the cut after the aside, the same). A rollback left incomplete with the
+step armed (its exit 4) was finished the same way by a plain reboot.
+
+The transaction directory stays (`rollback.sh.done` beside the copies):
+remove it once you have read the record. What this does not cover (a cut
+in the seconds between the restore's last file and the restored agent's
+start; a rollback to a version older than lot 2.8i) is in
+`KNOWN_LIMITATIONS.md`.
 
 Preserved across the upgrade: `admin.pub`, `agent.sig.key`, `agent_id`,
 `audit.log` (the new agent appends a signed `agent_boot` entry — review
@@ -701,7 +769,15 @@ neither.
    one trivial refusal, or of one ring's records, cannot hide another —
    and signs one `upgrade_handover` record: the span (old stop → new
    attach → release), the time both sets were attached, what was
-   released, how many of the old set's records were drained. Its word
+   released, how many of the old set's records were drained. Two of
+   the old set's refusals meet every handover and are harmless; their
+   signed record carries a `note` that says so (lot 2.8i): journald's read
+   of the state of the agent's processes (`ptrace_read`, the metadata of
+   their log lines), and a directory's removal (`rmdir`) by systemd or a
+   timer's cleanup on an inode number that one of the files the installer
+   has just replaced held (the old set still holds those numbers until
+   its release; the directory is left in place). Any other reader, or a
+   directory of the agent's, is not that. Its word
    `released <window>` goes into `/run/northnarrow/handover.state`, and
    the script goes on (the watchdog, the health check).
 

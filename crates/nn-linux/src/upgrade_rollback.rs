@@ -40,6 +40,25 @@ use crate::audit::{AuditEntryDraft, AuditLog};
 pub const DEFAULT_MARKER_PATH: &str = "/run/northnarrow/upgrade-rolled-back.json";
 /// The audit `op` of the row.
 pub const AUDIT_OP: &str = "upgrade_rolled_back";
+/// Lot 2.8i (the review of #689, F4/F5): where the boot-time step of a
+/// pending rollback leaves the record of one it refused — not this
+/// transaction's (its files or role binaries are another's: a stale or a
+/// changed state), never restored — beside [`DEFAULT_MARKER_PATH`], in the
+/// same format. The agent started after the refusal signs it.
+pub const REFUSED_MARKER_PATH: &str = "/run/northnarrow/upgrade-rollback-refused.json";
+/// The audit `op` of a refused one's row (severity high: a pending rollback
+/// that is not what its rollback wrote is a changed state).
+pub const REFUSED_AUDIT_OP: &str = "upgrade_rollback_refused";
+/// Lot 2.8i (the review of #689): the watchdog unit's boot-time step
+/// (`ExecStartPre=-+/bin/bash -p` this file `--at-boot`), in the agent's
+/// configuration directory and protected with it. Empty (installed so by
+/// every install: the step then runs nothing) unless an upgrade's rollback
+/// is pending: then it is that rollback's `rollback.sh`, put there inside
+/// the take-down's window before the new role binaries go aside, and
+/// emptied (or removed) as the restore's last step. While it is not empty
+/// the agent's unit does not start (its `ExecStartPre=`): the step
+/// finishes the rollback first, then starts the restored agent.
+pub const PENDING_STEP_PATH: &str = "/etc/northnarrow/upgrade-rollback.sh";
 /// A larger file is refused unread.
 pub const MAX_MARKER_BYTES: u64 = 4096;
 /// Each field is cut at this many characters.
@@ -173,19 +192,57 @@ pub fn audit_draft(marker: &Marker) -> Option<AuditEntryDraft> {
     })
 }
 
+/// Lot 2.8i (the review of #689): [`audit_draft`] for a marker the
+/// boot-time step left when it refused a pending rollback
+/// ([`REFUSED_MARKER_PATH`]): op [`REFUSED_AUDIT_OP`], severity high, its
+/// `result` `refused` (or the marker's own refusal).
+pub fn refused_draft(marker: &Marker) -> Option<AuditEntryDraft> {
+    let mut draft = audit_draft(marker)?;
+    draft.op = REFUSED_AUDIT_OP.to_string();
+    if let Some(extra) = draft.extra.as_object_mut() {
+        extra.insert("severity".into(), "high".into());
+    }
+    if draft.result == "success" {
+        draft.result = "refused".to_string();
+    }
+    Some(draft)
+}
+
 /// Record the marker at `path` in the signed chain, then remove it.
 pub fn attest(audit_log: Option<&Arc<Mutex<AuditLog>>>, path: &Path) {
     // SAFETY: geteuid has no preconditions and cannot fail.
     let uid = unsafe { libc::geteuid() };
-    attest_as(audit_log, path, uid);
+    attest_as(audit_log, path, uid, audit_draft);
 }
 
-fn attest_as(audit_log: Option<&Arc<Mutex<AuditLog>>>, path: &Path, owner_uid: u32) {
+/// Lot 2.8i: [`attest`] for the refused one ([`REFUSED_MARKER_PATH`]),
+/// signed as [`REFUSED_AUDIT_OP`].
+pub fn attest_refused(audit_log: Option<&Arc<Mutex<AuditLog>>>, path: &Path) {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    attest_as(audit_log, path, uid, refused_draft);
+}
+
+fn attest_as(
+    audit_log: Option<&Arc<Mutex<AuditLog>>>,
+    path: &Path,
+    owner_uid: u32,
+    draft_of: fn(&Marker) -> Option<AuditEntryDraft>,
+) {
     let marker = read_marker(path, owner_uid);
-    let Some(draft) = audit_draft(&marker) else {
+    let Some(draft) = draft_of(&marker) else {
         return;
     };
+    let op = draft.op.clone();
     match &marker {
+        Marker::Read(f) if op == REFUSED_AUDIT_OP => {
+            let field = |k: &str| f.get(k).and_then(Value::as_str).unwrap_or("unknown");
+            warn!(
+                reason = field("reason"),
+                txn = field("txn"),
+                "a pending upgrade rollback was refused at boot: not its transaction's state"
+            );
+        }
         Marker::Read(f) => {
             let field = |k: &str| f.get(k).and_then(Value::as_str).unwrap_or("unknown");
             warn!(
@@ -213,11 +270,11 @@ fn attest_as(audit_log: Option<&Arc<Mutex<AuditLog>>>, path: &Path, owner_uid: u
     if let Err(e) = log.lock().append(draft) {
         warn!(
             error = %format!("{e:#}"),
-            "upgrade_rolled_back not recorded: the marker stays for the next boot"
+            "{op} not recorded: the marker stays for the next boot"
         );
         return;
     }
-    info!("upgrade_rolled_back recorded in the signed audit chain");
+    info!("{op} recorded in the signed audit chain");
     match fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -345,14 +402,14 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("upgrade-rolled-back.json");
         let log = log_in(d.path());
-        attest_as(Some(&log), &p, me());
+        attest_as(Some(&log), &p, me(), audit_draft);
         assert!(rows(d.path()).is_empty(), "no marker, no row");
 
         write(&p, GOOD, 0o600);
-        attest_as(None, &p, me());
+        attest_as(None, &p, me(), audit_draft);
         assert!(p.exists(), "no audit log: the marker stays");
 
-        attest_as(Some(&log), &p, me());
+        attest_as(Some(&log), &p, me(), audit_draft);
         assert!(!p.exists(), "recorded: the marker is removed");
         let r = rows(d.path());
         assert_eq!(r.len(), 1);
@@ -366,7 +423,7 @@ mod tests {
         assert!(!r[0]["agent_sig"].as_str().unwrap().is_empty());
 
         write(&p, "garbage", 0o666);
-        attest_as(Some(&log), &p, me());
+        attest_as(Some(&log), &p, me(), audit_draft);
         assert!(!p.exists());
         let r = rows(d.path());
         assert_eq!(r.len(), 2);
@@ -379,6 +436,69 @@ mod tests {
             r[1]["result"]
         );
         assert!(r[1]["extra"].get("stage").is_none());
+    }
+
+    /// Named test (lot 2.8i, the review of #689, F4/F5): a pending rollback
+    /// the boot-time step refused (not its transaction's state) is signed
+    /// by the agent that starts after it — its own op, severity high, its
+    /// result `refused` — once, from the refusal's own path; the rolled-back
+    /// marker's row is not it.
+    #[test]
+    fn a_refused_pending_rollback_is_signed_high_once() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("upgrade-rollback-refused.json");
+        let log = log_in(d.path());
+        assert_eq!(
+            Path::new(REFUSED_MARKER_PATH).parent(),
+            Path::new(DEFAULT_MARKER_PATH).parent()
+        );
+        write(&p, GOOD, 0o600);
+        attest_as(Some(&log), &p, me(), refused_draft);
+        assert!(!p.exists(), "recorded: the marker is removed");
+        attest_as(Some(&log), &p, me(), refused_draft);
+        let r = rows(d.path());
+        assert_eq!(r.len(), 1, "once");
+        assert_eq!(r[0]["op"], REFUSED_AUDIT_OP);
+        assert_eq!(r[0]["result"], "refused");
+        assert_eq!(r[0]["extra"]["severity"], "high");
+        assert_eq!(r[0]["extra"]["txn"], "20261020T100000Z-42");
+        assert_eq!(r[0]["extra"]["reported_by"], "install.sh");
+        assert!(!r[0]["agent_sig"].as_str().unwrap().is_empty());
+        // a marker the refusal's path does not accept is still a row, refused
+        write(&p, "garbage", 0o666);
+        attest_as(Some(&log), &p, me(), refused_draft);
+        let r = rows(d.path());
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[1]["op"], REFUSED_AUDIT_OP);
+        assert!(
+            r[1]["result"]
+                .as_str()
+                .unwrap()
+                .starts_with("failure: marker refused (writable")
+        );
+        // the rolled-back marker's own draft is never the refusal's
+        let Some(ok) = audit_draft(&Marker::Read(serde_json::from_str(GOOD).unwrap())) else {
+            panic!()
+        };
+        assert_eq!(ok.op, AUDIT_OP);
+        assert!(ok.extra.get("severity").is_none());
+    }
+
+    /// Lot 2.8i: install.sh's refusal path (`nn_resume_refuse`) writes its
+    /// marker where the agent reads it.
+    #[test]
+    fn install_sh_writes_the_refusal_where_the_agent_reads_it() {
+        let script =
+            fs::read_to_string(Path::new(env!("NN_REPO_ROOT")).join("deploy/install.sh")).unwrap();
+        assert!(script.contains(&format!(
+            "ROLLBACK_REFUSED=${{ROLLBACK_REFUSED:-$RUN_DIR/{}}}",
+            Path::new(REFUSED_MARKER_PATH)
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+        )));
+        assert!(script.contains("    local r h ROLLBACK_MARKER=$ROLLBACK_REFUSED\n"));
     }
 
     /// install.sh's `rollback_marker` block writes what this module reads:
@@ -497,5 +617,28 @@ mod tests {
             "elif rollback_signed \"$(basename \"$TXN_DIR\")\" \"$ETC_DIR/audit.log\"; then"
         ));
         assert!(!script.contains("audit_before"));
+    }
+
+    /// Named test (lot 2.8i; the review of #689, F4/F5): the agent's start
+    /// signs both markers install.sh writes — a rollback's, then the
+    /// boot-time step's refusal — once its audit log exists.
+    #[test]
+    fn the_agent_s_start_signs_the_rollback_and_the_refusal() {
+        let src =
+            std::fs::read_to_string(concat!(env!("NN_REPO_ROOT"), "/agent/src/boot/evidence.rs"))
+                .unwrap();
+        let flat = src.split_whitespace().collect::<Vec<_>>().join(" ");
+        let at = |call: &str| {
+            flat.find(&format!(
+                "northnarrow_agent::upgrade_rollback::{call}( audit_log.as_ref(), std::path::Path::new(northnarrow_agent::upgrade_rollback::"
+            ))
+            .unwrap_or_else(|| panic!("the agent's start does not call {call}"))
+        };
+        let (a, r) = (at("attest"), at("attest_refused"));
+        assert!(flat[a..].contains("DEFAULT_MARKER_PATH), );"));
+        assert!(flat[r..].starts_with(
+            "northnarrow_agent::upgrade_rollback::attest_refused( audit_log.as_ref(), std::path::Path::new(northnarrow_agent::upgrade_rollback::REFUSED_MARKER_PATH), );"
+        ));
+        assert!(a < r);
     }
 }

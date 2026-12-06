@@ -1040,6 +1040,58 @@ pub fn open_family_log(
     }));
 }
 
+/// Lot 2.8i (the lab of #689, round 2): said by this start's release of
+/// the predecessor's set before its first unlink ([`ReleaseBegun::mark`]):
+/// the family thread then admits no more there, and an admission that
+/// failed because the set's pins were going is not a refusal (no record).
+/// A handle handed on (no static): the start makes it, the family thread
+/// and the release hold it.
+#[derive(Debug, Default)]
+pub struct ReleaseBegun(std::sync::atomic::AtomicBool);
+
+impl ReleaseBegun {
+    /// Not begun.
+    pub fn new() -> ReleaseBegun {
+        ReleaseBegun::default()
+    }
+
+    /// The release begins (before its first unlink).
+    pub fn mark(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the release began.
+    pub fn begun(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Lot 2.8i (the lab of #689, round 2: a watchdog started while this start
+/// released the predecessor's set was signed `refused` there — its
+/// `PROTECTED_PIDS` already unlinked, the directory not yet): what the
+/// family thread does with an admission of `p` that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FamilyFailure {
+    /// Signed `refused` (once per pid).
+    Sign,
+    /// Already signed for this pid: retried in silence.
+    Quiet,
+    /// The set is being released: no refusal, the thread ends.
+    Stop,
+}
+
+/// [`FamilyFailure`] for an admission of `p` that failed: `releasing`, the
+/// release begun ([`ReleaseBegun`]); `failed`, the pid already signed.
+pub fn family_failure(releasing: bool, failed: Option<u32>, p: u32) -> FamilyFailure {
+    if releasing {
+        FamilyFailure::Stop
+    } else if failed == Some(p) {
+        FamilyFailure::Quiet
+    } else {
+        FamilyFailure::Sign
+    }
+}
+
 /// Lot 2.4b (fix round 3 of #662, HGB; the coordinator's rule "an orphaned
 /// set never locks out our own watchdog or agent"): while the handover's
 /// directory `dir` holds a set attached beside this start's own (pinned at
@@ -1056,6 +1108,7 @@ pub fn spawn_handover_family(
     dir: PathBuf,
     watchdog: Option<super::ExeIdentity>,
     sink: Arc<FamilySink>,
+    release: Arc<ReleaseBegun>,
 ) {
     let spawned = std::thread::Builder::new()
         .name("nn-handover-fam".into())
@@ -1066,7 +1119,9 @@ pub fn spawn_handover_family(
             let attached = std::time::Instant::now();
             let mut done: Option<u32> = None;
             let mut failed: Option<u32> = None;
-            while antitamper_bpf::kernel_roots::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            while !release.begun()
+                && antitamper_bpf::kernel_roots::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+            {
                 let slot = || {
                     antitamper_bpf::role_slot(&root, antitamper_bpf::ROLE_SLOT_WATCHDOG).ok()
                 };
@@ -1112,20 +1167,26 @@ pub fn spawn_handover_family(
                             );
                             done = Some(p);
                         }
-                        Err(why) if failed != Some(p) => {
-                            tracing::warn!(watchdog_pid = p, dir = %set, error = %why, "anti-tamper handover: the watchdog NOT made family in the handover's set (retried)");
-                            sink.record(
-                                "refused",
-                                serde_json::json!({
-                                    "watchdog_pid": p,
-                                    "set": set,
-                                    "error": why,
-                                    "ms_since_attach": ms,
-                                }),
-                            );
-                            failed = Some(p);
-                        }
-                        Err(_) => {}
+                        Err(why) => match family_failure(release.begun(), failed, p) {
+                            FamilyFailure::Sign => {
+                                tracing::warn!(watchdog_pid = p, dir = %set, error = %why, "anti-tamper handover: the watchdog NOT made family in the handover's set (retried)");
+                                sink.record(
+                                    "refused",
+                                    serde_json::json!({
+                                        "watchdog_pid": p,
+                                        "set": set,
+                                        "error": why,
+                                        "ms_since_attach": ms,
+                                    }),
+                                );
+                                failed = Some(p);
+                            }
+                            FamilyFailure::Quiet => {}
+                            FamilyFailure::Stop => {
+                                tracing::info!(watchdog_pid = p, dir = %set, error = %why, "anti-tamper handover: the predecessor's set is being released — the watchdog not made family there (nothing to admit into)");
+                                break;
+                            }
+                        },
                     },
                     None => {}
                 }
@@ -1813,16 +1874,21 @@ impl DrainSummary {
 /// consulted here: a refusal by the predecessor's hooks is no proof of
 /// this start's (`agent/src/boot/deny_selftest.rs`, `handover_proof`).
 pub fn describe_record(ring: &str, bytes: &[u8]) -> Option<String> {
+    let mut s = format!("{:?}", decode_record(ring, bytes)?);
+    s.truncate(1024);
+    Some(s)
+}
+
+/// One predecessor record of the ring `ring` as this build reads it
+/// (`None`: another size, or not a handed-over ring).
+fn decode_record(ring: &str, bytes: &[u8]) -> Option<nn_model::Event> {
     use common::wire::{BpfSyscallRaw, FsProtectDenialRaw, WindowEventRaw};
     use nn_model::Event;
-    fn one<T: bytemuck::Pod>(bytes: &[u8]) -> Option<String>
+    fn one<T: bytemuck::Pod>(bytes: &[u8]) -> Option<Event>
     where
         for<'a> Event: From<&'a T>,
     {
-        let raw = bytemuck::try_from_bytes::<T>(bytes).ok()?;
-        let mut s = format!("{:?}", Event::from(raw));
-        s.truncate(1024);
-        Some(s)
+        bytemuck::try_from_bytes::<T>(bytes).ok().map(Event::from)
     }
     match ring {
         "FS_PROTECT_EVENTS" => one::<FsProtectDenialRaw>(bytes),
@@ -1832,20 +1898,66 @@ pub fn describe_record(ring: &str, bytes: &[u8]) -> Option<String> {
     }
 }
 
-/// The signed fields of one drained record (`n`: its rank in the drain).
+/// Lot 2.8i (the fifth re-check of #685, P3-d): what an operator reads
+/// beside two kinds of the predecessor's refusals every handover meets —
+/// its hooks still enforce while the new set starts:
+/// - a read of a process's state refused (`ptrace_read`): journald reads
+///   the metadata of each process that logs, the agent's included, and
+///   the predecessor's hooks refuse it for the agent's processes;
+/// - a directory's removal refused (`rmdir`): the predecessor's hooks
+///   still hold the identities (device, inode) of the files the installer
+///   has just replaced, and a directory that took one of those numbers
+///   (systemd's or a timer's temporary) is refused its removal.
+///
+/// `None` for any other record: no record is softened or dropped, the
+/// note is beside it.
+pub fn predecessor_note(e: &nn_model::Event) -> Option<&'static str> {
+    use nn_model::{Event, FsProtectOperation as Op};
+    let op = match e {
+        Event::FsProtectDenial { operation, .. } => *operation,
+        Event::WindowRecord {
+            operation: Some(operation),
+            ..
+        } => *operation,
+        _ => return None,
+    };
+    match op {
+        Op::PtraceRead => Some(
+            "a read of a process's state refused by the predecessor's hooks during the handover: \
+             journald's read of the metadata of the agent's processes (the fields of their log \
+             lines) meets it at every upgrade, harmless; any other reader is not that",
+        ),
+        Op::Rmdir => Some(
+            "a directory's removal refused by the predecessor's hooks during the handover: they \
+             still hold the identities (device, inode) of the files the installer has just \
+             replaced, and a directory that took one of those numbers (systemd's or a timer's \
+             temporary) is refused, left in place, harmless; a directory of the agent's is not that",
+        ),
+        _ => None,
+    }
+}
+
+/// The signed fields of one drained record (`n`: its rank in the drain);
+/// lot 2.8i: with a `note` for a kind every handover meets
+/// ([`predecessor_note`]).
 pub fn record_fields(generation: u64, ring: &str, n: u64, bytes: &[u8]) -> serde_json::Value {
+    let event = decode_record(ring, bytes);
     let (decoded, detail) = match describe_record(ring, bytes) {
         Some(d) => (true, d),
         None => (false, hex::encode(&bytes[..bytes.len().min(256)])),
     };
-    serde_json::json!({
+    let mut v = serde_json::json!({
         "source": "predecessor",
         "generation": generation,
         "ring": ring,
         "rank": n,
         "decoded": decoded,
         "record": detail,
-    })
+    });
+    if let Some(note) = event.as_ref().and_then(predecessor_note) {
+        v["note"] = serde_json::Value::from(note);
+    }
+    v
 }
 
 /// The predecessor's rings, opened read from their adopted pins.
@@ -3175,6 +3287,43 @@ mod tests {
         assert!(spawn.contains("Some(FamilyStep::Admit(p)) => match family_in(&dir, p) {"));
     }
 
+    /// Named test (lot 2.8i, the lab of #689, round 2: a watchdog started
+    /// while this start released the predecessor's set was signed
+    /// `refused` — the set's `PROTECTED_PIDS` already unlinked, its
+    /// directory not yet). Once the release began, a failed admission is
+    /// no refusal and the thread ends; the release says so before its
+    /// first unlink.
+    #[test]
+    fn a_failed_admission_while_the_set_is_released_is_no_refusal() {
+        assert_eq!(family_failure(false, None, 7), FamilyFailure::Sign);
+        assert_eq!(family_failure(false, Some(7), 7), FamilyFailure::Quiet);
+        assert_eq!(family_failure(false, Some(6), 7), FamilyFailure::Sign);
+        assert_eq!(family_failure(true, None, 7), FamilyFailure::Stop);
+        assert_eq!(family_failure(true, Some(7), 7), FamilyFailure::Stop);
+        let src = include_str!("handover.rs");
+        let spawn = &src[src.find("pub fn spawn_handover_family(").unwrap()..];
+        let spawn = &spawn[..spawn.find("\n}\n").unwrap()];
+        assert!(spawn.contains("while !release.begun()"));
+        assert!(spawn.contains("Err(why) => match family_failure(release.begun(), failed, p) {"));
+        assert!(spawn.contains("FamilyFailure::Stop => {"));
+        let attach = include_str!(concat!(env!("NN_REPO_ROOT"), "/agent/src/boot/attach.rs"));
+        let mark = attach
+            .find("if let Some(r) = &release_begun {\n                r.mark();\n            }")
+            .expect("the release marks itself");
+        let word = attach
+            .find("ho::write_state(state_path, &ho::State::Releasing(g))")
+            .unwrap();
+        assert!(mark < word, "said before the first unlink");
+        // the handle the family thread holds is the one the release marks
+        let spawn = attach
+            .find("std::sync::Arc::clone(&begun),")
+            .expect("the family thread's handle");
+        let kept = attach
+            .find("h.release_begun = release_begun.clone();")
+            .expect("handed to the pending handover");
+        assert!(spawn < kept && kept < mark);
+    }
+
     /// Named test (lot 2.4b, fix round 4 of #662, P3-B: the slot was read
     /// once, before the binary check, and the watchdog made family stayed
     /// exempt in the handover's set after its exit until another was
@@ -3355,6 +3504,49 @@ mod tests {
         assert_eq!(dir_key(&root), mine, "kept");
     }
 
+    /// Lot 2.8i (the fifth re-check of #685, P3-d): the two refusals of
+    /// the predecessor's hooks every handover meets — journald's read of
+    /// the agent's processes, a directory's removal on a number the
+    /// installer's replaced files held — are signed with a note beside the
+    /// record, in either ring; nothing else is.
+    #[test]
+    fn the_handover_s_known_refusals_are_signed_with_a_note() {
+        use common::wire::{
+            FS_OP_PTRACE_READ, FS_OP_RMDIR, FS_OP_UNLINK, FsProtectDenialRaw,
+            WINDOW_EVENT_OUTSIDER_REFUSED, WindowEventRaw,
+        };
+        let fs = |op: u8| {
+            let mut raw = <FsProtectDenialRaw as bytemuck::Zeroable>::zeroed();
+            raw.operation = op;
+            record_fields(9, "FS_PROTECT_EVENTS", 1, bytemuck::bytes_of(&raw))
+        };
+        let win = |op: u8| {
+            let mut raw = <WindowEventRaw as bytemuck::Zeroable>::zeroed();
+            raw.kind = WINDOW_EVENT_OUTSIDER_REFUSED;
+            raw.operation = op;
+            record_fields(9, "WINDOW_EVENTS", 1, bytemuck::bytes_of(&raw))
+        };
+        for v in [fs(FS_OP_PTRACE_READ), win(FS_OP_PTRACE_READ)] {
+            assert!(v["note"].as_str().unwrap().contains("journald"), "{v}");
+            assert_eq!(v["decoded"], true);
+        }
+        for v in [fs(FS_OP_RMDIR), win(FS_OP_RMDIR)] {
+            let note = v["note"].as_str().unwrap();
+            assert!(note.contains("directory's removal"), "{v}");
+            assert!(note.contains("(device, inode)"), "{v}");
+        }
+        for v in [fs(FS_OP_UNLINK), win(FS_OP_UNLINK)] {
+            assert!(v.get("note").is_none(), "{v}");
+        }
+        // the record itself is kept whole beside the note
+        assert!(
+            fs(FS_OP_RMDIR)["record"]
+                .as_str()
+                .unwrap()
+                .contains("Rmdir")
+        );
+    }
+
     /// Named test (lot 2.4b, requirement 1): a predecessor record is
     /// signed marked as the predecessor's, decoded as this build reads its
     /// ring — a record of another size is signed as bytes and counted as
@@ -3368,8 +3560,10 @@ mod tests {
         assert_eq!(v["generation"], 9);
         assert_eq!(v["decoded"], true, "{v}");
         assert!(v["record"].as_str().unwrap().contains("FsProtect"), "{v}");
+        assert!(v.get("note").is_none(), "{v}");
         let v = record_fields(9, "FS_PROTECT_EVENTS", 2, &bytes[..bytes.len() - 1]);
         assert_eq!(v["decoded"], false);
+        assert!(v.get("note").is_none(), "{v}");
         assert!(
             describe_record("EVENTS", bytes).is_none(),
             "not a handed-over ring"

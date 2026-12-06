@@ -607,6 +607,9 @@ fn c128e_without_its_lab_private_probe_is_a_named_row() {
         "skipped_case C128e \"its probe is lab-private, not in this tree: NN_LAB_PRIVATE_PROBES is unset\" 1",
         "elif [[ ! -f $C128_FUSE_SRC ]]; then",
         "skipped_case C128e \"no lab-private probe $C128_FUSE_SRC (NN_LAB_PRIVATE_PROBES)\" 0",
+        // lot 2.8i (R-1): C128h, the same probe, the same rows
+        "skipped_case C128h \"its probe is lab-private, not in this tree: NN_LAB_PRIVATE_PROBES is unset\" 1",
+        "skipped_case C128h \"no lab-private probe $C128_FUSE_SRC (NN_LAB_PRIVATE_PROBES)\" 0",
     ] {
         assert!(
             text.lines().any(|x| x.trim() == l),
