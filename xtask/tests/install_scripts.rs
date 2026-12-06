@@ -2676,12 +2676,17 @@ case "${{1:-}}" in
         # the watchdog's restart loop pulls the agent's start as the command ends
         if [ -e "$T/watchdog-looping" ]; then systemctl start northnarrow-agent.service >/dev/null 2>&1; fi
         /bin/rm -f "$T/window" "$T/tree-window"
+        # (`stop-locks-etc`: the stood-down agent's hooks gone with its pins)
+        [ -e "$T/stop-locks-etc" ] && chmod 0755 "$T/etc"
         exit $rc ;;
     window-stop)
         # a member's controlled stop: both roles stand down
         [ "$TW" = 1 ] || exit 2
         [ -e "$T/tree-window" ] && [ -n "${{NN_WINDOW_GENERATION:-}}" ] && [ -e "$T/sock-up" ] || {{ echo "window-stop: refused" >&2; exit 9; }}
-        echo "window-stop {v} $NN_WINDOW_GENERATION" >> "$T/windows"
+        echo "window-stop {v} $NN_WINDOW_GENERATION step=$(stat -c %s "$T/etc/upgrade-rollback.sh" 2>/dev/null || echo none)" >> "$T/windows"
+        # lot 2.8i (the lab of #689): the stood-down agent's pinned hooks
+        # keep its directories closed to a new entry until its pins go
+        [ -e "$T/stop-locks-etc" ] && chmod 0555 "$T/etc"
         for u in northnarrow-watchdog northnarrow-agent; do
             echo inactive > "$T/state.$u"; : > "$T/cg/$u/cgroup.procs"; echo 0 > "$T/mainpid.$u"
         done
@@ -8422,6 +8427,64 @@ fn a_rollback_asks_once_more_after_a_refusal_for_the_lost_mapping_count() {
     }
 }
 
+/// Lot 2.8i (its lab, ubuntu2404 and alma9: 7 take-downs of 7): once the
+/// new agent stood down (`window-stop`), its pinned hooks kept its
+/// directories closed to a new entry — the window's member could no longer
+/// write the boot-time step (`cp: cannot create regular file
+/// '/etc/northnarrow/upgrade-rollback.sh.nn-new': Operation not
+/// permitted`), so nothing went aside inside the window, and on alma9 the
+/// watchdog restarting forever left the rollback INCOMPLETE. The step is
+/// armed inside the window before the stop, while the window lifts: the
+/// binaries go aside before the pins, the rollback completes.
+#[test]
+fn the_take_down_arms_the_step_before_the_new_agent_stands_down() {
+    let lab = tree_lab(
+        "tree-rollback-arm-before-stop",
+        true,
+        Build {
+            watchdog_fail: "start",
+            ..NEW
+        },
+    );
+    fs::write(lab.root.join("restart-loop"), "").unwrap();
+    fs::write(lab.root.join("stop-locks-etc"), "").unwrap();
+    let r = lab.upgrade();
+    assert_eq!(r.status, 3, "{r:#?}");
+    assert!(r.stderr.contains("UPGRADE FAILED"), "{r:#?}");
+    assert!(!r.stderr.contains("ROLLBACK INCOMPLETE"), "{r:#?}");
+    assert!(!r.stderr.contains("not set aside"), "{r:#?}");
+    let w = fs::read_to_string(lab.root.join("windows")).unwrap();
+    let stop = w
+        .lines()
+        .find(|l| l.starts_with("window-stop 0.0.2 "))
+        .unwrap_or_else(|| panic!("the new agent's stop: {w}"));
+    let size: u64 = stop
+        .rsplit("step=")
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("the step at the stop: {w}"));
+    assert!(size > 0, "armed before the stop: {w}");
+    // the restore emptied it again, last
+    assert_eq!(
+        fs::metadata(lab.root.join("etc/upgrade-rollback.sh"))
+            .map(|m| m.len())
+            .unwrap_or(0),
+        0
+    );
+    for b in ["northnarrow-agent", "northnarrow-watchdog"] {
+        assert_eq!(
+            fs::read(lab.root.join("bin").join(b)).unwrap(),
+            fs::read(lab.case.join("old/target/release").join(b)).unwrap(),
+            "{b}"
+        );
+        assert!(
+            !lab.root.join("bin").join(format!("{b}.nn-down")).exists(),
+            "{b}: left aside"
+        );
+    }
+    assert!(lab.txn_entries().is_empty(), "{r:#?}");
+}
+
 /// The fourth re-check of #685 (its lab, alma9, systemd 252): a new
 /// watchdog that does not start restarts forever (Restart=always, every
 /// 2 s where systemd ignores RestartSteps=), each start pulling the agent's
@@ -8464,6 +8527,60 @@ fn a_watchdog_restarting_forever_does_not_bring_the_new_agent_back_in_a_rollback
         );
     }
     assert!(lab.txn_entries().is_empty(), "{r:#?}");
+}
+
+/// Lot 2.8i (the lab of #689): on the take-down's other paths too (a
+/// package's scriptlet: the window of this script's tree), the boot-time
+/// step is armed before the new units' controlled stop, while the window
+/// lifts — not only once they stood down.
+#[test]
+fn the_take_down_arms_the_step_before_the_units_stop_on_the_tree_path() {
+    let dir = case_dir("take-down-arm-tree");
+    fs::create_dir_all(dir.join("bin")).unwrap();
+    fs::create_dir_all(dir.join("pins")).unwrap();
+    fs::create_dir_all(dir.join("txn")).unwrap();
+    for b in ["northnarrow-agent", "northnarrow-watchdog", "nn-admin"] {
+        fs::write(dir.join("bin").join(b), b).unwrap();
+    }
+    for u in ["northnarrow-agent", "northnarrow-watchdog"] {
+        fs::write(dir.join(format!("up.{u}")), "").unwrap();
+    }
+    let script = format!(
+        "set -uo pipefail\nT=$1\nBIN_DIR=$T/bin\nBPFFS_ROOT=$T/pins\nWINDOW_PATH=\nTXN_DIR=$T/txn\n\
+         c() {{ echo \"$*\" >> \"$T/calls\"; }}\n\
+         systemctl() {{ [ \"$1\" = is-active ] && [ -e \"$T/up.northnarrow-agent\" ]; }}\n\
+         read_own_prog_ids() {{ echo 17; }}\n\
+         txn_new_window() {{ c window; WINDOW_PATH=tree; }}\n\
+         txn_arm_step() {{ c arm; }}\n\
+         fsync_paths() {{ :; }}\n\
+         nn_unit_has_procs() {{ [ -e \"$T/up.$1\" ]; }}\n\
+         stop_nn_units() {{ c stop; rm -f \"$T\"/up.*; }}\n\
+         purge_pin_root() {{ c purge; rm -rf -- \"$BPFFS_ROOT\"; }}\n\
+         wait_own_programs_unloaded() {{ c wait; return 0; }}\n\
+         {}\n{}\ntxn_take_down_new; echo rc=$?\n",
+        shell_fn("deploy/install.sh", "txn_new_roles_aside"),
+        shell_fn("deploy/install.sh", "txn_take_down_new"),
+    );
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .arg("bash")
+        .arg(&dir)
+        .output()
+        .unwrap();
+    let out =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(out.contains("rc=0"), "{out}");
+    let calls = fs::read_to_string(dir.join("calls")).unwrap();
+    let calls: Vec<_> = calls.lines().collect();
+    let arm = calls.iter().position(|c| *c == "arm").expect("armed");
+    let stop = calls.iter().position(|c| *c == "stop").expect("stopped");
+    assert_eq!(calls[0], "window", "{calls:?}");
+    assert!(arm < stop, "armed before the stop: {calls:?}");
+    assert!(
+        dir.join("bin/northnarrow-agent.nn-down").exists(),
+        "{calls:?}"
+    );
 }
 
 /// The same on the take-down's other paths (a package's scriptlet: the
@@ -12977,6 +13094,37 @@ fn a_boot_restore_is_on_disk_before_its_step_is_emptied_and_marked_done() {
 /// then the role binaries aside, their directory after. A power cut at any
 /// point leaves either nothing aside or an armed step whose transaction is
 /// whole.
+/// Lot 2.8i (the lab of #689): a step armed with this run's rollback.sh
+/// is not written again — the take-down's later ask (txn_new_roles_aside
+/// once its window ended, the new agent's hooks perhaps still attached)
+/// finds it armed and sets the binaries aside.
+#[test]
+fn a_step_armed_once_is_not_written_again() {
+    let (dir, txn, _) = resume_case("rollback-armed-once", false);
+    let etc = dir.join("etc");
+    let (_, out, err) = pkg_run(
+        &dir,
+        &resume_prelude(&txn, "HANDOVER=1\nPKG_HANDOVER=1"),
+        &format!(
+            "txn_write_resume health_check x; echo rc=$?\ntxn_arm_step; echo armed=$?\n\
+             chmod 0555 '{e}'\ntxn_arm_step; echo again=$?\ntxn_new_roles_aside; echo aside=$?\n\
+             chmod 0755 '{e}'",
+            e = etc.display()
+        ),
+    );
+    assert!(
+        out.contains("rc=0") && out.contains("armed=0") && out.contains("again=0"),
+        "{out}{err}"
+    );
+    assert!(
+        out.contains("aside=0") && !err.contains("not set aside"),
+        "{out}{err}"
+    );
+    assert!(!err.contains("cannot create"), "{err}");
+    assert!(fs::metadata(step_of(&dir)).unwrap().len() > 0);
+    assert!(dir.join("bin/northnarrow-agent.nn-down").exists());
+}
+
 #[test]
 fn the_rollback_s_state_is_on_disk_before_anything_goes_aside() {
     let (dir, txn, _) = resume_case("rollback-durable", false);

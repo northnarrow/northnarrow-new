@@ -1347,6 +1347,11 @@ txn_arm_step() {
     local f="$TXN_DIR/rollback.sh" s h
     s=$(rollback_step)
     [[ -f $f && ! -L $f && -n ${NN_RESUME_SHA:-} ]] || return 1
+    # armed already (the take-down's window arms it before the new agent
+    # stands down): nothing written again
+    if [[ -f $s && ! -L $s ]] && h=$(sha256sum < "$s" 2>/dev/null) && [[ ${h%% *} == "$NN_RESUME_SHA" ]]; then
+        return 0
+    fi
     rm -f -- "$s.nn-new"
     if ! { cp -- "$f" "$s.nn-new" && chmod 0600 "$s.nn-new"; }; then
         rm -f -- "$s.nn-new"
@@ -1825,6 +1830,9 @@ txn_new_window() {
     if nn_admin_knows window-run && ! under_our_scriptlet && ! script_is_packaged; then
         code="$(declare -p BIN_DIR BPFFS_ROOT TXN_DIR ETC_DIR ROLLBACK_STEP_NAME NN_RESUME_SHA; declare -f nn_unit_has_procs rm_pin_root txn_new_roles_aside txn_arm_step rollback_step fsync_paths)
 set -u
+# armed while the window lifts: once the new agent stood down, its pinned
+# hooks keep its directories closed to a new entry (the lab of #689)
+[[ -z \${TXN_DIR:-} ]] || txn_arm_step || true
 \"\$BIN_DIR/nn-admin\" window-stop || exit 1
 for ((i = 0; i < 20; i++)); do
     nn_unit_has_procs northnarrow-agent || nn_unit_has_procs northnarrow-watchdog || break
@@ -1868,6 +1876,12 @@ txn_take_down_new() {
             ids=$(read_own_prog_ids)
             txn_new_window || return 1
         fi
+    fi
+    # lot 2.8i (the lab of #689): the boot-time step armed before the new
+    # units stop, while the window lifts (the window-run path armed it
+    # inside its command)
+    if [[ -n ${TXN_DIR:-} && $WINDOW_PATH != window-run ]]; then
+        txn_arm_step || true
     fi
     case "$WINDOW_PATH" in
         window-run) ;;
