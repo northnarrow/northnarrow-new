@@ -17013,8 +17013,9 @@ no level changed.
     must run with no perl option but `-w` and no `PERL5*` (the pump now
     reads the environment of the `#!` exec too); `podman` is spared only
     when asked to fetch; the soft egress check at start refuses to run
-    under a modprobe hook or a foreign module helper, waits 3 s, and signs
-    the modules loaded beyond its own.
+    under a modprobe hook or a foreign module helper, or when it cannot
+    read them or the module list (the kernel's views beneath their roots),
+    waits 3 s, and signs the modules loaded beyond its own.
   - Lab, as measured (2026-12-05, our own guests; each case on `main`
     first, then on the lot's build):
 
@@ -17057,6 +17058,44 @@ no level changed.
       (budget 50,000 µs), the slowest event 52 ms. An earlier run, while
       the host was busy building, signed two rounds over the budget
       (52,893 µs at most); the idle run signed none.
+  - Lab of the fix round, as measured (2026-12-05/06, our own guests, the
+    fix round's builds):
+
+    - AlmaLinux 9, ENGAGED then COMBAT: `dracut -f` ×3 — `R003` Log only
+      (Low for `ldd`'s `--verify`, Medium for its trace), the image
+      complete (238 libraries); kept as kills in COMBAT: root's loader run
+      and direct exec of a `/var/tmp` file (`R003`, `R009`), a user's
+      loader run of it (also named `ldd`, or traced with
+      `LD_LIBRARY_PATH`), and, on the final tree, root's `ldd` of a file
+      outside a dracut tree, in a 0755 one, with `-r` or `-u`, a trace
+      with a loader option, and a user's `ldd` (the context's price);
+      root's `ldd` in a root 0700 dracut tree: Log. Items 1, 5, 6, 8, 9 as
+      in the first round; `FIM-019`'s python append and `FIM-025`'s
+      `setcap` (also into a 0755 staging dir) kept. The benign
+      harness (B01–B31) on the final tree, the agent fresh: OK — no kill,
+      no refusal, no COMBAT; kernel-install's and dracut's traces Log.
+    - Ubuntu 22.04: debconf's preconfigure from a root service — `R001`
+      Medium only (`R009` Low); `perl -I`, `perl -M`, `PERL5OPT`,
+      `PERL5LIB` running the same script: `R009` High; a shell from an apt
+      hook and its `curl`: `CHAIN-008` Medium; `apt-get update`: none.
+    - Ubuntu 26.04 (7.0): dracut-ng (110) names its staging directory
+      `dracut.dXXXXXX` — neither dracut exemption matched it; both do
+      now. Its coreutils are uutils' (a multi-call binary): dracut's own
+      build staged the capability binary without its capability (nothing
+      recorded), while the helper run by hand into a root 0700 tree had
+      its `cp` draw `FIM-025` and the strip — the `cp` fallback is known
+      by its file at `/usr/bin/cp` only (a documented limitation); a 0755
+      tree and root's own `cp`: `FIM-025` (kept); a user's `ldd`: judged
+      as a run.
+    - Ubuntu 24.04 (GNU coreutils, ext4): `dracut-install` run by root
+      into a root 0700 tree of either name copied the capability binary
+      through `cp` with its capability, nothing recorded (F5); into a 0755
+      tree, and root's own `cp`: `FIM-025` and the strip (kept).
+    - The eBPF read (`nn_loader_env`) on five kernels (5.14, 5.15, 6.8,
+      6.12, 7.0): every program loads as on `main`; the processed
+      instructions grow by 1.34–1.85% in total, all in the two exec
+      programs (about +30,000 each, under 5% of the gate); the deepest stack
+      chain is `main`'s (448 of 512).
 - **Lot 2.8h — the "wrong comma" rule: a refusal only of what it means,
   a High that means something (stage S2, lane K; no level change).**
   Three false refusals or false Highs of a window per process tree, seen

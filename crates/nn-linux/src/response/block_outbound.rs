@@ -752,6 +752,8 @@ mod tests {
             "options nf_tables x=1",
             "blacklist pcspkr",
             "install pcspkr /bin/true",
+            // a name the check's begins, not one of them (mutation round 7, S6)
+            "install libcrc32c_x /bin/true",
             "softdep e1000e pre: ptp",
             "alias char-major-10-237 loop",
             "",
@@ -805,6 +807,12 @@ mod tests {
         assert_eq!(
             check(r, loads("evil_mod 1 0\n")),
             Ok(vec!["evil_mod".to_string()])
+        );
+        // a module whose name begins with one of the check's is another
+        std::fs::write(r.join("proc/modules"), "ext4 1 0 - Live 0x0\n").unwrap();
+        assert_eq!(
+            check(r, loads("nf_tables_x 1 0\n")),
+            Ok(vec!["nf_tables_x".to_string()])
         );
         // nft failed or timed out: the degradation
         let failed = check(r, |_| {
