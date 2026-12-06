@@ -1936,7 +1936,13 @@ lists the known false positives of each rule.
     a file with the capability the file already carries; nothing compares
     the copy's capability with the source's — a capability binary root
     placed where dracut picks it up is copied into the image unrecorded
-    (the image is root's, in a 0700 directory).
+    (the image is root's, in a 0700 directory). The `cp` is known by its
+    file at `/usr/bin/cp` or `/bin/cp`: where `cp` is a link of a
+    multi-call binary (uutils' coreutils, Ubuntu 26.04's default),
+    `dracut-install`'s copy without a clone keeps the High and the strip.
+    On Ubuntu 26.04 (lab of lot 2.8j) dracut's own build staged the
+    capability binary without its capability, so it drew nothing; the
+    helper run by hand into such a tree drew the strip.
   - `R009`: the packaged preconfigure judges no package of its own: root
     running it on a crafted package gets Low for the `config` script it
     names.

@@ -522,10 +522,12 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   kernel's module helper is the system's `modprobe` and the modprobe
   configuration hooks none of its modules (an `install`, a `softdep`, an
   `alias` of the kernel's requests for them: otherwise not run, signed
-  `soft egress not checked at the agent's start: …`); `nft` is waited for
-  3 s at most (past it: the same signed degradation, the start goes on);
-  a module loaded while it ran beyond the ones the drop rule needs is
-  named in a signed record.
+  `soft egress not checked at the agent's start: …`) — and not run either
+  when the helper, the configuration or the kernel's module list cannot
+  be read (the views read beneath their roots); `nft` is waited for 3 s
+  at most (past it: the same signed degradation, the start goes on); a
+  module loaded while it ran beyond the ones the drop rule needs is named
+  in a signed record (the list unreadable after: signed too).
 - Lot 2.8h: **systemd's default I/O weight is no longer refused in the
   agent's slice.** On AlmaLinux 9 (systemd 252, BFQ registered) a package
   transaction made systemd enable the `io` controller at the root for a

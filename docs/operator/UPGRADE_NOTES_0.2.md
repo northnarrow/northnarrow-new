@@ -1281,6 +1281,7 @@ COMBAT:
   checked at the agent's start: …` — when the kernel's module helper
   (`/proc/sys/kernel/modprobe`) is not the system's `modprobe` or the
   modprobe configuration has an `install`, `softdep` or `alias` line on
-  the modules it loads; `nft` is waited for 3 s at most; a module loaded
+  the modules it loads, or when either (or `/proc/modules`) cannot be
+  read; `nft` is waited for 3 s at most; a module loaded
   meanwhile beyond the drop rule's is named in a signed record. ISOLATE's own modules are unchanged
   (`KNOWN_LIMITATIONS.md`: load them at boot on such a host).

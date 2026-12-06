@@ -393,9 +393,23 @@ pub fn check_at_start(cfg: &ExecutorConfig) -> Result<Vec<String>, String> {
         return Ok(Vec::new());
     }
     let ruleset = start_check_ruleset(cfg);
-    start_check_under(Path::new("/"), |timeout| {
-        nft_run_for(true, &ruleset, timeout)
-    })
+    start_check_under(
+        Path::new("/"),
+        |view| antitamper_bpf::kernel_roots::read_to_string(view),
+        |timeout| nft_run_for(true, &ruleset, timeout),
+    )
+}
+
+/// The kernel's module helper (a view of `/proc`, read beneath its root).
+const MODPROBE_HELPER: &str = "/proc/sys/kernel/modprobe";
+
+/// The modules loaded (a view of `/proc`, read beneath its root).
+const PROC_MODULES: &str = "/proc/modules";
+
+/// `m` (kmod's form of a module's name) is one of [`START_CHECK_MODULES`],
+/// the whole name.
+fn is_check_module(m: &str) -> bool {
+    START_CHECK_MODULES.iter().any(|k| *k == m)
 }
 
 /// The review of #690 (F4e): how long the start's check waits for `nft`
@@ -446,7 +460,7 @@ fn module_name(m: &str) -> String {
 /// one of the kernel's requests for nf_tables' parts (`nft-…`, `nf-…`,
 /// `nfnetlink…`, `net-pf-16…`). Comments and every other line: none.
 pub fn modprobe_hook(conf: &str) -> Option<&str> {
-    let ours = |m: &str| START_CHECK_MODULES.contains(&module_name(m).as_str());
+    let ours = |m: &str| is_check_module(&module_name(m));
     conf.lines().map(str::trim).find(|line| {
         let mut w = line.split_whitespace();
         match (w.next(), w.next()) {
@@ -465,13 +479,18 @@ pub fn modprobe_hook(conf: &str) -> Option<&str> {
 }
 
 /// The review of #690 (F4e): the start's check under the host's root
-/// `root`, `run` running `nft` waited for at most the time it is given
+/// `root` (kmod's configuration under it), `view` reading the kernel's
+/// views ([`MODPROBE_HELPER`], [`PROC_MODULES`]: beneath their roots, lot
+/// 353), `run` running `nft` waited for at most the time it is given
 /// ([`START_CHECK_TIMEOUT`]): refused (`Err`) when the kernel's module
 /// helper is not the system's `modprobe` or the configuration hooks one of
-/// the check's modules; `Ok` with the modules loaded meanwhile beyond
-/// [`START_CHECK_MODULES`].
+/// the check's modules — or when any of them cannot be read (a hook the
+/// agent cannot read is not known absent); `Ok` with the modules loaded
+/// meanwhile beyond [`START_CHECK_MODULES`] (`Err` when the kernel's list
+/// cannot be read after: what the check loaded is then unknown).
 fn start_check_under(
     root: &Path,
+    view: impl Fn(&str) -> std::io::Result<String>,
     run: impl FnOnce(std::time::Duration) -> std::io::Result<()>,
 ) -> Result<Vec<String>, String> {
     let refused = |why: String| {
@@ -481,28 +500,51 @@ fn start_check_under(
              the first block, which the judge may refuse"
         )
     };
-    match std::fs::read_to_string(root.join("proc/sys/kernel/modprobe")) {
-        Ok(helper) if !SYSTEM_MODPROBE.contains(&helper.trim()) => {
-            return Err(refused(format!(
-                "the kernel's module helper is {:?}, not the system's modprobe",
-                helper.trim()
-            )));
-        }
-        _ => {}
+    let helper = view(MODPROBE_HELPER).map_err(|e| {
+        refused(format!(
+            "the kernel's module helper could not be read ({MODPROBE_HELPER}: {e})"
+        ))
+    })?;
+    if !SYSTEM_MODPROBE.contains(&helper.trim()) {
+        return Err(refused(format!(
+            "the kernel's module helper is {:?}, not the system's modprobe",
+            helper.trim()
+        )));
     }
     for dir in MODPROBE_CONFIG {
-        let Ok(names) = std::fs::read_dir(root.join(dir)) else {
-            continue;
+        let dir = root.join(dir);
+        let names = match std::fs::read_dir(&dir) {
+            Ok(names) => names,
+            // kmod reads the directories that exist
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(refused(format!(
+                    "the modprobe configuration could not be read ({}: {e})",
+                    dir.display()
+                )));
+            }
         };
-        let mut names: Vec<_> = names.flatten().map(|e| e.path()).collect();
-        names.sort();
-        for file in names
+        let mut files = Vec::new();
+        for entry in names {
+            let entry = entry.map_err(|e| {
+                refused(format!(
+                    "the modprobe configuration could not be read ({}: {e})",
+                    dir.display()
+                ))
+            })?;
+            files.push(entry.path());
+        }
+        files.sort();
+        for file in files
             .iter()
             .filter(|f| f.extension().is_some_and(|x| x == "conf"))
         {
-            let Ok(conf) = std::fs::read_to_string(file) else {
-                continue;
-            };
+            let conf = std::fs::read_to_string(file).map_err(|e| {
+                refused(format!(
+                    "the modprobe configuration could not be read ({}: {e})",
+                    file.display()
+                ))
+            })?;
             if let Some(line) = modprobe_hook(&conf) {
                 return Err(refused(format!(
                     "the modprobe configuration hooks a module the check loads ({}: {line:?})",
@@ -511,7 +553,8 @@ fn start_check_under(
             }
         }
     }
-    let before = loaded_modules(root);
+    let before = loaded_modules(&view)
+        .map_err(|e| refused(format!("the modules loaded could not be read ({e})")))?;
     run(START_CHECK_TIMEOUT).map_err(|e| {
         format!(
             "soft egress unavailable: nft rejected the drop ruleset at the agent's start ({e}) — \
@@ -519,25 +562,28 @@ fn start_check_under(
              traffic; each episode records the failure and shortens INVESTIGATE to 10 s"
         )
     })?;
-    let after = loaded_modules(root);
+    let after = loaded_modules(&view).map_err(|e| {
+        format!(
+            "soft egress checked at the agent's start, but the modules loaded meanwhile could \
+             not be read ({e}): a module loaded beside the drop ruleset's is not known absent"
+        )
+    })?;
     Ok(after
         .difference(&before)
-        .filter(|m| !START_CHECK_MODULES.contains(&m.as_str()))
+        .filter(|m| !is_check_module(m))
         .cloned()
         .collect())
 }
 
-/// The modules loaded now (`/proc/modules`' first field); none when it
-/// cannot be read.
-fn loaded_modules(root: &Path) -> std::collections::BTreeSet<String> {
-    std::fs::read_to_string(root.join("proc/modules"))
-        .map(|t| {
-            t.lines()
-                .filter_map(|l| l.split_whitespace().next())
-                .map(module_name)
-                .collect()
-        })
-        .unwrap_or_default()
+/// The modules loaded now ([`PROC_MODULES`]' first field, in kmod's form).
+fn loaded_modules(
+    view: impl Fn(&str) -> std::io::Result<String>,
+) -> std::io::Result<std::collections::BTreeSet<String>> {
+    Ok(view(PROC_MODULES)?
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .map(module_name)
+        .collect())
 }
 
 fn ensure_blocked_cgroup(cfg: &ExecutorConfig) -> std::io::Result<()> {
@@ -734,6 +780,14 @@ mod tests {
         )
         .unwrap();
         std::fs::write(r.join("proc/modules"), "ext4 1 0 - Live 0x0\n").unwrap();
+        // the kernel's views, in the test's root
+        fn check(
+            r: &Path,
+            run: impl FnOnce(std::time::Duration) -> std::io::Result<()>,
+        ) -> Result<Vec<String>, String> {
+            let view = |p: &str| std::fs::read_to_string(r.join(p.trim_start_matches('/')));
+            start_check_under(r, view, run)
+        }
         // the check loads its modules and one more
         let ran = Cell::new(0);
         let loads = |extra: &'static str| {
@@ -746,14 +800,14 @@ mod tests {
                 Ok(())
             }
         };
-        assert_eq!(start_check_under(r, loads("")), Ok(vec![]));
+        assert_eq!(check(r, loads("")), Ok(vec![]));
         std::fs::write(r.join("proc/modules"), "ext4 1 0 - Live 0x0\n").unwrap();
         assert_eq!(
-            start_check_under(r, loads("evil_mod 1 0\n")),
+            check(r, loads("evil_mod 1 0\n")),
             Ok(vec!["evil_mod".to_string()])
         );
         // nft failed or timed out: the degradation
-        let failed = start_check_under(r, |_| {
+        let failed = check(r, |_| {
             Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "nft timed out",
@@ -767,20 +821,53 @@ mod tests {
             "install nft_socket /x\n",
         )
         .unwrap();
-        assert!(start_check_under(r, loads("")).is_ok());
+        assert!(check(r, loads("")).is_ok());
         let runs = ran.get();
         std::fs::write(
             r.join("etc/modprobe.d/x.conf"),
             "softdep nft_socket pre: evil\n",
         )
         .unwrap();
-        let e = start_check_under(r, loads("")).unwrap_err();
+        let e = check(r, loads("")).unwrap_err();
         assert!(e.contains("x.conf") && e.contains("softdep"), "{e}");
         std::fs::remove_file(r.join("etc/modprobe.d/x.conf")).unwrap();
         std::fs::write(r.join("proc/sys/kernel/modprobe"), "/tmp/helper\n").unwrap();
-        let e = start_check_under(r, loads("")).unwrap_err();
+        let e = check(r, loads("")).unwrap_err();
         assert!(e.contains("/tmp/helper"), "{e}");
         assert_eq!(ran.get(), runs, "nft run past a refusal");
+        // what cannot be read is not known absent (gates of the fix round:
+        // the views beneath their roots, no failed read taken as empty): a
+        // helper, a configuration or the module list the agent cannot read
+        // refuses the check, nft never run
+        std::fs::remove_file(r.join("proc/sys/kernel/modprobe")).unwrap();
+        let e = check(r, loads("")).unwrap_err();
+        assert!(e.contains("module helper could not be read"), "{e}");
+        std::fs::write(r.join("proc/sys/kernel/modprobe"), "/sbin/modprobe\n").unwrap();
+        std::fs::create_dir(r.join("etc/modprobe.d/dir.conf")).unwrap();
+        let e = check(r, loads("")).unwrap_err();
+        assert!(
+            e.contains("dir.conf") && e.contains("could not be read"),
+            "{e}"
+        );
+        std::fs::remove_dir(r.join("etc/modprobe.d/dir.conf")).unwrap();
+        std::fs::remove_file(r.join("proc/modules")).unwrap();
+        let e = check(r, loads("")).unwrap_err();
+        assert!(e.contains("modules loaded could not be read"), "{e}");
+        assert_eq!(ran.get(), runs, "nft run past a refusal");
+        // the list gone after nft ran: what it loaded is unknown (signed)
+        std::fs::write(r.join("proc/modules"), "ext4 1 0 - Live 0x0\n").unwrap();
+        let e = check(r, |_| {
+            std::fs::remove_file(r.join("proc/modules")).unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(
+            e.contains("could not be read") && e.contains("not known absent"),
+            "{e}"
+        );
+        // and the check runs again once each reads
+        std::fs::write(r.join("proc/modules"), "ext4 1 0 - Live 0x0\n").unwrap();
+        assert_eq!(check(r, loads("")), Ok(vec![]));
         assert!(START_CHECK_TIMEOUT < crate::bounded_cmd::EXTERNAL_CMD_TIMEOUT);
     }
     use std::collections::HashSet;
