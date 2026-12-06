@@ -618,4 +618,29 @@ mod tests {
         ));
         assert!(!script.contains("audit_before"));
     }
+
+    /// Named test (lot 2.8i; the review of #689, F4/F5): the agent's start
+    /// signs both markers install.sh writes — a rollback's, then the
+    /// boot-time step's refusal — once its audit log exists.
+    #[test]
+    fn the_agent_s_start_signs_the_rollback_and_the_refusal() {
+        let src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../agent/src/boot/evidence.rs"
+        ))
+        .unwrap();
+        let flat = src.split_whitespace().collect::<Vec<_>>().join(" ");
+        let at = |call: &str| {
+            flat.find(&format!(
+                "northnarrow_agent::upgrade_rollback::{call}( audit_log.as_ref(), std::path::Path::new(northnarrow_agent::upgrade_rollback::"
+            ))
+            .unwrap_or_else(|| panic!("the agent's start does not call {call}"))
+        };
+        let (a, r) = (at("attest"), at("attest_refused"));
+        assert!(flat[a..].contains("DEFAULT_MARKER_PATH), );"));
+        assert!(flat[r..].starts_with(&format!(
+            "northnarrow_agent::upgrade_rollback::attest_refused( audit_log.as_ref(), std::path::Path::new(northnarrow_agent::upgrade_rollback::REFUSED_MARKER_PATH), );"
+        )));
+        assert!(a < r);
+    }
 }
