@@ -25,5 +25,5 @@ if [ -f "$rolled" ]; then
     exit 1
 fi
 BIN_DIR=/usr/bin UNIT_DIR=/usr/lib/systemd/system REPO_ROOT=/usr/share/northnarrow \
-    bash /usr/share/northnarrow/deploy/install.sh --package-verify || exit 1
+    bash -p /usr/share/northnarrow/deploy/install.sh --package-verify || exit 1
 exit 0

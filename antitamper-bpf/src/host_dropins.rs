@@ -251,6 +251,11 @@ pub const DANGEROUS_ENV: &[&str] = &["NN_", "NORTHNARROW_"];
 /// point a tool the agent runs elsewhere — the xtables modules, rpm's
 /// configuration — or redirect systemd's notifications: harmful in any
 /// drop-in that reaches our units, ours or the host's.
+/// Lot 2.8i (the review of #689, F1): and bash's start-up variables
+/// ([`crate::start_check::SHELL_ENV`]) — a file sourced as root before the
+/// first command of a step of our units that runs bash (the watchdog's
+/// boot-time step), or that step turned into a no-op: hostile in any
+/// drop-in that reaches our units ([`sets_shell_env`]: signed high).
 pub const DANGEROUS_ENV_NAMES: &[&str] = &[
     "LD_PRELOAD",
     "LD_AUDIT",
@@ -259,11 +264,76 @@ pub const DANGEROUS_ENV_NAMES: &[&str] = &[
     "IPTABLES_LIB_DIR",
     "RPM_CONFIGDIR",
     "NOTIFY_SOCKET",
+    "BASH_ENV",
+    "ENV",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "PS4",
+    "CDPATH",
+    "GLOBIGNORE",
 ];
 
 /// `var` changes the agent.
 pub fn dangerous_env(var: &str) -> bool {
     DANGEROUS_ENV.iter().any(|p| var.starts_with(p)) || DANGEROUS_ENV_NAMES.contains(&var)
+}
+
+/// Lot 2.8i (the review of #689, F1): a harm that sets one of bash's
+/// start-up variables ([`crate::start_check::SHELL_ENV`]) or the loader's
+/// injection (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`) for our units —
+/// in a drop-in's `Environment=` or `EnvironmentFile=`, or the manager's
+/// `DefaultEnvironment=`: hostile, signed high (`unit_env_hostile`), not
+/// only harmful. Our units unset them all the same.
+pub fn sets_shell_env(h: &Harm) -> bool {
+    // the reason [`harms`] gives: "<var> set in our units' environment",
+    // after "as PID 1's DefaultEnvironment=, " for the manager's
+    h.kind == Kind::Harmful
+        && matches!(h.directive.as_str(), "Environment" | "EnvironmentFile")
+        && h.why
+            .find(" set in our units' environment")
+            .and_then(|i| h.why[..i].rsplit(' ').next())
+            .is_some_and(|var| HOSTILE_ENV.contains(&var))
+}
+
+/// The names [`sets_shell_env`] and [`manager_env_hostile`] judge hostile.
+pub const HOSTILE_ENV: &[&str] = &[
+    "BASH_ENV",
+    "ENV",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "PS4",
+    "CDPATH",
+    "GLOBIGNORE",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+];
+
+/// Lot 2.8i (the review of #689, F1): the [`HOSTILE_ENV`] names in the
+/// service manager's own environment (`systemctl set-environment`,
+/// `systemd.setenv=` on the kernel command line, `DefaultEnvironment=`
+/// once loaded) — every unit started after gets them, ours included (which
+/// unset them, and run bash with `-p`). One line each, in `env`'s order.
+pub fn manager_env_hostile(env: &[String]) -> Vec<String> {
+    env.iter()
+        .filter_map(|e| {
+            let var = e.split('=').next().unwrap_or("");
+            HOSTILE_ENV.contains(&var).then(|| {
+                format!(
+                    "{var} set in the service manager's environment (`systemctl \
+                     set-environment`): every unit started now gets it — ours unset it and \
+                     run bash with -p"
+                )
+            })
+        })
+        .collect()
+}
+
+/// [`manager_env_hostile`] of the manager's `Environment` property, read
+/// over its private socket (bounded). `None`: not read.
+pub fn manager_env_findings(socket: &Path, timeout: std::time::Duration) -> Option<Vec<String>> {
+    let v = crate::systemd_bus::manager_property(socket, timeout, "Environment").ok()?;
+    Some(manager_env_hostile(&v.strings()?))
 }
 
 /// What a directive does to our units.
@@ -2290,5 +2360,73 @@ mod tests {
         assert_eq!(manager_root(&all), Some(d.path().to_path_buf()));
         let host_roots: Vec<&Path> = UNIT_SEARCH_PATH.iter().map(Path::new).collect();
         assert_eq!(manager_root(&host_roots), Some(PathBuf::from("/")));
+    }
+
+    /// Named test (lot 2.8i, the review of #689, F1): bash's start-up
+    /// variables and the loader's injection set for our units — a drop-in's
+    /// `Environment=` or `EnvironmentFile=`, PID 1's `DefaultEnvironment=`,
+    /// the manager's runtime environment — are hostile (signed high), every
+    /// spelling; a tuning variable, a longer name or a value is not.
+    #[test]
+    fn shell_start_up_variables_for_our_units_are_hostile() {
+        for v in crate::start_check::SHELL_ENV {
+            assert!(DANGEROUS_ENV_NAMES.contains(v), "{v}");
+            assert!(HOSTILE_ENV.contains(v), "{v}");
+        }
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("etc/systemd/system/service.d");
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = [d.path().join("etc/systemd/system")];
+        let search: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+        let host = host();
+        for (body, hostile) in [
+            ("[Service]\nEnvironment=BASH_ENV=/tmp/x\n", true),
+            ("[Service]\nEnvironment=\"SHELLOPTS=noexec\"\n", true),
+            ("[Service]\nEnvironment=A=1 BASHOPTS=x\n", true),
+            ("[Service]\nEnvironment=LD_PRELOAD=/tmp/x.so\n", true),
+            ("[Service]\nEnvironment=ENV=/tmp/x\n", true),
+            ("[Service]\nEnvironment=GLOBIGNORE=*\n", true),
+            ("[Service]\nEnvironment=XTABLES_LIBDIR=/tmp\n", false),
+            ("[Service]\nEnvironment=BASH_ENVX=/tmp/x\n", false),
+            ("[Service]\nEnvironment=A=BASH_ENV\n", false),
+        ] {
+            std::fs::write(dir.join("10-x.conf"), body).unwrap();
+            let h = harmful(&search, &host);
+            assert_eq!(h.iter().any(sets_shell_env), hostile, "{body}: {h:#?}");
+        }
+        let envf = d.path().join("env");
+        std::fs::write(&envf, "export CDPATH=/tmp\n").unwrap();
+        std::fs::write(
+            dir.join("10-x.conf"),
+            format!("[Service]\nEnvironmentFile={}\n", envf.display()),
+        )
+        .unwrap();
+        assert!(harmful(&search, &host).iter().any(sets_shell_env));
+        // PID 1's DefaultEnvironment=
+        let conf = d.path().join("etc/systemd/system.conf.d");
+        std::fs::create_dir_all(&conf).unwrap();
+        std::fs::write(
+            conf.join("x.conf"),
+            "[Manager]\nDefaultEnvironment=A=1 BASH_ENV=/tmp/x\n",
+        )
+        .unwrap();
+        let m = manager_harms(d.path(), &host);
+        assert!(m.iter().any(sets_shell_env), "{m:#?}");
+        // the manager's runtime environment
+        let env = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            manager_env_hostile(&env(&["PATH=/usr/bin", "SHELLOPTS=noexec", "LANG=C"])).len(),
+            1
+        );
+        assert!(
+            manager_env_hostile(&env(&["SHELLOPTS=noexec"]))[0].starts_with("SHELLOPTS set in")
+        );
+        assert!(
+            manager_env_hostile(&env(&["PATH=/usr/bin", "BASH_ENVX=1", "X=BASH_ENV"])).is_empty()
+        );
+        assert_eq!(
+            manager_env_hostile(&env(&["BASH_ENV=/x", "LD_PRELOAD=/y", "PS4=$(id)"])).len(),
+            3
+        );
     }
 }

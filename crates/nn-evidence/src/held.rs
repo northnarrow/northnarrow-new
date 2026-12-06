@@ -232,6 +232,10 @@ pub const DEGRADATION_KINDS: &[&str] = &[
     "unit_dropin",
     "unit_shadowed",
     "unit_dropin_breaks_agent",
+    // lot 2.8i (the review of #689, F1): bash's start-up variables or the
+    // loader's injection set for our units (a drop-in, the manager's
+    // environment) — while they are there
+    "unit_env_hostile",
     "own_dropin_weakening",
     "own_dropin_moved",
     "own_dropin_not_moved",

@@ -915,16 +915,22 @@ not cause as an incident.
   not before); an uninstall, or a package operation that stops the agent
   for its unpack, does not: once the pins are gone, the agent the loop
   pulls starts again and attaches, and the operation stops. A rollback
-  killed once the binaries are aside (a `SIGKILL`, a power loss) is
+  killed once the binaries are aside (a `SIGKILL`, a power cut) is
   finished at the next boot by the watchdog unit's boot-time step (lot
   2.8i, `INSTALL_UPGRADE_UNINSTALL.md` §2); without a reboot, run its
-  `rollback.sh` by hand (it refuses to run at boot in the boot that wrote
-  it, while the rollback may still be running). Killed before that point,
-  the new version starts at the next boot and its `rollback.sh` stays
-  pending (a later `install.sh` warns); killed after the files are back,
-  the previous version starts with no `upgrade_rolled_back` record (the
-  transaction directory, with its `rollback.sh`, stays: a later
-  `install.sh` warns). *For you:* on
+  `rollback.sh` by hand, or, while the new version's hooks are still
+  pinned (it refuses then), in the masked boot it names. Killed before
+  the step is armed, nothing is aside: the new version starts at the next
+  boot and its `rollback.sh` stays pending (a later `install.sh` warns).
+  Killed (or a power cut) in the few seconds between the restore's last
+  file and the restored agent's start, the previous version starts at the
+  next boot with no `upgrade_rolled_back` record: the record is the
+  system log's line, when it reached the disk. Rolled back to a version
+  older than lot 2.8i, whose agent's unit does not wait for the step, a
+  kill between the restore of the agent's unit and the watchdog's lets the
+  restored agent start beside the new version's watchdog unit; the step
+  stays armed, refused at each boot while the agent runs, and the next
+  `install.sh` empties it. *For you:* on
   such a host, boot once with both units masked (the procedure
   `INSTALL_UPGRADE_UNINSTALL.md` §2 gives for an unfinished rollback),
   then uninstall or install. *Evidence:*
@@ -932,9 +938,28 @@ not cause as an incident.
   `a_handover_s_take_down_sets_the_new_role_binaries_aside_before_the_root_goes`;
   `a_rollback_killed_after_the_move_aside_is_finished_at_the_next_boot`;
   `a_recovery_boot_waits_for_the_restored_agent_boundedly`;
+  `a_boot_restore_that_fails_stays_pending_and_armed_for_the_next_boot`;
+  `a_restore_killed_after_the_role_binaries_is_finished_at_the_next_boot`;
   the lab's alma9 (lot 2.8e): the rollbacks of U2 and U3 complete; the
   removal of a release whose watchdog exits at its start left the agent
   active.
+- **The upgrade transaction's directory is not protected (lot 2.8i).**
+  `/var/lib/northnarrow-upgrade` holds a failed upgrade's copies and its
+  `rollback.sh`, written while the new agent runs; the agent does not hold
+  it against root. What runs at boot is not read from there: the watchdog
+  unit's step (`/etc/northnarrow/upgrade-rollback.sh`) is the agent's
+  protected configuration, empty unless a rollback is pending, and it
+  carries the digests of its transaction's state and of the role binaries
+  involved. Before it restores anything it checks them: a changed state, a
+  changed copy, a role binary that is neither version, or a transaction
+  whose `rollback.sh` is no longer pending is refused — nothing is
+  restored, and the agent that starts signs `upgrade_rollback_refused`
+  (High). Root changing that directory while no rollback is pending
+  changes nothing that runs; at a boot with a rollback pending (the agent
+  down), it gets a refusal, not a downgrade. *Evidence:*
+  `a_stale_or_changed_pending_rollback_is_refused_and_signed`;
+  `the_watchdog_s_boot_time_step_is_protected_like_the_manifest`;
+  `a_refused_pending_rollback_is_signed_high_once`.
 - **A refused use of a held program is signed once.** When a program
   held from a window is used again, the use is refused; repeats by the same
   caller are coalesced into one signed record per program and caller, so

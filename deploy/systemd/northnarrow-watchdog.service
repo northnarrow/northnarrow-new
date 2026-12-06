@@ -77,24 +77,33 @@ UnsetEnvironment=MALLOC_CHECK_ MALLOC_MMAP_MAX_ MALLOC_MMAP_THRESHOLD_
 UnsetEnvironment=MALLOC_PERTURB_ MALLOC_TOP_PAD_ MALLOC_TRACE
 UnsetEnvironment=MALLOC_TRIM_THRESHOLD_ NIS_PATH NLSPATH RESOLV_HOST_CONF
 UnsetEnvironment=RES_OPTIONS TZDIR
-# Lot 2.8i (the fifth re-check of #685, P3-c): an upgrade's rollback killed
-# (SIGKILL, a power loss) once it had set the new role binaries aside left
-# the next boot with no agent: both binaries only as `<path>.nn-down`. The
-# rollback writes its rollback.sh before it sets anything aside
-# (install.sh, txn_write_resume); here, when a role binary is missing, the
-# newest pending rollback.sh is run `--at-boot` — it acts only in another
-# boot than the one it was written in (never beside a rollback still
-# running), restores the previous files, writes the marker the restored
-# agent signs (upgrade_rolled_back), reloads the units and starts the
-# agent; this start then goes on with the restored watchdog. With both
-# binaries in place (every ordinary start) it does nothing. `+`: outside
-# this unit's sandbox; `-`: it never fails the start. The rollback runs in
-# a scope of its own (northnarrow-boot-rollback.scope), never under this
-# unit's limits (TasksMax=8, CPUQuota=10%, MemoryMax=32M: the lab's
-# recovery boots had its forks refused and its restore slowed); the fixed
-# name keeps it to one run at a time. Only where systemd-run is absent is
-# it run here.
-ExecStartPre=-+/bin/bash -c 'shopt -s nullglob; [[ -e /usr/local/bin/northnarrow-agent && -e /usr/local/bin/northnarrow-watchdog ]] && exit 0; set -- /var/lib/northnarrow-upgrade/*/rollback.sh; (( $$# )) || exit 0; f=$${!#}; [[ -f $$f && ! -L $$f ]] || exit 0; if [[ -x /usr/bin/systemd-run ]]; then /usr/bin/systemd-run --quiet --scope --collect --unit=northnarrow-boot-rollback -- /bin/bash -- "$$f" --at-boot; else /bin/bash -- "$$f" --at-boot; fi </dev/null; exit 0'
+# Lot 2.8i (the review of #689, F1): and bash's start-up variables
+# (`start_check::SHELL_ENV`): a file sourced as root before a step's first
+# command (BASH_ENV, ENV), options that change or stop what it runs
+# (SHELLOPTS=noexec, BASHOPTS), what it expands (PS4, CDPATH, GLOBIGNORE).
+# Every bash a unit of ours starts also runs with `-p`, which ignores them.
+UnsetEnvironment=BASH_ENV ENV SHELLOPTS BASHOPTS PS4 CDPATH GLOBIGNORE
+# Lot 2.8i (the fifth re-check of #685, P3-c; the review of #689): an
+# upgrade's rollback killed (SIGKILL, a power cut) once it had set the new
+# role binaries aside left the next boot with no agent. The rollback arms
+# this step first — /etc/northnarrow/upgrade-rollback.sh, empty otherwise
+# (every install leaves it so: bash runs nothing), is then the rollback's
+# rollback.sh, on disk before anything goes aside — and empties it as its
+# last step, once every file is back. Armed at a boot, the agent's unit
+# does not start (its ExecStartPre) and this step finishes the restore:
+# only in another boot than the one that armed it, out of this unit's
+# limits (a scope of its own, northnarrow-boot-rollback.scope: one run at
+# a time), once it checked that the transaction's files are the ones it
+# was armed with (otherwise nothing is restored, and the agent signs the
+# refusal: upgrade_rollback_refused). Then the restored agent starts and
+# signs the rollback (upgrade_rolled_back), and this start goes on with
+# the restored watchdog. The agent protects the step with its
+# configuration: while it runs, nothing arms it. `+`: outside this unit's
+# sandbox; `-`: it never fails the start. No `bash -c`, and bash in
+# privileged mode (`-p`): nothing of the service manager's environment
+# (BASH_ENV, SHELLOPTS…; unset above too) reaches what it runs
+# (xtask/tests/install_scripts.rs, unit_shells).
+ExecStartPre=-+/bin/bash -p /etc/northnarrow/upgrade-rollback.sh --at-boot
 ExecStart=/usr/local/bin/northnarrow-watchdog \
     --agent-bin /usr/local/bin/northnarrow-agent \
     --agent-pidfile /run/northnarrow/agent.pid \

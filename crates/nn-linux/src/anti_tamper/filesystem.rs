@@ -264,6 +264,11 @@ pub const ETC_PROTECTED_FILES: &[&str] = &[
     // a running agent protects one a window's hook stages
     // (`adopt_pending_manifest`).
     "install-manifest.pending.json",
+    // Lot 2.8i (the review of #689): the watchdog unit's boot-time step
+    // (`upgrade_rollback::PENDING_STEP_PATH`), empty unless an upgrade's
+    // rollback is pending — root code its unit runs at boot outside its
+    // sandbox: written only by the installer inside its window.
+    "upgrade-rollback.sh",
 ];
 
 /// External audit EVD-001: the subset of [`ETC_WRITE_DENY_FILES`] no
@@ -318,6 +323,9 @@ pub const ETC_WRITE_DENY_FILES: &[&str] = &[
     // the manifest's reasoning — written only by the installer inside its
     // window (or adopted by the running agent).
     "install-manifest.pending.json",
+    // Lot 2.8i (the review of #689): the watchdog unit's boot-time step,
+    // on the same reasoning — written only by the installer in its window.
+    "upgrade-rollback.sh",
 ];
 
 /// Tappa 9 C7 + Tappa 9.5 K7: the files inside [`STATE_DIR`] that
@@ -3931,6 +3939,8 @@ mod tests {
                 "profile.local.sig",
                 // Lot 2.4d (the review of #677, F1) — APPENDED.
                 "install-manifest.pending.json",
+                // Lot 2.8i (the review of #689) — APPENDED.
+                "upgrade-rollback.sh",
             ],
             "design §9 / commit A14 + Tappa 9 C7 + Tappa 10 N8 + \
              Tappa 10.5 D1 specify these files in this order"
@@ -3942,6 +3952,38 @@ mod tests {
             format!("{CONFIG_DIR}/{}", crate::chain_anchor::HEADS_FILE_NAME)
         );
         assert!(ETC_WRITE_DENY_FILES.contains(&crate::chain_anchor::HEADS_FILE_NAME));
+    }
+
+    /// Named test (lot 2.8i, the review of #689, F5): the watchdog unit's
+    /// boot-time step — root code its unit runs outside its sandbox at
+    /// boot, which an armed one runs — is protected like the install
+    /// manifest: no process outside the agent's family writes, replaces or
+    /// removes it outside a window (the directory refuses a new name). The
+    /// path is the one install.sh writes and the unit runs.
+    #[test]
+    fn the_watchdog_s_boot_time_step_is_protected_like_the_manifest() {
+        let step = std::path::Path::new(crate::upgrade_rollback::PENDING_STEP_PATH);
+        assert_eq!(step.parent().unwrap(), std::path::Path::new(CONFIG_DIR));
+        let name = step.file_name().unwrap().to_str().unwrap();
+        for list in [ETC_PROTECTED_FILES, ETC_WRITE_DENY_FILES] {
+            assert!(list.contains(&name), "{list:?}");
+        }
+        assert!(!ETC_READ_DENY_FILES.contains(&name));
+        assert_eq!(
+            etc_file_flags(name),
+            etc_file_flags("install-manifest.json")
+        );
+        let root = std::path::Path::new(env!("NN_REPO_ROOT"));
+        let install = std::fs::read_to_string(root.join("deploy/install.sh")).unwrap();
+        assert!(install.contains(&format!("\nROLLBACK_STEP_NAME={name}\n")));
+        assert!(install.contains("ETC_DIR=${ETC_DIR:-/etc/northnarrow}\n"));
+        let unit =
+            std::fs::read_to_string(root.join("deploy/systemd/northnarrow-watchdog.service"))
+                .unwrap();
+        assert!(unit.contains(&format!(
+            "\nExecStartPre=-+/bin/bash -p {} --at-boot\n",
+            step.display()
+        )));
     }
 
     /// Named test (lot 2.4d, the review of #677, F1): the pending install

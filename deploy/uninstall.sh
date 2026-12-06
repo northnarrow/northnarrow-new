@@ -82,7 +82,7 @@ set -euo pipefail
 # own main pid).
 NN_HOST_ENV=(REPO_ROOT TARGET_DIR BIN_DIR UNIT_DIR EXPORT_DIR NN_AUDIT_GROUP)
 NN_TEST_ENV=(DROPIN_ROOT ETC_DIR STATE_DIR BPFFS_ROOT RUN_DIR JOURNALD_NS_CONF JOURNALD_NS_RUNTIME UPGRADE_TXN_ROOT
-    HEALTH_TIMEOUT ROLLBACK_MARKER PKG_RESTART_FILE HOST_BTF HOST_LSM HOST_SYSTEMD_DIR HOST_OS_RELEASE HOST_BPFFS
+    HEALTH_TIMEOUT ROLLBACK_MARKER ROLLBACK_REFUSED PKG_RESTART_FILE HOST_BTF HOST_LSM HOST_SYSTEMD_DIR HOST_OS_RELEASE HOST_BPFFS
     LOGIN_DEFS PROC_ROOT NFT_DIRS ADMIN_SOCKET ADMIN_SOCKET_WAIT BCC_TOOL_GLOBS BPF_TOOL_PATH OWN_IDS_FILE
     LSM_DRAIN_TIMEOUT ENABLE_LINK_ROOT STAGE_ROOT FINISH_DIR ANSWER_TIMEOUT SELF_SCRIPT HANDOVER_EXIT_WAIT PKG_HANDOVER_FILE PKG_ROLLED_BACK_FILE)
 NN_TEST_HARNESS=0
@@ -376,7 +376,7 @@ nn_reexec() {   # <command and its options, before this script's own run>...
         rm -rf "$TXN_DIR"
     fi
     if [[ -n ${TREE_AGENT:-} ]]; then rm -rf "${TREE_AGENT%/*}"; fi
-    exec "$@" "${NN_KEPT[@]}" /bin/bash "$NN_SCRIPT_PATH" ${NN_ARGS[@]+"${NN_ARGS[@]}"} ${NN_REEXEC_ARGS[@]+"${NN_REEXEC_ARGS[@]}"}
+    exec "$@" "${NN_KEPT[@]}" /bin/bash -p "$NN_SCRIPT_PATH" ${NN_ARGS[@]+"${NN_ARGS[@]}"} ${NN_REEXEC_ARGS[@]+"${NN_REEXEC_ARGS[@]}"}
 }
 # a root login shell's environment (RHEL: BASH_FUNC_which%%): run again with
 # the kept variables only, before the grant
@@ -472,7 +472,7 @@ open_trusted_installer_window() {
         nn_reexec "$BIN_DIR/nn-admin" window-run --key "$key" --window-secs 600 ${NN_ACCEPT[@]+"${NN_ACCEPT[@]}"} -- /usr/bin/env NN_WINDOW_RUN_AGAIN=1
     else
         echo "$NN_SELF: this copy of $NN_SELF is not the package's: run it under" >&2
-        echo "$NN_SELF:   $BIN_DIR/nn-admin window-run --key $key -- bash $NN_SCRIPT_PATH ..." >&2
+        echo "$NN_SELF:   $BIN_DIR/nn-admin window-run --key $key -- bash -p $NN_SCRIPT_PATH ..." >&2
         return 1
     fi
     clean_env_before_grant || return 1
@@ -703,6 +703,12 @@ finish_at_boot() {   # <why>
     (( ! ${NN_TEST_HARNESS:-1} )) || test_env=" DROPIN_ROOT=$DROPIN_ROOT ETC_DIR=$ETC_DIR STATE_DIR=$STATE_DIR RUN_DIR=$RUN_DIR BPFFS_ROOT=$BPFFS_ROOT FINISH_DIR=$FINISH_DIR"
     install -d -m 0700 "$FINISH_DIR"
     install -m 0700 "$SELF_SCRIPT" "$FINISH_DIR/uninstall.sh"
+    # Lot 2.8i (the review of #689, F1): what our units unset — the loader's and
+    # the C library's variables (start_check::LOADER_ENV) and bash's start-up
+    # ones (start_check::SHELL_ENV): the finish unit's bash (`-p` besides)
+    # reads nothing of the service manager's environment
+    # (xtask/tests/install_scripts.rs keeps the list equal to the units').
+    local NN_UNIT_UNSET="LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH LD_ASSUME_KERNEL LD_BIND_NOT LD_BIND_NOW LD_DEBUG LD_DEBUG_OUTPUT LD_DYNAMIC_WEAK LD_HWCAP_MASK LD_ORIGIN_PATH LD_POINTER_GUARD LD_PREFER_MAP_32BIT_EXEC LD_PROFILE LD_PROFILE_OUTPUT LD_SHOW_AUXV LD_TRACE_LOADED_OBJECTS LD_TRACE_PRELINKING LD_USE_LOAD_BIAS LD_VERBOSE LD_WARN GCONV_PATH GETCONF_DIR GLIBC_TUNABLES HOSTALIASES LOCALDOMAIN LOCPATH MALLOC_ARENA_MAX MALLOC_ARENA_TEST MALLOC_CHECK_ MALLOC_MMAP_MAX_ MALLOC_MMAP_THRESHOLD_ MALLOC_PERTURB_ MALLOC_TOP_PAD_ MALLOC_TRACE MALLOC_TRIM_THRESHOLD_ NIS_PATH NLSPATH RESOLV_HOST_CONF RES_OPTIONS TZDIR BASH_ENV ENV SHELLOPTS BASHOPTS PS4 CDPATH GLOBIGNORE"
     cat > "$UNIT_DIR/$FINISH_UNIT" <<EOT
 [Unit]
 Description=Finish the NorthNarrow uninstall (its agent was wedged)
@@ -713,7 +719,8 @@ ConditionPathExists=$FINISH_DIR/uninstall.sh
 [Service]
 Type=oneshot
 Environment=BIN_DIR=$BIN_DIR UNIT_DIR=$UNIT_DIR${test_env}
-ExecStart=/bin/bash $FINISH_DIR/uninstall.sh ${args[*]}
+UnsetEnvironment=$NN_UNIT_UNSET
+ExecStart=/bin/bash -p $FINISH_DIR/uninstall.sh ${args[*]}
 
 [Install]
 WantedBy=multi-user.target
@@ -1231,6 +1238,10 @@ for f in "$ETC_DIR"/{agent.dev.lock,kill_switch.conf,maintenance.mode,debug_disa
          "$RUN_DIR"/{pause.flag,unload.signal}; do
     [[ -e "$f" ]] && rm -f "$f"
 done
+# Lot 2.8i (the review of #689): the watchdog unit's boot-time step
+# (install.sh, rollback_step) goes with the units, the configuration kept
+# or not.
+if [[ -e "$ETC_DIR/upgrade-rollback.sh" || -L "$ETC_DIR/upgrade-rollback.sh" ]]; then rm -f "$ETC_DIR/upgrade-rollback.sh"; fi
 # Lot 351 (the review of #559, F3): the agent's record of the processes it
 # contained, and where each came from, for stop_slice's word (below) — it
 # goes with $RUN_DIR. Printable characters only (a cgroup's name is any).

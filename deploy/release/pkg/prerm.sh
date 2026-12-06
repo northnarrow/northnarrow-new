@@ -54,7 +54,7 @@ restart_stopped() {
 # <<< restart_stopped
 rc=0
 BIN_DIR=/usr/bin UNIT_DIR=/usr/lib/systemd/system REPO_ROOT=/usr/share/northnarrow \
-    bash /usr/share/northnarrow/deploy/install.sh --package-stop || rc=$?
+    bash -p /usr/share/northnarrow/deploy/install.sh --package-stop || rc=$?
 if [ "$rc" -ne 0 ]; then
     echo "northnarrow: could not stop the running agent (the reason above); the package stays installed." >&2
     # the fix round of #658 (item 5): units the run stopped are started
