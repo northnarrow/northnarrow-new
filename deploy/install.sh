@@ -1902,7 +1902,23 @@ txn_take_down_new() {
     txn_new_roles_aside
     purge_pin_root || return 1
     wait_own_programs_unloaded "$ids" || return 1
-    ! nn_unit_has_procs northnarrow-agent && ! nn_unit_has_procs northnarrow-watchdog
+    txn_units_quiet
+}
+# Both new units without a process at one moment within 10 s. Lot 2.8i (the
+# lab of #689, alma9, systemd 252): a new watchdog that does not start is
+# restarted every 2 s, and each start runs the armed step's bash for a
+# moment (its ExecStartPre=: written in this boot, it does nothing) — one
+# look could fall on it. A start finds no binary (set aside) and the armed
+# step refuses the agent's: the units are quiet between two starts.
+txn_units_quiet() {
+    local i
+    for ((i = 0; i < 50; i++)); do
+        if ! nn_unit_has_procs northnarrow-agent && ! nn_unit_has_procs northnarrow-watchdog; then
+            return 0
+        fi
+        sleep 0.2
+    done
+    return 1
 }
 # A pending rollback: this file's functions and the transaction's values in
 # $TXN_DIR/rollback.sh, to run once nothing protects the files any more: in

@@ -8529,6 +8529,52 @@ fn a_watchdog_restarting_forever_does_not_bring_the_new_agent_back_in_a_rollback
     assert!(lab.txn_entries().is_empty(), "{r:#?}");
 }
 
+/// Lot 2.8i (the lab of #689, alma9, systemd 252: ROLLBACK INCOMPLETE with
+/// everything down): a new watchdog that does not start is restarted every
+/// 2 s, each start running the armed step's bash for a moment; the
+/// take-down's one look at the units fell on one. The units are looked at
+/// until they are quiet at one moment (10 s at most).
+#[test]
+fn the_take_down_waits_for_a_moment_between_the_watchdog_s_restarts() {
+    let dir = case_dir("take-down-quiet");
+    fs::create_dir_all(dir.join("bin")).unwrap();
+    fs::create_dir_all(dir.join("pins")).unwrap();
+    for b in ["northnarrow-agent", "northnarrow-watchdog", "nn-admin"] {
+        fs::write(dir.join("bin").join(b), b).unwrap();
+    }
+    fs::write(dir.join("up.northnarrow-agent"), "").unwrap();
+    let script = format!(
+        "set -uo pipefail\nT=$1\nBIN_DIR=$T/bin\nBPFFS_ROOT=$T/pins\nWINDOW_PATH=\n\
+         c() {{ echo \"$*\" >> \"$T/calls\"; }}\n\
+         systemctl() {{ [ \"$1\" = is-active ] && [ -e \"$T/up.northnarrow-agent\" ]; }}\n\
+         read_own_prog_ids() {{ echo 17; }}\n\
+         txn_new_window() {{ c window; WINDOW_PATH=window-run; rm -f \"$T/up.northnarrow-agent\"; }}\n\
+         nn_unit_has_procs() {{ [ \"$1\" = northnarrow-watchdog ] || return 1; n=$(cat \"$T/looks\" 2>/dev/null || echo 0); echo $((n + 1)) > \"$T/looks\"; [ \"$n\" -lt 3 ]; }}\n\
+         purge_pin_root() {{ c purge; rm -rf -- \"$BPFFS_ROOT\"; }}\n\
+         wait_own_programs_unloaded() {{ c wait; return 0; }}\n\
+         {}\n{}\n{}\ntxn_take_down_new; echo rc=$?\n",
+        shell_fn("deploy/install.sh", "txn_new_roles_aside"),
+        shell_fn("deploy/install.sh", "txn_units_quiet"),
+        shell_fn("deploy/install.sh", "txn_take_down_new"),
+    );
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .arg("bash")
+        .arg(&dir)
+        .output()
+        .unwrap();
+    let out =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(out.contains("rc=0"), "{out}");
+    let looks: u32 = fs::read_to_string(dir.join("looks"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(looks, 4, "busy three times, then quiet: {out}");
+}
+
 /// Lot 2.8i (the lab of #689): on the take-down's other paths too (a
 /// package's scriptlet: the window of this script's tree), the boot-time
 /// step is armed before the new units' controlled stop, while the window
@@ -8557,8 +8603,9 @@ fn the_take_down_arms_the_step_before_the_units_stop_on_the_tree_path() {
          stop_nn_units() {{ c stop; rm -f \"$T\"/up.*; }}\n\
          purge_pin_root() {{ c purge; rm -rf -- \"$BPFFS_ROOT\"; }}\n\
          wait_own_programs_unloaded() {{ c wait; return 0; }}\n\
-         {}\n{}\ntxn_take_down_new; echo rc=$?\n",
+         {}\n{}\n{}\ntxn_take_down_new; echo rc=$?\n",
         shell_fn("deploy/install.sh", "txn_new_roles_aside"),
+        shell_fn("deploy/install.sh", "txn_units_quiet"),
         shell_fn("deploy/install.sh", "txn_take_down_new"),
     );
     let out = Command::new("bash")
@@ -8608,8 +8655,9 @@ fn the_take_down_moves_the_new_role_binaries_aside_before_the_pins_go() {
          stop_nn_units() {{ c stop; rm -f \"$T\"/up.*; }}\n\
          purge_pin_root() {{ c purge $(cd \"$BIN_DIR\" && echo *); rm -rf -- \"$BPFFS_ROOT\"; }}\n\
          wait_own_programs_unloaded() {{ c wait; [ -e \"$BIN_DIR/northnarrow-agent\" ] && : > \"$T/up.northnarrow-agent\"; return 0; }}\n\
-         {}\n{}\ntxn_take_down_new; echo rc=$?\n",
+         {}\n{}\n{}\ntxn_take_down_new; echo rc=$?\n",
         shell_fn("deploy/install.sh", "txn_new_roles_aside"),
+        shell_fn("deploy/install.sh", "txn_units_quiet"),
         shell_fn("deploy/install.sh", "txn_take_down_new"),
     );
     let out = Command::new("bash")
