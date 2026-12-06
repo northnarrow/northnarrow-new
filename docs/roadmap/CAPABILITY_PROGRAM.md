@@ -17588,15 +17588,15 @@ no level changed.
     off.
   - Lab after the review of #689, as measured (2026-12-06, our own
     guests, one at a time; Ubuntu 24.04 and AlmaLinux 9 with `main`'s
-    build installed first, before the last two fixes; Debian 13 (6.12)
-    with the lot's build on the final code):
+    build installed first, before the last two fixes; Debian 13 (6.12),
+    and AlmaLinux 9 again, with the lot's build on the final code):
 
     | case | Ubuntu 24.04 (6.8) | AlmaLinux 9 (5.14) | Debian 13 (6.12) |
     |---|---|---|---|
     | U1 the upgrade from `main`'s build, with a handover; then the benign harness | complete; every case passed | the same | (the lot's build); every case passed |
     | ENVSET `BASH_ENV`, `ENV`, `SHELLOPTS=noexec` set in the manager's environment, then a watchdog start | none in the watchdog's environment, the hostile file never run; `unit_env_hostile` High (3), cleared once unset | the same | the same |
-    | U2 a forced failed upgrade | rolled back (exit 3), the step armed before the stop | exit 4: the take-down's one look at the units fell on a start of the watchdog's restart loop (the reason for the wait); a plain reboot finished it, signed | rolled back (exit 3) |
-    | R1 a user's 33,000 mapping calls held; a window asked; U2R the forced failure while held | 28,672 held, 4,328 refused (`EAGAIN`); the window granted at its first ask; rolled back (exit 3), signed | (the agent down after U2: not measured) | the same as Ubuntu 24.04 |
+    | U2 a forced failed upgrade | rolled back (exit 3), the step armed before the stop | exit 4: the take-down's one look at the units fell on a start of the watchdog's restart loop (the reason for the wait); a plain reboot finished it, signed. On the final code: rolled back (exit 3) | rolled back (exit 3) |
+    | R1 a user's 33,000 mapping calls held; a window asked; U2R the forced failure while held | 28,672 held, 4,328 refused (`EAGAIN`); the window granted at its first ask; rolled back (exit 3), signed | (the agent down after U2: not measured); on the final code, 28,672 held and the window opened at its first ask | the same as Ubuntu 24.04 |
     | KILL with a hostile drop-in on our watchdog (`BASH_ENV`, `ENV`), then a boot | finished at the boot, in its scope, no fork refused; the hostile file never run; the drop-in `unit_env_hostile` High | the same (the boot that finished U2, and two kills of `install.sh` after the aside) | the same |
     | a power cut after the aside (QEMU stopped from the host, nothing flushed) | the next boot finished it, signed once | the same | the same |
     | a power cut in the middle of the restore (the same) | the same | the same | — |

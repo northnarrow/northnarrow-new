@@ -486,9 +486,9 @@ the host, nothing flushed — right after the role binaries went aside and
 in the middle of the restore, and an immediate reboot (SysRq `b`, no
 sync) while the boot-time step restored: each time the following boot
 finished the rollback, both units came back with the previous version,
-and the restored agent signed `upgrade_rolled_back` once. A rollback
-left incomplete with the step armed (its exit 4) was finished the same
-way by a plain reboot.
+and the restored agent signed `upgrade_rolled_back` once (on Debian 13
+the cut after the aside, the same). A rollback left incomplete with the
+step armed (its exit 4) was finished the same way by a plain reboot.
 
 The transaction directory stays (`rollback.sh.done` beside the copies):
 remove it once you have read the record. What this does not cover (a cut
