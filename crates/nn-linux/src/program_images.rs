@@ -1669,10 +1669,23 @@ mod tests {
             program_identity::installed_kind(id),
             Some(ProgramKind::Loader)
         );
-        // known now: nothing read
+        // within the second: nothing read, whatever the exec
+        std::fs::write(r.join("lib64/new"), b"\x7fELF upgraded").unwrap();
+        std::fs::rename(r.join("lib64/new"), r.join("lib64/ld-linux-x86-64.so.2")).unwrap();
+        let m = std::fs::metadata(r.join("lib64/ld-linux-x86-64.so.2")).unwrap();
+        let upgraded = kernel_id(&m);
+        assert_eq!(record_loaders_if_unknown(r, upgraded), 0);
+        std::thread::sleep(Duration::from_millis(1100));
+        // a loader known: nothing read, and the second's read not spent
         assert_eq!(record_loaders_if_unknown(r, id), 0);
-        // no identity: nothing read
+        // no identity: the same
         assert_eq!(record_loaders_if_unknown(r, (0, 0)), 0);
+        // the upgraded loader's exec: recorded at once
+        assert_eq!(record_loaders_if_unknown(r, upgraded), 1);
+        assert_eq!(
+            program_identity::installed_kind(upgraded),
+            Some(ProgramKind::Loader)
+        );
     }
 
     #[test]
