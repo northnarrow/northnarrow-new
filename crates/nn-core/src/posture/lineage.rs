@@ -3929,6 +3929,14 @@ impl<H: PostureHost> AuthSessionTracker<H> {
         H::dir_is_root_private(self.inner.host_root.join(dir.trim_start_matches('/')))
     }
 
+    /// Lot 2.8j (the re-check 1 of #690, R1): whether the file `path` under
+    /// the host's root names a library for auditing in its dynamic section
+    /// (`DT_AUDIT`, `DT_DEPAUDIT`) — `None` when it cannot be read or parsed
+    /// ([`PostureHost::file_names_an_auditor`]).
+    pub fn host_file_names_an_auditor(&self, path: &str) -> Option<bool> {
+        H::file_names_an_auditor(self.inner.host_root.join(path.trim_start_matches('/')))
+    }
+
     /// Lot 373: the uid of the local account `name`, from the host's
     /// `/etc/passwd` (a system account a package created; no name-service
     /// call on the decision path). `None` when no line names it.

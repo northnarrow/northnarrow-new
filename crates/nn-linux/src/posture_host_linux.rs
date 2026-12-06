@@ -134,6 +134,22 @@ impl PostureHost for LinuxHost {
         .is_some()
     }
 
+    fn file_names_an_auditor<P: AsRef<Path>>(path: P) -> Option<bool> {
+        host_bounded(path.as_ref(), |p| {
+            use std::os::unix::fs::FileExt;
+            let f = antitamper_bpf::kernel_roots::open(
+                p,
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY,
+            )
+            .ok()?;
+            // a regular file only: never a FIFO or a device the read blocks on
+            if !f.metadata().ok()?.is_file() {
+                return None;
+            }
+            crate::sensors::elf_audit::names_an_auditor(&mut |off, buf| f.read_at(buf, off))
+        })
+    }
+
     fn suspended_ns() -> u64 {
         let now = |clock| {
             let mut ts = libc::timespec {
@@ -192,6 +208,74 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::*;
+
+    /// Named test (lot 2.8j, the re-check 1 of #690, R1): the host's read
+    /// of a file's auditing libraries, for dracut's trace exemption — a
+    /// program naming one (`DT_AUDIT`, `DT_DEPAUDIT`) `Some(true)`, one
+    /// naming none `Some(false)`, through a symbolic link as the loader
+    /// follows it; a file that is not ELF, a directory, a FIFO (never
+    /// blocked on) or a missing one `None`: no exemption.
+    #[test]
+    fn a_host_file_s_auditing_libraries_are_read_from_its_dynamic_section() {
+        use crate::sensors::elf_audit::{
+            DT_AUDIT, DT_DEPAUDIT,
+            image::{build, dynamic},
+        };
+        // a program naming `audit` under its tag in its string table, or none
+        let program = |audit: Option<(i64, &str)>| {
+            let mut strings = vec![0u8];
+            if let Some((_, name)) = audit {
+                strings.extend_from_slice(name.as_bytes());
+                strings.push(0);
+            }
+            // DT_STRTAB, DT_STRSZ
+            let mut entries = vec![(5, 0x300), (10, strings.len() as u64)];
+            if let Some((tag, _)) = audit {
+                entries.push((tag, 1));
+            }
+            entries.push((0, 0));
+            let d = dynamic(2, false, &entries);
+            let size = 0x400 + d.len() as u64;
+            build(
+                2,
+                false,
+                &[
+                    (1, 0, 0, size, size),
+                    (2, 0x400, 0x400, d.len() as u64, d.len() as u64),
+                ],
+                &[(0x300, strings), (0x400, d)],
+            )
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let put = |name: &str, bytes: &[u8]| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        let audited = put("audited", &program(Some((DT_AUDIT, "/x/a.so"))));
+        let depaudited = put("depaudited", &program(Some((DT_DEPAUDIT, "/x/a.so"))));
+        let clean = put("clean", &program(None));
+        let script = put("script", b"#!/bin/sh\nexit 0\n");
+        symlink(&clean, dir.path().join("link")).unwrap();
+        let fifo = dir.path().join("fifo");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path, a mode.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert_eq!(LinuxHost::file_names_an_auditor(&audited), Some(true));
+        assert_eq!(LinuxHost::file_names_an_auditor(&depaudited), Some(true));
+        assert_eq!(LinuxHost::file_names_an_auditor(&clean), Some(false));
+        assert_eq!(
+            LinuxHost::file_names_an_auditor(dir.path().join("link")),
+            Some(false)
+        );
+        assert_eq!(LinuxHost::file_names_an_auditor(&script), None);
+        assert_eq!(LinuxHost::file_names_an_auditor(dir.path()), None);
+        assert_eq!(LinuxHost::file_names_an_auditor(&fifo), None);
+        assert_eq!(
+            LinuxHost::file_names_an_auditor(dir.path().join("gone")),
+            None
+        );
+    }
 
     /// Lot 357 (#563's §47.1: `trusted_exe` and `ran_host_file` on the
     /// decision thread): under a FUSE that never answers over a system

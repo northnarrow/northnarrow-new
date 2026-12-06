@@ -181,6 +181,15 @@ impl MapWaits {
 /// The exec pump's step: `event`'s process read under `proc_root`
 /// (`/proc`) when it runs the dynamic loader — on the exec pumps' reader.
 pub fn read_under(proc_root: &Path, event: &mut Event) {
+    // lot 2.8j (the re-check 1 of #690, N1): the system's loader is known by
+    // its identity — one replaced since the last record is recorded now
+    if let Event::ProcessSpawn { exe, .. } = &*event {
+        if exe.flags & (exe_flags::KNOWN | exe_flags::PROC_EXE) != 0
+            && program_identity::loader_operand_at(event).is_some()
+        {
+            crate::program_images::record_loaders_if_unknown(Path::new("/"), (exe.dev, exe.ino));
+        }
+    }
     read_judged(proc_root, event, &Judge::host(), &|dir| {
         host_view(proc_root, dir)
     });

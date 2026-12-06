@@ -1241,15 +1241,26 @@ COMBAT:
   loader's environment at its exec and finds `ldd`'s trace mode and no
   other `LD_` variable, and the run is dracut's own — root's, `ldd`'s
   command line (the loader and the one file), the file in that root 0700
-  staging tree. A `setcap` in that tree, a staging directory others can
-  reach, and any other loader exec of a staged file (an `LD_PRELOAD`,
-  `LD_LIBRARY_PATH`, `LD_AUDIT`, `LD_DEBUG`, `LD_WARN`/`LD_BIND_NOW` with a
-  value, a loader option, an environment past 32 KiB or 128 variables, a
-  traced process, a user's `ldd`, root's outside a dracut tree), is
-  killed — so is any direct exec from `/var/tmp`. **Note:** a user's
-  `ldd` of a file in `/tmp`, `/var/tmp` or `/dev/shm` was recorded Medium
-  since #578; it is killed again where the posture kills (run `ldd` on a
-  copy outside those directories).
+  staging tree, and the file names no library for auditing
+  (`DT_AUDIT`/`DT_DEPAUDIT`, read by the agent from the file; one it
+  cannot read or parse gets no exemption). A `setcap` in that tree, a
+  staging directory others can reach, and any other loader exec of a
+  staged file (an `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `LD_DEBUG`,
+  `LD_WARN`/`LD_BIND_NOW` with a value, `GLIBC_TUNABLES`, a loader option,
+  an environment past 32 KiB or 128 reads, a traced process, a user's
+  `ldd`, root's outside a dracut tree, a traced file naming an auditing
+  library) is judged as a run and killed where the posture kills; a
+  program staged in `/var/tmp` or `/dev/shm`, or a memfd, named as the
+  loader is judged as the staged exec it is, whatever its arguments.
+  The loader's `--list` of a staged or fileless file is judged as a run
+  too (it runs the libraries the file names for auditing); `--verify`
+  stays a Low record. **Note:** a user's `ldd`, or `ld.so --list`, of a
+  file in `/tmp`, `/var/tmp` or `/dev/shm` was recorded Medium since #578;
+  it is killed again where the posture kills (run `ldd` on a copy outside
+  those directories). Build initramfs images under plain `sudo`: dracut's
+  own environment is about 90 variables (measured), and a `sudo -E` from
+  a session of about 50 variables or more passes the read's 128, so its
+  traces are judged as runs.
 - **apt's debconf step is Low.** A package's `config` script run by
   debconf's preconfigure from `/tmp` during an apt run is recorded at Low
   by `R009_RootExecFromUserPath`, even when the apt run started before the

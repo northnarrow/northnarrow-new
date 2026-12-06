@@ -20,7 +20,9 @@
 //! a relocation calls the program's and its libraries' IFUNC resolvers;
 //! `LD_LIBRARY_VERSION`, `LD_VERBOSE`) and any variable not the loader's.
 //! Any other `LD_` variable (`LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`,
-//! `LD_DEBUG`, `LD_PROFILE`, …), a traced process (its tracer can rewrite
+//! `LD_DEBUG`, `LD_PROFILE`, …), `GLIBC_TUNABLES` (the re-check 1 of #690,
+//! R2: the loader parses it in every mode, and `glibc.cpu.hwcaps` changes
+//! which libraries it loads), a traced process (its tracer can rewrite
 //! the environment after the read) or an environment the bounded read
 //! cannot cover is no trace mode the rules take.
 //!
@@ -49,7 +51,8 @@ pub const VAR_TRACE: u8 = 1;
 /// One of `ldd`'s own: `LD_WARN=` and `LD_BIND_NOW=` empty,
 /// `LD_LIBRARY_VERSION=`, `LD_VERBOSE=`.
 pub const VAR_LDD: u8 = 2;
-/// Any other `LD_` variable, or `LD_WARN` / `LD_BIND_NOW` with a value.
+/// Any other `LD_` variable, or `LD_WARN` / `LD_BIND_NOW` with a value —
+/// and (lot 2.8j, the re-check 1 of #690, R2) `GLIBC_TUNABLES=`.
 pub const VAR_FOREIGN: u8 = 3;
 
 /// The exec's process is the loader's by its `comm` (the basename the exec
@@ -78,6 +81,10 @@ const fn pattern(p: &[u8]) -> Pattern {
 }
 
 const LD: Pattern = pattern(b"LD_");
+// lot 2.8j (the re-check 1 of #690, R2): glibc's tunables, read by the
+// loader at its start in every mode (`glibc.cpu.hwcaps` chooses the
+// libraries' hwcaps directories; its parser is the loader's own code)
+const TUNABLES: Pattern = pattern(b"GLIBC_TUNABLES=");
 const TRACE: Pattern = pattern(b"LD_TRACE_LOADED_OBJECTS=");
 // with the string's NUL: the empty value only
 const WARN_EMPTY: Pattern = pattern(b"LD_WARN=\0");
@@ -100,7 +107,9 @@ const fn hit(w: &[u64; 4], p: &Pattern) -> bool {
 /// own NUL.
 #[inline(always)]
 pub const fn classify(head: &[u64; 4]) -> u8 {
-    if !hit(head, &LD) {
+    if hit(head, &TUNABLES) {
+        VAR_FOREIGN
+    } else if !hit(head, &LD) {
         VAR_OTHER
     } else if hit(head, &TRACE) {
         VAR_TRACE
@@ -197,6 +206,12 @@ mod tests {
             (b"LD_", VAR_FOREIGN),
             (b"LD", VAR_OTHER),
             (b"XLD_PRELOAD=/tmp/x.so", VAR_OTHER),
+            // lot 2.8j (the re-check 1 of #690, R2): glibc's tunables
+            (b"GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX2", VAR_FOREIGN),
+            (b"GLIBC_TUNABLES=", VAR_FOREIGN),
+            (b"GLIBC_TUNABLES", VAR_OTHER),
+            (b"GLIBC_TUNABLESX=1", VAR_OTHER),
+            (b"XGLIBC_TUNABLES=a", VAR_OTHER),
             (b"PATH=/usr/bin", VAR_OTHER),
             (b"", VAR_OTHER),
         ] {
@@ -245,6 +260,8 @@ mod tests {
             b"LD_LIBRARY_PATH=/tmp",
             b"LD_DEBUG=unused",
             b"LD_WARN=yes",
+            // lot 2.8j (the re-check 1 of #690, R2)
+            b"GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX2",
         ] {
             let mut env = ldd.clone();
             env.push(extra);
