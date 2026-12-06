@@ -1645,14 +1645,26 @@ not cause as an incident.
   loader maps it is recorded (R001, Medium) without a response, or judged
   by its name (which may draw no record); a descriptor's link it cannot place is judged as fileless
   code (R004). A loader that only lists or checks a program can still run
-  code the program names, so the agent never takes such a listing as
-  harmless: a staged program (in `/tmp`, a memfd, a FUSE file and the
-  like) listed so is never recorded Low — judged as run (the kill) when
-  the file the agent read names code to run, recorded Medium otherwise,
-  and its record does not say that nothing ran. `--verify` and musl's
-  `ldd` run nothing (Low); musl's loader runs a program it is asked only
-  to list (judged as run). A library `--audit` names runs in every mode
-  and is judged. *Evidence:*
+  code the program names (a library it names for auditing, `DT_AUDIT`/
+  `DT_DEPAUDIT`), so the agent never takes such a listing as harmless:
+  glibc's `--list` of a staged program (in `/tmp`, `/var/tmp`,
+  `/dev/shm`, a memfd, a FUSE file and the like) is judged as run, for
+  any user, whatever the agent read of the file (lot 2.8j, the re-check 1
+  of #690: it was a Medium record). `--verify` and musl's `ldd` run
+  nothing (Low); musl's loader runs a program it is asked only to list
+  (judged as run). The options are taken only from the system's loader by
+  its identity (the device and inode of the file the distribution
+  installed): a program named as the loader (`ld.so`, a copy, a file a
+  user placed under `/nix/store` or `/opt`) is judged as running what it
+  was given, and a staged or fileless one is judged as the staged exec it
+  is (R002/R003/R004 judge the executed image first, as R001 did). After
+  a C library upgrade the new loader is recorded at its first exec (at
+  most once a second); a loader the agent cannot identify is judged as
+  run (a false kill, not a miss). A library `--audit` names runs in every
+  mode and is judged. *Evidence:*
+  `a_staged_or_fileless_program_named_as_the_loader_is_judged_by_its_image`;
+  `the_system_loader_s_list_mode_of_a_staged_file_is_judged_as_a_run`;
+  `a_loader_not_known_yet_is_recorded_at_its_exec`;
   `a_program_run_through_the_dynamic_loader_is_judged_as_if_executed`;
   `a_loader_operand_through_a_proc_view_link_is_judged_as_a_direct_exec`;
   `a_loader_that_only_lists_is_recorded_low_and_one_that_runs_stays_judged`;
@@ -1664,32 +1676,37 @@ not cause as an incident.
   lot 370.
 - **`ldd`'s trace of a staged file is told by the loader's environment
   at its exec (lot 2.8j).** glibc's `ldd` runs the dynamic loader in its
-  trace mode (`LD_TRACE_LOADED_OBJECTS`), which maps the file and runs
-  none of its code; dracut traces every file it stages in
+  trace mode (`LD_TRACE_LOADED_OBJECTS`), which maps the file and its
+  libraries and runs none of their initialisers — but still loads and
+  runs a library the traced file names for auditing (`DT_AUDIT`,
+  `DT_DEPAUDIT`: glibc 2.34–2.43); dracut traces every file it stages in
   `/var/tmp/dracut.*` so. The eBPF exec program reads the environment of
   a process whose name is a loader's (`ld-*`) as the kernel laid it out,
   before its first instruction: the trace variable set, `ldd`'s own
-  variables empty, no other `LD_` variable. As defence in depth the trace
-  is taken only in dracut's own context: run as root, by `ldd`'s own
-  command line (the loader and the one file, no loader option), the file
-  in a dracut staging tree whose directory is root's and 0700. Such an
-  exec is recorded Medium, never killed; any other loader exec of a
-  staged file is judged as run, whoever runs it — so a user's `ldd` of a
-  file in `/tmp`, `/var/tmp` or `/dev/shm` (and root's outside a dracut
-  tree, and any trace of a memfd) is killed where the posture kills: a
-  false kill of a rare manual check, the price of the narrower exemption.
-  What remains: root, inside a dracut staging tree, could change the
-  loader's environment by `ptrace` or `/proc/<pid>/mem` between the exec
-  and the loader's read of it, a race of microseconds — a process traced
-  at its exec is refused, a write after it is not seen (root can run its
-  code in many other ways); an environment past 32 KiB or 128
-  variables (one longer than 4 KiB counts once a piece), or a loader run
-  under another name, is never a trace (judged
-  as run: a false kill, not a miss); a library a traced program names as
-  its auditor (`DT_AUDIT`) runs in the trace mode too and is recorded
-  Medium, not killed; the loader's own `--list` (a mode the command line
-  names, from #578) keeps its Medium record for any user — the context is
-  asked of the trace read from the environment only. *Evidence:*
+  variables empty, no other `LD_` variable and no `GLIBC_TUNABLES`. The
+  trace is taken only in dracut's own context: run as root, by `ldd`'s
+  own command line (the loader and the one file, no loader option), the
+  file in a dracut staging tree whose directory is root's and 0700, and
+  the file naming no library for auditing as the agent reads its dynamic
+  section from the host's file (one it cannot read or parse: no trace).
+  Such an exec is recorded Medium, never killed; any other loader exec of
+  a staged file is judged as run, whoever runs it — so a user's `ldd` of
+  a file in `/tmp`, `/var/tmp` or `/dev/shm` (and root's outside a dracut
+  tree, a traced file naming an auditing library, and any trace of a
+  memfd) is killed where the posture kills: a false kill of a rare manual
+  check, the price of the narrower exemption. What remains, for root
+  only, inside a root-private dracut tree: a change of the loader's
+  environment by `ptrace` or `/proc/<pid>/mem` between the exec and the
+  loader's read of it (a race of microseconds; a process traced at its
+  exec is refused), and a swap of the traced file between the loader's
+  read and the agent's (or a file another mount namespace of root's
+  shows at that name) — root can run its code in many other ways. An
+  environment past 32 KiB or 128 reads (one per variable, one more for
+  each further 4 KiB of a long one), or a loader run under another name,
+  is never a trace (judged as run: a false kill, not a miss). __ENVMARGIN__
+  *Evidence:*
+  `dracut_s_trace_of_a_file_naming_an_auditing_library_is_judged_as_a_run`;
+  `a_host_file_s_auditing_libraries_are_read_from_its_dynamic_section`;
   `dracut_s_ldd_trace_is_told_by_the_kernel_s_read_of_its_environment`;
   `ldd_s_trace_is_taken_only_in_dracut_s_context`;
   `a_loader_exec_from_var_tmp_not_read_as_ldd_s_is_killed_whatever_its_lineage`;
@@ -1947,10 +1964,24 @@ lists the known false positives of each rule.
     running it on a crafted package gets Low for the `config` script it
     names.
   - `NN-L-CHAIN-008`: code loaded into the package manager's own process
-    (a dnf plugin, an apt method or configuration of root's) or into
-    `podman pull` (a registry of root's choosing) leaves the host
-    unrecorded by this rule; `skopeo` and `buildah` under `sudo` still
-    draw the Medium record.
+    (a dnf plugin; an apt method or configuration; a plugin or option
+    the user running `sudo dnf` names with `-c`/`--setopt`, which is that
+    user's configuration, not root's) or into `podman pull` (a registry
+    of the caller's choosing) leaves the host unrecorded by this rule;
+    `skopeo` and `buildah` under `sudo` still draw the Medium record.
+    What identifies the transaction's own download is checked and what is
+    not: the flow's process runs a file at a package manager's path
+    (`PACKAGE_MANAGER_EXES`) or directly in `/usr/lib/apt/methods/`, the
+    device and inode the kernel executed being the host's file at that
+    path now (not a copy, not another mount namespace's file), inside a
+    root package transaction — the file is NOT checked against the
+    package database. `/usr/lib` is frozen only inside the agent's
+    trusted-installer windows, not during an ordinary `apt` run, so a
+    root shell escaped from `sudo apt-get` can add a file to
+    `/usr/lib/apt/methods/` and its flows are spared (a creation there is
+    not FIM-001's change of a file), or point apt's genuine methods at any
+    address; such a shell has other ways out of the host anyway (a
+    transient unit outside the sudo lineage).
   *Evidence:* `a_write_of_wtmp_that_is_not_the_packaged_utempter_s_append_keeps_the_kill`;
   `a_grant_that_is_not_dracut_s_own_copy_keeps_the_strip`;
   `a_root_exec_from_tmp_that_is_not_debconf_s_preconfigure_keeps_the_kill`;

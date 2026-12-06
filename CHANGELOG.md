@@ -469,18 +469,39 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     not traced — and, as defence in depth, only in dracut's own context:
     run as root, by `ldd`'s own command line (the loader and the one file,
     no loader option such as `--preload`, `--audit`, `--library-path`),
-    on a file in a dracut staging tree whose directory is root's and 0700.
-    Such a trace maps the file and runs none of its code: recorded Medium,
+    on a file in a dracut staging tree whose directory is root's and 0700
+    — and (the re-check 1 of #690) only when the traced file names no
+    library for auditing (`DT_AUDIT`, `DT_DEPAUDIT`), as the agent reads
+    its dynamic section from the host's file; a file it cannot read or
+    parse gets no exemption. `GLIBC_TUNABLES` in the loader's environment
+    is refused like any other `LD_` variable. Such a trace maps the file
+    and runs none of its code or of its libraries' (the loader still loads
+    an auditing library the file names, hence that read): recorded Medium,
     never killed — in COMBAT R003 asked a `KillProcessTree` for it, and a
     live trace would have failed the initramfs. Any other loader exec of a
     staged file — whatever its parent or lineage, whoever runs it (a
     user's `ldd` of a file in `/tmp` or `/var/tmp`, root's outside a
     dracut tree, an `ldd` whose subshell another variable reaches, any
-    trace of `/dev/shm` or of a memfd), and any direct exec from
-    `/var/tmp` — is judged as a run: killed. **Behaviour change:** a
-    user's `ldd /tmp/x` (Medium, recorded, since #578) is killed again in
-    the postures that kill. The pump's argv reading of a listing no longer
-    counts (any user could write that argv).
+    trace of `/dev/shm` or of a memfd) — is judged as a run: killed. So
+    is the loader's own `--list` of a staged or fileless file, for any
+    user (it loads and runs the libraries the file names for auditing);
+    `--verify`, which loads none, stays Low. **Behaviour change:** a
+    user's `ldd /tmp/x` (Medium, recorded, since #578) and a
+    `ld.so --list` of a staged file (Medium since #578) are killed again
+    in the postures that kill.
+  - `R002`/`R003`/`R004` (the re-check 1 of #690): the image the kernel
+    executed is judged first, as R001 already did — a program staged in
+    `/var/tmp` or `/dev/shm`, or a memfd, named as the loader (`ld.so`,
+    `ld-linux-x86-64.so.2`) and given `--list`/`--verify` was recorded
+    Medium for any user (since #578), not killed as the staged exec it is.
+    The loader's options are taken only from the system's dynamic loader
+    known by its identity (the device and inode of the file the
+    distribution installed, recorded again at once when an exec of an
+    unknown loader is read after a C library upgrade), never by its name
+    or by a path in a system tree: any other program given those options
+    is judged as running what it was given. The exec pump's environment
+    read of a listing (`LOADER_LISTS`) no longer counts (the program,
+    already running, can write that memory).
   - `NN-L-CHAIN-008` (sudo then egress): a root package transaction's own
     download — apt's method binaries, `dnf` itself, by the files the
     kernel executed — and the packaged `podman` asked to fetch an image

@@ -515,13 +515,16 @@ pub fn refresh_under(root: &Path) -> usize {
 /// initramfs build runs `ldd` with it. At most once a second (an exec of a
 /// program named as the loader costs no more).
 pub fn record_loaders_if_unknown(root: &Path, id: (u64, u64)) -> usize {
-    static LAST_SECOND: AtomicU64 = AtomicU64::new(u64::MAX);
     if id == (0, 0) || program_identity::installed_kind(id) == Some(ProgramKind::Loader) {
         return 0;
     }
-    let now = START.elapsed().as_secs();
-    if LAST_SECOND.swap(now, Ordering::Relaxed) == now {
-        return 0;
+    {
+        let mut last = LOADERS_RECORDED.lock();
+        let now = Instant::now();
+        if last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1)) {
+            return 0;
+        }
+        *last = Some(now);
     }
     LOADER_PATHS
         .iter()
@@ -532,8 +535,8 @@ pub fn record_loaders_if_unknown(root: &Path, id: (u64, u64)) -> usize {
         .count()
 }
 
-/// The clock [`record_loaders_if_unknown`] counts its seconds by.
-static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+/// When [`record_loaders_if_unknown`] last read the loaders.
+static LOADERS_RECORDED: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// [`refresh_under`] the host's root: the agent's start and every minute.
 /// Lot 2.7: and [`judge_next_start`].

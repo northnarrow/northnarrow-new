@@ -113,10 +113,12 @@ pub enum LoaderUse {
     Lists(&'static str),
     /// The re-check of #578 (R1-1): it only lists or checks the file as far
     /// as its arguments and environment say, and the agent cannot tell that
-    /// it runs none of its code (the words): glibc's list or trace mode for
-    /// a program the pump could not read — a library it names for auditing
-    /// would run — or a loader that is not the system's. Recorded, never
-    /// killed, never said to run nothing.
+    /// it runs none of its code (the words). Lot 2.8j (the re-check 1 of
+    /// #690): only `ldd`'s trace in dracut's context, the file naming no
+    /// library for auditing as the agent read it ([`LddTrace`]) — glibc's
+    /// `--list`, and any loader that is not the system's by identity, are
+    /// [`LoaderUse::Runs`]. Recorded, never killed, never said to run
+    /// nothing.
     MayRun(&'static str),
 }
 
@@ -153,13 +155,15 @@ impl LoaderUse {
 /// - glibc's: `--verify` (the last of `--list` and `--verify`) loads
 ///   nothing; its list and trace modes still load and run the libraries the
 ///   program names for auditing (`DT_AUDIT`, `DT_DEPAUDIT`: verified on
-///   2.39, the program's own constructor when it names itself) — so the
-///   program is run when the exec pump read it naming one
-///   ([`exe_flags::LOADER_AUDITS`]) and may run otherwise — never listed
-///   (round 3, R2-1: what the pump read can be made false);
+///   2.39, the program's own constructor when it names itself) — so
+///   (lot 2.8j, the re-check 1 of #690, N2) `--list` runs the program, and
+///   `ldd`'s trace runs it unless it is dracut's, the file naming no such
+///   library as the agent read it ([`LddTrace`]) and the exec pump read
+///   none ([`exe_flags::LOADER_AUDITS`]): may run;
 /// - musl's: `--list` and `ldd` list; it reads no `LD_TRACE_LOADED_OBJECTS`
 ///   and runs the program then;
-/// - a loader that is not the system's (a copy, a name): may run.
+/// - a loader that is not the system's by its identity (a copy, a name, a
+///   file placed in a system tree: lot 2.8j, N1): runs it.
 ///
 /// An auditing library `--audit` names runs in every mode.
 ///
