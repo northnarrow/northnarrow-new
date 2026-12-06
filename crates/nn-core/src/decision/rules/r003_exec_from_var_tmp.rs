@@ -593,16 +593,14 @@ mod tests {
         // (dracut's `tmpdir`), and only it (mutation round 6, G8)
         IdTestHost::set_dir_root_private("/tmp/dracut.Ab12Cd", true);
         let in_tmp = "/tmp/dracut.Ab12Cd/initramfs/usr/bin/arping";
-        for (uid, want) in [(0, (Log, Medium)), (1000, (KillProcessTree, Medium))] {
+        for (who, uid, want) in [
+            ("root", 0, (Log, Medium)),
+            ("a user", 1000, (KillProcessTree, Medium)),
+        ] {
             let e = trace(900 + uid, in_tmp, 1, 11 * S, uid, TRACED);
             assert!(t.ingest_spawn_event(&e));
             let v = rule_on(&t, "R001_ExecFromTmp", &e).expect("R001 fires");
-            assert_eq!(
-                (v.action, v.severity),
-                want,
-                "R001, uid {uid}: {}",
-                v.reasoning
-            );
+            assert_eq!((v.action, v.severity), want, "R001, {who}: {}", v.reasoning);
         }
     }
 
