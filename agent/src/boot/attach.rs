@@ -1012,6 +1012,9 @@ fn run_handover_release(
     };
     match proof {
         Ok(verified) => {
+            // lot 2.8i (the lab of #689): the family thread admits no more
+            // into the set going, and signs no refusal for it
+            nn_linux::anti_tamper::handover::mark_releasing();
             if let Err(e) = ho::write_state(state_path, &ho::State::Releasing(g)) {
                 warn!(error = %e, "anti-tamper handover: the state not written");
             }

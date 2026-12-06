@@ -1040,6 +1040,49 @@ pub fn open_family_log(
     }));
 }
 
+/// Lot 2.8i (the lab of #689, round 2): set by this start's release of the
+/// predecessor's set before its first unlink ([`mark_releasing`]): the
+/// family thread then admits no more there, and an admission that failed
+/// because the set's pins were going is not a refusal (no record).
+static PREDECESSOR_RELEASING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Lot 2.8i: the predecessor's set is being released by this start (said
+/// before its first unlink).
+pub fn mark_releasing() {
+    PREDECESSOR_RELEASING.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn releasing() -> bool {
+    PREDECESSOR_RELEASING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Lot 2.8i (the lab of #689, round 2: a watchdog started while this start
+/// released the predecessor's set was signed `refused` there — its
+/// `PROTECTED_PIDS` already unlinked, the directory not yet): what the
+/// family thread does with an admission of `p` that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FamilyFailure {
+    /// Signed `refused` (once per pid).
+    Sign,
+    /// Already signed for this pid: retried in silence.
+    Quiet,
+    /// The set is being released: no refusal, the thread ends.
+    Stop,
+}
+
+/// [`FamilyFailure`] for an admission of `p` that failed: `releasing`, the
+/// release begun ([`mark_releasing`]); `failed`, the pid already signed.
+pub fn family_failure(releasing: bool, failed: Option<u32>, p: u32) -> FamilyFailure {
+    if releasing {
+        FamilyFailure::Stop
+    } else if failed == Some(p) {
+        FamilyFailure::Quiet
+    } else {
+        FamilyFailure::Sign
+    }
+}
+
 /// Lot 2.4b (fix round 3 of #662, HGB; the coordinator's rule "an orphaned
 /// set never locks out our own watchdog or agent"): while the handover's
 /// directory `dir` holds a set attached beside this start's own (pinned at
@@ -1066,7 +1109,9 @@ pub fn spawn_handover_family(
             let attached = std::time::Instant::now();
             let mut done: Option<u32> = None;
             let mut failed: Option<u32> = None;
-            while antitamper_bpf::kernel_roots::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            while !releasing()
+                && antitamper_bpf::kernel_roots::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+            {
                 let slot = || {
                     antitamper_bpf::role_slot(&root, antitamper_bpf::ROLE_SLOT_WATCHDOG).ok()
                 };
@@ -1112,20 +1157,26 @@ pub fn spawn_handover_family(
                             );
                             done = Some(p);
                         }
-                        Err(why) if failed != Some(p) => {
-                            tracing::warn!(watchdog_pid = p, dir = %set, error = %why, "anti-tamper handover: the watchdog NOT made family in the handover's set (retried)");
-                            sink.record(
-                                "refused",
-                                serde_json::json!({
-                                    "watchdog_pid": p,
-                                    "set": set,
-                                    "error": why,
-                                    "ms_since_attach": ms,
-                                }),
-                            );
-                            failed = Some(p);
-                        }
-                        Err(_) => {}
+                        Err(why) => match family_failure(releasing(), failed, p) {
+                            FamilyFailure::Sign => {
+                                tracing::warn!(watchdog_pid = p, dir = %set, error = %why, "anti-tamper handover: the watchdog NOT made family in the handover's set (retried)");
+                                sink.record(
+                                    "refused",
+                                    serde_json::json!({
+                                        "watchdog_pid": p,
+                                        "set": set,
+                                        "error": why,
+                                        "ms_since_attach": ms,
+                                    }),
+                                );
+                                failed = Some(p);
+                            }
+                            FamilyFailure::Quiet => {}
+                            FamilyFailure::Stop => {
+                                tracing::info!(watchdog_pid = p, dir = %set, error = %why, "anti-tamper handover: the predecessor's set is being released — the watchdog not made family there (nothing to admit into)");
+                                break;
+                            }
+                        },
                     },
                     None => {}
                 }
@@ -3224,6 +3275,35 @@ mod tests {
         );
         assert!(spawn.contains("super::ExeIdentity::of_process(p) == watchdog"));
         assert!(spawn.contains("Some(FamilyStep::Admit(p)) => match family_in(&dir, p) {"));
+    }
+
+    /// Named test (lot 2.8i, the lab of #689, round 2: a watchdog started
+    /// while this start released the predecessor's set was signed
+    /// `refused` — the set's `PROTECTED_PIDS` already unlinked, its
+    /// directory not yet). Once the release began, a failed admission is
+    /// no refusal and the thread ends; the release says so before its
+    /// first unlink.
+    #[test]
+    fn a_failed_admission_while_the_set_is_released_is_no_refusal() {
+        assert_eq!(family_failure(false, None, 7), FamilyFailure::Sign);
+        assert_eq!(family_failure(false, Some(7), 7), FamilyFailure::Quiet);
+        assert_eq!(family_failure(false, Some(6), 7), FamilyFailure::Sign);
+        assert_eq!(family_failure(true, None, 7), FamilyFailure::Stop);
+        assert_eq!(family_failure(true, Some(7), 7), FamilyFailure::Stop);
+        let src = include_str!("handover.rs");
+        let spawn = &src[src.find("pub fn spawn_handover_family(").unwrap()..];
+        let spawn = &spawn[..spawn.find("\n}\n").unwrap()];
+        assert!(spawn.contains("while !releasing()"));
+        assert!(spawn.contains("Err(why) => match family_failure(releasing(), failed, p) {"));
+        assert!(spawn.contains("FamilyFailure::Stop => {"));
+        let attach = include_str!(concat!(env!("NN_REPO_ROOT"), "/agent/src/boot/attach.rs"));
+        let mark = attach
+            .find("nn_linux::anti_tamper::handover::mark_releasing();")
+            .expect("the release marks itself");
+        let word = attach
+            .find("ho::write_state(state_path, &ho::State::Releasing(g))")
+            .unwrap();
+        assert!(mark < word, "said before the first unlink");
     }
 
     /// Named test (lot 2.4b, fix round 4 of #662, P3-B: the slot was read
