@@ -17494,7 +17494,9 @@ no level changed.
   (exit 4). The callers whose uid is not 0 (outside the agent and a
   window's tree) now share at most 28,672 of those records
   (`TREE_MMAP_LIVE_USER`); past the share such a call fails on its own
-  (`EAGAIN`), signed as an impairment, never counted; 4,096 stay root's.
+  (`EAGAIN`), signed as an impairment, not counted (except once at a
+  handover, whose drain counts the predecessor's intents still present
+  after 1 s); 4,096 stay root's.
   The lab case of R-1 found a second way the same hold stopped a rollback,
   not through a grant: the running agent's check of the new binaries read
   every process's `maps` and the new agent's start every process's
@@ -17506,12 +17508,27 @@ no level changed.
   `rollback.sh` is written before the take-down and is self-contained (the
   package flow's kept files restored by their own inodes), a handover's
   take-down sets the new role binaries aside as the other take-down does,
-  and a rollback killed once they are aside, or cut by a power loss, is
-  finished at the next boot by the watchdog unit's boot-time step (only
-  when a role binary is missing; in a scope of its own, not under the
-  watchdog unit's limits; the restored agent waited for, up to 30 s,
-  before the watchdog starts), the restored agent signing
-  `upgrade_rolled_back`. Also: the handover's two known refusals of the
+  and a rollback killed or cut anywhere from the aside to its end is
+  finished at the next boot by the watchdog unit's boot-time step (in a
+  scope of its own, not under the watchdog unit's limits; the restored
+  agent waited for, up to 30 s, before the watchdog starts), the restored
+  agent signing `upgrade_rolled_back`. After the review of #689 (round
+  2): the step is a protected file of its own,
+  `/etc/northnarrow/upgrade-rollback.sh`, empty after every install and
+  armed with the transaction's `rollback.sh` (its copies, state and
+  script on disk first, `fsync`) before anything goes aside; the unit
+  runs it as `ExecStartPre=-+/bin/bash -p` (no `bash -c`); the agent's
+  unit does not start while it is armed; the restore puts the role
+  binaries back after every other file, then the units, and empties the
+  step last; at the boot it runs only if the transaction is the one it
+  was armed for (state, copies and role binaries against the digests it
+  carries), else it restores nothing and the agent signs
+  `upgrade_rollback_refused` (High). Every unit of ours unsets bash's
+  start-up variables, every bash a unit or a package hook of ours starts
+  runs with `-p` (an xtask ratchet), and such a variable — or the
+  loader's injection — set for our units (a drop-in,
+  `DefaultEnvironment=`, `systemctl set-environment`) is signed High
+  (`unit_env_hostile`). Also: the handover's two known refusals of the
   old set carry a note in their record; a frozen name's temporary that
   does not exist yet is signed with its directory's key and named by its
   directory's frozen names (no more `0:0`); ldconfig's auxiliary cache,

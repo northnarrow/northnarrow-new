@@ -1215,7 +1215,7 @@ Since its third re-check:
   read is refused, never let into the code unmarked.
 - No pinned map changes size or layout.
 
-## 26. A rollback that finishes: what users hold, a kill, a power loss (lot 2.8i)
+## 26. A rollback that finishes: what users hold, a kill, a power cut (lot 2.8i)
 
 - **Mapping calls of unprivileged users.** The callers whose uid is not 0
   (outside the agent and a window's tree) now share at most 28,672 of the

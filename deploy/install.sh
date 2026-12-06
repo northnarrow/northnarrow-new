@@ -2096,10 +2096,10 @@ txn_rollback() {   # <exit status of the failure>
         start|health_check)
             # Lot 2.8i (the fifth re-check of #685, P3-c): rollback.sh is
             # written before anything is taken down — killed (SIGKILL, a
-            # power loss) once the new role binaries were set aside, the
+            # power cut) once the new role binaries were set aside, the
             # next boot finishes this rollback with it (the watchdog unit's
-            # boot-time step); unwritten, nothing is set aside
-            # (txn_new_roles_aside)
+            # boot-time step, armed with it before the aside: the review of
+            # #689); unwritten, nothing is set aside (txn_new_roles_aside)
             txn_write_resume "$stage" "$reason" ||
                 echo "install.sh: WARNING: $TXN_DIR/rollback.sh could not be written (disk space?): the new role binaries are not set aside during the take-down" >&2
             # lot 2.4b: a handover the new agent did not complete leaves it
