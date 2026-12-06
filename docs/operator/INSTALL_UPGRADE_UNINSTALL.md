@@ -450,8 +450,11 @@ goes aside:
   unit of ours unsets bash's start-up variables (`BASH_ENV`, `SHELLOPTS`…)
   with the loader's: nothing of the service manager's environment reaches
   it, and such a variable set for our units (`systemctl set-environment`,
-  a drop-in, `DefaultEnvironment=`) is signed High (`unit_env_hostile`).
-- **Armed.** Inside the take-down's window the rollback copies its
+  a drop-in — one from before the install included —,
+  `DefaultEnvironment=`) is signed High (`unit_env_hostile`).
+- **Armed.** Inside the take-down's window, before the new units stop
+  (once the new agent stood down, its pinned hooks keep its directories
+  closed to a new entry until its pins go), the rollback copies its
   `rollback.sh` over the step; the transaction's copies and state, the
   script and the step are on disk (`fsync`) before the role binaries go
   aside. While the step is armed the agent's unit does not start (its

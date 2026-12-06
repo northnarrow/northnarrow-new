@@ -17516,7 +17516,11 @@ no level changed.
   2): the step is a protected file of its own,
   `/etc/northnarrow/upgrade-rollback.sh`, empty after every install and
   armed with the transaction's `rollback.sh` (its copies, state and
-  script on disk first, `fsync`) before anything goes aside; the unit
+  script on disk first, `fsync`) before the new units stop, so before
+  anything goes aside (the round-2 lab found the step's write refused in
+  7 take-downs of 7 once the new agent stood down: its pinned hooks keep
+  its directories closed to a new entry; on AlmaLinux 9 the rollback was
+  then left incomplete by the watchdog's restart loop); the unit
   runs it as `ExecStartPre=-+/bin/bash -p` (no `bash -c`); the agent's
   unit does not start while it is armed; the restore puts the role
   binaries back after every other file, then the units, and empties the
@@ -17528,7 +17532,8 @@ no level changed.
   runs with `-p` (an xtask ratchet), and such a variable — or the
   loader's injection — set for our units (a drop-in,
   `DefaultEnvironment=`, `systemctl set-environment`) is signed High
-  (`unit_env_hostile`). Also: the handover's two known refusals of the
+  (`unit_env_hostile`), a drop-in of our units' own directories that the
+  round keeps (one from before the install) included. Also: the handover's two known refusals of the
   old set carry a note in their record; a frozen name's temporary that
   does not exist yet is signed with its directory's key and named by its
   directory's frozen names (no more `0:0`); ldconfig's auxiliary cache,

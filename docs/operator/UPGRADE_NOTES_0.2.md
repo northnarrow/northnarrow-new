@@ -1243,7 +1243,8 @@ Since its third re-check:
   self-contained: run on its own it also restores the package flow's kept
   files by their own inodes. A handover's take-down now moves the new
   role binaries aside (`.nn-down`) as the other take-down does. Before
-  anything goes aside the rollback arms the watchdog unit's new boot-time
+  the new units stop (so before anything goes aside) the rollback arms the
+  watchdog unit's new boot-time
   step with its `rollback.sh`: `/etc/northnarrow/upgrade-rollback.sh`, a
   new file every install leaves empty, protected by the agent with its
   configuration (`ExecStartPre=-+/bin/bash -p … --at-boot`: no `bash -c`,
@@ -1273,7 +1274,9 @@ Since its third re-check:
   or the loader's injection (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`)
   set for our units — a drop-in's `Environment=`/`EnvironmentFile=`,
   PID 1's `DefaultEnvironment=`, `systemctl set-environment` — is a new
-  High record, `unit_env_hostile` (held while found).
+  High record, `unit_env_hostile` (held while found) — a drop-in in our
+  own units' directories that the round keeps (one from before the
+  install) too, no longer `own_dropin_preinstall_harmful`.
 - **Records.** A frozen name's temporary that does not exist yet (an
   outsider's create, link or rename to it while a window is open) is now
   signed with its directory's key, and the record names the directory's

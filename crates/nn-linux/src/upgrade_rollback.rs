@@ -636,9 +636,9 @@ mod tests {
         };
         let (a, r) = (at("attest"), at("attest_refused"));
         assert!(flat[a..].contains("DEFAULT_MARKER_PATH), );"));
-        assert!(flat[r..].starts_with(&format!(
+        assert!(flat[r..].starts_with(
             "northnarrow_agent::upgrade_rollback::attest_refused( audit_log.as_ref(), std::path::Path::new(northnarrow_agent::upgrade_rollback::REFUSED_MARKER_PATH), );"
-        )));
+        ));
         assert!(a < r);
     }
 }

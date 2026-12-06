@@ -452,7 +452,9 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   - `rollback.sh` is self-contained (its variables and every function of
     `install.sh`, the package flow's kept files included) and is written
     before the take-down; a handover's take-down now moves the new role
-    binaries aside too. Before anything goes aside the rollback arms the
+    binaries aside too. Before the new units stop (while the new agent's
+    window still lifts: once it stood down its hooks kept its directories
+    closed to a new entry) the rollback arms the
     watchdog unit's boot-time step (`/etc/northnarrow/upgrade-rollback.sh`,
     empty otherwise, protected by the agent; `ExecStartPre=-+/bin/bash -p`)
     with it, its state on disk first; the agent's unit does not start while
@@ -468,7 +470,9 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     with the loader's, and every bash a unit or a package hook of ours
     starts runs with `-p`; such a variable (or the loader's injection) set
     for our units — a drop-in, `DefaultEnvironment=`, `systemctl
-    set-environment` — is signed High (`unit_env_hostile`).
+    set-environment` — is signed High (`unit_env_hostile`), a drop-in of
+    our own units' directories the round keeps (one from before the
+    install) included.
   - A frozen name's new temporary (made, linked or renamed to while a
     window is open) is signed with its directory's key and named by its
     directory's frozen names, never `0:0`; a predecessor's journald read
