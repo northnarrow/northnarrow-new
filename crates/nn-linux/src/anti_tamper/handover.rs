@@ -3314,6 +3314,14 @@ mod tests {
             .find("ho::write_state(state_path, &ho::State::Releasing(g))")
             .unwrap();
         assert!(mark < word, "said before the first unlink");
+        // the handle the family thread holds is the one the release marks
+        let spawn = attach
+            .find("std::sync::Arc::clone(&begun),")
+            .expect("the family thread's handle");
+        let kept = attach
+            .find("h.release_begun = release_begun.clone();")
+            .expect("handed to the pending handover");
+        assert!(spawn < kept && kept < mark);
     }
 
     /// Named test (lot 2.4b, fix round 4 of #662, P3-B: the slot was read
