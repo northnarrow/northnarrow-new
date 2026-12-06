@@ -850,6 +850,16 @@ mod tests {
             "{e}"
         );
         std::fs::remove_dir(r.join("etc/modprobe.d/dir.conf")).unwrap();
+        // a configuration directory kmod would read that cannot be listed
+        // (a file in its place here; absent ones are skipped above)
+        std::fs::create_dir_all(r.join("run")).unwrap();
+        std::fs::write(r.join("run/modprobe.d"), "").unwrap();
+        let e = check(r, loads("")).unwrap_err();
+        assert!(
+            e.contains("run/modprobe.d") && e.contains("could not be read"),
+            "{e}"
+        );
+        std::fs::remove_file(r.join("run/modprobe.d")).unwrap();
         std::fs::remove_file(r.join("proc/modules")).unwrap();
         let e = check(r, loads("")).unwrap_err();
         assert!(e.contains("modules loaded could not be read"), "{e}");
