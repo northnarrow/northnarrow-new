@@ -38,7 +38,7 @@ libc = "0.2"
 # edit of this file (docs/operator/EXPORT.md §7, the dependency set and its
 # recorded advisories in .cargo/audit.toml). rustls without its defaults:
 # no aws-lc-rs, no TLS 1.2, no logging; the provider without TLS 1.2.
-rustls = { version = "=0.23.46", default-features = false, features = ["std"], optional = true }
+rustls = { version = "=0.23.48", default-features = false, features = ["std"], optional = true }
 rustls-rustcrypto = { version = "=0.1.0-pre.0", default-features = false, features = ["std", "zeroize"], optional = true }
 # X25519 of our own (`nn_export::tls`): the provider's does not refuse a
 # shared secret of all zeros (RFC 8446 §7.4.2, the review of #499, D7) —
@@ -63,7 +63,7 @@ schema-check = []
 [dev-dependencies]
 tempfile = "3"
 # the worker's half in this crate's tests (the `sinks` feature's crates)
-rustls = { version = "=0.23.46", default-features = false, features = ["std"] }
+rustls = { version = "=0.23.48", default-features = false, features = ["std"] }
 rustls-rustcrypto = { version = "=0.1.0-pre.0", default-features = false, features = ["std", "zeroize"] }
 x25519-dalek = { version = "=3.0.0", default-features = false }
 getrandom = { version = "=0.4.3", default-features = false, features = ["sys_rng"] }
