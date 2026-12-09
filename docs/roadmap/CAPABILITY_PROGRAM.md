@@ -17143,6 +17143,41 @@ no level changed.
       on five kernels: every program loads as on `main`; the processed
       instructions grow by 0.95–1.72% in total, all in the two exec
       programs; the deepest stack chain is `main`'s (448 of 512).
+  - Fix round 3, after the re-check 2 of this PR (no level change). A
+    regression of fix round 2 closed: R004's image-first order skipped
+    the loader route for an unlinked image it exempts — a process started
+    through the loader that outlived a glibc upgrade, re-executing its own
+    image with a memfd as the loader's program, was recorded nowhere
+    (main killed it); such an image now has its program judged (the
+    Critical kill). The kernel's environment read covers 512 reads and
+    128 KiB (from 128 and 32 KiB): dracut's traces under `sudo -E`, `su`
+    without `-` or `--preserve-env` from a desktop session read whole;
+    past the bound, still no trace (fail safe). The multilib loaders
+    (x32's, `lib32`'s, the i386 multiarch one) are known by identity.
+  - Lab of fix round 3, as measured (2026-12-09, our own guests, the
+    round's build):
+
+    - AlmaLinux 9 (5.14), ALERTED then COMBAT: `dracut -f` under `sudo`,
+      under `sudo -E` from a 240-variable session (the loader's environment
+      317 reads, 21 KiB) and under `sudo env` with the same variables (305
+      reads) — `R003` Log only, the image complete (238 libraries) each
+      time. In dracut's context a trace of 457 reads is recorded; one of 607
+      reads and one whose last variable is an `LD_AUDIT` are killed. A
+      user's process started through a loader copy in a root-only
+      directory, the copy unlinked, its child re-executing its image with a
+      memfd program: `R004` Critical kill. The re-check 1's probes killed as
+      before. The benign harness (B01–B31) on a fresh agent: OK.
+    - Debian 13 (6.12, dracut 106) and Ubuntu 26.04 (7.0, dracut-ng 110,
+      sudo-rs), COMBAT: the same builds complete; `R003` Log only on
+      Debian 13 (306 reads under `sudo -E`); none on 26.04 (dracut-ng
+      traces no staged file; sudo-rs ignores `-E`, `sudo env` gave 325
+      reads); `R011` High Log for dracut's own `modprobe` on both (a rule
+      this lot does not touch). The direct cases as on AlmaLinux 9.
+    - The read's bound (512 reads) on five kernels: every program loads as
+      before; the two exec programs process about 105,000–107,000
+      instructions on 5.14, 6.x and 7.0 (11.8% of the gate) and 90,122 on
+      5.15 (10.0%); totals +2.4% (5.15) to +4.4% over fix round 2; the
+      deepest stack chain 448 of 512, as before.
 - **Lot 2.8h — the "wrong comma" rule: a refusal only of what it means,
   a High that means something (stage S2, lane K; no level change).**
   Three false refusals or false Highs of a window per process tree, seen

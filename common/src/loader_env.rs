@@ -36,8 +36,11 @@ use crate::wire::exe::exe_flags::{LOADER_ENV_FOREIGN, LOADER_ENV_READ, LOADER_EN
 /// than [`LOADER_ENV_MAX_VARS`] — one per variable, and one more for each
 /// [`LOADER_ENV_VAR_MAX`] − 1 bytes of a longer one (read in pieces, its
 /// head classified, the rest skipped: a long `LS_COLORS`) — is not read.
-pub const LOADER_ENV_MAX_VARS: u32 = 128;
-pub const LOADER_ENV_MAX_BYTES: u64 = 32 * 1024;
+/// 512 reads hold dracut's loader under `sudo -E` or `su` without `-` from
+/// a desktop session; the loop is verified read by read (no `bpf_loop` on
+/// 5.14/5.15), so the bound is its verifier cost.
+pub const LOADER_ENV_MAX_VARS: u32 = 512;
+pub const LOADER_ENV_MAX_BYTES: u64 = 128 * 1024;
 pub const LOADER_ENV_VAR_MAX: u32 = 4096;
 /// The bytes of a variable the classification reads (its first four
 /// words; the bytes past the string's NUL are never compared, see
@@ -300,7 +303,10 @@ mod tests {
         // 4095 bytes and its NUL: one full read and an empty one
         let full = vec![b'A'; 4095];
         let mut env: Vec<&[u8]> = vec![&full[..]; 1];
-        env.extend(std::iter::repeat_n(&b"V=1"[..], 125));
+        env.extend(std::iter::repeat_n(
+            &b"V=1"[..],
+            LOADER_ENV_MAX_VARS as usize - 3,
+        ));
         env.push(trace);
         assert_eq!(
             read_flags(env.iter().copied(), false),
@@ -310,6 +316,69 @@ mod tests {
         assert_eq!(read_flags(env.iter().copied(), false), 0, "past the reads");
         let big = vec![b'A'; LOADER_ENV_MAX_BYTES as usize];
         assert_eq!(read_flags([&big[..], trace], false), 0, "past the bytes");
+    }
+
+    /// Named test: dracut's loader under `sudo -E` (or `su` without `-`)
+    /// from a desktop session
+    /// — root's ~90 reads plus a caller's 150 variables and a long
+    /// `LS_COLORS` — is read whole: the trace is taken (128 reads judged it
+    /// a run). The read still reaches the last variable: an `LD_AUDIT` there,
+    /// after 500 others, is seen; one read past the bound and nothing is
+    /// taken (fail safe).
+    #[test]
+    fn a_desktop_session_s_environment_kept_by_sudo_is_read_whole() {
+        let ldd: [&[u8]; 5] = [
+            b"LD_TRACE_LOADED_OBJECTS=1",
+            b"LD_WARN=",
+            b"LD_BIND_NOW=",
+            b"LD_LIBRARY_VERSION=",
+            b"LD_VERBOSE=",
+        ];
+        let colors = [b"LS_COLORS=".to_vec(), vec![b'x'; 1600]].concat();
+        let vars: Vec<Vec<u8>> = (0..240)
+            .map(|i| format!("XDG_SESSION_VAR_{i}=/home/user/.local/share/{i}").into_bytes())
+            .collect();
+        let mut env: Vec<&[u8]> = vec![&colors[..]];
+        env.extend(vars.iter().map(|v| &v[..]));
+        env.extend(ldd);
+        assert!(clean_trace(read_flags(env.iter().copied(), false)));
+        // the last variable is read: a foreign one there is seen
+        let many: Vec<Vec<u8>> = (0..500).map(|i| format!("V{i}=1").into_bytes()).collect();
+        let mut env: Vec<&[u8]> = many.iter().map(|v| &v[..]).collect();
+        env.extend(ldd);
+        assert!(clean_trace(read_flags(env.iter().copied(), false)));
+        env.push(b"LD_AUDIT=/tmp/a.so");
+        assert_eq!(
+            read_flags(env.iter().copied(), false),
+            LOADER_ENV_READ | LOADER_ENV_FOREIGN
+        );
+        // exactly the bound the decision chose (512 reads): read; one
+        // more: not read
+        let fill: Vec<Vec<u8>> = (0..512 - ldd.len())
+            .map(|i| format!("W{i}=1").into_bytes())
+            .collect();
+        let mut env: Vec<&[u8]> = fill.iter().map(|v| &v[..]).collect();
+        env.extend(ldd);
+        assert!(clean_trace(read_flags(env.iter().copied(), false)));
+        env.insert(0, b"Y=1");
+        assert_eq!(read_flags(env.iter().copied(), false), 0, "past the reads");
+        // the bytes: 300 variables of 130 bytes (39 KiB, past 32 KiB) read
+        let wide: Vec<Vec<u8>> = (0..300)
+            .map(|i| format!("W{i:03}={}", "v".repeat(125)).into_bytes())
+            .collect();
+        let mut env: Vec<&[u8]> = wide.iter().map(|v| &v[..]).collect();
+        env.extend(ldd);
+        assert!(clean_trace(read_flags(env.iter().copied(), false)));
+        // exactly the byte bound the decision chose (128 KiB, each
+        // variable and its NUL): read; one byte more: not read
+        let used: usize = ldd.iter().map(|v| v.len() + 1).sum();
+        let long = vec![b'A'; 128 * 1024 - used - 1];
+        let mut env: Vec<&[u8]> = vec![&long[..]];
+        env.extend(ldd);
+        assert!(clean_trace(read_flags(env.iter().copied(), false)));
+        let longer = vec![b'A'; long.len() + 1];
+        env[0] = &longer[..];
+        assert_eq!(read_flags(env.iter().copied(), false), 0, "past the bytes");
     }
 
     #[test]

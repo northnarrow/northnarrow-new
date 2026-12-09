@@ -1653,16 +1653,29 @@ not cause as an incident.
   of #690: it was a Medium record). `--verify` and musl's `ldd` run
   nothing (Low); musl's loader runs a program it is asked only to list
   (judged as run). The options are taken only from the system's loader by
-  its identity (the device and inode of the file the distribution
-  installed): a program named as the loader (`ld.so`, a copy, a file a
-  user placed under `/nix/store` or `/opt`) is judged as running what it
-  was given, and a staged or fileless one is judged as the staged exec it
-  is (R002/R003/R004 judge the executed image first, as R001 did). After
-  a C library upgrade the new loader is recorded at its first exec (at
-  most once a second); a loader the agent cannot identify is judged as
-  run (a false kill, not a miss). A library `--audit` names runs in every
-  mode and is judged. *Evidence:*
+  its identity (the device and inode of the file at one of the loader
+  paths the agent knows: the distributions' native loaders and their
+  multilib ones, x32's and the 32-bit `lib32`/i386 ones included): a
+  program named as the loader (`ld.so`, a copy, a file a user placed
+  under `/nix/store` or `/opt`) is judged as running what it was given,
+  and a staged or fileless one is judged as the staged exec it is
+  (R002/R003/R004 judge the executed image first, as R001 did). An
+  unlinked image R004 does not take as fileless (the parent's own image
+  re-executed after an upgrade unlinked it, systemd's upgraded executor,
+  a runtime's sealed copy) that is the loader still has its program
+  judged (the re-check 2 of #690). After a C library upgrade the new
+  loader is recorded at its first exec (at most once a second); a loader
+  the agent cannot identify is judged as run (a false kill, not a miss) —
+  among them Debian's optional musl loader (`/lib/ld-musl-x86_64.so.1`,
+  a link to musl's `libc.so`), and, in the exec sensor's tracepoint mode
+  (a fallback, signed), a loader gone before the exec pump read
+  `/proc/<pid>/exe`: dracut's short-lived `--verify` and trace are then
+  judged as runs and killed in COMBAT. A library `--audit` names runs in
+  every mode and is judged. *Evidence:*
   `a_staged_or_fileless_program_named_as_the_loader_is_judged_by_its_image`;
+  `an_exempt_unlinked_loader_image_still_has_its_program_judged`;
+  `the_multilib_loaders_are_recorded`;
+  `the_pump_s_step_records_the_loaders_at_an_unknown_loader_s_exec`;
   `the_system_loader_s_list_mode_of_a_staged_file_is_judged_as_a_run`;
   `a_loader_not_known_yet_is_recorded_at_its_exec`;
   `a_program_run_through_the_dynamic_loader_is_judged_as_if_executed`;
@@ -1701,21 +1714,28 @@ not cause as an incident.
   exec is refused), and a swap of the traced file between the loader's
   read and the agent's (or a file another mount namespace of root's
   shows at that name) — root can run its code in many other ways. An
-  environment past 32 KiB or 128 reads (one per variable, one more for
+  environment past 128 KiB or 512 reads (one per variable, one more for
   each further 4 KiB of a long one), or a loader run under another name,
-  is never a trace (judged as run: a false kill, not a miss). Measured
-  on a real dracut build (lab of lot 2.8j's second fix round): the
-  loader's environment in dracut's runs holds 92 reads (3.4 KiB)
-  under `sudo` on AlmaLinux 9 and 105 (3.8 KiB) under `sudo -E` from a
-  26-variable shell; on Ubuntu 24.04 `ldd`'s own environment held 85
-  (3.2 KiB) under `sudo` and 91 under `sudo -E` from a 16-variable shell
-  (the loader's is `ldd`'s and the few variables `ldd` sets: 4 more on
-  AlmaLinux 9) — dracut exports some 80 variables of its own. The bytes
-  have ample room; the count does not: a `sudo -E` (of `dracut`, or of a
-  package manager whose kernel package runs it) from a session of about
-  50 variables or more crosses 128, and dracut's traces are then judged
-  as runs (killed in COMBAT, an initramfs left without some libraries) —
-  run such builds under plain `sudo`.
+  is never a trace (judged as run: a false kill, not a miss — an unread
+  variable could be an `LD_AUDIT`). Measured on a real dracut build: the
+  loader's environment in dracut's runs holds 92 reads (3.4 KiB) under
+  `sudo` on AlmaLinux 9, 105 under `sudo -E` from a 26-variable ssh
+  shell; on Ubuntu 24.04 `ldd`'s own environment held 85 reads under
+  `sudo` and 91 under `sudo -E` from a 16-variable shell — dracut exports
+  some 80 variables of its own, and a kernel package's `kernel-install`
+  adds its own. What the caller keeps adds to that: `sudo -E`, `su`
+  without `-` and `sudo --preserve-env` keep the session's environment
+  (Ubuntu 26.04's sudo-rs ignores `-E`), and a desktop terminal's holds
+  some 50 to 75 variables (a non-English locale's `LC_*` ten more). Up to
+  lot 2.8j's re-check 2 the bound was 128 reads, which a session of about
+  40 variables crossed through a kernel package; 512 now hold a session
+  of some 400. Measured in COMBAT: `sudo -E dracut` from a 240-variable
+  session (a locale's fourteen, a 1.8 KiB `LS_COLORS`, 200 more) gave the
+  loader 317 reads (21 KiB) on AlmaLinux 9, the same variables through
+  `sudo env` (as `su` without `-`) 305 — read whole, Log only, the image
+  complete; on Debian 13 (dracut 106) 306 and 300; on Ubuntu 26.04 dracut-ng traces no staged file
+  (its `ldd` read 325). A trace of 457 reads in dracut's context is
+  taken; one of 607, or one whose last variable is an `LD_AUDIT`, is not.
   *Evidence:*
   `dracut_s_trace_of_a_file_naming_an_auditing_library_is_judged_as_a_run`;
   `a_host_file_s_auditing_libraries_are_read_from_its_dynamic_section`;
@@ -1724,6 +1744,7 @@ not cause as an incident.
   `a_loader_exec_from_var_tmp_not_read_as_ldd_s_is_killed_whatever_its_lineage`;
   `a_loader_s_environment_not_ldd_s_alone_is_no_trace`;
   `only_ldd_s_own_environment_is_a_clean_trace`;
+  `a_desktop_session_s_environment_kept_by_sudo_is_read_whole`;
   `ldd_s_trace_mode_is_the_kernel_s_read_at_the_exec_alone`; lot 2.8j.
 - **A file of the FIM watch list absent at the start.** Its creation is an
   event with its writer, judged as a change of the file would be. Some ways

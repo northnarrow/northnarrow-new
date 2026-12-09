@@ -1247,20 +1247,25 @@ COMBAT:
   staging directory others can reach, and any other loader exec of a
   staged file (an `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `LD_DEBUG`,
   `LD_WARN`/`LD_BIND_NOW` with a value, `GLIBC_TUNABLES`, a loader option,
-  an environment past 32 KiB or 128 reads, a traced process, a user's
+  an environment past 128 KiB or 512 reads, a traced process, a user's
   `ldd`, root's outside a dracut tree, a traced file naming an auditing
   library) is judged as a run and killed where the posture kills; a
   program staged in `/var/tmp` or `/dev/shm`, or a memfd, named as the
-  loader is judged as the staged exec it is, whatever its arguments.
+  loader is judged as the staged exec it is, whatever its arguments, and
+  an unlinked image R004 exempts (the parent's own after an upgrade) that
+  is the loader still has its program judged (a memfd program: Critical).
   The loader's `--list` of a staged or fileless file is judged as a run
   too (it runs the libraries the file names for auditing); `--verify`
   stays a Low record. **Note:** a user's `ldd`, or `ld.so --list`, of a
   file in `/tmp`, `/var/tmp` or `/dev/shm` was recorded Medium since #578;
   it is killed again where the posture kills (run `ldd` on a copy outside
-  those directories). Build initramfs images under plain `sudo`: dracut's
-  own environment is about 90 variables (measured), and a `sudo -E` from
-  a session of about 50 variables or more passes the read's 128, so its
-  traces are judged as runs.
+  those directories). dracut's own environment is about 90 reads
+  (measured); `sudo -E`, `su` without `-` or `--preserve-env` add the
+  caller's session (Ubuntu 26.04's sudo-rs ignores `-E`). The read's
+  bound is 512 reads and 128 KiB (it was 128 reads, which a session of
+  about 40 variables crossed through a kernel package): past it dracut's
+  traces are judged as runs (fail safe) — a `sudo -E dracut` from a
+  240-variable session gives its loader about 320 reads (measured).
 - **apt's debconf step is Low.** A package's `config` script run by
   debconf's preconfigure from `/tmp` during an apt run is recorded at Low
   by `R009_RootExecFromUserPath`, even when the apt run started before the

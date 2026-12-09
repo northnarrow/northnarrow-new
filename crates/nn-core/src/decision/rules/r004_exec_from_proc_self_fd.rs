@@ -832,16 +832,16 @@ impl<H: PostureHost> Rule for R004ExecFromProcSelfFd<H> {
         // #690, N1): only when the image the kernel executed is not itself
         // fileless — a memfd (or an unlinked file) named as the loader,
         // through a link or by its own name, given `--list` or `--verify`, is
-        // judged as the fileless image it is, below
+        // judged as the fileless image it is, below. An image exempt below
+        // (its parent's own, unlinked by an upgrade) runs no new code itself,
+        // but as the loader it runs its program: that program is still judged
         let image_fileless = if exe.flags & (KNOWN | PROC_EXE) != 0 {
             exe.flags & (MEMFD | DELETED) != 0
         } else {
             Self::is_proc_fd_path(filename)
         };
-        if let Some((p, use_)) = (!image_fileless)
-            .then(|| self.loader_fileless(event))
-            .flatten()
-        {
+        let loader_verdict = || -> Option<Verdict> {
+            let (p, use_) = self.loader_fileless(event)?;
             use crate::decision::rules::LoaderUse;
             let listed = match use_ {
                 LoaderUse::Runs => None,
@@ -869,7 +869,7 @@ impl<H: PostureHost> Rule for R004ExecFromProcSelfFd<H> {
                     &text,
                 ));
             }
-            return Some(build_verdict(
+            Some(build_verdict(
                 self,
                 event,
                 ResponseAction::KillProcessTree,
@@ -878,7 +878,10 @@ impl<H: PostureHost> Rule for R004ExecFromProcSelfFd<H> {
                     "memfd-style exec through the dynamic loader ({p}) — fileless execution, \
                      highly suspicious"
                 ),
-            ));
+            ))
+        };
+        if let Some(v) = (!image_fileless).then(loader_verdict).flatten() {
+            return Some(v);
         }
         // R14a: the core starting its own worker from its boot descriptor
         if self
@@ -919,7 +922,7 @@ impl<H: PostureHost> Rule for R004ExecFromProcSelfFd<H> {
                     && !self.reexecs_its_parent_image(*ppid, exe, as_of)
             };
             if !fileless {
-                return None;
+                return loader_verdict();
             }
         } else if !Self::is_proc_fd_path(filename) {
             // Tracepoint mode, the process gone before the pump read its
@@ -1817,6 +1820,133 @@ mod lot310 {
             "/memfd:x",
             MEMFD
         ))));
+    }
+
+    /// Named test: a process started
+    /// through the system loader (`ld.so /usr/bin/python3 …`: its image the
+    /// loader, in a root-only directory) outlives a glibc upgrade (the
+    /// loader's old inode unlinked); its child re-executes `/proc/self/exe`
+    /// — the parent's own image, unlinked since — with a memfd as the
+    /// loader's program. The image's exemption (no new code in the IMAGE)
+    /// says nothing of the program the loader is given: the Critical kill,
+    /// as on main, for a user and for root, in `--verify` mode too (an
+    /// unlinked loader is no system loader: its options mean nothing). The
+    /// twins: the same re-exec running a linked program (python's own), and
+    /// a Chromium-style re-exec with no loader operand, are no fileless
+    /// code (`None`; a linked program is the staging rules').
+    #[test]
+    fn an_exempt_unlinked_loader_image_still_has_its_program_judged() {
+        use common::wire::exe::exe_flags::ROOT_DIR;
+        let loader = "/usr/lib64/ld-linux-x86-64.so.2";
+        let id = (2049u64, 4242_4242u64);
+        for (uid, who) in [(1000, "a user"), (0, "root")] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let lineage = crate::posture::lineage::AuthSessionTracker::<H>::new(tmp.path());
+            let parent = Event::ProcessSpawn {
+                pid: 7777,
+                ppid: 1,
+                uid,
+                gid: uid,
+                comm: "ld-linux-x86-64".into(),
+                filename: loader.into(),
+                timestamp_ns: 10,
+                argv: vec![loader.into(), "/usr/bin/python3".into(), "w.py".into()],
+                parent_comm: "bash".into(),
+                parent_start_ns: 0,
+                start_ns: 10,
+                parent_is_kthread: false,
+                exe: nn_model::ExeIdentity {
+                    path: loader.into(),
+                    dev: id.0,
+                    ino: id.1,
+                    flags: KNOWN | ROOT_DIR,
+                    ..Default::default()
+                },
+                argv_truncated: false,
+                filename_truncated: false,
+                stdio: Default::default(),
+            };
+            lineage.ingest_spawn_event(&parent);
+            let r = R004::new(lineage);
+            let child = |argv: &[&str]| {
+                let mut e = exec(
+                    uid,
+                    7777,
+                    "/proc/self/exe",
+                    "/usr/lib64/ld-linux-x86-64.so.2 (deleted)",
+                    DELETED,
+                );
+                if let Event::ProcessSpawn {
+                    exe, argv: a, comm, ..
+                } = &mut e
+                {
+                    (exe.dev, exe.ino) = id;
+                    *a = argv.iter().map(|s| s.to_string()).collect();
+                    *comm = "exe".into();
+                }
+                e
+            };
+            for argv in [
+                &["ld-linux-x86-64.so.2", "/proc/self/fd/5"][..],
+                &["ld-linux-x86-64.so.2", "--verify", "/proc/self/fd/5"],
+                &[
+                    "ld-linux-x86-64.so.2",
+                    "--preload",
+                    "/proc/self/fd/6",
+                    "/usr/bin/true",
+                ],
+            ] {
+                let v = r
+                    .evaluate(&child(argv))
+                    .unwrap_or_else(|| panic!("{who} {argv:?}: no verdict"));
+                assert_eq!(
+                    (v.action.clone(), v.severity),
+                    (ResponseAction::KillProcessTree, Severity::Critical),
+                    "{who} {argv:?}: {}",
+                    v.reasoning
+                );
+                assert!(
+                    v.reasoning.contains("through the dynamic loader"),
+                    "{}",
+                    v.reasoning
+                );
+            }
+            // the twins: a linked program, and no loader operand at all
+            for argv in [
+                &["ld-linux-x86-64.so.2", "/usr/bin/python3", "w.py"][..],
+                &["chrome", "--type=renderer"],
+            ] {
+                assert!(r.evaluate(&child(argv)).is_none(), "{who} {argv:?}");
+            }
+            // the mini-hunt's variants: a staged program, a library staged
+            // in /dev/shm, run by the same image — the staging rules' (no
+            // exemption there), killed
+            use crate::decision::rules::{R002ExecFromDevShm, R003ExecFromVarTmp};
+            let staged = child(&["ld-linux-x86-64.so.2", "/var/tmp/x"]);
+            let v = R003ExecFromVarTmp::default()
+                .evaluate(&staged)
+                .expect("R003");
+            assert_eq!(v.action, ResponseAction::KillProcessTree, "{who}");
+            let shm = child(&[
+                "ld-linux-x86-64.so.2",
+                "--preload",
+                "/dev/shm/l.so",
+                "/usr/bin/true",
+            ]);
+            let v = R002ExecFromDevShm::default().evaluate(&shm).expect("R002");
+            assert_eq!(v.action, ResponseAction::KillProcessTree, "{who}");
+        }
+        // the loader route of an image that is not fileless, in tracepoint
+        // mode too (no identity: the loader by its name) — the Critical kill
+        let mut e = crate::decision::rules::testutil::via_loader(&[loader, "/proc/self/fd/3"]);
+        if let Event::ProcessSpawn { exe, .. } = &mut e {
+            *exe = Default::default();
+        }
+        let v = R004::default().evaluate(&e).expect("judged");
+        assert_eq!(
+            (v.action, v.severity),
+            (ResponseAction::KillProcessTree, Severity::Critical)
+        );
     }
 
     /// The review of #539 (finding 5): a program a user dropped, which

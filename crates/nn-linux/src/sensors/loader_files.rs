@@ -628,6 +628,62 @@ mod tests {
         (common::wire::exe::kernel_dev(m.dev()), m.ino())
     }
 
+    /// Named test: the exec
+    /// pump's step records the loaders again at the exec of a loader whose
+    /// identity is not known (the C library upgraded a moment before) — the
+    /// call `read_under` makes, before anything of the process is read; an
+    /// exec that runs no loader spends no turn.
+    #[test]
+    fn the_pump_s_step_records_the_loaders_at_an_unknown_loader_s_exec() {
+        let _turn = crate::program_images::loaders_clock::TESTS.lock();
+        let proc_root = tempfile::tempdir().unwrap();
+        let exec = |filename: &str, argv: &[&str]| Event::ProcessSpawn {
+            pid: 4_000_001,
+            ppid: 1,
+            uid: 0,
+            gid: 0,
+            comm: "x".into(),
+            filename: filename.into(),
+            timestamp_ns: 1,
+            argv: argv.iter().map(|a| a.to_string()).collect(),
+            parent_comm: String::new(),
+            parent_start_ns: 0,
+            start_ns: 1,
+            parent_is_kthread: false,
+            exe: nn_model::ExeIdentity {
+                path: filename.into(),
+                dev: 0xfeed,
+                ino: 0x2_8a3e,
+                flags: exe_flags::KNOWN,
+                ..Default::default()
+            },
+            argv_truncated: false,
+            filename_truncated: false,
+            stdio: Default::default(),
+        };
+        std::thread::sleep(Duration::from_millis(1100));
+        read_under(proc_root.path(), &mut exec("/usr/bin/true", &["true"]));
+        assert!(
+            crate::program_images::loaders_clock::due(),
+            "no loader: no turn spent"
+        );
+        std::thread::sleep(Duration::from_millis(1100));
+        let ld = "/lib64/ld-linux-x86-64.so.2";
+        read_under(proc_root.path(), &mut exec(ld, &[ld, "/usr/bin/true"]));
+        assert!(
+            !crate::program_images::loaders_clock::due(),
+            "an unknown loader's exec: the loaders read"
+        );
+        // and the host's loader, when it has one, is recorded
+        if let Ok(m) = std::fs::metadata(ld) {
+            let id = (common::wire::exe::kernel_dev(m.dev()), m.ino());
+            assert_eq!(
+                program_identity::installed_kind(id),
+                Some(program_identity::ProgramKind::Loader)
+            );
+        }
+    }
+
     /// The review of #578 (N1, named): the files a loader is given through
     /// a link of `/proc` are placed in its process's own view — its
     /// directory, its root (numeric or `self`, `thread-self`, a `root/`

@@ -496,13 +496,30 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     `ld-linux-x86-64.so.2`) and given `--list`/`--verify` was recorded
     Medium for any user (since #578), not killed as the staged exec it is.
     The loader's options are taken only from the system's dynamic loader
-    known by its identity (the device and inode of the file the
-    distribution installed, recorded again at once when an exec of an
-    unknown loader is read after a C library upgrade), never by its name
-    or by a path in a system tree: any other program given those options
-    is judged as running what it was given. The exec pump's environment
-    read of a listing (`LOADER_LISTS`) no longer counts (the program,
-    already running, can write that memory).
+    known by its identity (the device and inode of the file at one of the
+    loader paths the agent knows — the distributions' native and multilib
+    loaders, x32's and the 32-bit `lib32`/i386 ones among them since the
+    re-check 2 of #690 — recorded at the agent's start, every minute, and
+    at most once a second when an exec of an unknown loader is read after
+    a C library upgrade), never by its name or by a path in a system
+    tree: any other program given those options is judged as running what
+    it was given. The exec pump's environment read of a listing
+    (`LOADER_LISTS`) no longer counts (the program, already running, can
+    write that memory).
+  - `R004` (the re-check 2 of #690, N3): an unlinked image R004 exempts
+    — the parent's own image re-executed after a package upgrade
+    unlinked it, systemd's upgraded executor, a runtime's sealed copy, the
+    agent's worker — that is the dynamic loader still has its program
+    judged: a process started through the loader that outlived a glibc
+    upgrade, re-executing its image (`/proc/self/exe`) with a memfd as
+    the loader's program, was recorded nowhere (fix round 2); it is the
+    Critical kill again, as on main.
+  - The kernel's read of the loader's environment (`ldd`'s trace) covers
+    512 reads and 128 KiB (from 128 and 32 KiB): dracut's traces under
+    `sudo -E`, `su` without `-` or `--preserve-env` from a desktop
+    session read whole. Past the bound no trace is taken (fail safe: an
+    unread variable could be an `LD_AUDIT`). The two exec programs'
+    verifier cost on each kernel is in `CAPABILITY_PROGRAM.md` (lot 2.8j).
   - `NN-L-CHAIN-008` (sudo then egress): a root package transaction's own
     download — apt's method binaries, `dnf` itself, by the files the
     kernel executed — and the packaged `podman` asked to fetch an image
