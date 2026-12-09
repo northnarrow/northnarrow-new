@@ -433,7 +433,7 @@ of all zeros (the provider's still does not: RFC 8446 §7.4.2), a key
 provider that loads no private key (`NoKeys`), the receiver's chain
 verified by rustls' own rustls-webpki 0.103.16, the export off by
 default. The provider is to be reviewed again in phase 4 of the plan.
-Both pinned exactly (`=0.23.46`, `=0.1.0-pre.0` in
+Both pinned exactly (`=0.23.48`, `=0.1.0-pre.0` in
 `crates/nn-export/Cargo.toml`): they move only by a reviewed edit. rustls
 is built without its defaults (no aws-lc-rs, no TLS 1.2, no logging), the
 provider without TLS 1.2.

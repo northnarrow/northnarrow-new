@@ -5085,6 +5085,37 @@ fn the_release_build_enables_no_test_feature() {
     }
 }
 
+/// Lot M (dependencies, 2026-12-09): serde_json's nesting limit (128
+/// levels) is what bounds the stack of every JSON read of the shipped
+/// binaries. Its `unbounded_depth` feature takes the limit away
+/// (`disable_recursion_limit`), and `raw_value` is the feature
+/// RUSTSEC-2026-0650 and RUSTSEC-2026-0649 need (both fixed in 1.0.157;
+/// no NorthNarrow code uses `RawValue`). The release build's graph enables
+/// neither for serde_json, so a dependency that asks for one fails here
+/// and its PR says why it needs it.
+#[test]
+fn the_release_build_keeps_serde_jsons_nesting_limit() {
+    let (packages, release) = resolved_features("normal,build,features");
+    assert!(
+        release.iter().any(|(p, f)| p == "serde_json" && f == "std"),
+        "cargo tree's release graph does not show serde_json/std ({} packages read)",
+        packages.len()
+    );
+    let bad: Vec<String> = release
+        .iter()
+        .filter(|(p, f)| {
+            p == "serde_json" && ["unbounded_depth", "raw_value"].contains(&f.as_str())
+        })
+        .map(|(p, f)| format!("{p}/{f}"))
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "the release build enables serde_json features that lift or bypass its nesting \
+         limit: {}",
+        bad.join(", ")
+    );
+}
+
 /// Lot 349 (pre-alpha R090, named): every feature a workspace member
 /// declares is classified — one a release may carry, or a test-only one —
 /// and every test-only feature of a crate the agent links is named by the
