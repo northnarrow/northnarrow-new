@@ -1902,13 +1902,11 @@ mod lot310 {
                 assert_eq!(
                     (v.action.clone(), v.severity),
                     (ResponseAction::KillProcessTree, Severity::Critical),
-                    "{who} {argv:?}: {}",
-                    v.reasoning
+                    "{who} {argv:?}"
                 );
                 assert!(
                     v.reasoning.contains("through the dynamic loader"),
-                    "{}",
-                    v.reasoning
+                    "{who} {argv:?}: not the loader route's verdict"
                 );
             }
             // the twins: a linked program, and no loader operand at all
