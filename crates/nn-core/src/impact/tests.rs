@@ -579,6 +579,7 @@ fn one_event_is_assessed_once() {
             is_dir: false,
             moved_in: false,
             appends_only: false,
+            one_writer: false,
             truncated_by_another: false,
             unchanged_since_read: false,
             renamed_away: false,

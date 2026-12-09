@@ -1124,14 +1124,107 @@ impl<H: PostureHost> Rule for NnLChain007TmpCredExfilSequence<H> {
 /// A sharper trigger (sudo/su invoked from a service context rather
 /// than a login session, or the design's module-load → outbound
 /// sequence) is an open review item.
+///
+/// Lot 2.8j (the benign harness of lot 2.8a, Ubuntu 24.04 and AlmaLinux 9):
+/// a package transaction's download — `sudo apt-get`'s `http` method, `sudo
+/// dnf` itself — and the packaged container engine's own pull of an image
+/// were this rule's records on every host, in dozens per run. The review of
+/// #690 (F3): only the flow of the process that fetches gets no verdict
+/// here — a root transaction's package manager proper or apt's method, by
+/// the file the kernel executed ([`package_fetcher`]), and the packaged
+/// `podman` asked to fetch an image ([`registry_client`]). Every other
+/// process of a transaction keeps the record — a shell a pager or a hook of
+/// `sudo apt-get` escaped to, the `curl` it runs, a scriptlet — and so does
+/// a `curl` or a shell under sudo, a container's own process (podman's
+/// child, not podman), `podman push`, a copy of podman, a package manager
+/// run by a user. (NN-L-NET-008 records a flow of a staging image only:
+/// none of these.)
 pub struct NnLChain008CrossPidPrivEscExfil<H: PostureHost> {
     buf: Arc<Mutex<CorrelationStore<H>>>,
+    lineage: Option<AuthSessionTracker<H>>,
 }
 
 impl<H: PostureHost> NnLChain008CrossPidPrivEscExfil<H> {
     pub fn new(buf: Arc<Mutex<CorrelationStore<H>>>) -> Self {
-        Self { buf }
+        Self { buf, lineage: None }
     }
+
+    /// Lot 2.8j: with a package transaction's own fetcher
+    /// ([`package_fetcher`], the review of #690) and the container engine's
+    /// pull ([`registry_client`]).
+    pub fn with_lineage(mut self, lineage: Option<AuthSessionTracker<H>>) -> Self {
+        self.lineage = lineage;
+        self
+    }
+}
+
+/// Lot 2.8j: where the distributions install the container engine whose own
+/// image pulls NN-L-CHAIN-008 leaves alone.
+pub const CONTAINER_ENGINE_EXES: &[&str] = &["/usr/bin/podman"];
+
+/// Lot 2.8j: `pid`'s flow at `event_ns` is the packaged container engine's
+/// own — the process executed `podman` (a binary, no interpreter) at its
+/// packaged path ([`CONTAINER_ENGINE_EXES`]), and the image the kernel
+/// executed is the file there (its device and inode:
+/// [`AuthSessionTracker::ran_host_file`]): a copy, a renamed or replaced
+/// binary, a container's process are not. The review of #690 (F4d): and
+/// asked to fetch an image, no more
+/// ([`kept::ENGINE_FETCH`](crate::posture::lineage::kept::ENGINE_FETCH): `pull`, `run`, `create`,
+/// `build`) — `podman push`, `image scp`, `login`, a remote engine: not.
+fn registry_client<H: PostureHost>(
+    lineage: Option<&AuthSessionTracker<H>>,
+    pid: u32,
+    event_ns: u64,
+) -> bool {
+    use crate::posture::lineage::AsOf;
+    let Some(l) = lineage else {
+        return false;
+    };
+    let as_of = AsOf::judged(event_ns);
+    let Some(id) = l.exec_identity(pid, as_of) else {
+        return false;
+    };
+    let exe = id.exe.to_string_lossy();
+    CONTAINER_ENGINE_EXES.contains(&exe.as_ref())
+        && l.ran_host_file(pid, as_of, &exe)
+        && l.exec_has(pid, as_of, crate::posture::lineage::kept::ENGINE_FETCH)
+}
+
+/// The review of #690 (F3): apt's download methods (`http`, `https`, …),
+/// the processes of an apt transaction that fetch its packages.
+pub const APT_METHODS_DIR: &str = "/usr/lib/apt/methods/";
+
+/// The review of #690 (F3): `pid`'s flow at `event_ns` is a root package
+/// transaction's own download — `pid` itself, as of the flow, runs a
+/// package manager proper ([`PACKAGE_MANAGER_EXES`]: dnf, yum, microdnf,
+/// packagekitd) or one of apt's methods (a file directly in
+/// [`APT_METHODS_DIR`]), the host's file at that path by the image the
+/// kernel executed ([`AuthSessionTracker::ran_host_file`]), inside a root
+/// package transaction ([`package_mediated`]). Any other process of the
+/// transaction — a shell a pager or a hook escaped to, a `curl` it runs, a
+/// scriptlet — is not.
+///
+/// [`PACKAGE_MANAGER_EXES`]: crate::posture::lineage::PACKAGE_MANAGER_EXES
+fn package_fetcher<H: PostureHost>(
+    lineage: Option<&AuthSessionTracker<H>>,
+    pid: u32,
+    event_ns: u64,
+) -> bool {
+    use crate::posture::lineage::{AsOf, PACKAGE_MANAGER_EXES};
+    let Some(l) = lineage else {
+        return false;
+    };
+    let as_of = AsOf::judged(event_ns);
+    let Some(id) = l.exec_identity(pid, as_of) else {
+        return false;
+    };
+    let exe = id.exe.to_string_lossy();
+    let method = exe
+        .strip_prefix(APT_METHODS_DIR)
+        .is_some_and(|m| !m.is_empty() && !m.contains('/'));
+    (method || PACKAGE_MANAGER_EXES.contains(&exe.as_ref()))
+        && l.ran_host_file(pid, as_of, &exe)
+        && package_mediated(lineage, pid, event_ns)
 }
 
 impl<H: PostureHost> Rule for NnLChain008CrossPidPrivEscExfil<H> {
@@ -1181,6 +1274,15 @@ impl<H: PostureHost> Rule for NnLChain008CrossPidPrivEscExfil<H> {
                     nf.start_ns,
                     CORRELATION_WINDOW_NS,
                 ) {
+                    return None;
+                }
+                // lot 2.8j: a package transaction's download, the packaged
+                // container engine's own pull — the review of #690 (F3):
+                // by the flow's own process, not its lineage
+                let lineage = self.lineage.as_ref();
+                if package_fetcher(lineage, nf.pid, nf.start_ns)
+                    || registry_client(lineage, nf.pid, nf.start_ns)
+                {
                     return None;
                 }
                 Some(chain_verdict_with(
@@ -1273,14 +1375,15 @@ pub fn chain_rule_set_full<H: PostureHost>(
             Box::new(NnLChain004CrossPidCredExfil::new(Arc::clone(&store))),
             Box::new(
                 NnLChain005CrossPidTmpC2::new(Arc::clone(&store))
-                    .with_lineage(lineage)
+                    .with_lineage(lineage.clone())
                     .with_resolvers(resolvers),
             ),
             Box::new(NnLChain006CrossPidCanaryExfil::new(Arc::clone(&store))),
         ],
-        tail: vec![Box::new(NnLChain008CrossPidPrivEscExfil::new(Arc::clone(
-            &store,
-        )))],
+        // lot 2.8j: the package carve-out and the container engine's pull
+        tail: vec![Box::new(
+            NnLChain008CrossPidPrivEscExfil::new(Arc::clone(&store)).with_lineage(lineage),
+        )],
     }
 }
 
@@ -1340,6 +1443,7 @@ mod tests {
             is_dir: false,
             moved_in: false,
             appends_only: false,
+            one_writer: false,
             truncated_by_another: false,
             unchanged_since_read: false,
             renamed_away: false,
@@ -1622,6 +1726,7 @@ mod tests {
             is_dir: false,
             moved_in: false,
             appends_only: false,
+            one_writer: false,
             truncated_by_another: false,
             unchanged_since_read: false,
             renamed_away: false,
@@ -3154,6 +3259,331 @@ mod tests {
     }
 
     /// Lab finding 2026-10-11: a loopback benchmark under sudo drew 499
+    const C008: &str = "NN-L-CHAIN-008_CrossPidPrivEscExfil";
+
+    /// Lot 2.8j: the chain rules, head then tail, over `lineage`.
+    fn chain_rules_on<P: crate::posture::host::PostureHost>(
+        lineage: crate::posture::lineage::AuthSessionTracker<P>,
+    ) -> Vec<Box<dyn Rule>> {
+        let ChainRuleSet { mut head, tail } = chain_rule_set_with(Some(lineage));
+        head.extend(tail);
+        head
+    }
+
+    /// Lot 2.8j: `sudo` (100) and its children, as the chains observe them.
+    fn sudo_children(rules: &[Box<dyn Rule>], children: &[(u32, u32, &str)]) {
+        fire_ids(
+            rules,
+            &proc_spawn(100, 1, "sudo", "/usr/bin/sudo", 10 * SEC),
+        );
+        for &(pid, ppid, exe) in children {
+            let comm = exe.rsplit('/').next().unwrap_or(exe);
+            fire_ids(rules, &proc_spawn(pid, ppid, comm, exe, 12 * SEC));
+        }
+    }
+
+    /// Lot 2.8j: the exec of `exe` (the kernel's identity: device
+    /// `KDEV_008`, inode `ino`) by `pid`, forked by `ppid`, as `uid`.
+    #[allow(clippy::too_many_arguments)]
+    fn image_exec<P: crate::posture::host::PostureHost>(
+        lineage: &crate::posture::lineage::AuthSessionTracker<P>,
+        pid: u32,
+        ppid: u32,
+        exe: &str,
+        argv: &[&str],
+        ino: u64,
+        uid: u32,
+        start: u64,
+    ) {
+        let e = Event::ProcessSpawn {
+            pid,
+            ppid,
+            uid,
+            gid: uid,
+            comm: "x".into(),
+            filename: exe.into(),
+            timestamp_ns: start + 1,
+            argv: argv.iter().map(|a| a.to_string()).collect(),
+            parent_comm: String::new(),
+            parent_start_ns: 0,
+            start_ns: start,
+            parent_is_kthread: false,
+            exe: nn_model::ExeIdentity {
+                path: exe.into(),
+                dev: KDEV_008,
+                ino,
+                flags: common::wire::exe::exe_flags::KNOWN,
+                ..Default::default()
+            },
+            argv_truncated: false,
+            filename_truncated: false,
+            stdio: Default::default(),
+        };
+        assert!(lineage.ingest_spawn_event(&e));
+    }
+
+    /// `stat(2)`'s device of the test's packaged files, and the kernel's.
+    const STAT_DEV_008: u64 = 64769;
+    const KDEV_008: u64 = common::wire::exe::kernel_dev(STAT_DEV_008);
+
+    /// Named test (lot 2.8j; the benign harness of lot 2.8a: NN-L-CHAIN-008
+    /// on `sudo apt-get`'s `http` method on Ubuntu 24.04, on `sudo dnf`
+    /// itself on AlmaLinux 9, in dozens per run): a root package
+    /// transaction's own download — apt's method, dnf itself, by the files
+    /// the kernel executed — has no verdict here. Fails on main: Medium Log
+    /// for both. The review of #690 (F3, its probe, named): any other
+    /// process of the transaction keeps it — GTFOBins' `sudo apt-get`
+    /// escape (a pager's or a hook's shell, forked by apt-get) and the
+    /// `curl` it runs, a shell under `sudo dnf`, a copy of the method, a
+    /// file replaced at the method's path, a file below the methods'
+    /// directory, the packaged method under a user's apt-get. On 9dd1c456 every one of them
+    /// was silent (the whole transaction's lineage was spared).
+    #[test]
+    fn chain008_spares_a_package_transaction_s_own_download_only() {
+        use crate::posture::host::testing::IdTestHost;
+        let files = [
+            ("/usr/bin/apt-get", 90),
+            ("/usr/lib/apt/methods/http", 91),
+            ("/usr/bin/dnf", 92),
+            ("/usr/bin/curl", 93),
+            ("/usr/bin/bash", 94),
+        ];
+        for (f, ino) in files {
+            IdTestHost::set_file_id(f, Some((STAT_DEV_008, ino)));
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let lineage = crate::posture::lineage::AuthSessionTracker::<IdTestHost>::new(tmp.path());
+        lineage.ingest_exec(100, 1, "/usr/bin/sudo", &[], 10 * SEC, 10 * SEC, 0);
+        // each started after its parent's exec (the ordered walk)
+        let (s1, s2, s3) = (11 * SEC, 12 * SEC, 12 * SEC + SEC / 2);
+        image_exec(
+            &lineage,
+            200,
+            100,
+            "/usr/bin/apt-get",
+            &["apt-get", "update"],
+            90,
+            0,
+            s1,
+        );
+        image_exec(
+            &lineage,
+            300,
+            200,
+            "/usr/lib/apt/methods/http",
+            &["http"],
+            91,
+            0,
+            s2,
+        );
+        image_exec(
+            &lineage,
+            210,
+            100,
+            "/usr/bin/dnf",
+            &["dnf", "upgrade"],
+            92,
+            0,
+            s1,
+        );
+        // the escape: apt-get's pager or hook runs a shell, which runs curl
+        image_exec(&lineage, 500, 200, "/usr/bin/bash", &["sh"], 94, 0, s2);
+        image_exec(
+            &lineage,
+            501,
+            500,
+            "/usr/bin/curl",
+            &["curl", "x"],
+            93,
+            0,
+            s3,
+        );
+        // a shell under dnf (a scriptlet's, an escape's)
+        image_exec(&lineage, 502, 210, "/usr/bin/bash", &["sh"], 94, 0, s2);
+        // a copy of the method, a file replaced at its path
+        image_exec(&lineage, 503, 200, "/tmp/http", &["http"], 95, 0, s2);
+        image_exec(
+            &lineage,
+            504,
+            200,
+            "/usr/lib/apt/methods/http",
+            &["http"],
+            96,
+            0,
+            s2,
+        );
+        // a file of a directory below the methods' (no method of apt's)
+        let sub = "/usr/lib/apt/methods/x/http";
+        IdTestHost::set_file_id(sub, Some((STAT_DEV_008, 97)));
+        image_exec(&lineage, 505, 200, sub, &["http"], 97, 0, s2);
+        // the packaged method under a user's apt-get (no root transaction)
+        let get = &["apt-get"][..];
+        image_exec(&lineage, 220, 100, "/usr/bin/apt-get", get, 90, 1000, s1);
+        let method = "/usr/lib/apt/methods/http";
+        image_exec(&lineage, 506, 220, method, &["http"], 91, 1000, s2);
+        for running in ["200", "210", "220"] {
+            std::fs::create_dir_all(tmp.path().join(running)).unwrap();
+        }
+        let rules = chain_rules_on(lineage);
+        sudo_children(
+            &rules,
+            &[
+                (200, 100, "/usr/bin/apt-get"),
+                (300, 200, "/usr/lib/apt/methods/http"),
+                (210, 100, "/usr/bin/dnf"),
+                (500, 200, "/usr/bin/bash"),
+                (501, 500, "/usr/bin/curl"),
+                (502, 210, "/usr/bin/bash"),
+                (503, 200, "/tmp/http"),
+                (504, 200, "/usr/lib/apt/methods/http"),
+                (505, 200, sub),
+                (220, 100, "/usr/bin/apt-get"),
+                (506, 220, method),
+            ],
+        );
+        for pid in [300, 210] {
+            let fired = fire_ids(&rules, &flow(pid, 80, 13 * SEC));
+            assert!(!fired.iter().any(|id| id == C008), "{pid}: {fired:?}");
+        }
+        for pid in [500, 501, 502, 503, 504, 505, 506] {
+            let fired = fire_ids(&rules, &flow(pid, 443, 13 * SEC));
+            assert!(fired.iter().any(|id| id == C008), "{pid}: {fired:?}");
+        }
+        for (f, _) in files {
+            IdTestHost::set_file_id(f, None);
+        }
+        IdTestHost::set_file_id(sub, None);
+    }
+
+    /// Lot 2.8j (named): the malicious variants keep NN-L-CHAIN-008's
+    /// record — `podman push`, a remote build, `podman login` (the review
+    /// of #690, F4d: on 9dd1c456 every flow of the packaged podman was
+    /// spared), a `curl` or a shell under sudo, a package manager run by a
+    /// user (no root transaction), one whose run is long over, a copy of
+    /// podman, a file replaced at podman's path, a container's own process
+    /// (podman's child), a script named podman, another packaged program
+    /// run from its own file (curl, wget); and the packaged podman's
+    /// own pull is spared (fails on main: Medium Log).
+    #[test]
+    fn chain008_spares_only_the_packaged_podman_s_pull_and_the_transaction() {
+        use crate::posture::host::testing::IdTestHost;
+        const STAT_DEV: u64 = 64769;
+        const KDEV: u64 = common::wire::exe::kernel_dev(STAT_DEV);
+        const PODMAN: &str = "/usr/bin/podman";
+        IdTestHost::set_file_id(PODMAN, Some((STAT_DEV, 77)));
+        // curl and wget run from their own packaged files: still no podman
+        IdTestHost::set_file_id("/usr/bin/curl", Some((STAT_DEV, 82)));
+        IdTestHost::set_file_id("/usr/bin/wget", Some((STAT_DEV, 80)));
+        let tmp = tempfile::TempDir::new().unwrap();
+        let lineage = crate::posture::lineage::AuthSessionTracker::<IdTestHost>::new(tmp.path());
+        let image = |pid: u32, ppid: u32, exe: &str, argv: &[&str], ino: u64, uid: u32| {
+            let e = Event::ProcessSpawn {
+                pid,
+                ppid,
+                uid,
+                gid: uid,
+                comm: "x".into(),
+                filename: exe.into(),
+                timestamp_ns: 11 * SEC + 1,
+                argv: argv.iter().map(|a| a.to_string()).collect(),
+                parent_comm: String::new(),
+                parent_start_ns: 0,
+                start_ns: 11 * SEC,
+                parent_is_kthread: false,
+                exe: nn_model::ExeIdentity {
+                    path: exe.into(),
+                    dev: KDEV,
+                    ino,
+                    flags: common::wire::exe::exe_flags::KNOWN,
+                    ..Default::default()
+                },
+                argv_truncated: false,
+                filename_truncated: false,
+                stdio: Default::default(),
+            };
+            assert!(lineage.ingest_spawn_event(&e));
+        };
+        lineage.ingest_exec(100, 1, "/usr/bin/sudo", &[], 10 * SEC, 10 * SEC, 0);
+        image(400, 100, PODMAN, &["podman", "pull", "alpine"], 77, 0);
+        image(401, 100, "/tmp/podman", &["podman", "pull"], 78, 0);
+        image(402, 100, PODMAN, &["podman", "pull"], 79, 0);
+        image(403, 400, "/usr/bin/wget", &["wget", "x"], 80, 0);
+        image(
+            404,
+            100,
+            "/usr/bin/python3",
+            &["python3", "/tmp/podman"],
+            81,
+            0,
+        );
+        image(405, 100, "/usr/bin/curl", &["curl", "x"], 82, 0);
+        image(406, 100, "/usr/bin/bash", &["bash"], 83, 0);
+        image(
+            407,
+            100,
+            "/usr/bin/apt-get",
+            &["apt-get", "update"],
+            84,
+            1000,
+        );
+        // root's apt-get, exited long before the flow (not running)
+        lineage.ingest_exec(408, 100, "/usr/bin/apt-get", &[], 10 * SEC, 10 * SEC, 0);
+        lineage.ingest_exec(
+            409,
+            408,
+            "/usr/lib/apt/methods/http",
+            &[],
+            11 * SEC,
+            11 * SEC,
+            0,
+        );
+        image(410, 100, PODMAN, &["podman", "push", "x"], 77, 0);
+        image(
+            411,
+            100,
+            PODMAN,
+            &["podman", "--remote", "build", "."],
+            77,
+            0,
+        );
+        image(412, 100, PODMAN, &["podman", "login", "r"], 77, 0);
+        let rules = chain_rules_on(lineage);
+        sudo_children(
+            &rules,
+            &[
+                (400, 100, PODMAN),
+                (410, 100, PODMAN),
+                (411, 100, PODMAN),
+                (412, 100, PODMAN),
+                (401, 100, "/tmp/podman"),
+                (402, 100, PODMAN),
+                (403, 400, "/usr/bin/wget"),
+                (404, 100, "/usr/bin/python3"),
+                (405, 100, "/usr/bin/curl"),
+                (406, 100, "/usr/bin/bash"),
+                (407, 100, "/usr/bin/apt-get"),
+                (408, 100, "/usr/bin/apt-get"),
+                (409, 408, "/usr/lib/apt/methods/http"),
+            ],
+        );
+        let fired = fire_ids(&rules, &flow(400, 443, 200 * SEC));
+        assert!(!fired.iter().any(|id| id == C008), "podman: {fired:?}");
+        // the review of #690 (F4d): the packaged podman asked to push, to
+        // send a build's context to a remote engine, to log in
+        for pid in [401, 402, 403, 404, 405, 406, 407, 409, 410, 411, 412] {
+            let fired = fire_ids(&rules, &flow(pid, 443, 200 * SEC));
+            assert!(fired.iter().any(|id| id == C008), "{pid}: {fired:?}");
+        }
+        IdTestHost::set_file_id(PODMAN, None);
+        let fired = fire_ids(&rules, &flow(400, 443, 200 * SEC));
+        assert!(
+            fired.iter().any(|id| id == C008),
+            "no packaged file: {fired:?}"
+        );
+        IdTestHost::set_file_id("/usr/bin/curl", None);
+        IdTestHost::set_file_id("/usr/bin/wget", None);
+    }
+
     /// CHAIN-008 kills. A flow that never leaves the host is not egress.
     #[test]
     fn chain008_ignores_on_host_destinations() {

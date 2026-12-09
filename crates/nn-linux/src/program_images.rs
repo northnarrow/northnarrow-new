@@ -110,6 +110,11 @@ const LOADER_PATHS: &[&str] = &[
     "/lib/ld-musl-x86_64.so.1",
     "/lib/ld-musl-aarch64.so.1",
     "/usr/lib64/ld-linux-x86-64.so.2",
+    // the multilib loaders: Debian's and Ubuntu's `ldd` tries x32's last;
+    // 32-bit's at its own paths, whatever `/lib/ld-linux.so.2` links to
+    "/libx32/ld-linux-x32.so.2",
+    "/lib32/ld-linux.so.2",
+    "/lib/i386-linux-gnu/ld-linux.so.2",
 ];
 
 /// A file by what changes when its content can: `(dev, ino, size, ctime)`.
@@ -504,6 +509,57 @@ pub fn refresh_under(root: &Path) -> usize {
         .into_iter()
         .filter(|i| program_identity::record_installed(i.clone()))
         .count()
+}
+
+/// Lot 2.8j (the re-check 1 of #690, N1): the distributions' dynamic
+/// loaders under `root` recorded again now when `id`, an exec's image the
+/// rules may take as the loader, is no installed loader known — the rules
+/// take the system's loader by its identity only
+/// (`program_identity::system_loader`), and an upgrade of the C library
+/// replaces the loader's file a moment before a kernel package's
+/// initramfs build runs `ldd` with it. At most once a second (an exec of a
+/// program named as the loader costs no more).
+pub fn record_loaders_if_unknown(root: &Path, id: (u64, u64)) -> usize {
+    if id == (0, 0)
+        || program_identity::installed_kind(id) == Some(ProgramKind::Loader)
+        || !loaders_due()
+    {
+        return 0;
+    }
+    LOADER_PATHS
+        .iter()
+        .map(|p| root.join(p.trim_start_matches('/')))
+        .filter_map(|p| kind_of(&p).and_then(|k| image_of(&p, k, root)))
+        .filter(|i| i.kind == ProgramKind::Loader)
+        .filter(|i| program_identity::record_installed(i.clone()))
+        .count()
+}
+
+/// When [`record_loaders_if_unknown`] last read the loaders.
+static LOADERS_RECORDED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Whether [`record_loaders_if_unknown`] may read the loaders now (none
+/// read in the last second), the time taken if so: the lock is held to look
+/// and to publish only, never across the read.
+fn loaders_due() -> bool {
+    let mut last = LOADERS_RECORDED.lock();
+    let now = Instant::now();
+    if last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1)) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+/// The tests that take [`record_loaders_if_unknown`]'s once-a-second turn,
+/// one at a time (its clock is the process's).
+#[cfg(test)]
+pub(crate) mod loaders_clock {
+    pub(crate) static TESTS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    /// [`super::loaders_due`]: whether the turn was free (taken if so).
+    pub(crate) fn due() -> bool {
+        super::loaders_due()
+    }
 }
 
 /// [`refresh_under`] the host's root: the agent's start and every minute.
@@ -1617,6 +1673,46 @@ mod tests {
     /// its process's root or working directory, each mount judged by that
     /// process's own table when no host table shows it (a container's
     /// mounts) — opened when the host's tables show its file system.
+    /// Named test (lot 2.8j, the re-check 1 of #690, N1): the rules take
+    /// the system's loader by its identity, so an exec of a loader not known
+    /// yet (the C library upgraded a moment before a kernel's initramfs
+    /// build) records the distributions' loaders again at once — at most
+    /// once a second, and never for an identity already known.
+    #[test]
+    fn a_loader_not_known_yet_is_recorded_at_its_exec() {
+        let _turn = super::loaders_clock::TESTS.lock();
+        let root = tempfile::TempDir::new().unwrap();
+        let r = root.path();
+        std::fs::create_dir_all(r.join("lib64")).unwrap();
+        std::fs::write(r.join("lib64/ld-linux-x86-64.so.2"), b"\x7fELF loader").unwrap();
+        let m = std::fs::metadata(r.join("lib64/ld-linux-x86-64.so.2")).unwrap();
+        let id = kernel_id(&m);
+        // a second's turn of its own: the clock may have been taken
+        std::thread::sleep(Duration::from_millis(1100));
+        assert_eq!(record_loaders_if_unknown(r, (id.0, id.1 ^ 0x5eed)), 1);
+        assert_eq!(
+            program_identity::installed_kind(id),
+            Some(ProgramKind::Loader)
+        );
+        // within the second: nothing read, whatever the exec
+        std::fs::write(r.join("lib64/new"), b"\x7fELF upgraded").unwrap();
+        std::fs::rename(r.join("lib64/new"), r.join("lib64/ld-linux-x86-64.so.2")).unwrap();
+        let m = std::fs::metadata(r.join("lib64/ld-linux-x86-64.so.2")).unwrap();
+        let upgraded = kernel_id(&m);
+        assert_eq!(record_loaders_if_unknown(r, upgraded), 0);
+        std::thread::sleep(Duration::from_millis(1100));
+        // a loader known: nothing read, and the second's read not spent
+        assert_eq!(record_loaders_if_unknown(r, id), 0);
+        // no identity: the same
+        assert_eq!(record_loaders_if_unknown(r, (0, 0)), 0);
+        // the upgraded loader's exec: recorded at once
+        assert_eq!(record_loaders_if_unknown(r, upgraded), 1);
+        assert_eq!(
+            program_identity::installed_kind(upgraded),
+            Some(ProgramKind::Loader)
+        );
+    }
+
     #[test]
     fn a_loader_s_operand_is_judged_by_its_process_s_own_mounts() {
         let t = tempfile::tempdir().unwrap();
@@ -3688,6 +3784,31 @@ mod tests {
         assert!(program_identity::unverified(&b), "the global budget spent");
         assert_eq!(bounds.compared.load(Ordering::Relaxed), 1);
         assert_eq!(bounds.skipped.load(Ordering::Relaxed), 1);
+    }
+
+    /// Named test: the multilib
+    /// loaders are recorded as the loader — x32's (Debian's and Ubuntu's
+    /// `ldd` runs it last, for a file the others refused: `libc6-x32`, which
+    /// gcc-multilib pulls in), and the 32-bit one at its own paths (`lib32`,
+    /// the i386 multiarch tree) with no `/lib/ld-linux.so.2` link to it
+    /// (a tree not merged into `/usr`: each path its own file).
+    #[test]
+    fn the_multilib_loaders_are_recorded() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        let x32 = put(r, "/libx32/ld-linux-x32.so.2", b"x32 loader");
+        let lib32 = put(r, "/lib32/ld-linux.so.2", b"lib32 loader");
+        let i386 = put(r, "/lib/i386-linux-gnu/ld-linux.so.2", b"i386 loader");
+        let got = installed_under(r);
+        for f in [x32, lib32, i386] {
+            let id = kernel_id(&std::fs::metadata(&f).unwrap());
+            assert!(
+                got.iter()
+                    .any(|i| i.id == id && i.kind == ProgramKind::Loader),
+                "{}",
+                f.display()
+            );
+        }
     }
 
     /// The re-check of #549 (R2): the installed dynamic loader is recorded,

@@ -437,6 +437,140 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     other services no longer takes the units' share (one half at most
     against both default slices, two thirds against one).
 #### Fixed
+- Lot 2.8j: **ordinary system work no longer raises false alarms or false
+  kills.** Each case is narrowed by the identity and the context of the
+  program that does the work, never by silencing the rule; a test checks
+  that the benign case is quiet and that the malicious form of the same
+  rule still fires.
+  - `NN-L-FIM-019` (wtmp/btmp tampered): the packaged `utempter` helper
+    (libutempter's, which `script`, `tmux` and `screen` run to record a
+    session) appending whole login records to `wtmp` is no longer High
+    with a kill when the kernel's record says the helper made every write
+    since the file's last record. A write by any other program, by a copy
+    or a replaced file at its path, one that is not an append of whole
+    records, or the helper's append after another writer's write in the
+    same record keeps the High and the kill. `systemd-update-utmp` stays exempt;
+    `logrotate`'s scheduled rotation stays Low, by hand High (lot 2.8a).
+  - `NN-L-FIM-025` (file capability granted): `dracut-install`, the
+    packaged binary run as root, copying a binary that carries a
+    capability (`arping`) into the image it builds under
+    `/var/tmp/dracut.XXXXXX/initramfs/` (or `/tmp`; dracut-ng's
+    `dracut.dXXXXXX`, Ubuntu 26.04's dracut 110), in a staging
+    directory root's and open to no one else (`mktemp -d`'s 0700), is no
+    longer High with `StripFileCapability` — nor the packaged `cp` that
+    such a run forks and executes when the file system cannot clone the
+    file (ext4). A `setcap` there, a grant by any other program (a `cp` the
+    helper did not run), into a staging directory others can reach,
+    outside such a tree or of a namespaced capability keeps the strip.
+  - `R003_ExecFromVarTmp`/`R004`: the dynamic loader that glibc's `ldd`
+    runs to trace a library list (`dracut-install -R` traces every file it
+    stages in `/var/tmp/dracut.*`) is told by the kernel's read of the
+    loader's own environment at its exec (the eBPF exec program, before
+    its first instruction): `LD_TRACE_LOADED_OBJECTS` set, `ldd`'s own
+    variables empty, no other `LD_` variable (`LD_PRELOAD`, `LD_AUDIT`,
+    `LD_LIBRARY_PATH`, `LD_DEBUG`, `LD_WARN`/`LD_BIND_NOW` with a value:
+    `ldd -d`/`-r`/`-u`, …), the environment read whole and the process
+    not traced — and, as defence in depth, only in dracut's own context:
+    run as root, by `ldd`'s own command line (the loader and the one file,
+    no loader option such as `--preload`, `--audit`, `--library-path`),
+    on a file in a dracut staging tree whose directory is root's and 0700
+    — and (the re-check 1 of #690) only when the traced file names no
+    library for auditing (`DT_AUDIT`, `DT_DEPAUDIT`), as the agent reads
+    its dynamic section from the host's file; a file it cannot read or
+    parse gets no exemption. `GLIBC_TUNABLES` in the loader's environment
+    is refused like any other `LD_` variable. Such a trace, of a file
+    naming no auditing library, maps the file and its libraries and runs
+    none of their code (glibc's list mode loads and runs the auditing
+    libraries a file names, and only those: hence that read): recorded Medium,
+    never killed — in COMBAT R003 asked a `KillProcessTree` for it, and a
+    live trace would have failed the initramfs. Any other loader exec of a
+    staged file — whatever its parent or lineage, whoever runs it (a
+    user's `ldd` of a file in `/tmp` or `/var/tmp`, root's outside a
+    dracut tree, an `ldd` whose subshell another variable reaches, any
+    trace of `/dev/shm` or of a memfd) — is judged as a run: killed. So
+    is the loader's own `--list` of a staged or fileless file, for any
+    user (it loads and runs the libraries the file names for auditing);
+    `--verify`, which loads none, stays Low. **Behaviour change:** a
+    user's `ldd /tmp/x` (Medium, recorded, since #578) and a
+    `ld.so --list` of a staged file (Medium since #578) are killed again
+    in the postures that kill.
+  - `R002`/`R003`/`R004` (the re-check 1 of #690): the image the kernel
+    executed is judged first, as R001 already did — a program staged in
+    `/var/tmp` or `/dev/shm`, or a memfd, named as the loader (`ld.so`,
+    `ld-linux-x86-64.so.2`) and given `--list`/`--verify` was recorded
+    Medium for any user (since #578), not killed as the staged exec it is.
+    The loader's options are taken only from the system's dynamic loader
+    known by its identity (the device and inode of the file at one of the
+    loader paths the agent knows — the distributions' native and multilib
+    loaders, x32's and the 32-bit `lib32`/i386 ones among them since the
+    re-check 2 of #690 — recorded at the agent's start, every minute, and
+    at most once a second when an exec of an unknown loader is read after
+    a C library upgrade), never by its name or by a path in a system
+    tree: any other program given those options is judged as running what
+    it was given. The exec pump's environment read of a listing
+    (`LOADER_LISTS`) no longer counts (the program, already running, can
+    write that memory).
+  - `R004` (the re-check 2 of #690, N3): an unlinked image R004 exempts
+    — the parent's own image re-executed after a package upgrade
+    unlinked it, systemd's upgraded executor, a runtime's sealed copy, the
+    agent's worker — that is the dynamic loader still has its program
+    judged: a process started through the loader that outlived a glibc
+    upgrade, re-executing its image (`/proc/self/exe`) with a memfd as
+    the loader's program, was recorded nowhere (fix round 2); it is the
+    Critical kill again, as on main.
+  - The kernel's read of the loader's environment (`ldd`'s trace) covers
+    512 reads and 128 KiB (from 128 and 32 KiB): dracut's traces under
+    `sudo -E`, `su` without `-` or `--preserve-env` from a desktop
+    session read whole. Past the bound no trace is taken (fail safe: an
+    unread variable could be an `LD_AUDIT`). The two exec programs'
+    verifier cost on each kernel is in `CAPABILITY_PROGRAM.md` (lot 2.8j).
+  - `NN-L-CHAIN-008` (sudo then egress): a root package transaction's own
+    download — apt's method binaries, `dnf` itself, by the files the
+    kernel executed — and the packaged `podman` asked to fetch an image
+    (`pull`, `run`, `create`, `build`) have no verdict here. Every other
+    process of the transaction keeps the record (a shell a pager or a hook
+    of `sudo apt-get` escaped to, the `curl` it runs, a scriptlet), and so
+    do a `curl` or a shell under sudo, `podman push`/`login`/a remote
+    engine, a container's own process, a copy of podman, a package manager
+    run by a user. (`NN-L-NET-008` records only a staging image's flow: it
+    does not record these.)
+  - `R009_RootExecFromUserPath`: debconf's preconfigure (the packaged
+    `/usr/sbin/dpkg-preconfigure`, run by its path as apt's hook runs it or
+    by the system's perl with no option but `-w`, as root, with no
+    `PERL5OPT`/`PERL5LIB` in its environment)
+    running a package's `config` script as apt extracts it
+    (`/tmp/<package>.config.XXXXXX`) is recorded at Low, whatever the
+    lineage above it — the High of an apt run whose lineage walk broke (an
+    apt started before the agent) is gone. A root exec from `/tmp` by any
+    other parent, a name that is not debconf's, a copy of perl or of the
+    preconfigure, or a preconfigure run by a user keeps the High (and the
+    kill in COMBAT).
+  - The telemetry probe's own end of its deny target (a `SIGKILL` every
+    round, about 1,440 a day per host) and the deny self-test's at start
+    are no longer signed as `NN-L-AT-001` `fatal_signal` Low: the round
+    (and the self-test) takes the kernel's record of its own kill of its
+    own target, once. Any other fatal signal to a protected process —
+    another sender, another target or signal, a second record — stays
+    signed.
+- Lot 2.8j: **COMBAT's soft egress works on AlmaLinux 9.** The drop rule's
+  cgroup match is the `nft_socket` module, which the kernel loads on demand
+  through `modprobe`; on EL9 kmod hands the kernel a buffer, which the
+  module-load judge refuses once the agent runs. The block failed in every
+  COMBAT (`nft` "No such file or directory", reported as not contained),
+  and `R018` signed the refusal as a High of the agent's own block. The
+  agent now has `nft --check` the drop ruleset at its start, before its
+  programs attach: the kernel loads what the rule needs while no judge
+  runs, nothing is applied, and a rejection is the boot's signed
+  degradation (`soft egress unavailable: …`). The check runs only when the
+  kernel's module helper is the system's `modprobe` and the modprobe
+  configuration hooks none of its modules (an `install`, a `softdep`, an
+  `alias` of the kernel's requests for them: otherwise not run, signed
+  `soft egress not checked at the agent's start: …`) — and not run either
+  when the helper, the configuration or the kernel's module list cannot
+  be read (the views read beneath their roots); `nft` is waited for 3 s
+  at most (past it: the same signed degradation, the start goes on); a
+  module loaded while it ran beyond the ones the drop rule needs is named
+  in a signed record (the list unreadable after: signed too).
 - Lot 2.8h: **systemd's default I/O weight is no longer refused in the
   agent's slice.** On AlmaLinux 9 (systemd 252, BFQ registered) a package
   transaction made systemd enable the `io` controller at the root for a

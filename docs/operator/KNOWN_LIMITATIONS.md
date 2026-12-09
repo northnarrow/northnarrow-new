@@ -1645,14 +1645,39 @@ not cause as an incident.
   loader maps it is recorded (R001, Medium) without a response, or judged
   by its name (which may draw no record); a descriptor's link it cannot place is judged as fileless
   code (R004). A loader that only lists or checks a program can still run
-  code the program names, so the agent never takes such a listing as
-  harmless: a staged program (in `/tmp`, a memfd, a FUSE file and the
-  like) listed so is never recorded Low — judged as run (the kill) when
-  the file the agent read names code to run, recorded Medium otherwise,
-  and its record does not say that nothing ran. `--verify` and musl's
-  `ldd` run nothing (Low); musl's loader runs a program it is asked only
-  to list (judged as run). A library `--audit` names runs in every mode
-  and is judged. *Evidence:*
+  code the program names (a library it names for auditing, `DT_AUDIT`/
+  `DT_DEPAUDIT`), so the agent never takes such a listing as harmless:
+  glibc's `--list` of a staged program (in `/tmp`, `/var/tmp`,
+  `/dev/shm`, a memfd, a FUSE file and the like) is judged as run, for
+  any user, whatever the agent read of the file (lot 2.8j, the re-check 1
+  of #690: it was a Medium record). `--verify` and musl's `ldd` run
+  nothing (Low); musl's loader runs a program it is asked only to list
+  (judged as run). The options are taken only from the system's loader by
+  its identity (the device and inode of the file at one of the loader
+  paths the agent knows: the distributions' native loaders and their
+  multilib ones, x32's and the 32-bit `lib32`/i386 ones included): a
+  program named as the loader (`ld.so`, a copy, a file a user placed
+  under `/nix/store` or `/opt`) is judged as running what it was given,
+  and a staged or fileless one is judged as the staged exec it is
+  (R002/R003/R004 judge the executed image first, as R001 did). An
+  unlinked image R004 does not take as fileless (the parent's own image
+  re-executed after an upgrade unlinked it, systemd's upgraded executor,
+  a runtime's sealed copy) that is the loader still has its program
+  judged (the re-check 2 of #690). After a C library upgrade the new
+  loader is recorded at its first exec (at most once a second); a loader
+  the agent cannot identify is judged as run (a false kill, not a miss) —
+  among them Debian's optional musl loader (`/lib/ld-musl-x86_64.so.1`,
+  a link to musl's `libc.so`), and, in the exec sensor's tracepoint mode
+  (a fallback, signed), a loader gone before the exec pump read
+  `/proc/<pid>/exe`: dracut's short-lived `--verify` and trace are then
+  judged as runs and killed in COMBAT. A library `--audit` names runs in
+  every mode and is judged. *Evidence:*
+  `a_staged_or_fileless_program_named_as_the_loader_is_judged_by_its_image`;
+  `an_exempt_unlinked_loader_image_still_has_its_program_judged`;
+  `the_multilib_loaders_are_recorded`;
+  `the_pump_s_step_records_the_loaders_at_an_unknown_loader_s_exec`;
+  `the_system_loader_s_list_mode_of_a_staged_file_is_judged_as_a_run`;
+  `a_loader_not_known_yet_is_recorded_at_its_exec`;
   `a_program_run_through_the_dynamic_loader_is_judged_as_if_executed`;
   `a_loader_operand_through_a_proc_view_link_is_judged_as_a_direct_exec`;
   `a_loader_that_only_lists_is_recorded_low_and_one_that_runs_stays_judged`;
@@ -1662,6 +1687,65 @@ not cause as an incident.
   `a_listed_program_s_auditing_libraries_are_read_from_the_file_it_maps`;
   `a_loader_operand_through_a_symbolic_link_is_placed_where_the_kernel_finds_it`;
   lot 370.
+- **`ldd`'s trace of a staged file is told by the loader's environment
+  at its exec (lot 2.8j).** glibc's `ldd` runs the dynamic loader in its
+  trace mode (`LD_TRACE_LOADED_OBJECTS`), which maps the file and its
+  libraries and runs none of their initialisers — but still loads and
+  runs a library the traced file names for auditing (`DT_AUDIT`,
+  `DT_DEPAUDIT`: glibc 2.34–2.43); dracut traces every file it stages in
+  `/var/tmp/dracut.*` so. The eBPF exec program reads the environment of
+  a process whose name is a loader's (`ld-*`) as the kernel laid it out,
+  before its first instruction: the trace variable set, `ldd`'s own
+  variables empty, no other `LD_` variable and no `GLIBC_TUNABLES`. The
+  trace is taken only in dracut's own context: run as root, by `ldd`'s
+  own command line (the loader and the one file, no loader option), the
+  file in a dracut staging tree whose directory is root's and 0700, and
+  the file naming no library for auditing as the agent reads its dynamic
+  section from the host's file (one it cannot read or parse: no trace).
+  Such an exec is recorded Medium, never killed; any other loader exec of
+  a staged file is judged as run, whoever runs it — so a user's `ldd` of
+  a file in `/tmp`, `/var/tmp` or `/dev/shm` (and root's outside a dracut
+  tree, a traced file naming an auditing library, and any trace of a
+  memfd) is killed where the posture kills: a false kill of a rare manual
+  check, the price of the narrower exemption. What remains, for root
+  only, inside a root-private dracut tree: a change of the loader's
+  environment by `ptrace` or `/proc/<pid>/mem` between the exec and the
+  loader's read of it (a race of microseconds; a process traced at its
+  exec is refused), and a swap of the traced file between the loader's
+  read and the agent's (or a file another mount namespace of root's
+  shows at that name) — root can run its code in many other ways. An
+  environment past 128 KiB or 512 reads (one per variable, one more for
+  each further 4 KiB of a long one), or a loader run under another name,
+  is never a trace (judged as run: a false kill, not a miss — an unread
+  variable could be an `LD_AUDIT`). Measured on a real dracut build: the
+  loader's environment in dracut's runs holds 92 reads (3.4 KiB) under
+  `sudo` on AlmaLinux 9, 105 under `sudo -E` from a 26-variable ssh
+  shell; on Ubuntu 24.04 `ldd`'s own environment held 85 reads under
+  `sudo` and 91 under `sudo -E` from a 16-variable shell — dracut exports
+  some 80 variables of its own, and a kernel package's `kernel-install`
+  adds its own. What the caller keeps adds to that: `sudo -E`, `su`
+  without `-` and `sudo --preserve-env` keep the session's environment
+  (Ubuntu 26.04's sudo-rs ignores `-E`), and a desktop terminal's holds
+  some 50 to 75 variables (a non-English locale's `LC_*` ten more). Up to
+  lot 2.8j's re-check 2 the bound was 128 reads, which a session of about
+  40 variables crossed through a kernel package; 512 now hold a session
+  of some 400. Measured in COMBAT: `sudo -E dracut` from a 240-variable
+  session (a locale's fourteen, a 1.8 KiB `LS_COLORS`, 200 more) gave the
+  loader 317 reads (21 KiB) on AlmaLinux 9, the same variables through
+  `sudo env` (as `su` without `-`) 305 — read whole, Log only, the image
+  complete; on Debian 13 (dracut 106) 306 and 300; on Ubuntu 26.04 dracut-ng traces no staged file
+  (its `ldd` read 325). A trace of 457 reads in dracut's context is
+  taken; one of 607, or one whose last variable is an `LD_AUDIT`, is not.
+  *Evidence:*
+  `dracut_s_trace_of_a_file_naming_an_auditing_library_is_judged_as_a_run`;
+  `a_host_file_s_auditing_libraries_are_read_from_its_dynamic_section`;
+  `dracut_s_ldd_trace_is_told_by_the_kernel_s_read_of_its_environment`;
+  `ldd_s_trace_is_taken_only_in_dracut_s_context`;
+  `a_loader_exec_from_var_tmp_not_read_as_ldd_s_is_killed_whatever_its_lineage`;
+  `a_loader_s_environment_not_ldd_s_alone_is_no_trace`;
+  `only_ldd_s_own_environment_is_a_clean_trace`;
+  `a_desktop_session_s_environment_kept_by_sudo_is_read_whole`;
+  `ldd_s_trace_mode_is_the_kernel_s_read_at_the_exec_alone`; lot 2.8j.
 - **A file of the FIM watch list absent at the start.** Its creation is an
   event with its writer, judged as a change of the file would be. Some ways
   a watched file first appears are reported later with no writer, or not
@@ -1878,12 +1962,65 @@ lists the known false positives of each rule.
   install, took the posture to COMBAT, and NEUTRALIZE signed attempted
   kills and quarantines of benign processes (the targets had already
   exited). The `utempter` helper of `script -qec` (the terminal
-  `install.sh` needs) was a kill target too (`NN-L-FIM-019`). The
-  `alpha` profile records instead of acting, by design
+  `install.sh` needs) was a kill target too (`NN-L-FIM-019`) until lot
+  2.8j, which spares the packaged helper's own append (the entry below).
+  The `alpha` profile records instead of acting, by design
   ([`ALPHA_PROFILE.md`](ALPHA_PROFILE.md)); the harness itself ran only
-  `enforcing`. The noise and
-  COMBAT-safety work that fixes them is planned right after
-  `v0.1.2-alpha`. *Evidence:* lot 2.8a.
+  `enforcing`. The rest of the noise and COMBAT-safety work is planned
+  right after `v0.1.2-alpha`. *Evidence:* lot 2.8a;
+  `the_packaged_utempter_appending_login_records_is_no_tamper`.
+- **The exemptions of lot 2.8j trust a process's own identity, and what
+  it may still be made to do.** Each holds for one packaged program, by
+  the file the kernel executed (its device and inode at its packaged
+  path), as root where root runs it — never for a lineage or a name.
+  What remains, each needing root (or, for wtmp, the `utmp` group):
+  - `NN-L-FIM-019`: the packaged `utempter`'s append of whole records is
+    spared when the kernel's record says it made every write since the
+    file's last record; the marker is not atomic, so a write racing the
+    helper's can be lost from it. A login's own write in the same record
+    as a terminal's helper keeps the High (two writers). Other login
+    writers (`sddm-helper`, `cockpit-session`, `xrdp-sesman`, `dropbear`,
+    FTP and Samba sessions, `pppd`) are not yet known to the rule: under
+    `enforcing`, each draws High and a kill.
+  - `NN-L-FIM-025`: `dracut-install` (or the packaged `cp` it runs) copies
+    a file with the capability the file already carries; nothing compares
+    the copy's capability with the source's — a capability binary root
+    placed where dracut picks it up is copied into the image unrecorded
+    (the image is root's, in a 0700 directory). The `cp` is known by its
+    file at `/usr/bin/cp` or `/bin/cp`: where `cp` is a link of a
+    multi-call binary (uutils' coreutils, Ubuntu 26.04's default),
+    `dracut-install`'s copy without a clone keeps the High and the strip.
+    On Ubuntu 26.04 (lab of lot 2.8j) dracut's own build staged the
+    capability binary without its capability, so it drew nothing; the
+    helper run by hand into such a tree drew the strip.
+  - `R009`: the packaged preconfigure judges no package of its own: root
+    running it on a crafted package gets Low for the `config` script it
+    names.
+  - `NN-L-CHAIN-008`: code loaded into the package manager's own process
+    (a dnf plugin; an apt method or configuration; a plugin or option
+    the user running `sudo dnf` names with `-c`/`--setopt`, which is that
+    user's configuration, not root's) or into `podman pull` (a registry
+    of the caller's choosing) leaves the host unrecorded by this rule;
+    `skopeo` and `buildah` under `sudo` still draw the Medium record.
+    What identifies the transaction's own download is checked and what is
+    not: the flow's process runs a file at a package manager's path
+    (`PACKAGE_MANAGER_EXES`) or directly in `/usr/lib/apt/methods/`, the
+    device and inode the kernel executed being the host's file at that
+    path now (not a copy, not another mount namespace's file), inside a
+    root package transaction — the file is NOT checked against the
+    package database. `/usr/lib` is frozen only inside the agent's
+    trusted-installer windows, not during an ordinary `apt` run, so a
+    root shell escaped from `sudo apt-get` can add a file to
+    `/usr/lib/apt/methods/` and its flows are spared (a creation there is
+    not FIM-001's change of a file), or point apt's genuine methods at any
+    address; such a shell has other ways out of the host anyway (a
+    transient unit outside the sudo lineage).
+  *Evidence:* `a_write_of_wtmp_that_is_not_the_packaged_utempter_s_append_keeps_the_kill`;
+  `a_grant_that_is_not_dracut_s_own_copy_keeps_the_strip`;
+  `a_root_exec_from_tmp_that_is_not_debconf_s_preconfigure_keeps_the_kill`;
+  `chain008_spares_a_package_transaction_s_own_download_only`;
+  `chain008_spares_only_the_packaged_podman_s_pull_and_the_transaction`;
+  lot 2.8j.
 - **Expected on a quiet host, at Low:** one `NN-L-BPF-002` at each start
   of the agent or the watchdog; records at boot for systemd's own BPF
   programs; logrotate's daily run; on Debian 13 and Ubuntu 26.04 cloud
@@ -2308,6 +2445,33 @@ lists the known false positives of each rule.
   reached ISOLATE, on the v0.1.1-alpha tree and on the lot's; with the
   modules loaded beforehand it passed; the four modules measured by
   applying the rules with no agent running, to a chain nothing jumps to).
+- **AlmaLinux 9: COMBAT's soft egress needs its module at the agent's
+  start.** The drop of the contained slice's outbound traffic matches by
+  cgroup (`nft_socket`), a module the kernel asks for on demand, refused
+  after the agent's start for the reason above: until lot 2.8j every
+  COMBAT on such a host reported its soft egress failed (`nft` "No such
+  file or directory") and `R018` signed the refused load as High. The
+  agent now has `nft --check` its drop ruleset at its start, before its
+  programs attach: the kernel loads what the rule needs while no judge
+  runs, and nothing is applied. What remains: a rejection at the start
+  (an `nft` too old for `socket cgroupv2`, a kernel without the module)
+  is the boot's signed degradation `soft egress unavailable: …`, and each
+  COMBAT reports its soft egress failed, as before; a module removed
+  after the start (`modprobe -r nft_socket`) is refused again at the next
+  COMBAT, until the agent restarts. The check loads `nft_socket` at every
+  start, whether COMBAT ever comes or not. It is not run (signed `soft
+  egress not checked at the agent's start: …`) when the kernel's module
+  helper is not the system's `modprobe` or the modprobe configuration has
+  an `install`, `softdep` or `alias` line on its modules — a hook
+  elsewhere (`modules-load.d`, a helper a `.conf` file outside those
+  directories names) is not looked for; `nft` is waited for 3 s; a module
+  loaded while it ran beyond the drop rule's is signed by name (another
+  process's load at the same moment is named too). ISOLATE's modules are
+  not checked this way (the entry above). *Evidence:*
+  `the_start_check_carries_the_drop_rulesets_expressions`;
+  `the_soft_egress_is_checked_before_the_programs_attach`;
+  `the_start_s_check_runs_no_hook_and_names_what_it_loaded`;
+  `a_modprobe_hook_on_the_check_s_modules`; lot 2.8j.
 - **Prerequisites.** Kernel BTF (`/sys/kernel/btf/vmlinux`), `bpf` in the
   active LSM list, bpffs at `/sys/fs/bpf`, systemd, `nft`. Without the BPF
   LSM the agent refuses to start. Only the override

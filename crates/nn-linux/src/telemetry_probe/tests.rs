@@ -1372,3 +1372,78 @@ fn a_window_record_of_anyone_else_or_of_another_target_stays_signed() {
     // the child's own, last: taken
     assert!(probe.observe(&ours(CHILD, CHILD_START, e.op, target)));
 }
+
+/// Lot 2.8j: the kernel's record of a fatal signal `sig` from `sender` to
+/// the protected `target` at `ts`, let through.
+fn fatal_signal(sender: u32, target: u32, sig: u64, ts: u64) -> Event {
+    Event::FsProtectDenial {
+        pid: sender,
+        uid: 0,
+        comm: "tokio-rt-worker".into(),
+        target_dev: sig,
+        target_ino: u64::from(target),
+        operation: FsProtectOperation::FatalSignal,
+        timestamp_ns: ts,
+    }
+}
+
+/// Named test (lot 2.8j; the re-check of #688: the agent signed a
+/// `fatal_signal` Low at every round, ~1,440 a day per host): the agent's
+/// own `SIGKILL` of the round's deny target is the round's — taken, never
+/// judged (fails on main: not taken, signed), and also once the round is
+/// over (a late record). Any other fatal signal to a protected process
+/// stays judged: another sender (PID 1, the child), another target, another
+/// signal, a second record of the end, a record outside the target's
+/// lifetime (its pid another process's then), a round with no agent pid or
+/// no target.
+#[test]
+fn the_agent_s_own_end_of_the_round_s_target_is_the_round_s() {
+    // the round's end reports its unseen steps to the registry
+    let _g = degradation::TEST_LOCK.lock();
+    let probe = probe_with_round(&make_nonce().unwrap());
+    probe.set_target_window_for_tests(FROM, UNTIL);
+    for (what, e) in [
+        (
+            "before the target",
+            fatal_signal(AGENT, TARGET, 9, FROM - 1),
+        ),
+        (
+            "after the target",
+            fatal_signal(AGENT, TARGET, 9, UNTIL + 1),
+        ),
+        ("PID 1", fatal_signal(1, TARGET, 9, TS)),
+        ("the child", fatal_signal(CHILD, TARGET, 9, TS)),
+        ("another target", fatal_signal(AGENT, TARGET + 1, 9, TS)),
+        ("SIGTERM", fatal_signal(AGENT, TARGET, 15, TS)),
+        ("SIGSTOP", fatal_signal(AGENT, TARGET, 19, TS)),
+    ] {
+        assert!(!probe.observe(&e), "{what}: taken");
+    }
+    assert!(probe.observe(&fatal_signal(AGENT, TARGET, 9, TS)));
+    assert!(
+        !probe.observe(&fatal_signal(AGENT, TARGET, 9, TS + 1)),
+        "a second end is judged"
+    );
+    // a late record of the round before (its round closed)
+    let late = TelemetryProbe::for_tests(Duration::from_secs(60));
+    late.open_round_for_tests(&make_nonce().unwrap(), AGENT, EXE, window(), Some(deny()));
+    late.end_round_for_tests(&full_report(), &checks_ok(), Duration::ZERO, None);
+    assert!(late.observe(&fatal_signal(AGENT, TARGET, 9, TS)), "late");
+    // no deny run this round: no target, nothing is the round's
+    let none = TelemetryProbe::for_tests(Duration::from_secs(60));
+    none.open_round_for_tests(&make_nonce().unwrap(), AGENT, EXE, window(), None);
+    assert!(!none.observe(&fatal_signal(AGENT, TARGET, 9, TS)));
+    none.set_target_window_for_tests(0, u64::MAX);
+    assert!(
+        !none.observe(&fatal_signal(AGENT, 0, 9, TS)),
+        "pid 0 is no target"
+    );
+    // a round with no agent pid: the kernel's own signal (pid 0) is not it
+    let kernel = TelemetryProbe::for_tests(Duration::from_secs(60));
+    kernel.open_round_for_tests(&make_nonce().unwrap(), 0, EXE, window(), Some(deny()));
+    assert!(
+        !kernel.observe(&fatal_signal(0, TARGET, 9, TS)),
+        "no agent pid"
+    );
+    degradation::reset_for_tests();
+}

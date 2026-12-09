@@ -2448,6 +2448,7 @@ pub fn process_record(
                 is_dir: false,
                 moved_in: ident.moved_in,
                 appends_only: false,
+                one_writer: false,
                 truncated_by_another: false,
                 unchanged_since_read: false,
                 renamed_away: false,
@@ -2733,6 +2734,7 @@ pub fn process_record(
             is_dir: ident.is_dir,
             moved_in: ident.moved_in,
             appends_only: appends_only(raw, op),
+            one_writer: one_writer(raw, op),
             truncated_by_another,
             unchanged_since_read,
             renamed_away,
@@ -2761,6 +2763,13 @@ pub fn process_record(
 fn appends_only(raw: &FimDriftRaw, op: FimOp) -> bool {
     const BOTH: u8 = FIM_WRITE_APPEND_ONLY | FIM_WRITE_ONE_WRITER;
     op == FimOp::Modified && raw.op_flags & BOTH == BOTH
+}
+
+/// Lot 2.8j (the review of #690, F4a): a `Modified` whose kernel record says
+/// one writer made every write since the inode's last record
+/// ([`FIM_WRITE_ONE_WRITER`], `O_APPEND` or not) — `FimEvent::one_writer`.
+fn one_writer(raw: &FimDriftRaw, op: FimOp) -> bool {
+    op == FimOp::Modified && raw.op_flags & FIM_WRITE_ONE_WRITER != 0
 }
 
 /// The review of #554 (F1): the kernel's record that ANOTHER process changed
@@ -3706,6 +3715,7 @@ fn self_test_event(raw: &FimDriftRaw, inode_map: &InodePathMap) -> Event {
         is_dir: false,
         moved_in: false,
         appends_only: false,
+        one_writer: false,
         truncated_by_another: false,
         unchanged_since_read: false,
         renamed_away: false,
@@ -5013,6 +5023,17 @@ mod tests {
                 "appends already read are rsyslogd's appends"
             );
         }
+        // the review of #690 (F4a): one writer, O_APPEND or not
+        for (flags, one) in [
+            (0, false),
+            (FIM_WRITE_APPEND_ONLY, false),
+            (FIM_WRITE_ONE_WRITER, true),
+            (BOTH, true),
+        ] {
+            let fe = fx.drift(&fx.raw(rsyslogd, flags)).expect("a drift");
+            assert_eq!(fe.one_writer, one, "{flags:#x}");
+        }
+        assert!(!super::one_writer(&fx.raw(rsyslogd, BOTH), FimOp::Created));
         // the same bytes, without the kernel's record of appends by one writer
         for flags in [0, FIM_WRITE_APPEND_ONLY, FIM_WRITE_ONE_WRITER] {
             let fe = fx.drift(&fx.raw(rsyslogd, flags)).expect("a drift");
@@ -6346,6 +6367,7 @@ mod tests {
             is_dir: false,
             moved_in: false,
             appends_only: false,
+            one_writer: false,
             truncated_by_another: false,
             unchanged_since_read: false,
             renamed_away: false,
@@ -8419,6 +8441,7 @@ mod tests {
             is_dir: false,
             moved_in: false,
             appends_only: false,
+            one_writer: false,
             truncated_by_another: false,
             unchanged_since_read: false,
             renamed_away: false,
@@ -8553,6 +8576,7 @@ mod tests {
                 is_dir: false,
                 moved_in: false,
                 appends_only: true,
+                one_writer: false,
                 truncated_by_another: false,
                 unchanged_since_read: false,
                 renamed_away: false,
@@ -8774,6 +8798,7 @@ mod tests {
                 is_dir: false,
                 moved_in: false,
                 appends_only: false,
+                one_writer: false,
                 truncated_by_another: false,
                 unchanged_since_read: false,
                 renamed_away: false,
@@ -8859,6 +8884,7 @@ mod tests {
                 is_dir: false,
                 moved_in: false,
                 appends_only: false,
+                one_writer: false,
                 truncated_by_another: false,
                 unchanged_since_read: false,
                 renamed_away: false,

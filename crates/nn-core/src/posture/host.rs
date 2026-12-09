@@ -110,6 +110,25 @@ pub trait PostureHost: Copy + Default + Debug + Send + Sync + 'static {
         false
     }
 
+    /// Lot 2.8j (the review of #690, F4b): the directory `path` names
+    /// (followed) is root's and open to no one else — no bit for its group
+    /// or the others (`mktemp -d`'s 0700): no user can even reach a file in
+    /// it. `false` when it cannot be read; the portable hosts know no
+    /// owners.
+    fn dir_is_root_private<P: AsRef<Path>>(_path: P) -> bool {
+        false
+    }
+
+    /// Lot 2.8j (the re-check 1 of #690, R1): the regular file `path` names
+    /// (followed) is an ELF file whose dynamic section names a library for
+    /// auditing (`Some(true)`: `DT_AUDIT`, `DT_DEPAUDIT` — glibc's loader
+    /// loads and runs it even in its list and trace modes) or none
+    /// (`Some(false)`); `None` when it cannot be read or parsed as the
+    /// loader reads it. The portable hosts read nothing.
+    fn file_names_an_auditor<P: AsRef<Path>>(_path: P) -> Option<bool> {
+        None
+    }
+
     /// The time the host has spent suspended so far, ns: the boot clock
     /// less the monotonic clock (`CLOCK_BOOTTIME` − `CLOCK_MONOTONIC`).
     fn suspended_ns() -> u64;
@@ -279,6 +298,10 @@ pub(crate) mod testing {
     thread_local! {
         static ROOT_ONLY_DIRS: std::cell::RefCell<std::collections::HashSet<PathBuf>> =
             std::cell::RefCell::new(std::collections::HashSet::new());
+        static ROOT_PRIVATE_DIRS: std::cell::RefCell<std::collections::HashSet<PathBuf>> =
+            std::cell::RefCell::new(std::collections::HashSet::new());
+        static AUDITORS: std::cell::RefCell<std::collections::HashMap<PathBuf, bool>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
     }
 
     impl IdTestHost {
@@ -293,6 +316,35 @@ pub(crate) mod testing {
                     m.remove(path.as_ref());
                 }
             });
+        }
+
+        /// Lot 2.8j (the re-check 1 of #690, R1): what the file `path`'s
+        /// dynamic section says of auditing libraries (`Some`), or that it
+        /// cannot be read (`None`) — this thread's.
+        pub(crate) fn set_file_names_an_auditor(path: impl AsRef<Path>, names: Option<bool>) {
+            AUDITORS.with(|m| {
+                let mut m = m.borrow_mut();
+                match names {
+                    Some(n) => m.insert(path.as_ref().to_path_buf(), n),
+                    None => m.remove(path.as_ref()),
+                };
+            });
+        }
+
+        /// Lot 2.8j: the directory `path` is root's and open to no one
+        /// else (`true`: 0700, and root-only too), or not (this thread's).
+        pub(crate) fn set_dir_root_private(path: impl AsRef<Path>, private: bool) {
+            ROOT_PRIVATE_DIRS.with(|m| {
+                let mut m = m.borrow_mut();
+                if private {
+                    m.insert(path.as_ref().to_path_buf());
+                } else {
+                    m.remove(path.as_ref());
+                }
+            });
+            if private {
+                Self::set_dir_root_only(path, true);
+            }
         }
 
         /// The file at `path` has the identity `id` (`None`: none).
@@ -334,6 +386,12 @@ pub(crate) mod testing {
         fn dir_is_root_only<P: AsRef<Path>>(path: P) -> bool {
             ROOT_ONLY_DIRS.with(|m| m.borrow().contains(path.as_ref()))
         }
+        fn dir_is_root_private<P: AsRef<Path>>(path: P) -> bool {
+            ROOT_PRIVATE_DIRS.with(|m| m.borrow().contains(path.as_ref()))
+        }
+        fn file_names_an_auditor<P: AsRef<Path>>(path: P) -> Option<bool> {
+            AUDITORS.with(|m| m.borrow().get(path.as_ref()).copied())
+        }
         fn dir_ino<P: AsRef<Path>>(path: P) -> Option<u64> {
             TestHost::dir_ino(path)
         }
@@ -361,6 +419,29 @@ pub(crate) mod testing {
         }
 
         type UnlockToken = ();
+    }
+
+    /// Lot 2.8j: [`IdTestHost`] as the engine's host too — [`TestHost`]'s
+    /// window and unlock, with the files' identities a test gives them (a
+    /// rule judged on the image a packaged program ran).
+    impl PostureAgent for IdTestHost {
+        type InstallerWindow = TestWindow;
+
+        fn installer_window_open(window: &TestWindow) -> bool {
+            TestHost::installer_window_open(window)
+        }
+
+        type UnlockToken = ();
+    }
+
+    /// Lot 2.8j: [`TestHost`]'s reads.
+    impl crate::content_host::ContentHost for IdTestHost {
+        fn open_read_nofollow(path: &Path) -> io::Result<std::fs::File> {
+            TestHost::open_read_nofollow(path)
+        }
+        fn is_symlink_refusal(err: &io::Error) -> bool {
+            TestHost::is_symlink_refusal(err)
+        }
     }
 
     /// R08b (lab PR 251): the engine's tests read shipped lists through the
