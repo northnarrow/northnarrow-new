@@ -122,6 +122,10 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   "Feedback report" issue template.
 
 #### Changed
+- Lot M (dependencies, 2026-12-09): sha2 0.11.2 → 0.11.3, jiff 1.0.3 →
+  1.1.0 and rustls 0.23.46 → 0.23.48 (the export's exact pin,
+  `docs/operator/EXPORT.md` §7), the same in Cargo.lock and
+  fuzz/Cargo.lock; no behaviour change.
 - Lot M19 (the one comma rule): **the system daemons the host depends on are
   never killed or contained.** Besides PID 1, the agent, its watchdog and
   the SSH service, no response — a rule's verdict or the COMBAT ladder —
@@ -1196,6 +1200,10 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   `NN_DEBUG_EXECQ_SLOW_SWEEP_US`).
 
 #### Security
+- Lot M (dependencies, 2026-12-09): serde_json updated to 1.0.157
+  (RUSTSEC-2026-0650), in Cargo.lock, fuzz/Cargo.lock and
+  agent-ebpf/Cargo.lock; the same release fixes RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0659.
 - Lot 2.8g: **the boot chain's configuration is frozen in a window, and a
   link the pre-grant check reads is judged as the link** (the review of
   #685, F4 and F5). While a window per process tree was open, a root
