@@ -483,15 +483,21 @@ fn a_protected_entry_leaves_with_its_own_unnamed_inode() {
     std::fs::create_dir(&e).unwrap();
     let ke = key(&e);
     let map = || ProtectedInodesHandle::open(Path::new(PIN_ROOT)).expect("the pinned map");
-    let Some(ga) = generation_for(&a, &ka) else {
-        eprintln!("/var/tmp keeps no inode generation here: nothing to check");
-        return;
+    let igen = |k: ::common::wire::InodeKey| {
+        let m = aya::maps::MapData::from_pin(Path::new(PIN_ROOT).join("PROTECTED_IGEN")).unwrap();
+        let m: aya::maps::HashMap<_, [u64; 2], u32> =
+            aya::maps::HashMap::try_from(aya::maps::Map::HashMap(m)).unwrap();
+        m.get(&[k.dev, k.ino], 0).ok()
     };
+    let ga = generation_for(&a, &ka).expect("/var/tmp keeps an inode generation");
     let gc = generation_for(&c, &kc).unwrap();
     let mut m = map();
     m.register(ka, flags, Some(ga)).unwrap();
     m.register(ke, flags, generation_for(&e, &ke)).unwrap();
+    // over another generation: the registration's own, after a grace
+    m.register(kb, flags, Some(1)).unwrap();
     m.register(kb, flags, generation_for(&b, &kb)).unwrap();
+    assert_eq!(igen(kb), generation_for(&b, &kb), "the later generation");
     m.register(kc, flags, Some(gc.wrapping_add(1))).unwrap();
     m.register(kd, flags, generation_for(&d, &kd)).unwrap();
     m.register(kd, flags, None).unwrap();
@@ -515,12 +521,13 @@ fn a_protected_entry_leaves_with_its_own_unnamed_inode() {
     std::fs::remove_file(&d).unwrap();
     std::thread::sleep(Duration::from_secs(1));
     let mut m = map();
+    // a release takes the generation with the entry
     let kept = [("evicted", kb), ("another generation", kc), ("none", kd)].map(|(what, k)| {
         let kept = m.contains(k);
         let _ = m.remove(k);
-        (what, kept)
+        (what, kept, igen(k))
     });
-    assert!(kept.iter().all(|(_, k)| *k), "{kept:?}");
+    assert!(kept.iter().all(|(_, k, g)| *k && g.is_none()), "{kept:?}");
     let _ = std::fs::remove_file(&b);
 
     // an earlier start's generation goes at the next start's prune, with its entry
@@ -532,12 +539,6 @@ fn a_protected_entry_leaves_with_its_own_unnamed_inode() {
     let fx = Fixture::setup();
     fx.wait_for_log("keys of earlier boots removed");
     drop(fx);
-    let igen = aya::maps::MapData::from_pin(Path::new(PIN_ROOT).join("PROTECTED_IGEN")).unwrap();
-    let igen: aya::maps::HashMap<_, [u64; 2], u32> =
-        aya::maps::HashMap::try_from(aya::maps::Map::HashMap(igen)).unwrap();
     assert!(!map().contains(stale), "an earlier start's entry kept");
-    assert!(
-        igen.get(&[stale.dev, stale.ino], 0).is_err(),
-        "an earlier start's generation kept"
-    );
+    assert_eq!(igen(stale), None, "an earlier start's generation kept");
 }

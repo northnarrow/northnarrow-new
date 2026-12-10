@@ -2069,9 +2069,11 @@ pub fn protected_remove_acl_deny(ctx: LsmContext) -> i32 {
 /// [`PROTECTED_INODES`] entry goes when it has no name left and its
 /// generation is the one recorded for that entry ([`PROTECTED_IGEN`]). A
 /// cached inode evicted keeps a name; a file system that frees the number
-/// before this hook runs gives the next file another generation, so its
-/// entry stays. Fields unread or offsets unresolved: nothing removed.
-/// Refuses nothing.
+/// before this hook runs gives the next file another generation. The entry
+/// goes before its generation: a registration that finds another generation
+/// recorded waits for this program's runs to end (an RCU grace period)
+/// before it writes its entry, so the next file's entry stays. Fields unread
+/// or offsets unresolved: nothing removed. Refuses nothing.
 #[lsm(hook = "inode_free_security")]
 pub fn protected_inode_free(ctx: LsmContext) -> i32 {
     // SAFETY: the inode read through the helpers only; lookups and deletes

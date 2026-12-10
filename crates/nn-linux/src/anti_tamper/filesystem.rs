@@ -3154,16 +3154,45 @@ pub fn generation_for(path: &Path, key: &InodeKey) -> Option<u32> {
 }
 
 /// `key`'s generation in `PROTECTED_IGEN`, written before its entry: one of
-/// an earlier registration on that number never stays.
+/// an earlier registration on that number never stays. Where the map held
+/// another, the clean-up of the inode it was recorded for may have read it
+/// and not yet removed the key (its entry, then its generation): once that
+/// run has ended (an RCU grace period) the generation is written again, so
+/// the entry written next is never that clean-up's to remove.
 fn write_igen<T: std::borrow::BorrowMut<MapData>>(
     map: &mut AyaHashMap<T, AyaInodeKey, u32>,
     key: &InodeKey,
     igen: Option<u32>,
 ) {
     let k = AyaInodeKey(*key);
+    let replaced = igen_replaced(map.get(&k, 0).ok(), igen);
     if igen.is_none_or(|g| map.insert(&k, &g, 0).is_err()) {
+        if igen.is_some() {
+            igen_lost(key);
+        }
         let _ = map.remove(&k);
     }
+    if replaced {
+        antitamper_bpf::quiesce();
+        write_igen(map, key, igen);
+    }
+}
+
+/// Whether `PROTECTED_IGEN` held (`had`), for a key registered with `igen`,
+/// another generation.
+fn igen_replaced(had: Option<u32>, igen: Option<u32>) -> bool {
+    had.is_some_and(|h| Some(h) != igen)
+}
+
+/// A generation not recorded is said: its entry then leaves at a start's
+/// prune, not with its inode.
+fn igen_lost(key: &InodeKey) {
+    warn!(
+        dev = key.dev,
+        ino = key.ino,
+        "anti-tamper FS: {PROTECTED_IGEN_MAP} not written — this entry leaves at a start's \
+         prune, not with its inode"
+    );
 }
 
 /// `key`'s flags in `PROTECTED_INODES` now, when it is there.
@@ -3383,8 +3412,10 @@ impl ProtectedInodesHandle {
 
     /// `igen`: [`generation_for`] the object `key` was read from.
     pub fn register(&mut self, key: InodeKey, flags: u8, igen: Option<u32>) -> Result<()> {
-        if let Some(m) = self.igen.as_mut() {
-            write_igen(m, &key, igen);
+        match self.igen.as_mut() {
+            Some(m) => write_igen(m, &key, igen),
+            None if igen.is_some() => igen_lost(&key),
+            None => {}
         }
         self.map
             .insert(&AyaInodeKey(key), &flags, 0)
@@ -3411,6 +3442,9 @@ impl ProtectedInodesHandle {
     }
 
     pub fn remove(&mut self, key: InodeKey) -> Result<()> {
+        if let Some(m) = self.igen.as_mut() {
+            let _ = m.remove(&AyaInodeKey(key));
+        }
         self.map.remove(&AyaInodeKey(key)).with_context(|| {
             format!(
                 "removing stale (dev={}, ino={}) from {PROTECTED_INODES_MAP}",
@@ -3655,6 +3689,21 @@ mod tests {
         let f = shm.path().join("f");
         std::fs::write(&f, b"x").unwrap();
         assert_eq!(generation_for(&f, &key(&f, false)), None, "tmpfs");
+    }
+
+    /// A registration waits for the clean-up's runs only over another
+    /// generation recorded for its key: its own or none needs no wait.
+    #[test]
+    fn a_registration_waits_only_over_another_generation() {
+        for (had, igen, waits) in [
+            (None, None, false),
+            (None, Some(7), false),
+            (Some(7), Some(7), false),
+            (Some(7), Some(8), true),
+            (Some(7), None, true),
+        ] {
+            assert_eq!(igen_replaced(had, igen), waits, "{had:?} {igen:?}");
+        }
     }
 
     /// Lot 2.3b (the privileged suites of #654): the admin socket is

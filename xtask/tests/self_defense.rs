@@ -3756,3 +3756,136 @@ fn the_role_of_an_executable_is_ours_then_an_upgrades_successor() {
     let frozen = &frozen[..frozen.find(';').unwrap()];
     assert!(!frozen.contains("SUCCESSOR_EXE_INODES"), "{frozen}");
 }
+
+/// The protected entries' clean-up at the inode's destruction removes an
+/// entry before its generation; a registration writes the generation before
+/// the entry and, over another one, waits for the clean-up's runs to end (an
+/// RCU grace) and writes it again; a release takes the generation with the
+/// entry. Every registration of an object on a disk passes the generation of
+/// the object it read: `None` only for bpffs pins, links, the runtime targets
+/// and kernfs cgroups.
+#[test]
+fn a_protected_entry_s_generation_is_written_first_and_waited_for() {
+    let e = code("agent-ebpf/src/inode_protect.rs");
+    in_order(
+        body(&e, "protected_inode_free"),
+        &[
+            "PROTECTED_IGEN.get(&key)",
+            "PROTECTED_INODES.remove(&key)",
+            "PROTECTED_IGEN.remove(&key)",
+        ],
+    )
+    .unwrap();
+    let fs = support::production(&code("crates/nn-linux/src/anti_tamper/filesystem.rs"));
+    in_order(
+        body(&fs, "write_igen"),
+        &[
+            "let replaced = igen_replaced(map.get(&k, 0).ok(), igen);",
+            "map.insert(&k, &g, 0)",
+            "if replaced {\n        antitamper_bpf::quiesce();\n        write_igen(map, key, igen);",
+        ],
+    )
+    .unwrap();
+    // a generation not recorded is said
+    in_order(
+        body(&fs, "write_igen"),
+        &["if igen.is_some() {\n            igen_lost(key);"],
+    )
+    .unwrap();
+    assert!(body(&fs, "igen_lost").contains("warn!("));
+    in_order(body(&fs, "insert_inode"), &["write_igen(", "map.insert("]).unwrap();
+    in_order(
+        body(&fs, "register"),
+        &[
+            "Some(m) => write_igen(m, &key, igen),",
+            "None if igen.is_some() => igen_lost(&key),",
+            "self.map\n            .insert(",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&fs, "remove"),
+        &["let _ = m.remove(", "self.map.remove("],
+    )
+    .unwrap();
+    assert!(body(&fs, "take_protected_inodes_map").contains(".take_map(PROTECTED_IGEN_MAP)"));
+    let a = code("antitamper-bpf/src/lib.rs");
+    in_order(
+        body(&a, "protect_for_role"),
+        &[
+            "if g.remove(&PodInodeKey(key)).is_ok() {\n                quiesce();",
+            "open(cgroup_guard::PROTECTED_INODES_MAP_NAME)?\n        .insert(",
+        ],
+    )
+    .unwrap();
+    let m = code("crates/nn-linux/src/install_manifest.rs");
+    in_order(
+        body(&m, "adopt_pending"),
+        &[
+            "let igen = crate::anti_tamper::trusted_installer::generation_of(&copy);",
+            "protect(key, igen.ok().flatten())?;",
+        ],
+    )
+    .unwrap();
+    // the last top-level argument of the call whose `(` starts `s`
+    let last_arg = |s: &str| -> String {
+        let (mut depth, mut from) = (0, 1);
+        for (i, c) in s.char_indices() {
+            match c {
+                '(' | '{' | '[' => depth += 1,
+                ')' | '}' | ']' if depth == 1 => {
+                    return s[from..i].trim().trim_end_matches(',').trim().to_string();
+                }
+                ')' | '}' | ']' => depth -= 1,
+                ',' if depth == 1 && !s[i + 1..].trim_start().starts_with(')') => from = i + 1,
+                _ => {}
+            }
+        }
+        panic!("an unclosed call")
+    };
+    let none_sites = [
+        "register_bpffs_pins",
+        "register_enablement_links",
+        "register_cgroup_inode",
+        "register_runtime_inodes",
+    ];
+    let mut sites = Vec::new();
+    for rel in [
+        "crates/nn-linux/src/anti_tamper/filesystem.rs",
+        "crates/nn-linux/src/own_dropins.rs",
+        "agent/src/cow/protect.rs",
+    ] {
+        let src = support::production(&code(rel));
+        for call in ["register_inode(", ".register("] {
+            for (i, _) in src.match_indices(call) {
+                if src[..i].ends_with("fn ") {
+                    continue;
+                }
+                let f = src[..i].rfind("fn ").unwrap();
+                let name = &src[f + 3..][..src[f + 3..].find(['(', '<']).unwrap()];
+                let arg = last_arg(&src[i + call.len() - 1..]);
+                let ok = match arg.as_str() {
+                    "None" => none_sites.contains(&name),
+                    "igen" => {
+                        let before = &src[f..i];
+                        before.contains("|k, igen|")
+                            || before.rfind("let igen = ").is_some_and(|j| {
+                                before[j..]
+                                    .split(';')
+                                    .next()
+                                    .unwrap()
+                                    .contains("generation_for(")
+                            })
+                    }
+                    a => a.starts_with("generation_for("),
+                };
+                assert!(ok, "{rel}: {name} registers with {arg}");
+                sites.push(name.to_string());
+            }
+        }
+    }
+    assert_eq!(sites.len(), 20, "a new registration point: {sites:?}");
+    for n in none_sites {
+        assert_eq!(sites.iter().filter(|s| *s == n).count(), 1, "{n}");
+    }
+}

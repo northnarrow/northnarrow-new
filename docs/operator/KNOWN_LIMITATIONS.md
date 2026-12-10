@@ -212,10 +212,16 @@ how.
   kernel refuses that clean-up (signed at the start), and in a previous
   version's set that has none (an upgrade from a build before this
   release), it lasts until the agent's next start, or that set's release:
-  a new file given its number can be refused meanwhile. *For you:* check the
-  package's origin before installing (§6.1 of the guide), and never leave
-  our package unpacked and unconfigured (`dpkg --unpack` alone, an apt run
-  stopped by another package's failure): complete it with
+  a new file given its number can be refused meanwhile. So does the entry of
+  a file whose generation was changed after its protection
+  (`FS_IOC_SETVERSION`, ext4 without `metadata_csum`), and every entry where
+  the start could not locate the inode's link count or generation (not said
+  at the start). A second name made for a protected file (a hard link) is
+  protected like the first: it cannot be removed outside a window.
+  *For you:* check the package's origin before installing (§6.1 of the
+  guide), and never leave our package unpacked and unconfigured
+  (`dpkg --unpack` alone, an apt run stopped by another package's
+  failure): complete it with
   `dpkg --configure -a` at once.
   The **pending install manifest** (lot 2.4d) is what the next boot trusts
   in that gap, and it is not among the files any root can rewrite there:
