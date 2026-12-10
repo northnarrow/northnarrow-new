@@ -439,7 +439,10 @@ fn new_entries_and_xattrs_are_allowed_inside_the_window() {
 /// An entry of the protected inodes leaves when its own inode is destroyed
 /// with no name left, and only then: a cached inode evicted, an entry
 /// recorded with another generation, or with none (a later registration
-/// without one replaces an earlier one's), stays.
+/// without one replaces an earlier one's), stays. The program a start pinned
+/// does it with no agent running (a set left behind); the maps are touched
+/// only then, as a live agent answers another process's handle on them
+/// (`NN-L-BPF-002`, then COMBAT).
 #[test]
 #[ignore = "requires root + bpf LSM; lab: nn-lab.sh test-ignored"]
 fn a_protected_entry_leaves_with_its_own_unnamed_inode() {
@@ -450,6 +453,13 @@ fn a_protected_entry_leaves_with_its_own_unnamed_inode() {
     let _eni = EniIptablesGuard::install();
     let fx = Fixture::setup();
     fx.wait_for_log("the protected entries' clean-up attached");
+    drop(fx);
+    assert!(
+        Path::new(PIN_ROOT)
+            .join("link_inode_free_security")
+            .exists(),
+        "the clean-up's link is pinned"
+    );
     let dir = tempfile::tempdir_in("/var/tmp").expect("a directory on the disk");
     let made = |name: &str| {
         let p = dir.path().join(name);
@@ -528,9 +538,9 @@ fn a_protected_entry_leaves_with_its_own_unnamed_inode() {
         ino: u64::MAX - 7,
     };
     map().register(stale, flags, Some(1)).unwrap();
-    drop(fx);
     let fx = Fixture::setup();
     fx.wait_for_log("keys of earlier boots removed");
+    drop(fx);
     let igen = aya::maps::MapData::from_pin(Path::new(PIN_ROOT).join("PROTECTED_IGEN")).unwrap();
     let igen: aya::maps::HashMap<_, [u64; 2], u32> =
         aya::maps::HashMap::try_from(aya::maps::Map::HashMap(igen)).unwrap();
