@@ -2803,6 +2803,18 @@ pub const fn fs_protect_entry_dies(nlink: Option<u32>, igen: Option<u32>, record
     matches!((nlink, igen), (Some(0), Some(g)) if g == recorded)
 }
 
+/// A protected inode destroyed with no name left, of the generation its
+/// entry recorded: the clean-up's report to the agent, which removes the
+/// entry while that generation is still the one recorded.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "std", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct InodeFreed {
+    pub key: InodeKey,
+    pub generation: u32,
+    pub _pad: u32,
+}
+
 /// Audit record emitted whenever a Tappa 7 inode-protection LSM hook
 /// returns `-EPERM`. The denial is the security event — userland
 /// raises a WARN and feeds the agent's posture machine.

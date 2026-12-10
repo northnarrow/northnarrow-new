@@ -3757,46 +3757,57 @@ fn the_role_of_an_executable_is_ours_then_an_upgrades_successor() {
     assert!(!frozen.contains("SUCCESSOR_EXE_INODES"), "{frozen}");
 }
 
-/// The protected entries' clean-up at the inode's destruction removes an
-/// entry before its generation; a registration writes the generation before
-/// the entry and, over another one, waits for the clean-up's runs to end (an
-/// RCU grace) and writes it again; a release takes the generation with the
-/// entry. Every registration of an object on a disk passes the generation of
-/// the object it read: `None` only for bpffs pins, links, the runtime targets
-/// and kernfs cgroups.
+/// The protected entries' clean-up at the inode's destruction: the kernel
+/// reports (a ring with no room counts the loss and keeps the entry), and
+/// removes an entry itself only in a set its agent handed over; the agent
+/// compares and removes under the lock every registration of its process
+/// takes, and puts back a role's entry (the watchdog's process registers it
+/// outside that lock). The handed-over switch is set at the agent's exit
+/// after an upgrade's stop, the lock kept. No wait for the kernel anywhere.
+/// Every registration of an object on a disk, in any product file, passes
+/// the generation of the object it read (`None` only for bpffs pins, links,
+/// the runtime targets and kernfs cgroups), and the entry map is opened only
+/// where it always was.
 #[test]
-fn a_protected_entry_s_generation_is_written_first_and_waited_for() {
+fn a_protected_entry_is_removed_by_its_one_writer() {
     let e = code("agent-ebpf/src/inode_protect.rs");
     in_order(
         body(&e, "protected_inode_free"),
         &[
             "PROTECTED_IGEN.get(&key)",
-            "PROTECTED_INODES.remove(&key)",
-            "PROTECTED_IGEN.remove(&key)",
+            "if !fs_protect_entry_dies(",
+            "return 0;",
+            "if PROTECTED_FREE_ALONE.get(0) == Some(&1) {",
+            "let _ = PROTECTED_INODES.remove(&key);",
+            "let _ = PROTECTED_IGEN.remove(&key);",
+            "} else if PROTECTED_FREE_EVENTS\n            .output(&InodeFreed { key, generation, _pad: 0 }, 0)\n            .is_err()",
+            "crate::drops::bump(northnarrow_common::ring_drops::ring_slot::PROTECTED_FREE);",
         ],
     )
     .unwrap();
+    assert_eq!(e.matches("PROTECTED_INODES.remove(").count(), 1);
+    assert!(e.contains("static PROTECTED_FREE_ALONE: Array<u32> = Array::with_max_entries(1, 0);"));
     let fs = support::production(&code("crates/nn-linux/src/anti_tamper/filesystem.rs"));
+    let w = body(&fs, "write_igen");
     in_order(
-        body(&fs, "write_igen"),
-        &[
-            "let replaced = igen_replaced(map.get(&k, 0).ok(), igen);",
-            "map.insert(&k, &g, 0)",
-            "if replaced {\n        antitamper_bpf::quiesce();\n        write_igen(map, key, igen);",
-        ],
-    )
-    .unwrap();
-    // a generation not recorded is said
-    in_order(
-        body(&fs, "write_igen"),
-        &["if igen.is_some() {\n            igen_lost(key);"],
+        w,
+        &["map.insert(&k, &g, 0)", "igen_lost(key);", "map.remove(&k)"],
     )
     .unwrap();
     assert!(body(&fs, "igen_lost").contains("warn!("));
-    in_order(body(&fs, "insert_inode"), &["write_igen(", "map.insert("]).unwrap();
+    in_order(
+        body(&fs, "insert_inode"),
+        &[
+            "let _w = ENTRY_WRITES.lock();",
+            "write_igen(",
+            "map.insert(",
+        ],
+    )
+    .unwrap();
     in_order(
         body(&fs, "register"),
         &[
+            "let _w = ENTRY_WRITES.lock();",
             "Some(m) => write_igen(m, &key, igen),",
             "None if igen.is_some() => igen_lost(&key),",
             "self.map\n            .insert(",
@@ -3804,17 +3815,69 @@ fn a_protected_entry_s_generation_is_written_first_and_waited_for() {
     )
     .unwrap();
     in_order(
-        body(&fs, "remove"),
-        &["let _ = m.remove(", "self.map.remove("],
+        body(&fs, "forget"),
+        &[
+            "let _w = ENTRY_WRITES.lock();",
+            "if g.get(&k, 0).ok() != Some(freed.generation) {\n            return false;",
+            "let _ = self.map.remove(&k);",
+            "let _ = g.remove(&k);",
+            "if roles.get(&k, 0).is_ok() {",
+            "self.map.insert(&k, &antitamper_bpf::ROLE_ENTRY_FLAGS, 0)",
+        ],
     )
     .unwrap();
+    in_order(
+        body(&fs, "hand_over_clean_up"),
+        &[
+            "if !HANDED_OVER.load(",
+            "return;",
+            "let mut w = ENTRY_WRITES.lock();",
+            "alone.set(0, &1, 0)",
+            "std::mem::forget(w);",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&fs, "clean_up_freed"),
+        &[
+            "take(ebpf, \"PROTECTED_FREE_EVENTS\")",
+            "take(ebpf, \"PROTECTED_FREE_ALONE\")",
+            "*ENTRY_WRITES.lock() = Some(aya::maps::Array::try_from(alone)?);",
+            "entries.forget(f, &roles)",
+        ],
+    )
+    .unwrap();
+    assert!(
+        body(&fs, "attach").contains(".and_then(|()| clean_up_freed(ebpf, pin_root))"),
+        "the clean-up's thread with its program"
+    );
     assert!(body(&fs, "take_protected_inodes_map").contains(".take_map(PROTECTED_IGEN_MAP)"));
+    let window = code("agent/src/admin/handlers/window.rs");
+    in_order(
+        &window,
+        &[
+            "s.fire()",
+            "if let Some(m) = &handover {",
+            "nn_linux::anti_tamper::filesystem::note_handover();",
+        ],
+    )
+    .unwrap();
+    let boot = code("agent/src/boot/mod.rs");
+    in_order(
+        body(&boot, "main"),
+        &[
+            "runtime.shutdown_timeout(",
+            "stop.finish();",
+            "nn_linux::anti_tamper::filesystem::hand_over_clean_up();",
+        ],
+    )
+    .unwrap();
     let a = code("antitamper-bpf/src/lib.rs");
     in_order(
         body(&a, "protect_for_role"),
         &[
-            "if g.remove(&PodInodeKey(key)).is_ok() {\n                quiesce();",
-            "open(cgroup_guard::PROTECTED_INODES_MAP_NAME)?\n        .insert(",
+            "let _ = g.remove(&PodInodeKey(key));",
+            "open(cgroup_guard::PROTECTED_INODES_MAP_NAME)?\n        .insert(&PodInodeKey(key), &ROLE_ENTRY_FLAGS, 0)",
         ],
     )
     .unwrap();
@@ -3827,6 +3890,10 @@ fn a_protected_entry_s_generation_is_written_first_and_waited_for() {
         ],
     )
     .unwrap();
+    for src in [&fs, &a] {
+        assert!(!src.contains("quiesce") && !src.contains("membarrier"));
+    }
+    let product = support::product_code(&repo_root());
     // the last top-level argument of the call whose `(` starts `s`
     let last_arg = |s: &str| -> String {
         let (mut depth, mut from) = (0, 1);
@@ -3843,6 +3910,11 @@ fn a_protected_entry_s_generation_is_written_first_and_waited_for() {
         }
         panic!("an unclosed call")
     };
+    // the name of the function `src[..i]` ends in
+    let fn_at = |src: &str, i: usize| -> String {
+        let f = src[..i].rfind("fn ").unwrap();
+        src[f + 3..][..src[f + 3..].find(['(', '<']).unwrap()].to_string()
+    };
     let none_sites = [
         "register_bpffs_pins",
         "register_enablement_links",
@@ -3850,25 +3922,26 @@ fn a_protected_entry_s_generation_is_written_first_and_waited_for() {
         "register_runtime_inodes",
     ];
     let mut sites = Vec::new();
-    for rel in [
-        "crates/nn-linux/src/anti_tamper/filesystem.rs",
-        "crates/nn-linux/src/own_dropins.rs",
-        "agent/src/cow/protect.rs",
-    ] {
-        let src = support::production(&code(rel));
-        for call in ["register_inode(", ".register("] {
+    for (rel, src) in &product {
+        if !["ProtectedInodesHandle", "InodeMap", "register_inode("]
+            .iter()
+            .any(|n| src.contains(n))
+        {
+            continue;
+        }
+        for call in ["register_inode(", ".register(", "::register("] {
             for (i, _) in src.match_indices(call) {
                 if src[..i].ends_with("fn ") {
                     continue;
                 }
-                let f = src[..i].rfind("fn ").unwrap();
-                let name = &src[f + 3..][..src[f + 3..].find(['(', '<']).unwrap()];
+                let name = fn_at(src, i);
                 let arg = last_arg(&src[i + call.len() - 1..]);
+                let before = &src[src[..i].rfind("fn ").unwrap()..i];
                 let ok = match arg.as_str() {
-                    "None" => none_sites.contains(&name),
+                    "None" => none_sites.contains(&name.as_str()),
                     "igen" => {
-                        let before = &src[f..i];
                         before.contains("|k, igen|")
+                            || before.contains("igen: Option<u32>,\n    ) -> anyhow::Result<()> {")
                             || before.rfind("let igen = ").is_some_and(|j| {
                                 before[j..]
                                     .split(';')
@@ -3880,12 +3953,55 @@ fn a_protected_entry_s_generation_is_written_first_and_waited_for() {
                     a => a.starts_with("generation_for("),
                 };
                 assert!(ok, "{rel}: {name} registers with {arg}");
-                sites.push(name.to_string());
+                sites.push(name);
             }
         }
     }
-    assert_eq!(sites.len(), 20, "a new registration point: {sites:?}");
+    assert_eq!(sites.len(), 21, "a new registration point: {sites:?}");
     for n in none_sites {
         assert_eq!(sites.iter().filter(|s| *s == n).count(), 1, "{n}");
     }
+    // where the entry map is opened: no write past the registrations above
+    let mut opened = Vec::new();
+    for (rel, src) in &product {
+        for needle in [
+            "PROTECTED_INODES_MAP)",
+            "PROTECTED_INODES_MAP_NAME)",
+            "\"PROTECTED_INODES\")",
+        ] {
+            for (i, _) in src.match_indices(needle) {
+                opened.push(format!("{rel}: {}", fn_at(src, i)));
+            }
+        }
+    }
+    opened.sort();
+    opened.dedup();
+    assert_eq!(
+        opened,
+        [
+            "antitamper-bpf/src/cgroup_guard.rs: protect_unit_cgroup",
+            "antitamper-bpf/src/cgroup_guard.rs: release_keys",
+            "antitamper-bpf/src/lib.rs: protect_for_role",
+            "crates/nn-linux/src/anti_tamper/cgroup_guard.rs: preregister_own_cgroup",
+            "crates/nn-linux/src/anti_tamper/filesystem.rs: inode_flags",
+            "crates/nn-linux/src/anti_tamper/filesystem.rs: insert_inode",
+            "crates/nn-linux/src/anti_tamper/filesystem.rs: open",
+            "crates/nn-linux/src/anti_tamper/filesystem.rs: prune_stale_inodes",
+            "crates/nn-linux/src/anti_tamper/filesystem.rs: take_protected_inodes_map",
+            "crates/nn-linux/src/boot/continuity.rs: previous_agent",
+        ],
+        "the entry map opened somewhere new"
+    );
+    let handle_inserts: Vec<String> = fs
+        .match_indices("self.map.insert(")
+        .chain(fs.match_indices("self.map\n            .insert("))
+        .map(|(i, _)| fn_at(&fs, i))
+        .collect();
+    assert_eq!(handle_inserts.len(), 2, "{handle_inserts:?}");
+    assert!(
+        handle_inserts
+            .iter()
+            .all(|n| n == "register" || n == "forget"),
+        "{handle_inserts:?}"
+    );
 }

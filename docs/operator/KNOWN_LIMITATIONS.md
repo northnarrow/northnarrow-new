@@ -204,15 +204,18 @@ how.
   purge path —, and so does a file system with no generation, said in the
   journal at the start, not signed). A protected file's entry is keyed by
   device and inode. On ext4, XFS, Btrfs and F2FS an entry leaves with its
-  file when the file system frees it (in every set: the running agent's, a
-  handover's previous one, one left with no agent). Elsewhere (ZFS
+  file when the file system frees it: the kernel reports the file to the
+  running agent, which removes the entry, and in a set handed over to an
+  upgrade's successor the kernel removes it itself. Elsewhere (ZFS
   included), for a symbolic link (the units' enablement links), for the
   watchdog's witness chain, for a file that stops existing without being
-  freed (an unmounted file system, a deleted Btrfs subvolume), where the
-  kernel refuses that clean-up (signed at the start), and in a previous
-  version's set that has none (an upgrade from a build before this
-  release), it lasts until the agent's next start, or that set's release:
-  a new file given its number can be refused meanwhile. So does the entry of
+  freed (an unmounted file system, a deleted Btrfs subvolume), in a set left
+  with no agent (a crash, a stop that is no upgrade's), for a report the
+  kernel had no room for (counted: `protected_free` among the ring losses of
+  `nn-admin status`), where the kernel refuses that clean-up (signed at the
+  start), and in a previous version's set that has none (an upgrade from a
+  build before this release), it lasts until the agent's next start, or
+  that set's release: a new file given its number can be refused meanwhile. So does the entry of
   a file whose generation was changed after its protection
   (`FS_IOC_SETVERSION`, ext4 without `metadata_csum`), and every entry where
   the start could not locate the inode's link count or generation (not said

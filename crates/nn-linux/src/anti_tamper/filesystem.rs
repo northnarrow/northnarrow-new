@@ -628,9 +628,10 @@ pub(crate) const MODULE_LOCK_PROGRAM: (&str, &str) = ("module_lock_observe", "fi
 
 /// A protected entry leaves with its inode (`protected_inode_free`, on
 /// `inode_free_security`, refuses nothing): pinned in the root like the
-/// deny hooks, so it also runs with no agent and in a handover's previous
-/// set. A failed attach is an observe failure (signed): an entry then
-/// lasts until the next start's prune.
+/// deny hooks; it reports to this start's [`clean_up_freed`], and in a set
+/// handed over to an upgrade's successor removes the entries itself. A
+/// failed attach is an observe failure (signed): an entry then lasts until
+/// the next start's prune.
 pub(crate) const INODE_FREE_PROGRAM: (&str, &str) = ("protected_inode_free", "inode_free_security");
 
 /// Attach outcome of the FS deny + observe hook sets (audit
@@ -985,7 +986,9 @@ pub(crate) fn attach(
         );
     }
     let (program, hook) = INODE_FREE_PROGRAM;
-    match super::reattach_fresh(ebpf, program, hook, btf, pin_root) {
+    match super::reattach_fresh(ebpf, program, hook, btf, pin_root)
+        .and_then(|()| clean_up_freed(ebpf, pin_root))
+    {
         Ok(()) => info!(
             program,
             hook, "anti-tamper FS: the protected entries' clean-up attached"
@@ -3154,34 +3157,82 @@ pub fn generation_for(path: &Path, key: &InodeKey) -> Option<u32> {
 }
 
 /// `key`'s generation in `PROTECTED_IGEN`, written before its entry: one of
-/// an earlier registration on that number never stays. Where the map held
-/// another, the clean-up of the inode it was recorded for may have read it
-/// and not yet removed the key (its entry, then its generation): once that
-/// run has ended (an RCU grace period) the generation is written again, so
-/// the entry written next is never that clean-up's to remove.
+/// an earlier registration on that number never stays.
 fn write_igen<T: std::borrow::BorrowMut<MapData>>(
     map: &mut AyaHashMap<T, AyaInodeKey, u32>,
     key: &InodeKey,
     igen: Option<u32>,
 ) {
     let k = AyaInodeKey(*key);
-    let replaced = igen_replaced(map.get(&k, 0).ok(), igen);
     if igen.is_none_or(|g| map.insert(&k, &g, 0).is_err()) {
         if igen.is_some() {
             igen_lost(key);
         }
         let _ = map.remove(&k);
     }
-    if replaced {
-        antitamper_bpf::quiesce();
-        write_igen(map, key, igen);
-    }
 }
 
-/// Whether `PROTECTED_IGEN` held (`had`), for a key registered with `igen`,
-/// another generation.
-fn igen_replaced(had: Option<u32>, igen: Option<u32>) -> bool {
-    had.is_some_and(|h| Some(h) != igen)
+/// Held by every registration of this process and by the clean-up of a
+/// destroyed inode's entry ([`ProtectedInodesHandle::forget`]): no
+/// registration between its compare and its removal. Holds the object's
+/// `PROTECTED_FREE_ALONE` ([`hand_over_clean_up`]).
+static ENTRY_WRITES: parking_lot::Mutex<Option<aya::maps::Array<MapData, u32>>> =
+    parking_lot::Mutex::new(None);
+
+/// Set at an upgrade's controlled stop ([`hand_over_clean_up`]).
+static HANDED_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// This stop hands its set over to an upgrade's successor.
+pub fn note_handover() {
+    HANDED_OVER.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// At the agent's exit after [`note_handover`]: the lock kept, no
+/// registration of this process follows, and the set's program removes the
+/// entries itself — a start after a handover pins into a fresh root, so no
+/// one registers into these maps again.
+pub fn hand_over_clean_up() {
+    if !HANDED_OVER.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let mut w = ENTRY_WRITES.lock();
+    if let Some(alone) = w.as_mut() {
+        let _ = alone.set(0, &1, 0);
+    }
+    std::mem::forget(w);
+}
+
+/// The destroyed inodes' reports (`protected_inode_free`), read on a thread
+/// of their own ([`ProtectedInodesHandle::forget`]).
+fn clean_up_freed(ebpf: &mut Ebpf, pin_root: Option<&Path>) -> Result<()> {
+    let root = pin_root.ok_or_else(|| anyhow!("no pin root"))?;
+    let take = |ebpf: &mut Ebpf, name: &str| {
+        ebpf.take_map(name)
+            .ok_or_else(|| anyhow!("map {name} missing from eBPF object"))
+    };
+    let mut ring = aya::maps::RingBuf::try_from(take(ebpf, "PROTECTED_FREE_EVENTS")?)?;
+    let alone = take(ebpf, "PROTECTED_FREE_ALONE")?;
+    *ENTRY_WRITES.lock() = Some(aya::maps::Array::try_from(alone)?);
+    let mut entries = ProtectedInodesHandle::open(root)?;
+    let roles = MapData::from_pin(root.join(antitamper_bpf::ROLE_WRITE_INODES_MAP_NAME))?;
+    let roles = AyaHashMap::<MapData, AyaInodeKey, u8>::try_from(AyaMap::HashMap(roles))?;
+    crate::sensors::pump::PumpThread::spawn("entry_free", move |_| {
+        loop {
+            while let Some(r) = ring.next() {
+                if let Ok(f) = bytemuck::try_from_bytes::<common::wire::InodeFreed>(&r) {
+                    if entries.forget(f, &roles) {
+                        info!(
+                            dev = f.key.dev,
+                            ino = f.key.ino,
+                            "anti-tamper FS: a destroyed inode's entry removed"
+                        );
+                    }
+                }
+            }
+            crate::sensors::pump::wait_readable(ring.as_raw_fd(), -1)?;
+        }
+    })?;
+    Ok(())
 }
 
 /// A generation not recorded is said: its entry then leaves at a start's
@@ -3203,6 +3254,7 @@ fn inode_flags(ebpf: &mut Ebpf, key: &InodeKey) -> Option<u8> {
 }
 
 fn insert_inode(ebpf: &mut Ebpf, key: &InodeKey, flags: u8, igen: Option<u32>) -> Result<()> {
+    let _w = ENTRY_WRITES.lock();
     if let Some(m) = ebpf.map_mut(PROTECTED_IGEN_MAP) {
         if let Ok(mut m) = AyaHashMap::<&mut MapData, AyaInodeKey, u32>::try_from(m) {
             write_igen(&mut m, key, igen);
@@ -3412,6 +3464,7 @@ impl ProtectedInodesHandle {
 
     /// `igen`: [`generation_for`] the object `key` was read from.
     pub fn register(&mut self, key: InodeKey, flags: u8, igen: Option<u32>) -> Result<()> {
+        let _w = ENTRY_WRITES.lock();
         match self.igen.as_mut() {
             Some(m) => write_igen(m, &key, igen),
             None if igen.is_some() => igen_lost(&key),
@@ -3442,15 +3495,37 @@ impl ProtectedInodesHandle {
     }
 
     pub fn remove(&mut self, key: InodeKey) -> Result<()> {
-        if let Some(m) = self.igen.as_mut() {
-            let _ = m.remove(&AyaInodeKey(key));
-        }
         self.map.remove(&AyaInodeKey(key)).with_context(|| {
             format!(
                 "removing stale (dev={}, ino={}) from {PROTECTED_INODES_MAP}",
                 key.dev, key.ino
             )
         })
+    }
+
+    /// A destroyed inode's entry removed, with its generation, while that
+    /// generation is the one recorded for its key: a later registration on
+    /// that number recorded its own, or none. A role's file (`roles`) is the
+    /// watchdog's, registered outside [`ENTRY_WRITES`]: its entry is put back.
+    pub fn forget(
+        &mut self,
+        freed: &common::wire::InodeFreed,
+        roles: &AyaHashMap<MapData, AyaInodeKey, u8>,
+    ) -> bool {
+        let _w = ENTRY_WRITES.lock();
+        let k = AyaInodeKey(freed.key);
+        let Some(g) = self.igen.as_mut() else {
+            return false;
+        };
+        if g.get(&k, 0).ok() != Some(freed.generation) {
+            return false;
+        }
+        let _ = self.map.remove(&k);
+        let _ = g.remove(&k);
+        if roles.get(&k, 0).is_ok() {
+            let _ = self.map.insert(&k, &antitamper_bpf::ROLE_ENTRY_FLAGS, 0);
+        }
+        true
     }
 }
 
@@ -3689,21 +3764,6 @@ mod tests {
         let f = shm.path().join("f");
         std::fs::write(&f, b"x").unwrap();
         assert_eq!(generation_for(&f, &key(&f, false)), None, "tmpfs");
-    }
-
-    /// A registration waits for the clean-up's runs only over another
-    /// generation recorded for its key: its own or none needs no wait.
-    #[test]
-    fn a_registration_waits_only_over_another_generation() {
-        for (had, igen, waits) in [
-            (None, None, false),
-            (None, Some(7), false),
-            (Some(7), Some(7), false),
-            (Some(7), Some(8), true),
-            (Some(7), None, true),
-        ] {
-            assert_eq!(igen_replaced(had, igen), waits, "{had:?} {igen:?}");
-        }
     }
 
     /// Lot 2.3b (the privileged suites of #654): the admin socket is

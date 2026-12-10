@@ -1416,10 +1416,14 @@ Nothing to do at the upgrade. What changes:
   earlier build to find.
 - **A file the system frees takes its entry with it** (ext4, XFS, Btrfs,
   F2FS): a new file the file system gives that number is no longer
-  refused — by the running agent, by an upgrade's previous set or by a set
-  left with no agent. `cron`, `mandb`, `systemd-tmpfiles` or an upgrade's
-  backup directory no longer meet a stale entry, and the false COMBAT it
-  raised is gone.
+  refused — by the running agent (on the kernel's report) or by an
+  upgrade's previous set. `cron`, `mandb`, `systemd-tmpfiles` or an
+  upgrade's backup directory no longer meet a stale entry, and the false
+  COMBAT it raised is gone. A set left with no agent (a crash, a stop that
+  is no upgrade's) keeps the entry until the next start, as before.
+- **`nn-admin status` counts one more ring loss**, `protected_free`: a
+  report the kernel had no room for (its entry stays until the next start;
+  nothing is unprotected).
 - **The upgrade from a build before this release**: that build's set has
   no clean-up, so a number the upgrade frees stays refused by it until its
   release (about ten seconds), as before. From this release on, the

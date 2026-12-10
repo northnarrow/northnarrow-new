@@ -437,30 +437,20 @@ fn new_entries_and_xattrs_are_allowed_inside_the_window() {
 }
 
 /// An entry of the protected inodes leaves when its own inode is destroyed
-/// with no name left, and only then: a cached inode evicted, an entry
-/// recorded with another generation, or with none (a later registration
-/// without one replaces an earlier one's), stays. The program a start pinned
-/// does it with no agent running (a set left behind); the maps are touched
-/// only then, as a live agent answers another process's handle on them
-/// (`NN-L-BPF-002`, then COMBAT).
+/// with no name left: the kernel reports it, the agent removes it while the
+/// generation it reports is the one recorded. A cached inode evicted keeps
+/// it; so does an entry whose key a later registration took with another
+/// generation, or with none; a role's entry removed is put back. The maps
+/// are touched with no agent running, as a live agent answers another
+/// process's handle on them (`NN-L-BPF-002`, then COMBAT).
 #[test]
 #[ignore = "requires root + bpf LSM; lab: nn-lab.sh test-ignored"]
 fn a_protected_entry_leaves_with_its_own_unnamed_inode() {
     use northnarrow_agent::anti_tamper::filesystem::{
-        ProtectedInodesHandle, generation_for, stat_dev_to_kernel_dev,
+        ETC_PROTECTED_TEMPLATES, ProtectedInodesHandle, stat_dev_to_kernel_dev,
     };
     use std::os::unix::fs::MetadataExt;
     let _eni = EniIptablesGuard::install();
-    let fx = Fixture::setup();
-    fx.wait_for_log("the protected entries' clean-up attached");
-    drop(fx);
-    assert!(
-        Path::new(PIN_ROOT)
-            .join("link_inode_free_security")
-            .exists(),
-        "the clean-up's link is pinned"
-    );
-    let dir = tempfile::tempdir_in("/var/tmp").expect("a directory on the disk");
     let key = |p: &Path| {
         let m = std::fs::symlink_metadata(p).unwrap();
         ::common::wire::InodeKey {
@@ -468,20 +458,6 @@ fn a_protected_entry_leaves_with_its_own_unnamed_inode() {
             ino: m.ino(),
         }
     };
-    // every object made before any is freed (no number of the test's is
-    // handed to another of its files), each entry refusing nothing (a number
-    // an entry keeps never blocks a file made later)
-    let flags = 0;
-    let files = ["a", "b", "c", "d"].map(|n| {
-        let p = dir.path().join(n);
-        std::fs::write(&p, b"nn-e2e").unwrap();
-        let k = key(&p);
-        (p, k)
-    });
-    let [(a, ka), (b, kb), (c, kc), (d, kd)] = files;
-    let e = dir.path().join("e");
-    std::fs::create_dir(&e).unwrap();
-    let ke = key(&e);
     let map = || ProtectedInodesHandle::open(Path::new(PIN_ROOT)).expect("the pinned map");
     let igen = |k: ::common::wire::InodeKey| {
         let m = aya::maps::MapData::from_pin(Path::new(PIN_ROOT).join("PROTECTED_IGEN")).unwrap();
@@ -489,53 +465,121 @@ fn a_protected_entry_leaves_with_its_own_unnamed_inode() {
             aya::maps::HashMap::try_from(aya::maps::Map::HashMap(m)).unwrap();
         m.get(&[k.dev, k.ino], 0).ok()
     };
-    let ga = generation_for(&a, &ka).expect("/var/tmp keeps an inode generation");
-    let gc = generation_for(&c, &kc).unwrap();
-    let mut m = map();
-    m.register(ka, flags, Some(ga)).unwrap();
-    m.register(ke, flags, generation_for(&e, &ke)).unwrap();
-    // over another generation: the registration's own, after a grace
-    m.register(kb, flags, Some(1)).unwrap();
-    m.register(kb, flags, generation_for(&b, &kb)).unwrap();
-    assert_eq!(igen(kb), generation_for(&b, &kb), "the later generation");
-    m.register(kc, flags, Some(gc.wrapping_add(1))).unwrap();
-    m.register(kd, flags, generation_for(&d, &kd)).unwrap();
-    m.register(kd, flags, None).unwrap();
-    drop(m);
-    std::fs::remove_file(&a).unwrap();
-    std::fs::remove_dir(&e).unwrap();
-    let gone = common::wait_until(Duration::from_secs(5), || {
-        (!map().contains(ka) && !map().contains(ke)).then_some(())
+    // two canary templates the agent registers at its start (made in a
+    // window: /etc/northnarrow takes no new entry outside one), where no
+    // installed agent has them
+    let dir = Path::new(ETC).join("canary-templates");
+    let absent: Vec<PathBuf> = ETC_PROTECTED_TEMPLATES
+        .iter()
+        .map(|t| dir.join(t))
+        .filter(|p| !p.exists())
+        .collect();
+    let [t1, t2] = match &absent[..] {
+        [a, b, ..] => [a.clone(), b.clone()],
+        _ => {
+            eprintln!("an installed agent's canary templates: the kernel's report not checked");
+            drop(Fixture::setup());
+            return decisions_and_prune(&map, &igen);
+        }
+    };
+    let fx = Fixture::setup();
+    fx.grant_window(60);
+    fx.wait_for_log("trusted-installer override ARMED");
+    let make = format!(
+        "mkdir -p {d} && echo nn-e2e > {a} && echo nn-e2e > {b}",
+        d = dir.display(),
+        a = t1.display(),
+        b = t2.display()
+    );
+    let (ok, text) = run(&["sh".into(), "-c".into(), make]);
+    assert!(ok, "{text}");
+    drop(fx);
+    let (k1, k2) = (key(&t1), key(&t2));
+    let fx = Fixture::setup();
+    fx.wait_for_log("the protected entries' clean-up attached");
+    fx.grant_window(60);
+    fx.wait_for_log("trusted-installer override ARMED");
+    let (ok, text) = run(&["rm".into(), t1.display().to_string()]);
+    assert!(ok, "{text}");
+    let removed = common::wait_until(LOG_POLL_TIMEOUT, || {
+        fx.log_text()
+            .lines()
+            .any(|l| {
+                l.contains("a destroyed inode's entry removed")
+                    && l.contains(&format!("ino={}", k1.ino))
+            })
+            .then_some(())
     });
     assert!(
-        gone.is_some(),
-        "an entry stayed once its file or directory was destroyed: {} {}",
-        map().contains(ka),
-        map().contains(ke)
+        removed.is_some(),
+        "no clean-up of {k1:?}\n{}",
+        fx.log_tail()
     );
-
     // SAFETY: `sync` takes no argument and cannot fail.
     unsafe { libc::sync() };
     std::fs::write("/proc/sys/vm/drop_caches", "2").unwrap();
-    std::fs::remove_file(&c).unwrap();
-    std::fs::remove_file(&d).unwrap();
     std::thread::sleep(Duration::from_secs(1));
+    drop(fx);
+    assert!(
+        !map().contains(k1) && igen(k1).is_none(),
+        "the destroyed file's entry kept"
+    );
+    assert!(
+        map().contains(k2) && igen(k2).is_some(),
+        "an evicted cached inode's entry gone"
+    );
+    map().remove(k2).unwrap();
+    std::fs::remove_file(&t2).unwrap();
+    decisions_and_prune(&map, &igen);
+}
+
+/// The clean-up's decisions on the pinned maps (keys no inode has), then an
+/// earlier start's generation gone at the next start's prune.
+fn decisions_and_prune(
+    map: &dyn Fn() -> northnarrow_agent::anti_tamper::filesystem::ProtectedInodesHandle,
+    igen: &dyn Fn(::common::wire::InodeKey) -> Option<u32>,
+) {
+    use northnarrow_agent::anti_tamper::filesystem::AyaInodeKey;
+    let k = |n: u64| ::common::wire::InodeKey {
+        dev: 1,
+        ino: u64::MAX - n,
+    };
+    let freed = |key, generation| ::common::wire::InodeFreed {
+        key,
+        generation,
+        _pad: 0,
+    };
+    let roles =
+        aya::maps::MapData::from_pin(Path::new(PIN_ROOT).join("ROLE_WRITE_INODES")).unwrap();
+    let mut roles: aya::maps::HashMap<_, AyaInodeKey, u8> =
+        aya::maps::HashMap::try_from(aya::maps::Map::HashMap(roles)).unwrap();
+    roles.insert(&AyaInodeKey(k(4)), &1, 0).unwrap();
     let mut m = map();
-    // a release takes the generation with the entry
-    let kept = [("evicted", kb), ("another generation", kc), ("none", kd)].map(|(what, k)| {
-        let kept = m.contains(k);
-        let _ = m.remove(k);
-        (what, kept, igen(k))
-    });
-    assert!(kept.iter().all(|(_, k, g)| *k && g.is_none()), "{kept:?}");
-    let _ = std::fs::remove_file(&b);
+    m.register(k(1), 0, Some(7)).unwrap();
+    m.register(k(2), 0, Some(8)).unwrap();
+    m.register(k(3), 0, Some(7)).unwrap();
+    m.register(k(3), 0, None).unwrap();
+    m.register(k(4), 0, Some(7)).unwrap();
+    for (what, n, removed, kept) in [
+        ("its own generation", 1, true, false),
+        ("another generation", 2, false, true),
+        ("a later registration with none", 3, false, true),
+        ("a role's file", 4, true, true),
+    ] {
+        assert_eq!(m.forget(&freed(k(n), 7), &roles), removed, "{what}");
+        assert_eq!(m.contains(k(n)), kept, "{what}");
+        assert_eq!(igen(k(n)).is_some(), n == 2, "{what}");
+    }
+    assert_eq!(m.flags(k(4)), Some(antitamper_bpf::ROLE_ENTRY_FLAGS));
+    let _ = roles.remove(&AyaInodeKey(k(4)));
+    for n in 1..=4 {
+        let _ = m.remove(k(n));
+    }
+    drop(m);
 
     // an earlier start's generation goes at the next start's prune, with its entry
-    let stale = ::common::wire::InodeKey {
-        dev: kb.dev,
-        ino: u64::MAX - 7,
-    };
-    map().register(stale, flags, Some(1)).unwrap();
+    let stale = k(7);
+    map().register(stale, 0, Some(1)).unwrap();
     let fx = Fixture::setup();
     fx.wait_for_log("keys of earlier boots removed");
     drop(fx);
