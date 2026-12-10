@@ -437,6 +437,20 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     other services no longer takes the units' share (one half at most
     against both default slices, two thirds against one).
 #### Fixed
+- Lot 2.8o: **no High of the agent's own making at each start on
+  AlmaLinux 9; the watchdog's witness is tried again.** The agent no longer
+  opens an autofs mount point (its mount table's roots, the exec guard's
+  guarded roots): the open asked systemd to mount binfmt_misc at
+  `/proc/sys/fs/binfmt_misc`, EL9's kernel loaded its module, and `R018`
+  recorded that `modprobe` High at every start. Any other module load is
+  judged as before. `NN-L-FIM-005` takes auditd's appends to
+  `/var/log/audit/` as it takes rsyslogd's (its image, the kernel's record
+  of its `O_APPEND` writes alone): the agent's baseline read at its start
+  emitted them, High. A watchdog whose witness is refused at its start (the
+  new watchdog that a restart loop starts before an upgrade's handover has
+  ended) tries it again at each witness tick (30 s) and records
+  `witness_unavailable` (High) only when the first tick finds it still
+  refused, once.
 - Lot 2.8l: **a loader known by its file; a manual dracut rebuild stays
   quiet.** A dynamic loader whose file has no `ld-linux`/`ld-musl` name — Debian's
   optional musl (`libc.so` behind `/lib/ld-musl-x86_64.so.1`), glibc
