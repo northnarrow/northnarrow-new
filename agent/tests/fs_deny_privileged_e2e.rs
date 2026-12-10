@@ -461,66 +461,57 @@ fn a_protected_entry_leaves_with_its_own_unnamed_inode() {
         "the clean-up's link is pinned"
     );
     let dir = tempfile::tempdir_in("/var/tmp").expect("a directory on the disk");
-    let made = |name: &str| {
-        let p = dir.path().join(name);
-        std::fs::write(&p, b"nn-e2e").unwrap();
-        let m = std::fs::symlink_metadata(&p).unwrap();
-        let k = ::common::wire::InodeKey {
+    let key = |p: &Path| {
+        let m = std::fs::symlink_metadata(p).unwrap();
+        ::common::wire::InodeKey {
             dev: stat_dev_to_kernel_dev(m.dev()),
             ino: m.ino(),
-        };
-        (p, k)
+        }
     };
+    // every object made before any is freed (no number of the test's is
+    // handed to another of its files), each entry refusing nothing (a number
+    // an entry keeps never blocks a file made later)
+    let flags = 0;
+    let files = ["a", "b", "c", "d"].map(|n| {
+        let p = dir.path().join(n);
+        std::fs::write(&p, b"nn-e2e").unwrap();
+        let k = key(&p);
+        (p, k)
+    });
+    let [(a, ka), (b, kb), (c, kc), (d, kd)] = files;
+    let e = dir.path().join("e");
+    std::fs::create_dir(&e).unwrap();
+    let ke = key(&e);
     let map = || ProtectedInodesHandle::open(Path::new(PIN_ROOT)).expect("the pinned map");
-    let flags = ::common::wire::FS_PROTECT_WRITE;
-    let (a, ka) = made("a");
     let Some(ga) = generation_for(&a, &ka) else {
         eprintln!("/var/tmp keeps no inode generation here: nothing to check");
         return;
     };
-    map().register(ka, flags, Some(ga)).unwrap();
+    let gc = generation_for(&c, &kc).unwrap();
+    let mut m = map();
+    m.register(ka, flags, Some(ga)).unwrap();
+    m.register(ke, flags, generation_for(&e, &ke)).unwrap();
+    m.register(kb, flags, generation_for(&b, &kb)).unwrap();
+    m.register(kc, flags, Some(gc.wrapping_add(1))).unwrap();
+    m.register(kd, flags, generation_for(&d, &kd)).unwrap();
+    m.register(kd, flags, None).unwrap();
+    drop(m);
     std::fs::remove_file(&a).unwrap();
-    let gone = common::wait_until(Duration::from_secs(5), || {
-        (!map().contains(ka)).then_some(())
-    });
-    assert!(
-        gone.is_some(),
-        "the entry stayed once its inode was destroyed"
-    );
-    let e = dir.path().join("e");
-    std::fs::create_dir(&e).unwrap();
-    let m = std::fs::symlink_metadata(&e).unwrap();
-    let ke = ::common::wire::InodeKey {
-        dev: stat_dev_to_kernel_dev(m.dev()),
-        ino: m.ino(),
-    };
-    map().register(ke, flags, generation_for(&e, &ke)).unwrap();
     std::fs::remove_dir(&e).unwrap();
     let gone = common::wait_until(Duration::from_secs(5), || {
-        (!map().contains(ke)).then_some(())
+        (!map().contains(ka) && !map().contains(ke)).then_some(())
     });
     assert!(
         gone.is_some(),
-        "a directory's entry stayed once it was removed"
+        "an entry stayed once its file or directory was destroyed: {} {}",
+        map().contains(ka),
+        map().contains(ke)
     );
 
-    let (b, kb) = made("b");
-    map().register(kb, flags, generation_for(&b, &kb)).unwrap();
     // SAFETY: `sync` takes no argument and cannot fail.
     unsafe { libc::sync() };
     std::fs::write("/proc/sys/vm/drop_caches", "2").unwrap();
-    let (c, kc) = made("c");
-    map()
-        .register(
-            kc,
-            flags,
-            Some(generation_for(&c, &kc).unwrap().wrapping_add(1)),
-        )
-        .unwrap();
     std::fs::remove_file(&c).unwrap();
-    let (d, kd) = made("d");
-    map().register(kd, flags, generation_for(&d, &kd)).unwrap();
-    map().register(kd, flags, None).unwrap();
     std::fs::remove_file(&d).unwrap();
     std::thread::sleep(Duration::from_secs(1));
     let mut m = map();
