@@ -912,7 +912,13 @@ not cause as an incident.
   start pulls the agent's (`Wants=`). A failed upgrade's rollback holds a
   gate on both units from before the new units stop until the previous
   files are back and loaded (`/run/northnarrow/upgrade-rollback.lock`,
-  lot 2.8i; lot 2.8e moved the new binaries aside instead); an uninstall,
+  lot 2.8i; lot 2.8e moved the new binaries aside instead), and an
+  `install.sh` upgrade holds it from before the running units stop until
+  the new units are loaded (lot 2.8m) — such an upgrade completes, but
+  systemd's own queued restart then starts the new watchdog as soon as the
+  new agent is up, before the handover has ended: its witness can be
+  refused to it (signed High, `witness_unavailable`, until the next
+  start); an uninstall,
   or a package operation that stops the agent for its unpack, does not:
   once the pins are gone, the agent the loop pulls starts again and
   attaches, and the operation stops. *For you:* on such a host, boot once
@@ -922,12 +928,16 @@ not cause as an incident.
   `a_watchdog_restarting_forever_does_not_bring_the_new_agent_back_in_a_rollback`;
   `the_take_down_holds_the_gate_before_the_units_stop_and_the_pins_go`;
   `a_handover_s_take_down_holds_the_gate_before_the_new_agent_s_exit`;
+  `an_upgrade_from_a_watchdog_restarting_forever_holds_the_gate_over_its_stop`;
   the lab's alma9 (lots 2.8e, 2.8i): the rollbacks of U2 and U3 complete;
+  (lot 2.8m) six upgrades from such a watchdog completed, one of them with
+  the new watchdog's witness refused;
   the removal of a release whose watchdog exits at its start left the
   agent active.
 - **A rollback cut short is not resumed (lot 2.8i).** From its take-down
   until the previous files are back, a failed upgrade's rollback keeps our
-  units from starting (the gate above); a full reboot lifts it. A rollback
+  units from starting (the gate above); a full reboot lifts it, a
+  `systemctl soft-reboot` does not (`/run` is kept). A rollback
   killed, or cut by a reboot or a power loss, is not finished at the next
   boot: the units start the files in place — the new version's, the
   previous version's, or a mix, which the agent's install-manifest check
@@ -938,8 +948,11 @@ not cause as an incident.
   previous release from its verified package or release tarball
   (`INSTALL_UPGRADE_UNINSTALL.md` §2). Any root process can create the
   gate: our units then do not start until it goes, the next boot or the
-  next install; the agent's round reports one found beside it outside a
-  window (`upgrade_rollback_lock`), and a running agent is not stopped.
+  next install (which removes it beside a running agent, and refuses with
+  none: a rollback may still hold it); the agent's round reports one found
+  beside it outside a window (`upgrade_rollback_lock`), and a running
+  agent is not stopped. A run killed between the gate and the units' stop
+  leaves it beside the running agent, reported the same way.
   *Evidence:* `our_units_do_not_start_while_a_rollback_holds_its_gate`;
   `the_restore_puts_the_role_binaries_back_after_every_other_file_on_disk`;
   `a_rollback_lock_beside_the_running_agent_is_found_outside_a_window`;
@@ -950,16 +963,39 @@ not cause as an incident.
   `rollback.sh` when the rollback stops at exit 4; the agent does not hold
   it against root. A rollback restores only files that match the record
   taken from the installed files at the backup (bytes, type, mode, owner,
-  link target); otherwise nothing is taken down or placed and `install.sh`
-  stops at exit 4, naming the sources. The extended attributes of a role
-  binary put back by its own inode are not compared. `rollback.sh` lies
+  link target): a source that does not is refused before anything is
+  taken down or placed, and one changed after that check is placed, then
+  caught by the last check of every restored file against the record;
+  either way `install.sh` stops at exit 4, naming the files. Each such
+  finding is kept in `/var/lib/northnarrow-upgrade/rollback-refused`,
+  which the agent's round signs High (`upgrade_rollback_refused`), held
+  until you acknowledge it; a record removed before any agent runs is not
+  signed. The extended attributes of a role binary put back by its own
+  inode (`.nn-prev`, the two role binaries only) are not compared.
+  `rollback.sh` lies
   there too: run it only if its SHA-256 is the one `install.sh` printed.
   A package upgrade's rollback trusts what its pre-unpack step wrote
   there: its record is read by the configure step. *Evidence:*
   `the_restore_places_only_what_the_backup_recorded`;
   `a_kept_inode_changed_since_the_record_is_never_put_back`;
   `rollback_sh_puts_a_package_handover_s_files_back_by_their_own_inodes`;
-  `a_backup_changed_during_the_run_is_not_restored_silently`.
+  `a_backup_changed_during_the_run_is_not_restored_silently`;
+  `a_rollback_lock_beside_the_running_agent_is_found_outside_a_window`.
+- **A protected file replaced inside a window stays protected by its
+  inode number for a while.** When an upgrade (or another window) removes
+  or replaces one of the agent's protected files, its protection stays on
+  the file's inode number until the hooks that hold it end: the agent's
+  next restart, or, at an upgrade's handover, the previous agent's set
+  released. A file system that hands that number to a new, unrelated file
+  (ext4 and XFS do, soon) has that file's writes refused meanwhile, each signed
+  as a record of the set that refused it — a benign process's write
+  failing with "Operation not permitted" during or right after an
+  upgrade; repeated, such refusals can raise COMBAT. An upgrade whose own
+  write meets one stops and rolls back. *For you:* a refused write by a
+  benign process, recorded against the previous agent's set during an
+  upgrade, is this; it ends with that set. *Evidence:* the labs of lots
+  2.8i and 2.8m (cron's writes and the new watchdog's own on Ubuntu 24.04,
+  rsyslog's state file on AlmaLinux 9, refused during handover upgrades).
 - **A refused use of a held program is signed once.** When a program
   held from a window is used again, the use is refused; repeats by the same
   caller are coalesced into one signed record per program and caller, so
@@ -974,7 +1010,9 @@ not cause as an incident.
 - **Root can keep the agent from starting at boot.** Before the agent
   starts, root can keep it from starting: a systemd generator that masks
   its units, `systemd.mask=` on the kernel command line, a default target
-  that does not pull it in. The host records none of these writes
+  that does not pull it in, a `systemd-tmpfiles` line (or a generator, a
+  mount) that makes a rollback's gate (`/run/northnarrow/upgrade-rollback.lock`)
+  at every boot. The host records none of these writes
   (`systemctl disable` is: NN-L-EVA-001). Two witnesses tell it:
   - The off-host heartbeat verifier — the witness of a host where the agent
     does not start. The last beat is the stop at shutdown; past the grace

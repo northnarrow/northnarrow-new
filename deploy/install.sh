@@ -1303,6 +1303,13 @@ txn_unlock() {
     echo "$NN_SELF: the rollback's gate $ROLLBACK_LOCK could not be removed: our units do not start until it goes (or the next boot)" >&2
     return 1
 }
+# A copy that is not the file recorded at the backup, said and kept beside
+# the transactions for the agent's round, which signs it
+# (upgrade_rollback_refused) until the operator removes it.
+txn_refused() {   # <what>
+    echo "$NN_SELF: $1" >&2
+    echo "$TXN_DIR: $1" | timeout 5 tee -a -- "${TXN_DIR%/*}/rollback-refused" >/dev/null
+}
 # The record of a regular file a source is checked against — `f <sha256>
 # <mode> <uid> <gid>` — or 1 for anything else, never opened (a FIFO would
 # block).
@@ -1319,15 +1326,15 @@ txn_sources_ok() {
     while IFS= read -r p; do
         [[ -n $p ]] || continue
         r=${TXN_REC[$p]:-} s=$TXN_DIR/backup$p
-        if (( ${HANDOVER:-0} || ${PKG_HANDOVER:-0} )) && [[ -e $(handover_prev_of "$p") ]]; then
+        if (( ${HANDOVER:-0} || ${PKG_HANDOVER:-0} )) && [[ $(txn_restore_phase "$p") == role && -e $(handover_prev_of "$p") ]]; then
             s=$(handover_prev_of "$p")
-        elif (( ${PKG_HANDOVER:-0} )) && [[ -e $(pkg_keep_of "$p") ]]; then
+        elif (( ${PKG_HANDOVER:-0} )) && grep -qxF -- "$p" <<< "$TXN_KEEP" && [[ -e $(pkg_keep_of "$p") ]]; then
             s=$(pkg_keep_of "$p")
         elif [[ $r != f* ]]; then
             continue
         fi
         [[ -n $r && $(txn_rec_of "$s") == "$r" ]] && continue
-        echo "$NN_SELF: $s is not the file backed up as $p" >&2
+        txn_refused "$s is not the file backed up as $p"
         bad=1
     done < <(printf '%s\n' ${TXN_TARGETS[@]+"${TXN_TARGETS[@]}"} "$TXN_KEEP")
     return "$bad"
@@ -1338,7 +1345,6 @@ txn_record_load() {
     local p s
     declare -gA TXN_REC=() TXN_LINK=()
     mapfile -t TXN_TARGETS < "$TXN_DIR/targets" || return 1
-    TXN_SUMS=$(cat -- "$TXN_DIR/sums" 2>/dev/null || true)
     TXN_ABSENT_DIRS=$(cat -- "$TXN_DIR/absent-dirs" 2>/dev/null || true)
     TXN_OPERATOR=$(cat -- "$TXN_DIR/operator-before" 2>/dev/null || true)
     TXN_ENABLED=$(cat -- "$TXN_DIR/enabled" 2>/dev/null || true)
@@ -1390,7 +1396,6 @@ TXN_DIR=""
 TXN_T0=""
 TXN_PHASE=""        # prepared, stop, switch, start, health_check, committed
 TXN_REASON=""
-TXN_SUMS=""         # the SHA-256 of every backed-up regular file, kept in memory too
 # What the restore reads from memory only, recorded at the backup from the
 # installed files (the transaction directory gives it bytes alone): each
 # target's a (absent) | l (a link to TXN_LINK's) | f <sha256> <mode> <uid>
@@ -1441,8 +1446,8 @@ txn_targets() {
     done
     return 0
 }
-# Copy each existing target under $TXN_DIR/backup and record it (TXN_REC,
-# TXN_SUMS) from the installed file; list the missing ones (absent) and the
+# Copy each existing target under $TXN_DIR/backup and record it (TXN_REC)
+# from the installed file; list the missing ones (absent) and the
 # missing directories they would be created in (absent-dirs); the edited
 # `.v1` lists already kept as `<list>.v1.operator*` (operator-before). The
 # lists in memory, and on disk for a package's configure step.
@@ -1451,7 +1456,7 @@ txn_backup() {
     : > "$TXN_DIR/absent"
     : > "$TXN_DIR/absent-dirs"
     declare -gA TXN_REC=() TXN_LINK=()
-    TXN_TARGETS=() TXN_SUMS="" TXN_ABSENT_DIRS=""
+    TXN_TARGETS=() TXN_ABSENT_DIRS=""
     while IFS= read -r p; do
         [[ -n "$p" ]] || continue
         TXN_TARGETS+=("$p")
@@ -1461,8 +1466,6 @@ txn_backup() {
                 TXN_REC[$p]=l TXN_LINK[$p]=$(readlink -- "$p") || return 1
             else
                 TXN_REC[$p]=$(txn_rec_of "$p") || return 1
-                d=${TXN_REC[$p]#f }
-                TXN_SUMS+="${TXN_SUMS:+$'\n'}${d%% *}  $p"
             fi
         else
             TXN_REC[$p]=a
@@ -1472,8 +1475,7 @@ txn_backup() {
         fi
     done < <(txn_targets)
     TXN_OPERATOR=$(for p in "$ETC_DIR"/*.v1.operator*; do if [[ -e "$p" ]]; then echo "$p"; fi; done)
-    printf '%s\n' "${TXN_TARGETS[@]}" > "$TXN_DIR/targets" && printf '%s' "${TXN_SUMS:+$TXN_SUMS$'\n'}" > "$TXN_DIR/sums" &&
-        printf '%s\n' "$TXN_OPERATOR" > "$TXN_DIR/operator-before"
+    printf '%s\n' "${TXN_TARGETS[@]}" > "$TXN_DIR/targets" && printf '%s\n' "$TXN_OPERATOR" > "$TXN_DIR/operator-before"
 }
 # Put every target back as the backup holds it — a copy beside it, on disk,
 # then rename(2) over it, so a target is the old file or the new one and
@@ -1498,7 +1500,7 @@ txn_restore_phase() {   # <path>
 # <<< restore_order
 txn_restore() {
     local p ph r bad=0
-    local -a moved synced dirs
+    local -a moved synced dirs made
     # every source first: nothing is placed unless each is the file recorded
     txn_sources_ok || return 1
     # lot 2.4d: the files are the previous version's again — a pending
@@ -1515,22 +1517,19 @@ txn_restore() {
         chattr -i "$STATE_DIR" || bad=1
     fi
     for ph in other role agent-unit watchdog-unit; do
-        moved=() synced=() dirs=()
+        moved=() synced=() dirs=() made=()
         for p in ${TXN_TARGETS[@]+"${TXN_TARGETS[@]}"}; do
             [[ $(txn_restore_phase "$p") == "$ph" ]] || continue
             dirs+=("$(dirname "$p")")
             rm -f "$p.nn-new"
             # lot 2.4b: a role binary back by its own inode (`.nn-prev`), the
             # one the old set knows
-            if (( ${HANDOVER:-0} || ${PKG_HANDOVER:-0} )) && handover_restore_role "$p"; then continue; fi
+            if (( ${HANDOVER:-0} || ${PKG_HANDOVER:-0} )) && [[ $ph == role ]] && handover_restore_role "$p"; then continue; fi
             # lot 2.4c: the package flow's files back by their own inodes too
-            if (( ${PKG_HANDOVER:-0} )) && pkg_keep_restore "$p"; then continue; fi
+            if (( ${PKG_HANDOVER:-0} )) && grep -qxF -- "$p" <<< "$TXN_KEEP" && pkg_keep_restore "$p"; then continue; fi
             r=${TXN_REC[$p]:-}
             if [[ $r == a ]]; then
-                if [[ -e "$p" || -L "$p" ]] && ! rm -f "$p"; then
-                    echo "$NN_SELF: could not remove $p (the upgrade created it)" >&2
-                    bad=1
-                fi
+                made+=("$p")
                 continue
             fi
             [[ -n $r ]] || continue
@@ -1561,6 +1560,13 @@ txn_restore() {
                 bad=1
             fi
         done
+        # what the upgrade created goes once the phase's files are back
+        for p in ${made[@]+"${made[@]}"}; do
+            if [[ -e "$p" || -L "$p" ]] && ! rm -f "$p"; then
+                echo "$NN_SELF: could not remove $p (the upgrade created it)" >&2
+                bad=1
+            fi
+        done
         if [[ $ph == other ]]; then
             # a copy of an edited list the run kept: the restored list holds the same lines
             for p in "$ETC_DIR"/*.v1.operator*; do
@@ -1574,21 +1580,28 @@ txn_restore() {
         mapfile -t dirs < <(for p in ${dirs[@]+"${dirs[@]}"}; do if [[ -d $p ]]; then printf '%s\n' "$p"; fi; done | sort -u)
         if (( ${#dirs[@]} )); then fsync_paths "${dirs[@]}"; fi
     done
-    # The bytes now in place are the ones hashed at the backup — against
-    # the hashes this run holds in memory (a copy changed under it since is
-    # caught). A restored agent whose files were changed would also fail its
-    # own install manifest check at boot.
-    if [[ -n $TXN_SUMS ]] && ! sha256sum -c --quiet --strict <(printf '%s\n' "$TXN_SUMS") >&2; then
-        echo "$NN_SELF: a restored file is not the one backed up (named above)" >&2
+    # Every file now in place is the one recorded at the backup — bytes,
+    # mode, owner, against the record this run holds in memory (a copy
+    # changed under it since the check is caught).
+    for p in ${TXN_TARGETS[@]+"${TXN_TARGETS[@]}"}; do
+        r=${TXN_REC[$p]:-}
+        [[ $r != f* || $(txn_rec_of "$p") == "$r" ]] && continue
+        txn_refused "a restored file is not the one backed up: $p"
         bad=1
-    fi
+    done
     return "$bad"
 }
 txn_begin() {
     local d u
     # an earlier rollback's gate, left in this boot (a run killed, or ended
-    # at exit 4): this run backs up the files as they are now
+    # at exit 4): stale beside a running agent — this run backs up the
+    # files as they are now; with none, a rollback may still hold it
     if [[ -e $ROLLBACK_LOCK || -L $ROLLBACK_LOCK ]]; then
+        if ! systemctl is-active --quiet northnarrow-agent.service; then
+            echo "install.sh: REFUSED — $ROLLBACK_LOCK is there and the agent is not running: a rollback may be in progress." >&2
+            echo "install.sh: Wait for it to end, or reboot (the gate goes with the boot). Nothing was changed." >&2
+            exit 1
+        fi
         txn_unlock || exit 1
         echo "install.sh: WARNING: an earlier rollback's gate on our units ($ROLLBACK_LOCK) was removed" >&2
     fi
@@ -1792,7 +1805,7 @@ txn_write_resume() {   # <stage> <reason>
         echo 'if (( EUID == 0 )); then PATH=/usr/sbin:/usr/bin:/sbin:/bin; fi'
         declare -p TXN_DIR BIN_DIR UNIT_DIR ETC_DIR RUN_DIR STATE_DIR BPFFS_ROOT ADMIN_SOCKET ROLLBACK_MARKER ROLLBACK_LOCK \
             HEALTH_TIMEOUT NN_TS_RE NN_SELF UPGRADE_TXN_ROOT PKG_HANDOVER_FILE PKG_ROLLED_BACK_FILE HANDOVER_ROLES \
-            TXN_REC TXN_LINK TXN_TARGETS TXN_SUMS TXN_ABSENT_DIRS TXN_OPERATOR TXN_ENABLED TXN_KEEP UNITS_TO_RESTART
+            TXN_REC TXN_LINK TXN_TARGETS TXN_ABSENT_DIRS TXN_OPERATOR TXN_ENABLED TXN_KEEP UNITS_TO_RESTART
         printf 'HANDOVER=%q\nPKG_HANDOVER=%q\nHEALTH_FAILURE=\nHEALTH_NOTE=\n' "${HANDOVER:-0}" "${PKG_HANDOVER:-0}"
         declare -f
         printf 'nn_rollback_resume %q %q %q %q\n' "$1" "$2" "$new_ver" "$old_ver"
@@ -1898,8 +1911,8 @@ txn_rollback() {   # <exit status of the failure>
     case $stage in
         stop)
             # lot 2.4b (the fix round's lab, HPR): the old set moved aside
-            # and its successor never started
-            if (( ${HANDOVER:-0} )); then handover_root_back || true; fi
+            # and its successor never started; nothing switched (below)
+            if (( ${HANDOVER:-0} )); then handover_root_back || true; handover_forget; fi
             ;;
         start|health_check)
             # every source checked before the take-down: on a mismatch the
@@ -1914,9 +1927,13 @@ txn_rollback() {   # <exit status of the failure>
             fi
             ;;
     esac
-    txn_restore || txn_stuck "$stage" "$reason" "some files could not be restored, or a copy is not the file backed up (named above)"
-    n_restored=$(find "$TXN_DIR/backup" \( -type f -o -type l \) 2>/dev/null | wc -l)
-    n_removed=$(grep -c . "$TXN_DIR/absent")
+    n_restored=0 n_removed=0
+    # a stop that did not end switched nothing: the files are the previous version's
+    if [[ $stage != stop ]]; then
+        txn_restore || txn_stuck "$stage" "$reason" "some files could not be restored, or a copy is not the file backed up (named above)"
+        n_restored=$(find "$TXN_DIR/backup" \( -type f -o -type l \) 2>/dev/null | wc -l)
+        n_removed=$(grep -c . "$TXN_DIR/absent")
+    fi
     systemctl daemon-reload
     # the restored units loaded: they may start
     txn_unlock
@@ -4706,6 +4723,9 @@ if (( ${#UNITS_TO_RESTART[@]} || STARTED_FOR_WINDOW )); then
     fi
     # Lab PR 220: from here on a failure rolls back (txn_on_exit).
     TXN_PHASE=stop
+    # the gate until the new units are loaded: a watchdog restarting
+    # forever (systemd older than 254) pulls no agent back in between
+    if [[ $MODE == full ]]; then txn_lock || exit 1; fi
     # Watchdog first: stopping the agent alone makes it respawn it.
     # Lot 2.4a: in a window per tree, the agent's controlled stop (both
     # roles stand down; PID 1's signals stay refused there).
@@ -5484,6 +5504,8 @@ if (( UPGRADE )) && [[ -s "$ETC_DIR/agent_id" ]]; then
 fi
 
 durable_sync
+# the new units loaded: the gate of the stop goes
+if [[ $MODE == full ]]; then txn_unlock || exit 1; fi
 
 if (( UPGRADE )) && (( ${#UNITS_TO_RESTART[@]} )); then
     TXN_PHASE=start

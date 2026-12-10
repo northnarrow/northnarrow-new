@@ -699,10 +699,12 @@ exit 0"#,
         let prelude = format!(
             "{}\nMODE={mode}; UPGRADE={}; GRANT_KEY={}\n\
              BIN_DIR=$T/bin; AGENT_BIN={agent_bin}\n\
-             PKG_RESTART_FILE=$T/pkg-restart; PKG_ROLLED_BACK_FILE=$T/pkg-rolled-back; BPFFS_ROOT=$T/pins\n{HOST_FACTS}\n{extra}",
+             PKG_RESTART_FILE=$T/pkg-restart; PKG_ROLLED_BACK_FILE=$T/pkg-rolled-back; BPFFS_ROOT=$T/pins\n\
+             RUN_DIR=$T/run; ROLLBACK_LOCK=$RUN_DIR/upgrade-rollback.lock\n{}\n{HOST_FACTS}\n{extra}",
             section("deploy/install.sh", "NN_SCRIPT_ENV=(", "\n\n"),
             u8::from(upgrade),
             key.map(|k| format!("$T/{k}")).unwrap_or_default(),
+            block("deploy/install.sh", "rollback_lock"),
         );
         let after = "echo \"RESULT restart=[${UNITS_TO_RESTART[*]:-}]\"";
         self.run(&prelude, &format!("{body}\n{after}"))
@@ -947,6 +949,7 @@ fn rollback_sh_in_the_masked_boot_restores_and_leaves_the_start_to_the_next_boot
         cmd.env("NN_CMDLINE_FILE", &cmdline_file);
         let r2 = lab.finish(cmd);
         assert_eq!(r2.status, 0, "{case}: {r2:#?}");
+        assert!(last_reload_gated(&r2.calls.join("\n")), "{case}: {r2:#?}");
         let diff = snapshot_diff(&before, &lab.snapshot());
         assert!(diff.is_empty(), "{case}: {diff:#?}");
         assert_eq!(
@@ -2375,6 +2378,9 @@ case "$cmd" in
         esac ;;
     daemon-reload)
         if [ -e "$T/fail-daemon-reload" ]; then /bin/rm -f "$T/fail-daemon-reload"; exit 1; fi
+        if [ -d "$T/run/upgrade-rollback.lock" ]; then echo "reload gated" >> "$T/calls"; fi
+        # a gate someone filled while it was held (its removal then fails)
+        if [ -e "$T/fill-gate" ] && [ -d "$T/run/upgrade-rollback.lock" ]; then mkdir "$T/run/upgrade-rollback.lock/x"; /bin/rm -f "$T/fill-gate"; fi
         # lot 273d: a switch that loses the watchdog's enablement link
         if [ -e "$T/lose-enable" ]; then /bin/rm -f "$T/lose-enable" "$T/enabled.northnarrow-watchdog"; fi ;;
     *) exit 0 ;;
@@ -2670,12 +2676,14 @@ case "${{1:-}}" in
     window-stop)
         # a member's controlled stop: both roles stand down
         [ "$TW" = 1 ] || exit 2
-        [ -e "$T/tree-window" ] && [ -n "${{NN_WINDOW_GENERATION:-}}" ] && [ -e "$T/sock-up" ] || {{ echo "window-stop: refused" >&2; exit 9; }}
+        [ -e "$T/tree-window" ] && [ -n "${{NN_WINDOW_GENERATION:-}}" ] && [ -e "$T/sock-up" ] && [ ! -e "$T/stop-refused" ] || {{ echo "window-stop: refused" >&2; exit 9; }}
         echo "window-stop {v} $NN_WINDOW_GENERATION gate=$([ -d "$T/run/upgrade-rollback.lock" ] && echo y || echo n)" >> "$T/windows"
         for u in northnarrow-watchdog northnarrow-agent; do
             echo inactive > "$T/state.$u"; : > "$T/cg/$u/cgroup.procs"; echo 0 > "$T/mainpid.$u"
         done
-        /bin/rm -f "$T/sock-up" ;;
+        /bin/rm -f "$T/sock-up"
+        # the watchdog's restart loop pulls the agent's start once both stood down
+        if [ -e "$T/watchdog-looping" ]; then systemctl start northnarrow-agent.service >/dev/null 2>&1; fi ;;
     status) [ -e "$T/sock-up" ] || exit 1; echo '{{"posture":"Normal"}}' ;;
     init) echo private > "$3"; echo "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" >> "$5" ;;
     policy) [ "$2" = set ] && [ -e "$T/sock-up" ] && [ ! -e "$T/policy-refuse" ] || exit 1; cp "$4" "$T/policy-set"; echo "$6" > "$T/policy-key" ;;
@@ -2899,6 +2907,16 @@ fn snapshot_diff(
         }
     }
     out
+}
+
+/// The re-check 2 of #689 (M12, M13): the last `daemon-reload` the stub saw
+/// ran with the rollback's gate still there — the restored units loaded
+/// before anything may start them.
+fn last_reload_gated(calls: &str) -> bool {
+    let l: Vec<&str> = calls.lines().collect();
+    l.iter()
+        .rposition(|c| *c == "systemctl daemon-reload")
+        .is_some_and(|i| l.get(i + 1) == Some(&"reload gated"))
 }
 
 /// The versions the stub started, in order (`started <unit> <version line>`).
@@ -4232,6 +4250,20 @@ fn the_package_configure_step_fails_on_an_unhealthy_upgrade() {
     assert_eq!(r.status, 0, "{r:#?}");
     assert!(r.stdout.contains("health check passed"), "{r:#?}");
     assert!(!lab.root.join("pkg-restart").exists());
+
+    // (the re-check 2 of #689, N3-6) a rollback's gate found at the
+    // configure step stays — it lifts none it did not take: the start is
+    // refused, the hook fails
+    let lab = Lab::new("pkg-gated");
+    lab.unpacked();
+    fs::create_dir_all(lab.root.join("run/upgrade-rollback.lock")).unwrap();
+    let r = lab.package(&["--package-configure"]);
+    assert_eq!(r.status, 1, "{r:#?}");
+    assert!(
+        r.calls.iter().any(|c| c == "start gated northnarrow-agent"),
+        "{r:#?}"
+    );
+    assert!(lab.root.join("run/upgrade-rollback.lock").is_dir());
 
     // rpm: %post defers, %posttrans checks
     for (case, build, status) in [
@@ -8449,6 +8481,7 @@ fn a_watchdog_restarting_forever_does_not_bring_the_new_agent_back_in_a_rollback
         .unwrap_or_else(|| panic!("the loop pulled the agent: {calls}"));
     let window_run = calls.find("nn-admin window-run").unwrap();
     assert!(window_run < pulled, "{calls}");
+    assert!(last_reload_gated(&calls), "{calls}");
     let w = lab.windows();
     assert!(
         w.lines().any(|l| l == "window-stop 0.0.2 7 gate=y"),
@@ -8612,6 +8645,13 @@ fn a_run_again_after_starting_the_agent_for_the_window_does_not_restart_it() {
         let r = host.install(mode, false, Some("key-role"));
         assert_eq!(r.status, 0, "{mode}: {r:#?}");
         assert!(r.stdout.contains("RESULT restart=[]"), "{mode}: {r:#?}");
+        // (the re-check 2 of #689, PE-1) the gate over the stop is the
+        // script's own, lifted after its switch: a package's stop takes none
+        assert_eq!(
+            host.dir.join("run/upgrade-rollback.lock").is_dir(),
+            mode == "full",
+            "{mode}"
+        );
         assert_eq!(host.file("stop-gen"), "12\n", "{mode}");
         assert_eq!(host.file("pkg-restart"), "", "{mode}");
         if mode == "full" {
@@ -9855,7 +9895,9 @@ fn a_root_planted_during_the_move_is_set_aside_never_reused() {
     let stop = &rb[rb.find("        stop)").expect("a stop case")..];
     let stop = &stop[..stop.find(";;").unwrap()];
     assert!(
-        stop.contains("if (( ${HANDOVER:-0} )); then handover_root_back || true; fi"),
+        stop.contains(
+            "if (( ${HANDOVER:-0} )); then handover_root_back || true; handover_forget; fi"
+        ),
         "{stop}"
     );
     assert!(rb.find("        stop)").unwrap() < rb.find("txn_restore ||").unwrap());
@@ -11958,13 +12000,13 @@ fn the_package_s_files_are_kept_by_their_inodes_until_the_previous_set_is_gone()
     ));
     assert!(install.contains("    if (( ${PKG_HANDOVER:-0} )); then pkg_handover_rolled_back \"$stage\" \"$reason\"; fi\n    rm -rf \"$TXN_DIR\""));
     assert!(install.contains(
-        "        if (( ${PKG_HANDOVER:-0} )) && pkg_keep_restore \"$p\"; then continue; fi"
+        "        if (( ${PKG_HANDOVER:-0} )) && grep -qxF -- \"$p\" <<< \"$TXN_KEEP\" && pkg_keep_restore \"$p\"; then continue; fi"
     ));
     // the fix round of #674 (P2-A): the package flow's purge path puts the
     // role binaries back by their own inodes too (their links stay until
     // the commit)
     assert!(install.contains(
-        "        if (( ${HANDOVER:-0} || ${PKG_HANDOVER:-0} )) && handover_restore_role \"$p\"; then continue; fi"
+        "        if (( ${HANDOVER:-0} || ${PKG_HANDOVER:-0} )) && [[ $ph == role ]] && handover_restore_role \"$p\"; then continue; fi"
     ));
     assert!(read("deploy/release/pkg/postrm.sh").contains("rm -f \"${f%/*}/.${f##*/}.nn-keep\""));
 }
@@ -12269,6 +12311,12 @@ fn rollback_sh_puts_a_package_handover_s_files_back_by_their_own_inodes() {
         dir.join("run/upgrade-rollback.lock").is_dir(),
         "the gate held"
     );
+    // the refusal kept for the agent's round, which signs it
+    let rec = fs::read_to_string(dir.join("txn/rollback-refused")).unwrap();
+    assert!(
+        rec.contains(&format!("{} is not the file backed up as", prev.display())),
+        "{rec}"
+    );
     fs::write(&prev, was).unwrap();
     let (st, out, err) = run_resume(&dir, &script);
     assert_eq!(st, 0, "{out}{err}");
@@ -12418,12 +12466,56 @@ fn the_restore_places_only_what_the_backup_recorded() {
             "python3 -I -c 'import os, sys; os.setxattr(sys.argv[1], \"user.nn\", b\"planted\")' \"$B/bin/nn-admin\" && echo xattr-set",
             true,
         ),
+        // the re-check 2 of #689 (PROBE-M2): a copy's mode changed between
+        // the check and its copy is placed, then caught by the final check
+        // of the whole record
+        (
+            "mode-placed",
+            "cp() { if [[ ${@: -1} == *nn-admin.nn-rollback ]]; then chmod 4777 \"${@: -2:1}\"; fi; command cp \"$@\"; }",
+            false,
+        ),
+        // (PROBE-PREV): a `.nn-prev` beside a target that is no role
+        // binary is never taken — neither its inode nor its attributes
+        (
+            "prev-other",
+            "HANDOVER=1\ncp -a \"$B/bin/nn-admin\" \"$T/bin/.nn-admin.nn-prev\"\n\
+             python3 -I -c 'import os, sys; os.setxattr(sys.argv[1], \"user.nn\", b\"planted\")' \"$T/bin/.nn-admin.nn-prev\"",
+            true,
+        ),
+        // and a `.nn-keep` beside a target that is none of the package's
+        // kept files
+        // and one that is not even the recorded file: ignored, never refused
+        (
+            "prev-junk",
+            "HANDOVER=1\necho junk > \"$T/bin/.nn-admin.nn-prev\"",
+            true,
+        ),
+        (
+            "keep-junk",
+            "PKG_HANDOVER=1\necho junk > \"$T/bin/.nn-admin.nn-keep\"",
+            true,
+        ),
+        (
+            "keep-other",
+            "PKG_HANDOVER=1\ncp -a \"$B/bin/nn-admin\" \"$T/bin/.nn-admin.nn-keep\"\n\
+             python3 -I -c 'import os, sys; os.setxattr(sys.argv[1], \"user.nn\", b\"planted\")' \"$T/bin/.nn-admin.nn-keep\"",
+            true,
+        ),
     ] {
         let dir = case_dir(&format!("restore-record-{case}"));
         let before = match case {
             "racing" => format!("RACE_FILES=1\n{racing}"),
             "racing-link" => racing.to_string(),
             "link-0777" => "chmod 0777 \"$T/bin/nn-admin\"".to_string(),
+            "prev-other" | "keep-other" | "prev-junk" | "keep-junk" => [
+                "handover_prev_of",
+                "handover_restore_role",
+                "pkg_keep_of",
+                "pkg_keep_restore",
+                "pkg_keep_restore_all",
+            ]
+            .map(|f| shell_fn("deploy/install.sh", f))
+            .join("\n"),
             _ => String::new(),
         };
         let (out, err) = restore_run(
@@ -12446,6 +12538,25 @@ fn the_restore_places_only_what_the_backup_recorded() {
             "{case}: the copy's attributes: {out}"
         );
         assert!(dir.join("emptydir").is_dir(), "{case}");
+        // (the re-check 2 of #689, N3-1) a refusal is kept for the agent's
+        // round, which signs it: the transaction and what it found
+        assert_eq!(dir.join("rollback-refused").exists(), !ok, "{case}: {err}");
+        if !ok {
+            let rec = read("rollback-refused");
+            assert!(
+                rec.starts_with(&format!("{}/txn: ", dir.display()))
+                    && (rec.contains("is not the file backed up as")
+                        || rec.contains("a restored file is not the one backed up: ")),
+                "{case}: {rec}"
+            );
+        }
+        if ["prev-other", "keep-other", "prev-junk", "keep-junk"].contains(&case) {
+            assert!(
+                dir.join(format!("bin/.nn-admin.nn-{}", &case[..4]))
+                    .exists(),
+                "{out}{err}"
+            );
+        }
         if ok {
             for f in ["bin/nn-admin", "bin/northnarrow-agent", "etc/m.json"] {
                 assert_eq!(read(f), format!("old {f}\n"), "{case}: {f}");
@@ -12462,9 +12573,12 @@ fn the_restore_places_only_what_the_backup_recorded() {
                 .permissions()
                 .mode();
             assert_eq!(mode & 0o7777, 0o755, "{case}");
-        } else if case == "placed" {
+        } else if case == "placed" || case == "mode-placed" {
             assert!(
-                err.contains("a restored file is not the one backed up"),
+                err.contains(&format!(
+                    "a restored file is not the one backed up: {}/bin/nn-admin",
+                    dir.display()
+                )),
                 "{case}: {err}"
             );
         } else {
@@ -12489,6 +12603,26 @@ fn the_restore_places_only_what_the_backup_recorded() {
             }
         }
     }
+}
+
+/// The record a refused rollback leaves is where the agent's round looks
+/// (`ROLLBACK_REFUSED_PATH`): beside the transactions of install.sh.
+#[test]
+fn a_refused_rollback_s_record_is_where_the_agent_looks() {
+    let install = read("deploy/install.sh");
+    assert!(read("crates/nn-linux/src/upgrade_rollback.rs").contains(
+        "pub const ROLLBACK_REFUSED_PATH: &str = \"/var/lib/northnarrow-upgrade/rollback-refused\";"
+    ));
+    assert!(
+        install.contains("\nUPGRADE_TXN_ROOT=${UPGRADE_TXN_ROOT:-/var/lib/northnarrow-upgrade}\n")
+    );
+    assert!(install.contains("tee -a -- \"${TXN_DIR%/*}/rollback-refused\""));
+    assert_eq!(
+        install
+            .matches("TXN_DIR=\"$UPGRADE_TXN_ROOT/$(date -u +%Y%m%dT%H%M%SZ)-$$\"")
+            .count(),
+        2
+    );
 }
 
 /// Named test (the re-check of #689, F3 and its mutant R08): the restore
@@ -12534,7 +12668,8 @@ fn the_restore_puts_the_role_binaries_back_after_every_other_file_on_disk() {
     let (out, err) = restore_run(
         &dir,
         "",
-        "PATH=$T/stub:$PATH\nmv() { echo \"mv ${@: -1}\" >> \"$T/log\"; command mv \"$@\"; }",
+        "PATH=$T/stub:$PATH\nmv() { echo \"mv ${@: -1}\" >> \"$T/log\"; command mv \"$@\"; }\n\
+         rm() { echo \"rm ${@: -1}\" >> \"$T/log\"; command rm \"$@\"; }",
         "txn_restore; echo rc=$?",
     );
     assert!(out.contains("rc=0"), "{out}{err}");
@@ -12562,6 +12697,13 @@ fn the_restore_puts_the_role_binaries_back_after_every_other_file_on_disk() {
         );
     }
     assert!(at(&format!("mv {t}/etc/m.json")) < at(&format!("mv {t}/bin/northnarrow-agent")));
+    // (the re-check 2 of #689, PROBE-ORDER) what the upgrade created goes
+    // after its phase's renames: a cut before them leaves the new version whole
+    let made = at(&format!("rm {t}/units/created.conf"));
+    for f in ["bin/nn-admin", "etc/m.json", "units/link.conf"] {
+        assert!(at(&format!("mv {t}/{f}")) < made, "{f}:\n{log}");
+    }
+    assert!(made < at(&format!("mv {t}/bin/northnarrow-agent")), "{log}");
     assert!(
         at(&format!("mv {t}/bin/northnarrow-agent"))
             < at(&format!("mv {t}/units/northnarrow-agent.service"))
@@ -12680,7 +12822,7 @@ fn an_incomplete_rollback_never_leaves_the_gate_beside_a_running_agent() {
                 "TXN_DIR=$T/txn\nold_ver=a\nnew_ver=b\nmkdir -p \"$ROLLBACK_LOCK\"\n\
                  txn_write_resume() {{ echo 0123abcd; }}\nmasked_boot_help() {{ echo \"$1\"; }}\n\
                  logger() {{ echo \"$*\" >> \"$T/logged\"; }}\n\
-                 systemctl() {{ [ \"$1\" = is-active ] && [ -e \"$T/agent-up\" ]; }}\n{}",
+                 systemctl() {{ [ \"$1\" = is-active ] && [ \"${{@: -1}}\" = northnarrow-agent.service ] && [ -e \"$T/agent-up\" ]; }}\n{}",
                 shell_fn("deploy/install.sh", "txn_stuck")
             ),
             "(txn_stuck start x why); echo rc=$?",
@@ -12706,8 +12848,10 @@ fn an_incomplete_rollback_never_leaves_the_gate_beside_a_running_agent() {
 
 /// Named test (the adversarial pass of the gate, rows 2 and 16): an
 /// upgrade finds an earlier rollback's gate left in this boot (a run
-/// killed, or ended at exit 4), says it and removes it — or, when it
-/// cannot (someone filled it), stops before anything is backed up.
+/// killed, or ended at exit 4) beside a running agent, says it and removes
+/// it — or, when it cannot (someone filled it), stops before anything is
+/// backed up. With no agent running (the re-check 2 of #689, N3-6) a
+/// rollback may still hold it: refused, the gate kept.
 #[test]
 fn an_upgrade_removes_an_earlier_rollback_s_gate_or_stops() {
     for (case, setup, removed) in [
@@ -12719,13 +12863,19 @@ fn an_upgrade_removes_an_earlier_rollback_s_gate_or_stops() {
             true,
         ),
         ("filled", "mkdir -p \"$ROLLBACK_LOCK/x\"", false),
+        ("live", "mkdir -p \"$ROLLBACK_LOCK\"", false),
     ] {
         let dir = case_dir(&format!("begin-gate-{case}"));
+        fs::create_dir_all(&dir).unwrap();
+        if case != "live" {
+            fs::write(dir.join("agent-up"), "").unwrap();
+        }
         let (out, err) = lock_run(
             &dir,
             &format!(
                 "ETC_DIR=$T/etc\nBIN_DIR=$T/bin\nUPGRADE_TXN_ROOT=$T/txn\n\
-                 systemctl() {{ return 1; }}\nlogger() {{ :; }}\ninstall() {{ mkdir -p \"${{@: -1}}\"; }}\n\
+                 systemctl() {{ [ \"$1\" = is-active ] && [ \"${{@: -1}}\" = northnarrow-agent.service ] && [ -e \"$T/agent-up\" ]; }}\n\
+                 logger() {{ :; }}\ninstall() {{ mkdir -p \"${{@: -1}}\"; }}\n\
                  txn_backup() {{ return 1; }}\n{setup}\n{}",
                 shell_fn("deploy/install.sh", "txn_begin")
             ),
@@ -12733,7 +12883,14 @@ fn an_upgrade_removes_an_earlier_rollback_s_gate_or_stops() {
         );
         assert!(out.contains("rc=1"), "{case}: {out}{err}");
         assert_eq!(err.contains("was removed"), removed, "{case}: {err}");
-        if case == "filled" {
+        if case == "live" {
+            assert!(err.contains("a rollback may be in progress"), "{err}");
+            assert!(
+                !err.contains("could not be backed up"),
+                "stopped first: {err}"
+            );
+            assert!(dir.join("run/upgrade-rollback.lock").is_dir(), "kept");
+        } else if case == "filled" {
             assert!(err.contains("could not be removed"), "{err}");
             assert!(
                 !err.contains("could not be backed up"),
@@ -12742,6 +12899,217 @@ fn an_upgrade_removes_an_earlier_rollback_s_gate_or_stops() {
         } else {
             assert!(err.contains("could not be backed up"), "{case}: {err}");
             assert!(!dir.join("run/upgrade-rollback.lock").exists(), "{case}");
+        }
+    }
+}
+
+/// Named test (the re-check 2 of #689, M1–M4): a gate that cannot be made
+/// stops each take-down before it begins — the window command before
+/// `window-stop`, the tree path before the units' stop, the handover's
+/// before the new agent's exit, rollback.sh before the restore.
+#[test]
+fn a_gate_that_cannot_be_made_stops_every_take_down() {
+    let admin = "case $1 in window-run) while [ \"$1\" != -- ]; do shift; done; shift; exec \"$@\" ;; \
+                 window-stop) echo window-stop >> \"$T/calls\" ;; esac";
+    let resume =
+        shell_fn("deploy/install.sh", "nn_rollback_resume").replace("[[ $EUID != 0 ]]", "false");
+    for (case, setup, cmd) in [
+        (
+            "window-command",
+            format!(
+                "GRANT_KEY=$T/key\nNN_WINDOW_INHERITED=0\nWINDOW_PATH=\nnn_admin_knows() {{ :; }}\n\
+                 under_our_scriptlet() {{ false; }}\nscript_is_packaged() {{ false; }}\nnn_record_window() {{ :; }}\n\
+                 txn_lost_count_refusal() {{ false; }}\nnn_unit_has_procs() {{ false; }}\nrm_pin_root() {{ :; }}\n{}",
+                shell_fn("deploy/install.sh", "txn_new_window")
+            ),
+            "txn_new_window",
+        ),
+        (
+            "tree",
+            format!(
+                "WINDOW_PATH=\nsystemctl() {{ false; }}\nread_own_prog_ids() {{ echo 17; }}\n\
+                 nn_unit_has_procs() {{ :; }}\nstop_nn_unit() {{ c stop \"$1\"; }}\nstop_nn_units() {{ c stop; }}\n\
+                 purge_pin_root() {{ c purge; }}\nwait_own_programs_unloaded() {{ c wait; }}\n{}\n{}",
+                shell_fn("deploy/install.sh", "txn_units_quiet"),
+                shell_fn("deploy/install.sh", "txn_take_down_new")
+            ),
+            "txn_take_down_new",
+        ),
+        (
+            "handover",
+            format!(
+                "mkdir -p \"$BPFFS_ROOT-handover\"\nhandover_dir() {{ echo \"$BPFFS_ROOT-handover\"; }}\n\
+                 handover_read_state() {{ echo 'kept 7'; }}\nhandover_wait_exit() {{ c exit-wait; }}\n\
+                 handover_empty_root() {{ c empty; }}\nsystemctl() {{ false; }}\n{}",
+                shell_fn("deploy/install.sh", "handover_take_down")
+            ),
+            "handover_take_down",
+        ),
+        (
+            "rollback-sh",
+            format!(
+                "UNITS_TO_RESTART=()\nsystemctl() {{ false; }}\ntxn_restore() {{ c restore; }}\n{resume}"
+            ),
+            "nn_rollback_resume health_check why 'agent 0.2' 'agent 0.1'",
+        ),
+    ] {
+        let dir = case_dir(&format!("gate-unmade-{case}"));
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        write_exec(&dir.join("bin/nn-admin"), admin);
+        let (out, err) = lock_run(
+            &dir,
+            &format!(
+                "export T\nBIN_DIR=$T/bin\nBPFFS_ROOT=$T/pins\nc() {{ echo \"$*\" >> \"$T/calls\"; }}\n{setup}\n\
+                 mkdir -p \"$RUN_DIR\"; chmod 0555 \"$RUN_DIR\""
+            ),
+            &format!("{cmd}; echo rc=$?"),
+        );
+        let _ = Command::new("chmod")
+            .arg("0755")
+            .arg(dir.join("run"))
+            .status();
+        assert!(!out.contains("rc=0"), "{case}: {out}{err}");
+        assert!(
+            err.contains("could not be made: nothing is taken down"),
+            "{case}: {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("calls")).unwrap_or_default(),
+            "",
+            "{case}: nothing taken down: {out}{err}"
+        );
+    }
+}
+
+/// Named test (the re-check 2 of #689, M5): an uninstall leaves no
+/// rollback's gate in this boot, whatever is at its path — the run
+/// directory goes whole — so a reinstall's units start.
+#[test]
+fn an_uninstall_leaves_no_rollback_gate_whatever_is_at_its_path() {
+    let body = section(
+        "deploy/uninstall.sh",
+        "# Tappa 9.5.1 control-surface baits",
+        "# Lot 302: the deny self-test",
+    );
+    for (case, setup) in [
+        ("empty", "mkdir -p \"$RUN_DIR/upgrade-rollback.lock\""),
+        (
+            "file",
+            "mkdir -p \"$RUN_DIR\"; : > \"$RUN_DIR/upgrade-rollback.lock\"",
+        ),
+        ("filled", "mkdir -p \"$RUN_DIR/upgrade-rollback.lock/x\""),
+    ] {
+        let dir = case_dir(&format!("uninstall-gate-{case}"));
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                "set -uo pipefail\nT=$1\nETC_DIR=$T/etc\nSTATE_DIR=$T/state\nRUN_DIR=$T/run\nlog() {{ :; }}\n{setup}\n{body}\necho done"
+            ))
+            .arg("bash")
+            .arg(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("done"),
+            "{case}: {out:?}"
+        );
+        assert!(!dir.join("run").exists(), "{case}: {out:?}");
+    }
+}
+
+/// Named test (the re-check 2 of #689, PE-1; the lab of alma9, systemd
+/// 252): an upgrade from an installed watchdog that restarts forever holds
+/// the rollback's gate from before the units' stop until the new units are
+/// loaded — the agent the loop pulls in after `window-stop` does not start,
+/// the upgrade completes — and a stop that does not end puts back nothing
+/// it never switched (the files keep their inodes; no restore under a
+/// running agent).
+#[test]
+fn an_upgrade_from_a_watchdog_restarting_forever_holds_the_gate_over_its_stop() {
+    use std::os::unix::fs::MetadataExt;
+    for case in ["looping", "stop-refused"] {
+        let lab = tree_lab(&format!("forward-gate-{case}"), true, NEW);
+        let files = [
+            "bin/nn-admin",
+            "bin/northnarrow-agent",
+            "units/northnarrow-agent.service",
+        ];
+        let inodes = || {
+            files
+                .map(|f| fs::metadata(lab.root.join(f)).unwrap().ino())
+                .to_vec()
+        };
+        let before = inodes();
+        if case == "looping" {
+            fs::write(lab.root.join("state.northnarrow-watchdog"), "activating\n").unwrap();
+            fs::write(lab.root.join("restart-loop"), "").unwrap();
+            fs::write(lab.root.join("watchdog-looping"), "").unwrap();
+        } else {
+            fs::write(lab.root.join("stop-refused"), "").unwrap();
+        }
+        let r = lab.upgrade();
+        assert!(!r.stderr.contains("ROLLBACK INCOMPLETE"), "{case}: {r:#?}");
+        assert!(
+            !lab.root.join("run/upgrade-rollback.lock").exists(),
+            "{case}"
+        );
+        assert_eq!(lab.state("northnarrow-agent"), "active", "{case}");
+        if case == "looping" {
+            assert_eq!(r.status, 0, "{r:#?}");
+            assert!(
+                lab.windows().contains("window-stop 0.0.1 7 gate=y"),
+                "{}",
+                lab.windows()
+            );
+            assert!(
+                r.calls.iter().any(|c| c == "start gated northnarrow-agent"),
+                "the loop's pull: {r:#?}"
+            );
+            assert_eq!(
+                started(&r, "northnarrow-agent"),
+                ["northnarrow-agent 0.0.2"]
+            );
+        } else {
+            assert_eq!(r.status, 3, "{r:#?}");
+            assert_eq!(inodes(), before, "nothing put back: {r:#?}");
+            assert!(r.stdout.contains("restored 0 file(s)"), "{r:#?}");
+        }
+    }
+}
+
+/// Named test (the re-check 2 of #689, PE-1): the upgrade's own gate
+/// fails closed — one that cannot be made stops the upgrade before its
+/// units' stop (nothing switched, the agent left running); one that cannot
+/// be lifted after the switch stops it there, before any new unit starts.
+#[test]
+fn an_upgrade_s_gate_that_cannot_be_made_or_lifted_stops_it() {
+    for case in ["unmade", "filled"] {
+        let lab = tree_lab(&format!("forward-gate-{case}"), true, NEW);
+        let run = lab.root.join("run");
+        if case == "unmade" {
+            assert!(
+                Command::new("chmod")
+                    .arg("0555")
+                    .arg(&run)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        } else {
+            fs::write(lab.root.join("fill-gate"), "").unwrap();
+        }
+        let r = lab.upgrade();
+        let _ = Command::new("chmod").arg("0755").arg(&run).status();
+        if case == "unmade" {
+            assert_eq!(r.status, 3, "{r:#?}");
+            assert!(r.stderr.contains("could not be made"), "{r:#?}");
+            assert!(r.stderr.contains("UPGRADE FAILED — stop"), "{r:#?}");
+            assert!(!lab.windows().contains("window-stop"), "{}", lab.windows());
+            assert_eq!(lab.state("northnarrow-agent"), "active");
+        } else {
+            assert!(r.stderr.contains("could not be removed"), "{r:#?}");
+            assert!(r.stderr.contains("UPGRADE FAILED — switch"), "{r:#?}");
+            assert!(started(&r, "northnarrow-agent").is_empty(), "{r:#?}");
         }
     }
 }

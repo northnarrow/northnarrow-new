@@ -1374,3 +1374,34 @@ COMBAT:
   read; `nft` is waited for 3 s at most; a module loaded
   meanwhile beyond the drop rule's is named in a signed record. ISOLATE's own modules are unchanged
   (`KNOWN_LIMITATIONS.md`: load them at boot on such a host).
+
+## 29. A refused rollback is signed; an upgrade's stop holds the rollback's gate (lot 2.8m)
+
+- **A refused rollback is signed.** When a failed upgrade's rollback finds
+  a copy (or a role binary kept by its own inode) that is not the file it
+  recorded at the backup, it still stops at exit 4, naming the files, and
+  now also appends the finding to
+  `/var/lib/northnarrow-upgrade/rollback-refused`: the agent's round signs
+  it High (`upgrade_rollback_refused`), held in `nn-admin status` until you
+  acknowledge it, and a later start signs it again while the file is
+  there. Read it, then remove it. A copy changed after the check is placed,
+  then caught by a last check of every restored file against the whole
+  record — mode and owner included, no longer the bytes alone (exit 4).
+- **An upgrade holds the gate over its stop.** `install.sh --upgrade` now
+  takes the rollback's gate (`/run/northnarrow/upgrade-rollback.lock`)
+  before it stops the running units and lifts it once the new units are
+  loaded, before it starts them: an installed watchdog restarting for ever
+  on a systemd older than 254 (RHEL 9) no longer pulls the agent back in
+  during the stop — from an installed release whose units carry the gate
+  (§26), not an older one's. A stop that does not end rolls back nothing it never
+  switched: the files are left as they are (no restore under a running
+  agent), the units started again.
+- **An earlier gate.** An `install.sh` run that finds a rollback's gate
+  removes it only beside a running agent (left there, it is stale); with no
+  agent running it refuses before it changes anything — a rollback may
+  still hold it: wait for it to end, or reboot (as after an upgrade killed
+  outright once its units stopped, which leaves the gate).
+- **Kept inodes.** A rollback takes a file kept by its own inode only for
+  what it kept: `.nn-prev` for the two role binaries, `.nn-keep` for the
+  package's own files. What the upgrade created is removed after its
+  phase's files are back, no longer before them.

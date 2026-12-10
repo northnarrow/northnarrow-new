@@ -491,6 +491,15 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   - ldconfig's auxiliary cache (`/var/cache/ldconfig/aux-cache` and its
     temporary) is frozen in a window: ldconfig takes each unchanged
     library's name from it.
+- Lot 2.8m: **a refused rollback is signed, and an upgrade from a watchdog
+  restarting for ever (systemd 252) completes.** A rollback that finds its
+  copies changed since the backup records it for the agent's round, which
+  signs it High (`upgrade_rollback_refused`); its last check covers mode
+  and owner too. `install.sh --upgrade` holds the rollback's gate over its
+  stop, and a stop that does not end restores nothing it did not switch —
+  on RHEL 9 such an upgrade ended at a false exit 4 with Critical FIM
+  records against the installer's own `mv`. An earlier gate is removed
+  only beside a running agent. (`UPGRADE_NOTES_0.2.md` §29)
 - Lot 2.8j: **ordinary system work no longer raises false alarms or false
   kills.** Each case is narrowed by the identity and the context of the
   program that does the work, never by silencing the rule; a test checks

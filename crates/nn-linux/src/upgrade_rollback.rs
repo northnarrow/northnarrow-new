@@ -43,6 +43,9 @@ pub const AUDIT_OP: &str = "upgrade_rolled_back";
 /// Where `install.sh` holds a rollback's start gate (its `ROLLBACK_LOCK`):
 /// our units do not start while it exists (`ExecStartPre=+/usr/bin/test ! -e`).
 pub const ROLLBACK_LOCK_PATH: &str = "/run/northnarrow/upgrade-rollback.lock";
+/// Where `install.sh` records a rollback that found a copy which is not
+/// the file it backed up (its `txn_refused`, beside the transactions).
+pub const ROLLBACK_REFUSED_PATH: &str = "/var/lib/northnarrow-upgrade/rollback-refused";
 /// A larger file is refused unread.
 pub const MAX_MARKER_BYTES: u64 = 4096;
 /// Each field is cut at this many characters.
