@@ -1460,9 +1460,10 @@ Nothing to do at the upgrade. What changes:
   runs** (ext4, XFS, Btrfs, F2FS): on the kernel's report the agent
   removes the entry, so a new file the file system gives that number is
   no longer refused. A protected file a window removed or replaced (a
-  `window-run`, a `systemctl disable` of our links) no longer leaves an
-  entry that refuses, for example, a transaction's backup directory, and
-  the false COMBAT it raised is gone.
+  `window-run`) no longer leaves an entry that refuses, for example, a
+  transaction's backup directory, and the false COMBAT it raised is gone.
+  Our unit links carry no generation: their entries stay until the next
+  start, as `KNOWN_LIMITATIONS.md` says.
 - **As before**, a set with no agent keeps the entry until the next start
   or its release (a crash, a stop, and an upgrade's previous set for the
   ten seconds or so until its release): `cron`, `mandb` or

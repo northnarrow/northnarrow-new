@@ -988,16 +988,14 @@ impl<'a, M: InodeMap> Protector<'a, M> {
         };
         let had = map.flags(key);
         let want = had.unwrap_or(0) | FS_PROTECT_WRITE | FS_PROTECT_MUTATE;
-        if had != Some(want) {
-            let igen = crate::anti_tamper::filesystem::generation_for(path, &key);
-            if let Err(e) = map.register(key, want, igen) {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %format!("{e:#}"),
-                    "our drop-ins: write protection not registered"
-                );
-                return false;
-            }
+        let igen = crate::anti_tamper::filesystem::generation_for(path, &key);
+        if let Err(e) = map.register(key, want, igen) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %format!("{e:#}"),
+                "our drop-ins: write protection not registered"
+            );
+            return false;
         }
         let k = (key.dev, key.ino);
         if had.is_none() || self.ours.get(path) == Some(&k) {
@@ -1644,6 +1642,44 @@ mod tests {
             crate::anti_tamper::filesystem::stat_dev_to_kernel_dev(m.dev()),
             m.ino(),
         )
+    }
+
+    /// A new file on a key whose (stale) entry already has
+    /// WRITE|MUTATE must still have its generation registered
+    #[test]
+    fn a_kept_file_on_a_flagged_key_registers_its_generation() {
+        use common::wire::{FS_PROTECT_MUTATE, FS_PROTECT_WRITE};
+        struct Counting(FakeMap, usize);
+        impl InodeMap for Counting {
+            fn flags(&self, key: common::wire::InodeKey) -> Option<u8> {
+                self.0.flags(key)
+            }
+            fn register(
+                &mut self,
+                key: common::wire::InodeKey,
+                flags: u8,
+                igen: Option<u32>,
+            ) -> anyhow::Result<()> {
+                self.1 += 1;
+                self.0.register(key, flags, igen)
+            }
+            fn remove(&mut self, key: common::wire::InodeKey) -> anyhow::Result<()> {
+                self.0.remove(key)
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("a.conf");
+        std::fs::write(&a, "x").unwrap();
+        let mut map = Counting(FakeMap::default(), 0);
+        // the stale entry of the number's previous object, its report unread
+        map.0
+            .0
+            .insert(key(&a), FS_PROTECT_WRITE | FS_PROTECT_MUTATE);
+        let registered = Registered::default();
+        let mut p = Protector::with_map(Some(map), &registered);
+        assert!(p.protect(&a));
+        let map = p.finish().unwrap();
+        assert_eq!(map.1, 1, "the new file's generation was never registered");
     }
 
     /// The re-review of #497 (RR1): a [`Protector`] adds WRITE|MUTATE to
