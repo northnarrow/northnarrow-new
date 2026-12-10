@@ -1375,6 +1375,34 @@ COMBAT:
   meanwhile beyond the drop rule's is named in a signed record. ISOLATE's own modules are unchanged
   (`KNOWN_LIMITATIONS.md`: load them at boot on such a host).
 
+## 28. A loader known by its file; a manual dracut rebuild stays quiet (lot 2.8l)
+
+Nothing to do at the upgrade. What changes in the signed records and in
+the posture:
+
+- **A program run through a loader with no loader's name is judged.**
+  Debian's and Ubuntu's optional musl loader (`/lib/ld-musl-x86_64.so.1`,
+  a link to musl's `libc.so`) and glibc before 2.34 (`ld-2.NN.so` behind
+  `/lib64/ld-linux-x86-64.so.2`: images of Ubuntu 20.04, Debian 11, UBI
+  8, Amazon Linux 2) are known by their file's name, in any container
+  (rootless too) or chroot, and the host's by its file too. A program in
+  `/tmp`, `/var/tmp` or `/dev/shm`, or a descriptor, run through them is
+  judged as through the named loaders: killed where the posture kills.
+  The host's musl `--list` and `ldd` are Low records; a container's loader
+  is not the system's, and its `--list` and `ldd` of such a program are
+  judged as runs (`KNOWN_LIMITATIONS.md`).
+- **A manual initramfs rebuild no longer raises ENGAGED.** With dracut
+  106 and later (Debian 13) or dracut-ng (Ubuntu 26.04), a `sudo dracut
+  -f` stripped the files it staged and the mass-write arm raised the
+  posture to ENGAGED for 24 h. The packaged `strip` run by root in
+  dracut's root-private staging tree under `/tmp` or `/var/tmp` is not
+  counted now; any other writer there, or that `strip` anywhere else,
+  still is.
+- **`R011`: dracut's `modprobe` listing in a manual rebuild is Low** (a
+  Log record; it was High), as in a package transaction's rebuild. A
+  SIEM rule on `R011` High sees about nine fewer per rebuild on Ubuntu
+  26.04, one on Debian 13.
+
 ## 30. A protected file's entry leaves with its inode (lot 2.8n)
 
 Nothing to do at the upgrade. What changes:

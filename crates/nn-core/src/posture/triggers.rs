@@ -2503,7 +2503,9 @@ fn own_data_exempt<H: DecisionHost>(
 /// and bun are not exempt, the review of #555, F2), the packaged Go
 /// toolchain's in its own directories (lot 340,
 /// [`AuthSessionTracker::is_go_toolchain_own_write`]),
-/// and a user's package manager in that user's container storage —
+/// a user's package manager in that user's container storage, and
+/// dracut's `strip` in its root-private staging tree
+/// ([`crate::fim::rules::dracut_strip_write`]) —
 /// `Some` with which, `None` for any other writer.
 ///
 /// Lab PR 175: it was anything with a package manager or `mandb` in its
@@ -2545,6 +2547,8 @@ fn mass_write_exempt<H: PostureHost>(
         Some("the Go toolchain in its own work, build-cache or module-cache directory")
     } else if auth.is_user_container_storage_write(pid, as_of, path, path_from_user) {
         Some("a user's package manager in their container storage")
+    } else if crate::fim::rules::dracut_strip_write(auth, pid, as_of, path) {
+        Some("dracut's strip of the files it staged, in its root-private staging tree")
     } else {
         None
     }
@@ -7753,6 +7757,78 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Named test (a manual `sudo dracut -f` on Ubuntu 26.04 and Debian 13:
+    /// ConfirmedIntrusion → ENGAGED for 24 h): dracut's packaged `strip`,
+    /// run by root, rewriting the files it staged in its root-private
+    /// staging tree (dracut's and dracut-ng's names) does not raise the
+    /// posture. The same rewrites keep
+    /// the arm from a `strip` run as a user, a copy of it, another program,
+    /// in a staging directory another account can reach, outside a dracut
+    /// staging tree, and with no packaged `strip` to compare with.
+    #[test]
+    fn dracut_s_strip_of_its_staged_files_does_not_raise_the_posture() {
+        use crate::posture::exempt::ExemptPids;
+        use crate::posture::host::testing::IdTestHost as H;
+        use crate::posture::lineage::AuthSessionTracker;
+        const STAT_DEV: u64 = 64770;
+        let kdev = common::wire::exe::kernel_dev(STAT_DEV);
+        let (ng, old, open) = (
+            "/var/tmp/dracut.dLl28Zz",
+            "/var/tmp/dracut.Ll28Zz",
+            "/var/tmp/dracut.dLl28Zy",
+        );
+        H::set_dir_root_private(ng, true);
+        H::set_dir_root_private(old, true);
+        H::set_file_id("/usr/bin/strip", Some((STAT_DEV, 4800)));
+        H::set_file_id("/usr/bin/eu-strip", Some((STAT_DEV, 4804)));
+        let tmp = tempfile::TempDir::new().unwrap();
+        let det = super::TriggerDetector::<H>::with_exempt_and_auth(
+            ExemptPids::default(),
+            AuthSessionTracker::new(tmp.path()),
+        );
+        for (pid, exe, id, uid) in [
+            (8800, "/usr/bin/x86_64-linux-gnu-strip", (kdev, 4800), 0),
+            (8801, "/usr/bin/x86_64-linux-gnu-strip", (kdev, 4800), 1000),
+            (8802, "/tmp/strip", (kdev, 4802), 0),
+            (8803, "/usr/bin/python3.12", (kdev, 4803), 0),
+            (8804, "/usr/bin/eu-strip", (kdev, 4804), 0),
+        ] {
+            let mut e = rooted(spawn_with_exe_by(uid, pid, 1, exe, 1));
+            if let Event::ProcessSpawn { exe, .. } = &mut e {
+                (exe.dev, exe.ino) = id;
+            }
+            let _ = det.detect(&e, &[]);
+        }
+        let staged = |dir: &str| format!("{dir}/initramfs/usr/bin/grep");
+        for (pid, path, raises) in [
+            (8800, staged(ng), false),
+            (8800, staged(old), false),
+            (8804, staged(ng), false),
+            (8801, staged(ng), true),
+            (8802, staged(ng), true),
+            (8803, staged(ng), true),
+            (8800, staged(open), true),
+            (8800, "/home/u/docs/a.so".to_string(), true),
+            (8800, format!("{ng}/initramfs/../x"), true),
+        ] {
+            let hits = det.detect(&mass_write_at(pid, &path, true, false, 10), &[]);
+            assert_eq!(
+                hits.contains(&TriggerType::ConfirmedIntrusion),
+                raises,
+                "{pid} {path}: {hits:?}"
+            );
+        }
+        H::set_file_id("/usr/bin/strip", None);
+        let hits = det.detect(
+            &mass_write_at(8800, &staged(ng), true, false, 70 * 1_000_000_000),
+            &[],
+        );
+        assert!(
+            hits.contains(&TriggerType::ConfirmedIntrusion),
+            "no packaged strip: {hits:?}"
+        );
     }
 
     /// Lot 340: the same rewrites keep the arm when the writer is not the
