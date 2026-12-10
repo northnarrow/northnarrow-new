@@ -105,8 +105,8 @@ must carry its end date. Every cargo run in a guest — `build`, the test
 builds of `test-e2e`, `test-ignored` and `test-one`, the perf build — goes
 through one place with one release LTO and a bounded number of jobs:
 `NN_LAB_LTO` (`thin`, the default; `fat` is production's, for a guest with
-the memory; `off`) and `NN_LAB_JOBS` (half the guest's vCPUs in the lab, all
-of them in CI mode), with the lab user's `CARGO_HOME` and `RUSTUP_HOME`
+the memory; `off`) and `NN_LAB_JOBS` (half the guest's vCPUs in the lab, one
+on a guest with under 5.5 GiB of memory, all of them in CI mode), with the lab user's `CARGO_HOME` and `RUSTUP_HOME`
 named for the privileged runs under `sudo -E`. Before, the test builds used
 the release profile's fat LTO while `build` used thin: two release trees on
 the guest's disk, and fat-LTO links of several test binaries at once, which
@@ -120,6 +120,10 @@ release tree (with `sudo`: the privileged runs leave root's files in it),
 and refuses the build when the guest is still short. `nn-lab.sh grow-disk
 +10G` grows a powered-off guest's disk; the cloud images grow their root
 file system at the next boot, and `check` prints the free space.
+A build that fails (cargo's exit status, a compiler killed for memory, a
+binary missing) fails `build` and `install` before install.sh runs, and
+`install` then checks that the four installed binaries have the sha256 of
+the build's own: a lab round is valid only on code that passed that check.
 
 **Base images are verified** (external audit LAB-009,
 `deploy/lab/lib/verify-download.sh`). `up` downloads an image only

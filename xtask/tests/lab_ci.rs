@@ -2222,6 +2222,39 @@ fn every_cargo_run_in_the_guest_gets_one_lto_and_bounded_jobs() {
     }
     let runner = nn_lab_fn("lab_ignored_run");
     assert!(runner.contains("vcargo \"$3\""), "{runner}");
+    // the guest's own memory: under 5.5 GiB one job (two rustc at 4 GiB were
+    // OOM-killed); NN_LAB_JOBS and CI mode keep theirs
+    let home = case_dir("guest-cargo-memory");
+    fs::create_dir_all(home.join("northnarrow")).unwrap();
+    let meminfo = home.join("meminfo").display().to_string();
+    for (kb, ci, jobs, want) in [
+        ("4026532", "0", None, "1"),
+        ("6091264", "0", None, "2"),
+        ("4026532", "0", Some("3"), "3"),
+        ("4026532", "1", None, "4"),
+    ] {
+        fs::write(&meminfo, format!("MemTotal:       {kb} kB\n")).unwrap();
+        let script = format!(
+            "set -euo pipefail\nCI_MODE={ci}; CPUS=4\n{block}\n\
+             vssh() {{ eval \"set -- $*\"; bash -c \"${{3//\\/proc\\/meminfo/{meminfo}}}\"; }}\n\
+             vcargo 'echo jobs=$CARGO_BUILD_JOBS'\n"
+        );
+        let mut cmd = Command::new("bash");
+        cmd.arg("-c")
+            .arg(&script)
+            .env("HOME", &home)
+            .stdin(Stdio::null());
+        cmd.env_remove("NN_LAB_LTO").env_remove("NN_LAB_JOBS");
+        if let Some(j) = jobs {
+            cmd.env("NN_LAB_JOBS", j);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(
+            text_of(&out),
+            format!("jobs={want}"),
+            "MemTotal {kb} kB, CI_MODE={ci}, NN_LAB_JOBS={jobs:?}"
+        );
+    }
 }
 
 /// Lot 1.10 (26/11, the 24.04 guest down to 2.9 GB free): `build` first
@@ -2293,6 +2326,107 @@ fn the_guest_disk_gets_room_before_a_build_or_the_build_is_refused() {
     );
     // the first pass keeps the release tree and the tests' tmp dir, with sudo
     assert!(block.contains("release | tmp) ;; *) sudo rm -rf \"$d\""));
+}
+
+/// A guest build that fails — cargo's error, a build killed (the OOM
+/// killer's SIGKILL), a binary missing — fails `install` before install.sh,
+/// even with the last build's binaries still in the tree (they once went in
+/// under rc 0); and binaries installed that are not the build's (sha256)
+/// fail it before the units start. The guest is a directory: cmd_build's
+/// own command runs there, with a fake cargo.
+#[test]
+fn a_failed_lab_build_installs_nothing_and_the_install_is_the_build_s() {
+    use std::os::unix::fs::PermissionsExt;
+    let funcs = ["cmd_build", "lab_bin_sums", "cmd_install"]
+        .map(nn_lab_fn)
+        .join("\n");
+    let bins = "northnarrow-agent northnarrow-watchdog nn-admin northnarrow-scan";
+    let run = |name: &str, build: &str, swap: bool| {
+        let dir = case_dir(&format!("build-integrity-{name}"));
+        let (home, bin) = (dir.join("home"), dir.join("usr-local-bin"));
+        let rel = home.join("northnarrow/target/release");
+        fs::create_dir_all(&rel).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(home.join("bin")).unwrap();
+        for b in bins.split(' ') {
+            fs::write(rel.join(b), format!("the last build's {b}\n")).unwrap();
+        }
+        let cargo = home.join("bin/cargo");
+        fs::write(
+            &cargo,
+            format!(
+                "#!/bin/sh\ncase $FAKE_BUILD in\n\
+                 fail) echo 'error: could not compile `nn-linux` (lib)'; exit 101 ;;\n\
+                 killed) kill -9 $$ ;;\nesac\n\
+                 for b in {bins}; do echo \"this build's $b\" > target/release/$b; done\n\
+                 if [ \"$FAKE_BUILD\" = no-scan ]; then rm target/release/northnarrow-scan; fi\n\
+                 echo '    Finished `release` profile [optimized] target(s)'\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+        let (home, bin, rel, calls) = (
+            home.display().to_string(),
+            bin.display().to_string(),
+            rel.display().to_string(),
+            dir.join("calls").display().to_string(),
+        );
+        let swap = if swap {
+            format!("echo another > {bin}/northnarrow-agent")
+        } else {
+            ":".to_string()
+        };
+        let script = format!(
+            "set -euo pipefail\nlog() {{ printf 'nn-lab: %s\\n' \"$*\" >&2; }}\ndie() {{ log \"ERROR: $*\"; exit 1; }}\n\
+             LAB_CARGO_LOCKED=; LAB_AGENT_FEATURES=test-privileged\n{funcs}\n\
+             vm_running() {{ return 0; }}\nguest_disk_room() {{ :; }}\nlab_purge_pins() {{ :; }}\nguest_provision_nftables() {{ :; }}\n\
+             lab_start_units() {{ echo start >> {calls}; }}\n\
+             vssh() {{ (cd {home} && bash -c \"${{1//\\/usr\\/local\\/bin/{bin}}}\"); }}\n\
+             vcargo() {{ case \"$*\" in\n\
+               *install.sh*) echo install >> {calls}; cp {rel}/* {bin}/; {swap};;\n\
+               *) (cd {home}/northnarrow && PATH={home}/bin:$PATH bash -c \"$*\");;\n\
+             esac; }}\ncmd_install\n"
+        );
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .env("FAKE_BUILD", build)
+            .env_remove("NN_LAB_PROFILE")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let installed = fs::read_dir(&bin).unwrap().count();
+        (
+            out,
+            fs::read_to_string(&calls).unwrap_or_default(),
+            installed,
+        )
+    };
+    for (build, says) in [
+        ("fail", "ERROR: the guest's build failed"),
+        ("killed", "ERROR: the guest's build failed"),
+        (
+            "no-scan",
+            "ERROR: the build did not leave the four binaries",
+        ),
+    ] {
+        let (out, calls, installed) = run(build, build, false);
+        assert_eq!(out.status.code(), Some(1), "{build}: {}", text(&out));
+        assert!(text(&out).contains(says), "{build}: {}", text(&out));
+        assert!(calls.is_empty() && installed == 0, "{build}: {calls}");
+    }
+    let (out, calls, installed) = run("ok", "ok", false);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!((calls.as_str(), installed), ("install\nstart\n", 4));
+    assert!(text(&out).contains("installed binaries: this build's (sha256 checked)"));
+    let (out, calls, _) = run("swapped", "ok", true);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(
+        text(&out).contains("ERROR: the installed binaries are not the ones this build made"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(calls, "install\n", "the units are not started");
 }
 
 /// Lot 1.10: lab-vm.yml's guest loads the object its host build made and
