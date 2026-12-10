@@ -446,7 +446,9 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   the host by its device and inode (the loader paths whatever their
   file's name, the exec pump's identity in tracepoint mode too, for
   `R020` as well), and what it runs is judged as through the named
-  loaders; musl's `ldd` mode is read as musl reads it
+  loaders; a copy of a shell given a loader's name is the shell for
+  `R020` (its image is compared, the name was taken for the loader's);
+  musl's `ldd` mode is read as musl reads it
   (a name ending in `ldd`: Debian's `musl-ldd`, Low). A manual `dracut -f` (dracut 106 and later,
   dracut-ng) no longer raises ENGAGED for 24 h: the mass-write arm does
   not count the packaged `strip`, run by root, rewriting the files dracut
