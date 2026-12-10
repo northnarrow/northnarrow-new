@@ -451,7 +451,10 @@ later `install.sh` run warns while a `rollback.sh` is pending;
   `/var/lib/northnarrow-upgrade/rollback-refused`, and the agent's round
   signs it High (`upgrade_rollback_refused`), held in `nn-admin status`
   until you acknowledge it: read the record, then remove it (a later
-  start signs it again while it is there). `install.sh` runs as root with
+  start signs it again while it is there). A file the restore could not
+  place (no space, a read-only file system, a refused rename) is no
+  changed copy: it is kept apart, in `rollback-unplaced`, and signed as
+  such. `install.sh` runs as root with
   `PATH=/usr/sbin:/usr/bin:/sbin:/bin`. A package upgrade's record is
   read by its configure step from what its pre-unpack step wrote
   (`KNOWN_LIMITATIONS.md`).
@@ -460,7 +463,8 @@ later `install.sh` run warns while a `rollback.sh` is pending;
   `/run/northnarrow/upgrade-rollback.lock`: both units' first command
   after bpffs's check (`ExecStartPre=+/usr/bin/test ! -e …`) refuses
   every start in between — the watchdog's restarts too. An upgrade holds
-  it as well, from before the running units stop until the new units are
+  it as well (a package's configure step that takes the agent's hooks
+  over too), from before the running units stop until the new units are
   loaded (lot 2.8m: an installed watchdog restarting for ever, on a
   systemd older than 254, pulls no agent back into the stop). A rollback
   stopped at exit 4 lifts it when the agent runs; a run killed between the

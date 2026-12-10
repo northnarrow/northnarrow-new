@@ -1414,16 +1414,25 @@ the posture:
   acknowledge it, and a later start signs it again while the file is
   there. Read it, then remove it. A copy changed after the check is placed,
   then caught by a last check of every restored file against the whole
-  record — mode and owner included, no longer the bytes alone (exit 4).
+  record — mode and owner included, no longer the bytes alone (exit 4); in
+  a package upgrade, the record its pre-unpack step took. A file the
+  restore could not place (no space, a read-only file system, a refused
+  rename) is no changed copy: it is kept apart, in
+  `/var/lib/northnarrow-upgrade/rollback-unplaced`, which the round signs
+  as such.
 - **An upgrade holds the gate over its stop.** `install.sh --upgrade` now
   takes the rollback's gate (`/run/northnarrow/upgrade-rollback.lock`)
   before it stops the running units and lifts it once the new units are
   loaded, before it starts them: an installed watchdog restarting for ever
   on a systemd older than 254 (RHEL 9) no longer pulls the agent back in
   during the stop — from an installed release whose units carry the gate
-  (§26), not an older one's. A stop that does not end rolls back nothing it never
+  (§26), not an older one's. So does a package upgrade's configure step
+  that takes the agent's hooks over — from the pre-unpack step when the
+  watchdog is not running (its restart would start the unpacked one). An
+  `install.sh` stop that does not end rolls back nothing it never
   switched: the files are left as they are (no restore under a running
-  agent), the units started again.
+  agent), the units started again. A package's configure step stops after
+  its unpack: a failure from there puts the previous files back.
 - **An earlier gate.** An `install.sh` run that finds a rollback's gate
   removes it only beside a running agent (left there, it is stale); with no
   agent running it refuses before it changes anything — a rollback may

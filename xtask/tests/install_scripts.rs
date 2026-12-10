@@ -2338,6 +2338,8 @@ case "$cmd" in
             for a; do case "$a" in --*) ;; *) "$0" start "$a" || exit 1 ;; esac; done
         fi ;;
     disable) for a; do /bin/rm -f "$T/enabled.${{a%.service}}" "$T/links/multi-user.target.wants/${{a%.service}}.service"; done ;;
+    # the restart loop's gated start after the stop's wait: its check runs in the cgroup until the next sleep
+    reset-failed) [ ! -e "$T/gated-blip" ] || [ ! -d "$T/run/upgrade-rollback.lock" ] || echo 4243 > "$T/cg/${{1%.service}}/cgroup.procs" ;;
     start)
         u=${{1%.service}}
         [ "$(cat "$T/state.$u" 2>/dev/null)" = active ] && exit 0
@@ -2409,7 +2411,10 @@ exit 0"#,
 fi
 exit 0"#,
         );
-        write_exec(&stub.join("sleep"), "exit 0");
+        write_exec(
+            &stub.join("sleep"),
+            r#"for f in "$NN_TEST_DIR"/cg/*/cgroup.procs; do [ "$(cat "$f")" != 4243 ] || : > "$f"; done"#,
+        );
         write_exec(&stub.join("chown"), "exit 0");
         write_exec(&stub.join("chattr"), "exit 0");
         // Lab PR 223: the scanner's system account — never the host's
@@ -9896,7 +9901,7 @@ fn a_root_planted_during_the_move_is_set_aside_never_reused() {
     let stop = &stop[..stop.find(";;").unwrap()];
     assert!(
         stop.contains(
-            "if (( ${HANDOVER:-0} )); then handover_root_back || true; handover_forget; fi"
+            "if (( ${HANDOVER:-0} )); then handover_root_back || true; (( ${PKG_HANDOVER:-0} )) || handover_forget; fi"
         ),
         "{stop}"
     );
@@ -10711,7 +10716,7 @@ fn pkg_run(dir: &Path, prelude: &str, cmd: &str) -> (i32, String, String) {
          systemctl() {{ c systemctl \"$@\"; case $1 in is-active) [ ! -e \"$T/agent-down\" ] || {{ cat \"$T/agent-state\" 2>/dev/null; false; }};; *) return 0;; esac; }}\n\
          systemd-detect-virt() {{ [ -e \"$T/chroot\" ]; }}\n\
          logger() {{ c logger \"$@\"; }}\ntxn_targets() {{ echo \"$BIN_DIR/northnarrow-agent\"; }}\n\
-         txn_backup() {{ c txn_backup; [ ! -e \"$T/backup-fails\" ] && txn_targets > \"$TXN_DIR/targets\" && : > \"$TXN_DIR/sums\" && : > \"$TXN_DIR/absent\"; }}\n\
+         txn_backup() {{ c txn_backup; [ ! -e \"$T/backup-fails\" ] && txn_targets > \"$TXN_DIR/targets\" && : > \"$TXN_DIR/records\" && : > \"$TXN_DIR/absent\"; }}\n\
          nn_admin_knows() {{ [ ! -e \"$T/old-admin\" ]; }}\n\
          open_trusted_installer_window() {{ c open_window \"$1\"; [ ! -e \"$T/window-refused\" ]; }}\n\
          nn_record_window() {{ c record_window \"$1\"; }}\nstop_nn_units() {{ c stop_nn_units; [ ! -e \"$T/stop-refused\" ]; }}\n\
@@ -12062,14 +12067,25 @@ fn the_package_s_kept_files_go_back_before_the_restored_agent_starts() {
     let (_, out, err) = pkg_run(
         &dir,
         "",
-        "TXN_KEEP=$(cat \"$T/ktxn/keep\"); pkg_keep_restore_all; echo rc=$?",
+        "TXN_DIR=$T/ktxn; declare -A failed=(); TXN_KEEP=$(cat \"$T/ktxn/keep\"); pkg_keep_restore_all; echo rc=$? failed=${!failed[*]}",
     );
-    assert!(out.contains("rc=1"), "{out}{err}");
+    assert!(
+        out.contains(&format!("rc=1 failed={t}/units/northnarrow.slice\n")),
+        "{out}{err}"
+    );
     assert!(
         err.contains(&format!(
             "could not put {t}/units/northnarrow.slice back by its own inode"
         )),
         "{err}"
+    );
+    // kept apart from a changed copy (the review of #694, P2-A)
+    let rec = fs::read_to_string(dir.join("rollback-unplaced")).unwrap();
+    assert!(
+        rec.starts_with(&format!(
+            "{t}/ktxn: could not put {t}/units/northnarrow.slice back"
+        )),
+        "{rec}"
     );
     assert!(
         !dir.join("units/.northnarrow-agent.service.nn-keep")
@@ -12176,15 +12192,19 @@ fn resume_case(name: &str) -> (PathBuf, PathBuf, [u64; 3]) {
     for f in ["absent", "absent-dirs", "operator-before"] {
         fs::write(txn.join(f), "").unwrap();
     }
-    let sums = Command::new("sha256sum")
-        .args(["northnarrow-agent", "northnarrow-watchdog"])
-        .current_dir(txn.join(format!("backup{t}/bin")))
+    let records = Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "{}\nfor r in northnarrow-agent northnarrow-watchdog; do echo \"$(txn_rec_of \"$1$2/bin/$r\") $2/bin/$r\"; done",
+            shell_fn("deploy/install.sh", "txn_rec_of")
+        ))
+        .arg("bash")
+        .arg(txn.join("backup"))
+        .arg(&t)
         .output()
         .unwrap();
-    assert!(sums.status.success());
-    let sums = String::from_utf8_lossy(&sums.stdout)
-        .replace("  northnarrow-", &format!("  {t}/bin/northnarrow-"));
-    fs::write(txn.join("sums"), sums).unwrap();
+    assert!(records.status.success());
+    fs::write(txn.join("records"), records.stdout).unwrap();
     fs::write(txn.join("enabled"), "northnarrow-agent.service\n").unwrap();
     fs::write(
         txn.join("keep"),
@@ -12453,12 +12473,12 @@ fn the_restore_places_only_what_the_backup_recorded() {
         (
             "lists",
             "mkdir -p \"$B/etc\"; echo planted > \"$B/etc/elsewhere\"; echo \"$T/etc/elsewhere\" >> \"$TXN_DIR/targets\"; \
-             : > \"$TXN_DIR/sums\"; : > \"$TXN_DIR/absent\"; echo \"$T/emptydir\" > \"$TXN_DIR/absent-dirs\"",
+             : > \"$TXN_DIR/records\"; : > \"$TXN_DIR/absent\"; echo \"$T/emptydir\" > \"$TXN_DIR/absent-dirs\"",
             true,
         ),
         (
             "placed",
-            ": > \"$TXN_DIR/sums\"; cp() { command cp \"$@\" && echo planted >> \"${@: -1}\"; }",
+            ": > \"$TXN_DIR/records\"; cp() { command cp \"$@\" && echo planted >> \"${@: -1}\"; }",
             false,
         ),
         (
@@ -12501,13 +12521,36 @@ fn the_restore_places_only_what_the_backup_recorded() {
              python3 -I -c 'import os, sys; os.setxattr(sys.argv[1], \"user.nn\", b\"planted\")' \"$T/bin/.nn-admin.nn-keep\"",
             true,
         ),
+        // (PROBE-SUMS) a package's configure step reads the record its
+        // pre-unpack hook wrote: a copy changed between the two hooks is
+        // refused, nothing placed
+        (
+            "between-hooks",
+            "echo planted >> \"$B/etc/m.json\"; unset TXN_REC TXN_LINK TXN_TARGETS; PKG_HANDOVER=1; txn_record_load",
+            false,
+        ),
+        // the last check covers the role binaries and the package's kept
+        // files (K8; the review's P3-3)
+        (
+            "role-placed",
+            "cp() { if [[ ${@: -1} == *northnarrow-agent.nn-rollback ]]; then echo planted >> \"${@: -2:1}\"; fi; command cp \"$@\"; }",
+            false,
+        ),
+        (
+            "keep-placed",
+            "PKG_HANDOVER=1 TXN_KEEP=$T/etc/kept; echo old > \"$T/etc/.kept.nn-keep\"; echo new > \"$T/etc/kept\"\n\
+             TXN_REC[$TXN_KEEP]=$(txn_rec_of \"$T/etc/.kept.nn-keep\")\n\
+             mv() { if [[ ${@: -2:1} == *.kept.nn-keep ]]; then echo planted >> \"${@: -2:1}\"; fi; command mv \"$@\"; }",
+            false,
+        ),
     ] {
         let dir = case_dir(&format!("restore-record-{case}"));
         let before = match case {
             "racing" => format!("RACE_FILES=1\n{racing}"),
             "racing-link" => racing.to_string(),
             "link-0777" => "chmod 0777 \"$T/bin/nn-admin\"".to_string(),
-            "prev-other" | "keep-other" | "prev-junk" | "keep-junk" => [
+            "prev-other" | "keep-other" | "prev-junk" | "keep-junk" | "between-hooks"
+            | "keep-placed" => [
                 "handover_prev_of",
                 "handover_restore_role",
                 "pkg_keep_of",
@@ -12527,6 +12570,7 @@ fn the_restore_places_only_what_the_backup_recorded() {
         let read = |f: &str| fs::read_to_string(dir.join(f)).unwrap_or_default();
         assert!(!out.contains("backup-failed"), "{case}: {out}{err}");
         assert_eq!(out.contains("rc=0"), ok, "{case}: {out}{err}");
+        assert!(!err.contains("bad array subscript"), "{case}: {err}");
         assert_eq!(read("etc/elsewhere"), "keep\n", "{case}");
         assert_eq!(
             out.contains("xattr-set"),
@@ -12573,10 +12617,15 @@ fn the_restore_places_only_what_the_backup_recorded() {
                 .permissions()
                 .mode();
             assert_eq!(mode & 0o7777, 0o755, "{case}");
-        } else if case == "placed" || case == "mode-placed" {
+        } else if let Some(f) = match case {
+            "placed" | "mode-placed" => Some("bin/nn-admin"),
+            "role-placed" => Some("bin/northnarrow-agent"),
+            "keep-placed" => Some("etc/kept"),
+            _ => None,
+        } {
             assert!(
                 err.contains(&format!(
-                    "a restored file is not the one backed up: {}/bin/nn-admin",
+                    "a restored file is not the one backed up: {}/{f}",
                     dir.display()
                 )),
                 "{case}: {err}"
@@ -12605,18 +12654,91 @@ fn the_restore_places_only_what_the_backup_recorded() {
     }
 }
 
+/// Named test (the review of #694, P2-A; PROBE-ENOSPC): a file the
+/// restore cannot place — its copy not written (no space), its rename
+/// refused (EPERM, a read-only file system), a kept inode that cannot go
+/// back — is a failure, said and kept in a record of its own
+/// (`rollback-unplaced`), never as a copy changed since the backup. A FIFO
+/// planted at the record's path delays a refusal, never blocks it (K1).
+#[test]
+fn a_file_the_restore_cannot_place_is_never_a_changed_copy() {
+    let keep_fns = [
+        "handover_prev_of",
+        "handover_restore_role",
+        "pkg_keep_of",
+        "pkg_keep_restore",
+        "pkg_keep_restore_all",
+    ]
+    .map(|f| shell_fn("deploy/install.sh", f))
+    .join("\n");
+    for (case, before, tamper, what) in [
+        (
+            "cp",
+            String::new(),
+            "cp() { if [[ ${@: -1} == *nn-admin.nn-rollback ]]; then echo 'No space left on device' >&2; return 1; fi; command cp \"$@\"; }",
+            "bin/nn-admin",
+        ),
+        (
+            "mv",
+            String::new(),
+            "mv() { if [[ ${@: -1} == */bin/nn-admin ]]; then echo 'Operation not permitted' >&2; return 1; fi; command mv \"$@\"; }",
+            "bin/nn-admin",
+        ),
+        (
+            "keep",
+            keep_fns,
+            "PKG_HANDOVER=1 TXN_KEEP=$T/etc/kept; echo old > \"$T/etc/.kept.nn-keep\"; mkdir -p \"$T/etc/kept/x\"\n\
+             TXN_REC[$TXN_KEEP]=$(txn_rec_of \"$T/etc/.kept.nn-keep\")",
+            "etc/kept",
+        ),
+    ] {
+        let dir = case_dir(&format!("restore-unplaced-{case}"));
+        let d = dir.display();
+        let (out, err) = restore_run(&dir, &before, tamper, "txn_restore; echo rc=$?");
+        assert!(out.contains("rc=1"), "{case}: {out}{err}");
+        assert!(!dir.join("rollback-refused").exists(), "{case}: {err}");
+        let rec = fs::read_to_string(dir.join("rollback-unplaced")).unwrap_or_default();
+        assert!(
+            rec.starts_with(&format!("{d}/txn: could not "))
+                && rec.contains(&format!(" {d}/{what} ")),
+            "{case}: {rec}{err}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("etc/m.json")).unwrap(),
+            "old etc/m.json\n",
+            "{case}: the rest is back"
+        );
+    }
+    let dir = case_dir("restore-record-fifo");
+    let (out, err) = restore_run(
+        &dir,
+        "mkfifo \"$T/rollback-refused\"",
+        "echo planted >> \"$B/bin/nn-admin\"",
+        "txn_restore; echo rc=$?",
+    );
+    assert!(
+        out.contains("rc=1") && err.contains("is not the file backed up as"),
+        "{out}{err}"
+    );
+}
+
 /// The record a refused rollback leaves is where the agent's round looks
-/// (`ROLLBACK_REFUSED_PATH`): beside the transactions of install.sh.
+/// (`ROLLBACK_REFUSED_PATH`, and `ROLLBACK_UNPLACED_PATH` for a file it
+/// could not place): beside the transactions of install.sh.
 #[test]
 fn a_refused_rollback_s_record_is_where_the_agent_looks() {
     let install = read("deploy/install.sh");
-    assert!(read("crates/nn-linux/src/upgrade_rollback.rs").contains(
-        "pub const ROLLBACK_REFUSED_PATH: &str = \"/var/lib/northnarrow-upgrade/rollback-refused\";"
-    ));
+    let rollback = read("crates/nn-linux/src/upgrade_rollback.rs");
+    for name in ["REFUSED", "UNPLACED"] {
+        assert!(rollback.contains(&format!(
+            "pub const ROLLBACK_{name}_PATH: &str = \"/var/lib/northnarrow-upgrade/rollback-{}\";",
+            name.to_lowercase()
+        )));
+    }
     assert!(
         install.contains("\nUPGRADE_TXN_ROOT=${UPGRADE_TXN_ROOT:-/var/lib/northnarrow-upgrade}\n")
     );
-    assert!(install.contains("tee -a -- \"${TXN_DIR%/*}/rollback-refused\""));
+    assert!(install.contains("tee -a -- \"${TXN_DIR%/*}/${2:-rollback-refused}\""));
     assert_eq!(
         install
             .matches("TXN_DIR=\"$UPGRADE_TXN_ROOT/$(date -u +%Y%m%dT%H%M%SZ)-$$\"")
@@ -13020,14 +13142,15 @@ fn an_uninstall_leaves_no_rollback_gate_whatever_is_at_its_path() {
 /// Named test (the re-check 2 of #689, PE-1; the lab of alma9, systemd
 /// 252): an upgrade from an installed watchdog that restarts forever holds
 /// the rollback's gate from before the units' stop until the new units are
-/// loaded — the agent the loop pulls in after `window-stop` does not start,
-/// the upgrade completes — and a stop that does not end puts back nothing
+/// loaded — the agent the loop pulls in after `window-stop` does not start
+/// (its gated start's check, seen once in the unit's cgroup, is no unit that
+/// did not stop), the upgrade completes — and a stop that does not end puts back nothing
 /// it never switched (the files keep their inodes; no restore under a
 /// running agent).
 #[test]
 fn an_upgrade_from_a_watchdog_restarting_forever_holds_the_gate_over_its_stop() {
     use std::os::unix::fs::MetadataExt;
-    for case in ["looping", "stop-refused"] {
+    for case in ["looping", "blip", "stop-refused"] {
         let lab = tree_lab(&format!("forward-gate-{case}"), true, NEW);
         let files = [
             "bin/nn-admin",
@@ -13040,10 +13163,13 @@ fn an_upgrade_from_a_watchdog_restarting_forever_holds_the_gate_over_its_stop() 
                 .to_vec()
         };
         let before = inodes();
-        if case == "looping" {
+        if case != "stop-refused" {
             fs::write(lab.root.join("state.northnarrow-watchdog"), "activating\n").unwrap();
             fs::write(lab.root.join("restart-loop"), "").unwrap();
             fs::write(lab.root.join("watchdog-looping"), "").unwrap();
+            if case == "blip" {
+                fs::write(lab.root.join("gated-blip"), "").unwrap();
+            }
         } else {
             fs::write(lab.root.join("stop-refused"), "").unwrap();
         }
@@ -13054,8 +13180,8 @@ fn an_upgrade_from_a_watchdog_restarting_forever_holds_the_gate_over_its_stop() 
             "{case}"
         );
         assert_eq!(lab.state("northnarrow-agent"), "active", "{case}");
-        if case == "looping" {
-            assert_eq!(r.status, 0, "{r:#?}");
+        if case != "stop-refused" {
+            assert_eq!(r.status, 0, "{case}: {r:#?}");
             assert!(
                 lab.windows().contains("window-stop 0.0.1 7 gate=y"),
                 "{}",
@@ -13112,6 +13238,155 @@ fn an_upgrade_s_gate_that_cannot_be_made_or_lifted_stops_it() {
             assert!(started(&r, "northnarrow-agent").is_empty(), "{r:#?}");
         }
     }
+}
+
+/// Named test (PROBE-PKGSTOP): a package's configure step stops the agent
+/// after the unpack switched the files, holding the rollback's gate over
+/// the stop as install.sh does (a refused stop lifts it). Any failure from
+/// that stop to the units' start — the pin root not moved aside, the
+/// previous programs not unloaded, a unit that did not stop, the step's
+/// own body — rolls back: the previous files by their own inodes, then the
+/// previous units. A gated restart's check seen once in a unit's cgroup is
+/// no unit that did not stop (F2). With a watchdog not running (restarting
+/// for ever: the lab's alma9 saw its restart start the unpacked one, which
+/// the stop could not end), the pre-unpack hook makes the gate; a configure
+/// step with no agent to hand over lifts it.
+#[test]
+fn a_package_s_configure_step_failing_after_its_stop_puts_the_previous_files_back() {
+    use std::os::unix::fs::MetadataExt;
+    let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+    let fns = [
+        block("deploy/install.sh", "restore_order"),
+        shell_fn("deploy/install.sh", "txn_backup"),
+        shell_fn("deploy/install.sh", "txn_restore"),
+        shell_fn("deploy/install.sh", "txn_on_exit"),
+        shell_fn("deploy/install.sh", "txn_rollback"),
+        shell_fn("deploy/install.sh", "txn_units_quiet"),
+    ]
+    .join("\n");
+    let looping = "systemctl() { c systemctl \"$@\"; case \"$1 ${3:-}\" in \"is-active northnarrow-watchdog.service\") return 3;; \
+                   is-active*) [ ! -e \"$T/agent-down\" ];; *) return 0;; esac; }";
+    for case in [
+        "move",
+        "purge",
+        "loop",
+        "body",
+        "stop-refused",
+        "transient",
+        "looping",
+        "agent-gone",
+    ] {
+        let dir = pkg_case(&format!("pkg-stop-{case}"));
+        fs::create_dir_all(dir.join("share")).unwrap();
+        fs::write(dir.join("share/data.txt"), "old data").unwrap();
+        let old = [
+            ino(&dir.join("bin/northnarrow-agent")),
+            ino(&dir.join("share/data.txt")),
+        ];
+        let prelude = format!(
+            "pkg_keep_list() {{ echo $T/share/data.txt; }}\n\
+             eval \"$(declare -f pkg_keep_files | sed 's#\\$f == /usr/\\*#$f == $T/*#')\"\n\
+             STATE_DIR=$T/state\nHEALTH_NOTE=\nHEALTH_FAILURE=\nROLLBACK_MARKER=$T/marker\n\
+             start_units() {{ c start_units \"$@\"; }}\nupgrade_health_check() {{ c health; }}\n\
+             write_rollback_marker() {{ c marker; }}\nrollback_signed() {{ :; }}\ndurable_sync() {{ :; }}\n\
+             pending_name_left() {{ :; }}\ntxn_stuck() {{ c txn_stuck \"$3\"; exit 4; }}\n\
+             stop_nn_units() {{ c stop_nn_units gate=$([ -d \"$ROLLBACK_LOCK\" ] && echo y); [ ! -e \"$T/stop-refused\" ]; }}\n{fns}\n{}",
+            if case == "looping" || case == "agent-gone" {
+                looping
+            } else {
+                ""
+            }
+        );
+        let (_, out, err) = pkg_run(
+            &dir,
+            &prelude,
+            "pkg_handover_prepare >/dev/null; echo rc=$?",
+        );
+        assert!(out.contains("rc=0"), "{case}: {out}{err}");
+        assert_eq!(
+            dir.join("run/upgrade-rollback.lock").is_dir(),
+            case == "looping" || case == "agent-gone",
+            "{case}: the gate from the unpack"
+        );
+        // the unpack: new inodes at both names
+        for f in ["bin/northnarrow-agent", "share/data.txt"] {
+            fs::remove_file(dir.join(f)).unwrap();
+            fs::write(dir.join(f), "new").unwrap();
+        }
+        let fail = match case {
+            "move" => "handover_move_root() { return 1; }",
+            "purge" => {
+                fs::write(dir.join("admin-rc"), "1").unwrap();
+                "wait_own_programs_unloaded() { return 1; }"
+            }
+            "loop" => "nn_unit_has_procs() { [ \"$1\" = northnarrow-agent ]; }",
+            "transient" => {
+                "nn_unit_has_procs() { [ \"$1\" = northnarrow-watchdog ] && [ ! -e \"$T/seen\" ] && : > \"$T/seen\"; }"
+            }
+            "agent-gone" => {
+                fs::write(dir.join("agent-down"), "").unwrap();
+                ""
+            }
+            "stop-refused" => {
+                fs::write(dir.join("stop-refused"), "").unwrap();
+                ""
+            }
+            _ => "",
+        };
+        let (st, out, err) = pkg_run(
+            &dir,
+            &format!("{prelude}\n{fail}"),
+            "pkg_handover_load && pkg_handover_stop && { TXN_REASON='the step failed'; exit 1; }",
+        );
+        let calls = fs::read_to_string(dir.join("calls")).unwrap_or_default();
+        assert!(!dir.join("run/upgrade-rollback.lock").exists(), "{case}");
+        if case == "agent-gone" {
+            assert!(!err.contains("ROLLED BACK"), "{err}");
+            continue;
+        }
+        assert!(calls.contains("stop_nn_units gate=y\n"), "{case}: {calls}");
+        if case == "stop-refused" {
+            assert_eq!(st, 1, "{out}{err}");
+            assert!(!err.contains("ROLLED BACK"), "{err}");
+            continue;
+        }
+        assert_eq!(st, 3, "{case}: {out}{err}");
+        assert!(out.contains("restored 1 file(s)"), "{case}: {out}{err}");
+        if case == "transient" || case == "looping" {
+            assert!(
+                err.contains("UPGRADE FAILED — stop: the step failed"),
+                "{case}: {err}"
+            );
+        }
+        let new = [
+            ino(&dir.join("bin/northnarrow-agent")),
+            ino(&dir.join("share/data.txt")),
+        ];
+        assert_eq!(new, old, "{case}: back by their own inodes: {err}");
+        assert_eq!(
+            fs::read_to_string(dir.join("bin/northnarrow-agent")).unwrap(),
+            "old northnarrow-agent",
+            "{case}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("share/data.txt")).unwrap(),
+            "old data",
+            "{case}"
+        );
+        let rolled = fs::read_to_string(dir.join("txn/package-rolled-back")).unwrap();
+        assert!(rolled.contains("restored=agent 0.1"), "{case}: {rolled}");
+    }
+    // install.sh's own stop waits for quiet units the same way (F2)
+    assert_eq!(
+        read("deploy/install.sh")
+            .matches("    txn_units_quiet || for u in northnarrow-watchdog northnarrow-agent; do\n")
+            .count(),
+        2
+    );
+    // the gate goes where install.sh's own goes: the new units loaded
+    assert!(read("deploy/install.sh").contains(
+        "\nif [[ $MODE == full ]] || (( ${PKG_HANDOVER:-0} )); then txn_unlock || exit 1; fi\n"
+    ));
 }
 
 /// Named test (the re-check of #689, NEW-3; PROBE-P): a package's kept

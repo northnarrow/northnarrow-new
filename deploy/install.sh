@@ -1303,12 +1303,13 @@ txn_unlock() {
     echo "$NN_SELF: the rollback's gate $ROLLBACK_LOCK could not be removed: our units do not start until it goes (or the next boot)" >&2
     return 1
 }
-# A copy that is not the file recorded at the backup, said and kept beside
-# the transactions for the agent's round, which signs it
-# (upgrade_rollback_refused) until the operator removes it.
-txn_refused() {   # <what>
+# A copy that is not the file recorded at the backup — or, apart, a file
+# the restore could not place — said and kept beside the transactions for
+# the agent's round, which signs it (upgrade_rollback_refused) until the
+# operator removes it.
+txn_refused() {   # <what> [rollback-unplaced]
     echo "$NN_SELF: $1" >&2
-    echo "$TXN_DIR: $1" | timeout 5 tee -a -- "${TXN_DIR%/*}/rollback-refused" >/dev/null
+    echo "$TXN_DIR: $1" | timeout 5 tee -a -- "${TXN_DIR%/*}/${2:-rollback-refused}" >/dev/null
 }
 # The record of a regular file a source is checked against — `f <sha256>
 # <mode> <uid> <gid>` — or 1 for anything else, never opened (a FIFO would
@@ -1342,7 +1343,7 @@ txn_sources_ok() {
 # The package flow: the state its pre-unpack step wrote, read once by the
 # configure step into the record every source is checked against.
 txn_record_load() {
-    local p s
+    local p s k h m u g
     declare -gA TXN_REC=() TXN_LINK=()
     mapfile -t TXN_TARGETS < "$TXN_DIR/targets" || return 1
     TXN_ABSENT_DIRS=$(cat -- "$TXN_DIR/absent-dirs" 2>/dev/null || true)
@@ -1352,6 +1353,8 @@ txn_record_load() {
     while IFS= read -r p; do
         if [[ -n $p ]]; then TXN_REC[$p]=a; fi
     done < "$TXN_DIR/absent"
+    # the record of the installed files, as the pre-unpack hook took it: a copy changed since is refused
+    while read -r k h m u g p; do [[ -z $p ]] || TXN_REC[$p]="$k $h $m $u $g"; done < "$TXN_DIR/records"
     while IFS= read -r p; do
         [[ -n $p && -z ${TXN_REC[$p]:-} ]] || continue
         s=$TXN_DIR/backup$p
@@ -1475,7 +1478,8 @@ txn_backup() {
         fi
     done < <(txn_targets)
     TXN_OPERATOR=$(for p in "$ETC_DIR"/*.v1.operator*; do if [[ -e "$p" ]]; then echo "$p"; fi; done)
-    printf '%s\n' "${TXN_TARGETS[@]}" > "$TXN_DIR/targets" && printf '%s\n' "$TXN_OPERATOR" > "$TXN_DIR/operator-before"
+    printf '%s\n' "${TXN_TARGETS[@]}" > "$TXN_DIR/targets" && printf '%s\n' "$TXN_OPERATOR" > "$TXN_DIR/operator-before" &&
+        for p in "${TXN_TARGETS[@]}"; do [[ ${TXN_REC[$p]} != f* ]] || echo "${TXN_REC[$p]} $p"; done > "$TXN_DIR/records"
 }
 # Put every target back as the backup holds it — a copy beside it, on disk,
 # then rename(2) over it, so a target is the old file or the new one and
@@ -1501,6 +1505,7 @@ txn_restore_phase() {   # <path>
 txn_restore() {
     local p ph r bad=0
     local -a moved synced dirs made
+    local -A failed=()   # placements that failed (pkg_keep_restore_all's too): no changed copy
     # every source first: nothing is placed unless each is the file recorded
     txn_sources_ok || return 1
     # lot 2.4d: the files are the previous version's again — a pending
@@ -1545,8 +1550,8 @@ txn_restore() {
                 moved+=("$p") synced+=("$p.nn-rollback")
                 continue
             fi
-            echo "$NN_SELF: could not restore $p from $TXN_DIR/backup$p" >&2
-            bad=1
+            txn_refused "could not restore $p from $TXN_DIR/backup$p" rollback-unplaced
+            bad=1 failed[$p]=1
         done
         # the fourth re-check of #685 (rev5 lab, U3): the package's other
         # files (its units, its data tree) back by their own inodes here,
@@ -1556,8 +1561,8 @@ txn_restore() {
         if (( ${#synced[@]} )); then fsync_paths "${synced[@]}"; fi
         for p in ${moved[@]+"${moved[@]}"}; do
             if ! mv -fT "$p.nn-rollback" "$p"; then
-                echo "$NN_SELF: could not restore $p from $TXN_DIR/backup$p" >&2
-                bad=1
+                txn_refused "could not restore $p from $TXN_DIR/backup$p" rollback-unplaced
+                bad=1 failed[$p]=1
             fi
         done
         # what the upgrade created goes once the phase's files are back
@@ -1583,12 +1588,13 @@ txn_restore() {
     # Every file now in place is the one recorded at the backup — bytes,
     # mode, owner, against the record this run holds in memory (a copy
     # changed under it since the check is caught).
-    for p in ${TXN_TARGETS[@]+"${TXN_TARGETS[@]}"}; do
+    while IFS= read -r p; do
+        [[ -n $p ]] || continue
         r=${TXN_REC[$p]:-}
-        [[ $r != f* || $(txn_rec_of "$p") == "$r" ]] && continue
+        [[ -n ${failed[$p]:-} || $r != f* || $(txn_rec_of "$p") == "$r" ]] && continue
         txn_refused "a restored file is not the one backed up: $p"
         bad=1
-    done
+    done < <(printf '%s\n' ${TXN_TARGETS[@]+"${TXN_TARGETS[@]}"} "$TXN_KEEP")
     return "$bad"
 }
 txn_begin() {
@@ -1897,7 +1903,7 @@ txn_stuck() {   # <stage> <reason> <why>
     echo "install.sh: the upgrade $old_ver -> $new_ver failed ($1: $2), and the previous files are not all" >&2
     echo "install.sh: back ($st): this host may be without a working NorthNarrow agent. To finish:" >&2
     masked_boot_help "check that \`sha256sum $TXN_DIR/rollback.sh\` is $sha, then run: sudo bash -p $TXN_DIR/rollback.sh (it restores the previous files from $TXN_DIR and enables the previous units)" >&2
-    echo "install.sh: — or reinstall $old_ver from its verified package or release (docs/operator/INSTALL_UPGRADE_UNINSTALL.md §2)." >&2
+    echo "install.sh: — or, after a reboot (the rollback's gate goes with it), reinstall $old_ver from its verified package or release (docs/operator/INSTALL_UPGRADE_UNINSTALL.md §2)." >&2
     logger -p auth.crit -t northnarrow-install -- "upgrade rollback incomplete ($3): boot once with systemd.mask=northnarrow-agent.service systemd.mask=northnarrow-watchdog.service, run $TXN_DIR/rollback.sh (sha256 $sha), reboot" 2>/dev/null || true
     exit 4
 }
@@ -1912,7 +1918,7 @@ txn_rollback() {   # <exit status of the failure>
         stop)
             # lot 2.4b (the fix round's lab, HPR): the old set moved aside
             # and its successor never started; nothing switched (below)
-            if (( ${HANDOVER:-0} )); then handover_root_back || true; handover_forget; fi
+            if (( ${HANDOVER:-0} )); then handover_root_back || true; (( ${PKG_HANDOVER:-0} )) || handover_forget; fi
             ;;
         start|health_check)
             # every source checked before the take-down: on a mismatch the
@@ -1928,8 +1934,8 @@ txn_rollback() {   # <exit status of the failure>
             ;;
     esac
     n_restored=0 n_removed=0
-    # a stop that did not end switched nothing: the files are the previous version's
-    if [[ $stage != stop ]]; then
+    # a stop that did not end switched nothing — but a package's unpack, before its configure step's stop
+    if [[ $stage != stop ]] || (( ${PKG_HANDOVER:-0} )); then
         txn_restore || txn_stuck "$stage" "$reason" "some files could not be restored, or a copy is not the file backed up (named above)"
         n_restored=$(find "$TXN_DIR/backup" \( -type f -o -type l \) 2>/dev/null | wc -l)
         n_removed=$(grep -c . "$TXN_DIR/absent")
@@ -3825,8 +3831,8 @@ pkg_keep_restore_all() {   # [<phase>]
         k=$(pkg_keep_of "$f")
         [[ -f $k && ! -L $k ]] || continue
         if ! mv -fT -- "$k" "$f"; then
-            echo "$NN_SELF: could not put $f back by its own inode ($k)" >&2
-            bad=1
+            txn_refused "could not put $f back by its own inode ($k)" rollback-unplaced
+            bad=1 failed[$f]=1
         fi
         dirs+=("${f%/*}")
     done <<< "$TXN_KEEP"
@@ -4135,6 +4141,9 @@ pkg_handover_prepare() {
         rm -rf -- "$TXN_DIR"
         return 1
     fi
+    # a watchdog restarting for ever would start the unpacked one, which the
+    # configure step's stop cannot end: its restarts wait for that step's gate
+    systemctl is-active --quiet northnarrow-watchdog.service || txn_lock || true
     # lot 2.4d: what the unpack brings, for a boot before the configure step
     # — the running agent puts it in place, protected (the review of #677)
     pkg_pending_manifest adopt
@@ -4337,6 +4346,7 @@ pkg_handover_stop() {
     new_ver=${new_ver:-unknown}
     echo "install.sh: PACKAGE UPGRADE — running: $old_ver → installed by the package: $new_ver"
     if (( ! ${#UNITS_TO_RESTART[@]} )) || ! systemctl is-active --quiet northnarrow-agent.service; then
+        txn_unlock   # no agent to hand over: no gate the pre-unpack hook made
         if pkg_prev_set_lives handover root; then
             # its set still enforces from the handover directory (a run
             # killed after the stop) or — the fix round of #674 (P2-A) —
@@ -4446,7 +4456,10 @@ pkg_handover_stop() {
     for u in northnarrow-watchdog northnarrow-agent; do
         echo "install.sh: stopping $u ($(systemctl is-active "$u.service" 2>/dev/null | tr -d '\n'))"
     done
+    # the gate until the package's units are loaded, as install.sh's own stop
+    txn_lock || exit 1
     if ! stop_nn_units; then
+        txn_unlock
         echo "install.sh: the agent refused its controlled stop: $old_ver keeps running, protected; the package stays unconfigured" >&2
         exit 1
     fi
@@ -4458,7 +4471,8 @@ pkg_handover_stop() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
-    for u in northnarrow-watchdog northnarrow-agent; do
+    # a gated restart's own check runs in the unit's cgroup for a moment
+    txn_units_quiet || for u in northnarrow-watchdog northnarrow-agent; do
         if nn_unit_has_procs "$u"; then
             TXN_REASON="$u did not stop"
             exit 1
@@ -4734,8 +4748,9 @@ if (( ${#UNITS_TO_RESTART[@]} || STARTED_FOR_WINDOW )); then
     done
     stop_nn_units || { TXN_REASON="the agent refused its controlled stop"; exit 1; }
     # A unit the stop did not reach (no window: the signals are refused)
-    # still holds its hooks: stop here, before its pin root goes.
-    for u in northnarrow-watchdog northnarrow-agent; do
+    # still holds its hooks: stop here, before its pin root goes (a gated
+    # restart's own check runs in the unit's cgroup for a moment).
+    txn_units_quiet || for u in northnarrow-watchdog northnarrow-agent; do
         if nn_unit_has_procs "$u"; then
             TXN_REASON="$u did not stop"
             echo "install.sh: $u still runs after the stop (its signals need the trusted-installer window)" >&2
@@ -5505,7 +5520,7 @@ fi
 
 durable_sync
 # the new units loaded: the gate of the stop goes
-if [[ $MODE == full ]]; then txn_unlock || exit 1; fi
+if [[ $MODE == full ]] || (( ${PKG_HANDOVER:-0} )); then txn_unlock || exit 1; fi
 
 if (( UPGRADE )) && (( ${#UNITS_TO_RESTART[@]} )); then
     TXN_PHASE=start

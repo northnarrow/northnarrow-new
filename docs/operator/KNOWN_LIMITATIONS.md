@@ -914,14 +914,21 @@ not cause as an incident.
   files are back and loaded (`/run/northnarrow/upgrade-rollback.lock`,
   lot 2.8i; lot 2.8e moved the new binaries aside instead), and an
   `install.sh` upgrade holds it from before the running units stop until
-  the new units are loaded (lot 2.8m) — such an upgrade completes, but
-  systemd's own queued restart then starts the new watchdog as soon as the
-  new agent is up, before the handover has ended: its witness can be
-  refused to it (signed High, `witness_unavailable`, until the next
-  start); an uninstall,
-  or a package operation that stops the agent for its unpack, does not:
-  once the pins are gone, the agent the loop pulls starts again and
-  attaches, and the operation stops. *For you:* on such a host, boot once
+  the new units are loaded (lot 2.8m), as does a package upgrade's
+  configure step that takes the agent's hooks over (from its stop, after
+  the unpack; from the pre-unpack step when the watchdog is not running,
+  whose restart would start the unpacked one): such an upgrade completes.
+  An uninstall, or a package operation that stops the agent for its
+  unpack (no handover), does not: once the pins are gone, the agent the
+  loop pulls starts again and attaches, and the operation stops. If the
+  unpack after such a pre-unpack step fails, the gate stays — the agent
+  runs on, but is not started again should it stop — until the next
+  boot, or until an `install.sh` run or a package upgrade with a handover
+  lifts it beside the running agent. After an upgrade from such a
+  watchdog, systemd's own queued restart starts the new watchdog as soon
+  as the new agent is up, before the handover has ended: its witness can
+  be refused to it (signed High, `witness_unavailable`, until the next
+  start). *For you:* on such a host, boot once
   with both units masked (the procedure `INSTALL_UPGRADE_UNINSTALL.md` §2
   gives for an unfinished rollback), then uninstall or install.
   *Evidence:*
@@ -929,6 +936,7 @@ not cause as an incident.
   `the_take_down_holds_the_gate_before_the_units_stop_and_the_pins_go`;
   `a_handover_s_take_down_holds_the_gate_before_the_new_agent_s_exit`;
   `an_upgrade_from_a_watchdog_restarting_forever_holds_the_gate_over_its_stop`;
+  `a_package_s_configure_step_failing_after_its_stop_puts_the_previous_files_back`;
   the lab's alma9 (lots 2.8e, 2.8i): the rollbacks of U2 and U3 complete;
   (lot 2.8m) six upgrades from such a watchdog completed, one of them with
   the new watchdog's witness refused;
@@ -969,14 +977,21 @@ not cause as an incident.
   either way `install.sh` stops at exit 4, naming the files. Each such
   finding is kept in `/var/lib/northnarrow-upgrade/rollback-refused`,
   which the agent's round signs High (`upgrade_rollback_refused`), held
-  until you acknowledge it; a record removed before any agent runs is not
-  signed. The extended attributes of a role binary put back by its own
+  until you acknowledge it; a file the restore could not place (no space,
+  a read-only file system, a refused rename) is kept apart in
+  `rollback-unplaced`, signed the same way as a file it could not place.
+  A record removed before the running agent's next round (up to about
+  40 s) or before any agent runs is not signed, and only an agent of this
+  release or later signs one. The extended attributes of a role binary put back by its own
   inode (`.nn-prev`, the two role binaries only) are not compared.
   `rollback.sh` lies
   there too: run it only if its SHA-256 is the one `install.sh` printed.
   A package upgrade's rollback trusts what its pre-unpack step wrote
-  there: its record is read by the configure step. *Evidence:*
+  there: the configure step reads its record of the installed files (a
+  copy changed between the two steps is refused), and records the
+  package's other kept files itself. *Evidence:*
   `the_restore_places_only_what_the_backup_recorded`;
+  `a_file_the_restore_cannot_place_is_never_a_changed_copy`;
   `a_kept_inode_changed_since_the_record_is_never_put_back`;
   `rollback_sh_puts_a_package_handover_s_files_back_by_their_own_inodes`;
   `a_backup_changed_during_the_run_is_not_restored_silently`;
