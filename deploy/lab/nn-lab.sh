@@ -664,8 +664,9 @@ record_existing_host_key() {
 #   NN_LAB_LTO   thin (default) | fat (production's, for a guest with the
 #                memory) | off — CARGO_PROFILE_RELEASE_LTO;
 #   NN_LAB_JOBS  cargo's jobs (CARGO_BUILD_JOBS): half the guest's vCPUs in
-#                the lab (2 of 4), all of them in CI mode (a hosted runner's
-#                guest runs alone, 12 GiB).
+#                the lab (2 of 4), 1 on a guest with under 5.5 GiB of memory
+#                (two rustc at 4 GiB were OOM-killed), all of them in CI mode
+#                (a hosted runner's guest runs alone, 12 GiB).
 # `sudo -E` (the privileged runs) keeps both, and the lab user's cargo and
 # rustup homes, named here: the RHEL family's sudo sets HOME=/root
 # (always_set_home), so root's `cargo test` on the AlmaLinux guest
@@ -678,6 +679,9 @@ case "$LAB_LTO" in thin | fat | off) ;; *) echo "nn-lab: unknown NN_LAB_LTO=$LAB
 if [[ $CI_MODE == 1 ]]; then LAB_JOBS=${NN_LAB_JOBS:-$CPUS}; else LAB_JOBS=${NN_LAB_JOBS:-$(( CPUS > 1 ? CPUS / 2 : 1 ))}; fi
 [[ $LAB_JOBS =~ ^[1-9][0-9]?$ ]] || { echo "nn-lab: NN_LAB_JOBS=$LAB_JOBS is not a number of jobs (1-99)" >&2; exit 2; }
 LAB_CARGO_ENV="export CARGO_PROFILE_RELEASE_LTO=$LAB_LTO CARGO_BUILD_JOBS=$LAB_JOBS CARGO_HOME=\$HOME/.cargo RUSTUP_HOME=\$HOME/.rustup"
+if [[ $CI_MODE == 0 && -z ${NN_LAB_JOBS:-} ]]; then
+    LAB_CARGO_ENV+="; [ \"\$(awk '/^MemTotal:/ {print \$2}' /proc/meminfo)\" -ge 5767168 ] || CARGO_BUILD_JOBS=1"
+fi
 vcargo() {
     # Debian's non-root PATH has no sbin dirs: the privileged tests spawn
     # iptables-restore through `sudo -E env PATH=$PATH`, so add them here.
@@ -1225,7 +1229,14 @@ cmd_build() {
     # build with symbols ('CARGO_PROFILE_RELEASE_STRIP=none
     # CARGO_PROFILE_RELEASE_DEBUG=line-tables-only'); perf can then name the
     # agent's functions (the release profile strips them).
-    vcargo "${NN_LAB_CARGO_ENV:-} cargo build --release $LAB_CARGO_LOCKED --features $LAB_AGENT_FEATURES -p northnarrow-agent -p northnarrow-watchdog -p northnarrow-scan 2>&1 | grep -vE '^\s+(Compiling|Downloaded|Downloading|Locking|Adding|Updating)' | tail -40; ls -la target/release/northnarrow-agent target/release/nn-admin target/release/northnarrow-watchdog"
+    # pipefail: the build's status is cargo's, not tail's. An OOM-killed
+    # rustc gave rc 0, and `install` then installed the last build's binaries.
+    vcargo "set -o pipefail && ${NN_LAB_CARGO_ENV:-} cargo build --release $LAB_CARGO_LOCKED --features $LAB_AGENT_FEATURES -p northnarrow-agent -p northnarrow-watchdog -p northnarrow-scan 2>&1 | grep -vE '^\s+(Compiling|Downloaded|Downloading|Locking|Adding|Updating)' | tail -40 && ls -la target/release/northnarrow-agent target/release/nn-admin target/release/northnarrow-watchdog" \
+        || die "the guest's build failed (cargo's output above): nothing of it is installed"
+    LAB_BUILT_SUMS=$(lab_bin_sums northnarrow/target/release) || die "the build did not leave the four binaries install.sh installs"
+}
+lab_bin_sums() {   # <dir of the guest, from the lab user's home>: the sha256 of the binaries install.sh installs
+    vssh "cd $1 && sha256sum northnarrow-agent northnarrow-watchdog nn-admin northnarrow-scan" </dev/null
 }
 
 # Purge the pin root on the guest the way an operator must now do it (review
@@ -1490,6 +1501,9 @@ cmd_install() {
         flags="--source-tree ${NN_LAB_INSTALL_EXTRA:-}"
     fi
     vcargo "sudo ./deploy/install.sh $flags && sudo systemctl daemon-reload" || die "install.sh failed (its output above)"
+    diff <(printf '%s\n' "$LAB_BUILT_SUMS") <(lab_bin_sums /usr/local/bin) >&2 \
+        || die "the installed binaries are not the ones this build made (sha256 above, < built, > installed)"
+    log "installed binaries: this build's (sha256 checked)"
     lab_start_units
 }
 
