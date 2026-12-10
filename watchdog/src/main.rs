@@ -2613,6 +2613,7 @@ mod tests {
         assert!(w.is_none());
         assert_eq!(recorded(), 0, "not recorded at the start");
         reopen_witness(&cli, me, "", &mut w, &mut said);
+        assert_eq!(recorded(), 1, "recorded at the first tick");
         reopen_witness(&cli, me, "", &mut w, &mut said);
         assert!(w.is_none());
         assert_eq!(recorded(), 1, "recorded once");
