@@ -327,8 +327,12 @@ impl MountEntry {
     /// `/tmp`) is what the path reaches then, and its daemon was asked
     /// (`FUSE_GETATTR`, `FUSE_STATX`) and never answered — now it is never
     /// asked, and its device is not this mount's: `None`.
+    ///
+    /// `None` for an autofs mount, never opened: the open asks for the mount
+    /// it stands for (systemd's binfmt_misc trigger, whose module EL9's
+    /// kernel then loads); its files are on the mount laid over it.
     pub fn root_key(&self) -> Option<(u64, u64)> {
-        if is_fuse(&self.fstype) {
+        if is_fuse(&self.fstype) || self.fstype == "autofs" {
             return None;
         }
         let file = antitamper_bpf::kernel_roots::open_crossing(
@@ -595,8 +599,9 @@ mod tests {
     }
 
     /// Lot 311 (the review of #538, F1, F7): a FUSE mount is told by its
-    /// type and never `stat`ed; another mount's root is read without
-    /// following a link, and only while it shows the mount's device.
+    /// type and never `stat`ed, an autofs one never opened; another mount's
+    /// root is read without following a link, and only while it shows the
+    /// mount's device.
     #[test]
     fn a_root_key_is_read_without_a_link_and_never_from_fuse() {
         use std::os::unix::fs::MetadataExt;
@@ -622,6 +627,11 @@ mod tests {
             row(d.path(), "fuse.x", min).root_key(),
             None,
             "FUSE: never stat'ed"
+        );
+        assert_eq!(
+            row(d.path(), "autofs", min).root_key(),
+            None,
+            "autofs: never opened"
         );
         assert_eq!(
             row(d.path(), "ext4", min + 1).root_key(),

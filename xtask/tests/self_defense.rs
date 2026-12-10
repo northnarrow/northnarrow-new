@@ -3551,6 +3551,18 @@ fn the_successor_s_content_ioctls_are_refused_and_an_unproven_root_never_refuses
         ],
     )
     .unwrap();
+    // a refusal at the start is not recorded: each witness tick tries the
+    // witness again, and the first refusal there is
+    in_order(
+        body(&w, "run"),
+        &[
+            "open_witness(&cli, own_pid, &baseline_note, false);",
+            "SelectOutcome::WitnessTick => {",
+            "reopen_witness(",
+            "&mut witness_said,",
+        ],
+    )
+    .unwrap();
 }
 
 /// Named test (lot 2.4b, the fix round of #662, F3): the new agent never

@@ -933,8 +933,12 @@ not cause as an incident.
   replaces anything (`northnarrow-watchdog still runs after the stop`), the
   package's hook starts the agent again on the files in place (checked
   against their pending install manifest), and NN-L-BPF-002 (High: the
-  agent takes its role after its holder exited) and `witness_unavailable`
-  (High) are recorded; run the package command again. An uninstall after
+  agent takes its role after its holder exited) is recorded. While the
+  running agent still judges, it also records that watchdog's handles on
+  its maps (NN-L-BPF-002, High) and refuses its first write to its witness
+  (NN-L-AT-001 and NN-L-AT-002, High; COMBAT entered); the witness opens
+  at that watchdog's next witness tick, once the agent runs again, and no
+  `witness_unavailable` is recorded. Run the package command again. An uninstall after
   such a gate removes it too, and then meets the restart loop as above.
   Between apt's two
   dpkg runs (the unpack, then the configure step) that gate stands beside
@@ -942,8 +946,9 @@ not cause as an incident.
   High). After an upgrade from such a
   watchdog, systemd's own queued restart starts the new watchdog as soon
   as the new agent is up, before the handover has ended: its witness can
-  be refused to it (signed High, `witness_unavailable`, until the next
-  start). *For you:* on such a host, boot once
+  be refused to it at its start. It is tried again at each witness tick
+  (30 s), and recorded (`witness_unavailable`, High) only when the first
+  tick still finds it refused. *For you:* on such a host, boot once
   with both units masked (the procedure `INSTALL_UPGRADE_UNINSTALL.md` §2
   gives for an unfinished rollback), then uninstall or install.
   *Evidence:*
@@ -953,12 +958,15 @@ not cause as an incident.
   `an_upgrade_from_a_watchdog_restarting_forever_holds_the_gate_over_its_stop`;
   `a_package_s_configure_step_failing_after_its_stop_puts_the_previous_files_back`;
   `a_package_s_pre_unpack_step_lifts_a_gate_left_beside_the_running_agent`;
+  `a_witness_refused_at_the_start_is_opened_again_and_recorded_once`;
   the lab's alma9 (lots 2.8e, 2.8i): the rollbacks of U2 and U3 complete;
   (lot 2.8m) six upgrades from such a watchdog completed, one of them with
   the new watchdog's witness refused;
   the removal of a release whose watchdog exits at its start left the
   agent active; (lot 2.8m round 3) such a retry refused at its stop, both
-  units running after it.
+  units running after it; (lot 2.8o) three more such upgrades completed,
+  and such a retry, its watchdog's witness refused at its start, opened at
+  its first tick and not recorded.
 - **A rollback cut short is not resumed (lot 2.8i).** From its take-down
   until the previous files are back, a failed upgrade's rollback keeps our
   units from starting (the gate above); a full reboot lifts it, a

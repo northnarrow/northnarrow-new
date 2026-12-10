@@ -377,6 +377,13 @@ did nothing else are told by identity now:
   sudo a process already root ran (the review of #560)
   ([`INSTALL_UPGRADE_UNINSTALL.md`](INSTALL_UPGRADE_UNINSTALL.md) §2.1).
 
+One more, at every start of the agent on AlmaLinux 9 (lot 2.8o): R018
+(High) for a `modprobe` of the kernel's own — the agent's read of the
+mount table opened systemd's automount point `/proc/sys/fs/binfmt_misc`,
+systemd mounted binfmt_misc, and the kernel loaded its module. The agent
+no longer opens an automount point; any other module load is judged as
+before.
+
 `uninstall.sh --purge` leaves nothing of NorthNarrow; what stays until the
 next boot (kernel modules loaded on demand, the host's own logs) is listed
 in [`INSTALL_UPGRADE_UNINSTALL.md`](INSTALL_UPGRADE_UNINSTALL.md) §3.
