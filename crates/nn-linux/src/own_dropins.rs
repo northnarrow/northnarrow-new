@@ -884,7 +884,12 @@ pub const UNPROTECTED: &str = "own_dropins_unprotected";
 /// The protected-inode map as a [`Protector`] uses it.
 pub trait InodeMap {
     fn flags(&self, key: common::wire::InodeKey) -> Option<u8>;
-    fn register(&mut self, key: common::wire::InodeKey, flags: u8) -> anyhow::Result<()>;
+    fn register(
+        &mut self,
+        key: common::wire::InodeKey,
+        flags: u8,
+        igen: Option<u32>,
+    ) -> anyhow::Result<()>;
     fn remove(&mut self, key: common::wire::InodeKey) -> anyhow::Result<()>;
 }
 
@@ -892,8 +897,13 @@ impl InodeMap for crate::anti_tamper::filesystem::ProtectedInodesHandle {
     fn flags(&self, key: common::wire::InodeKey) -> Option<u8> {
         crate::anti_tamper::filesystem::ProtectedInodesHandle::flags(self, key)
     }
-    fn register(&mut self, key: common::wire::InodeKey, flags: u8) -> anyhow::Result<()> {
-        crate::anti_tamper::filesystem::ProtectedInodesHandle::register(self, key, flags)
+    fn register(
+        &mut self,
+        key: common::wire::InodeKey,
+        flags: u8,
+        igen: Option<u32>,
+    ) -> anyhow::Result<()> {
+        crate::anti_tamper::filesystem::ProtectedInodesHandle::register(self, key, flags, igen)
     }
     fn remove(&mut self, key: common::wire::InodeKey) -> anyhow::Result<()> {
         crate::anti_tamper::filesystem::ProtectedInodesHandle::remove(self, key)
@@ -979,7 +989,8 @@ impl<'a, M: InodeMap> Protector<'a, M> {
         let had = map.flags(key);
         let want = had.unwrap_or(0) | FS_PROTECT_WRITE | FS_PROTECT_MUTATE;
         if had != Some(want) {
-            if let Err(e) = map.register(key, want) {
+            let igen = crate::anti_tamper::filesystem::generation_for(path, &key);
+            if let Err(e) = map.register(key, want, igen) {
                 tracing::warn!(
                     path = %path.display(),
                     error = %format!("{e:#}"),
@@ -1611,7 +1622,12 @@ mod tests {
         fn flags(&self, key: common::wire::InodeKey) -> Option<u8> {
             self.0.get(&(key.dev, key.ino)).copied()
         }
-        fn register(&mut self, key: common::wire::InodeKey, flags: u8) -> anyhow::Result<()> {
+        fn register(
+            &mut self,
+            key: common::wire::InodeKey,
+            flags: u8,
+            _: Option<u32>,
+        ) -> anyhow::Result<()> {
             self.0.insert((key.dev, key.ino), flags);
             Ok(())
         }

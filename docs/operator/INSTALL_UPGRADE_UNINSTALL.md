@@ -768,9 +768,10 @@ neither.
    of the state of the agent's processes (`ptrace_read`, the metadata of
    their log lines), and a directory's removal (`rmdir`) by systemd or a
    timer's cleanup on an inode number that one of the files the installer
-   has just replaced held (the old set still holds those numbers until
-   its release; the directory is left in place). Any other reader, or a
-   directory of the agent's, is not that. Its word
+   has just replaced held (an old set from a build before lot 2.8n still
+   holds those numbers until its release, the directory left in place; a
+   later one drops each entry when the file system frees its file). Any
+   other reader, or a directory of the agent's, is not that. Its word
    `released <window>` goes into `/run/northnarrow/handover.state`, and
    the script goes on (the watchdog, the health check).
 

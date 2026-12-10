@@ -437,6 +437,18 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     other services no longer takes the units' share (one half at most
     against both default slices, two thirds against one).
 #### Fixed
+- Lot 2.8n: **a protected file's entry leaves with its inode.** On ext4,
+  XFS, Btrfs and F2FS the kernel's destruction of a protected inode with no
+  name left removes its entry when the inode's generation is the one
+  recorded at its registration (`protected_inode_free` on
+  `inode_free_security`, pinned in every set; the generations in the new
+  pinned map `PROTECTED_IGEN`). A number a window, an upgrade or the
+  previous version's set freed and the file system handed to a new file no
+  longer refuses that file (`cron`, `mandb`, `systemd-tmpfiles`, an
+  upgrade's backup directory: a false COMBAT); a cached inode evicted, a
+  number handed out again and a changed generation keep the entry. Not
+  attached: an observe failure, signed degraded (KNOWN_LIMITATIONS,
+  "Install and upgrade").
 - Lot 2.8i: **a failed upgrade's rollback no longer fails for what users
   hold, and restores only what its backup recorded.**
   - The mapping calls of callers whose uid is not 0 share at most 28,672

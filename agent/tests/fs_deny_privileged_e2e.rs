@@ -435,3 +435,108 @@ fn new_entries_and_xattrs_are_allowed_inside_the_window() {
         fx.log_tail()
     );
 }
+
+/// An entry of the protected inodes leaves when its own inode is destroyed
+/// with no name left, and only then: a cached inode evicted, an entry
+/// recorded with another generation, or with none (a later registration
+/// without one replaces an earlier one's), stays.
+#[test]
+#[ignore = "requires root + bpf LSM; lab: nn-lab.sh test-ignored"]
+fn a_protected_entry_leaves_with_its_own_unnamed_inode() {
+    use northnarrow_agent::anti_tamper::filesystem::{
+        ProtectedInodesHandle, generation_for, stat_dev_to_kernel_dev,
+    };
+    use std::os::unix::fs::MetadataExt;
+    let _eni = EniIptablesGuard::install();
+    let fx = Fixture::setup();
+    fx.wait_for_log("the protected entries' clean-up attached");
+    let dir = tempfile::tempdir_in("/var/tmp").expect("a directory on the disk");
+    let made = |name: &str| {
+        let p = dir.path().join(name);
+        std::fs::write(&p, b"nn-e2e").unwrap();
+        let m = std::fs::symlink_metadata(&p).unwrap();
+        let k = ::common::wire::InodeKey {
+            dev: stat_dev_to_kernel_dev(m.dev()),
+            ino: m.ino(),
+        };
+        (p, k)
+    };
+    let map = || ProtectedInodesHandle::open(Path::new(PIN_ROOT)).expect("the pinned map");
+    let flags = ::common::wire::FS_PROTECT_WRITE;
+    let (a, ka) = made("a");
+    let Some(ga) = generation_for(&a, &ka) else {
+        eprintln!("/var/tmp keeps no inode generation here: nothing to check");
+        return;
+    };
+    map().register(ka, flags, Some(ga)).unwrap();
+    std::fs::remove_file(&a).unwrap();
+    let gone = common::wait_until(Duration::from_secs(5), || {
+        (!map().contains(ka)).then_some(())
+    });
+    assert!(
+        gone.is_some(),
+        "the entry stayed once its inode was destroyed"
+    );
+    let e = dir.path().join("e");
+    std::fs::create_dir(&e).unwrap();
+    let m = std::fs::symlink_metadata(&e).unwrap();
+    let ke = ::common::wire::InodeKey {
+        dev: stat_dev_to_kernel_dev(m.dev()),
+        ino: m.ino(),
+    };
+    map().register(ke, flags, generation_for(&e, &ke)).unwrap();
+    std::fs::remove_dir(&e).unwrap();
+    let gone = common::wait_until(Duration::from_secs(5), || {
+        (!map().contains(ke)).then_some(())
+    });
+    assert!(
+        gone.is_some(),
+        "a directory's entry stayed once it was removed"
+    );
+
+    let (b, kb) = made("b");
+    map().register(kb, flags, generation_for(&b, &kb)).unwrap();
+    // SAFETY: `sync` takes no argument and cannot fail.
+    unsafe { libc::sync() };
+    std::fs::write("/proc/sys/vm/drop_caches", "2").unwrap();
+    let (c, kc) = made("c");
+    map()
+        .register(
+            kc,
+            flags,
+            Some(generation_for(&c, &kc).unwrap().wrapping_add(1)),
+        )
+        .unwrap();
+    std::fs::remove_file(&c).unwrap();
+    let (d, kd) = made("d");
+    map().register(kd, flags, generation_for(&d, &kd)).unwrap();
+    map().register(kd, flags, None).unwrap();
+    std::fs::remove_file(&d).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let mut m = map();
+    let kept = [("evicted", kb), ("another generation", kc), ("none", kd)].map(|(what, k)| {
+        let kept = m.contains(k);
+        let _ = m.remove(k);
+        (what, kept)
+    });
+    assert!(kept.iter().all(|(_, k)| *k), "{kept:?}");
+    let _ = std::fs::remove_file(&b);
+
+    // an earlier start's generation goes at the next start's prune, with its entry
+    let stale = ::common::wire::InodeKey {
+        dev: kb.dev,
+        ino: u64::MAX - 7,
+    };
+    map().register(stale, flags, Some(1)).unwrap();
+    drop(fx);
+    let fx = Fixture::setup();
+    fx.wait_for_log("keys of earlier boots removed");
+    let igen = aya::maps::MapData::from_pin(Path::new(PIN_ROOT).join("PROTECTED_IGEN")).unwrap();
+    let igen: aya::maps::HashMap<_, [u64; 2], u32> =
+        aya::maps::HashMap::try_from(aya::maps::Map::HashMap(igen)).unwrap();
+    assert!(!map().contains(stale), "an earlier start's entry kept");
+    assert!(
+        igen.get(&[stale.dev, stale.ino], 0).is_err(),
+        "an earlier start's generation kept"
+    );
+}

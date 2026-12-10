@@ -513,6 +513,7 @@ pub const BINARY_AND_UNIT_PATHS: &[&str] = &[
 const STATE_DIR_MODE: u32 = 0o700;
 
 const PROTECTED_INODES_MAP: &str = "PROTECTED_INODES";
+const PROTECTED_IGEN_MAP: &str = antitamper_bpf::PROTECTED_IGEN_MAP_NAME;
 
 // `linux/fs.h` ioctl numbers for the `chattr` flag interface. Both
 // values are stable Linux UABI on every architecture aya supports.
@@ -625,6 +626,13 @@ pub(crate) const MODULE_WRITE_PROGRAM: (&str, &str) = ("module_write_observe", "
 /// transaction shorter than its poll vouches for nothing.
 pub(crate) const MODULE_LOCK_PROGRAM: (&str, &str) = ("module_lock_observe", "file_lock");
 
+/// A protected entry leaves with its inode (`protected_inode_free`, on
+/// `inode_free_security`, refuses nothing): pinned in the root like the
+/// deny hooks, so it also runs with no agent and in a handover's previous
+/// set. A failed attach is an observe failure (signed): an entry then
+/// lasts until the next start's prune.
+pub(crate) const INODE_FREE_PROGRAM: (&str, &str) = ("protected_inode_free", "inode_free_security");
+
 /// Attach outcome of the FS deny + observe hook sets (audit
 /// `ebpf-lsm-1`): the caller aggregates it with task_kill/ptrace into one
 /// machine-readable health line and decides fail-closed vs degraded.
@@ -678,6 +686,9 @@ pub(crate) fn hooks_lost_to_bootstrap_failure(
     health
         .observe_failures
         .push((MODULE_LOCK_PROGRAM.0, lost.clone()));
+    health
+        .observe_failures
+        .push((INODE_FREE_PROGRAM.0, lost.clone()));
     health
         .observe_failures
         .push((MODULE_WRITE_PROGRAM.0, lost.clone()));
@@ -735,7 +746,7 @@ pub(crate) fn attach(
     // lives on the chain-log FILES inside it (register_state_files).
     // NOCREATE (EBPF-015): `+i` kept new entries out only while root could
     // not clear it, and the agent lifts it for its own creates.
-    register_inode(ebpf, &key, PROTECTED_DIR_FLAGS)?;
+    register_inode(ebpf, &key, PROTECTED_DIR_FLAGS, generation_for(dir, &key))?;
     crate::fs_type::note_identity(dir);
     info!(
         path = %dir.display(),
@@ -973,6 +984,21 @@ pub(crate) fn attach(
              partially absent (monitor: deny_hooks_attached < deny_hooks_expected)"
         );
     }
+    let (program, hook) = INODE_FREE_PROGRAM;
+    match super::reattach_fresh(ebpf, program, hook, btf, pin_root) {
+        Ok(()) => info!(
+            program,
+            hook, "anti-tamper FS: the protected entries' clean-up attached"
+        ),
+        Err(e) => {
+            warn!(
+                program, hook, error = %e,
+                "anti-tamper FS: the protected entries' clean-up attach FAILED — an entry lasts \
+                 until the next start"
+            );
+            health.observe_failures.push((program, format!("{e:#}")));
+        }
+    }
 
     // Step 5 (BUG-034): attach the two module-load OBSERVE hooks —
     // MODULE_LOAD_EVENTS producers — on the same reattach-fresh path as
@@ -1162,10 +1188,10 @@ pub fn adopt_pending_manifest(
     crate::install_manifest::adopt_pending(
         Path::new(CONFIG_DIR),
         want_sha256,
-        &mut |k| {
+        &mut |k, igen| {
             let mut h = handle.borrow_mut();
             let have = h.flags(key(k)).unwrap_or(0);
-            h.register(key(k), have | flags)
+            h.register(key(k), have | flags, igen)
                 .map_err(|e| format!("protecting the copy: {e:#}"))?;
             // the fix round 2 of #677 (N8): kept by a later prune of this
             // process, as the start's own keys are
@@ -1220,7 +1246,8 @@ pub(crate) fn register_etc_files(ebpf: &mut Ebpf, etc_dir: &Path) -> Result<usiz
                 dev: stat_dev_to_kernel_dev(meta.dev()),
                 ino: meta.ino(),
             };
-            register_inode(ebpf, &key, PROTECTED_DIR_FLAGS).with_context(|| {
+            let igen = generation_for(etc_dir, &key);
+            register_inode(ebpf, &key, PROTECTED_DIR_FLAGS, igen).with_context(|| {
                 format!(
                     "registering directory {} in {PROTECTED_INODES_MAP}",
                     etc_dir.display()
@@ -1286,7 +1313,7 @@ pub(crate) fn register_etc_files(ebpf: &mut Ebpf, etc_dir: &Path) -> Result<usiz
         };
         let read_deny = ETC_READ_DENY_FILES.contains(name);
         let flags = etc_file_flags(name);
-        register_inode(ebpf, &key, flags)
+        register_inode(ebpf, &key, flags, generation_for(&path, &key))
             .with_context(|| format!("registering {} in {PROTECTED_INODES_MAP}", path.display()))?;
         crate::fs_type::note_identity(&path);
         if read_deny {
@@ -1354,7 +1381,8 @@ fn register_sealed(ebpf: &mut Ebpf, active: &Path) -> Result<usize> {
             dev: stat_dev_to_kernel_dev(meta.dev()),
             ino: meta.ino(),
         };
-        register_inode(ebpf, &key, FS_PROTECT_MUTATE | FS_PROTECT_WRITE)
+        let igen = generation_for(&path, &key);
+        register_inode(ebpf, &key, FS_PROTECT_MUTATE | FS_PROTECT_WRITE, igen)
             .with_context(|| format!("registering {} in {PROTECTED_INODES_MAP}", path.display()))?;
         crate::fs_type::note_identity(&path);
         n += 1;
@@ -1407,7 +1435,8 @@ pub(crate) fn register_state_files(ebpf: &mut Ebpf, state_dir: &Path) -> Result<
             ino: meta.ino(),
         };
         // at-authz-1: the integrity chains are agent-append-only — WRITE+MUTATE.
-        register_inode(ebpf, &key, FS_PROTECT_MUTATE | FS_PROTECT_WRITE)
+        let igen = generation_for(&path, &key);
+        register_inode(ebpf, &key, FS_PROTECT_MUTATE | FS_PROTECT_WRITE, igen)
             .with_context(|| format!("registering {} in {PROTECTED_INODES_MAP}", path.display()))?;
         crate::fs_type::note_identity(&path);
         info!(
@@ -1433,7 +1462,8 @@ pub(crate) fn register_state_files(ebpf: &mut Ebpf, state_dir: &Path) -> Result<
                     dev: stat_dev_to_kernel_dev(meta.dev()),
                     ino: meta.ino(),
                 };
-                register_inode(ebpf, &key, PROTECTED_DIR_FLAGS).with_context(|| {
+                let igen = generation_for(&dir, &key);
+                register_inode(ebpf, &key, PROTECTED_DIR_FLAGS, igen).with_context(|| {
                     format!(
                         "registering subdir {} in {PROTECTED_INODES_MAP}",
                         dir.display()
@@ -1477,7 +1507,8 @@ pub(crate) fn register_state_files(ebpf: &mut Ebpf, state_dir: &Path) -> Result<
             };
             // the re-check of #582 (N5): the plain protection first — a role
             // registration that fails keeps it, and the files after it
-            register_inode(ebpf, &key, FS_PROTECT_MUTATE | FS_PROTECT_WRITE).with_context(
+            let igen = generation_for(&path, &key);
+            register_inode(ebpf, &key, FS_PROTECT_MUTATE | FS_PROTECT_WRITE, igen).with_context(
                 || format!("registering {} in {PROTECTED_INODES_MAP}", path.display()),
             )?;
             // the review of #582 (F2 c): one role's alone; (N5) a failure is
@@ -1556,7 +1587,7 @@ pub(crate) fn register_etc_templates(ebpf: &mut Ebpf, etc_dir: &Path) -> Result<
         };
         // at-authz-1: canary templates are operator-tunable content —
         // MUTATE-only (a live edit must not WRITE-deny-trip COMBAT).
-        register_inode(ebpf, &key, FS_PROTECT_MUTATE)
+        register_inode(ebpf, &key, FS_PROTECT_MUTATE, generation_for(&path, &key))
             .with_context(|| format!("registering {} in {PROTECTED_INODES_MAP}", path.display()))?;
         crate::fs_type::note_identity(&path);
         info!(
@@ -1691,7 +1722,7 @@ pub(crate) fn register_bpffs_pins(ebpf: &mut Ebpf, pin_root: &Path) -> Result<us
         } else {
             FS_PROTECT_MUTATE
         };
-        register_inode(ebpf, &key, flags).with_context(|| {
+        register_inode(ebpf, &key, flags, None).with_context(|| {
             format!(
                 "registering pin {} in {PROTECTED_INODES_MAP}",
                 path.display()
@@ -1730,7 +1761,8 @@ pub(crate) fn register_binary_and_units(ebpf: &mut Ebpf) -> Result<usize> {
     for (path, key) in resolved {
         // at-authz-1: the agent/watchdog images + units are agent-written
         // (signed self-upgrade, exempt via the trusted-installer window, FS_GRANT) — WRITE+MUTATE.
-        register_inode(ebpf, &key, binary_or_unit_flags(&path))
+        let igen = generation_for(&path, &key);
+        register_inode(ebpf, &key, binary_or_unit_flags(&path), igen)
             .with_context(|| format!("registering {} in {PROTECTED_INODES_MAP}", path.display()))?;
         crate::fs_type::note_identity(&path);
         info!(
@@ -2076,7 +2108,7 @@ pub(crate) fn register_enablement_links(ebpf: &mut Ebpf) -> Result<usize> {
             dev: stat_dev_to_kernel_dev(meta.dev()),
             ino: meta.ino(),
         };
-        register_inode(ebpf, &key, FS_PROTECT_MUTATE)
+        register_inode(ebpf, &key, FS_PROTECT_MUTATE, None)
             .with_context(|| format!("registering {} in {PROTECTED_INODES_MAP}", link.display()))?;
         ENABLEMENT_KEYS.lock().push(key);
         n += 1;
@@ -2883,20 +2915,20 @@ static BOOT_KEYS: parking_lot::Mutex<Option<std::collections::HashSet<(u64, u64)
 /// this boot has not registered yet, then the insert is retried once:
 /// a key the rest of the boot re-registers goes unprotected for a few
 /// milliseconds, instead of the agent refusing to start.
-fn register_inode(ebpf: &mut Ebpf, key: &InodeKey, flags: u8) -> Result<()> {
+fn register_inode(ebpf: &mut Ebpf, key: &InodeKey, flags: u8, igen: Option<u32>) -> Result<()> {
     let this_start = BOOT_KEYS
         .lock()
         .as_ref()
         .is_some_and(|b| b.contains(&(key.dev, key.ino)));
     let flags = merged_flags(this_start.then(|| inode_flags(ebpf, key)).flatten(), flags);
-    if insert_inode(ebpf, key, flags).is_err() {
+    if insert_inode(ebpf, key, flags, igen).is_err() {
         let pruned = prune_stale_inodes(ebpf)?;
         warn!(
             pruned,
             "anti-tamper FS: {PROTECTED_INODES_MAP} full — keys of earlier boots pruned \
              before this boot finished registering"
         );
-        insert_inode(ebpf, key, flags).with_context(|| {
+        insert_inode(ebpf, key, flags, igen).with_context(|| {
             format!(
                 "inserting (dev={}, ino={}) into {PROTECTED_INODES_MAP}",
                 key.dev, key.ino
@@ -2923,6 +2955,7 @@ pub(crate) fn register_runtime_inodes(pin_root: &Path, regs: &[((u64, u64), u8)]
                 ino: *ino,
             },
             *flags,
+            None,
         )?;
         BOOT_KEYS
             .lock()
@@ -3058,14 +3091,15 @@ pub(crate) fn register_agent_file(ebpf: &mut Ebpf, path: &Path) -> Result<()> {
         dev: stat_dev_to_kernel_dev(meta.dev()),
         ino: meta.ino(),
     };
-    register_inode(ebpf, &key, FS_PROTECT_MUTATE | FS_PROTECT_WRITE)
+    let igen = generation_for(path, &key);
+    register_inode(ebpf, &key, FS_PROTECT_MUTATE | FS_PROTECT_WRITE, igen)
 }
 
 /// Lot 273: register an inode of a protected unit's cgroup
 /// ([`super::cgroup_guard`]) like the boot's other entries (kept by the
 /// stale-key prune).
 pub(crate) fn register_cgroup_inode(ebpf: &mut Ebpf, key: &InodeKey, flags: u8) -> Result<()> {
-    register_inode(ebpf, key, flags)
+    register_inode(ebpf, key, flags, None)
 }
 
 /// The re-check of #582 (N5): the degradation's source when a file of one
@@ -3102,6 +3136,36 @@ fn merged_flags(this_start: Option<u8>, flags: u8) -> u8 {
     this_start.map_or(flags, |had| had | flags)
 }
 
+/// The `i_generation` of the object at `path` when it is `key`'s (its last
+/// name not followed, a regular file or a directory) and its file system
+/// keeps one ([`super::trusted_installer::generation_of`]): what the entry's
+/// clean-up at the inode's destruction compares. `None` otherwise: the
+/// entry then lasts until a start's prune.
+pub fn generation_for(path: &Path, key: &InodeKey) -> Option<u32> {
+    let f =
+        antitamper_bpf::kernel_roots::open(path, libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .ok()?;
+    let c = antitamper_bpf::kernel_roots::cached(&f).ok()?;
+    let kind = c.mode & libc::S_IFMT;
+    if (c.dev, c.ino) != (key.dev, key.ino) || (kind != libc::S_IFREG && kind != libc::S_IFDIR) {
+        return None;
+    }
+    super::trusted_installer::generation_of(&f).ok().flatten()
+}
+
+/// `key`'s generation in `PROTECTED_IGEN`, written before its entry: one of
+/// an earlier registration on that number never stays.
+fn write_igen<T: std::borrow::BorrowMut<MapData>>(
+    map: &mut AyaHashMap<T, AyaInodeKey, u32>,
+    key: &InodeKey,
+    igen: Option<u32>,
+) {
+    let k = AyaInodeKey(*key);
+    if igen.is_none_or(|g| map.insert(&k, &g, 0).is_err()) {
+        let _ = map.remove(&k);
+    }
+}
+
 /// `key`'s flags in `PROTECTED_INODES` now, when it is there.
 fn inode_flags(ebpf: &mut Ebpf, key: &InodeKey) -> Option<u8> {
     let map = ebpf.map_mut(PROTECTED_INODES_MAP)?;
@@ -3109,7 +3173,12 @@ fn inode_flags(ebpf: &mut Ebpf, key: &InodeKey) -> Option<u8> {
     map.get(&AyaInodeKey(*key), 0).ok()
 }
 
-fn insert_inode(ebpf: &mut Ebpf, key: &InodeKey, flags: u8) -> Result<()> {
+fn insert_inode(ebpf: &mut Ebpf, key: &InodeKey, flags: u8, igen: Option<u32>) -> Result<()> {
+    if let Some(m) = ebpf.map_mut(PROTECTED_IGEN_MAP) {
+        if let Ok(mut m) = AyaHashMap::<&mut MapData, AyaInodeKey, u32>::try_from(m) {
+            write_igen(&mut m, key, igen);
+        }
+    }
     let map = ebpf
         .map_mut(PROTECTED_INODES_MAP)
         .ok_or_else(|| anyhow!("map {PROTECTED_INODES_MAP} missing from eBPF object"))?;
@@ -3141,6 +3210,18 @@ pub(crate) fn prune_stale_inodes(ebpf: &mut Ebpf) -> Result<usize> {
         .collect();
     for k in &stale {
         let _ = map.remove(k);
+    }
+    if let Some(m) = ebpf.map_mut(PROTECTED_IGEN_MAP) {
+        if let Ok(mut m) = AyaHashMap::<&mut MapData, AyaInodeKey, u32>::try_from(m) {
+            let gone: Vec<AyaInodeKey> = m
+                .keys()
+                .filter_map(|k| k.ok())
+                .filter(|k| !keep.contains(&(k.0.dev, k.0.ino)))
+                .collect();
+            for k in &gone {
+                let _ = m.remove(k);
+            }
+        }
     }
     Ok(stale.len())
 }
@@ -3273,6 +3354,8 @@ impl Drop for ImmutabilityGuard<'_> {
 /// pin by path instead of `take_map`).
 pub struct ProtectedInodesHandle {
     map: AyaHashMap<MapData, AyaInodeKey, u8>,
+    /// `PROTECTED_IGEN`, where the set has it.
+    igen: Option<AyaHashMap<MapData, AyaInodeKey, u32>>,
 }
 
 impl ProtectedInodesHandle {
@@ -3292,10 +3375,17 @@ impl ProtectedInodesHandle {
         })?;
         let map = AyaHashMap::<MapData, AyaInodeKey, u8>::try_from(AyaMap::HashMap(map_data))
             .with_context(|| format!("{PROTECTED_INODES_MAP} is not a HashMap<InodeKey, u8>"))?;
-        Ok(ProtectedInodesHandle { map })
+        let igen = MapData::from_pin(bpffs_root.join(PROTECTED_IGEN_MAP))
+            .ok()
+            .and_then(|d| AyaHashMap::try_from(AyaMap::HashMap(d)).ok());
+        Ok(ProtectedInodesHandle { map, igen })
     }
 
-    pub fn register(&mut self, key: InodeKey, flags: u8) -> Result<()> {
+    /// `igen`: [`generation_for`] the object `key` was read from.
+    pub fn register(&mut self, key: InodeKey, flags: u8, igen: Option<u32>) -> Result<()> {
+        if let Some(m) = self.igen.as_mut() {
+            write_igen(m, &key, igen);
+        }
         self.map
             .insert(&AyaInodeKey(key), &flags, 0)
             .with_context(|| {
@@ -3354,7 +3444,7 @@ pub fn reregister_protected_file(
     let new_key = crate::fim::attach::key_for_path(path)
         .with_context(|| format!("stat {} for re-registration", path.display()))?;
     let mut handle = ProtectedInodesHandle::open(root)?;
-    handle.register(new_key, flags)?;
+    handle.register(new_key, flags, generation_for(path, &new_key))?;
     if let Some(old) = old_key {
         if old != new_key {
             // Best-effort: a missing old key (already gone) is fine.
@@ -3372,7 +3462,10 @@ pub fn take_protected_inodes_map(ebpf: &mut Ebpf) -> Result<ProtectedInodesHandl
         .ok_or_else(|| anyhow!("map {PROTECTED_INODES_MAP} missing from eBPF object"))?;
     let map = AyaHashMap::<MapData, AyaInodeKey, u8>::try_from(map)
         .with_context(|| format!("{PROTECTED_INODES_MAP} is not a HashMap<InodeKey, u8>"))?;
-    Ok(ProtectedInodesHandle { map })
+    let igen = ebpf
+        .take_map(PROTECTED_IGEN_MAP)
+        .and_then(|m| AyaHashMap::try_from(m).ok());
+    Ok(ProtectedInodesHandle { map, igen })
 }
 
 /// Production [`crate::chainlog::ProtectionManager`] for logs that live
@@ -3461,9 +3554,10 @@ impl crate::chainlog::ProtectionManager for StateDirProtection {
         }
         let key = key_of(path)?;
         // at-authz-1: rotated chain logs are integrity files — WRITE+MUTATE.
+        let igen = generation_for(path, &key);
         self.inodes
             .lock()
-            .register(key, FS_PROTECT_MUTATE | FS_PROTECT_WRITE)
+            .register(key, FS_PROTECT_MUTATE | FS_PROTECT_WRITE, igen)
     }
 
     fn release(&self, path: &Path) -> Result<()> {
@@ -3496,6 +3590,71 @@ mod tests {
         assert_eq!(merged_flags(Some(key), pending), key | pending);
         assert_ne!(merged_flags(Some(key), pending) & FS_PROTECT_READ, 0);
         assert_eq!(merged_flags(None, pending), pending);
+    }
+
+    /// A protected entry's generation is the one of the object its key was
+    /// read from: a regular file or a directory, its last name not followed,
+    /// on a file system that keeps one; anything else records none.
+    #[test]
+    fn an_entry_s_generation_is_its_own_object_s_or_none() {
+        let t = tempfile::tempdir_in("/var/tmp").unwrap();
+        let file = t.path().join("f");
+        std::fs::write(&file, b"x").unwrap();
+        let dir = t.path().join("d");
+        std::fs::create_dir(&dir).unwrap();
+        let link = t.path().join("l");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let key = |p: &Path, follow: bool| {
+            let m = if follow {
+                std::fs::metadata(p)
+            } else {
+                std::fs::symlink_metadata(p)
+            }
+            .unwrap();
+            InodeKey {
+                dev: stat_dev_to_kernel_dev(m.dev()),
+                ino: m.ino(),
+            }
+        };
+        let magic =
+            antitamper_bpf::kernel_roots::magic_of(&std::fs::File::open(&file).unwrap()).unwrap();
+        let keeps = super::super::trusted_installer::GENERATION_FS.contains(&magic);
+        for p in [&file, &dir] {
+            let own =
+                super::super::successor::inode_generation(&std::fs::File::open(p).unwrap()).ok();
+            assert_eq!(
+                generation_for(p, &key(p, false)),
+                own.filter(|_| keeps),
+                "{}",
+                p.display()
+            );
+            let other = InodeKey {
+                ino: key(p, false).ino + 1,
+                ..key(p, false)
+            };
+            assert_eq!(
+                generation_for(p, &other),
+                None,
+                "{}: another key",
+                p.display()
+            );
+        }
+        assert_eq!(
+            generation_for(&link, &key(&link, false)),
+            None,
+            "the link itself"
+        );
+        assert_eq!(
+            generation_for(&link, &key(&link, true)),
+            None,
+            "the link's target"
+        );
+        let null = Path::new("/dev/null");
+        assert_eq!(generation_for(null, &key(null, false)), None, "a device");
+        let shm = tempfile::tempdir_in("/dev/shm").unwrap();
+        let f = shm.path().join("f");
+        std::fs::write(&f, b"x").unwrap();
+        assert_eq!(generation_for(&f, &key(&f, false)), None, "tmpfs");
     }
 
     /// Lot 2.3b (the privileged suites of #654): the admin socket is
@@ -3575,7 +3734,7 @@ mod tests {
             .iter()
             .chain(OPTIONAL_LSM_PROGRAMS)
             .chain(MODULE_LOAD_PROGRAMS)
-            .chain([&MODULE_LOCK_PROGRAM])
+            .chain([&MODULE_LOCK_PROGRAM, &INODE_FREE_PROGRAM])
             .map(|(_, hook)| *hook)
             .chain([
                 crate::anti_tamper::bpf_defense::GUARD_HOOK,
@@ -3778,8 +3937,8 @@ mod tests {
         let h = hooks_lost_to_bootstrap_failure(|h| Some(h == "inode_set_acl"), "x".into());
         assert_eq!(h.deny_failures.len(), LSM_PROGRAMS.len() + 1);
         assert_eq!(h.optional_present, 1);
-        // lot 285: and the module files' write history
-        assert_eq!(h.observe_failures.len(), MODULE_LOAD_PROGRAMS.len() + 2);
+        // lot 285: and the module files' write history; the protected entries' clean-up
+        assert_eq!(h.observe_failures.len(), MODULE_LOAD_PROGRAMS.len() + 3);
         assert_eq!(h.observe_failures.last().unwrap().0, MODULE_WRITE_PROGRAM.0);
         assert_eq!(
             h.infra_failures,
@@ -4908,7 +5067,7 @@ mod tests {
         let reg = &src[src.find("pub(crate) fn register_enablement_links").unwrap()..];
         let reg = &reg[..reg.find("\n}\n").unwrap()];
         let at = reg
-            .find("register_inode(ebpf, &key, FS_PROTECT_MUTATE)")
+            .find("register_inode(ebpf, &key, FS_PROTECT_MUTATE, None)")
             .unwrap();
         assert!(
             reg[at..].contains("ENABLEMENT_KEYS.lock().push(key);"),

@@ -73,7 +73,9 @@ how.
   wait and roll back with the old set kept (never act on it); the first
   start after a boot has no predecessor to tell a planted pin root from an
   earlier start's, and a leftover without a manifest that verifies keeps
-  the canonical root (it cannot be told either).
+  the canonical root (it cannot be told either). In the handover the new
+  watchdog's first write to its witness chain can be refused once by the
+  previous version's protection (a predecessor record; the chain goes on).
   Measured in the lab (lot 2.4b, 30/11; a sampler every 100–400 ms of
   `bpftool link show`, and of `/proc/kallsyms` where an enforcing BPF
   guard refuses `bpftool`; "missing" is a program or link of our set
@@ -200,13 +202,17 @@ how.
   resolved keeps the device and inode alone — not said at the start; an
   upgrade's handover then refuses its successors, signed, and takes the
   purge path —, and so does a file system with no generation, said in the
-  journal at the start, not signed). The protected files' entries are still
-  keyed by device and inode alone (binding them is the trust sprint's,
-  T.1): our scripts keep every role binary's and package file's original
-  inode linked while that set lives, but a number freed in the window —
-  by a member, or by the configure step's own rewrites under
-  `/etc/northnarrow` — can be handed to a new file, which that set then
-  refuses until it goes (its release, or the next boot). *For you:* check the
+  journal at the start, not signed). A protected file's entry is keyed by
+  device and inode. On ext4, XFS, Btrfs and F2FS an entry leaves with its
+  file when the file system frees it (in every set: the running agent's, a
+  handover's previous one, one left with no agent). Elsewhere (ZFS
+  included), for a symbolic link (the units' enablement links), for the
+  watchdog's witness chain, for a file that stops existing without being
+  freed (an unmounted file system, a deleted Btrfs subvolume), where the
+  kernel refuses that clean-up (signed at the start), and in a previous
+  version's set that has none (an upgrade from a build before this
+  release), it lasts until the agent's next start, or that set's release:
+  a new file given its number can be refused meanwhile. *For you:* check the
   package's origin before installing (§6.1 of the guide), and never leave
   our package unpacked and unconfigured (`dpkg --unpack` alone, an apt run
   stopped by another package's failure): complete it with

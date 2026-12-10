@@ -1374,3 +1374,27 @@ COMBAT:
   read; `nft` is waited for 3 s at most; a module loaded
   meanwhile beyond the drop rule's is named in a signed record. ISOLATE's own modules are unchanged
   (`KNOWN_LIMITATIONS.md`: load them at boot on such a host).
+
+## 30. A protected file's entry leaves with its inode (lot 2.8n)
+
+Nothing to do at the upgrade. What changes:
+
+- **The pin root holds three more pins**: the map `PROTECTED_IGEN` (the
+  inode generation each protected entry was registered with) and the
+  program `protected_inode_free` with its link (`prog_inode_free_security`,
+  `link_inode_free_security`). The handover's signed manifest lists them
+  like the others. A forced rollback to an earlier build purges the pin
+  root, as every rollback does: no pin of this release is left for the
+  earlier build to find.
+- **A file the system frees takes its entry with it** (ext4, XFS, Btrfs,
+  F2FS): a new file the file system gives that number is no longer
+  refused — by the running agent, by an upgrade's previous set or by a set
+  left with no agent. `cron`, `mandb`, `systemd-tmpfiles` or an upgrade's
+  backup directory no longer meet a stale entry, and the false COMBAT it
+  raised is gone.
+- **The upgrade from a build before this release**: that build's set has
+  no clean-up, so a number the upgrade frees stays refused by it until its
+  release (about ten seconds), as before. From this release on, the
+  previous set cleans its own.
+- **A kernel that refuses the program**: signed at the start as an observe
+  hook not attached; an entry then lasts until the next start, as before.
