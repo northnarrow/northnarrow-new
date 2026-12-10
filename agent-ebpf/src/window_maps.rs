@@ -49,7 +49,7 @@ use aya_ebpf::{
     maps::{Array, HashMap, PerCpuArray, RingBuf},
 };
 use northnarrow_common::window_tree::{
-    CENSUS_SLOT_WORDS, MMAP_INTENT_LIVE_MAX, MMAP_INTENT_WORDS, MMAP_LOST_SLOTS,
+    CENSUS_SLOT_WORDS, MMAP_INTENT_LIVE_MAX, MMAP_INTENT_USER_MAX, MMAP_INTENT_WORDS, MMAP_LOST_SLOTS,
 };
 use northnarrow_common::wire::{
     FrozenName, FsGrantV2, InodeKey, TreeMember, WindowEventRaw, WindowLease, FROZEN_ALIASES_MAX,
@@ -235,6 +235,17 @@ pub static TREE_MMAP_INTENT: TaskStorage<[u64; MMAP_INTENT_WORDS]> = TaskStorage
 /// of sets.
 #[map]
 pub static TREE_MMAP_LIVE: HashMap<u64, u8> = HashMap::pinned(MMAP_INTENT_LIVE_MAX, BPF_F_NO_PREALLOC);
+
+/// Lot 2.8i (the fifth re-check of #685, R-1): the unprivileged callers'
+/// share of [`TREE_MMAP_LIVE`] — the tasks of the callers
+/// `common::window_tree::intent_user_share` names, each reserved here
+/// before its entry there (`crate::window_tree::intent_record`), given back
+/// with it (`intent_end`, `tree_task_free`). At most `MMAP_INTENT_USER_MAX`:
+/// the last `MMAP_INTENT_ROOT_RESERVE` entries of [`TREE_MMAP_LIVE`] are
+/// never a user's. Past it a user's call is refused on its own, never
+/// counted against a grant. Pinned with it.
+#[map]
+pub static TREE_MMAP_LIVE_USER: HashMap<u64, u8> = HashMap::pinned(MMAP_INTENT_USER_MAX, BPF_F_NO_PREALLOC);
 
 /// The fourth re-check of #685 (NEW-B): the devices that hold a mark of the
 /// freeze, by the inode key's `dev` (`common::wire::TREE_CODE_DEVS_MAP_NAME`)

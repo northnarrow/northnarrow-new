@@ -79,6 +79,12 @@ LogRateLimitBurst=50000
 # next start). Lab PR 216: the watchdog's own unit has one
 # (northnarrow-watchdog-failed.service).
 ExecStartPre=/usr/bin/mountpoint -q /sys/fs/bpf
+# Not while an upgrade's rollback holds its lock (install.sh, from before
+# the new units stop until the previous files are back; on the tmpfs /run:
+# a reboot lifts it): a start in between would run a version that is
+# neither. A command, not a Condition (DEP-004): such a start fails, never
+# silently skipped; `+`: no drop-in's sandbox hides the lock from the test.
+ExecStartPre=+/usr/bin/test ! -e /run/northnarrow/upgrade-rollback.lock
 # Lot 359 (the re-check 3 of #567, N4): the lock of the pin directory — it
 # bound onto itself, private and unbindable, as the child of the host's
 # bpffs, before the agent writes a pin. The kernel never takes, in an
@@ -152,6 +158,12 @@ UnsetEnvironment=MALLOC_CHECK_ MALLOC_MMAP_MAX_ MALLOC_MMAP_THRESHOLD_
 UnsetEnvironment=MALLOC_PERTURB_ MALLOC_TOP_PAD_ MALLOC_TRACE
 UnsetEnvironment=MALLOC_TRIM_THRESHOLD_ NIS_PATH NLSPATH RESOLV_HOST_CONF
 UnsetEnvironment=RES_OPTIONS TZDIR
+# Lot 2.8i (the review of #689, F1): and bash's start-up variables
+# (`start_check::SHELL_ENV`): a file sourced as root before a step's first
+# command (BASH_ENV, ENV), options that change or stop what it runs
+# (SHELLOPTS=noexec, BASHOPTS), what it expands (PS4, CDPATH, GLOBIGNORE).
+# Every bash a unit of ours starts also runs with `-p`, which ignores them.
+UnsetEnvironment=BASH_ENV ENV SHELLOPTS BASHOPTS PS4 CDPATH GLOBIGNORE
 ExecStart=/usr/local/bin/northnarrow-agent \
     --combat-rules /etc/northnarrow/combat-rules.v4 \
     --combat-rules-v6 /etc/northnarrow/combat-rules.v6 \

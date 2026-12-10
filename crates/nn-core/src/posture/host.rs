@@ -29,6 +29,97 @@
 use std::fmt::Debug;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+/// Lot 2.8i: how long a read of a process's memory view ([`read_bounded`]:
+/// its `cmdline`, its `maps`) is waited for. The kernel reads those under
+/// the process's memory-map lock, which a page fault on a file system that
+/// does not answer (a user's FUSE server) holds for as long as that server
+/// wants: a reader waiting on it waits as long — the agent's start, its
+/// scan of the running processes, waited without end.
+pub const MEMORY_VIEW_WAIT: Duration = Duration::from_millis(500);
+
+/// Lot 2.8i: how many reads of a memory view may run at once. A read given
+/// up still waits on its thread until the lock is let go; past this many,
+/// a read is given up at once (no thread more for a holder to keep).
+pub const MEMORY_VIEW_READERS_MAX: usize = 8;
+
+/// The reads of a memory view running now ([`MEMORY_VIEW_READERS_MAX`]).
+static MEMORY_VIEW_READERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Lot 2.8i: `read(path)` on a thread of its own, its result waited for
+/// `wait` at most — past it an error ([`io::ErrorKind::TimedOut`]), as an
+/// unreadable file is, and the thread left to end when its read does. At
+/// most `max` such reads run at once (`readers`): past them the read is
+/// given up at once, `read` not called.
+pub fn read_bounded<F>(
+    path: &Path,
+    wait: Duration,
+    readers: &'static AtomicUsize,
+    max: usize,
+    read: F,
+) -> io::Result<Vec<u8>>
+where
+    F: FnOnce(&Path) -> io::Result<Vec<u8>> + Send + 'static,
+{
+    let taken = readers.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        (n < max).then_some(n + 1)
+    });
+    if taken.is_err() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "{}: not read — {max} reads of a memory view still wait for their process's \
+                 memory-map lock",
+                path.display()
+            ),
+        ));
+    }
+    let owned = path.to_path_buf();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new()
+        .name("nn-view-read".into())
+        .spawn(move || {
+            let r = read(&owned);
+            readers.fetch_sub(1, Ordering::AcqRel);
+            let _ = tx.send(r);
+        });
+    if let Err(e) = spawned {
+        readers.fetch_sub(1, Ordering::AcqRel);
+        return Err(e);
+    }
+    match rx.recv_timeout(wait) {
+        Ok(r) => r,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "{}: not read within {} ms — its process's memory-map lock is held",
+                path.display(),
+                wait.as_millis()
+            ),
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other(format!(
+            "{}: its reader ended without a result",
+            path.display()
+        ))),
+    }
+}
+
+/// Lot 2.8i: [`read_bounded`] for a process's memory view, at
+/// [`MEMORY_VIEW_WAIT`] and [`MEMORY_VIEW_READERS_MAX`].
+pub fn read_memory_view_with<F>(path: &Path, read: F) -> io::Result<Vec<u8>>
+where
+    F: FnOnce(&Path) -> io::Result<Vec<u8>> + Send + 'static,
+{
+    read_bounded(
+        path,
+        MEMORY_VIEW_WAIT,
+        &MEMORY_VIEW_READERS,
+        MEMORY_VIEW_READERS_MAX,
+        read,
+    )
+}
 
 /// Lot 311 (third bug hunt, F4 and N6): a kernel state file's bytes as
 /// text, what is not UTF-8 replaced by U+FFFD. A process names itself —
@@ -68,6 +159,15 @@ pub trait PostureHost: Copy + Default + Debug + Send + Sync + 'static {
 
     /// `path` read as bytes (a process's `cmdline`).
     fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>>;
+
+    /// Lot 2.8i: a process's memory view (its `cmdline`) read by
+    /// [`Self::read`], given up past [`MEMORY_VIEW_WAIT`]
+    /// ([`read_memory_view_with`]): the kernel reads it under the
+    /// process's memory-map lock, which a user can hold. Provided, for
+    /// every host.
+    fn read_memory_view<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
+        read_memory_view_with(path.as_ref(), |p: &Path| Self::read(p))
+    }
 
     /// The target of the link at `path`, as the host resolves it (a
     /// process's `exe`, its `ns/mnt`).
@@ -464,5 +564,71 @@ pub(crate) mod testing {
     #[allow(deprecated)]
     pub(crate) fn symlink<P: AsRef<Path>, Q: AsRef<Path>>(target: P, link: Q) -> io::Result<()> {
         std::fs::soft_link(target, link)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    /// Lot 2.8i: a read that does not end is given up past its wait, its
+    /// slot taken until it ends; with every slot taken a read is given up
+    /// at once, never started; once it ends the slot is back.
+    #[test]
+    fn a_held_read_is_given_up_and_its_slot_back_when_it_ends() {
+        static READERS: AtomicUsize = AtomicUsize::new(0);
+        static SECOND_STARTED: AtomicBool = AtomicBool::new(false);
+        let path = Path::new("/proc/4242/cmdline");
+        let (go, wait_go) = std::sync::mpsc::channel::<()>();
+        let t0 = Instant::now();
+        let held = read_bounded(path, Duration::from_millis(50), &READERS, 1, move |_| {
+            let _ = wait_go.recv();
+            Ok(b"late".to_vec())
+        });
+        let e = held.expect_err("a read that does not end is given up");
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert!(e.to_string().contains("/proc/4242/cmdline"), "{e}");
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        assert_eq!(
+            READERS.load(Ordering::Acquire),
+            1,
+            "the given-up read still holds its slot"
+        );
+        let full = read_bounded(path, Duration::from_secs(5), &READERS, 1, |_| {
+            SECOND_STARTED.store(true, Ordering::Release);
+            Ok(Vec::new())
+        });
+        assert_eq!(
+            full.expect_err("no slot: given up").kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(
+            !SECOND_STARTED.load(Ordering::Acquire),
+            "never started past the slots"
+        );
+        go.send(()).unwrap();
+        let t1 = Instant::now();
+        while READERS.load(Ordering::Acquire) != 0 {
+            assert!(
+                t1.elapsed() < Duration::from_secs(5),
+                "the ended read gives its slot back"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let read = read_bounded(path, Duration::from_secs(5), &READERS, 1, |p| {
+            Ok(p.to_string_lossy().into_owned().into_bytes())
+        });
+        assert_eq!(read.unwrap(), b"/proc/4242/cmdline");
+        assert_eq!(READERS.load(Ordering::Acquire), 0);
+    }
+
+    /// Lot 2.8i: the read of a memory view is bounded at
+    /// [`MEMORY_VIEW_WAIT`], at most [`MEMORY_VIEW_READERS_MAX`] at once.
+    #[test]
+    fn a_memory_view_read_is_bounded() {
+        assert_eq!(MEMORY_VIEW_WAIT, Duration::from_millis(500));
+        assert_eq!(MEMORY_VIEW_READERS_MAX, 8);
     }
 }

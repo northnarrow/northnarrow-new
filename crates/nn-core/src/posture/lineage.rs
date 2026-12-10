@@ -5400,10 +5400,13 @@ impl<H: PostureHost> AuthSessionTracker<H> {
     }
 
     /// What an interpreter `exe` runs as process `pid`, from
-    /// `/proc/<pid>/cmdline` ([`runs_of`]).
+    /// `/proc/<pid>/cmdline` ([`runs_of`]). Lot 2.8i: a bounded read
+    /// ([`PostureHost::read_memory_view`]) — a command line held is not
+    /// read (the image alone), never waited on.
     fn proc_runs(&self, pid: u32, exe: &Path) -> Runs {
         let cmdline =
-            H::read(self.inner.proc_root.join(pid.to_string()).join("cmdline")).unwrap_or_default();
+            H::read_memory_view(self.inner.proc_root.join(pid.to_string()).join("cmdline"))
+                .unwrap_or_default();
         runs_of(exe, &argv_of_cmdline(&cmdline))
     }
 
@@ -11059,6 +11062,46 @@ mod tests {
             })
         );
         assert_eq!(t.exec_identity(300, AsOf::Now), None, "unknown pid");
+    }
+
+    /// Lot 2.8i: a process whose command line cannot be read now (its
+    /// memory-map lock held: here a FIFO no one writes) is known by its
+    /// image, within the bounded wait — the start's scan never waits on it.
+    #[test]
+    fn a_command_line_held_is_given_up_the_process_known_by_its_image() {
+        let tmp = TempDir::new().unwrap();
+        let t = AuthSessionTracker::new(tmp.path());
+        let d = tmp.path().join("210");
+        fs::create_dir_all(&d).unwrap();
+        symlink("/usr/bin/python3", d.join("exe")).unwrap();
+        let fifo = d.join("cmdline");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let asked = t.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(asked.exec_identity(210, AsOf::Now));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+        // the reader given up waits in the FIFO's open: let it end — an
+        // open for reading and writing, which never waits (a reader and a
+        // writer at once), then closed: the reader reads nothing
+        let _ = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo);
+        let got =
+            got.expect("the identity within the bounded wait, the command line not waited on");
+        assert_eq!(
+            got,
+            Some(ExecIdentity {
+                exe: "/usr/bin/python3".into(),
+                runs: runs_of(Path::new("/usr/bin/python3"), &[]),
+            })
+        );
     }
 
     #[test]

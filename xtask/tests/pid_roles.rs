@@ -98,8 +98,10 @@ fn every_kernel_lookup_of_protected_pids_goes_through_the_roles() {
         // system code frozen while a window is open — a caller; lot 2.8e
         // (the second re-check of #685, R1): the mapper whose intent the
         // kernel could not record (the agent's family neither counted nor
-        // refused) — a caller
-        ("window_tree.rs", 0, 5),
+        // refused) — a caller; lot 2.8i (R-1): the mapper whose call takes
+        // a place in the users' share (the agent's family never does) — a
+        // caller
+        ("window_tree.rs", 0, 6),
     ] {
         let code = strip_comments(&fs::read_to_string(dir.join(file)).unwrap());
         assert_eq!(

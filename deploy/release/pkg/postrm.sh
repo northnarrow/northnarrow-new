@@ -10,7 +10,7 @@ cleanup() {
 @UNINSTALL_SH@
 NN_UNINSTALL_SH
     rc=0
-    BIN_DIR=/usr/bin UNIT_DIR=/usr/lib/systemd/system bash "$script" --package --yes "$@" || rc=$?
+    BIN_DIR=/usr/bin UNIT_DIR=/usr/lib/systemd/system bash -p "$script" --package --yes "$@" || rc=$?
     rm -f "$script"
     return "$rc"
 }

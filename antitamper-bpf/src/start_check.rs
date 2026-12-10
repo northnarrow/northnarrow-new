@@ -8,6 +8,12 @@
 //!   (`UnsetEnvironment=`, which systemd applies last, whatever the
 //!   service manager's own environment holds), and so does the one
 //!   transient unit the agent starts ([`systemd_run_unset`]).
+//! * [`SHELL_ENV`]: lot 2.8i (the review of #689, F1) — the shell's start-up
+//!   variables: a file sourced before a script's first command
+//!   (`BASH_ENV`, `ENV`), options that change or stop what it runs
+//!   (`SHELLOPTS=noexec`, `BASHOPTS`), and what a traced or `cd`-ing
+//!   script expands (`PS4`, `CDPATH`, `GLOBIGNORE`). Our units unset them
+//!   too, and every bash they start runs with `-p` (it ignores them).
 //! * [`check_self`]: the start's own environment and the files it has
 //!   mapped executable. A loader variable, or an executable mapping that
 //!   is neither the binary itself nor one of the libraries the release
@@ -74,6 +80,25 @@ pub const LOADER_ENV: &[&str] = &[
     "TZDIR",
 ];
 
+/// Lot 2.8i (the review of #689, F1): bash's start-up variables, which the
+/// service manager's own environment (`systemctl set-environment`,
+/// `DefaultEnvironment=`, `systemd.setenv=`) would hand to a shell one of
+/// our units starts — `BASH_ENV` sourced as root before the step's first
+/// command, `SHELLOPTS=noexec` turning the step into a no-op that exits 0.
+/// Unset by our units with [`LOADER_ENV`] ([`unset_environment`]); every
+/// bash a unit or a package hook of ours starts runs with `-p`, which
+/// ignores them (xtask `unit_shells`). Not refused at a role's start: our
+/// binaries are no shells.
+pub const SHELL_ENV: &[&str] = &[
+    "BASH_ENV",
+    "ENV",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "PS4",
+    "CDPATH",
+    "GLOBIGNORE",
+];
+
 /// The shared libraries a release binary may need: the release's own gate
 /// (`deploy/release/glibc-baseline.sh`, `ALLOWED_LIBS`, which every shipped
 /// ELF file passes) — glibc's libraries, its loader and libgcc_s. The
@@ -125,9 +150,14 @@ pub fn loader_vars_in_environ(block: &[u8]) -> Vec<String> {
 }
 
 /// The value of our units' `UnsetEnvironment=` lines, together: every
-/// [`LOADER_ENV`] name, space separated.
+/// [`LOADER_ENV`] name, then every [`SHELL_ENV`] name, space separated.
 pub fn unset_environment() -> String {
-    LOADER_ENV.join(" ")
+    unset_names().collect::<Vec<_>>().join(" ")
+}
+
+/// Every name our units unset: [`LOADER_ENV`], then [`SHELL_ENV`].
+pub fn unset_names() -> impl Iterator<Item = &'static str> {
+    LOADER_ENV.iter().chain(SHELL_ENV).copied()
 }
 
 /// The `systemd-run` argument that gives a transient unit the same
@@ -990,7 +1020,25 @@ mod tests {
     fn the_transient_unit_property_names_every_variable() {
         let p = systemd_run_unset();
         let v = p.strip_prefix("--property=UnsetEnvironment=").unwrap();
-        assert_eq!(v.split(' ').collect::<Vec<_>>(), LOADER_ENV);
+        // lot 2.8i (F1): the loader's variables, then the shell's
+        let mut want: Vec<&str> = LOADER_ENV.to_vec();
+        want.extend(SHELL_ENV);
+        assert_eq!(v.split(' ').collect::<Vec<_>>(), want);
+        for s in [
+            "BASH_ENV",
+            "ENV",
+            "SHELLOPTS",
+            "BASHOPTS",
+            "PS4",
+            "CDPATH",
+            "GLOBIGNORE",
+        ] {
+            assert!(SHELL_ENV.contains(&s), "{s}");
+            assert!(
+                !is_loader_var(s.as_bytes()),
+                "{s}: not refused at a role's start"
+            );
+        }
     }
 
     #[test]
