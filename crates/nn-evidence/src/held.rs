@@ -236,6 +236,8 @@ pub const DEGRADATION_KINDS: &[&str] = &[
     // loader's injection set for our units (a drop-in, the manager's
     // environment) — while they are there
     "unit_env_hostile",
+    // a rollback's start gate on our units, beside the running agent
+    "upgrade_rollback_lock",
     "own_dropin_weakening",
     "own_dropin_moved",
     "own_dropin_not_moved",

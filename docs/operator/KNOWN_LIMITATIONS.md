@@ -909,60 +909,57 @@ not cause as an incident.
   254.** Its unit restarts it for ever (`Restart=always`); the growing
   backoff (`RestartSteps=`, `RestartMaxDelaySec=`) is systemd 254's, so on
   RHEL 9, Ubuntu 22.04 or Debian 12 it is restarted every 2 s, and each
-  start pulls the agent's (`Wants=`). A failed upgrade's rollback moves
-  the new role binaries aside in its window before it drops their pins
-  (lot 2.8e; since lot 2.8i in a handover's take-down too, where it did
-  not before); an uninstall, or a package operation that stops the agent
-  for its unpack, does not: once the pins are gone, the agent the loop
-  pulls starts again and attaches, and the operation stops. A rollback
-  killed once the binaries are aside (a `SIGKILL`, a power cut) is
-  finished at the next boot by the watchdog unit's boot-time step (lot
-  2.8i, `INSTALL_UPGRADE_UNINSTALL.md` §2); without a reboot, run its
-  `rollback.sh` by hand, or, while the new version's hooks are still
-  pinned (it refuses then), in the masked boot it names. Killed before
-  the step is armed, nothing is aside: the new version starts at the next
-  boot and its `rollback.sh` stays pending (a later `install.sh` warns).
-  Killed (or a power cut, or a reboot) in the few seconds between the
-  restore's last file and the restored agent's start, the previous
-  version starts at the next boot with no `upgrade_rolled_back` record:
-  the record is the system log's line, when it reached the disk. (A
-  reboot asked while a rollback runs can let it finish during the
-  shutdown, with the same result — the files back, no record: measured in
-  the lab, lot 2.8i.) Rolled back to a version
-  older than lot 2.8i, whose agent's unit does not wait for the step, a
-  kill between the restore of the agent's unit and the watchdog's lets the
-  restored agent start beside the new version's watchdog unit; the step
-  stays armed, refused at each boot while the agent runs, and the next
-  `install.sh` empties it. *For you:* on
-  such a host, boot once with both units masked (the procedure
-  `INSTALL_UPGRADE_UNINSTALL.md` §2 gives for an unfinished rollback),
-  then uninstall or install. *Evidence:*
+  start pulls the agent's (`Wants=`). A failed upgrade's rollback holds a
+  gate on both units from before the new units stop until the previous
+  files are back and loaded (`/run/northnarrow/upgrade-rollback.lock`,
+  lot 2.8i; lot 2.8e moved the new binaries aside instead); an uninstall,
+  or a package operation that stops the agent for its unpack, does not:
+  once the pins are gone, the agent the loop pulls starts again and
+  attaches, and the operation stops. *For you:* on such a host, boot once
+  with both units masked (the procedure `INSTALL_UPGRADE_UNINSTALL.md` §2
+  gives for an unfinished rollback), then uninstall or install.
+  *Evidence:*
   `a_watchdog_restarting_forever_does_not_bring_the_new_agent_back_in_a_rollback`;
-  `a_handover_s_take_down_sets_the_new_role_binaries_aside_before_the_root_goes`;
-  `a_rollback_killed_after_the_move_aside_is_finished_at_the_next_boot`;
-  `a_recovery_boot_waits_for_the_restored_agent_boundedly`;
-  `a_boot_restore_that_fails_stays_pending_and_armed_for_the_next_boot`;
-  `a_restore_killed_after_the_role_binaries_is_finished_at_the_next_boot`;
-  the lab's alma9 (lot 2.8e): the rollbacks of U2 and U3 complete; the
-  removal of a release whose watchdog exits at its start left the agent
-  active.
+  `the_take_down_holds_the_gate_before_the_units_stop_and_the_pins_go`;
+  `a_handover_s_take_down_holds_the_gate_before_the_new_agent_s_exit`;
+  the lab's alma9 (lots 2.8e, 2.8i): the rollbacks of U2 and U3 complete;
+  the removal of a release whose watchdog exits at its start left the
+  agent active.
+- **A rollback cut short is not resumed (lot 2.8i).** From its take-down
+  until the previous files are back, a failed upgrade's rollback keeps our
+  units from starting (the gate above); a full reboot lifts it. A rollback
+  killed, or cut by a reboot or a power loss, is not finished at the next
+  boot: the units start the files in place — the new version's, the
+  previous version's, or a mix, which the agent's install-manifest check
+  refuses at its start (signed, the unit failed) — and no
+  `upgrade_rolled_back` record is left. In the instant between the
+  restore's role binaries and their units, a cut can leave the previous
+  agent under the new version's unit files. *For you:* reinstall the
+  previous release from its verified package or release tarball
+  (`INSTALL_UPGRADE_UNINSTALL.md` §2). Any root process can create the
+  gate: our units then do not start until it goes, the next boot or the
+  next install; the agent's round reports one found beside it outside a
+  window (`upgrade_rollback_lock`), and a running agent is not stopped.
+  *Evidence:* `our_units_do_not_start_while_a_rollback_holds_its_gate`;
+  `the_restore_puts_the_role_binaries_back_after_every_other_file_on_disk`;
+  `a_rollback_lock_beside_the_running_agent_is_found_outside_a_window`;
+  the lab's power cuts at five steps of a rollback on Ubuntu 24.04 and
+  AlmaLinux 9 (`docs/operator/INSTALL_UPGRADE_UNINSTALL.md` §2).
 - **The upgrade transaction's directory is not protected (lot 2.8i).**
-  `/var/lib/northnarrow-upgrade` holds a failed upgrade's copies and its
-  `rollback.sh`, written while the new agent runs; the agent does not hold
-  it against root. What runs at boot is not read from there: the watchdog
-  unit's step (`/etc/northnarrow/upgrade-rollback.sh`) is the agent's
-  protected configuration, empty unless a rollback is pending, and it
-  carries the digests of its transaction's state and of the role binaries
-  involved. Before it restores anything it checks them: a changed state, a
-  changed copy, a role binary that is neither version, or a transaction
-  whose `rollback.sh` is no longer pending is refused — nothing is
-  restored, and the agent that starts signs `upgrade_rollback_refused`
-  (High). Root changing that directory while no rollback is pending
-  changes nothing that runs; at a boot with a rollback pending (the agent
-  down), it gets a refusal, not a downgrade. *Evidence:*
-  `a_stale_or_changed_pending_rollback_is_refused_and_signed`;
-  `the_watchdog_s_boot_time_step_is_protected_like_the_manifest`;
-  `a_refused_pending_rollback_is_signed_high_once`.
+  `/var/lib/northnarrow-upgrade` holds a failed upgrade's copies, and its
+  `rollback.sh` when the rollback stops at exit 4; the agent does not hold
+  it against root. A rollback restores only files that match the record
+  taken from the installed files at the backup (bytes, type, mode, owner,
+  link target); otherwise nothing is taken down or placed and `install.sh`
+  stops at exit 4, naming the sources. The extended attributes of a role
+  binary put back by its own inode are not compared. `rollback.sh` lies
+  there too: run it only if its SHA-256 is the one `install.sh` printed.
+  A package upgrade's rollback trusts what its pre-unpack step wrote
+  there: its record is read by the configure step. *Evidence:*
+  `the_restore_places_only_what_the_backup_recorded`;
+  `a_kept_inode_changed_since_the_record_is_never_put_back`;
+  `rollback_sh_puts_a_package_handover_s_files_back_by_their_own_inodes`;
+  `a_backup_changed_during_the_run_is_not_restored_silently`.
 - **A refused use of a held program is signed once.** When a program
   held from a window is used again, the use is refused; repeats by the same
   caller are coalesced into one signed record per program and caller, so

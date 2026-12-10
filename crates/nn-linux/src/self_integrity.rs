@@ -651,6 +651,23 @@ pub fn unit_shadows(roots: &[&Path]) -> Vec<Finding> {
     out
 }
 
+/// A rollback's start gate (`install.sh`) beside the running agent, outside
+/// a window: our units would not start again until it goes or the host
+/// reboots.
+fn rollback_lock_finding(lock: &Path, window_open: bool) -> Option<Finding> {
+    if window_open || antitamper_bpf::kernel_roots::symlink_metadata(lock).is_err() {
+        return None;
+    }
+    Some(Finding {
+        kind: "upgrade_rollback_lock",
+        detail: format!(
+            "{}: our units do not start while it is there (an upgrade's rollback holds it): \
+             remove it (rmdir), or reboot",
+            lock.display()
+        ),
+    })
+}
+
 /// Where a round reads the host's mounts: PID 1's mount namespace.
 const MOUNTINFO_HOST: &str = "/proc/1/mountinfo";
 
@@ -3099,6 +3116,15 @@ impl Checker {
             .as_ref()
             .is_some_and(|g| g.window.is_window_open());
         c.extend(self.signals.state(&self.own_files, window_open));
+        // the rollback takes its gate inside the take-down's tree window
+        let tree_open = self
+            .own_guard
+            .as_ref()
+            .is_some_and(|g| g.window.tree_window_open());
+        c.extend(rollback_lock_finding(
+            Path::new(crate::upgrade_rollback::ROLLBACK_LOCK_PATH),
+            window_open || tree_open,
+        ));
         // Fix round 3 of #567: the pins of the objects the agent holds —
         // outside a trusted-installer window (inside one the installer
         // removes them; nothing is pinned again behind it)
@@ -8666,6 +8692,33 @@ mod tests {
             nn_evidence::held::hold_of("sysrq_keyboard_signals", "detected"),
             nn_evidence::held::Hold::Advisory
         );
+    }
+
+    /// Named test: a rollback's start gate left beside the running agent is
+    /// a finding of the round outside a window, held while found; inside a
+    /// window — the take-down's tree window included — it is the install's
+    /// own.
+    #[test]
+    fn a_rollback_lock_beside_the_running_agent_is_found_outside_a_window() {
+        let d = tempfile::tempdir().unwrap();
+        let lock = d.path().join("upgrade-rollback.lock");
+        assert!(rollback_lock_finding(&lock, false).is_none());
+        std::fs::create_dir(&lock).unwrap();
+        assert!(rollback_lock_finding(&lock, true).is_none());
+        let f = rollback_lock_finding(&lock, false).expect("found");
+        assert_eq!(f.kind, "upgrade_rollback_lock");
+        assert_eq!(
+            nn_evidence::held::hold_of(f.kind, "detected"),
+            nn_evidence::held::Hold::WhileFound
+        );
+        let code = include_str!("self_integrity.rs");
+        let at = code.find("fn collect_round(").unwrap();
+        let body = &code[at..at + code[at..].find("fn apply(").unwrap()];
+        assert!(body.contains(
+            "c.extend(rollback_lock_finding(\n            \
+             Path::new(crate::upgrade_rollback::ROLLBACK_LOCK_PATH),\n            window_open || tree_open,\n        ));"
+        ));
+        assert!(body.contains(".is_some_and(|g| g.window.tree_window_open());"));
     }
 
     /// Named test (lot 2.8i, the review of #689, F1): bash's start-up

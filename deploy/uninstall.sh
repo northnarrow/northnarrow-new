@@ -82,7 +82,7 @@ set -euo pipefail
 # own main pid).
 NN_HOST_ENV=(REPO_ROOT TARGET_DIR BIN_DIR UNIT_DIR EXPORT_DIR NN_AUDIT_GROUP)
 NN_TEST_ENV=(DROPIN_ROOT ETC_DIR STATE_DIR BPFFS_ROOT RUN_DIR JOURNALD_NS_CONF JOURNALD_NS_RUNTIME UPGRADE_TXN_ROOT
-    HEALTH_TIMEOUT ROLLBACK_MARKER ROLLBACK_REFUSED PKG_RESTART_FILE HOST_BTF HOST_LSM HOST_SYSTEMD_DIR HOST_OS_RELEASE HOST_BPFFS
+    HEALTH_TIMEOUT ROLLBACK_MARKER PKG_RESTART_FILE HOST_BTF HOST_LSM HOST_SYSTEMD_DIR HOST_OS_RELEASE HOST_BPFFS
     LOGIN_DEFS PROC_ROOT NFT_DIRS ADMIN_SOCKET ADMIN_SOCKET_WAIT BCC_TOOL_GLOBS BPF_TOOL_PATH OWN_IDS_FILE
     LSM_DRAIN_TIMEOUT ENABLE_LINK_ROOT STAGE_ROOT FINISH_DIR ANSWER_TIMEOUT SELF_SCRIPT HANDOVER_EXIT_WAIT PKG_HANDOVER_FILE PKG_ROLLED_BACK_FILE)
 NN_TEST_HARNESS=0
@@ -1238,10 +1238,8 @@ for f in "$ETC_DIR"/{agent.dev.lock,kill_switch.conf,maintenance.mode,debug_disa
          "$RUN_DIR"/{pause.flag,unload.signal}; do
     [[ -e "$f" ]] && rm -f "$f"
 done
-# Lot 2.8i (the review of #689): the watchdog unit's boot-time step
-# (install.sh, rollback_step) goes with the units, the configuration kept
-# or not.
-if [[ -e "$ETC_DIR/upgrade-rollback.sh" || -L "$ETC_DIR/upgrade-rollback.sh" ]]; then rm -f "$ETC_DIR/upgrade-rollback.sh"; fi
+# an upgrade's rollback gate (install.sh, ROLLBACK_LOCK): a reinstall in this boot starts its units
+rmdir "$RUN_DIR/upgrade-rollback.lock" 2>/dev/null || true
 # Lot 351 (the review of #559, F3): the agent's record of the processes it
 # contained, and where each came from, for stop_slice's word (below) — it
 # goes with $RUN_DIR. Printable characters only (a cgroup's name is any).

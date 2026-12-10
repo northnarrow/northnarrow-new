@@ -1215,7 +1215,7 @@ Since its third re-check:
   read is refused, never let into the code unmarked.
 - No pinned map changes size or layout.
 
-## 26. A rollback that finishes: what users hold, a kill, a power cut (lot 2.8i)
+## 26. A rollback: what users hold, what it restores, a kill or a power cut (lot 2.8i)
 
 - **Mapping calls of unprivileged users.** The callers whose uid is not 0
   (outside the agent and a window's tree) now share at most 28,672 of the
@@ -1237,40 +1237,36 @@ Since its third re-check:
   check of the new binaries names such a process unread — the handover
   is refused, signed, and the upgrade goes on without it. The pinned map `TREE_MMAP_LIVE_USER` is new: set up fresh by the
   upgrade, as every pinned map of the freeze.
-- **The rollback.** A failed upgrade's rollback writes
-  `/var/lib/northnarrow-upgrade/<time>-<pid>/rollback.sh` before it takes
-  the new version down (it was written only on exit 4), and the script is
-  self-contained: run on its own it also restores the package flow's kept
-  files by their own inodes. A handover's take-down now moves the new
-  role binaries aside (`.nn-down`) as the other take-down does. Before
-  the new units stop (so before anything goes aside) the rollback arms the
-  watchdog unit's new boot-time
-  step with its `rollback.sh`: `/etc/northnarrow/upgrade-rollback.sh`, a
-  new file every install leaves empty, protected by the agent with its
-  configuration (`ExecStartPre=-+/bin/bash -p … --at-boot`: no `bash -c`,
-  bash in privileged mode). Its copies, state and script are on disk
-  first. While it is armed the agent's unit does not start (a new
-  `ExecStartPre=+/usr/bin/test ! -s …`); the restore puts the role
-  binaries back after every other file, then the agent's unit, then the
-  watchdog's, and empties the step last. A rollback killed or cut by a
-  power cut anywhere in between is finished at the next boot by that
-  step, in a scope of its own (`northnarrow-boot-rollback.scope`), not
-  under the watchdog unit's limits, waiting up to 30 s for the restored
-  agent so that the watchdog starts after it, once it checked the
-  transaction's state, copies and role binaries against the digests it
-  carries — otherwise nothing is restored and the agent signs
-  `upgrade_rollback_refused` (High). The restored agent signs
-  `upgrade_rolled_back`; the transaction directory stays
-  (`rollback.sh.done` — also once a manual run, or a restore whose
-  version is not healthy, put the files back): remove it once read. An
-  `install.sh` run is refused while the step is armed (reboot first). A
-  unit drop-in that replaces the watchdog's `ExecStartPre=` list removes
-  that step.
+- **The rollback.** Both units have a new first command after bpffs's
+  check, `ExecStartPre=+/usr/bin/test ! -e
+  /run/northnarrow/upgrade-rollback.lock`: a failed upgrade's rollback
+  holds that empty directory from before the new units stop until the
+  previous files are back and loaded (it replaces the `.nn-down` move of
+  the new binaries, and covers a handover's take-down too); a reboot lifts
+  it, an `install.sh` run removes one an earlier run left, `uninstall.sh`
+  too, and the agent's round reports one found beside it outside a window
+  (`upgrade_rollback_lock`, held while found). The rollback restores only
+  files that match the record it took in memory at the backup, from the
+  installed files (bytes, type, mode, owner, link target): a copy — or a
+  role binary or package file kept by its own inode — that does not is
+  refused before the new version is taken down and again before anything
+  is placed (exit 4, the sources named; the new version keeps running when
+  it ran). Restored files take their mode, owner and times from the copy,
+  no longer its extended attributes; links are made again from the
+  record. The restore puts the role binaries back after every other file,
+  then the agent's unit, then the watchdog's, each on disk before its
+  rename. A rollback cut short is not resumed at the next boot
+  (`KNOWN_LIMITATIONS.md`). `rollback.sh` is still written only at exit 4,
+  self-contained (it carries the record and every function), never
+  through a link at its name, and the exit-4 message and its `auth.crit`
+  line give its SHA-256; it takes the gate while it restores.
+  `install.sh` runs as root with `PATH=/usr/sbin:/usr/bin:/sbin:/bin`.
 - **The units' environment.** Every unit of ours also unsets bash's
   start-up variables (`BASH_ENV ENV SHELLOPTS BASHOPTS PS4 CDPATH
   GLOBIGNORE`), and every bash a unit or a package hook of ours starts
   runs with `-p` (`uninstall.sh`'s at-boot finish unit, the package hooks'
-  `bash -p install.sh`, the scripts' own re-runs). One of these variables
+  `bash -p install.sh`, the scripts' own re-runs; the units we ship run
+  no shell). One of these variables
   or the loader's injection (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`)
   set for our units — a drop-in's `Environment=`/`EnvironmentFile=`,
   PID 1's `DefaultEnvironment=`, `systemctl set-environment` — is a new

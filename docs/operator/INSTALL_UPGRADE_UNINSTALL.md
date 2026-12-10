@@ -337,17 +337,16 @@ The new units, if they ran, are stopped through the new agent's own window
 (the same key; refused for the agent's lost-mapping count — a mapping call
 in flight at the handover, signed — the window is asked once more, said;
 refused again or for any other reason, the rollback stops, exit 4) and its
-pin root dropped — inside that window, before its pins go, the new
-`northnarrow-agent` and `northnarrow-watchdog` are moved aside
-(`<path>.nn-down`, removed with the restore): a watchdog that does not
-start is restarted for ever (every 2 s where systemd is older than 254 and
-ignores `RestartSteps=`), and each of its starts pulls the agent's; the
-agent it pulls before the files are back finds no binary and attaches
-nothing (the lab's alma9, lot 2.8e). Every backed-up file is copied
-beside its path and renamed over it, so the previous files are back byte for
-byte (mode, owner, times too) — checked against the SHA-256 taken before the
-stop, a copy changed in the meantime is named and stops the rollback (exit
-4); what the run created (a new list's
+pin root dropped — inside that window, before the new agent stands down,
+the rollback takes its gate on both units (below): a watchdog that does
+not start is restarted for ever (every 2 s where systemd is older than 254
+and ignores `RestartSteps=`), and each of its starts pulls the agent's; no
+start runs before the files are back (the lab's alma9, lots 2.8e, 2.8i).
+Every backed-up file is copied beside its path and renamed over it, so the
+previous files are back byte for byte (mode, owner, times too) — checked
+against the record taken at the backup, before the take-down and again
+before anything is placed, a copy changed in the meantime is named and
+stops the rollback (exit 4); what the run created (a new list's
 `.operator` copy, a new signature, a staged `.nn-new`) is removed; the units
 that ran are started again and pass the same health check. Before that
 start the script leaves `/run/northnarrow/upgrade-rolled-back.json` (what
@@ -400,9 +399,15 @@ socket keeps the files protected, and its window opens only through that
 socket; the script starts it once more for the window (as in §1) and,
 when that fails too, stops with `ROLLBACK INCOMPLETE` (on the terminal and
 at `auth.crit`) and leaves `rollback.sh` in the transaction directory: the
-copies and the functions that restore them. Then:
+functions that restore the previous files and the record of each one
+(type, link target, mode, owner, SHA-256), taken from the installed files
+at the backup; the copies stay beside it. The message gives the SHA-256 of
+the `rollback.sh` the run wrote. That directory is not protected:
+prefer reinstalling the previous release from its verified package or
+release tarball; otherwise compare the digest first, then:
 
 ```sh
+sudo sha256sum /var/lib/northnarrow-upgrade/<time>-<pid>/rollback.sh   # the digest exit 4 gave
 # boot once with both units masked: at the boot menu, add to the kernel
 # command line
 #   systemd.mask=northnarrow-agent.service systemd.mask=northnarrow-watchdog.service
@@ -424,77 +429,65 @@ check. When the new agent was refused for its install manifest (exit 78),
 "Recovering from a refused boot" in §5.1 opens its window without a reboot:
 start it once with the override, then re-run `install.sh --upgrade` from the
 previous release's tree. Exit 4 is also the answer when the previous version, restored, does
-not pass the health check itself; the copies stay for inspection (its
-`rollback.sh` is marked done, `rollback.sh.done`: the files are back). A
-later `install.sh` run warns while a `rollback.sh` is pending, and refuses
-while a rollback is in progress (its boot-time step armed, below: reboot
-first); `uninstall.sh --purge` removes `/var/lib/northnarrow-upgrade`.
+not pass the health check itself; the copies stay for inspection. A
+later `install.sh` run warns while a `rollback.sh` is pending;
+`uninstall.sh --purge` removes `/var/lib/northnarrow-upgrade`.
 
-**A rollback interrupted at its worst moment (lot 2.8i).** A failed
-upgrade's rollback writes `rollback.sh` before it takes the new version
-down, then moves the new role binaries aside (`<binary>.nn-down`) so that
-nothing restarts them, then restores the previous files. Killed between
-those steps (a `SIGKILL`, a power cut), the host used to boot with no
-agent binary and no way back but the copies. Now `rollback.sh` carries
-everything it needs (its variables and every function it calls, the
-package flow's kept files included: run as `sudo bash -p …/rollback.sh`
-on its own, it restores those by their own inodes too), and the
-rollback arms it as the watchdog unit's boot-time step before anything
-goes aside:
+**What a rollback trusts, and a rollback cut short (lot 2.8i).**
 
-- **The step.** `/etc/northnarrow/upgrade-rollback.sh` — empty after
-  every install, protected by the agent with its configuration — runs at
-  every start of the watchdog unit (`ExecStartPre=-+/bin/bash -p …
-  --at-boot`: as root, outside the unit's sandbox, never failing its
-  start); empty, it runs nothing. Bash runs in privileged mode, and every
-  unit of ours unsets bash's start-up variables (`BASH_ENV`, `SHELLOPTS`…)
-  with the loader's: nothing of the service manager's environment reaches
-  it, and such a variable set for our units (`systemctl set-environment`,
-  a drop-in — one from before the install included —,
-  `DefaultEnvironment=`) is signed High (`unit_env_hostile`).
-- **Armed.** Inside the take-down's window, before the new units stop
-  (once the new agent stood down, its pinned hooks keep its directories
-  closed to a new entry until its pins go), the rollback copies its
-  `rollback.sh` over the step; the transaction's copies and state, the
-  script and the step are on disk (`fsync`) before the role binaries go
-  aside. While the step is armed the agent's unit does not start (its
-  `ExecStartPre=` fails the start). The restore puts every other file back
-  first, then the role binaries, then the agent's unit, then the
-  watchdog's, each on disk before the next phase, and empties the step
-  last.
-- **At the next boot.** Killed (or a power cut) anywhere from the arming
-  to the step's emptying, the next boot's watchdog start runs the armed
-  step: only in another boot than the one that armed it, in a transient
-  scope of its own (`northnarrow-boot-rollback.scope`; one at a time;
-  never under the watchdog unit's task, CPU and memory limits). It first
-  checks that the transaction is the one it was armed for — the
-  transaction's state and copies by the digests the step carries, each
-  role binary either the new version's or the backed-up one, its
-  `rollback.sh` still pending; otherwise it restores nothing, empties the
-  step, and the agent that starts signs `upgrade_rollback_refused`
-  (High). Then it restores the previous files, writes the rollback
-  marker, reloads systemd and starts the previous agent (waiting up to
-  30 s, so that the watchdog starts after it), which signs
-  `upgrade_rolled_back`; the system log names it (`rollback.sh: rolled
-  back to <version> at boot`). A restore that fails or is cut again
-  leaves the step armed for the next boot.
+- **Only bytes from the transaction directory.** What a rollback restores
+  is recorded in the installer's memory at the backup, from the installed
+  files the agent protects: each file's type, link target, mode, owner and
+  SHA-256, and the lists of what the run created. Before it takes the new
+  version down, and again before it places anything, every source —
+  each copy, and a role binary or a package file kept by its own inode
+  (`.nn-prev`, `.nn-keep`) — must be the recorded file (a FIFO is never
+  opened, a link never followed); a link is made again from the record.
+  Otherwise nothing is placed: exit 4 names the sources, and when the new
+  version was running it keeps running. `install.sh` runs as root with
+  `PATH=/usr/sbin:/usr/bin:/sbin:/bin`. A package upgrade's record is
+  read by its configure step from what its pre-unpack step wrote
+  (`KNOWN_LIMITATIONS.md`).
+- **The gate.** From before the new units stop until the previous files
+  are back and loaded, the rollback holds an empty directory,
+  `/run/northnarrow/upgrade-rollback.lock`: both units' first command
+  after bpffs's check (`ExecStartPre=+/usr/bin/test ! -e …`) refuses
+  every start in between — the watchdog's restarts too. It is never left
+  beside a running agent; one found there outside a window is reported by
+  the agent's round (`upgrade_rollback_lock`). `/run` is a tmpfs: a full
+  reboot lifts it (`systemctl soft-reboot` keeps `/run`), and an
+  `install.sh` run removes one an earlier run left.
+- **Cut short.** A rollback killed or cut by a power loss is not resumed:
+  no file the installer writes runs at boot. The next boot starts the
+  files in place — the new version's, the previous version's, or a mix.
+  The restore puts nn-admin, the scanner, the install manifest and the
+  other files back first, then the role binaries, then the agent's unit,
+  then the watchdog's, each on disk before its rename: a mix is an install
+  manifest that does not name the binaries beside it, which the agent's
+  own check refuses at its start (signed, the unit failed). In that boot
+  the units refuse a manual stop and `install.sh` needs either a running
+  agent (`--upgrade`) or stopped units: boot once with both units masked
+  (as above: nothing is pinned then), run the previous release's
+  `install.sh --no-enable` (the units stay enabled), then reboot normally.
 
-Measured in the lab (lot 2.8i, Ubuntu 24.04 and AlmaLinux 9, the file
-systems' periodic flushes held off so that only the rollback's own
-`fsync`s carried its state): the guest's power cut — QEMU stopped from
-the host, nothing flushed — right after the role binaries went aside and
-in the middle of the restore, and an immediate reboot (SysRq `b`, no
-sync) while the boot-time step restored: each time the following boot
-finished the rollback, both units came back with the previous version,
-and the restored agent signed `upgrade_rolled_back` once (on Debian 13
-the cut after the aside, the same). A rollback left incomplete with the
-step armed (its exit 4) was finished the same way by a plain reboot.
-
-The transaction directory stays (`rollback.sh.done` beside the copies):
-remove it once you have read the record. What this does not cover (a cut
-in the seconds between the restore's last file and the restored agent's
-start; a rollback to a version older than lot 2.8i) is in
-`KNOWN_LIMITATIONS.md`.
+Measured (lot 2.8i, our own lab guests: Ubuntu 24.04 with systemd 255,
+AlmaLinux 9 with systemd 252), with the guests' periodic flushes held off
+and the guest's power cut from the host while `install.sh` was frozen at
+a step of a failed upgrade's rollback: with the gate taken (the new agent
+still running), after its stop and after its pins' removal the disk held
+the new version's files, and the next boot ran the new version; in the
+units' phase it held the previous version's, which ran. Right after the
+role binaries' renames, before their directory reached the disk, the
+next boot found the previous install manifest beside the new watchdog:
+the agent refused at each start, signed (`agent_boot` `refused`,
+`install_manifest`), its unit failed.
+A rollback killed after the pins' removal, with the previous watchdog then
+planted beside the new install manifest, was refused the same way on
+both. One boot with both units masked, the previous release's
+`install.sh --no-enable` in it, then a normal boot, brought the previous
+version back on both. A gate made beside the running agent was signed
+(`upgrade_rollback_lock`) within seconds, and the next `install.sh`
+removed it.
 
 Preserved across the upgrade: `admin.pub`, `agent.sig.key`, `agent_id`,
 `audit.log` (the new agent appends a signed `agent_boot` entry — review

@@ -17622,3 +17622,82 @@ no level changed.
     `R018`, `CHAIN-008`, cloud-init's `R005`, one `NN-L-AT-001` per R1
     hold). Each guest ended with the agent uninstalled
     under a tty, nothing left, the guest powered off.
+  - Round 3, after the re-check of #689 (its three P1s were all ways
+    around the boot-time step's trust: an armed step whose new inode the
+    agent did not register, digests taken at the rollback's start and read
+    back from the unprotected transaction directory, `.nn-prev` moved back
+    unchecked): the step and the move-aside it existed for are removed.
+    Both units carry a start gate instead
+    (`ExecStartPre=+/usr/bin/test ! -e /run/northnarrow/upgrade-rollback.lock`),
+    which the rollback holds — an empty directory on the tmpfs `/run`,
+    made fail-closed, removed with `rmdir`, never left beside a running
+    agent, reported by the agent's round beside it (`upgrade_rollback_lock`)
+    — from before the new agent stands down until the previous files are
+    loaded. The restore takes only bytes from the transaction directory:
+    every file's type, link target, mode, owner and SHA-256, and the lists,
+    are recorded in memory at the backup from the installed files, and
+    every source (copy, `.nn-prev`, `.nn-keep`) is checked against that
+    record before the take-down and again before anything is placed (all
+    or nothing; on a mismatch the new version keeps running, exit 4);
+    `rollback.sh` (exit 4 only) carries the record, takes the gate, and its
+    SHA-256 is printed; `install.sh` runs as root with a fixed `PATH`. A
+    rollback cut short is not resumed: the phase order of the restore
+    makes any mix an install manifest that does not name the binaries
+    beside it, which the agent refuses at its start, signed. The ratchet
+    now fails on any unit program but our binaries, `test`, `mountpoint`
+    and `mkdir`, on any `sh` and on any `bash` without `-p` in our
+    scripts and hooks (the re-check's surviving mutants R02, R33, R34).
+    Mutants of round 3: 55, each caught by a named failing test (the
+    gate's lifecycle, the units' lines and the round's report — the
+    take-down's tree window included —, the record, the sources' check
+    and the restore, `rollback.sh`, the ratchet); the first pass's two
+    survivors (the owner left out of the record, a link taken as a
+    regular file) are caught by two rows added to
+    `the_restore_places_only_what_the_backup_recorded`.
+  - Lab of round 3, as measured (2026-12-09/10, our own guests, one at a
+    time; `main`'s build installed first, then the upgrade with a
+    handover to the lot's release tree; R1 and C128h on 6 GB guests, the
+    rest on 4 GB; the cuts with the guests' periodic flushes held off and
+    QEMU stopped from the host while `install.sh` was frozen at the step):
+
+    | case | Ubuntu 24.04 (6.8, systemd 255) | AlmaLinux 9 (5.14, systemd 252) |
+    |---|---|---|
+    | U1 the upgrade from `main`'s build, with a handover; the benign harness | complete; every case passed | the same |
+    | ENVSET `BASH_ENV`, `ENV`, `SHELLOPTS=noexec` in the manager's environment, a watchdog start | none in the watchdog's environment, the file never run; `unit_env_hostile` High (3), cleared | the same |
+    | U2 a forced failed upgrade (the new watchdog never starts) | rolled back (exit 3), signed | the same (round 2: exit 4 there) |
+    | R1 a user's 33,000 mapping calls held; a window; U2R under the hold | 28,672 held, 4,328 refused (`EAGAIN`); the window at its first ask; rolled back (exit 3), signed | the same |
+    | C128h the anti-tamper suite's case of the same | allowed | allowed |
+    | power cut with the gate taken, the new agent running | the new version runs | the same |
+    | power cut after the new agent's stop | the new version runs | the same |
+    | power cut after its pins' removal | the new version runs | the same |
+    | power cut between the role binaries and their units | their renames not on disk yet: the previous manifest beside the new watchdog, `agent_boot` `refused` (`install_manifest`) at each start, signed; the unit failed | the same |
+    | power cut in the units' phase | the previous version runs | the same |
+    | MIX a rollback killed after the pins went, the previous watchdog planted beside the new manifest | refused at each start, signed; the unit failed | the same |
+    | the recovery: one boot with both units masked, `install.sh --no-enable`, a normal boot | the previous version runs | the same |
+    | STALELOCK a gate made beside the running agent | `upgrade_rollback_lock` signed in 6 s; the next install removed it, said | the same |
+
+    The freeze cannot stop the take-down's own command (a signal to the
+    member of a window is refused, signed High; on Ubuntu the agent
+    entered COMBAT against the lab's tool), so the three cuts before the restore
+    landed when that command had ended; nothing on disk changes before the
+    restore (only `/run` and bpffs, which a boot clears). Found by the lab
+    and fixed: the stopping agent's last round signed the rollback's own
+    gate (`upgrade_rollback_lock`) — the take-down holds it inside a tree
+    window, which the round did not count. Found, pre-existing, not
+    fixed here: on AlmaLinux 9 an upgrade from a version whose watchdog
+    fails at each start stopped at "did not stop" (systemd 252's restart
+    loop, `Wants=` the agent, started the agent again after the stand-down)
+    and its rollback, run with nothing switched under the running agent,
+    ended at exit 4. Every other signed record is a case's own or a known
+    kind (`admin_key_on_host`, `capability_manifest_change`,
+    `witness_note_uncertified`, `nodns_coverage_lost`, the R1 flood's
+    losses, `subsystem_degraded` of a self-test round over its CPU budget
+    and of the exploit guard's task map, `clock_jump` after the hard
+    stops, `mount_attrs_changed` of the probe's `commit=600`, the
+    predecessor's records carried across each handover). On Ubuntu 24.04
+    the first run's clean-up upgrades after the cut boots also carried
+    five writes the predecessor refused (cron, the new watchdog's by-path
+    thread), on inode numbers no longer found afterwards — consistent with
+    the known stale protected-inode class (KNOWN_LIMITATIONS); none in the
+    later runs. Detections of known kinds only. Each guest ended with the
+    agent uninstalled under a tty, nothing left, the guest powered off.

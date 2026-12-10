@@ -548,13 +548,6 @@ pub(crate) fn wire(
         audit_log.as_ref(),
         std::path::Path::new(northnarrow_agent::upgrade_rollback::DEFAULT_MARKER_PATH),
     );
-    // Lot 2.8i (the review of #689, F4/F5): a pending rollback the boot-time
-    // step refused (not its transaction's state), signed as
-    // `upgrade_rollback_refused` (high) — the agent that starts after it.
-    northnarrow_agent::upgrade_rollback::attest_refused(
-        audit_log.as_ref(),
-        std::path::Path::new(northnarrow_agent::upgrade_rollback::REFUSED_MARKER_PATH),
-    );
     // Tappa 10.8 — overlay decisions taken before the audit log existed.
     overlay_gate.attach_audit_log(audit_log.clone());
     // External audit CMB-017: quarantines are recorded in the signed chain.

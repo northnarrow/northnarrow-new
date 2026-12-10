@@ -253,9 +253,9 @@ pub const DANGEROUS_ENV: &[&str] = &["NN_", "NORTHNARROW_"];
 /// drop-in that reaches our units, ours or the host's.
 /// Lot 2.8i (the review of #689, F1): and bash's start-up variables
 /// ([`crate::start_check::SHELL_ENV`]) — a file sourced as root before the
-/// first command of a step of our units that runs bash (the watchdog's
-/// boot-time step), or that step turned into a no-op: hostile in any
-/// drop-in that reaches our units ([`sets_shell_env`]: signed high).
+/// first command of a bash a unit of ours starts, or that bash turned into
+/// a no-op: hostile in any drop-in that reaches our units
+/// ([`sets_shell_env`]: signed high).
 pub const DANGEROUS_ENV_NAMES: &[&str] = &[
     "LD_PRELOAD",
     "LD_AUDIT",

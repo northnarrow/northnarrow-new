@@ -79,14 +79,12 @@ LogRateLimitBurst=50000
 # next start). Lab PR 216: the watchdog's own unit has one
 # (northnarrow-watchdog-failed.service).
 ExecStartPre=/usr/bin/mountpoint -q /sys/fs/bpf
-# Lot 2.8i (the review of #689, F3): not while an upgrade's rollback is
-# pending — its step (/etc/northnarrow/upgrade-rollback.sh, the watchdog
-# unit's ExecStartPre) not empty: that step finishes the restore first,
-# then starts the restored agent (an agent started before would run the
-# files of a half-restored version). A command, not a Condition
-# (DEP-004): such a start is `failed`, never silently skipped. `+`: no
-# sandbox (a drop-in's InaccessiblePaths=) hides the step from the test.
-ExecStartPre=+/usr/bin/test ! -s /etc/northnarrow/upgrade-rollback.sh
+# Not while an upgrade's rollback holds its lock (install.sh, from before
+# the new units stop until the previous files are back; on the tmpfs /run:
+# a reboot lifts it): a start in between would run a version that is
+# neither. A command, not a Condition (DEP-004): such a start fails, never
+# silently skipped; `+`: no drop-in's sandbox hides the lock from the test.
+ExecStartPre=+/usr/bin/test ! -e /run/northnarrow/upgrade-rollback.lock
 # Lot 359 (the re-check 3 of #567, N4): the lock of the pin directory — it
 # bound onto itself, private and unbindable, as the child of the host's
 # bpffs, before the agent writes a pin. The kernel never takes, in an

@@ -343,7 +343,7 @@ fn both_units_set_a_path_without_usr_local() {
 /// (an empty `UnsetEnvironment=` empties the list) — and sets none of them.
 /// Lot 2.8i (the review of #689, F1): and the shell's start-up variables
 /// (`start_check::SHELL_ENV`: `BASH_ENV`, `SHELLOPTS`…), which the service
-/// manager's environment would hand to the watchdog's boot-time step.
+/// manager's environment would hand to a bash a unit of ours starts.
 #[test]
 fn every_unit_unsets_every_loader_variable() {
     use antitamper_bpf::start_check::{LOADER_ENV, SHELL_ENV};

@@ -434,7 +434,7 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     against both default slices, two thirds against one).
 #### Fixed
 - Lot 2.8i: **a failed upgrade's rollback no longer fails for what users
-  hold, and finishes after a kill or a power cut.**
+  hold, and restores only what its backup recorded.**
   - The mapping calls of callers whose uid is not 0 share at most 28,672
     of the 32,768 records the window's freeze keeps between a mapping
     call's two checks (`TREE_MMAP_LIVE_USER`, pinned beside
@@ -449,33 +449,32 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     of the running processes) and its mappings (the check of the new
     binaries) are read within half a second, else known unread — the
     process known by its image, the handover refused, signed.
-  - `rollback.sh` is self-contained (its variables and every function of
-    `install.sh`, the package flow's kept files included) and is written
-    before the take-down; a handover's take-down now moves the new role
-    binaries aside too. Before the new units stop (while the new agent's
-    window still lifts: once it stood down its hooks kept its directories
-    closed to a new entry) the rollback arms the
-    watchdog unit's boot-time step (`/etc/northnarrow/upgrade-rollback.sh`,
-    empty otherwise, protected by the agent; `ExecStartPre=-+/bin/bash -p`)
-    with it, its state on disk first; the agent's unit does not start while
-    the step is armed; the restore puts the role binaries back after every
-    other file, then the units, and empties the step last. At the next boot
-    the step finishes a rollback killed or cut anywhere in between (in a
-    scope of its own, not under the watchdog unit's limits, waiting up to
-    30 s for the restored agent), once the transaction's state, copies and
-    role binaries match the digests it carries — otherwise nothing is
-    restored and the agent signs `upgrade_rollback_refused` (High); the
-    restored agent signs `upgrade_rolled_back`. The take-down waits up to
-    10 s for a moment when neither new unit has a process (a watchdog that
-    does not start is restarted every 2 s on systemd older than 254, each
-    start running the armed step for a moment) instead of looking once.
+  - The rollback records each file it restores in memory at the backup,
+    from the installed files (bytes, type, mode, owner, link target), and
+    places nothing unless every source — each copy, each role binary or
+    package file kept by its own inode — matches it, checked before the
+    new version is taken down and again before the restore: otherwise exit
+    4 names the sources and the new version keeps running. Both units hold
+    a new start gate (`ExecStartPre=+/usr/bin/test ! -e
+    /run/northnarrow/upgrade-rollback.lock`), which the rollback takes from
+    before the new units stop until the previous files are loaded (instead
+    of moving the new binaries aside); the agent's round reports one left
+    beside it (`upgrade_rollback_lock`). The restore puts the role binaries
+    back after every other file, then the units, each on disk first.
+    `rollback.sh` (exit 4) is self-contained, carries that record, takes
+    the gate, and its SHA-256 is in the exit-4 message; `install.sh` runs
+    as root with a fixed `PATH`. A rollback cut short is not resumed at
+    boot: the files in place start, and a mix is refused by the agent's
+    install-manifest check. The take-down waits up to 10 s for a moment
+    when neither new unit has a process (a watchdog that does not start is
+    restarted every 2 s on systemd older than 254) instead of looking once.
   - A watchdog that starts while the new agent releases the predecessor's
     set is no longer signed `upgrade_handover_family` `refused` (the set's
     pins already going): the release says so before its first unlink, and
     the handover's family thread then admits no more there.
   - Our units unset bash's start-up variables (`BASH_ENV`, `SHELLOPTS`…)
-    with the loader's, and every bash a unit or a package hook of ours
-    starts runs with `-p`; such a variable (or the loader's injection) set
+    with the loader's, the units we ship run no shell, and every bash a
+    package hook or a script of ours starts runs with `-p`; such a variable (or the loader's injection) set
     for our units — a drop-in, `DefaultEnvironment=`, `systemctl
     set-environment` — is signed High (`unit_env_hostile`), a drop-in of
     our own units' directories the round keeps (one from before the
