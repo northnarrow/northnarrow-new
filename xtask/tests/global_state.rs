@@ -607,6 +607,19 @@ const STATICS: &[Kept] = &[
     ),
     kept(
         "crates/nn-linux/src/anti_tamper/filesystem.rs",
+        "ENTRY_WRITES",
+        Kernel,
+        "lot 2.8n: the lock of every write of this process to the pinned PROTECTED_INODES and \
+         PROTECTED_IGEN (one writer, its clean-up included), holding the object's switch",
+    ),
+    kept(
+        "crates/nn-linux/src/anti_tamper/filesystem.rs",
+        "HANDED_OVER",
+        Process,
+        "lot 2.8n: this process's stop hands its set over to an upgrade's successor",
+    ),
+    kept(
+        "crates/nn-linux/src/anti_tamper/filesystem.rs",
         "ADMIN_SOCKET",
         Kernel,
         "lot 2.3b: the admin socket's key this start registered in the pinned \
@@ -1238,6 +1251,11 @@ const STATICS: &[Kept] = &[
 /// The free functions the start calls that name a static of their module,
 /// and why each may: `module::function`.
 const START_CALLS: &[(&str, &str)] = &[
+    (
+        "filesystem::hand_over_clean_up",
+        "lot 2.8n: at the process's exit after a handover stop, the lock of its writes kept and \
+         its object's switch set",
+    ),
     (
         "witness::roles_at_start",
         "the review of #582 (F4 b): both roles as the one eBPF load found them (kept once, \
