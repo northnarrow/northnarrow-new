@@ -1723,23 +1723,22 @@ not cause as an incident.
   before the exec pump read `/proc/<pid>/exe` is not taken for the
   system's: dracut's short-lived `--verify` and trace are then judged as
   runs and killed in COMBAT (a false kill, not a miss). A loader is known
-  by its name or, whatever its file's name, by that file (lot 2.8l): the
-  file at one of those loader paths (Debian's optional musl loader,
-  `/lib/ld-musl-x86_64.so.1`, is a link to musl's `libc.so`; recorded at
-  the agent's start and every minute, so one installed since is known
-  within a minute) and, for a process in a container or a chroot, the file
-  one of those paths reaches in its own root (glibc before 2.34's
-  `ld-2.NN.so`), read at the exec. A loader known by neither is judged as
-  the image it is and what it runs is not judged: a copy under another
-  name (compared byte for byte only when its standard streams are a
-  socket), a loader a user brings, the one of a rootless container whose
-  root is a mount of the user's own namespace, a container's loader whose
-  process exited before the exec pump read its root or that ran before the
-  agent read the mounts again after they changed (a container's first
-  moments; that state is signed). A library `--audit`
+  by the name of the file the kernel executed, at the exec — glibc before
+  2.34's `ld-2.NN.so` and musl's `libc.so` included, in a container or a
+  chroot too (lot 2.8l) — or, whatever its file's name, by that file: the
+  file at one of those loader paths on the host (Debian's optional musl
+  loader, `/lib/ld-musl-x86_64.so.1`, is a link to musl's `libc.so`;
+  recorded at the agent's start and every minute, so one installed since
+  is known within a minute). A loader known by neither is judged as the
+  image it is and what it runs is not judged: a copy under another name,
+  in a container's image too (compared byte for byte only when its
+  standard streams are a socket), and a loader a user brings. A container's
+  or a chroot's loader is not the system's: its `--list` and `ldd` are
+  judged as runs (an old-glibc build container's or a mock/sbuild chroot's
+  `ldd` of a staged file: a record, a kill in COMBAT). A library `--audit`
   names runs in every mode and is judged. *Evidence:*
   `a_loader_known_by_its_identity_not_its_name_has_its_program_judged`;
-  `a_loader_is_known_by_the_file_its_process_s_own_root_holds`;
+  `the_dynamic_loader_runs_its_operand`;
   `a_staged_or_fileless_program_named_as_the_loader_is_judged_by_its_image`;
   `an_exempt_unlinked_loader_image_still_has_its_program_judged`;
   `the_multilib_loaders_are_recorded`;

@@ -438,14 +438,15 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     against both default slices, two thirds against one).
 #### Fixed
 - Lot 2.8l: **a loader known by its file; a manual dracut rebuild stays
-  quiet.** A dynamic loader whose file has no loader's name — Debian's
+  quiet.** A dynamic loader whose file has no `ld-linux`/`ld-musl` name — Debian's
   optional musl (`libc.so` behind `/lib/ld-musl-x86_64.so.1`), glibc
   before 2.34 in a container (`ld-2.NN.so`) — ran its program with no
-  verdict. It is now known by its device and inode (the host's loader
-  paths whatever their file's name, the exec pump's identity in
-  tracepoint mode too; a container's or a chroot's own loader paths,
-  resolved in its root at the exec), and what it runs is judged as
-  through the named loaders; musl's `ldd` mode is read as musl reads it
+  verdict. It is now known by that file's name (`ld-2.NN.so`, musl's
+  `libc.so`: the kernel's path at the exec, in a container too) and on
+  the host by its device and inode (the loader paths whatever their
+  file's name, the exec pump's identity in tracepoint mode too, for
+  `R020` as well), and what it runs is judged as through the named
+  loaders; musl's `ldd` mode is read as musl reads it
   (a name ending in `ldd`: Debian's `musl-ldd`, Low). A manual `dracut -f` (dracut 106 and later,
   dracut-ng) no longer raises ENGAGED for 24 h: the mass-write arm does
   not count the packaged `strip`, run by root, rewriting the files dracut

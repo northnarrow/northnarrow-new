@@ -1382,12 +1382,15 @@ the posture:
 
 - **A program run through a loader with no loader's name is judged.**
   Debian's and Ubuntu's optional musl loader (`/lib/ld-musl-x86_64.so.1`,
-  a link to musl's `libc.so`) and a container's glibc before 2.34
-  (`ld-2.NN.so` behind `/lib64/ld-linux-x86-64.so.2`: images of Ubuntu
-  20.04, Debian 11, UBI 8, Amazon Linux 2) are known by their file. A
-  program in `/tmp`, `/var/tmp` or `/dev/shm`, or a descriptor, run
-  through them is judged as through the named loaders: killed where the
-  posture kills. musl's `--list` and `ldd` are Low records.
+  a link to musl's `libc.so`) and glibc before 2.34 (`ld-2.NN.so` behind
+  `/lib64/ld-linux-x86-64.so.2`: images of Ubuntu 20.04, Debian 11, UBI
+  8, Amazon Linux 2) are known by their file's name, in any container
+  (rootless too) or chroot, and the host's by its file too. A program in
+  `/tmp`, `/var/tmp` or `/dev/shm`, or a descriptor, run through them is
+  judged as through the named loaders: killed where the posture kills.
+  The host's musl `--list` and `ldd` are Low records; a container's loader
+  is not the system's, and its `--list` and `ldd` of such a program are
+  judged as runs (`KNOWN_LIMITATIONS.md`).
 - **A manual initramfs rebuild no longer raises ENGAGED.** With dracut
   106 and later (Debian 13) or dracut-ng (Ubuntu 26.04), a `sudo dracut
   -f` stripped the files it staged and the mass-write arm raised the
