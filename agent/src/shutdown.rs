@@ -142,6 +142,8 @@ pub(crate) fn stop(
     admin_socket::unlink_socket(&cli.admin_socket);
 
     info!("NorthNarrow agent stopped.");
+    // before the runtime's own stop, which the stop's deadline may end
+    nn_linux::anti_tamper::filesystem::hand_over_clean_up();
     let result = stop_result(stop_reason);
     // what follows is the drop of the start's state, then the runtime's
     // own stop (`boot::main`): resources the process's exit releases too

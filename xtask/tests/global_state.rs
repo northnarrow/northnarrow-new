@@ -1253,8 +1253,8 @@ const STATICS: &[Kept] = &[
 const START_CALLS: &[(&str, &str)] = &[
     (
         "filesystem::hand_over_clean_up",
-        "lot 2.8n: at the process's exit after a handover stop, the lock of its writes kept and \
-         its object's switch set",
+        "lot 2.8n: at the end of the stop after a handover stop, the lock of the process's \
+         writes kept and its object's switch set",
     ),
     (
         "witness::roles_at_start",

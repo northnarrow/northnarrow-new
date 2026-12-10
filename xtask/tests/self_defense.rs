@@ -3862,13 +3862,13 @@ fn a_protected_entry_is_removed_by_its_one_writer() {
         ],
     )
     .unwrap();
-    let boot = code("agent/src/boot/mod.rs");
+    let stop = code("agent/src/shutdown.rs");
     in_order(
-        body(&boot, "main"),
+        &stop,
         &[
-            "runtime.shutdown_timeout(",
-            "stop.finish();",
+            "info!(\"NorthNarrow agent stopped.\");",
             "nn_linux::anti_tamper::filesystem::hand_over_clean_up();",
+            "deadline.evidence_done(",
         ],
     )
     .unwrap();

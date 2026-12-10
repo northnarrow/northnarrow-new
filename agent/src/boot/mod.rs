@@ -249,7 +249,6 @@ pub fn main() -> Result<()> {
     stop.stage("runtime");
     runtime.shutdown_timeout(stop.left());
     stop.finish();
-    nn_linux::anti_tamper::filesystem::hand_over_clean_up();
     result
 }
 
