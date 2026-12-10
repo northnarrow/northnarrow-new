@@ -381,7 +381,11 @@ One more, at every start of the agent on AlmaLinux 9 (lot 2.8o): R018
 (High) for a `modprobe` of the kernel's own — the agent's read of the
 mount table opened systemd's automount point `/proc/sys/fs/binfmt_misc`,
 systemd mounted binfmt_misc, and the kernel loaded its module. The agent
-no longer opens an automount point; any other module load is judged as
+no longer opens the root of an autofs mount in its mount table. binfmt_misc
+is then loaded at its first use, after the agent's start: refused and
+recorded High, as any module the kernel asks for then
+([`KNOWN_LIMITATIONS.md`](KNOWN_LIMITATIONS.md), AlmaLinux 9: name it in
+`/etc/modules-load.d/` if you use it); any other module load is judged as
 before.
 
 `uninstall.sh --purge` leaves nothing of NorthNarrow; what stays until the

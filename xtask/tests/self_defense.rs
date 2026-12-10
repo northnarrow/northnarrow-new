@@ -3568,8 +3568,7 @@ fn the_successor_s_content_ioctls_are_refused_and_an_unproven_root_never_refuses
             "let (mut witness, mut witness_said) = start_witness(&cli, own_pid, &baseline_note);",
             "SelectOutcome::WitnessTick => {",
             "reopen_witness(",
-            "&mut witness_said,",
-            ".await;",
+            "&mut witness_said,\n                )\n                .await;",
         ],
     )
     .unwrap();
