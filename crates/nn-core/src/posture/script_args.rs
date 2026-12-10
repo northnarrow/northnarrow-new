@@ -164,11 +164,20 @@ pub(crate) enum Family {
 
 /// Lot 313 (F4): the dynamic loader's names — glibc's (`ld-linux-x86-64.so.2`,
 /// `ld-linux-aarch64.so.1`, `ld-linux.so.2`, `ld64.so.2`, `ld.so`) and musl's
-/// (`ld-musl-x86_64.so.1`).
+/// (`ld-musl-x86_64.so.1`), and the files those names link to: glibc before
+/// 2.34's `ld-2.31.so`, musl's `libc.so` where it is the loader (glibc's
+/// `libc.so` is a linker script, which no exec runs). A name only ever
+/// makes an exec judged as the loader's; what the agent trusts of the
+/// system's loader is by identity ([`crate::decision::rules::program_identity::system_loader`]).
 pub(crate) fn is_loader_name(base: &str) -> bool {
     ((base.starts_with("ld-linux") || base.starts_with("ld-musl-") || base.starts_with("ld64."))
         && base.contains(".so"))
         || base == "ld.so"
+        || base == "libc.so"
+        || base
+            .strip_prefix("ld-2.")
+            .and_then(|v| v.strip_suffix(".so"))
+            .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The family of an interpreter `exe`, by basename and a version suffix of
@@ -4064,10 +4073,27 @@ mod tests {
             "ld64.so.2",
             "ld-musl-x86_64.so.1",
             "ld.so",
+            "ld-2.31.so",
+            "ld-2.17.so",
+            "libc.so",
         ] {
             assert!(is_loader_name(name), "{name}");
         }
-        for name in ["ld", "ldd", "ldconfig", "ld-linux", "ld.gold"] {
+        for name in [
+            "ld",
+            "ldd",
+            "ldconfig",
+            "ld-linux",
+            "ld.gold",
+            "ld-2.so",
+            "ld-2.31",
+            "ld-2..so",
+            "ld-2.31.so.6",
+            "ld-2.3x.so",
+            "libc.so.6",
+            "libc-2.31.so",
+            "libc.so.x",
+        ] {
             assert!(!is_loader_name(name), "{name}");
         }
     }

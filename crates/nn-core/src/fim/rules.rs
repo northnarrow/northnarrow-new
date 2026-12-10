@@ -3861,6 +3861,28 @@ pub fn dracut_staging_dir(path: &str) -> Option<&str> {
 /// clone a file.
 pub const DRACUT_CP_EXES: &[&str] = &["/usr/bin/cp", "/bin/cp"];
 
+/// Where the distributions install the `strip` dracut runs on the files it
+/// staged: elfutils' (which it prefers) and binutils'.
+pub const DRACUT_STRIP_EXES: &[&str] = &["/usr/bin/eu-strip", "/usr/bin/strip"];
+
+/// `path`, written by `pid` as of `as_of`, lies in dracut's staging tree
+/// ([`dracut_staging_dir`]) whose staging directory is root's and open to
+/// no one else, and `pid` runs a packaged `strip` ([`DRACUT_STRIP_EXES`],
+/// by the file the kernel executed), executed by root: dracut (106 and
+/// later, dracut-ng) rewriting in place each file it staged.
+pub fn dracut_strip_write<H: PostureHost>(
+    lineage: &AuthSessionTracker<H>,
+    pid: u32,
+    as_of: crate::posture::lineage::AsOf,
+    path: &str,
+) -> bool {
+    dracut_staging_dir(path).is_some_and(|d| lineage.is_root_private_host_dir(d))
+        && lineage.exec_uid(pid, as_of) == Some(0)
+        && DRACUT_STRIP_EXES
+            .iter()
+            .any(|p| lineage.ran_host_file(pid, as_of, p))
+}
+
 pub struct InitramfsStagingCopy<H: PostureHost> {
     inner: Box<dyn Rule>,
     lineage: AuthSessionTracker<H>,

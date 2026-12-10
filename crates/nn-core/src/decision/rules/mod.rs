@@ -2303,6 +2303,124 @@ mod tests {
         assert_eq!(r001(&e), Some((Log, Severity::Low)));
     }
 
+    /// Named test: a dynamic loader whose file has no loader's
+    /// name, the kernel's path that file's — Debian's musl
+    /// (`/lib/ld-musl-x86_64.so.1` → `…-linux-musl/libc.so`), glibc before
+    /// 2.34 in a container (`ld-2.31.so`), musl's `libc.so` in one — runs
+    /// its program judged as the named loader's is: by the host's record
+    /// (the LSM hook's identity, or the pump's in tracepoint mode), and by
+    /// its file's name with no record and no fact of the pump (a rootless
+    /// container's, a process gone before the pump read it). On main each
+    /// was silent. musl's list mode stays musl's (Low). An ordinary binary
+    /// given the same operand draws nothing.
+    #[test]
+    fn a_loader_known_by_its_identity_not_its_name_has_its_program_judged() {
+        use super::program_identity::{InstalledImage, ProgramKind, record_installed};
+        use common::wire::exe::exe_flags::{KNOWN, PROC_EXE, ROOT_DIR};
+        use nn_model::{ResponseAction::*, Severity};
+        let verdicts = |e: &nn_model::Event| -> Vec<(String, nn_model::ResponseAction, Severity)> {
+            staging_verdicts(e, false)
+                .into_iter()
+                .map(|(r, a, s, _)| (r, a, s))
+                .collect()
+        };
+        let exec = |key: u32, path: &str, id: (u64, u64), flags: u32, argv: &[&str]| {
+            let mut e = super::testutil::spawn_exe("ld", argv[0], path, ROOT_DIR);
+            if let nn_model::Event::ProcessSpawn {
+                pid,
+                timestamp_ns,
+                argv: a,
+                exe,
+                ..
+            } = &mut e
+            {
+                (*pid, *timestamp_ns) = (key, u64::from(key));
+                *a = argv.iter().map(|s| s.to_string()).collect();
+                (exe.dev, exe.ino) = id;
+                exe.flags = (exe.flags & !KNOWN) | flags;
+            }
+            e
+        };
+        let (musl, link) = (
+            "/usr/lib/x86_64-linux-musl/libc.so",
+            "/lib/ld-musl-x86_64.so.1",
+        );
+        let musl_id = (0x10ad, 0x2_8100_0001);
+        record_installed(InstalledImage {
+            id: musl_id,
+            len: 0,
+            path: "/usr/lib/ld-musl-x86_64.so.1".into(),
+            kind: ProgramKind::Loader,
+        });
+        let mut key = 58_100;
+        for op in [
+            "/tmp/payload",
+            "/var/tmp/payload",
+            "/dev/shm/payload",
+            "/proc/self/fd/3",
+        ] {
+            key += 10;
+            // the loader by its name (an identity the agent does not hold)
+            let named = verdicts(&exec(
+                key,
+                link,
+                (0x10ad, 0x2_8100_0003),
+                KNOWN,
+                &[link, op],
+            ));
+            assert!(
+                named.iter().any(|v| v.1 == KillProcessTree),
+                "{op}: {named:?}"
+            );
+            for (n, flags) in [KNOWN, PROC_EXE].into_iter().enumerate() {
+                let e = exec(key + 1 + n as u32, musl, musl_id, flags, &[link, op]);
+                assert_eq!(verdicts(&e), named, "musl {flags:#x} {op}");
+            }
+            for (n, (path, flags)) in [
+                ("/usr/lib/x86_64-linux-gnu/ld-2.31.so", KNOWN),
+                ("/usr/lib/x86_64-linux-gnu/ld-2.31.so", PROC_EXE),
+                (musl, KNOWN),
+                ("/usr/lib/libc.so", PROC_EXE),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let id = (0x10ad, 0x2_8100_0010 + n as u64);
+                let e = exec(key + 5 + n as u32, path, id, flags, &[link, op]);
+                assert_eq!(verdicts(&e), named, "{path} {flags:#x} {op}");
+            }
+            let e = exec(
+                key + 4,
+                "/usr/bin/cat",
+                (0x10ad, 0x2_8100_0004),
+                KNOWN,
+                &["cat", op],
+            );
+            assert!(verdicts(&e).is_empty(), "cat {op}");
+        }
+        // and Debian's `musl-ldd` (a name musl reads as `ldd`, by its end)
+        for (key, argv) in [
+            (58_190, &[link, "--list", "/tmp/payload"][..]),
+            (58_191, &["/usr/bin/musl-ldd", "/tmp/payload"][..]),
+        ] {
+            let e = exec(key, musl, musl_id, KNOWN, argv);
+            assert_eq!(
+                verdicts(&e),
+                [("R001_ExecFromTmp".to_string(), Log, Severity::Low)],
+                "{argv:?}"
+            );
+        }
+        // a name that does not end with `ldd`: musl runs the program
+        let e = exec(
+            58_192,
+            musl,
+            musl_id,
+            KNOWN,
+            &["/home/u/lddx", "/tmp/payload"],
+        );
+        assert!(verdicts(&e).iter().any(|v| v.1 == KillProcessTree));
+    }
+
     /// The re-check of #578 (R1-2, named): a loader operand whose text
     /// reaches a staging directory through a symbolic link — the RHEL
     /// family's `/usr/tmp -> ../var/tmp` — is judged where the exec pump
