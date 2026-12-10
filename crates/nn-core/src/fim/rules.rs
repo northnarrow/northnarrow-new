@@ -102,13 +102,6 @@ const LOG_ROOT_PREFIXES: &[&str] = &["/var/log/", "/var/audit/"];
 /// NOT exempted — it still fires (log-tamper indicator). Sorted.
 pub const RSYSLOGD_EXES: &[&str] = &["/sbin/rsyslogd", "/usr/sbin/rsyslogd"];
 
-/// NN-L-FIM-005: the audit daemon's kernel-resolved images, exempted as
-/// rsyslogd's appends are, on its own log directory ([`AUDIT_LOG_DIR`])
-/// only. It runs as root: only the kernel's record of its `O_APPEND` writes
-/// exempts it.
-const AUDITD_EXES: &[&str] = &["/sbin/auditd", "/usr/sbin/auditd"];
-const AUDIT_LOG_DIR: &str = "/var/log/audit/";
-
 /// NN-L-FIM-006: operator-installed binary roots. Modifications
 /// here are Medium (often legit package upgrades), but worth
 /// surfacing so an unexpected one stands out.
@@ -670,9 +663,6 @@ fn is_authorized_keys_path(path: &str) -> bool {
 /// already measured — a fresh install's baseline read `/var/log/syslog`,
 /// and the next record read "no growth".
 ///
-/// The audit daemon's appends to its own log directory are exempt on the
-/// same kernel record ([`AUDITD_EXES`]; EL9's auditd at the agent's start).
-///
 /// So a non-rsyslogd writer, a uid mismatch, OR a truncation on a
 /// log path all still raise the verdict. Sizes ride on the
 /// `FimEvent` from the drain's re-hash (`new_size`) and the
@@ -715,12 +705,11 @@ impl NnLFim005LogTruncated {
     /// Pure;
     /// reads only `FimEvent` fields populated upstream by the drain.
     fn is_rsyslogd_append(&self, fe: &FimEvent) -> bool {
-        // (a) writer exe is the rsyslog daemon (exact, kernel-resolved), or
-        // the audit daemon on its own log directory.
-        let exe_match = fe.modifier_exe.as_deref().is_some_and(|exe| {
-            RSYSLOGD_EXES.contains(&exe)
-                || (AUDITD_EXES.contains(&exe) && fe.path.starts_with(AUDIT_LOG_DIR))
-        });
+        // (a) writer exe is the rsyslog daemon (exact, kernel-resolved).
+        let exe_match = fe
+            .modifier_exe
+            .as_deref()
+            .is_some_and(|exe| RSYSLOGD_EXES.contains(&exe));
         // (b) writer uid is the syslog system user.
         let uid_match = self
             .syslog_uid
@@ -4888,39 +4877,6 @@ mod tests {
                     .unwrap_or_else(|| panic!("{exe} {new} {appends} {read}"));
                 assert_eq!(v.severity, Severity::High);
             }
-        }
-    }
-
-    /// The audit daemon's appends to its own log (EL9's auditd: `O_APPEND`,
-    /// as root), read at the agent's start or grown since: exempt as
-    /// rsyslogd's are. Its write to another log, a write without the kernel's
-    /// append record, a shrink, or another writer of its log: High.
-    #[test]
-    fn fim005_auditd_appends_to_its_own_log_are_exempt_and_nothing_else() {
-        const LOG: &str = "/var/log/audit/audit.log";
-        let r = NnLFim005LogTruncated::new(Some(TEST_SYSLOG_UID));
-        let ev = |path: &str, exe: &str, new: u64, appends: bool| {
-            let Event::Fim(mut fe) = fim_log_modify(path, Some(exe), 0, Some(new), Some(8_292))
-            else {
-                unreachable!()
-            };
-            fe.appends_only = appends;
-            fe.unchanged_since_read = true;
-            Event::Fim(fe)
-        };
-        for (exe, new) in [("/usr/sbin/auditd", 8_292), ("/sbin/auditd", 9_000)] {
-            assert!(r.evaluate(&ev(LOG, exe, new, true)).is_none(), "{exe}");
-        }
-        for (path, exe, new, appends) in [
-            ("/var/log/messages", "/usr/sbin/auditd", 9_000, true),
-            (LOG, "/usr/sbin/auditd", 9_000, false),
-            (LOG, "/usr/sbin/auditd", 4_196, true),
-            (LOG, "/usr/bin/tee", 9_000, true),
-        ] {
-            let v = r
-                .evaluate(&ev(path, exe, new, appends))
-                .unwrap_or_else(|| panic!("{path} {exe} {new} {appends}"));
-            assert_eq!(v.severity, Severity::High);
         }
     }
 
