@@ -442,15 +442,15 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   inode with no name left (`protected_inode_free` on `inode_free_security`,
   pinned in every set) and the agent removes its entry while the inode's
   generation is the one recorded at its registration (the new pinned map
-  `PROTECTED_IGEN`); in a set handed over to an upgrade's successor the
-  program removes it itself. A report the ring has no room for is counted
-  (`protected_free`) and its entry stays until the next start. A number a
-  window, an upgrade or the previous version's set freed and the file
-  system handed to a new file no longer refuses that file (`cron`, `mandb`, `systemd-tmpfiles`, an
-  upgrade's backup directory: a false COMBAT); a cached inode evicted, a
-  number handed out again and a changed generation keep the entry. Not
-  attached: an observe failure, signed degraded (KNOWN_LIMITATIONS,
-  "Install and upgrade").
+  `PROTECTED_IGEN`). A report the ring has no room for is counted
+  (`protected_free`) and its entry stays until the next start. A number
+  freed while the agent runs (a window's removal or replacement of a
+  protected file) and handed to a new file no longer refuses that file (a
+  transaction's backup directory: a false COMBAT); a cached inode evicted,
+  a number handed out again and a changed generation keep the entry, and
+  so does a set with no agent (an upgrade's previous set until its
+  release). Not attached: an observe failure, signed degraded
+  (KNOWN_LIMITATIONS, "Install and upgrade").
 - Lot 2.8l: **a loader known by its file; a manual dracut rebuild stays
   quiet.** A dynamic loader whose file has no `ld-linux`/`ld-musl` name — Debian's
   optional musl (`libc.so` behind `/lib/ld-musl-x86_64.so.1`), glibc

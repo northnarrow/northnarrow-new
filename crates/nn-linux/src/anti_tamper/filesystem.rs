@@ -628,10 +628,9 @@ pub(crate) const MODULE_LOCK_PROGRAM: (&str, &str) = ("module_lock_observe", "fi
 
 /// A protected entry leaves with its inode (`protected_inode_free`, on
 /// `inode_free_security`, refuses nothing): pinned in the root like the
-/// deny hooks; it reports to this start's [`clean_up_freed`], and in a set
-/// handed over to an upgrade's successor removes the entries itself. A
-/// failed attach is an observe failure (signed): an entry then lasts until
-/// the next start's prune.
+/// deny hooks; it reports to this start's [`clean_up_freed`]. A failed
+/// attach is an observe failure (signed): an entry then lasts until the
+/// next start's prune.
 pub(crate) const INODE_FREE_PROGRAM: (&str, &str) = ("protected_inode_free", "inode_free_security");
 
 /// Attach outcome of the FS deny + observe hook sets (audit
@@ -3174,45 +3173,16 @@ fn write_igen<T: std::borrow::BorrowMut<MapData>>(
 
 /// Held by every registration of this process and by the clean-up of a
 /// destroyed inode's entry ([`ProtectedInodesHandle::forget`]): no
-/// registration between its compare and its removal. Holds the object's
-/// `PROTECTED_FREE_ALONE` ([`hand_over_clean_up`]).
-static ENTRY_WRITES: parking_lot::Mutex<Option<aya::maps::Array<MapData, u32>>> =
-    parking_lot::Mutex::new(None);
-
-/// Set at an upgrade's controlled stop ([`hand_over_clean_up`]).
-static HANDED_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// This stop hands its set over to an upgrade's successor.
-pub fn note_handover() {
-    HANDED_OVER.store(true, std::sync::atomic::Ordering::Release);
-}
-
-/// At the agent's exit after [`note_handover`]: the lock kept, no
-/// registration of this process follows, and the set's program removes the
-/// entries itself — a start after a handover pins into a fresh root, so no
-/// one registers into these maps again.
-pub fn hand_over_clean_up() {
-    if !HANDED_OVER.load(std::sync::atomic::Ordering::Acquire) {
-        return;
-    }
-    let mut w = ENTRY_WRITES.lock();
-    if let Some(alone) = w.as_mut() {
-        let _ = alone.set(0, &1, 0);
-    }
-    std::mem::forget(w);
-}
+/// registration between its compare and its removal.
+static ENTRY_WRITES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// The destroyed inodes' reports (`protected_inode_free`), read on a thread
 /// of their own ([`ProtectedInodesHandle::forget`]).
 fn clean_up_freed(ebpf: &mut Ebpf, pin_root: Option<&Path>) -> Result<()> {
     let root = pin_root.ok_or_else(|| anyhow!("no pin root"))?;
-    let take = |ebpf: &mut Ebpf, name: &str| {
-        ebpf.take_map(name)
-            .ok_or_else(|| anyhow!("map {name} missing from eBPF object"))
-    };
-    let mut ring = aya::maps::RingBuf::try_from(take(ebpf, "PROTECTED_FREE_EVENTS")?)?;
-    let alone = take(ebpf, "PROTECTED_FREE_ALONE")?;
-    *ENTRY_WRITES.lock() = Some(aya::maps::Array::try_from(alone)?);
+    let ring = ebpf.take_map("PROTECTED_FREE_EVENTS");
+    let mut ring =
+        aya::maps::RingBuf::try_from(ring.ok_or_else(|| anyhow!("no PROTECTED_FREE_EVENTS"))?)?;
     let mut entries = ProtectedInodesHandle::open(root)?;
     let roles = MapData::from_pin(root.join(antitamper_bpf::ROLE_WRITE_INODES_MAP_NAME))?;
     let roles = AyaHashMap::<MapData, AyaInodeKey, u8>::try_from(AyaMap::HashMap(roles))?;
@@ -3447,6 +3417,17 @@ impl ProtectedInodesHandle {
     /// socket. Mirrors the `MapData::from_pin` idiom in
     /// `trusted_installer::write_fs_override` / `register_protected_observer`.
     pub fn open(bpffs_root: &Path) -> Result<Self> {
+        // absent only from an earlier release's set; one there that does not
+        // open refuses the handle, whose registrations would keep a stale
+        // generation
+        let igen_pin = bpffs_root.join(PROTECTED_IGEN_MAP);
+        let igen = match antitamper_bpf::kernel_roots::symlink_metadata(&igen_pin) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            _ => Some(AyaHashMap::try_from(AyaMap::HashMap(
+                MapData::from_pin(&igen_pin)
+                    .with_context(|| format!("opening pinned {PROTECTED_IGEN_MAP}"))?,
+            ))?),
+        };
         let pin_path = bpffs_root.join(PROTECTED_INODES_MAP);
         let map_data = MapData::from_pin(&pin_path).with_context(|| {
             format!(
@@ -3456,9 +3437,6 @@ impl ProtectedInodesHandle {
         })?;
         let map = AyaHashMap::<MapData, AyaInodeKey, u8>::try_from(AyaMap::HashMap(map_data))
             .with_context(|| format!("{PROTECTED_INODES_MAP} is not a HashMap<InodeKey, u8>"))?;
-        let igen = MapData::from_pin(bpffs_root.join(PROTECTED_IGEN_MAP))
-            .ok()
-            .and_then(|d| AyaHashMap::try_from(AyaMap::HashMap(d)).ok());
         Ok(ProtectedInodesHandle { map, igen })
     }
 
@@ -3764,6 +3742,20 @@ mod tests {
         let f = shm.path().join("f");
         std::fs::write(&f, b"x").unwrap();
         assert_eq!(generation_for(&f, &key(&f, false)), None, "tmpfs");
+    }
+
+    /// A handle with no generation map over a set that pins one would leave
+    /// a key's earlier generation in place: refused.
+    #[test]
+    fn a_pinned_generation_map_not_opened_refuses_the_handle() {
+        let t = TempDir::new().unwrap();
+        let err = || format!("{:#}", ProtectedInodesHandle::open(t.path()).err().unwrap());
+        assert!(
+            !err().contains(PROTECTED_IGEN_MAP),
+            "absent: an earlier release's set"
+        );
+        std::fs::write(t.path().join(PROTECTED_IGEN_MAP), b"").unwrap();
+        assert!(err().contains(PROTECTED_IGEN_MAP), "there and not opened");
     }
 
     /// Lot 2.3b (the privileged suites of #654): the admin socket is

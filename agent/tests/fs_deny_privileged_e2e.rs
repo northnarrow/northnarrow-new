@@ -436,9 +436,10 @@ fn new_entries_and_xattrs_are_allowed_inside_the_window() {
     );
 }
 
-/// An entry of the protected inodes leaves when its own inode is destroyed
-/// with no name left: the kernel reports it, the agent removes it while the
-/// generation it reports is the one recorded. A cached inode evicted keeps
+/// An entry of the protected inodes leaves when its own inode (a file, a
+/// directory) is destroyed with no name left: the kernel reports it, the
+/// agent removes it while the generation it reports is the one recorded. A
+/// cached inode evicted keeps
 /// it; so does an entry whose key a later registration took with another
 /// generation, or with none; a role's entry removed is put back. The maps
 /// are touched with no agent running, as a live agent answers another
@@ -465,17 +466,17 @@ fn a_protected_entry_leaves_with_its_own_unnamed_inode() {
             aya::maps::HashMap::try_from(aya::maps::Map::HashMap(m)).unwrap();
         m.get(&[k.dev, k.ino], 0).ok()
     };
-    // two canary templates the agent registers at its start (made in a
-    // window: /etc/northnarrow takes no new entry outside one), where no
-    // installed agent has them
+    // three canary templates the agent registers at its start, the third a
+    // directory (made in a window: /etc/northnarrow takes no new entry
+    // outside one), where no installed agent has them
     let dir = Path::new(ETC).join("canary-templates");
     let absent: Vec<PathBuf> = ETC_PROTECTED_TEMPLATES
         .iter()
         .map(|t| dir.join(t))
         .filter(|p| !p.exists())
         .collect();
-    let [t1, t2] = match &absent[..] {
-        [a, b, ..] => [a.clone(), b.clone()],
+    let [t1, t2, t3] = match &absent[..] {
+        [a, b, c, ..] => [a.clone(), b.clone(), c.clone()],
         _ => {
             eprintln!("an installed agent's canary templates: the kernel's report not checked");
             drop(Fixture::setup());
@@ -486,44 +487,46 @@ fn a_protected_entry_leaves_with_its_own_unnamed_inode() {
     fx.grant_window(60);
     fx.wait_for_log("trusted-installer override ARMED");
     let make = format!(
-        "mkdir -p {d} && echo nn-e2e > {a} && echo nn-e2e > {b}",
+        "mkdir -p {d} {c} && echo nn-e2e > {a} && echo nn-e2e > {b}",
         d = dir.display(),
+        c = t3.display(),
         a = t1.display(),
         b = t2.display()
     );
     let (ok, text) = run(&["sh".into(), "-c".into(), make]);
     assert!(ok, "{text}");
     drop(fx);
-    let (k1, k2) = (key(&t1), key(&t2));
+    let (k1, k2, k3) = (key(&t1), key(&t2), key(&t3));
     let fx = Fixture::setup();
     fx.wait_for_log("the protected entries' clean-up attached");
     fx.grant_window(60);
     fx.wait_for_log("trusted-installer override ARMED");
-    let (ok, text) = run(&["rm".into(), t1.display().to_string()]);
+    let rm = format!("rm {} && rmdir {}", t1.display(), t3.display());
+    let (ok, text) = run(&["sh".into(), "-c".into(), rm]);
     assert!(ok, "{text}");
-    let removed = common::wait_until(LOG_POLL_TIMEOUT, || {
-        fx.log_text()
-            .lines()
-            .any(|l| {
-                l.contains("a destroyed inode's entry removed")
-                    && l.contains(&format!("ino={}", k1.ino))
-            })
-            .then_some(())
-    });
-    assert!(
-        removed.is_some(),
-        "no clean-up of {k1:?}\n{}",
-        fx.log_tail()
-    );
+    for k in [k1, k3] {
+        let removed = common::wait_until(LOG_POLL_TIMEOUT, || {
+            fx.log_text()
+                .lines()
+                .any(|l| {
+                    l.contains("a destroyed inode's entry removed")
+                        && l.contains(&format!("ino={}", k.ino))
+                })
+                .then_some(())
+        });
+        assert!(removed.is_some(), "no clean-up of {k:?}\n{}", fx.log_tail());
+    }
     // SAFETY: `sync` takes no argument and cannot fail.
     unsafe { libc::sync() };
     std::fs::write("/proc/sys/vm/drop_caches", "2").unwrap();
     std::thread::sleep(Duration::from_secs(1));
     drop(fx);
-    assert!(
-        !map().contains(k1) && igen(k1).is_none(),
-        "the destroyed file's entry kept"
-    );
+    for (what, k) in [("file", k1), ("directory", k3)] {
+        assert!(
+            !map().contains(k) && igen(k).is_none(),
+            "the destroyed {what}'s entry kept"
+        );
+    }
     assert!(
         map().contains(k2) && igen(k2).is_some(),
         "an evicted cached inode's entry gone"

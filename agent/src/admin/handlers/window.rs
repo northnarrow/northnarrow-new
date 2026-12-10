@@ -148,7 +148,6 @@ pub(in crate::admin) fn dispatch_window_control(
         None => warn!("controlled stop recorded but no shutdown signal wired (legacy serve path)"),
     }
     if let Some(m) = &handover {
-        nn_linux::anti_tamper::filesystem::note_handover();
         ov.record_successors(
             serde_json::json!({
                 "generation": req.generation,

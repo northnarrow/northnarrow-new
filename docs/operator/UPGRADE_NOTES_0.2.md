@@ -1456,19 +1456,20 @@ Nothing to do at the upgrade. What changes:
   like the others. A forced rollback to an earlier build purges the pin
   root, as every rollback does: no pin of this release is left for the
   earlier build to find.
-- **A file the system frees takes its entry with it** (ext4, XFS, Btrfs,
-  F2FS): a new file the file system gives that number is no longer
-  refused — by the running agent (on the kernel's report) or by an
-  upgrade's previous set. `cron`, `mandb`, `systemd-tmpfiles` or an
-  upgrade's backup directory no longer meet a stale entry, and the false
-  COMBAT it raised is gone. A set left with no agent (a crash, a stop that
-  is no upgrade's) keeps the entry until the next start, as before.
+- **A file the system frees takes its entry with it while the agent
+  runs** (ext4, XFS, Btrfs, F2FS): on the kernel's report the agent
+  removes the entry, so a new file the file system gives that number is
+  no longer refused. A protected file a window removed or replaced (a
+  `window-run`, a `systemctl disable` of our links) no longer leaves an
+  entry that refuses, for example, a transaction's backup directory, and
+  the false COMBAT it raised is gone.
+- **As before**, a set with no agent keeps the entry until the next start
+  or its release (a crash, a stop, and an upgrade's previous set for the
+  ten seconds or so until its release): `cron`, `mandb` or
+  `systemd-tmpfiles` can meet a number the upgrade freed there, refused
+  and signed among that set's records at its release.
 - **`nn-admin status` counts one more ring loss**, `protected_free`: a
   report the kernel had no room for (its entry stays until the next start;
   nothing is unprotected).
-- **The upgrade from a build before this release**: that build's set has
-  no clean-up, so a number the upgrade frees stays refused by it until its
-  release (about ten seconds), as before. From this release on, the
-  previous set cleans its own.
 - **A kernel that refuses the program**: signed at the start as an observe
   hook not attached; an entry then lasts until the next start, as before.
