@@ -17863,8 +17863,9 @@ no level changed.
     Both units carry a start gate instead
     (`ExecStartPre=+/usr/bin/test ! -e /run/northnarrow/upgrade-rollback.lock`),
     which the rollback holds — an empty directory on the tmpfs `/run`,
-    made fail-closed, removed with `rmdir`, never left beside a running
-    agent, reported by the agent's round beside it (`upgrade_rollback_lock`)
+    made fail-closed, removed with `rmdir`, lifted at an exit 4 when the
+    agent runs (a run killed between the gate and the stop leaves it),
+    reported by the agent's round beside it (`upgrade_rollback_lock`)
     — from before the new agent stands down until the previous files are
     loaded. The restore takes only bytes from the transaction directory:
     every file's type, link target, mode, owner and SHA-256, and the lists,
@@ -17921,7 +17922,12 @@ no level changed.
     fails at each start stopped at "did not stop" (systemd 252's restart
     loop, `Wants=` the agent, started the agent again after the stand-down)
     and its rollback, run with nothing switched under the running agent,
-    ended at exit 4. Every other signed record is a case's own or a known
+    ended at exit 4 — its writes refused and signed against our own
+    installer (NN-L-AT-001 High ×54, NN-L-FIM-009 High ×19, NN-L-FIM-024
+    Critical ×8 with `KillProcessTree` on its `mv` of the baits in `/run`,
+    BPF-002 High ×2, a COMBAT `INVESTIGATE` scoped to the operator's
+    login); closed by lot 2.8m. A probe's refused `systemctl stop` was
+    signed NN-L-EVA-001 High once. Every other signed record is a case's own or a known
     kind (`admin_key_on_host`, `capability_manifest_change`,
     `witness_note_uncertified`, `nodns_coverage_lost`, the R1 flood's
     losses, `subsystem_degraded` of a self-test round over its CPU budget
@@ -17931,6 +17937,7 @@ no level changed.
     the first run's clean-up upgrades after the cut boots also carried
     five writes the predecessor refused (cron, the new watchdog's by-path
     thread), on inode numbers no longer found afterwards — consistent with
-    the known stale protected-inode class (KNOWN_LIMITATIONS); none in the
-    later runs. Detections of known kinds only. Each guest ended with the
+    the known stale protected-inode class (KNOWN_LIMITATIONS); one more in
+    a later run (the new watchdog's by-path thread). Detections of known
+    kinds only, besides the cascade above. Each guest ended with the
     agent uninstalled under a tty, nothing left, the guest powered off.

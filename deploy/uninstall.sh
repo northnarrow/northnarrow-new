@@ -1238,8 +1238,6 @@ for f in "$ETC_DIR"/{agent.dev.lock,kill_switch.conf,maintenance.mode,debug_disa
          "$RUN_DIR"/{pause.flag,unload.signal}; do
     [[ -e "$f" ]] && rm -f "$f"
 done
-# an upgrade's rollback gate (install.sh, ROLLBACK_LOCK): a reinstall in this boot starts its units
-rmdir "$RUN_DIR/upgrade-rollback.lock" 2>/dev/null || true
 # Lot 351 (the review of #559, F3): the agent's record of the processes it
 # contained, and where each came from, for stop_slice's word (below) — it
 # goes with $RUN_DIR. Printable characters only (a cgroup's name is any).
