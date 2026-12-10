@@ -77,6 +77,15 @@ UnsetEnvironment=MALLOC_CHECK_ MALLOC_MMAP_MAX_ MALLOC_MMAP_THRESHOLD_
 UnsetEnvironment=MALLOC_PERTURB_ MALLOC_TOP_PAD_ MALLOC_TRACE
 UnsetEnvironment=MALLOC_TRIM_THRESHOLD_ NIS_PATH NLSPATH RESOLV_HOST_CONF
 UnsetEnvironment=RES_OPTIONS TZDIR
+# Lot 2.8i (the review of #689, F1): and bash's start-up variables
+# (`start_check::SHELL_ENV`): a file sourced as root before a step's first
+# command (BASH_ENV, ENV), options that change or stop what it runs
+# (SHELLOPTS=noexec, BASHOPTS), what it expands (PS4, CDPATH, GLOBIGNORE).
+# Every bash a unit of ours starts also runs with `-p`, which ignores them.
+UnsetEnvironment=BASH_ENV ENV SHELLOPTS BASHOPTS PS4 CDPATH GLOBIGNORE
+# Not while an upgrade's rollback holds its lock, as the agent's unit (its
+# comment): each start of this unit pulls the agent's.
+ExecStartPre=+/usr/bin/test ! -e /run/northnarrow/upgrade-rollback.lock
 ExecStart=/usr/local/bin/northnarrow-watchdog \
     --agent-bin /usr/local/bin/northnarrow-agent \
     --agent-pidfile /run/northnarrow/agent.pid \

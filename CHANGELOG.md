@@ -437,6 +437,60 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     other services no longer takes the units' share (one half at most
     against both default slices, two thirds against one).
 #### Fixed
+- Lot 2.8i: **a failed upgrade's rollback no longer fails for what users
+  hold, and restores only what its backup recorded.**
+  - The mapping calls of callers whose uid is not 0 share at most 28,672
+    of the 32,768 records the window's freeze keeps between a mapping
+    call's two checks (`TREE_MMAP_LIVE_USER`, pinned beside
+    `TREE_MMAP_LIVE`); past that share such a call fails on its own
+    (`EAGAIN`), signed as an impairment, not counted against a grant —
+    except once at a handover (its drain counts every predecessor intent
+    still present after 1 s; the second ask succeeds).
+    A local user holding many mapping calls in flight on `/var/tmp` no
+    longer gets every grant refused, a rollback's included (exit 4).
+  - The agent's start and an upgrade's handover no longer wait on a
+    process whose memory map is held: its command line (the start's scan
+    of the running processes) and its mappings (the check of the new
+    binaries) are read within half a second, else known unread — the
+    process known by its image, the handover refused, signed.
+  - The rollback records each file it restores in memory at the backup,
+    from the installed files (bytes, type, mode, owner, link target), and
+    places nothing unless every source — each copy, each role binary or
+    package file kept by its own inode — matches it, checked before the
+    new version is taken down and again before the restore: otherwise exit
+    4 names the sources and the new version keeps running. Both units hold
+    a new start gate (`ExecStartPre=+/usr/bin/test ! -e
+    /run/northnarrow/upgrade-rollback.lock`), which the rollback takes from
+    before the new units stop until the previous files are loaded (instead
+    of moving the new binaries aside); the agent's round reports one left
+    beside it (`upgrade_rollback_lock`). The restore puts the role binaries
+    back after every other file, then the units, each on disk first.
+    `rollback.sh` (exit 4) is self-contained, carries that record, takes
+    the gate, and its SHA-256 is in the exit-4 message; `install.sh` runs
+    as root with a fixed `PATH`. A rollback cut short is not resumed at
+    boot: the files in place start, and a mix is refused by the agent's
+    install-manifest check. The take-down waits up to 10 s for a moment
+    when neither new unit has a process (a watchdog that does not start is
+    restarted every 2 s on systemd older than 254) instead of looking once.
+  - A watchdog that starts while the new agent releases the predecessor's
+    set is no longer signed `upgrade_handover_family` `refused` (the set's
+    pins already going): the release says so before its first unlink, and
+    the handover's family thread then admits no more there.
+  - Our units unset bash's start-up variables (`BASH_ENV`, `SHELLOPTS`…)
+    with the loader's, the units we ship run no shell, and every bash a
+    package hook or a script of ours starts runs with `-p`; such a variable (or the loader's injection) set
+    for our units — a drop-in, `DefaultEnvironment=`, `systemctl
+    set-environment` — is signed High (`unit_env_hostile`), a drop-in of
+    our own units' directories the round keeps (one from before the
+    install) included.
+  - A frozen name's new temporary (made, linked or renamed to while a
+    window is open) is signed with its directory's key and named by its
+    directory's frozen names, never `0:0`; a predecessor's journald read
+    and its `rmdir` on a reused inode number at a handover carry a `note`
+    in their signed record.
+  - ldconfig's auxiliary cache (`/var/cache/ldconfig/aux-cache` and its
+    temporary) is frozen in a window: ldconfig takes each unchanged
+    library's name from it.
 - Lot 2.8j: **ordinary system work no longer raises false alarms or false
   kills.** Each case is narrowed by the identity and the context of the
   program that does the work, never by silencing the rule; a test checks

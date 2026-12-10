@@ -40,6 +40,9 @@ use crate::audit::{AuditEntryDraft, AuditLog};
 pub const DEFAULT_MARKER_PATH: &str = "/run/northnarrow/upgrade-rolled-back.json";
 /// The audit `op` of the row.
 pub const AUDIT_OP: &str = "upgrade_rolled_back";
+/// Where `install.sh` holds a rollback's start gate (its `ROLLBACK_LOCK`):
+/// our units do not start while it exists (`ExecStartPre=+/usr/bin/test ! -e`).
+pub const ROLLBACK_LOCK_PATH: &str = "/run/northnarrow/upgrade-rollback.lock";
 /// A larger file is refused unread.
 pub const MAX_MARKER_BYTES: u64 = 4096;
 /// Each field is cut at this many characters.

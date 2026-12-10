@@ -623,6 +623,16 @@ pub const FROZEN: &[(&str, Freeze)] = &[
     // cannot be made or linked inside the window; present with another name
     // at the grant, the census marks it by its inode
     ("/etc/ld.so.cache~", Freeze::Subtree),
+    // Lot 2.8i: ldconfig's auxiliary cache, which a member's ldconfig reads
+    // to take each library's name and kind from it, unread, when the
+    // library's device, inode, size and change time are those it recorded:
+    // what it holds shapes the cache renamed over `/etc/ld.so.cache`.
+    // Frozen by its name and its temporary's (written, then renamed over
+    // it), and its directories against a rename
+    ("/var/cache/ldconfig/aux-cache", Freeze::Subtree),
+    ("/var/cache/ldconfig/aux-cache~", Freeze::Subtree),
+    ("/var/cache/ldconfig", Freeze::SelfOnly),
+    ("/var/cache", Freeze::SelfOnly),
 ];
 
 /// The frozen objects whose name is frozen in their parent directory
@@ -1249,19 +1259,31 @@ mod window_flow_tests {
             "/etc/authselect/nsswitch.conf",
             "/etc/authselect/user-nsswitch.conf",
             "/etc/ld.so.cache~",
+            // lot 2.8i: ldconfig's auxiliary cache, and its temporary
+            "/var/cache/ldconfig/aux-cache",
+            "/var/cache/ldconfig/aux-cache~",
         ];
         for p in subtrees {
             assert!(FROZEN.contains(&(p, Freeze::Subtree)), "{p}");
         }
-        for p in ["/etc/pam.d", "/etc/authselect", "/etc/security"] {
+        for p in [
+            "/etc/pam.d",
+            "/etc/authselect",
+            "/etc/security",
+            "/var/cache/ldconfig",
+            "/var/cache",
+        ] {
             assert!(FROZEN.contains(&(p, Freeze::SelfOnly)), "{p}");
             assert!(!FROZEN.contains(&(p, Freeze::Subtree)), "{p}");
         }
         let names = frozen_names();
-        for p in subtrees
-            .iter()
-            .chain(&["/etc/pam.d", "/etc/authselect", "/etc/security"])
-        {
+        for p in subtrees.iter().chain(&[
+            "/etc/pam.d",
+            "/etc/authselect",
+            "/etc/security",
+            "/var/cache/ldconfig",
+            "/var/cache",
+        ]) {
             let (d, n) = p.rsplit_once('/').unwrap();
             assert!(
                 names.iter().any(|(pd, pn, _)| *pd == d && *pn == n),

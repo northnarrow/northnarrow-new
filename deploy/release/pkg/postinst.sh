@@ -48,7 +48,7 @@ restart_stopped() {
 case "${1:-}" in
     configure)
         BIN_DIR=/usr/bin UNIT_DIR=/usr/lib/systemd/system REPO_ROOT=/usr/share/northnarrow \
-            bash /usr/share/northnarrow/deploy/install.sh --package-configure
+            bash -p /usr/share/northnarrow/deploy/install.sh --package-configure
         ;;
     [1-9]*)
         # rpm's count of the recorded instances: 3 or more after a
@@ -59,7 +59,7 @@ case "${1:-}" in
         # names its package to the install.sh it runs (as the pre-unpack
         # hook does)
         RPM_PACKAGE_NAME=northnarrow BIN_DIR=/usr/bin UNIT_DIR=/usr/lib/systemd/system REPO_ROOT=/usr/share/northnarrow \
-            bash /usr/share/northnarrow/deploy/install.sh --package-configure --defer-health-check
+            bash -p /usr/share/northnarrow/deploy/install.sh --package-configure --defer-health-check
         ;;
     abort-upgrade|abort-remove|abort-deconfigure)
         # the operation failed after the units were stopped: bring them back

@@ -1200,6 +1200,11 @@ mod tests {
         )));
         for (name, ty) in [
             (common::wire::TREE_MMAP_LIVE_MAP_NAME, "HashMap<u64, u8>"),
+            // lot 2.8i (R-1): the users' share, pinned beside it
+            (
+                common::wire::TREE_MMAP_LIVE_USER_MAP_NAME,
+                "HashMap<u64, u8>",
+            ),
             (common::wire::TREE_CODE_DEVS_MAP_NAME, "HashMap<u64, u64>"),
             (common::wire::TREE_MMAP_LOST_MAP_NAME, "PerCpuArray<u64>"),
         ] {

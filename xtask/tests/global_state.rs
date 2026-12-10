@@ -287,6 +287,14 @@ const STATICS: &[Kept] = &[
         Telemetry,
         "netflow rows the limiter skipped, `net status`",
     ),
+    kept(
+        "crates/nn-core/src/posture/host.rs",
+        "MEMORY_VIEW_READERS",
+        Process,
+        "lot 2.8i: the reads of a process's memory view running now, the given-up ones that \
+         still wait on a held memory-map lock among them: threads of this process, capped for \
+         the whole process so that no holder keeps more of them",
+    ),
     // ── nn-linux ──
     kept(
         "crates/nn-linux/src/accounts.rs",

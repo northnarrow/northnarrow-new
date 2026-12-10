@@ -341,9 +341,12 @@ fn both_units_set_a_path_without_usr_local() {
 /// Lot 374: every unit of ours unsets the loader's and the C library's
 /// variables — all of `start_check::LOADER_ENV`, nothing reset or cleared
 /// (an empty `UnsetEnvironment=` empties the list) — and sets none of them.
+/// Lot 2.8i (the review of #689, F1): and the shell's start-up variables
+/// (`start_check::SHELL_ENV`: `BASH_ENV`, `SHELLOPTS`…), which the service
+/// manager's environment would hand to a bash a unit of ours starts.
 #[test]
 fn every_unit_unsets_every_loader_variable() {
-    use antitamper_bpf::start_check::LOADER_ENV;
+    use antitamper_bpf::start_check::{LOADER_ENV, SHELL_ENV};
     for name in [
         "northnarrow-agent.service",
         "northnarrow-watchdog.service",
@@ -367,13 +370,20 @@ fn every_unit_unsets_every_loader_variable() {
         unset.sort_unstable();
         unset.dedup();
         let mut want: Vec<&str> = LOADER_ENV.to_vec();
+        want.extend(SHELL_ENV);
         want.sort_unstable();
-        assert_eq!(unset, want, "{name}: UnsetEnvironment= is not LOADER_ENV");
+        assert_eq!(
+            unset, want,
+            "{name}: UnsetEnvironment= is not LOADER_ENV + SHELL_ENV"
+        );
         for (k, v) in &d {
             if k == "Environment" || k == "PassEnvironment" {
                 for a in v.split_whitespace() {
                     let var = a.trim_matches('"').split('=').next().unwrap_or("");
-                    assert!(!LOADER_ENV.contains(&var), "{name}: {k}={a}");
+                    assert!(
+                        !LOADER_ENV.contains(&var) && !SHELL_ENV.contains(&var),
+                        "{name}: {k}={a}"
+                    );
                 }
             }
         }

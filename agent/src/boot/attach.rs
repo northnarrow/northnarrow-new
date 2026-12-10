@@ -80,6 +80,9 @@ pub(crate) struct PendingHandover {
     /// place of the predecessor's next root (signed High,
     /// [`note_handover_root_taken`]).
     root_taken: Option<String>,
+    /// Lot 2.8i (the lab of #689): said before the release's first unlink —
+    /// the family thread's handle (`handover::ReleaseBegun`).
+    release_begun: Option<std::sync::Arc<northnarrow_agent::anti_tamper::handover::ReleaseBegun>>,
 }
 
 /// Lot 2.4b (B4, requirements 4 and 5, and the coordinator's rule "a
@@ -163,6 +166,7 @@ fn adopt_handover(
             attached_boot_ns: 0,
             renewal,
             root_taken,
+            release_begun: None,
         }),
         None,
     )
@@ -556,6 +560,7 @@ pub(crate) async fn load(
     // out the watchdog this set admits — made family there at each of its
     // starts, for as long as that set stays
     let mut handover_family = None;
+    let mut release_begun = None;
     if handover.is_some() || leftover.is_some() {
         let root = std::path::Path::new(northnarrow_agent::anti_tamper::DEFAULT_BPFFS_ROOT);
         if let Some(dir) = antitamper_bpf::handover_dir(root) {
@@ -563,13 +568,17 @@ pub(crate) async fn load(
             // opens its audit log (a handle handed on, no static)
             let sink =
                 std::sync::Arc::new(northnarrow_agent::anti_tamper::handover::FamilySink::new());
+            let begun =
+                std::sync::Arc::new(northnarrow_agent::anti_tamper::handover::ReleaseBegun::new());
             northnarrow_agent::anti_tamper::handover::spawn_handover_family(
                 root.to_path_buf(),
                 dir,
                 own.watchdog,
                 std::sync::Arc::clone(&sink),
+                std::sync::Arc::clone(&begun),
             );
             handover_family = Some(sink);
+            release_begun = Some(begun);
         }
     }
     // Lot 2.4b (B4): this start's set attached beside the predecessor's —
@@ -577,6 +586,7 @@ pub(crate) async fn load(
     // handover's own)
     if let Some(h) = handover.as_mut() {
         use northnarrow_agent::anti_tamper::handover as ho;
+        h.release_begun = release_begun.clone();
         h.attached_boot_ns = nn_linux::anti_tamper::trusted_installer::boottime_ns();
         // fix round of #662 (F4): its word is signed — the key, open to this
         // start now that it is registered with both sets' hooks
@@ -935,6 +945,7 @@ fn run_handover_release(
         attached_boot_ns,
         renewal,
         root_taken: _,
+        release_begun,
     } = pending;
     let g = manifest.generation;
     let state_path = std::path::Path::new(ho::STATE_PATH);
@@ -1012,6 +1023,11 @@ fn run_handover_release(
     };
     match proof {
         Ok(verified) => {
+            // lot 2.8i (the lab of #689): the family thread admits no more
+            // into the set going, and signs no refusal for it
+            if let Some(r) = &release_begun {
+                r.mark();
+            }
             if let Err(e) = ho::write_state(state_path, &ho::State::Releasing(g)) {
                 warn!(error = %e, "anti-tamper handover: the state not written");
             }

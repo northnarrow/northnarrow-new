@@ -836,25 +836,39 @@ not cause as an incident.
   outcome; at most 32,768 live at once, so idle threads hold none and the
   agent's memory cgroup pays 16 MiB at most, whatever the number of
   threads; past that bound a mapping is treated as one whose record the
-  kernel could not make (above). What does not hold: a local user who
-  keeps many mapping calls in flight at once, of a file of their own on a
-  file system that holds part of what the window freezes (`/var/tmp`
-  lies on one in every layout, and so does a `/tmp` that is not a
-  tmpfs), delays the trusted-installer window for as long as they keep
-  them: meanwhile every grant is refused — your package operations', and
-  both asks of a failed upgrade's rollback, which then stops at exit 4 —
-  and, inside a window, an outsider's shared writable mapping of a file
-  opened for writing on such a file system is refused too (journald's
-  files among them). What holds: no mapping is let through unjudged; each
-  refusal is signed and names its cause ("… past the cap of … mapping
-  calls between their two checks"); the files never recorded (above)
-  take no part of the bound; and once those calls end, a grant asked
-  again opens (as above). *For you:* on such a
-  refusal, find the process holding an unusual number of threads (`ps -eo
+  kernel could not make (above). Since lot 2.8i the callers whose uid is
+  not 0 (outside the agent and a window's tree) share at most 28,672 of
+  those records; the other 4,096 are root's (the package managers', the
+  installer's, journald's). Past that share an unprivileged caller's
+  shared writable mapping of a file opened for writing, on a file system
+  that holds part of what the window freezes (`/var/tmp` lies on one in
+  every layout, and so does a `/tmp` that is not a tmpfs), fails on its
+  own (`EAGAIN`), signed as an impairment, and nothing is counted: a
+  local user who keeps many mapping calls in flight at once no longer
+  delays the trusted-installer window, your package operations or a
+  failed upgrade's rollback (calls still held at an upgrade's handover
+  are counted there once, as below: the rollback asks once more and its
+  window opens). Nor does a process whose memory map such a call holds
+  stall the agent (lot 2.8i): the agent's start reads each running
+  process's command line within half a second (one not read: the process
+  is known by its image), and where reading a process's mappings waits on
+  that lock, an upgrade's check of the new binaries names such a process
+  unread — the handover is refused, signed, and the upgrade goes on
+  without it (a gap until the new agent attaches, as for any refused
+  handover). What does not hold: while one user keeps the
+  share full, the other unprivileged users' shared writable mappings of
+  files on those file systems fail the same way (a database's
+  shared-memory file in a home directory on the root file system); and a
+  process of uid 0 (a container's root without a user namespace too) can
+  still keep enough calls in flight to delay the window, as before (root
+  can stop the package manager anyway). What holds: no mapping is let
+  through unjudged; each refusal is signed and names its cause; the files
+  never recorded (above) take no part of the bound; and once those calls
+  end, a grant asked again opens (as above). *For you:* on such a refusal,
+  find the process holding an unusual number of threads (`ps -eo
   pid,user,nlwp,comm --sort=-nlwp | head`), end it, and ask again; a
   rollback stopped at exit 4 is finished as `INSTALL_UPGRADE_UNINSTALL.md`
-  §2 says. A per-user bound on calls in flight, and status naming the
-  largest holders, are planned. A call's end can be skipped — before Linux
+  §2 says. Status naming the largest holders is planned. A call's end can be skipped — before Linux
   6.2 while the same lock is held on its CPU, and on any kernel that can
   preempt a BPF program (fully preemptible or real-time; lazy preemption
   not verified) while another run of the same end program is preempted
@@ -885,7 +899,8 @@ not cause as an incident.
   directories or `/usr` (`findmnt`), keep windows short, and treat root's
   activity during a window as you would outside it. *Evidence:*
   `deploy/lab/adversarial/anti-tamper.sh` C120–C126i (C125, a cgroup's
-  handle, holds since lot 2.8f) and C128;
+  handle, holds since lot 2.8f) and C128 (C128h: the users' share, lot
+  2.8i); `the_users_never_take_root_s_slots`;
   `deploy/lab/adversarial/benign-in-window.sh`;
   `a_lost_mapping_s_check_refuses_the_next_grant_named_and_once`;
   `a_rollback_asks_once_more_after_a_refusal_for_the_lost_mapping_count`;
@@ -894,18 +909,57 @@ not cause as an incident.
   254.** Its unit restarts it for ever (`Restart=always`); the growing
   backoff (`RestartSteps=`, `RestartMaxDelaySec=`) is systemd 254's, so on
   RHEL 9, Ubuntu 22.04 or Debian 12 it is restarted every 2 s, and each
-  start pulls the agent's (`Wants=`). A failed upgrade's rollback moves
-  the new role binaries aside in its window before it drops their pins
-  (lot 2.8e); an uninstall, or a package operation that stops the agent
-  for its unpack, does not: once the pins are gone, the agent the loop
-  pulls starts again and attaches, and the operation stops. *For you:* on
-  such a host, boot once with both units masked (the procedure
-  `INSTALL_UPGRADE_UNINSTALL.md` §2 gives for an unfinished rollback),
-  then uninstall or install. *Evidence:*
+  start pulls the agent's (`Wants=`). A failed upgrade's rollback holds a
+  gate on both units from before the new units stop until the previous
+  files are back and loaded (`/run/northnarrow/upgrade-rollback.lock`,
+  lot 2.8i; lot 2.8e moved the new binaries aside instead); an uninstall,
+  or a package operation that stops the agent for its unpack, does not:
+  once the pins are gone, the agent the loop pulls starts again and
+  attaches, and the operation stops. *For you:* on such a host, boot once
+  with both units masked (the procedure `INSTALL_UPGRADE_UNINSTALL.md` §2
+  gives for an unfinished rollback), then uninstall or install.
+  *Evidence:*
   `a_watchdog_restarting_forever_does_not_bring_the_new_agent_back_in_a_rollback`;
-  the lab's alma9 (lot 2.8e): the rollbacks of U2 and U3 complete; the
-  removal of a release whose watchdog exits at its start left the agent
-  active.
+  `the_take_down_holds_the_gate_before_the_units_stop_and_the_pins_go`;
+  `a_handover_s_take_down_holds_the_gate_before_the_new_agent_s_exit`;
+  the lab's alma9 (lots 2.8e, 2.8i): the rollbacks of U2 and U3 complete;
+  the removal of a release whose watchdog exits at its start left the
+  agent active.
+- **A rollback cut short is not resumed (lot 2.8i).** From its take-down
+  until the previous files are back, a failed upgrade's rollback keeps our
+  units from starting (the gate above); a full reboot lifts it. A rollback
+  killed, or cut by a reboot or a power loss, is not finished at the next
+  boot: the units start the files in place — the new version's, the
+  previous version's, or a mix, which the agent's install-manifest check
+  refuses at its start (signed, the unit failed) — and no
+  `upgrade_rolled_back` record is left. In the instant between the
+  restore's role binaries and their units, a cut can leave the previous
+  agent under the new version's unit files. *For you:* reinstall the
+  previous release from its verified package or release tarball
+  (`INSTALL_UPGRADE_UNINSTALL.md` §2). Any root process can create the
+  gate: our units then do not start until it goes, the next boot or the
+  next install; the agent's round reports one found beside it outside a
+  window (`upgrade_rollback_lock`), and a running agent is not stopped.
+  *Evidence:* `our_units_do_not_start_while_a_rollback_holds_its_gate`;
+  `the_restore_puts_the_role_binaries_back_after_every_other_file_on_disk`;
+  `a_rollback_lock_beside_the_running_agent_is_found_outside_a_window`;
+  the lab's power cuts at five steps of a rollback on Ubuntu 24.04 and
+  AlmaLinux 9 (`docs/operator/INSTALL_UPGRADE_UNINSTALL.md` §2).
+- **The upgrade transaction's directory is not protected (lot 2.8i).**
+  `/var/lib/northnarrow-upgrade` holds a failed upgrade's copies, and its
+  `rollback.sh` when the rollback stops at exit 4; the agent does not hold
+  it against root. A rollback restores only files that match the record
+  taken from the installed files at the backup (bytes, type, mode, owner,
+  link target); otherwise nothing is taken down or placed and `install.sh`
+  stops at exit 4, naming the sources. The extended attributes of a role
+  binary put back by its own inode are not compared. `rollback.sh` lies
+  there too: run it only if its SHA-256 is the one `install.sh` printed.
+  A package upgrade's rollback trusts what its pre-unpack step wrote
+  there: its record is read by the configure step. *Evidence:*
+  `the_restore_places_only_what_the_backup_recorded`;
+  `a_kept_inode_changed_since_the_record_is_never_put_back`;
+  `rollback_sh_puts_a_package_handover_s_files_back_by_their_own_inodes`;
+  `a_backup_changed_during_the_run_is_not_restored_silently`.
 - **A refused use of a held program is signed once.** When a program
   held from a window is used again, the use is refused; repeats by the same
   caller are coalesced into one signed record per program and caller, so
