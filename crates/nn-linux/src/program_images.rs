@@ -863,11 +863,11 @@ fn read_and_keep_judged(event: &Event, proc_root: &Path, bounds: &Bounds, judge:
         None
     };
     let named_loader = ProgramKind::of_name(exe.path_or(filename)) == Some(ProgramKind::Loader);
-    // the exec's own image: installed (the core knows it), the loader by its
-    // name (its operand is what is compared), else compared
+    // the exec's own image: installed (the core knows it), else compared — a
+    // shell's copy given a loader's name is the shell — else the loader by
+    // its name (its operand is what is compared)
     let image = match installed {
         Some(kind) => Some(kind),
-        None if named_loader => Some(ProgramKind::Loader),
         None => match identify(
             crate::sensors::pump_reads::open_exe(&dir.join("exe"), libc::O_RDONLY, judge)
                 .map(|(f, _)| f),
@@ -875,7 +875,7 @@ fn read_and_keep_judged(event: &Event, proc_root: &Path, bounds: &Bounds, judge:
             *uid,
             bounds,
         ) {
-            Ok(kind) => kind,
+            Ok(kind) => kind.or(named_loader.then_some(ProgramKind::Loader)),
             // never silence (the re-check of #549, R1): R020 records it
             Err(_) => {
                 program_identity::keep_unverified(event);
@@ -3533,7 +3533,15 @@ mod tests {
         let proc_root = r.join("proc");
         put(&proc_root, "/31395/root/home/u/x", &content);
         put(&proc_root, "/31396/cwd/y", &content);
+        // the process's image, a loader the agent holds no record of
+        let ld = put(
+            r,
+            "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+            b"ld.so",
+        );
         let under_loader = |pid: u32, operand: &str| {
+            std::fs::create_dir_all(proc_root.join(pid.to_string())).unwrap();
+            symlink(&ld, proc_root.join(format!("{pid}/exe"))).unwrap();
             let mut e = exec(pid, 1, outbound());
             if let Event::ProcessSpawn {
                 exe,
@@ -3881,6 +3889,52 @@ mod tests {
             assert_eq!(program_identity::shell_or_interpreter(&e), Some(true));
         }
         let _ = y;
+    }
+
+    /// Named test: a copy of an installed shell given a loader's name
+    /// (`ld.so`, `ld-2.31.so`, `libc.so`) and run with no program to load,
+    /// its stdio on a socket, is the shell it is: its image is compared, the
+    /// name alone does not make it a loader.
+    #[test]
+    fn a_shell_s_copy_named_as_a_loader_is_the_shell() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        let bash = b"bash image of lot 2.8l, named".repeat(700);
+        put(r, "/usr/bin/bash", &bash);
+        refresh_under(r);
+        let proc_root = r.join("proc");
+        for (pid, name) in [
+            (31_520u32, "ld.so"),
+            (31_521, "ld-2.31.so"),
+            (31_522, "libc.so"),
+        ] {
+            let x = put(r, &format!("/home/u/{name}"), &bash);
+            std::fs::create_dir_all(proc_root.join(pid.to_string())).unwrap();
+            symlink(&x, proc_root.join(format!("{pid}/exe"))).unwrap();
+            let mut e = exec(pid, 1, outbound());
+            if let Event::ProcessSpawn {
+                argv,
+                filename,
+                exe,
+                ..
+            } = &mut e
+            {
+                *filename = x.to_string_lossy().into_owned();
+                exe.path = filename.clone();
+                *argv = vec![name.into(), "-i".into()];
+            }
+            read_and_keep_at(&e, &proc_root);
+            assert_eq!(
+                program_identity::copy_of(&e),
+                Some(ProgramKind::Shell),
+                "{name}"
+            );
+            assert_eq!(
+                program_identity::shell_or_interpreter(&e),
+                Some(true),
+                "{name}"
+            );
+        }
     }
 
     /// Lot 2.7 (named): the agent's own process judged as it runs —
