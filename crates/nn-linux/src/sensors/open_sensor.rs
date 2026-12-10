@@ -1337,7 +1337,12 @@ impl MountTable {
                 fuse.entry(m.kernel_dev())
                     .and_modify(|cur| shorter(cur, &mp))
                     .or_insert(mp);
-            } else if let Some(key) = m.root_key() {
+            } else if m.fstype != "autofs"
+                // an autofs point is never opened: the open asks for its
+                // mount (systemd's binfmt_misc trigger, a module the kernel
+                // loads on EL9); its files are placed by the mount over it
+                && let Some(key) = m.root_key()
+            {
                 roots
                     .entry(key)
                     .and_modify(|cur| shorter(cur, &mp))
@@ -2406,6 +2411,29 @@ mod tests {
             "the roots last read stay"
         );
         assert!(mounts.read.failing());
+    }
+
+    /// An autofs mount point is never opened by the table (the open made
+    /// systemd mount binfmt_misc, and EL9's kernel load its module, at every
+    /// start of the agent); the same point mounted by another file system is.
+    #[test]
+    fn an_autofs_mount_point_is_never_opened() {
+        let _g = crate::boot::degradation::TEST_LOCK.lock();
+        let t = tempfile::tempdir().unwrap();
+        let (a, info) = (t.path().join("a"), t.path().join("mi"));
+        std::fs::create_dir(&a).unwrap();
+        let line = mount_line(&a);
+        let autofs = line.replace("- tmpfs tmpfs", "- autofs systemd-1");
+        std::fs::write(&info, format!("{autofs}\n")).unwrap();
+        assert_eq!(
+            MountTable::load_from(&info).absolute(root_of(&a), "/f"),
+            None
+        );
+        std::fs::write(&info, format!("{line}\n")).unwrap();
+        assert_eq!(
+            MountTable::load_from(&info).absolute(root_of(&a), "/f"),
+            Some(format!("{}/f", a.display()))
+        );
     }
 
     /// Lot 311 (the review of #538, F1, F2, F6): a FUSE mount — its source

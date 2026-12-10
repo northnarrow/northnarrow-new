@@ -263,7 +263,11 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
     let baseline = northnarrow_watchdog::respawn_gate::Baseline::now();
     let baseline_note = baseline.describe();
     northnarrow_watchdog::respawn_gate::set_baseline(baseline);
-    let mut witness = open_witness(&cli, own_pid, &baseline_note);
+    // a refusal now is recorded only if the first witness tick still finds
+    // it ([`reopen_witness`]): a set that does not admit this watchdog yet
+    // (an upgrade's start of it beside the agent it replaces) admits it then
+    let mut witness = open_witness(&cli, own_pid, &baseline_note, false);
+    let mut witness_said = false;
     let (mut agent_pid, mut agent_pidfd) =
         open_agent_pidfd_with_retry(&cli.agent_pidfile, PIDFD_OPEN_RETRY_DEADLINE, &agent_bin)
             .await
@@ -526,6 +530,13 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
                 if let Some(w) = witness.as_mut() {
                     w.check_head();
                 }
+                reopen_witness(
+                    &cli,
+                    own_pid,
+                    &baseline_note,
+                    &mut witness,
+                    &mut witness_said,
+                );
                 // The re-check of #582 (N2): a change made inside a signed
                 // window becomes the respawn gate's reference, signed
                 adopt_in_window(&cli, &mut witness).await;
@@ -1786,11 +1797,12 @@ async fn exit_cause(
 /// — its key made and published, its chain opened — and, when the agent's
 /// role is already vacated (its holder exited with no watchdog to see it),
 /// a row that says so. `None` when no row can be written: recorded for the
-/// agent to sign (`witness_unavailable`).
+/// agent to sign (`witness_unavailable`) when `record`.
 fn open_witness(
     cli: &Cli,
     own_pid: u32,
     note: &str,
+    record: bool,
 ) -> Option<northnarrow_watchdog::witness::Witness> {
     let holds = hold_record_path(&cli.shutdown_marker);
     match open_noting_patient(cli, own_pid, note) {
@@ -1830,6 +1842,9 @@ fn open_witness(
         }
         Err(e) => {
             error!(target: "watchdog.witness", error = format!("{e:#}"), "the witness is NOT opened: the agent's vacancies are not signed by the watchdog");
+            if !record {
+                return None;
+            }
             let _ = record_hold(
                 &holds,
                 &nn_proto::watchdog_hold::HoldRecord {
@@ -1842,6 +1857,21 @@ fn open_witness(
             );
             None
         }
+    }
+}
+
+/// The witness not open tried again (each witness tick): the first refusal
+/// here is recorded for the agent to sign, none after it in this life.
+fn reopen_witness(
+    cli: &Cli,
+    own_pid: u32,
+    note: &str,
+    witness: &mut Option<northnarrow_watchdog::witness::Witness>,
+    said: &mut bool,
+) {
+    if witness.is_none() {
+        *witness = open_witness(cli, own_pid, note, !*said);
+        *said = true;
     }
 }
 
@@ -2555,6 +2585,46 @@ fn _trait_anchor() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A witness refused at the start is tried again at each witness tick:
+    /// a refusal ended by the first tick is never recorded; one still there
+    /// is recorded once (`witness_unavailable`, High), and the witness opens
+    /// once it can.
+    #[test]
+    fn a_witness_refused_at_the_start_is_opened_again_and_recorded_once() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("witness");
+        let arg = |flag: &str, p: &std::path::Path| [flag.into(), p.as_os_str().to_os_string()];
+        let mut argv = vec![std::ffi::OsString::from("northnarrow-watchdog")];
+        argv.extend(arg("--witness-dir", &dir));
+        argv.extend(arg("--shutdown-marker", &t.path().join("marker")));
+        argv.extend(arg("--bpffs-root", &t.path().join("bpf")));
+        let cli = Cli::try_parse_from(argv).unwrap();
+        let holds = hold_record_path(&cli.shutdown_marker);
+        let recorded = || {
+            std::fs::read_to_string(&holds)
+                .unwrap_or_default()
+                .matches(nn_proto::watchdog_hold::REASON_WITNESS_UNAVAILABLE)
+                .count()
+        };
+        let me = std::process::id();
+        // the chain's directory missing: refused
+        let (mut w, mut said) = (open_witness(&cli, me, "", false), false);
+        assert!(w.is_none());
+        assert_eq!(recorded(), 0, "not recorded at the start");
+        reopen_witness(&cli, me, "", &mut w, &mut said);
+        reopen_witness(&cli, me, "", &mut w, &mut said);
+        assert!(w.is_none());
+        assert_eq!(recorded(), 1, "recorded once");
+        std::fs::create_dir(&dir).unwrap();
+        reopen_witness(&cli, me, "", &mut w, &mut said);
+        assert!(w.is_some(), "opened once it can be");
+        // a refusal ended by the first tick
+        let (mut w, mut said) = (None, false);
+        reopen_witness(&cli, me, "", &mut w, &mut said);
+        assert!(w.is_some());
+        assert_eq!(recorded(), 1, "nothing more recorded");
+    }
 
     /// Lot 2.0: a stop signal that ends the restart loop outside a window
     /// (no grant readable here) and outside the host's shutdown (this
