@@ -631,8 +631,11 @@ fn the_lab_enables_what_it_installs_and_every_upgrade_check_ends_with_a_cold_boo
     let install = section(&lab, "cmd_install() {", "\n}\n");
     // lot 303: the units are started by lab_start_units (a failed start
     // prints why), which the install step calls once install.sh is done
+    let (_, after) = install
+        .split_once("|| die \"install.sh failed (its output above)\"\n")
+        .expect("the install step runs install.sh");
     assert!(
-        install.contains("|| die \"install.sh failed (its output above)\"\n    lab_start_units"),
+        after.ends_with("\n    lab_start_units"),
         "the install step starts the units after install.sh"
     );
     let start = section(&lab, "lab_start_units() {", "\n}\n");
