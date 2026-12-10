@@ -100,7 +100,7 @@ const UIDS_CAP: usize = 256;
 /// Lot 313 (the re-check of #549, R2): where the distributions install the
 /// dynamic loader — recorded with the shells, so a renamed copy of it is
 /// the loader too.
-const LOADER_PATHS: &[&str] = &[
+pub(crate) const LOADER_PATHS: &[&str] = &[
     "/lib64/ld-linux-x86-64.so.2",
     "/lib/ld-linux-aarch64.so.1",
     "/lib/ld-linux-armhf.so.3",
@@ -471,12 +471,6 @@ pub fn installed_under(root: &Path) -> Vec<InstalledImage> {
             }
         }
     }
-    // the dynamic loader (the re-check of #549, R2)
-    paths.extend(
-        LOADER_PATHS
-            .iter()
-            .map(|p| root.join(p.trim_start_matches('/'))),
-    );
     // lot 347: podman's conmon where it is no binary directory's
     paths.extend(
         RUNTIME_EXTRA_PATHS
@@ -492,10 +486,10 @@ pub fn installed_under(root: &Path) -> Vec<InstalledImage> {
         paths.extend(rd.flatten().take(MAX_DIR_ENTRIES).map(|e| e.path()));
     }
     let mut out: Vec<InstalledImage> = Vec::new();
-    for p in paths {
-        let Some(image) = kind_of(&p).and_then(|k| image_of(&p, k, root)) else {
-            continue;
-        };
+    let found = paths
+        .iter()
+        .filter_map(|p| kind_of(p).and_then(|k| image_of(p, k, root)));
+    for image in loaders_under(root).into_iter().chain(found) {
         if !out.iter().any(|i| i.id == image.id) {
             out.push(image);
         }
@@ -526,13 +520,32 @@ pub fn record_loaders_if_unknown(root: &Path, id: (u64, u64)) -> usize {
     {
         return 0;
     }
-    LOADER_PATHS
-        .iter()
-        .map(|p| root.join(p.trim_start_matches('/')))
-        .filter_map(|p| kind_of(&p).and_then(|k| image_of(&p, k, root)))
-        .filter(|i| i.kind == ProgramKind::Loader)
+    loaders_under(root)
+        .into_iter()
         .filter(|i| program_identity::record_installed(i.clone()))
         .count()
+}
+
+/// The dynamic loader at each of the distributions' loader paths under
+/// `root`: the file the path resolves to, whatever that file's name
+/// (Debian's musl links `ld-musl-x86_64.so.1` to `libc.so`), recorded at
+/// the path's own name in its directory — musl's or glibc's by that name
+/// (`program_identity::system_loader`).
+fn loaders_under(root: &Path) -> Vec<InstalledImage> {
+    LOADER_PATHS
+        .iter()
+        .filter_map(|p| {
+            let p = root.join(p.trim_start_matches('/'));
+            let named = std::fs::canonicalize(p.parent()?)
+                .ok()?
+                .join(p.file_name()?);
+            let image = image_of(&p, ProgramKind::Loader, root)?;
+            Some(InstalledImage {
+                path: named.to_string_lossy().into_owned(),
+                ..image
+            })
+        })
+        .collect()
 }
 
 /// When [`record_loaders_if_unknown`] last read the loaders.
@@ -3799,8 +3812,11 @@ mod tests {
         let x32 = put(r, "/libx32/ld-linux-x32.so.2", b"x32 loader");
         let lib32 = put(r, "/lib32/ld-linux.so.2", b"lib32 loader");
         let i386 = put(r, "/lib/i386-linux-gnu/ld-linux.so.2", b"i386 loader");
+        // Debian's musl, its loader path a link to `libc.so`
+        let musl = put(r, "/usr/lib/x86_64-linux-musl/libc.so", b"musl loader");
+        symlink(&musl, r.join("lib/ld-musl-x86_64.so.1")).unwrap();
         let got = installed_under(r);
-        for f in [x32, lib32, i386] {
+        for f in [x32, lib32, i386, musl.clone()] {
             let id = kernel_id(&std::fs::metadata(&f).unwrap());
             assert!(
                 got.iter()
@@ -3809,6 +3825,14 @@ mod tests {
                 f.display()
             );
         }
+        // musl's by the loader path's name (`program_identity::system_loader`)
+        let id = kernel_id(&std::fs::metadata(&musl).unwrap());
+        let musl = got.iter().find(|i| i.id == id).unwrap();
+        assert!(
+            musl.path.ends_with("/lib/ld-musl-x86_64.so.1"),
+            "{}",
+            musl.path
+        );
     }
 
     /// The re-check of #549 (R2): the installed dynamic loader is recorded,

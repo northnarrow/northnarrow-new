@@ -437,6 +437,21 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     other services no longer takes the units' share (one half at most
     against both default slices, two thirds against one).
 #### Fixed
+- Lot 2.8l: **a loader known by its file; a manual dracut rebuild stays
+  quiet.** A dynamic loader whose file has no loader's name — Debian's
+  optional musl (`libc.so` behind `/lib/ld-musl-x86_64.so.1`), glibc
+  before 2.34 in a container (`ld-2.NN.so`) — ran its program with no
+  verdict. It is now known by its device and inode (the host's loader
+  paths whatever their file's name, the exec pump's identity in
+  tracepoint mode too; a container's or a chroot's own loader paths,
+  resolved in its root at the exec), and what it runs is judged as
+  through the named loaders; musl's `ldd` mode is read as musl reads it
+  (a name ending in `ldd`: Debian's `musl-ldd`, Low). A manual `dracut -f` (dracut 106 and later,
+  dracut-ng) no longer raises ENGAGED for 24 h: the mass-write arm does
+  not count the packaged `strip`, run by root, rewriting the files dracut
+  staged in its root-private staging tree (that posture change was this
+  arm's, not `R003`'s). `R011` records dracut's `modprobe` listing in a
+  manual rebuild Low (it was High), as in a package transaction.
 - Lot 2.8j: **ordinary system work no longer raises false alarms or false
   kills.** Each case is narrowed by the identity and the context of the
   program that does the work, never by silencing the rule; a test checks

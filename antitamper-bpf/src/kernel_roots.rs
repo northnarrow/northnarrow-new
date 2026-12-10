@@ -2108,6 +2108,15 @@ pub fn link_target(path: &Path) -> io::Result<(File, Cached)> {
     Ok((f, c))
 }
 
+/// `rel` opened `O_PATH` (links followed) with the directory `root` as the
+/// root a process has there — an absolute link resolved from it, a `..`
+/// never above it, as the kernel resolves names for that process — and
+/// never across a mount: nothing is asked of a file system but `root`'s.
+pub fn open_in_root(root: &File, rel: &Path) -> io::Result<File> {
+    let resolve = libc::RESOLVE_IN_ROOT | libc::RESOLVE_NO_XDEV | libc::RESOLVE_NO_MAGICLINKS;
+    openat2(root, rel, libc::O_PATH, resolve)
+}
+
 /// Lot 366: what [`walk_judged`] reached: the file (`O_PATH`), its cached
 /// identity, its path from the walk's start, and whether it, every
 /// directory on that path and the start are the start's owner's (root's,
@@ -3698,5 +3707,28 @@ mod tests {
         assert_eq!((c.ino, c.is_dir()), (m.ino(), true));
         assert!(link_target(Path::new("/proc/self/root/etc")).is_err());
         assert!(link_target(Path::new("/proc/self/exe/x")).is_err());
+    }
+
+    /// Named test: a name opened in a directory taken as a process's
+    /// root — an absolute link resolved from that root, a `..` stopped at
+    /// it — and never across a mount (`/proc` below `/`).
+    #[test]
+    fn a_name_is_opened_in_a_root_of_its_own_and_never_across_a_mount() {
+        use std::os::unix::fs::MetadataExt;
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        std::fs::create_dir(r.join("lib")).unwrap();
+        std::fs::write(r.join("lib/ld-2.31.so"), b"ld").unwrap();
+        std::os::unix::fs::symlink("/lib/ld-2.31.so", r.join("abs")).unwrap();
+        std::os::unix::fs::symlink("../../../lib/ld-2.31.so", r.join("lib/up")).unwrap();
+        let root = File::open(r).unwrap();
+        let ino = std::fs::metadata(r.join("lib/ld-2.31.so")).unwrap().ino();
+        for name in ["abs", "lib/up"] {
+            let f = open_in_root(&root, Path::new(name)).unwrap();
+            assert_eq!(cached(&f).unwrap().ino, ino, "{name}");
+        }
+        let slash = File::open("/").unwrap();
+        let e = open_in_root(&slash, Path::new("proc/version")).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EXDEV));
     }
 }

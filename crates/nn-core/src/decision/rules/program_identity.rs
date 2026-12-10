@@ -169,15 +169,16 @@ pub(crate) fn base_of(path: &str) -> &str {
 }
 
 /// The review of #578 (P3): musl's dynamic loader run as `ldd` (its
-/// `argv[0]`'s name), which lists its operand's libraries and runs nothing
-/// — the loader by the kernel's file (the LSM hook's, or the pump's
-/// `/proc/<pid>/exe`), musl's by that file's name in a root-owned tree.
+/// `argv[0]` ends with `ldd`, as musl reads it: Debian's `musl-ldd`), which
+/// lists its operand's libraries and runs nothing — the loader by the
+/// kernel's file (the LSM hook's, or the pump's `/proc/<pid>/exe`), musl's
+/// by that file's name in a root-owned tree.
 pub fn musl_ldd(event: &Event) -> bool {
     let Event::ProcessSpawn { argv, .. } = event else {
         return false;
     };
     system_loader(event) == Some(SystemLoader::Musl)
-        && argv.first().is_some_and(|a| base_of(a) == "ldd")
+        && argv.first().is_some_and(|a| a.ends_with("ldd"))
 }
 
 /// The review of #578 (re-check 1, R1-1): the C library whose dynamic
@@ -199,8 +200,8 @@ pub enum SystemLoader {
 /// loader the system installed ([`installed_image`]: the distributions'
 /// loader paths, recorded at the agent's start, every minute and when an
 /// exec of a loader not known yet is read), in a root-owned system tree,
-/// neither a memfd nor unlinked — musl's by the installed file's name
-/// (`ld-musl-*`), glibc's any other. Lot 2.8j (the re-check 1 of #690,
+/// neither a memfd nor unlinked — musl's by the name of the loader path it
+/// was recorded at (`ld-musl-*`), glibc's any other. Lot 2.8j (the re-check 1 of #690,
 /// N1): it was the executed file's PATH in a system tree — a program named
 /// `ld.so` where a user can place one (`/nix/store`, `/opt`) passed. `None`
 /// for any other file, one known by its name only: what such a program
@@ -848,8 +849,9 @@ pub fn loader_operand_at(event: &Event) -> Option<usize> {
     else {
         return None;
     };
+    use common::wire::exe::exe_flags::{KNOWN, PROC_EXE};
     let loader = matches!(copy_of(event), Some(ProgramKind::Loader))
-        || (exe.has(common::wire::exe::exe_flags::KNOWN)
+        || (exe.flags & (KNOWN | PROC_EXE) != 0
             && installed_kind((exe.dev, exe.ino)) == Some(ProgramKind::Loader))
         || ProgramKind::of_name(exe.path_or(filename)) == Some(ProgramKind::Loader);
     loader
