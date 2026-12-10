@@ -924,7 +924,19 @@ not cause as an incident.
   unpack after such a pre-unpack step fails, the gate stays — the agent
   runs on, but is not started again should it stop — until the next
   boot, or until an `install.sh` run or the next package operation's
-  pre-unpack step lifts it beside the running agent. Between apt's two
+  pre-unpack step lifts it beside the running agent. When that unpack had
+  put the new watchdog in place (an rpm upgrade, or a deb unpacked and not
+  configured), the next package operation cannot hand over (it keeps the
+  earlier unpack's files for the running agent), and once the gate goes
+  the restart loop it held starts that watchdog beside the running agent,
+  before the stop, which cannot end it: the operation fails before it
+  replaces anything (`northnarrow-watchdog still runs after the stop`), the
+  package's hook starts the agent again on the files in place (checked
+  against their pending install manifest), and NN-L-BPF-002 (High: the
+  agent takes its role after its holder exited) and `witness_unavailable`
+  (High) are recorded; run the package command again. An uninstall after
+  such a gate removes it too, and then meets the restart loop as above.
+  Between apt's two
   dpkg runs (the unpack, then the configure step) that gate stands beside
   the running agent, whose round reports it (`upgrade_rollback_lock`, not
   High). After an upgrade from such a
@@ -945,7 +957,8 @@ not cause as an incident.
   (lot 2.8m) six upgrades from such a watchdog completed, one of them with
   the new watchdog's witness refused;
   the removal of a release whose watchdog exits at its start left the
-  agent active.
+  agent active; (lot 2.8m round 3) such a retry refused at its stop, both
+  units running after it.
 - **A rollback cut short is not resumed (lot 2.8i).** From its take-down
   until the previous files are back, a failed upgrade's rollback keeps our
   units from starting (the gate above); a full reboot lifts it, a
