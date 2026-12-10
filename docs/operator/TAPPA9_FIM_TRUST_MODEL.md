@@ -193,6 +193,15 @@ with other bytes (rewritten in place): High, as before. And the size a file
 had when it was watched is read before the kernel watches its inode (it was
 read after: an append landing in between was measured in it).
 
+Lot 2.8o: the audit daemon's appends to its own log take the same carve-out
+— AlmaLinux 9's `auditd` (root, `O_APPEND`) never closes
+`/var/log/audit/audit.log` either, and at every start of the agent its
+baseline read emitted them, judged a truncation (High). Its image
+(`/usr/sbin/auditd`, kernel-resolved) under `/var/log/audit/` only, with the
+kernel's record of its `O_APPEND` writes alone, the file grown or the same
+bytes read: no record. Elsewhere, without that record, a shrink, or another
+writer of its log: High.
+
 Lot 351 (the review of #559, F1): the drain drops a record as a no-op when
 the content it reads matches the start's signed baseline (a `touch`). The
 baseline is the start's, not the last state the drain saw: a log truncated
