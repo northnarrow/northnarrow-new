@@ -3685,9 +3685,262 @@ impl<H: PostureHost> Rule for LogRotation<H> {
     }
 }
 
+/// Lot 2.8j: where the distributions install libutempter's helper — the
+/// setgid `utmp` program that `script`, `tmux`, `screen` and terminal
+/// emulators run to add and remove the login record of their pseudo-terminal
+/// (Fedora, RHEL and AlmaLinux; Debian and Ubuntu, multiarch; openSUSE and
+/// Arch).
+pub const UTEMPTER_EXES: &[&str] = &[
+    "/usr/libexec/utempter/utempter",
+    "/usr/lib/x86_64-linux-gnu/utempter/utempter",
+    "/usr/lib/aarch64-linux-gnu/utempter/utempter",
+    "/usr/lib/utempter/utempter",
+];
+
+/// Lot 2.8j (AlmaLinux 9, the lab of lot 2.8e: NN-L-FIM-019 High on
+/// `utempter`) — libutempter's helper appending its login records is no
+/// tamper.
+///
+/// `script -qec` (the terminal an operator gives `install.sh`), `tmux`,
+/// `screen` and terminal emulators run the packaged `utempter`, which
+/// appends the login record of their pseudo-terminal to `/var/log/wtmp`
+/// (an `add`, then a `del`: each a whole record). It is not in the login
+/// machinery [`OwnClient`] exempts by name, so every such terminal drew
+/// NN-L-FIM-019 High and a kill of the helper — under `enforcing`, the
+/// terminal's own helper. The write has no verdict when both hold:
+///
+/// - the writer executed the helper (a binary, no interpreter) at its
+///   packaged path ([`UTEMPTER_EXES`]), and the image the kernel
+///   executed is the file there — its device and inode
+///   ([`AuthSessionTracker::ran_host_file`]): a copy, a renamed or a
+///   replaced binary is not;
+/// - the write grew the file by whole login records since the drain last
+///   read it ([`super::unit_writers::appended_whole_records`]): what the
+///   helper writes. A truncation, a rewrite of the same size or a part of a
+///   record keeps the High kill, whoever wrote it.
+///
+/// - the review of #690 (F4a): the kernel's record says the helper made
+///   EVERY write since the file's last record ([`FimEvent::one_writer`]):
+///   the drain credits a mark's last writer with all of it, so a rewrite of
+///   earlier records by another process followed by the helper's append
+///   (one `script -qc true /dev/null`) is no helper's append.
+///
+/// What it trusts: the packaged helper only appends the record of the
+/// caller's own pseudo-terminal; erasing or rewriting earlier records — the
+/// tamper NN-L-FIM-019 is for — is no append. Residual: the marker's (a
+/// write racing another's can be lost from it); a login's own write in the
+/// same mark as a terminal's helper keeps the record (two writers).
+pub struct UtmpHelperAppend<H: PostureHost> {
+    inner: Box<dyn Rule>,
+    lineage: AuthSessionTracker<H>,
+}
+
+impl<H: PostureHost> UtmpHelperAppend<H> {
+    pub fn new(inner: Box<dyn Rule>, lineage: AuthSessionTracker<H>) -> Self {
+        Self { inner, lineage }
+    }
+
+    /// `fe` is the packaged `utempter`'s append of whole records.
+    fn helper_append(&self, fe: &FimEvent) -> bool {
+        use crate::posture::lineage::AsOf;
+        if !fe.one_writer || !super::unit_writers::appended_whole_records(fe) {
+            return false;
+        }
+        let as_of = AsOf::judged(fe.timestamp_ns);
+        let Some(id) = self.lineage.exec_identity(fe.modifier_pid, as_of) else {
+            return false;
+        };
+        let exe = id.exe.to_string_lossy();
+        UTEMPTER_EXES.contains(&exe.as_ref())
+            && self.lineage.ran_host_file(fe.modifier_pid, as_of, &exe)
+    }
+}
+
+impl<H: PostureHost> Rule for UtmpHelperAppend<H> {
+    fn id(&self) -> &'static str {
+        self.inner.id()
+    }
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    fn category(&self) -> &'static str {
+        self.inner.category()
+    }
+    fn attack(&self) -> &'static [AttackRef] {
+        self.inner.attack()
+    }
+    fn evaluate(&self, event: &Event) -> Option<Verdict> {
+        let verdict = self.inner.evaluate(event)?;
+        match event {
+            Event::Fim(fe) if self.helper_append(fe) => None,
+            _ => Some(verdict),
+        }
+    }
+}
+
+/// Lot 2.8j: where the distributions install dracut's installer helper.
+pub const DRACUT_INSTALL_EXES: &[&str] = &[
+    "/usr/lib/dracut/dracut-install",
+    "/lib/dracut/dracut-install",
+];
+
+/// Lot 2.8j: the staging directory dracut builds an image in
+/// (`mktemp -d -p "$TMPDIR" -t dracut.XXXXXX`, `$TMPDIR` its `tmpdir`,
+/// `/var/tmp` by default, or `/tmp`; dracut-ng's template is
+/// `dracut.dXXXXXX` — Ubuntu 26.04's dracut 110, measured in the lab:
+/// `/var/tmp/dracut.dWP9CVF`) and the image's root under it: `fe`'s path
+/// lies in `<tmp>/dracut.<6 letters or digits>/initramfs/` or
+/// `<tmp>/dracut.d<6 letters or digits>/initramfs/`. The staging
+/// directory, for the caller to check it is root's.
+pub fn dracut_staging_dir(path: &str) -> Option<&str> {
+    let rest = ["/var/tmp/", "/tmp/"]
+        .iter()
+        .find_map(|t| path.strip_prefix(t).map(|r| (t.len(), r)))?;
+    let (tmp_len, rest) = rest;
+    let name = rest.strip_prefix("dracut.")?;
+    let (suffix, image) = name.split_at(name.find('/')?);
+    // mktemp's six random letters or digits, after dracut-ng's `d`
+    let random = match suffix.len() {
+        6 => suffix,
+        7 => suffix.strip_prefix('d')?,
+        _ => return None,
+    };
+    if !random.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let file = image.strip_prefix("/initramfs/")?;
+    if file.is_empty()
+        || file
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == "..")
+    {
+        return None;
+    }
+    path.get(..tmp_len + "dracut.".len() + suffix.len())
+}
+
+/// Lot 2.8j (AlmaLinux 9, the labs of lots 2.8g and 2.8h: NN-L-FIM-025
+/// High, a `StripFileCapability`, on
+/// `/var/tmp/dracut.*/initramfs/usr/bin/arping`) — dracut copying a host
+/// binary with its file capability into the image it builds.
+///
+/// `dracut-install` copies each binary the image needs with its extended
+/// attributes, so `arping`'s `cap_net_raw` comes along into the staging
+/// tree: NN-L-FIM-025 recorded a grant and stripped it from the image's
+/// copy at every initramfs built outside a package transaction (a kernel
+/// install's is one: Low there). The grant has no verdict when all of this
+/// holds:
+///
+/// - the file lies in dracut's staging tree ([`dracut_staging_dir`]:
+///   `<tmp>/dracut.XXXXXX/initramfs/…`) and that staging directory is
+///   root's and open to no one else
+///   ([`AuthSessionTracker::is_root_private_host_dir`]: the 0700 `mktemp
+///   -d` makes; the review of #690, F4b: a 0755 one root prepared would
+///   leave the copy within every user's reach);
+/// - the writer runs dracut's helper itself at its packaged path
+///   ([`DRACUT_INSTALL_EXES`]: the image the kernel executed is the file
+///   there, [`AuthSessionTracker::ran_host_file`]), executed by root — or
+///   (the review of #690, F5: the helper's fallback when the file system
+///   cannot clone, ext4's) the packaged `cp` ([`DRACUT_CP_EXES`], by its
+///   file too, as root) that such a run forked and executed directly
+///   ([`AuthSessionTracker::fork_parent`]);
+/// - the capability is one a package gives its own helpers
+///   ([`super::file_caps::package_may_lower`]: `cap_net_raw`,
+///   `cap_net_admin`, …), on the host's namespace (a namespaced grant is
+///   the rule's own record).
+///
+/// Anything else keeps the rule's verdict: a grant of a capability
+/// equivalent to root (`cap_setuid`, `cap_sys_admin`, every capability) in
+/// that tree, a grant by another program (`setcap`, a `cp` the helper did
+/// not run, python) or a copy of the helper, a file outside the image's
+/// root, a staging directory another account can write or reach. What it trusts: root's run of the packaged
+/// helper copies files with the capabilities they already carry on the
+/// host, into a directory only root can reach.
+/// Lot 2.8j (the review of #690, F5): where the distributions install
+/// coreutils' `cp`, which `dracut-install` runs (`execlp`) when it cannot
+/// clone a file.
+pub const DRACUT_CP_EXES: &[&str] = &["/usr/bin/cp", "/bin/cp"];
+
+pub struct InitramfsStagingCopy<H: PostureHost> {
+    inner: Box<dyn Rule>,
+    lineage: AuthSessionTracker<H>,
+}
+
+impl<H: PostureHost> InitramfsStagingCopy<H> {
+    pub fn new(inner: Box<dyn Rule>, lineage: AuthSessionTracker<H>) -> Self {
+        Self { inner, lineage }
+    }
+
+    /// `fe` is dracut's own copy of a capability into its image.
+    fn dracut_copy(&self, fe: &FimEvent) -> bool {
+        use crate::posture::lineage::AsOf;
+        // a grant's capability (the rule judges no other operation)
+        let Some(cap) = fe.capability else {
+            return false;
+        };
+        if cap.namespaced || !super::file_caps::package_may_lower(cap.permitted) {
+            return false;
+        }
+        let Some(staging) = dracut_staging_dir(&fe.path) else {
+            return false;
+        };
+        if !self.lineage.is_root_private_host_dir(staging) {
+            return false;
+        }
+        let as_of = AsOf::judged(fe.timestamp_ns);
+        let pid = fe.modifier_pid;
+        if self.root_runs(pid, as_of, DRACUT_INSTALL_EXES) {
+            return true;
+        }
+        // the review of #690 (F5): the helper's `cp`, forked and executed
+        // directly by a verified run of it
+        self.root_runs(pid, as_of, DRACUT_CP_EXES)
+            && self.lineage.fork_parent(pid, as_of).is_some_and(|helper| {
+                self.lineage.parent_identity(pid, as_of).is_some_and(|p| {
+                    DRACUT_INSTALL_EXES.contains(&p.exe.to_string_lossy().as_ref())
+                }) && self.root_runs(helper, as_of, DRACUT_INSTALL_EXES)
+            })
+    }
+
+    /// `pid` runs, as of `as_of`, one of `exes` (the host's file at that
+    /// path, by the image the kernel executed), executed by root.
+    fn root_runs(&self, pid: u32, as_of: crate::posture::lineage::AsOf, exes: &[&str]) -> bool {
+        let Some(id) = self.lineage.exec_identity(pid, as_of) else {
+            return false;
+        };
+        let exe = id.exe.to_string_lossy();
+        exes.contains(&exe.as_ref())
+            && self.lineage.ran_host_file(pid, as_of, &exe)
+            && self.lineage.exec_uid(pid, as_of) == Some(0)
+    }
+}
+
+impl<H: PostureHost> Rule for InitramfsStagingCopy<H> {
+    fn id(&self) -> &'static str {
+        self.inner.id()
+    }
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    fn category(&self) -> &'static str {
+        self.inner.category()
+    }
+    fn attack(&self) -> &'static [AttackRef] {
+        self.inner.attack()
+    }
+    fn evaluate(&self, event: &Event) -> Option<Verdict> {
+        let verdict = self.inner.evaluate(event)?;
+        match event {
+            Event::Fim(fe) if self.dracut_copy(fe) => None,
+            _ => Some(verdict),
+        }
+    }
+}
+
 /// Lot 340: NN-L-FIM-005 and NN-L-FIM-019 as the rule set wires them — in
-/// [`LogRotation`] (and -019 in [`OwnClient`] over the login machinery) —
-/// for [`fim_rules_with_lineage`] and its tests.
+/// [`LogRotation`] (and -019 in [`OwnClient`] over the login machinery;
+/// lot 2.8j: in [`UtmpHelperAppend`] for libutempter's helper) — for
+/// [`fim_rules_with_lineage`] and its tests.
 pub(crate) fn log_rules<H: PostureHost>(
     syslog_uid: Option<u32>,
     lineage: &AuthSessionTracker<H>,
@@ -3698,7 +3951,11 @@ pub(crate) fn log_rules<H: PostureHost>(
     [
         rotated(Box::new(NnLFim005LogTruncated::new(syslog_uid))),
         rotated(Box::new(OwnClient::new(
-            Box::new(NnLFim019WtmpBtmpTampered),
+            // lot 2.8j: libutempter's packaged helper appending its records
+            Box::new(UtmpHelperAppend::new(
+                Box::new(NnLFim019WtmpBtmpTampered),
+                lineage.clone(),
+            )),
             LOGIN_RECORD_WRITERS,
             lineage.clone(),
         ))),
@@ -3821,7 +4078,11 @@ pub fn fim_rules_with_lineage<H: DecisionHost>(
         Box::new(InteractiveAdmin::new(
             Box::new(
                 PackageManaged::new(
-                    Box::new(NnLFim025FileCapabilityGranted::<H>::new(installer_override)),
+                    // lot 2.8j: dracut's own copy into the image it builds
+                    Box::new(InitramfsStagingCopy::new(
+                        Box::new(NnLFim025FileCapabilityGranted::<H>::new(installer_override)),
+                        lineage.clone(),
+                    )),
                     lineage.clone(),
                 )
                 .with_floor(|fe| {
@@ -3884,6 +4145,7 @@ mod tests {
             is_dir: false,
             moved_in: false,
             appends_only: false,
+            one_writer: false,
             truncated_by_another: false,
             unchanged_since_read: false,
             renamed_away: false,
@@ -3925,6 +4187,7 @@ mod tests {
             is_dir: false,
             moved_in: false,
             appends_only: false,
+            one_writer: false,
             truncated_by_another: false,
             unchanged_since_read: false,
             renamed_away: false,
@@ -3959,6 +4222,7 @@ mod tests {
             is_dir: false,
             moved_in: false,
             appends_only: false,
+            one_writer: false,
             truncated_by_another: false,
             unchanged_since_read: false,
             renamed_away: false,
@@ -4883,6 +5147,7 @@ mod tests {
             is_dir: false,
             moved_in: false,
             appends_only: false,
+            one_writer: false,
             truncated_by_another: false,
             unchanged_since_read: false,
             renamed_away: false,
@@ -5640,6 +5905,7 @@ mod tests {
             is_dir: false,
             moved_in: false,
             appends_only: false,
+            one_writer: false,
             truncated_by_another: false,
             unchanged_since_read: false,
             renamed_away: false,
@@ -7779,12 +8045,367 @@ mod tests {
 
         /// `e` (a write) as an append of `records` login records to a file
         /// of 4096 bytes.
+        /// `e` grew its file by `records` login records, every write since
+        /// its last record by its writer alone (the kernel's one-writer
+        /// record, as the helper's own append has it).
         fn appended(mut e: Event, records: u64) -> Event {
             if let Event::Fim(fe) = &mut e {
                 fe.baseline_size = Some(4096);
                 fe.new_size = Some(4096 + records * crate::fim::unit_writers::UTMP_RECORD_LEN);
+                fe.one_writer = true;
             }
             e
+        }
+
+        const UTEMPTER: &str = "/usr/libexec/utempter/utempter";
+        const DRACUT_INSTALL: &str = "/usr/lib/dracut/dracut-install";
+        const STAGING: &str = "/var/tmp/dracut.Ab12Cd";
+        const CP: &str = "/usr/bin/cp";
+
+        /// Lot 2.8j's processes, beside [`tracker`]'s (an empty `/proc`):
+        /// - 560: the packaged `utempter`, run by a user's `script`;
+        /// - 561: a copy of it in /tmp, named `utempter`;
+        /// - 562: a file at its packaged path, another inode (replaced);
+        /// - 563: python running a script at /tmp named `utempter`;
+        /// - 570: the packaged `dracut-install`, as root;
+        /// - 571: the packaged `dracut-install`, as a user;
+        /// - 572: a copy of `dracut-install` in /tmp, as root;
+        /// - 573: the packaged `setcap`, as root;
+        /// - 574: the packaged `cp`, forked and executed by 570 (the
+        ///   helper's fallback);
+        /// - 575: the packaged `cp`, forked by 571 (the helper as a user);
+        /// - 576: the packaged `cp`, run by root from PID 1's tree;
+        /// - 577: a copy of `cp` in /tmp, forked by 570;
+        /// - 578: the packaged `cp` under 570, not its fork's first exec;
+        /// - 579: the packaged `cp`, forked by 570, as a user;
+        /// - 581: the packaged `cp`, forked by 580 before 580 executed the
+        ///   packaged helper (a shell when it forked).
+        fn helpers_tracker() -> (tempfile::TempDir, Tracker) {
+            let (tmp, t) = tracker();
+            IdTestHost::set_file_id(UTEMPTER, Some((STAT_DEV, 4300)));
+            IdTestHost::set_file_id(DRACUT_INSTALL, Some((STAT_DEV, 4400)));
+            IdTestHost::set_file_id("/usr/sbin/setcap", Some((STAT_DEV, 4500)));
+            IdTestHost::set_file_id(CP, Some((STAT_DEV, 4600)));
+            IdTestHost::set_dir_root_private(STAGING, true);
+            let mut start = 60 * S;
+            let mut ingest_under = |pid, (ppid, forker), exe: &str, argv: &[&str], id, uid| {
+                start += S;
+                let mut e = exec(pid, ppid, exe, argv, id, forker, start);
+                if let Event::ProcessSpawn { uid: u, .. } = &mut e {
+                    *u = uid;
+                }
+                assert!(t.ingest_spawn_event(&e));
+            };
+            let mut ingest = |pid, exe: &str, argv: &[&str], id, uid| {
+                ingest_under(pid, (1, 1), exe, argv, id, uid)
+            };
+            ingest(560, UTEMPTER, &["utempter", "add"], (KDEV, 4300), 1000);
+            ingest(561, "/tmp/utempter", &["utempter"], (9, 61), 1000);
+            ingest(562, UTEMPTER, &["utempter", "add"], (KDEV, 62), 1000);
+            ingest(
+                563,
+                "/usr/bin/python3.12",
+                &["python3", "/tmp/utempter"],
+                (8, 63),
+                1000,
+            );
+            ingest(570, DRACUT_INSTALL, &["dracut-install"], (KDEV, 4400), 0);
+            ingest(571, DRACUT_INSTALL, &["dracut-install"], (KDEV, 4400), 1000);
+            ingest(572, "/tmp/dracut-install", &["dracut-install"], (9, 72), 0);
+            ingest(573, "/usr/sbin/setcap", &["setcap"], (KDEV, 4500), 0);
+            let cp = &["cp", "--reflink=auto", "-fL", "a", "b"][..];
+            ingest_under(574, (570, 570), CP, cp, (KDEV, 4600), 0);
+            ingest_under(575, (571, 571), CP, cp, (KDEV, 4600), 0);
+            ingest_under(576, (1, 1), CP, cp, (KDEV, 4600), 0);
+            ingest_under(577, (570, 570), "/tmp/cp", cp, (9, 77), 0);
+            ingest_under(578, (570, 0), CP, cp, (KDEV, 4600), 0);
+            ingest_under(579, (570, 570), CP, cp, (KDEV, 4600), 1000);
+            // 580 runs a shell, forks 581 into the packaged cp, then
+            // executes the packaged helper
+            ingest_under(580, (1, 1), "/usr/bin/bash", &["bash"], (KDEV, 4700), 0);
+            ingest_under(581, (580, 580), CP, cp, (KDEV, 4600), 0);
+            ingest_under(
+                580,
+                (1, 1),
+                DRACUT_INSTALL,
+                &["dracut-install"],
+                (KDEV, 4400),
+                0,
+            );
+            (tmp, t)
+        }
+
+        /// Named test (lot 2.8j, AlmaLinux 9: NN-L-FIM-019 High and a kill
+        /// of `utempter`, the helper of `script -qec` — the terminal an
+        /// operator gives `install.sh` — of `tmux` and `screen`): the
+        /// packaged helper appending whole login records to wtmp has no
+        /// verdict (fails on main: High, KillProcess).
+        #[test]
+        fn the_packaged_utempter_appending_login_records_is_no_tamper() {
+            let (_tmp, t) = helpers_tracker();
+            let [_, fim019] = log_rules(None, &t);
+            for records in [1, 2] {
+                let e = appended(write("/var/log/wtmp", 560, "utempter"), records);
+                assert!(
+                    fim019.evaluate(&e).is_none(),
+                    "{records}: {:?}",
+                    fim019.evaluate(&e).map(|v| v.reasoning)
+                );
+            }
+        }
+
+        /// Lot 2.8j (named): the malicious variants of the same rule keep
+        /// the High kill — the packaged helper's write that is no append of
+        /// whole records (a truncation, a rewrite of the same size, a part
+        /// of a record, unknown sizes), its append after another writer's
+        /// write in the same mark (the review of #690, F4a; on 9dd1c456 the
+        /// drain's credit to the last writer let it through), a copy of the helper, a replaced
+        /// file at its path, a script named after it, another packaged
+        /// program, a writer whose exec was never seen, and with no packaged
+        /// file to compare with.
+        #[test]
+        fn a_write_of_wtmp_that_is_not_the_packaged_utempter_s_append_keeps_the_kill() {
+            let (_tmp, t) = helpers_tracker();
+            let [_, fim019] = log_rules(None, &t);
+            let kill = |e: &Event, what: &str| {
+                let v = fim019.evaluate(e).expect("fires");
+                assert_eq!(
+                    (v.action.clone(), v.severity),
+                    (ResponseAction::KillProcess, Severity::High),
+                    "{what}: {}",
+                    v.reasoning
+                );
+            };
+            let mut shapes = vec![
+                ("truncation", write("/var/log/wtmp", 560, "utempter")),
+                ("same size", {
+                    let mut e = write("/var/log/wtmp", 560, "utempter");
+                    if let Event::Fim(fe) = &mut e {
+                        fe.new_size = Some(4096);
+                    }
+                    e
+                }),
+                ("a part of a record", {
+                    let mut e = appended(write("/var/log/wtmp", 560, "utempter"), 1);
+                    if let Event::Fim(fe) = &mut e {
+                        fe.new_size = fe.new_size.map(|n| n - 1);
+                    }
+                    e
+                }),
+                ("unknown sizes", {
+                    let mut e = write("/var/log/wtmp", 560, "utempter");
+                    if let Event::Fim(fe) = &mut e {
+                        (fe.baseline_size, fe.new_size) = (None, None);
+                    }
+                    e
+                }),
+                // the review of #690 (F4a): another process's rewrite in the
+                // same dirty mark, the helper's append last (the drain
+                // credits the last writer with all of it)
+                ("another writer in the mark", {
+                    let mut e = appended(write("/var/log/wtmp", 560, "utempter"), 1);
+                    if let Event::Fim(fe) = &mut e {
+                        fe.one_writer = false;
+                    }
+                    e
+                }),
+            ];
+            for (pid, what) in [
+                (561, "a copy in /tmp"),
+                (562, "a replaced file at its path"),
+                (563, "a script named utempter"),
+                (573, "another packaged program"),
+                (599, "an exec never seen"),
+            ] {
+                shapes.push((what, appended(write("/var/log/wtmp", pid, "utempter"), 1)));
+            }
+            for (what, e) in &shapes {
+                kill(e, what);
+            }
+            IdTestHost::set_file_id(UTEMPTER, None);
+            kill(
+                &appended(write("/var/log/wtmp", 560, "utempter"), 1),
+                "no packaged file",
+            );
+        }
+
+        /// A capability grant of `permitted` on `path` by `pid`.
+        fn grant(path: &str, pid: u32, permitted: u64) -> Event {
+            let mut e = written_by(FimOp::CapabilitySet, path, pid, "dracut-install");
+            if let Event::Fim(fe) = &mut e {
+                fe.timestamp_ns = 100 * S;
+                fe.capability = Some(nn_model::telemetry::FileCapability {
+                    permitted,
+                    effective: false,
+                    namespaced: false,
+                });
+            }
+            e
+        }
+
+        fn fim025(t: &Tracker) -> InitramfsStagingCopy<IdTestHost> {
+            type Host = crate::posture::host::testing::TestHost;
+            InitramfsStagingCopy::new(
+                Box::new(super::super::NnLFim025FileCapabilityGranted::<Host>::new(
+                    Host::inert_installer_window(),
+                )),
+                t.clone(),
+            )
+        }
+
+        /// Named test (lot 2.8j, AlmaLinux 9: NN-L-FIM-025 High and a
+        /// `StripFileCapability` on `/var/tmp/dracut.*/initramfs/usr/bin/
+        /// arping` at every initramfs built outside a package transaction):
+        /// the packaged `dracut-install`, as root, copying a binary with a
+        /// package's narrow capability into its root-only staging tree has
+        /// no verdict (fails on main: High, StripFileCapability). The
+        /// review of #690 (F5): nor does the packaged `cp` the helper forks
+        /// and executes when the file system cannot clone (ext4's: Ubuntu
+        /// 26.04's dracut; High on 9dd1c456).
+        #[test]
+        fn dracut_copying_a_capability_into_its_image_is_no_grant() {
+            let (_tmp, t) = helpers_tracker();
+            let r = fim025(&t);
+            for (path, caps, pid) in [
+                ("/initramfs/usr/bin/arping", 1 << 13, 570),
+                ("/initramfs/usr/sbin/clockdiff", (1 << 13) | (1 << 12), 570),
+                ("/initramfs/usr/bin/arping", 1 << 13, 574),
+            ] {
+                let e = grant(&format!("{STAGING}{path}"), pid, caps);
+                assert!(
+                    r.evaluate(&e).is_none(),
+                    "{path}: {:?}",
+                    r.evaluate(&e).map(|v| v.reasoning)
+                );
+            }
+            assert_eq!(
+                dracut_staging_dir("/tmp/dracut.x9Y8z7/initramfs/usr/bin/ping"),
+                Some("/tmp/dracut.x9Y8z7")
+            );
+            // dracut-ng's template, `dracut.dXXXXXX` (Ubuntu 26.04's dracut
+            // 110 in the lab: /var/tmp/dracut.dWP9CVF; no staging tree
+            // matched on 01258a4b)
+            const NG: &str = "/var/tmp/dracut.dWP9CVF";
+            assert_eq!(
+                dracut_staging_dir(&format!("{NG}/initramfs/usr/bin/mtr-packet")),
+                Some(NG)
+            );
+            IdTestHost::set_dir_root_private(NG, true);
+            let e = grant(&format!("{NG}/initramfs/usr/bin/mtr-packet"), 570, 1 << 13);
+            assert!(
+                r.evaluate(&e).is_none(),
+                "dracut-ng: {:?}",
+                r.evaluate(&e).map(|v| v.reasoning)
+            );
+            IdTestHost::set_dir_root_private(NG, false);
+            // near misses of the two templates: seven characters without
+            // dracut-ng's `d`, eight, five, a character mktemp does not make
+            for path in [
+                "/var/tmp/dracut.xWP9CVF/initramfs/usr/bin/ping",
+                "/var/tmp/dracut.dWP9CVFG/initramfs/usr/bin/ping",
+                "/var/tmp/dracut.dWP9C/initramfs/usr/bin/ping",
+                "/var/tmp/dracut.d-P9CVF/initramfs/usr/bin/ping",
+                "/var/tmp/dracut.dWP9CVF/initramfs/",
+                "/var/tmp/dracut.dWP9CVF",
+            ] {
+                assert_eq!(dracut_staging_dir(path), None, "{path}");
+            }
+        }
+
+        /// Lot 2.8j (named): the malicious variants keep NN-L-FIM-025's
+        /// strip — a root-equivalent capability in dracut's tree, a grant by
+        /// `setcap`, by a copy of the helper or by the helper run as a user,
+        /// a file outside the image's root or outside a dracut staging
+        /// directory, a staging directory another account can write or
+        /// reach (the review of #690, F4b: a 0755 one, spared on 9dd1c456),
+        /// a path that climbs out, a `cp` the verified helper did not fork
+        /// and execute (a user's helper's, root's own, a copy, a later exec
+        /// of a fork, as a user), and with no packaged file to compare with;
+        /// a namespaced grant keeps the rule's own record.
+        #[test]
+        fn a_grant_that_is_not_dracut_s_own_copy_keeps_the_strip() {
+            let (_tmp, t) = helpers_tracker();
+            let r = fim025(&t);
+            let strip = |e: &Event, what: &str| {
+                let v = r.evaluate(e).expect("fires");
+                assert_eq!(
+                    v.action,
+                    ResponseAction::StripFileCapability,
+                    "{what}: {}",
+                    v.reasoning
+                );
+            };
+            let arping = format!("{STAGING}/initramfs/usr/bin/arping");
+            strip(&grant(&arping, 570, 1 << 7), "cap_setuid");
+            strip(&grant(&arping, 570, (1 << 13) | (1 << 21)), "+sys_admin");
+            strip(&grant(&arping, 570, u64::MAX), "every capability");
+            strip(&grant(&arping, 571, 1 << 13), "the helper as a user");
+            strip(&grant(&arping, 572, 1 << 13), "a copy of the helper");
+            strip(&grant(&arping, 573, 1 << 13), "setcap");
+            strip(&grant(&arping, 599, 1 << 13), "an exec never seen");
+            for (pid, what) in [
+                (575, "cp under the helper as a user"),
+                (576, "root's own cp"),
+                (577, "a copy of cp under the helper"),
+                (578, "cp, not the fork's first exec"),
+                (579, "cp as a user"),
+                (581, "cp forked before its parent executed the helper"),
+            ] {
+                strip(&grant(&arping, pid, 1 << 13), what);
+            }
+            for path in [
+                format!("{STAGING}/arping"),
+                format!("{STAGING}/initramfs/../x"),
+                "/var/tmp/dracut.Ab12C/initramfs/usr/bin/arping".to_string(),
+                "/var/tmp/dracut.Ab12Cd-x/initramfs/usr/bin/arping".to_string(),
+                "/var/tmp/x/dracut.Ab12Cd/initramfs/usr/bin/arping".to_string(),
+                "/home/u/dracut.Ab12Cd/initramfs/usr/bin/arping".to_string(),
+                "/var/tmp/dracut.Zz99Yy/initramfs/usr/bin/arping".to_string(),
+            ] {
+                strip(&grant(&path, 570, 1 << 13), &path);
+            }
+            // root-private directories that are not dracut's staging tree: a
+            // suffix mktemp does not make, a directory at the root
+            for (dir, what) in [
+                ("/var/tmp/dracut.Ab-2Cd", "a suffix of other characters"),
+                ("/dracut.Ab12Cd", "outside the temporary directories"),
+                (
+                    "/var/tmp/dracut.xWP9CVF",
+                    "seven characters, not dracut-ng's",
+                ),
+                (
+                    "/dracut.dWP9CVF",
+                    "dracut-ng's, outside the temporary directories",
+                ),
+            ] {
+                IdTestHost::set_dir_root_private(dir, true);
+                strip(
+                    &grant(&format!("{dir}/initramfs/usr/bin/arping"), 570, 1 << 13),
+                    what,
+                );
+                IdTestHost::set_dir_root_private(dir, false);
+                IdTestHost::set_dir_root_only(dir, false);
+            }
+            // a namespaced grant there: the rule's own record, not dropped
+            let mut ns = grant(&arping, 570, 1 << 13);
+            if let Event::Fim(fe) = &mut ns {
+                fe.capability.as_mut().unwrap().namespaced = true;
+            }
+            let v = r.evaluate(&ns).expect("namespaced: recorded");
+            assert_eq!(
+                (v.action, v.severity),
+                (ResponseAction::Log, Severity::Medium)
+            );
+            IdTestHost::set_dir_root_private(STAGING, false);
+            strip(&grant(&arping, 570, 1 << 13), "a 0755 staging dir");
+            strip(&grant(&arping, 574, 1 << 13), "cp into a 0755 staging dir");
+            IdTestHost::set_dir_root_only(STAGING, false);
+            strip(&grant(&arping, 570, 1 << 13), "a staging dir others write");
+            IdTestHost::set_dir_root_private(STAGING, true);
+            IdTestHost::set_file_id(CP, None);
+            strip(&grant(&arping, 574, 1 << 13), "no packaged cp");
+            IdTestHost::set_file_id(DRACUT_INSTALL, None);
+            strip(&grant(&arping, 570, 1 << 13), "no packaged file");
         }
 
         /// The review of #556 (F5, named): one dirty mark per inode credits

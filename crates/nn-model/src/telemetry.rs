@@ -141,6 +141,15 @@ pub struct FimEvent {
     /// setattr — a shrink is explained only by [`Self::truncated_by_another`].
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub appends_only: bool,
+    /// Lot 2.8j (the review of #690, F4a): a `Modified` seen at close whose
+    /// kernel record says every write since the file's last record was by
+    /// this event's writer alone (`FIM_WRITE_ONE_WRITER`: one process, one
+    /// image), whatever the file was opened with — glibc's `updwtmp` opens
+    /// a login record without `O_APPEND`, so [`Self::appends_only`] cannot
+    /// say it. The marker's own residual holds (a write racing another can
+    /// be lost from it).
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub one_writer: bool,
     /// The review of #554 (F1): a `Modified` seen at close whose kernel
     /// record says ANOTHER process changed the file's size by a setattr while
     /// the writes were pending (`FIM_WRITE_TRUNCATED_BY_ANOTHER`), and that
@@ -798,6 +807,7 @@ mod tests {
             is_dir: false,
             moved_in: false,
             appends_only: false,
+            one_writer: false,
             truncated_by_another: false,
             unchanged_since_read: false,
             renamed_away: false,
@@ -907,6 +917,7 @@ mod tests {
             is_dir: false,
             moved_in: false,
             appends_only: false,
+            one_writer: false,
             truncated_by_another: false,
             unchanged_since_read: false,
             renamed_away: false,

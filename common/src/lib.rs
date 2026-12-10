@@ -62,6 +62,10 @@ pub mod fork_record;
 /// entered it, and how much a new one weighs. NOT `std`-gated (the
 /// letters and meanings are).
 pub mod kernel_taint;
+/// Lot 2.8j (the review of #690): `ldd`'s trace mode as the eBPF exec
+/// program reads the loader's environment at its exec, tested here. NOT
+/// `std`-gated (the tests' model is).
+pub mod loader_env;
 pub mod module_judge;
 pub mod mount_guard;
 /// The re-check 2 of #567: when a refused read-mode ptrace access of the

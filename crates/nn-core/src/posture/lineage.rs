@@ -727,6 +727,11 @@ struct Entry {
     /// fork, an orphan, the start's scan). Meaningful only with the exe's
     /// gate ([`AuthSessionTracker::exec_rotates_with_root_config`]).
     root_rotation: bool,
+    /// Lot 2.8j (the review of #690, F4c/F4d): what the exec's argv asks
+    /// and what the pump read of its environment ([`kept`]'s bits),
+    /// precomputed at ingest as [`Self::root_rotation`] is; 0 for an ingest
+    /// that is no exec event's. Meaningful only with the exe's gate.
+    facts: u8,
     /// Review 85: what an interpreter `exe` runs ([`runs_of`]): a script
     /// path or a `-m` module; [`Runs::Inline`] for a binary or an inline
     /// program; lot 292: [`Runs::Unknown`] for an argv its table could not
@@ -809,6 +814,39 @@ pub struct HostProgram {
     /// inode.
     pub file: (u64, u64),
     pub runs: Option<Runs>,
+}
+
+/// Lot 2.8j (the review of #690): the facts the lineage keeps of an exec
+/// beside its identity ([`AuthSessionTracker::exec_has`]).
+pub mod kept {
+    use common::wire::exe::exe_flags;
+
+    /// The container engine asked to fetch an image and no more
+    /// ([`container_engine_fetches`](crate::posture::script_args::container_engine_fetches)).
+    pub const ENGINE_FETCH: u8 = 1 << 0;
+    /// An interpreter naming its script with no option before it but
+    /// `-w` ([`plain_interpreter`](crate::posture::script_args::plain_interpreter)).
+    pub const PLAIN_INTERPRETER: u8 = 1 << 1;
+    /// The pump read an environment that loads the caller's code
+    /// (`exe_flags::ENV_LOADS`).
+    pub const ENV_LOADS: u8 = 1 << 2;
+
+    /// The facts of an exec of `argv` (cut by the sensor: `truncated`)
+    /// whose record's flags are `flags`. An argv cut asks nothing.
+    pub fn of_exec(argv: &[String], truncated: bool, flags: u32) -> u8 {
+        use crate::posture::script_args::{container_engine_fetches, plain_interpreter};
+        let mut facts = 0;
+        if !truncated && container_engine_fetches(argv) {
+            facts |= ENGINE_FETCH;
+        }
+        if !truncated && plain_interpreter(argv) {
+            facts |= PLAIN_INTERPRETER;
+        }
+        if flags & exe_flags::ENV_LOADS != 0 {
+            facts |= ENV_LOADS;
+        }
+        facts
+    }
 }
 
 /// Review 85: what the kernel executed for a process — its exe and, for
@@ -1570,7 +1608,7 @@ impl<H: PostureHost> AuthSessionTracker<H> {
             pid,
             ppid,
             exe,
-            (None, false, None, false),
+            (None, false, None, false, 0),
             Runs::Inline,
             spawn_ns,
             (0, None),
@@ -1601,7 +1639,7 @@ impl<H: PostureHost> AuthSessionTracker<H> {
             pid,
             ppid,
             exe,
-            (None, false, None, false),
+            (None, false, None, false, 0),
             Runs::Inline,
             spawn_ns,
             (start_ns, None),
@@ -1619,7 +1657,7 @@ impl<H: PostureHost> AuthSessionTracker<H> {
             pid,
             ppid,
             exe,
-            (None, false, None, false),
+            (None, false, None, false, 0),
             Runs::Inline,
             spawn_ns,
             (0, None),
@@ -1696,6 +1734,9 @@ impl<H: PostureHost> AuthSessionTracker<H> {
         // the review of #583 (F1): logrotate run with root's configuration
         let root_rotation =
             !*argv_truncated && crate::posture::script_args::rotates_with_root_config(argv);
+        // the review of #690 (F4c/F4d): the argv's asks, the environment's
+        // load as the pump read it
+        let facts = kept::of_exec(argv, *argv_truncated, exe.flags);
         let runs = with_pump_facts(
             runs_of(Path::new(path), argv),
             Path::new(path),
@@ -1713,7 +1754,7 @@ impl<H: PostureHost> AuthSessionTracker<H> {
             *pid,
             *ppid,
             path,
-            (js_pm, encrypts, digest, root_rotation),
+            (js_pm, encrypts, digest, root_rotation, facts),
             runs,
             *timestamp_ns,
             (*start_ns, None),
@@ -1831,6 +1872,7 @@ impl<H: PostureHost> AuthSessionTracker<H> {
                 encrypts,
                 self.argv_digest(argv),
                 crate::posture::script_args::rotates_with_root_config(argv),
+                kept::of_exec(argv, false, 0),
             ),
             runs,
             spawn_ns,
@@ -1966,6 +2008,7 @@ impl<H: PostureHost> AuthSessionTracker<H> {
                 encrypts: parent.encrypts,
                 argv: None,
                 root_rotation: false,
+                facts: 0,
                 runs: parent.runs,
                 start_ticks: None,
                 uid: k.uid,
@@ -2080,7 +2123,7 @@ impl<H: PostureHost> AuthSessionTracker<H> {
                 pid,
                 ppid,
                 &exe,
-                (None, false, None, false),
+                (None, false, None, false, 0),
                 runs,
                 0,
                 (start_ns, Some(ticks)),
@@ -2184,7 +2227,7 @@ impl<H: PostureHost> AuthSessionTracker<H> {
         pid: u32,
         ppid: u32,
         exe: &str,
-        flags: (Option<JsPm>, bool, Option<u64>, bool),
+        flags: (Option<JsPm>, bool, Option<u64>, bool, u8),
         runs: Runs,
         spawn_ns: u64,
         start: (u64, Option<u64>),
@@ -2202,7 +2245,7 @@ impl<H: PostureHost> AuthSessionTracker<H> {
         pid: u32,
         ppid: u32,
         exe: &str,
-        (js_pm, encrypts, argv, root_rotation): (Option<JsPm>, bool, Option<u64>, bool),
+        (js_pm, encrypts, argv, root_rotation, facts): (Option<JsPm>, bool, Option<u64>, bool, u8),
         runs: Runs,
         spawn_ns: u64,
         (start_ns, start_ticks): (u64, Option<u64>),
@@ -2222,6 +2265,7 @@ impl<H: PostureHost> AuthSessionTracker<H> {
             encrypts,
             argv,
             root_rotation,
+            facts,
             runs,
             start_ticks,
             uid,
@@ -2505,7 +2549,7 @@ impl<H: PostureHost> AuthSessionTracker<H> {
                     pid,
                     e.ppid,
                     &e.exe.to_string_lossy(),
-                    (e.js_pm, e.encrypts, e.argv, e.root_rotation),
+                    (e.js_pm, e.encrypts, e.argv, e.root_rotation, e.facts),
                     e.runs,
                     e.spawn_ns,
                     (e.start_ns, e.start_ticks),
@@ -2599,6 +2643,7 @@ impl<H: PostureHost> AuthSessionTracker<H> {
             // the review of #552 (F1): its own argv is not known
             argv: None,
             root_rotation: false,
+            facts: 0,
             runs: first.runs.clone(),
             start_ticks: Some(ticks),
             uid,
@@ -2743,6 +2788,7 @@ impl<H: PostureHost> AuthSessionTracker<H> {
             // the review of #552 (F1): an exec's argv is its own process's
             argv: None,
             root_rotation: false,
+            facts: 0,
             runs: parent.runs,
             start_ticks: Some(ticks),
             uid,
@@ -3876,6 +3922,21 @@ impl<H: PostureHost> AuthSessionTracker<H> {
         H::dir_is_root_only(self.inner.host_root.join(dir.trim_start_matches('/')))
     }
 
+    /// Lot 2.8j (the review of #690, F4b): the directory `dir` under the
+    /// host's root is root's and open to no one else
+    /// ([`PostureHost::dir_is_root_private`]: 0700).
+    pub fn is_root_private_host_dir(&self, dir: &str) -> bool {
+        H::dir_is_root_private(self.inner.host_root.join(dir.trim_start_matches('/')))
+    }
+
+    /// Lot 2.8j (the re-check 1 of #690, R1): whether the file `path` under
+    /// the host's root names a library for auditing in its dynamic section
+    /// (`DT_AUDIT`, `DT_DEPAUDIT`) — `None` when it cannot be read or parsed
+    /// ([`PostureHost::file_names_an_auditor`]).
+    pub fn host_file_names_an_auditor(&self, path: &str) -> Option<bool> {
+        H::file_names_an_auditor(self.inner.host_root.join(path.trim_start_matches('/')))
+    }
+
     /// Lot 373: the uid of the local account `name`, from the host's
     /// `/etc/passwd` (a system account a package created; no name-service
     /// call on the decision path). `None` when no line names it.
@@ -4829,6 +4890,17 @@ impl<H: PostureHost> AuthSessionTracker<H> {
         let want = self.argv_digest(argv);
         match self.cached_live(pid, as_of.time()) {
             CachedAt::Current(e) | CachedAt::Past(e) => e.argv.is_some() && e.argv == want,
+            CachedAt::LaterOnly | CachedAt::Absent => false,
+        }
+    }
+
+    /// Lot 2.8j (the review of #690, F4c/F4d): `pid`'s exec, as of
+    /// `as_of`, has every bit of `bits` among the facts the lineage kept of
+    /// it ([`kept`]). From the spawn cache only: `false` when it does not
+    /// hold the exec. The caller checks the exec's identity.
+    pub fn exec_has(&self, pid: u32, as_of: AsOf, bits: u8) -> bool {
+        match self.cached_live(pid, as_of.time()) {
+            CachedAt::Current(e) | CachedAt::Past(e) => e.facts & bits == bits,
             CachedAt::LaterOnly | CachedAt::Absent => false,
         }
     }
@@ -6478,6 +6550,37 @@ fn parse_real_uid(status_text: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The review of #690 (F4c/F4d, named): what the lineage keeps of an
+    /// exec — an argv the sensor cut asks nothing; the environment's load
+    /// is the pump's record.
+    #[test]
+    fn the_facts_kept_of_an_exec() {
+        use common::wire::exe::exe_flags::ENV_LOADS;
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // (a plain argv too: meaningful only beside an interpreter's gate)
+        let pull = a(&["podman", "pull", "x"]);
+        assert_eq!(
+            kept::of_exec(&pull, false, 0),
+            kept::ENGINE_FETCH | kept::PLAIN_INTERPRETER
+        );
+        assert_eq!(kept::of_exec(&pull, true, 0), 0);
+        assert_eq!(
+            kept::of_exec(&a(&["podman", "push", "x"]), false, 0) & kept::ENGINE_FETCH,
+            0
+        );
+        let perl = a(&["/usr/bin/perl", "-w", "/usr/sbin/dpkg-preconfigure"]);
+        assert_eq!(kept::of_exec(&perl, false, 0), kept::PLAIN_INTERPRETER);
+        assert_eq!(kept::of_exec(&perl, true, 0), 0);
+        assert_eq!(
+            kept::of_exec(&perl, false, ENV_LOADS),
+            kept::PLAIN_INTERPRETER | kept::ENV_LOADS
+        );
+        assert_eq!(
+            kept::of_exec(&a(&["true"]), true, ENV_LOADS),
+            kept::ENV_LOADS
+        );
+    }
     use std::fs;
     use tempfile::TempDir;
 
@@ -9720,7 +9823,7 @@ mod tests {
             pid,
             ppid,
             exe,
-            (None, false, None, false),
+            (None, false, None, false, 0),
             Runs::Inline,
             spawn_ns,
             (start_ns, None),
@@ -10418,7 +10521,7 @@ mod tests {
             270,
             100,
             "/usr/bin/bash",
-            (None, false, None, false),
+            (None, false, None, false, 0),
             Runs::Inline,
             0,
             (3, Some(0)),
@@ -10432,7 +10535,7 @@ mod tests {
             280,
             100,
             "/home/alice/askpass",
-            (None, false, None, false),
+            (None, false, None, false, 0),
             Runs::Inline,
             0,
             (3, Some(0)),
@@ -10451,7 +10554,7 @@ mod tests {
                 pid,
                 ppid,
                 exe,
-                (None, false, None, false),
+                (None, false, None, false, 0),
                 Runs::Inline,
                 0,
                 (3, Some(0)),
@@ -10643,7 +10746,7 @@ mod tests {
             500,
             50,
             "/usr/bin/sudo",
-            (None, false, None, false),
+            (None, false, None, false, 0),
             Runs::Inline,
             0,
             (3, Some(0)),
@@ -11751,6 +11854,7 @@ mod tests {
             encrypts: false,
             argv: None,
             root_rotation: false,
+            facts: 0,
             runs: Runs::Inline,
             start_ticks,
             uid: 0,

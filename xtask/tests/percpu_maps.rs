@@ -236,6 +236,10 @@ const KNOWN: &[(&str, Why)] = &[
     ("UDP_FLOWS", Why::RateState),
     // classic tracepoint `sched:sched_process_exec`
     ("STDIO_SCRATCH", Why::PreemptOff),
+    // lot 2.8j (the review of #690, F1): the loader's environment read by
+    // `nn_loader_env`, a global function of the classic tracepoint
+    // `sched:sched_process_exec`'s two programs only
+    ("LOADER_ENV_SCRATCH", Why::PreemptOff),
     // the review of #547 (F2, F5): the post-commit check's entry, classic
     // tracepoint `sched:sched_process_exec` (`execpol_env_commit`) only
     ("COMMIT_ENV", Why::PreemptOff),

@@ -971,6 +971,14 @@ const STATICS: &[Kept] = &[
     ),
     kept(
         "crates/nn-linux/src/program_images.rs",
+        "LOADERS_RECORDED",
+        HostFact,
+        "lot 2.8j (the re-check 1 of #690, N1): when the exec pump last recorded the host's \
+         dynamic loaders again for an exec of a loader it did not know (one host, one exec \
+         pump: at most once a second, whatever runs a program named as the loader)",
+    ),
+    kept(
+        "crates/nn-linux/src/program_images.rs",
         "BOUNDS",
         HostFact,
         "lot 313 (the review of #549, F1): the exec pump's content check's bounds — its \

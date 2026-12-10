@@ -181,6 +181,15 @@ impl MapWaits {
 /// The exec pump's step: `event`'s process read under `proc_root`
 /// (`/proc`) when it runs the dynamic loader — on the exec pumps' reader.
 pub fn read_under(proc_root: &Path, event: &mut Event) {
+    // lot 2.8j (the re-check 1 of #690, N1): the system's loader is known by
+    // its identity — one replaced since the last record is recorded now
+    if let Event::ProcessSpawn { exe, .. } = &*event {
+        if exe.flags & (exe_flags::KNOWN | exe_flags::PROC_EXE) != 0
+            && program_identity::loader_operand_at(event).is_some()
+        {
+            crate::program_images::record_loaders_if_unknown(Path::new("/"), (exe.dev, exe.ino));
+        }
+    }
     read_judged(proc_root, event, &Judge::host(), &|dir| {
         host_view(proc_root, dir)
     });
@@ -229,7 +238,7 @@ fn read_judged(
     }
     let env_audits = env.map(|set| set[1]);
     // N1, R1-2: every file the loader was given, its program first
-    let texts: Vec<String> = rules::loader_code(event, false)
+    let texts: Vec<String> = rules::loader_code(event)
         .into_iter()
         .map(|(t, _)| t.to_string())
         .collect();
@@ -617,6 +626,62 @@ mod tests {
     fn id_of(p: &Path) -> (u64, u64) {
         let m = std::fs::metadata(p).unwrap();
         (common::wire::exe::kernel_dev(m.dev()), m.ino())
+    }
+
+    /// Named test: the exec
+    /// pump's step records the loaders again at the exec of a loader whose
+    /// identity is not known (the C library upgraded a moment before) — the
+    /// call `read_under` makes, before anything of the process is read; an
+    /// exec that runs no loader spends no turn.
+    #[test]
+    fn the_pump_s_step_records_the_loaders_at_an_unknown_loader_s_exec() {
+        let _turn = crate::program_images::loaders_clock::TESTS.lock();
+        let proc_root = tempfile::tempdir().unwrap();
+        let exec = |filename: &str, argv: &[&str]| Event::ProcessSpawn {
+            pid: 4_000_001,
+            ppid: 1,
+            uid: 0,
+            gid: 0,
+            comm: "x".into(),
+            filename: filename.into(),
+            timestamp_ns: 1,
+            argv: argv.iter().map(|a| a.to_string()).collect(),
+            parent_comm: String::new(),
+            parent_start_ns: 0,
+            start_ns: 1,
+            parent_is_kthread: false,
+            exe: nn_model::ExeIdentity {
+                path: filename.into(),
+                dev: 0xfeed,
+                ino: 0x2_8a3e,
+                flags: exe_flags::KNOWN,
+                ..Default::default()
+            },
+            argv_truncated: false,
+            filename_truncated: false,
+            stdio: Default::default(),
+        };
+        std::thread::sleep(Duration::from_millis(1100));
+        read_under(proc_root.path(), &mut exec("/usr/bin/true", &["true"]));
+        assert!(
+            crate::program_images::loaders_clock::due(),
+            "no loader: no turn spent"
+        );
+        std::thread::sleep(Duration::from_millis(1100));
+        let ld = "/lib64/ld-linux-x86-64.so.2";
+        read_under(proc_root.path(), &mut exec(ld, &[ld, "/usr/bin/true"]));
+        assert!(
+            !crate::program_images::loaders_clock::due(),
+            "an unknown loader's exec: the loaders read"
+        );
+        // and the host's loader, when it has one, is recorded
+        if let Ok(m) = std::fs::metadata(ld) {
+            let id = (common::wire::exe::kernel_dev(m.dev()), m.ino());
+            assert_eq!(
+                program_identity::installed_kind(id),
+                Some(program_identity::ProgramKind::Loader)
+            );
+        }
     }
 
     /// The review of #578 (N1, named): the files a loader is given through

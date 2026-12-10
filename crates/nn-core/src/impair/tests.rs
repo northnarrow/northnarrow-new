@@ -758,6 +758,7 @@ fn config_changes_are_findings_and_paths_are_watched() {
             is_dir: false,
             moved_in: false,
             appends_only: false,
+            one_writer: false,
             truncated_by_another: false,
             unchanged_since_read: false,
             renamed_away: false,

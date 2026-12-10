@@ -457,6 +457,9 @@ struct Round {
     /// review of #687: one per planned attempt, by slot, as `deny_seen`.
     window_taken: u32,
     window_seen: [bool; deny::HOOK_COUNT],
+    /// Lot 2.8j: the agent's own end of the deny self-test's target taken
+    /// (once per round).
+    target_end_taken: bool,
 }
 
 /// Lot 2.8f: by hand — the deny hooks are more than 32, past the arrays
@@ -470,6 +473,7 @@ impl Default for Round {
             taken: [0; SLOTS],
             window_taken: 0,
             window_seen: [false; deny::HOOK_COUNT],
+            target_end_taken: false,
         }
     }
 }
@@ -662,6 +666,38 @@ impl Round {
         }
     }
 
+    /// Lot 2.8j (the re-check of #688: a signed `fatal_signal` Low every
+    /// round, ~1,440 a day per host): `e` is the kernel's record of the
+    /// agent's own end of this round's deny target — the `SIGKILL` the
+    /// agent itself (its tgid, the round's `agent_pid`) sends at the round's
+    /// end ([`deny::TargetProcess::end`]) to the target the round spawned and
+    /// protected (its pid, within its lifetime), let through as the agent's
+    /// family's. Once per round. Any other fatal signal to a protected
+    /// process — another sender, another target or signal, a second one,
+    /// outside the target's lifetime — is not the round's and stays signed.
+    fn takes_target_end(&self, e: &Event) -> bool {
+        let Event::FsProtectDenial {
+            pid,
+            operation: nn_model::FsProtectOperation::FatalSignal,
+            target_dev,
+            target_ino,
+            timestamp_ns,
+            ..
+        } = e
+        else {
+            return false;
+        };
+        let t = &self.id.target;
+        !self.target_end_taken
+            && self.id.agent_pid != 0
+            && *pid == self.id.agent_pid
+            && t.pid != 0
+            && *target_ino == u64::from(t.pid)
+            && *target_dev == libc::SIGKILL as u64
+            && t.from_ns <= *timestamp_ns
+            && *timestamp_ns <= t.until_ns
+    }
+
     /// Take `e` when it is the round's own and its slot has room; counted
     /// as seen when `count` (an open round; a late event of the round
     /// before is taken, not counted). Lot 302: a refusal of the child's is
@@ -678,6 +714,10 @@ impl Round {
     /// the agent, another target or device, a second record of one
     /// attempt — stays signed.
     fn take(&mut self, e: &Event, count: bool) -> bool {
+        if self.takes_target_end(e) {
+            self.target_end_taken = true;
+            return true;
+        }
         if let Event::WindowRecord {
             tgid,
             start_ticks,
@@ -1163,6 +1203,15 @@ impl TelemetryProbe {
     pub fn set_child_start_for_tests(&self, start_ticks: u64) {
         if let Some(r) = self.tracker.lock().round.as_mut() {
             r.id.child_start = Some(start_ticks);
+        }
+    }
+
+    /// Tests only (lot 2.8j): the open round's deny target's lifetime, as
+    /// [`run_round`] bounds it (from before its exec to after its end).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_target_window_for_tests(&self, from_ns: u64, until_ns: u64) {
+        if let Some(r) = self.tracker.lock().round.as_mut() {
+            (r.id.target.from_ns, r.id.target.until_ns) = (from_ns, until_ns);
         }
     }
 

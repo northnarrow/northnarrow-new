@@ -130,6 +130,13 @@ const KNOWN: &[(&str, usize, &str)] = &[
          gives none)",
     ),
     (
+        "crates/nn-core/src/decision/rules/r009_root_exec_from_user_path.rs",
+        1,
+        "lot 2.8j: the name apt-extracttemplates gives a package's `config` script \
+         (`/tmp/<package>.config.XXXXXX`), tested on the kernel's path of a root exec R009 \
+         judges (a name no AppImage's program has: `.mount_*` starts with a dot)",
+    ),
+    (
         "crates/nn-core/src/posture/triggers.rs",
         2,
         "the exec arm's prefix test on the path `staging_judged_path` gave; and a device node \

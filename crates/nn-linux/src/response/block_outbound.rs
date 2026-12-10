@@ -345,6 +345,247 @@ pub fn block_ruleset(cfg: &ExecutorConfig) -> String {
     )
 }
 
+/// Lot 2.8j: the ruleset [`check_at_start`] has `nft` check — the drop
+/// ruleset's statements and expressions (the agent's table, its output base
+/// chain, the cgroup v2 socket match, the drop), the match naming the
+/// agent's own slice at level 1 (it exists while the agent runs) instead of
+/// the blocked scope (made at the first block).
+pub fn start_check_ruleset(cfg: &ExecutorConfig) -> String {
+    format!(
+        "add table inet {table}\n\
+         add chain inet {table} output_blocked {{ type filter hook output priority 0; policy accept; }}\n\
+         add rule inet {table} output_blocked socket cgroupv2 level 1 \"{slice}\" drop comment \"NN-BlockOutbound\"\n",
+        table = cfg.nft_table,
+        slice = cfg.cgroup_slice,
+    )
+}
+
+/// Lot 2.8j (AlmaLinux 9, every COMBAT round of the lab: the soft egress's
+/// `nft` load failed with `No such file or directory` on the cgroup v2
+/// match): the drop rule's `socket` expression is a module (`nft_socket`)
+/// the kernel loads on demand, by `modprobe`, at the first rule that uses
+/// it. On EL9 kmod hands the kernel a buffer (`init_module`), which the
+/// module-load judge refuses outside a trusted-installer window once the
+/// agent runs (`KNOWN_LIMITATIONS.md`) — and R018 recorded the refusal as a
+/// High of the agent's own block. Checked here, at the agent's start before
+/// its programs attach: `nft --check` hands the kernel the drop ruleset's
+/// expressions in a transaction it aborts (nothing is applied), and the
+/// kernel loads what they need — through the system's `modprobe`, its
+/// configuration honoured — while no judge runs yet. `Err`: the reason the
+/// soft egress cannot drop a process's traffic on this host (the boot's
+/// signed degradation). `Ok` with nothing checked when there is no trusted
+/// `nft` ([`nft_gap`] says so) or no agent slice (not run by its unit).
+///
+/// The review of #690 (F4e): what the kernel's `modprobe` would run then is
+/// judged before — no check (`Err`, signed) when the kernel's helper is not
+/// the system's `modprobe` or the modprobe configuration hooks a module the
+/// check loads ([`modprobe_hook`]: an `install`, a `softdep`, an `alias` of
+/// the kernel's requests for them); `nft` waited for
+/// [`START_CHECK_TIMEOUT`] at most (`Err` past it: the start goes on,
+/// degraded and signed); `Ok` names the modules loaded while the check
+/// ran beyond the ones it needs ([`START_CHECK_MODULES`], `/proc/modules`
+/// before and after), which the boot signs.
+pub fn check_at_start(cfg: &ExecutorConfig) -> Result<Vec<String>, String> {
+    let slice = cfg.cgroup_root.join(&cfg.cgroup_slice);
+    if crate::trusted_bin::resolve("nft").is_err()
+        || !antitamper_bpf::kernel_roots::metadata(&slice).is_ok_and(|m| m.is_dir())
+    {
+        return Ok(Vec::new());
+    }
+    let ruleset = start_check_ruleset(cfg);
+    start_check_under(
+        Path::new("/"),
+        |view| antitamper_bpf::kernel_roots::read_to_string(view),
+        |timeout| nft_run_for(true, &ruleset, timeout),
+    )
+}
+
+/// The kernel's module helper (a view of `/proc`, read beneath its root).
+const MODPROBE_HELPER: &str = "/proc/sys/kernel/modprobe";
+
+/// The modules loaded (a view of `/proc`, read beneath its root).
+const PROC_MODULES: &str = "/proc/modules";
+
+/// `m` (kmod's form of a module's name) is one of [`START_CHECK_MODULES`],
+/// the whole name.
+fn is_check_module(m: &str) -> bool {
+    START_CHECK_MODULES.contains(&m)
+}
+
+/// The review of #690 (F4e): how long the start's check waits for `nft`
+/// (a commit mutex held elsewhere): the agent's start is not held longer.
+pub const START_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The review of #690 (F4e): the modules the start's check may have the
+/// kernel load — nf_tables and its netlink, the `socket` expression and
+/// what it depends on, the base chain's type (a module of its own on older
+/// kernels), the checksum the defragmentation needs.
+pub const START_CHECK_MODULES: &[&str] = &[
+    "nf_tables",
+    "nfnetlink",
+    "nft_socket",
+    "nf_socket_ipv4",
+    "nf_socket_ipv6",
+    "nf_defrag_ipv4",
+    "nf_defrag_ipv6",
+    "nft_chain_filter",
+    "nf_tables_inet",
+    "libcrc32c",
+    "crc32c_generic",
+    "crc32c_intel",
+];
+
+/// The kernel's module helpers that are the system's `modprobe`
+/// (`/proc/sys/kernel/modprobe`).
+const SYSTEM_MODPROBE: &[&str] = &["/sbin/modprobe", "/usr/sbin/modprobe", "/usr/bin/modprobe"];
+
+/// Where kmod reads its configuration (under the host's root).
+const MODPROBE_CONFIG: &[&str] = &[
+    "etc/modprobe.d",
+    "run/modprobe.d",
+    "usr/local/lib/modprobe.d",
+    "usr/lib/modprobe.d",
+    "lib/modprobe.d",
+];
+
+/// A module's name as kmod compares it (`-` and `_` alike).
+fn module_name(m: &str) -> String {
+    m.replace('-', "_")
+}
+
+/// The review of #690 (F4e): the first line of the modprobe configuration
+/// `conf` that would run a command or load another module when the start's
+/// check has the kernel load one of [`START_CHECK_MODULES`] — `install` or
+/// `softdep` naming one, or an `alias` whose pattern is one, a wildcard, or
+/// one of the kernel's requests for nf_tables' parts (`nft-…`, `nf-…`,
+/// `nfnetlink…`, `net-pf-16…`). Comments and every other line: none.
+pub fn modprobe_hook(conf: &str) -> Option<&str> {
+    let ours = |m: &str| is_check_module(&module_name(m));
+    conf.lines().map(str::trim).find(|line| {
+        let mut w = line.split_whitespace();
+        match (w.next(), w.next()) {
+            (Some("install" | "softdep"), Some(m)) => ours(m),
+            (Some("alias"), Some(p)) => {
+                let p = module_name(p);
+                ours(&p)
+                    || p.contains(['*', '?', '['])
+                    || ["nft_", "nf_", "nfnetlink", "net_pf_16"]
+                        .iter()
+                        .any(|pre| p.starts_with(pre))
+            }
+            _ => false,
+        }
+    })
+}
+
+/// The review of #690 (F4e): the start's check under the host's root
+/// `root` (kmod's configuration under it), `view` reading the kernel's
+/// views ([`MODPROBE_HELPER`], [`PROC_MODULES`]: beneath their roots, lot
+/// 353), `run` running `nft` waited for at most the time it is given
+/// ([`START_CHECK_TIMEOUT`]): refused (`Err`) when the kernel's module
+/// helper is not the system's `modprobe` or the configuration hooks one of
+/// the check's modules — or when any of them cannot be read (a hook the
+/// agent cannot read is not known absent); `Ok` with the modules loaded
+/// meanwhile beyond [`START_CHECK_MODULES`] (`Err` when the kernel's list
+/// cannot be read after: what the check loaded is then unknown).
+fn start_check_under(
+    root: &Path,
+    view: impl Fn(&str) -> std::io::Result<String>,
+    run: impl FnOnce(std::time::Duration) -> std::io::Result<()>,
+) -> Result<Vec<String>, String> {
+    let refused = |why: String| {
+        format!(
+            "soft egress not checked at the agent's start: {why} — not run before the \
+             module-load judge attaches; the COMBAT soft egress block loads what it needs at \
+             the first block, which the judge may refuse"
+        )
+    };
+    let helper = view(MODPROBE_HELPER).map_err(|e| {
+        refused(format!(
+            "the kernel's module helper could not be read ({MODPROBE_HELPER}: {e})"
+        ))
+    })?;
+    if !SYSTEM_MODPROBE.contains(&helper.trim()) {
+        return Err(refused(format!(
+            "the kernel's module helper is {:?}, not the system's modprobe",
+            helper.trim()
+        )));
+    }
+    for dir in MODPROBE_CONFIG {
+        let dir = root.join(dir);
+        let names = match std::fs::read_dir(&dir) {
+            Ok(names) => names,
+            // kmod reads the directories that exist
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(refused(format!(
+                    "the modprobe configuration could not be read ({}: {e})",
+                    dir.display()
+                )));
+            }
+        };
+        let mut files = Vec::new();
+        for entry in names {
+            let entry = entry.map_err(|e| {
+                refused(format!(
+                    "the modprobe configuration could not be read ({}: {e})",
+                    dir.display()
+                ))
+            })?;
+            files.push(entry.path());
+        }
+        files.sort();
+        for file in files
+            .iter()
+            .filter(|f| f.extension().is_some_and(|x| x == "conf"))
+        {
+            let conf = std::fs::read_to_string(file).map_err(|e| {
+                refused(format!(
+                    "the modprobe configuration could not be read ({}: {e})",
+                    file.display()
+                ))
+            })?;
+            if let Some(line) = modprobe_hook(&conf) {
+                return Err(refused(format!(
+                    "the modprobe configuration hooks a module the check loads ({}: {line:?})",
+                    file.display()
+                )));
+            }
+        }
+    }
+    let before = loaded_modules(&view)
+        .map_err(|e| refused(format!("the modules loaded could not be read ({e})")))?;
+    run(START_CHECK_TIMEOUT).map_err(|e| {
+        format!(
+            "soft egress unavailable: nft rejected the drop ruleset at the agent's start ({e}) — \
+             the COMBAT soft egress block and a BlockOutbound verdict cannot drop a process's \
+             traffic; each episode records the failure and shortens INVESTIGATE to 10 s"
+        )
+    })?;
+    let after = loaded_modules(&view).map_err(|e| {
+        format!(
+            "soft egress checked at the agent's start, but the modules loaded meanwhile could \
+             not be read ({e}): a module loaded beside the drop ruleset's is not known absent"
+        )
+    })?;
+    Ok(after
+        .difference(&before)
+        .filter(|m| !is_check_module(m))
+        .cloned()
+        .collect())
+}
+
+/// The modules loaded now ([`PROC_MODULES`]' first field, in kmod's form).
+fn loaded_modules(
+    view: impl Fn(&str) -> std::io::Result<String>,
+) -> std::io::Result<std::collections::BTreeSet<String>> {
+    Ok(view(PROC_MODULES)?
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .map(module_name)
+        .collect())
+}
+
 fn ensure_blocked_cgroup(cfg: &ExecutorConfig) -> std::io::Result<()> {
     let dir = cfg.blocked_cgroup_dir();
     create_cgroup_dir(&dir)
@@ -431,17 +672,32 @@ pub(crate) fn trusted_nft() -> std::io::Result<crate::trusted_bin::SystemBin> {
 /// [`crate::bounded_cmd::EXTERNAL_CMD_TIMEOUT`] — a hung `nft` fails the
 /// block (`ETIMEDOUT`) instead of holding the ladder's worker.
 pub(crate) fn nft_apply(ruleset: &str) -> std::io::Result<()> {
+    nft_run(false, ruleset)
+}
+
+/// `nft`'s arguments: a ruleset read from stdin, applied, or (`check`)
+/// only checked — the kernel handed it in a transaction it aborts.
+fn nft_args(check: bool) -> &'static [&'static str] {
+    const ARGS: &[&str] = &["--check", "-f", "-"];
+    &ARGS[usize::from(!check)..]
+}
+
+/// `nft -f -` with `ruleset` on its stdin ([`nft_apply`]'s); lot 2.8j: with
+/// `--check` first when `check` (the start's: nothing applied).
+fn nft_run(check: bool, ruleset: &str) -> std::io::Result<()> {
+    nft_run_for(check, ruleset, crate::bounded_cmd::EXTERNAL_CMD_TIMEOUT)
+}
+
+/// [`nft_run`], waited for `timeout` at most.
+fn nft_run_for(check: bool, ruleset: &str, timeout: std::time::Duration) -> std::io::Result<()> {
+    let args = nft_args(check);
     let mut cmd = trusted_nft()?.command();
-    cmd.arg("-f").arg("-");
-    let out = crate::bounded_cmd::run_bounded(
-        cmd,
-        Some(ruleset.as_bytes()),
-        crate::bounded_cmd::EXTERNAL_CMD_TIMEOUT,
-        "nft -f -",
-    )?;
+    cmd.args(args);
+    let what = format!("nft {}", args.join(" "));
+    let out = crate::bounded_cmd::run_bounded(cmd, Some(ruleset.as_bytes()), timeout, &what)?;
     if !out.status.success() {
         return Err(std::io::Error::other(format!(
-            "nft -f failed (exit {:?}): {}",
+            "{what} failed (exit {:?}): {}",
             out.status.code(),
             String::from_utf8_lossy(&out.stderr)
         )));
@@ -460,6 +716,178 @@ fn io_failed(pid: u32, step: &str, e: &std::io::Error) -> ExecutionOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lot 2.8j: the start's check only checks the drop ruleset (nothing
+    /// applied before the agent's programs attach); a block applies it.
+    #[test]
+    fn the_start_s_check_applies_nothing_and_a_block_applies() {
+        assert_eq!(nft_args(true), ["--check", "-f", "-"]);
+        assert_eq!(nft_args(false), ["-f", "-"]);
+    }
+
+    /// The review of #690 (F4e, named): a modprobe configuration line that
+    /// runs a command or loads another module when the check has the
+    /// kernel load one of its modules is a hook; any other line is not.
+    #[test]
+    fn a_modprobe_hook_on_the_check_s_modules() {
+        for conf in [
+            "install nft_socket /bin/sh -c 'id > /tmp/x'",
+            "install nft-socket /tmp/x",
+            "softdep nft_socket pre: evil",
+            "  softdep nf_tables post: evil",
+            "alias nft-expr-socket evil",
+            "alias net-pf-16-proto-12 evil",
+            "alias nfnetlink-subsys-10 evil",
+            "alias * evil",
+            "alias nf_tables evil",
+            // a module of the check named by no nf prefix (mutation round 5, N2)
+            "alias libcrc32c evil",
+            "alias crc32c-intel evil",
+            "softdep crc32c_generic pre: evil",
+        ] {
+            assert!(modprobe_hook(conf).is_some(), "{conf}");
+        }
+        for conf in [
+            "# install nft_socket /bin/x",
+            "options nf_tables x=1",
+            "blacklist pcspkr",
+            "install pcspkr /bin/true",
+            // a name the check's begins, not one of them (mutation round 7, S6)
+            "install libcrc32c_x /bin/true",
+            "softdep e1000e pre: ptp",
+            "alias char-major-10-237 loop",
+            "",
+        ] {
+            assert!(modprobe_hook(conf).is_none(), "{conf}");
+        }
+    }
+
+    /// The review of #690 (F4e, named): the start's check runs `nft` only
+    /// when the kernel's helper is the system's modprobe and its
+    /// configuration hooks none of the check's modules (refused and
+    /// reported otherwise: on 9dd1c456 it ran whatever they named); it
+    /// names the modules loaded meanwhile beyond the ones it needs; a
+    /// failure of `nft` (its timeout's too) is the signed degradation.
+    #[test]
+    fn the_start_s_check_runs_no_hook_and_names_what_it_loaded() {
+        use std::cell::Cell;
+        let root = tempfile::tempdir().unwrap();
+        let r = root.path();
+        std::fs::create_dir_all(r.join("proc/sys/kernel")).unwrap();
+        std::fs::create_dir_all(r.join("etc/modprobe.d")).unwrap();
+        std::fs::write(r.join("proc/sys/kernel/modprobe"), "/sbin/modprobe\n").unwrap();
+        std::fs::write(
+            r.join("etc/modprobe.d/ok.conf"),
+            "options loop max_loop=8\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("proc/modules"), "ext4 1 0 - Live 0x0\n").unwrap();
+        // the kernel's views, in the test's root
+        fn check(
+            r: &Path,
+            run: impl FnOnce(std::time::Duration) -> std::io::Result<()>,
+        ) -> Result<Vec<String>, String> {
+            let view = |p: &str| std::fs::read_to_string(r.join(p.trim_start_matches('/')));
+            start_check_under(r, view, run)
+        }
+        // the check loads its modules and one more
+        let ran = Cell::new(0);
+        let loads = |extra: &'static str| {
+            let ran = &ran;
+            move |timeout| {
+                assert_eq!(timeout, START_CHECK_TIMEOUT);
+                ran.set(ran.get() + 1);
+                let mods = format!("ext4 1 0\nnf_tables 1 0\nnft_socket 1 0\n{extra}");
+                std::fs::write(r.join("proc/modules"), mods).unwrap();
+                Ok(())
+            }
+        };
+        assert_eq!(check(r, loads("")), Ok(vec![]));
+        std::fs::write(r.join("proc/modules"), "ext4 1 0 - Live 0x0\n").unwrap();
+        assert_eq!(
+            check(r, loads("evil_mod 1 0\n")),
+            Ok(vec!["evil_mod".to_string()])
+        );
+        // a module whose name begins with one of the check's is another
+        std::fs::write(r.join("proc/modules"), "ext4 1 0 - Live 0x0\n").unwrap();
+        assert_eq!(
+            check(r, loads("nf_tables_x 1 0\n")),
+            Ok(vec!["nf_tables_x".to_string()])
+        );
+        // nft failed or timed out: the degradation
+        let failed = check(r, |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "nft timed out",
+            ))
+        });
+        assert!(failed.unwrap_err().contains("nft timed out"));
+        // a hook in a file kmod reads (not in a file it does not), and a
+        // module helper of another's: refused, nft never run
+        std::fs::write(
+            r.join("etc/modprobe.d/x.conf.bak"),
+            "install nft_socket /x\n",
+        )
+        .unwrap();
+        assert!(check(r, loads("")).is_ok());
+        let runs = ran.get();
+        std::fs::write(
+            r.join("etc/modprobe.d/x.conf"),
+            "softdep nft_socket pre: evil\n",
+        )
+        .unwrap();
+        let e = check(r, loads("")).unwrap_err();
+        assert!(e.contains("x.conf") && e.contains("softdep"), "{e}");
+        std::fs::remove_file(r.join("etc/modprobe.d/x.conf")).unwrap();
+        std::fs::write(r.join("proc/sys/kernel/modprobe"), "/tmp/helper\n").unwrap();
+        let e = check(r, loads("")).unwrap_err();
+        assert!(e.contains("/tmp/helper"), "{e}");
+        assert_eq!(ran.get(), runs, "nft run past a refusal");
+        // what cannot be read is not known absent (gates of the fix round:
+        // the views beneath their roots, no failed read taken as empty): a
+        // helper, a configuration or the module list the agent cannot read
+        // refuses the check, nft never run
+        std::fs::remove_file(r.join("proc/sys/kernel/modprobe")).unwrap();
+        let e = check(r, loads("")).unwrap_err();
+        assert!(e.contains("module helper could not be read"), "{e}");
+        std::fs::write(r.join("proc/sys/kernel/modprobe"), "/sbin/modprobe\n").unwrap();
+        std::fs::create_dir(r.join("etc/modprobe.d/dir.conf")).unwrap();
+        let e = check(r, loads("")).unwrap_err();
+        assert!(
+            e.contains("dir.conf") && e.contains("could not be read"),
+            "{e}"
+        );
+        std::fs::remove_dir(r.join("etc/modprobe.d/dir.conf")).unwrap();
+        // a configuration directory kmod would read that cannot be listed
+        // (a file in its place here; absent ones are skipped above)
+        std::fs::create_dir_all(r.join("run")).unwrap();
+        std::fs::write(r.join("run/modprobe.d"), "").unwrap();
+        let e = check(r, loads("")).unwrap_err();
+        assert!(
+            e.contains("run/modprobe.d") && e.contains("could not be read"),
+            "{e}"
+        );
+        std::fs::remove_file(r.join("run/modprobe.d")).unwrap();
+        std::fs::remove_file(r.join("proc/modules")).unwrap();
+        let e = check(r, loads("")).unwrap_err();
+        assert!(e.contains("modules loaded could not be read"), "{e}");
+        assert_eq!(ran.get(), runs, "nft run past a refusal");
+        // the list gone after nft ran: what it loaded is unknown (signed)
+        std::fs::write(r.join("proc/modules"), "ext4 1 0 - Live 0x0\n").unwrap();
+        let e = check(r, |_| {
+            std::fs::remove_file(r.join("proc/modules")).unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(
+            e.contains("could not be read") && e.contains("not known absent"),
+            "{e}"
+        );
+        // and the check runs again once each reads
+        std::fs::write(r.join("proc/modules"), "ext4 1 0 - Live 0x0\n").unwrap();
+        assert_eq!(check(r, loads("")), Ok(vec![]));
+        assert!(START_CHECK_TIMEOUT < crate::bounded_cmd::EXTERNAL_CMD_TIMEOUT);
+    }
     use std::collections::HashSet;
     use std::path::PathBuf;
     use tempfile::TempDir;
@@ -1110,5 +1538,30 @@ mod review_f2 {
             ),
             nn_core::combat::actuator::SoftBlock::Partial(_)
         ));
+    }
+
+    /// Lot 2.8j: the start's check hands `nft` the drop ruleset's table,
+    /// base chain, cgroup v2 socket match and drop — what the block applies,
+    /// so the kernel loads what the block will need — matching the agent's
+    /// slice at level 1 (the blocked scope is made at the first block); no
+    /// flush (a check applies nothing).
+    #[test]
+    fn the_start_check_carries_the_drop_rulesets_expressions() {
+        let cfg = ExecutorConfig::default();
+        let check = start_check_ruleset(&cfg);
+        let block = block_ruleset(&cfg);
+        for line in [
+            "add table inet northnarrow",
+            "add chain inet northnarrow output_blocked { type filter hook output priority 0; policy accept; }",
+        ] {
+            assert!(check.lines().any(|l| l.trim() == line), "{line}: {check}");
+            assert!(block.lines().any(|l| l.trim() == line), "{line}: {block}");
+        }
+        assert!(check.contains(
+            "add rule inet northnarrow output_blocked socket cgroupv2 level 1 \"northnarrow.slice\" drop comment \"NN-BlockOutbound\""
+        ));
+        assert!(block.contains("socket cgroupv2 level 2 \"northnarrow.slice/blocked.scope\" drop"));
+        assert!(!check.contains("flush"));
+        assert_eq!(check.lines().count(), 3);
     }
 }

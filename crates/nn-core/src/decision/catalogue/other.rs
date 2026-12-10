@@ -302,13 +302,22 @@ pub(super) const DOCS: &[RuleDoc] = &[
         observes: "An off-host outbound flow (not loopback, not unspecified) from a descendant \
                    of a `sudo` or `su` exec within 300 s. Registered last, so its Log verdict \
                    never shadows a blocking rule on the same flow.",
-        false_positives: "Routine administration: `sudo apt-get update`, configuration \
-                          management with `become: sudo`, any sudo'd tool that reaches the \
-                          network. Hence Medium and Log only.",
+        false_positives: "Routine administration: configuration management with `become: \
+                          sudo`, any sudo'd tool that reaches the network. Hence Medium and Log \
+                          only. Lot 2.8j: a root package transaction's own download (apt's \
+                          method binaries, `dnf` itself, by the files the kernel executed) and \
+                          the packaged `podman` asked to fetch an image (`pull`, `run`, \
+                          `create`, `build`; its file at /usr/bin/podman) have no verdict here; \
+                          any other process of the transaction (a shell escaped from `sudo \
+                          apt-get`, its `curl`), `podman push`, a container's process, a copy of \
+                          podman, a package manager run by a user keep the record (NN-L-NET-008 \
+                          records only a staging image's flow).",
         how_to_test: "`sudo curl -s http://example.org/ >/dev/null` from a login shell.",
         tests: &[
             "crates/nn-core/src/decision/rules/chain.rs::chain008_cross_pid_privesc_exfil_fires",
             "crates/nn-core/src/decision/rules/chain.rs::chain008_is_informational_log_not_kill",
+            "crates/nn-core/src/decision/rules/chain.rs::chain008_spares_a_package_transaction_s_own_download_only",
+            "crates/nn-core/src/decision/rules/chain.rs::chain008_spares_only_the_packaged_podman_s_pull_and_the_transaction",
             "agent/tests/detection_rules_at_scale_privileged_e2e.rs::chain_privesc_then_descendant_egress_trips_chain_008",
         ],
         attack_note: "T1548, not T1548.003 (Sudo and Sudo Caching): `su` is a precursor too. \
@@ -480,13 +489,19 @@ pub(super) const DOCS: &[RuleDoc] = &[
                           passthrough commands — let through and recorded High \
                           (`bdev_write_noted`, `bdev_passthrough_noted`), no posture; refused \
                           only under `kernel-read-refuse` (block-device class). The record is \
-                          Log only: a refusal already failed, a record let through says so.",
+                          Log only: a refusal already failed, a record let through says so. \
+                          Lot 2.8j: the agent's own `SIGKILL` of the target its telemetry \
+                          probe or its deny self-test protected and spawned (a `fatal_signal` \
+                          let through, every probe round) is that round's or self-test's, not \
+                          recorded; any other fatal signal to a protected process stays.",
 
         how_to_test: "`kill -9` the agent from a root shell (anti-tamper.sh case C01) or read \
                       /proc/<agent>/mem (case C03): the record names the refused operation \
                       (deny=signal, deny=ptrace).",
         tests: &[
             "crates/nn-core/src/decision/rules/anti_tamper.rs::every_denial_kind_is_a_high_log_verdict",
+            "crates/nn-linux/src/telemetry_probe/tests.rs::the_agent_s_own_end_of_the_round_s_target_is_the_round_s",
+            "agent/src/boot/deny_selftest.rs::the_agent_s_own_end_of_a_self_test_target_is_the_self_test_s",
             "crates/nn-core/src/decision/rules/anti_tamper.rs::a_refused_sigio_names_the_path_and_not_an_arming_process",
             "crates/nn-core/src/decision/rules/anti_tamper.rs::the_window_tree_s_refusals_are_named_and_a_fatal_signal_let_through_is_low",
             "crates/nn-core/src/decision/rules/anti_tamper.rs::a_block_device_s_raw_write_or_command_says_whether_the_kernel_refused_it",
