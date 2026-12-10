@@ -3873,6 +3873,9 @@ fn a_protected_entry_is_removed_by_its_one_writer() {
     )
     .unwrap();
     let a = code("antitamper-bpf/src/lib.rs");
+    assert!(a.contains(
+        "pub const ROLE_ENTRY_FLAGS: u8 = common::wire::FS_PROTECT_MUTATE | common::wire::FS_PROTECT_WRITE;"
+    ));
     in_order(
         body(&a, "protect_for_role"),
         &[
