@@ -464,16 +464,16 @@ later `install.sh` run warns while a `rollback.sh` is pending;
   after bpffs's check (`ExecStartPre=+/usr/bin/test ! -e …`) refuses
   every start in between — the watchdog's restarts too. An upgrade holds
   it as well (a package's configure step that takes the agent's hooks
-  over too), from before the running units stop until the new units are
-  loaded (lot 2.8m: an installed watchdog restarting for ever, on a
+  over too — from its pre-unpack step when the watchdog is not running),
+  from before the running units stop until the new units are loaded (lot 2.8m: an installed watchdog restarting for ever, on a
   systemd older than 254, pulls no agent back into the stop). A rollback
   stopped at exit 4 lifts it when the agent runs; a run killed between the
   gate and the units' stop leaves it beside the agent, and one found there
   outside a window is reported by the agent's round
   (`upgrade_rollback_lock`). `/run` is a tmpfs: a full reboot lifts it
-  (`systemctl soft-reboot` keeps `/run`). An `install.sh` run removes one
-  an earlier run left beside a running agent; with no agent running it
-  refuses (a rollback may still hold it): wait for it, or reboot — after
+  (`systemctl soft-reboot` keeps `/run`). An `install.sh` run, or a package's
+  pre-unpack step, removes one an earlier run left beside a running agent;
+  with no agent running `install.sh` refuses (a rollback may still hold it): wait for it, or reboot — after
   an `install.sh` killed outright (`SIGKILL`) once the units stopped, too.
 - **Cut short.** A rollback killed or cut by a power loss is not resumed:
   no file the installer writes runs at boot. The next boot starts the

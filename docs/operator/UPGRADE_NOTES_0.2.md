@@ -1434,8 +1434,10 @@ the posture:
   agent), the units started again. A package's configure step stops after
   its unpack: a failure from there puts the previous files back.
 - **An earlier gate.** An `install.sh` run that finds a rollback's gate
-  removes it only beside a running agent (left there, it is stale); with no
-  agent running it refuses before it changes anything — a rollback may
+  removes it only beside a running agent (left there, it is stale), and so
+  does a package's pre-unpack step (one a failed unpack left would keep the
+  units it stops from starting again); with no agent running `install.sh`
+  refuses before it changes anything — a rollback may
   still hold it: wait for it to end, or reboot (as after an upgrade killed
   outright once its units stopped, which leaves the gate).
 - **Kept inodes.** A rollback takes a file kept by its own inode only for

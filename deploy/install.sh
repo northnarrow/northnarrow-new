@@ -3809,7 +3809,9 @@ pkg_keep_files() {
 pkg_keep_restore() {   # <path>: back by its own inode
     local k
     k=$(pkg_keep_of "$1")
-    [[ -f $k && ! -L $k ]] && mv -fT -- "$k" "$1"
+    [[ -f $k && ! -L $k ]] || return 1
+    if [[ $k -ef $1 ]]; then rm -f -- "$k"; return 0; fi
+    mv -fT -- "$k" "$1"
 }
 # The fourth re-check of #685 (rev5 lab, U3: a package upgrade that failed
 # after the predecessor's release, on Ubuntu 24.04 and AlmaLinux 9): the
@@ -3830,6 +3832,9 @@ pkg_keep_restore_all() {   # [<phase>]
         if [[ -n ${1:-} && $(txn_restore_phase "$f") != "$1" ]]; then continue; fi
         k=$(pkg_keep_of "$f")
         [[ -f $k && ! -L $k ]] || continue
+        # not replaced by the unpack (rpm erases a file the new release
+        # drops only after this step): the installed path is that inode
+        if [[ $k -ef $f ]]; then rm -f -- "$k"; continue; fi
         if ! mv -fT -- "$k" "$f"; then
             txn_refused "could not put $f back by its own inode ($k)" rollback-unplaced
             bad=1 failed[$f]=1
@@ -4346,7 +4351,7 @@ pkg_handover_stop() {
     new_ver=${new_ver:-unknown}
     echo "install.sh: PACKAGE UPGRADE — running: $old_ver → installed by the package: $new_ver"
     if (( ! ${#UNITS_TO_RESTART[@]} )) || ! systemctl is-active --quiet northnarrow-agent.service; then
-        txn_unlock   # no agent to hand over: no gate the pre-unpack hook made
+        txn_unlock   # no agent to hand over: any gate left goes before the starts below
         if pkg_prev_set_lives handover root; then
             # its set still enforces from the handover directory (a run
             # killed after the stop) or — the fix round of #674 (P2-A) —
@@ -4617,6 +4622,12 @@ if (( NN_WINDOW_INHERITED )) && [[ ${NN_STARTED_FOR_WINDOW:-0} != 0 && $NN_START
     UNITS_TO_RESTART=(${nn_units_kept[@]+"${nn_units_kept[@]}"})
 fi
 if [[ $MODE == stop ]]; then
+    # a gate beside the running agent is stale (txn_begin's rule): left, the
+    # units this step stops would not start again
+    if [[ -e $ROLLBACK_LOCK ]] && systemctl is-active --quiet northnarrow-agent.service; then
+        txn_unlock || exit 1
+        echo "install.sh: WARNING: an earlier rollback's gate on our units ($ROLLBACK_LOCK) was removed" >&2
+    fi
     # Written before anything is stopped: if a later step fails, the
     # package's abort hook still knows what to start again.
     rm -f "$PKG_RESTART_FILE"

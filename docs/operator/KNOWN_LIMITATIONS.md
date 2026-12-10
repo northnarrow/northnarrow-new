@@ -923,8 +923,11 @@ not cause as an incident.
   loop pulls starts again and attaches, and the operation stops. If the
   unpack after such a pre-unpack step fails, the gate stays — the agent
   runs on, but is not started again should it stop — until the next
-  boot, or until an `install.sh` run or a package upgrade with a handover
-  lifts it beside the running agent. After an upgrade from such a
+  boot, or until an `install.sh` run or the next package operation's
+  pre-unpack step lifts it beside the running agent. Between apt's two
+  dpkg runs (the unpack, then the configure step) that gate stands beside
+  the running agent, whose round reports it (`upgrade_rollback_lock`, not
+  High). After an upgrade from such a
   watchdog, systemd's own queued restart starts the new watchdog as soon
   as the new agent is up, before the handover has ended: its witness can
   be refused to it (signed High, `witness_unavailable`, until the next
@@ -937,6 +940,7 @@ not cause as an incident.
   `a_handover_s_take_down_holds_the_gate_before_the_new_agent_s_exit`;
   `an_upgrade_from_a_watchdog_restarting_forever_holds_the_gate_over_its_stop`;
   `a_package_s_configure_step_failing_after_its_stop_puts_the_previous_files_back`;
+  `a_package_s_pre_unpack_step_lifts_a_gate_left_beside_the_running_agent`;
   the lab's alma9 (lots 2.8e, 2.8i): the rollbacks of U2 and U3 complete;
   (lot 2.8m) six upgrades from such a watchdog completed, one of them with
   the new watchdog's witness refused;
@@ -979,7 +983,8 @@ not cause as an incident.
   which the agent's round signs High (`upgrade_rollback_refused`), held
   until you acknowledge it; a file the restore could not place (no space,
   a read-only file system, a refused rename) is kept apart in
-  `rollback-unplaced`, signed the same way as a file it could not place.
+  `rollback-unplaced`, signed High as such (`could not place every
+  file`) and held the same way.
   A record removed before the running agent's next round (up to about
   40 s) or before any agent runs is not signed, and only an agent of this
   release or later signs one. The extended attributes of a role binary put back by its own

@@ -7452,6 +7452,53 @@ fn a_package_stop_under_our_scriptlet_asks_the_package_manager_s_window() {
     }
 }
 
+/// Named test (the re-check of #694, N1): a rollback's gate a package's
+/// pre-unpack step finds beside the running agent (one a failed unpack
+/// left) is stale, as for install.sh, and goes before the stop — left, the
+/// units it stops would not start again (no NorthNarrow until the reboot).
+/// With no agent running it stays; one that cannot be removed stops the
+/// step before anything is stopped.
+#[test]
+fn a_package_s_pre_unpack_step_lifts_a_gate_left_beside_the_running_agent() {
+    let both = ["northnarrow-agent", "northnarrow-watchdog"];
+    for (case, running) in [
+        ("running", &both[..]),
+        ("none", &both[..]),
+        ("filled", &both[..]),
+        ("down", &[][..]),
+    ] {
+        let host = Host::new(
+            &format!("pkg-stop-stale-gate-{case}"),
+            running,
+            case != "down",
+            true,
+        );
+        host.tree_admin();
+        host.set_env("DPKG_MAINTSCRIPT_PACKAGE", "northnarrow");
+        let gate = host.dir.join("run/upgrade-rollback.lock");
+        if case != "none" {
+            fs::create_dir_all(gate.join(if case == "filled" { "x" } else { "" })).unwrap();
+        }
+        let r = host.install("stop", false, Some("key-role"));
+        assert_eq!(r.status, i32::from(case == "filled"), "{case}: {r:#?}");
+        assert_eq!(
+            gate.exists(),
+            case == "down" || case == "filled",
+            "{case}: {r:#?}"
+        );
+        assert_eq!(
+            r.stderr
+                .contains("WARNING: an earlier rollback's gate on our units"),
+            case == "running",
+            "{case}: {r:#?}"
+        );
+        if case == "filled" {
+            assert!(r.stderr.contains("could not be removed"), "{r:#?}");
+            assert!(!r.calls.iter().any(|c| c.contains("window-stop")), "{r:#?}");
+        }
+    }
+}
+
 /// Named (row 1): the package's own copy of the script (dpkg or rpm owns it)
 /// asks a window rooted at itself, `--script <its path>`; a copy no package
 /// owns is not one.
@@ -10849,14 +10896,17 @@ fn the_pre_unpack_hook_keeps_the_agent_running_and_its_files_kept() {
         } else {
             fs::write(dir.join(knob), "").unwrap();
         }
-        // the second role's link fails: the first one's is dropped too
-        let ln = "ln() { case \"$*\" in *watchdog*) [ ! -e \"$T/ln-fails\" ] || return 1;; esac; command ln \"$@\"; }";
+        // the second role's link fails: the first one's is dropped too; the
+        // watchdog not running (the re-check of #694, N5): no gate either
+        let ln = "ln() { case \"$*\" in *watchdog*) [ ! -e \"$T/ln-fails\" ] || return 1;; esac; command ln \"$@\"; }\n\
+                  systemctl() { c systemctl \"$@\"; [[ $1 != is-active || $* != *watchdog* ]]; }";
         let (_, out, err) = pkg_run(&dir, ln, "pkg_handover_prepare; echo rc=$?");
         assert!(
             out.contains("rc=1") && err.contains("the agent is stopped for the unpack"),
             "{case}: {out}{err}"
         );
         assert!(!dir.join("txn/package-handover").exists(), "{case}");
+        assert!(!dir.join("run/upgrade-rollback.lock").exists(), "{case}");
         assert!(
             !dir.join("bin/.northnarrow-agent.nn-prev").exists(),
             "{case}"
@@ -11207,7 +11257,8 @@ fn a_configure_step_killed_after_the_stop_starts_the_successor_first_when_run_ag
     );
     let prelude = "HANDOVER_WAIT=2\nsystemctl() { c systemctl \"$@\"; case $1 in \
         is-active) [ ! -e \"$T/agent-down\" ]; return ;; \
-        start) if [ \"$2\" = northnarrow-agent.service ] && [ -e \"$T/takes-over\" ]; then \
+        start) [ ! -e \"$T/run/upgrade-rollback.lock\" ] || return 1; \
+               if [ \"$2\" = northnarrow-agent.service ] && [ -e \"$T/takes-over\" ]; then \
                rm -f \"$T/agent-down\"; rm -rf \"$T/bpf/northnarrow-handover\"; : > \"$T/released\"; fi ;; \
         esac; return 0; }";
     let (_, out, err) = pkg_run(&dir, prelude, "pkg_handover_prepare >/dev/null; echo rc=$?");
@@ -11282,6 +11333,9 @@ fn a_configure_step_killed_after_the_stop_starts_the_successor_first_when_run_ag
     fs::write(dir.join("agent-down"), "").unwrap();
     fs::create_dir_all(dir.join("bpf/northnarrow-handover")).unwrap();
     fs::write(dir.join("takes-over"), "").unwrap();
+    // the killed step's gate is held: the resume lifts it before its starts
+    // (the re-check of #694, N5)
+    assert!(dir.join("run/upgrade-rollback.lock").is_dir());
     fs::write(&calls, "").unwrap();
     // a list an earlier run left goes too
     fs::write(dir.join("pkg-restart"), "northnarrow-agent\n").unwrap();
@@ -11296,6 +11350,7 @@ fn a_configure_step_killed_after_the_stop_starts_the_successor_first_when_run_ag
         "{out}{err}"
     );
     assert!(out.contains("runs again on its own set"), "{out}");
+    assert!(!dir.join("run/upgrade-rollback.lock").exists());
     let c = fs::read_to_string(&calls).unwrap();
     let agent = c
         .find("systemctl start northnarrow-agent.service")
@@ -12042,22 +12097,31 @@ fn the_package_s_kept_files_go_back_before_the_restored_agent_starts() {
         fs::write(dir.join(f), format!("new {f}")).unwrap();
         kept.push((f, ino(&k)));
     }
+    // (the re-check of #694, N8) a file the new release does not ship: rpm
+    // erases it after the configure step, its kept link is that inode still
+    for f in ["units/dropped.conf", "units/dropped.timer"] {
+        fs::write(dir.join(f), format!("old {f}")).unwrap();
+        fs::hard_link(dir.join(f), dir.join(f.replace('/', "/.") + ".nn-keep")).unwrap();
+        kept.push((f, ino(&dir.join(f))));
+    }
     fs::write(
         dir.join("ktxn/keep"),
-        format!("{t}/units/northnarrow-agent.service\n\n{t}/units/northnarrow.slice\n{t}/units/never-kept\n"),
+        format!("{t}/units/northnarrow-agent.service\n\n{t}/units/northnarrow.slice\n{t}/units/never-kept\n{t}/units/dropped.conf\n"),
     )
     .unwrap();
     let (_, out, err) = pkg_run(
         &dir,
         "",
-        "TXN_KEEP=$(cat \"$T/ktxn/keep\"); pkg_keep_restore_all; echo rc=$?",
+        "TXN_DIR=$T/ktxn; declare -A failed=(); TXN_KEEP=$(cat \"$T/ktxn/keep\"); pkg_keep_restore_all; echo rc=$?; \
+         pkg_keep_restore \"$T/units/dropped.timer\"; echo rc=$?; pkg_keep_restore \"$T/units/never-kept\"; echo rc=$?",
     );
-    assert!(out.contains("rc=0"), "{out}{err}");
+    assert!(out.contains("rc=0\nrc=0\nrc=1"), "{out}{err}");
+    assert!(!dir.join("rollback-unplaced").exists(), "{err}");
     for (f, i) in &kept {
         assert_eq!(ino(&dir.join(f)), *i, "{f}: back by its own inode");
         assert!(fs::read_to_string(dir.join(f)).unwrap().starts_with("old "));
+        assert!(!dir.join(f.replace('/', "/.") + ".nn-keep").exists(), "{f}");
     }
-    assert!(!dir.join("units/.northnarrow.slice.nn-keep").exists());
     // a kept file that cannot go back (here a directory in its place):
     // said, and the restore fails; the others still go back
     fs::write(dir.join("units/.northnarrow.slice.nn-keep"), "old").unwrap();
