@@ -263,11 +263,7 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
     let baseline = northnarrow_watchdog::respawn_gate::Baseline::now();
     let baseline_note = baseline.describe();
     northnarrow_watchdog::respawn_gate::set_baseline(baseline);
-    // a refusal now is recorded only if the first witness tick still finds
-    // it ([`reopen_witness`]): a set that does not admit this watchdog yet
-    // (an upgrade's start of it beside the agent it replaces) admits it then
-    let mut witness = open_witness(&cli, own_pid, &baseline_note, false);
-    let mut witness_said = false;
+    let (mut witness, mut witness_said) = start_witness(&cli, own_pid, &baseline_note);
     let (mut agent_pid, mut agent_pidfd) =
         open_agent_pidfd_with_retry(&cli.agent_pidfile, PIDFD_OPEN_RETRY_DEADLINE, &agent_bin)
             .await
@@ -536,7 +532,8 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
                     &baseline_note,
                     &mut witness,
                     &mut witness_said,
-                );
+                )
+                .await;
                 // The re-check of #582 (N2): a change made inside a signed
                 // window becomes the respawn gate's reference, signed
                 adopt_in_window(&cli, &mut witness).await;
@@ -1860,9 +1857,25 @@ fn open_witness(
     }
 }
 
+/// The witness at this watchdog's start, and whether a refusal is recorded
+/// already: at once, except inside a signed trusted-installer window (not
+/// read is outside one), where a set that does not admit this watchdog yet
+/// (an upgrade's start of it beside the agent it replaces) admits it by the
+/// first witness tick ([`reopen_witness`]).
+fn start_witness(
+    cli: &Cli,
+    own_pid: u32,
+    note: &str,
+) -> (Option<northnarrow_watchdog::witness::Witness>, bool) {
+    let said = !antitamper_bpf::window_open(&cli.bpffs_root).unwrap_or(false);
+    (open_witness(cli, own_pid, note, said), said)
+}
+
 /// The witness not open tried again (each witness tick): the first refusal
-/// here is recorded for the agent to sign, none after it in this life.
-fn reopen_witness(
+/// not recorded yet is, none after it in this life. Off the runtime's one
+/// thread (external audit WDG-009): the open may wait for an upgrade's
+/// handover ([`WITNESS_HANDOVER_PATIENCE`]) or ask systemd.
+async fn reopen_witness(
     cli: &Cli,
     own_pid: u32,
     note: &str,
@@ -1870,7 +1883,11 @@ fn reopen_witness(
     said: &mut bool,
 ) {
     if witness.is_none() {
-        *witness = open_witness(cli, own_pid, note, !*said);
+        let (cli, note, record) = (cli.clone(), note.to_owned(), !*said);
+        *witness = tokio::task::spawn_blocking(move || open_witness(&cli, own_pid, &note, record))
+            .await
+            .ok()
+            .flatten();
         *said = true;
     }
 }
@@ -2586,45 +2603,99 @@ fn _trait_anchor() {
 mod tests {
     use super::*;
 
-    /// A witness refused at the start is tried again at each witness tick:
-    /// a refusal ended by the first tick is never recorded; one still there
-    /// is recorded once (`witness_unavailable`, High), and the witness opens
-    /// once it can.
-    #[test]
-    fn a_witness_refused_at_the_start_is_opened_again_and_recorded_once() {
-        let t = tempfile::tempdir().unwrap();
-        let dir = t.path().join("witness");
+    /// A watchdog's CLI with its witness, holds and pins under `t` (the
+    /// witness's directory not made: its open refused).
+    fn witness_cli(t: &std::path::Path) -> Cli {
         let arg = |flag: &str, p: &std::path::Path| [flag.into(), p.as_os_str().to_os_string()];
         let mut argv = vec![std::ffi::OsString::from("northnarrow-watchdog")];
-        argv.extend(arg("--witness-dir", &dir));
-        argv.extend(arg("--shutdown-marker", &t.path().join("marker")));
-        argv.extend(arg("--bpffs-root", &t.path().join("bpf")));
-        let cli = Cli::try_parse_from(argv).unwrap();
-        let holds = hold_record_path(&cli.shutdown_marker);
-        let recorded = || {
-            std::fs::read_to_string(&holds)
-                .unwrap_or_default()
-                .matches(nn_proto::watchdog_hold::REASON_WITNESS_UNAVAILABLE)
-                .count()
-        };
+        argv.extend(arg("--witness-dir", &t.join("witness")));
+        argv.extend(arg("--shutdown-marker", &t.join("marker")));
+        argv.extend(arg("--bpffs-root", &t.join("bpf")));
+        Cli::try_parse_from(argv).unwrap()
+    }
+
+    /// How many `witness_unavailable` the watchdog of `cli` recorded.
+    fn unavailable_recorded(cli: &Cli) -> usize {
+        std::fs::read_to_string(hold_record_path(&cli.shutdown_marker))
+            .unwrap_or_default()
+            .matches(nn_proto::watchdog_hold::REASON_WITNESS_UNAVAILABLE)
+            .count()
+    }
+
+    /// A witness refused at a start inside a signed window (`record` false)
+    /// is tried again at each witness tick: a refusal ended by the first
+    /// tick is never recorded; one still there is recorded once
+    /// (`witness_unavailable`, High), and the witness opens once it can.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_witness_refused_at_the_start_is_opened_again_and_recorded_once() {
+        let t = tempfile::tempdir().unwrap();
+        let cli = witness_cli(t.path());
+        let recorded = || unavailable_recorded(&cli);
         let me = std::process::id();
-        // the chain's directory missing: refused
         let (mut w, mut said) = (open_witness(&cli, me, "", false), false);
         assert!(w.is_none());
         assert_eq!(recorded(), 0, "not recorded at the start");
-        reopen_witness(&cli, me, "", &mut w, &mut said);
+        reopen_witness(&cli, me, "", &mut w, &mut said).await;
         assert_eq!(recorded(), 1, "recorded at the first tick");
-        reopen_witness(&cli, me, "", &mut w, &mut said);
+        reopen_witness(&cli, me, "", &mut w, &mut said).await;
         assert!(w.is_none());
         assert_eq!(recorded(), 1, "recorded once");
-        std::fs::create_dir(&dir).unwrap();
-        reopen_witness(&cli, me, "", &mut w, &mut said);
+        std::fs::create_dir(&cli.witness_dir).unwrap();
+        reopen_witness(&cli, me, "", &mut w, &mut said).await;
         assert!(w.is_some(), "opened once it can be");
         // a refusal ended by the first tick
         let (mut w, mut said) = (None, false);
-        reopen_witness(&cli, me, "", &mut w, &mut said);
+        reopen_witness(&cli, me, "", &mut w, &mut said).await;
         assert!(w.is_some());
         assert_eq!(recorded(), 1, "nothing more recorded");
+    }
+
+    /// Outside a signed window (here no window can be read) a witness
+    /// refused at the start is recorded at once; the ticks still try it
+    /// again, recording nothing more.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_witness_refused_outside_a_window_is_recorded_at_the_start() {
+        let t = tempfile::tempdir().unwrap();
+        let cli = witness_cli(t.path());
+        let me = std::process::id();
+        let (mut w, mut said) = start_witness(&cli, me, "");
+        assert!(w.is_none());
+        assert_eq!(unavailable_recorded(&cli), 1, "recorded at the start");
+        reopen_witness(&cli, me, "", &mut w, &mut said).await;
+        assert_eq!(unavailable_recorded(&cli), 1, "recorded once");
+        std::fs::create_dir(&cli.witness_dir).unwrap();
+        reopen_witness(&cli, me, "", &mut w, &mut said).await;
+        assert!(w.is_some(), "opened once it can be");
+    }
+
+    /// External audit WDG-009: a witness tick's open waiting on an upgrade's
+    /// handover leaves the runtime's one thread free — a timer (the STATUS
+    /// ping's) keeps its time meanwhile.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stalled_witness_reopen_does_not_hold_the_runtime_s_timers() {
+        let t = tempfile::tempdir().unwrap();
+        let cli = witness_cli(t.path());
+        std::fs::create_dir(antitamper_bpf::handover_dir(&cli.bpffs_root).unwrap()).unwrap();
+        let dir = cli.witness_dir.clone();
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            std::fs::create_dir(dir).unwrap();
+        });
+        let ticks = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counter = ticks.clone();
+        let timer = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        let (mut w, mut said) = (None, true);
+        reopen_witness(&cli, std::process::id(), "", &mut w, &mut said).await;
+        let seen = ticks.load(std::sync::atomic::Ordering::Relaxed);
+        timer.abort();
+        late.join().unwrap();
+        assert!(w.is_some(), "opened once its directory was made");
+        assert!(seen >= 10, "only {seen} timer ticks while the open waited");
     }
 
     /// Lot 2.0: a stop signal that ends the restart loop outside a window
