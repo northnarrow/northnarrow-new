@@ -4086,6 +4086,7 @@ mod tests {
             "ld-linux",
             "ld.gold",
             "ld-2.so",
+            "ld-2.31",
             "ld-2..so",
             "ld-2.31.so.6",
             "ld-2.3x.so",
