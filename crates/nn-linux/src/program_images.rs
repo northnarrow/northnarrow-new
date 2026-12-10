@@ -100,7 +100,7 @@ const UIDS_CAP: usize = 256;
 /// Lot 313 (the re-check of #549, R2): where the distributions install the
 /// dynamic loader — recorded with the shells, so a renamed copy of it is
 /// the loader too.
-pub(crate) const LOADER_PATHS: &[&str] = &[
+const LOADER_PATHS: &[&str] = &[
     "/lib64/ld-linux-x86-64.so.2",
     "/lib/ld-linux-aarch64.so.1",
     "/lib/ld-linux-armhf.so.3",

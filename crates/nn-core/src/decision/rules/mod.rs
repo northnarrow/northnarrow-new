@@ -2306,15 +2306,16 @@ mod tests {
     /// Named test: a dynamic loader whose file has no loader's
     /// name, the kernel's path that file's — Debian's musl
     /// (`/lib/ld-musl-x86_64.so.1` → `…-linux-musl/libc.so`), glibc before
-    /// 2.34 in a container (`ld-2.31.so`) — runs its program judged as the
-    /// named loader's is, by the identity the agent holds of it: the host's
-    /// record (the LSM hook's identity, or the pump's in tracepoint mode),
-    /// the pump's find in the process's own root. On main each was silent.
-    /// musl's list mode stays musl's (Low). An ordinary binary given the
-    /// same operand draws nothing.
+    /// 2.34 in a container (`ld-2.31.so`), musl's `libc.so` in one — runs
+    /// its program judged as the named loader's is: by the host's record
+    /// (the LSM hook's identity, or the pump's in tracepoint mode), and by
+    /// its file's name with no record and no fact of the pump (a rootless
+    /// container's, a process gone before the pump read it). On main each
+    /// was silent. musl's list mode stays musl's (Low). An ordinary binary
+    /// given the same operand draws nothing.
     #[test]
     fn a_loader_known_by_its_identity_not_its_name_has_its_program_judged() {
-        use super::program_identity::{InstalledImage, ProgramKind, keep_copy, record_installed};
+        use super::program_identity::{InstalledImage, ProgramKind, record_installed};
         use common::wire::exe::exe_flags::{KNOWN, PROC_EXE, ROOT_DIR};
         use nn_model::{ResponseAction::*, Severity};
         let verdicts = |e: &nn_model::Event| -> Vec<(String, nn_model::ResponseAction, Severity)> {
@@ -2375,15 +2376,19 @@ mod tests {
                 let e = exec(key + 1 + n as u32, musl, musl_id, flags, &[link, op]);
                 assert_eq!(verdicts(&e), named, "musl {flags:#x} {op}");
             }
-            let e = exec(
-                key + 3,
-                "/usr/lib/x86_64-linux-gnu/ld-2.31.so",
-                (0x10ad, 0x2_8100_0002),
-                KNOWN,
-                &["/lib64/ld-linux-x86-64.so.2", op],
-            );
-            keep_copy(&e, ProgramKind::Loader);
-            assert_eq!(verdicts(&e), named, "ld-2.31.so {op}");
+            for (n, (path, flags)) in [
+                ("/usr/lib/x86_64-linux-gnu/ld-2.31.so", KNOWN),
+                ("/usr/lib/x86_64-linux-gnu/ld-2.31.so", PROC_EXE),
+                (musl, KNOWN),
+                ("/usr/lib/libc.so", PROC_EXE),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let id = (0x10ad, 0x2_8100_0010 + n as u64);
+                let e = exec(key + 5 + n as u32, path, id, flags, &[link, op]);
+                assert_eq!(verdicts(&e), named, "{path} {flags:#x} {op}");
+            }
             let e = exec(
                 key + 4,
                 "/usr/bin/cat",

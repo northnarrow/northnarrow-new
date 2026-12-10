@@ -201,9 +201,9 @@ pub enum SystemLoader {
 /// loader paths, recorded at the agent's start, every minute and when an
 /// exec of a loader not known yet is read), in a root-owned system tree,
 /// neither a memfd nor unlinked — musl's by the name of the loader path it
-/// was recorded at (`ld-musl-*`), glibc's any other. Lot 2.8j (the re-check 1 of #690,
-/// N1): it was the executed file's PATH in a system tree — a program named
-/// `ld.so` where a user can place one (`/nix/store`, `/opt`) passed. `None`
+/// was recorded at (`ld-musl-*`), glibc's any other — never by the executed
+/// file's PATH: a program named `ld.so` can be placed in a system tree a
+/// user writes (`/nix/store`, `/opt`). `None`
 /// for any other file, one known by its name only: what such a program
 /// does with a loader's options is not known — it is judged as running
 /// what it was given ([`super::loader_code`]).
@@ -807,7 +807,8 @@ pub fn copy_of(event: &Event) -> Option<ProgramKind> {
 
 /// What the kernel executed for `event` (an exec), by identity: the pump's
 /// content check, else the installed programs' device and inode (the LSM
-/// hook's: a tracepoint exec carries none), else the executed file's name
+/// hook's, or the pump's `/proc/<pid>/exe` in tracepoint mode), else the
+/// executed file's name
 /// (module docs) — and, for the dynamic loader (by any of those: a renamed
 /// copy of it too, the re-check of #549's R2), the program it runs: its
 /// operand's kind, as the pump found it (a copy by its content) or by its
@@ -822,9 +823,10 @@ pub fn image_kind(event: &Event) -> Option<ProgramKind> {
     else {
         return None;
     };
+    use common::wire::exe::exe_flags::{KNOWN, PROC_EXE};
     let kind = copy_of(event)
         .or_else(|| {
-            exe.has(common::wire::exe::exe_flags::KNOWN)
+            (exe.flags & (KNOWN | PROC_EXE) != 0)
                 .then(|| installed_kind((exe.dev, exe.ino)))
                 .flatten()
         })
@@ -1214,6 +1216,15 @@ mod tests {
         );
         assert_eq!(image_kind(&by_id), Some(ProgramKind::Shell));
         assert_eq!(shell_or_interpreter(&by_id), Some(true));
+        // tracepoint mode: the pump's identity (`/proc/<pid>/exe`)
+        let mut tp = with_argv(
+            with_id(spawn("x", "/home/u/x"), 313_704, 1, ld),
+            &["x", "/bin/sh", "-i"],
+        );
+        if let Event::ProcessSpawn { exe, .. } = &mut tp {
+            (exe.path, exe.flags) = ("/home/u/x".into(), common::wire::exe::exe_flags::PROC_EXE);
+        }
+        assert_eq!(shell_or_interpreter(&tp), Some(true));
         let copy = with_argv(
             with_id(
                 spawn_exe("x", "/home/u/x", "/home/u/x", 0),

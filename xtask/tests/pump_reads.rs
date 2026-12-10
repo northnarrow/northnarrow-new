@@ -57,6 +57,7 @@ const PUMP_FILES: &[&str] = &[
     "crates/nn-linux/src/sensors/exe_identity.rs",
     "crates/nn-linux/src/program_images.rs",
     "crates/nn-linux/src/sensors/multiplexer.rs",
+    "crates/nn-linux/src/sensors/loader_files.rs",
 ];
 
 /// The doors' module: its locks are held across no read either.
@@ -316,6 +317,16 @@ const KNOWN: &[(&str, usize, &str)] = &[
         "the sensors' setup before any pump runs: `/sys/kernel/btf/vmlinux` (sysfs), \
          `/proc/sys/kernel/perf_event_paranoid` (procfs); the module-load pump's own mount \
          table (procfs's own; not an exec pump) — no exec pump step reads by hand",
+    ),
+    (
+        "crates/nn-linux/src/sensors/loader_files.rs",
+        8,
+        "a loader's process: `/proc/<pid>/stat` and `maps`, the text of a link of `/proc/<pid>` \
+         (`fd/<n>`, `cwd`, `root`, `exe`: the kernel's `d_path`), the `/proc` root opened \
+         `O_PATH` — procfs's own, beneath the anchored `/proc` root; the agent's own \
+         descriptor's link (`/proc/self/fd/<n>`, the file it holds); a held file's status \
+         change time (`statx` of the descriptor, `AT_STATX_DONT_SYNC`: the kernel's cache); \
+         `Cached::is_dir`/`is_file` (memory)",
     ),
 ];
 

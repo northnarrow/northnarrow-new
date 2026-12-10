@@ -190,45 +190,9 @@ pub fn read_under(proc_root: &Path, event: &mut Event) {
             crate::program_images::record_loaders_if_unknown(Path::new("/"), (exe.dev, exe.ino));
         }
     }
-    if loader_of_own_root(proc_root, event, &Judge::host()) {
-        program_identity::keep_copy(event, program_identity::ProgramKind::Loader);
-    }
     read_judged(proc_root, event, &Judge::host(), &|dir| {
         host_view(proc_root, dir)
     });
-}
-
-/// `event`, an exec nothing made the loader yet, runs from a root of its
-/// own (a container's, a chroot) and executed the file one of the
-/// distributions' loader paths resolves to in that root — whatever that
-/// file's name (glibc before 2.34's `ld-2.NN.so`, Debian's musl `libc.so`):
-/// the root's file system judged first, the paths resolved in it as the
-/// kernel resolves them for the process, never across a mount. The host's
-/// own loaders are its records ([`crate::program_images::refresh`]).
-fn loader_of_own_root(proc_root: &Path, event: &Event, judge: &Judge) -> bool {
-    let Event::ProcessSpawn { pid, exe, argv, .. } = event else {
-        return false;
-    };
-    if exe.flags & (exe_flags::KNOWN | exe_flags::PROC_EXE) == 0
-        || program_identity::copy_of(event).is_some()
-        || program_identity::loader_operand_at(event).is_some()
-        || nn_core::posture::script_args::loader_program(argv).is_none()
-    {
-        return false;
-    }
-    let dir = proc_root.join(pid.to_string());
-    if super::exec_facts::same_root(proc_root, &dir) {
-        return false;
-    }
-    let Ok((root, c)) = kernel_roots::link_target(&dir.join("root")) else {
-        return false;
-    };
-    judge.of_process(&dir).trusts(&c)
-        && crate::program_images::LOADER_PATHS.iter().any(|p| {
-            kernel_roots::open_in_root(&root, Path::new(p.trim_start_matches('/')))
-                .and_then(|f| kernel_roots::cached(&f))
-                .is_ok_and(|f| (f.dev, f.ino) == (exe.dev, exe.ino))
-        })
 }
 
 /// The process `dir` (`/proc/<pid>`) shares PID 1's mount namespace and
@@ -718,97 +682,6 @@ mod tests {
                 Some(program_identity::ProgramKind::Loader)
             );
         }
-    }
-
-    /// Named test: an exec of the file a loader path resolves to
-    /// in its process's own root — a container's glibc 2.31, its
-    /// `/lib64/ld-linux-x86-64.so.2` an absolute link to `ld-2.31.so`,
-    /// resolved in that root — is the loader, whatever its name; another
-    /// file there, an exec with no program to run, and a process in PID 1's
-    /// root (the host's records judge it) are not taken for one.
-    #[test]
-    fn a_loader_is_known_by_the_file_its_process_s_own_root_holds() {
-        use program_identity::ProgramKind;
-        // read_under's step may take the loaders' once-a-second turn
-        let _turn = crate::program_images::loaders_clock::TESTS.lock();
-        let (proc_root, ctr) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let (pr, c) = (proc_root.path(), ctr.path());
-        let lib = c.join("lib/x86_64-linux-gnu");
-        std::fs::create_dir_all(&lib).unwrap();
-        std::fs::create_dir_all(c.join("lib64")).unwrap();
-        std::fs::write(lib.join("ld-2.31.so"), b"\x7fELF ld 2.31").unwrap();
-        std::fs::write(lib.join("cat"), b"\x7fELF cat").unwrap();
-        let ld_link = c.join("lib64/ld-linux-x86-64.so.2");
-        std::os::unix::fs::symlink("/lib/x86_64-linux-gnu/ld-2.31.so", ld_link).unwrap();
-        for (pid, root) in [(1u32, Path::new("/")), (4_000_201, c), (4_000_202, c)] {
-            std::fs::create_dir_all(pr.join(pid.to_string())).unwrap();
-            std::os::unix::fs::symlink(root, pr.join(format!("{pid}/root"))).unwrap();
-        }
-        let exec = |pid: u32, key: u64, file: &Path, argv: &[&str]| {
-            let (dev, ino) = id_of(file);
-            Event::ProcessSpawn {
-                pid,
-                ppid: 1,
-                uid: 1000,
-                gid: 1000,
-                comm: "x".into(),
-                filename: argv[0].into(),
-                timestamp_ns: key,
-                argv: argv.iter().map(|a| a.to_string()).collect(),
-                parent_comm: String::new(),
-                parent_start_ns: 0,
-                start_ns: key,
-                parent_is_kthread: false,
-                exe: nn_model::ExeIdentity {
-                    path: format!(
-                        "/lib/x86_64-linux-gnu/{}",
-                        file.file_name().unwrap().to_string_lossy()
-                    ),
-                    dev,
-                    ino,
-                    flags: exe_flags::KNOWN,
-                    ..Default::default()
-                },
-                argv_truncated: false,
-                filename_truncated: false,
-                stdio: Default::default(),
-            }
-        };
-        let ld = lib.join("ld-2.31.so");
-        let ld_name = "/lib64/ld-linux-x86-64.so.2";
-        let mut e = exec(4_000_201, 81, &ld, &[ld_name, "/tmp/payload"]);
-        // a root on a file system the judge does not ask: not read
-        let none = Judge::of(&crate::mountinfo::parse(b""));
-        assert!(!loader_of_own_root(pr, &e, &none));
-        read_under(pr, &mut e);
-        assert_eq!(program_identity::copy_of(&e), Some(ProgramKind::Loader));
-        assert_eq!(program_identity::loader_operand_at(&e), Some(1));
-        let not = [
-            (
-                4_000_201,
-                82,
-                lib.join("cat"),
-                vec![ld_name, "/tmp/payload"],
-            ),
-            (4_000_201, 83, ld.clone(), vec![ld_name, "--help"]),
-        ];
-        for (pid, key, file, argv) in not {
-            let mut e = exec(pid, key, &file, &argv);
-            read_under(pr, &mut e);
-            assert_eq!(program_identity::copy_of(&e), None, "{key}");
-        }
-        // what the pump already found the exec runs (a shell's copy, for
-        // R020) is kept
-        let mut e = exec(4_000_201, 85, &ld, &[ld_name, "/tmp/payload"]);
-        program_identity::keep_copy(&e, ProgramKind::Shell);
-        read_under(pr, &mut e);
-        assert_eq!(program_identity::copy_of(&e), Some(ProgramKind::Shell));
-        // PID 1's own root
-        std::fs::remove_file(pr.join("1/root")).unwrap();
-        std::os::unix::fs::symlink(c, pr.join("1/root")).unwrap();
-        let mut e = exec(4_000_202, 84, &ld, &[ld_name, "/tmp/payload"]);
-        read_under(pr, &mut e);
-        assert_eq!(program_identity::copy_of(&e), None);
     }
 
     /// The review of #578 (N1, named): the files a loader is given through
