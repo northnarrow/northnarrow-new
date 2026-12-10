@@ -1756,14 +1756,27 @@ not cause as an incident.
   re-executed after an upgrade unlinked it, systemd's upgraded executor,
   a runtime's sealed copy) that is the loader still has its program
   judged (the re-check 2 of #690). After a C library upgrade the new
-  loader is recorded at its first exec (at most once a second); a loader
-  the agent cannot identify is judged as run (a false kill, not a miss) —
-  among them Debian's optional musl loader (`/lib/ld-musl-x86_64.so.1`,
-  a link to musl's `libc.so`), and, in the exec sensor's tracepoint mode
-  (a fallback, signed), a loader gone before the exec pump read
-  `/proc/<pid>/exe`: dracut's short-lived `--verify` and trace are then
-  judged as runs and killed in COMBAT. A library `--audit` names runs in
-  every mode and is judged. *Evidence:*
+  loader is recorded at its first exec (at most once a second); in the
+  exec sensor's tracepoint mode (a fallback, signed), a loader gone
+  before the exec pump read `/proc/<pid>/exe` is not taken for the
+  system's: dracut's short-lived `--verify` and trace are then judged as
+  runs and killed in COMBAT (a false kill, not a miss). A loader is known
+  by the name of the file the kernel executed, at the exec — glibc before
+  2.34's `ld-2.NN.so` and musl's `libc.so` included, in a container or a
+  chroot too (lot 2.8l) — or, whatever its file's name, by that file: the
+  file at one of those loader paths on the host (Debian's optional musl
+  loader, `/lib/ld-musl-x86_64.so.1`, is a link to musl's `libc.so`;
+  recorded at the agent's start and every minute, so one installed since
+  is known within a minute). A loader known by neither is judged as the
+  image it is and what it runs is not judged: a copy under another name,
+  in a container's image too (compared byte for byte only when its
+  standard streams are a socket), and a loader a user brings. A container's
+  or a chroot's loader is not the system's: its `--list` and `ldd` are
+  judged as runs (an old-glibc build container's or a mock/sbuild chroot's
+  `ldd` of a staged file: a record, a kill in COMBAT). A library `--audit`
+  names runs in every mode and is judged. *Evidence:*
+  `a_loader_known_by_its_identity_not_its_name_has_its_program_judged`;
+  `the_dynamic_loader_runs_its_operand`;
   `a_staged_or_fileless_program_named_as_the_loader_is_judged_by_its_image`;
   `an_exempt_unlinked_loader_image_still_has_its_program_judged`;
   `the_multilib_loaders_are_recorded`;
@@ -2148,8 +2161,14 @@ lists the known false positives of each rule.
   *Evidence:* internal check Phase 0, residuals R052.
 - **Heavy ordinary writes.** Database initialisation (`initdb`), container
   image unpacking (containerd, k3s), `rsync --inplace` and large builds can
-  raise the posture to ENGAGED through the mass-write signal. *Evidence:*
-  lots 346 and 347; internal check Phase 0, residuals R055.
+  raise the posture to ENGAGED through the mass-write signal. An initramfs
+  rebuilt by hand with dracut 106 or later (dracut-ng) strips each file
+  it staged: the packaged strip run by root in dracut's root-private
+  staging tree under `/tmp` or `/var/tmp` is not counted; with dracut's
+  temporary directory set elsewhere the rebuild still raises ENGAGED.
+  *Evidence:* lots 346 and 347; internal check Phase 0, residuals R055;
+  `dracut_s_strip_of_its_staged_files_does_not_raise_the_posture`, lot
+  2.8l.
 - **Backups and searches.** A backup tool, `tar` or `grep -r` that reads a
   watched credential file or a canary is recorded like any other reader.
   *Evidence:* internal check Phase 0, residuals R056.

@@ -752,7 +752,8 @@ impl<H: PostureHost> Rule for R011KernelModuleTooling<H> {
 ///   `--dry-run`, [`kmod_invocation::loads_nothing`]), whatever else it
 ///   is told (`--set-version`, an argv cut after the dry run):
 ///   `manual_add_modules` of the initramfs-tools that do not use
-///   `dracut-install` (Debian 12, Ubuntu 22.04).
+///   `dracut-install` (Debian 12, Ubuntu 22.04), dracut's own listing —
+///   recorded Low, as a package transaction's build records it.
 ///
 /// Still killed in a build: `MODPROBE_OPTIONS`, `LD_PRELOAD`, `LD_AUDIT`,
 /// `LD_LIBRARY_PATH` in its environment (or an environment not read from
@@ -793,12 +794,16 @@ fn in_initramfs_build_at_exec(event: &Event, v: Verdict) -> Verdict {
         return v;
     }
     let image = exe.path_or(filename);
-    let what = match (&facts.program, facts.interpreter.as_deref()) {
+    let (what, severity) = match (&facts.program, facts.interpreter.as_deref()) {
         (Ok(()), _)
             if kmod_invocation::tool_of(image, argv) == Ok(kmod_invocation::Tool::Modprobe)
                 && kmod_invocation::loads_nothing(argv, *argv_truncated) =>
         {
-            "the system's modprobe, asked to load nothing (--show-depends or --dry-run)".to_string()
+            (
+                "the system's modprobe, asked to load nothing (--show-depends or --dry-run)"
+                    .to_string(),
+                Severity::Low,
+            )
         }
         // lot 313 (BUG-119): the script's place is the kernel's executed
         // file, never the caller's string
@@ -807,12 +812,16 @@ fn in_initramfs_build_at_exec(event: &Event, v: Verdict) -> Verdict {
                 crate::posture::lineage::in_system_tree(k) && !kmod_invocation::in_tool_place(k)
             }) =>
         {
-            format!("a script of a system tree, run by {interpreter} — no module tool")
+            (
+                format!("a script of a system tree, run by {interpreter} — no module tool"),
+                v.severity,
+            )
         }
         _ => return v,
     };
     Verdict {
         action: ResponseAction::Log,
+        severity,
         reasoning: format!(
             "{} [in an initramfs build ({builder}, the packaged file, run by root, read in its \
              lineage at the exec): {what} — recorded, not killed (lot 287)]",
@@ -1657,9 +1666,33 @@ mod tests {
                 built(b, Ok(()), None),
             ))
             .expect("fires");
-        assert_eq!(v.action, ResponseAction::Log);
+        // it loads nothing — Low, as in a package transaction
+        assert_eq!((v.action, v.severity), (ResponseAction::Log, Severity::Low));
         assert!(
             v.reasoning.contains("asked to load nothing"),
+            "{}",
+            v.reasoning
+        );
+        // dracut-ng's (Ubuntu 26.04): `modprobe -d "$drivers_dir/../../../"
+        // -S "$kernel" --dry-run "$1"`, its directory a killed argument
+        let dracut_ng = &[
+            "modprobe",
+            "-d",
+            "/../../../",
+            "-S",
+            "7.0.0-44-generic",
+            "--dry-run",
+            "af_alg",
+        ];
+        let v = rule()
+            .evaluate(&read_as(
+                exec("/usr/sbin/modprobe", "/usr/bin/kmod", dracut_ng),
+                built(Some("/usr/bin/dracut"), Ok(()), None),
+            ))
+            .expect("fires");
+        assert_eq!(
+            (v.action, v.severity),
+            (ResponseAction::Log, Severity::Low),
             "{}",
             v.reasoning
         );
@@ -1739,10 +1772,12 @@ mod tests {
             "{}",
             v.reasoning
         );
+        // the packaged builder's listing outside a transaction
+        // (an admin's rebuild) is Low; the record still names the fact
         let v = rule()
             .evaluate(&read_as(cut(), exited(None)))
             .expect("fires");
-        assert_eq!(v.severity, Severity::High, "{}", v.reasoning);
+        assert_eq!(v.severity, Severity::Low, "{}", v.reasoning);
         assert!(
             v.reasoning.contains(
                 "not exempt as a package transaction's initramfs build: no package manager run \
@@ -1954,12 +1989,25 @@ mod tests {
             "{}",
             v.reasoning
         );
-        // CONTROLS: the admin's build, a build outside a transaction, a
-        // dpkg run without the builder — High as before; a modprobe that
-        // may load (`--set-version` with no dry run) — High; a tool that is
-        // not the system's — High
+        // the admin's build (no transaction) lists Low too — the build's
+        // record, not the transaction's
+        let v = r
+            .evaluate(&read_as(
+                exec("/usr/sbin/modprobe", "/usr/bin/kmod", SHOW_DEPENDS),
+                tool(None, b),
+            ))
+            .expect("recorded");
+        assert_eq!(
+            (v.action.clone(), v.severity),
+            (ResponseAction::Log, Severity::Low),
+            "{}",
+            v.reasoning
+        );
+        assert!(!v.reasoning.contains("lot 348"), "{}", v.reasoning);
+        // CONTROLS: a dpkg run without the builder — High as before; a
+        // modprobe that may load (`--set-version` with no dry run) — High; a
+        // tool that is not the system's — High
         for (f, why) in [
-            (tool(None, b), "admin"),
             (tool(dpkg, None), "no builder"),
             (
                 ExecFacts {
