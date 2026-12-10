@@ -212,6 +212,9 @@ pub const EVENT_KINDS: &[&str] = &[
     // agent saw (a downgrade); an event of the boot, which no later round
     // undoes
     "kernel_older_than_last_boot",
+    // an upgrade's rollback that found its copies changed since the backup
+    // (install.sh's record of it): removing the record ends nothing
+    "upgrade_rollback_refused",
 ];
 
 /// The degradations held while found ([`Hold::WhileFound`]): a state of the

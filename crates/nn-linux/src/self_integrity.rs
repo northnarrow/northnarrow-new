@@ -668,6 +668,21 @@ fn rollback_lock_finding(lock: &Path, window_open: bool) -> Option<Finding> {
     })
 }
 
+/// A rollback that stopped on a copy which is not the file it backed up
+/// (the transaction's state changed under it) or, in a record of its own,
+/// on a file it could not place: signed until the operator, who reads the
+/// record, removes it.
+fn rollback_refused_finding(record: &Path, what: &str) -> Option<Finding> {
+    antitamper_bpf::kernel_roots::symlink_metadata(record).ok()?;
+    Some(Finding {
+        kind: "upgrade_rollback_refused",
+        detail: format!(
+            "{}: an upgrade's rollback {what} and stopped: read it, then remove it",
+            record.display()
+        ),
+    })
+}
+
 /// Where a round reads the host's mounts: PID 1's mount namespace.
 const MOUNTINFO_HOST: &str = "/proc/1/mountinfo";
 
@@ -1176,6 +1191,7 @@ fn high_kind(kind: &str) -> bool {
             | FILE_MAX_LOW
             | NR_OPEN_LOW
             | KERNEL_OLDER
+            | "upgrade_rollback_refused"
     )
 }
 
@@ -3124,6 +3140,14 @@ impl Checker {
         c.extend(rollback_lock_finding(
             Path::new(crate::upgrade_rollback::ROLLBACK_LOCK_PATH),
             window_open || tree_open,
+        ));
+        c.extend(rollback_refused_finding(
+            Path::new(crate::upgrade_rollback::ROLLBACK_REFUSED_PATH),
+            "found its copies changed since the backup",
+        ));
+        c.extend(rollback_refused_finding(
+            Path::new(crate::upgrade_rollback::ROLLBACK_UNPLACED_PATH),
+            "could not place every file",
         ));
         // Fix round 3 of #567: the pins of the objects the agent holds —
         // outside a trusted-installer window (inside one the installer
@@ -8711,6 +8735,21 @@ mod tests {
             nn_evidence::held::hold_of(f.kind, "detected"),
             nn_evidence::held::Hold::WhileFound
         );
+        // a rollback that found its copies changed: High, held until an
+        // acknowledgement (its record removed ends nothing)
+        let record = d.path().join("rollback-refused");
+        assert!(rollback_refused_finding(&record, "x").is_none());
+        std::fs::write(&record, "x").unwrap();
+        let f = rollback_refused_finding(&record, "found its copies changed").expect("found");
+        assert!(
+            f.detail
+                .contains("rollback found its copies changed and stopped")
+        );
+        assert!(high_kind(f.kind));
+        assert_eq!(
+            nn_evidence::held::hold_of(f.kind, "detected"),
+            nn_evidence::held::Hold::UntilAcknowledged
+        );
         let code = include_str!("self_integrity.rs");
         let at = code.find("fn collect_round(").unwrap();
         let body = &code[at..at + code[at..].find("fn apply(").unwrap()];
@@ -8719,6 +8758,19 @@ mod tests {
              Path::new(crate::upgrade_rollback::ROLLBACK_LOCK_PATH),\n            window_open || tree_open,\n        ));"
         ));
         assert!(body.contains(".is_some_and(|g| g.window.tree_window_open());"));
+        // a file it could not place: its own record, said as such
+        for (path, what) in [
+            (
+                "ROLLBACK_REFUSED_PATH",
+                "found its copies changed since the backup",
+            ),
+            ("ROLLBACK_UNPLACED_PATH", "could not place every file"),
+        ] {
+            assert!(body.contains(&format!(
+                "c.extend(rollback_refused_finding(\n            \
+                 Path::new(crate::upgrade_rollback::{path}),\n            \"{what}\",\n        ));"
+            )));
+        }
     }
 
     /// Named test (lot 2.8i, the review of #689, F1): bash's start-up

@@ -441,10 +441,20 @@ later `install.sh` run warns while a `rollback.sh` is pending;
   SHA-256, and the lists of what the run created. Before it takes the new
   version down, and again before it places anything, every source —
   each copy, and a role binary or a package file kept by its own inode
-  (`.nn-prev`, `.nn-keep`) — must be the recorded file (a FIFO is never
-  opened, a link never followed); a link is made again from the record.
-  Otherwise nothing is placed: exit 4 names the sources, and when the new
-  version was running it keeps running. `install.sh` runs as root with
+  (`.nn-prev` for the two role binaries, `.nn-keep` for the package's own
+  files) — must be the recorded file (a FIFO is never opened, a link never
+  followed); a link is made again from the record. A source that is not
+  is refused before anything is placed: exit 4 names the sources, and
+  when the new version was running it keeps running. A copy changed after
+  that check is placed, then caught by a last check of every restored
+  file against the whole record (exit 4). Each refusal is kept in
+  `/var/lib/northnarrow-upgrade/rollback-refused`, and the agent's round
+  signs it High (`upgrade_rollback_refused`), held in `nn-admin status`
+  until you acknowledge it: read the record, then remove it (a later
+  start signs it again while it is there). A file the restore could not
+  place (no space, a read-only file system, a refused rename) is no
+  changed copy: it is kept apart, in `rollback-unplaced`, and signed as
+  such. `install.sh` runs as root with
   `PATH=/usr/sbin:/usr/bin:/sbin:/bin`. A package upgrade's record is
   read by its configure step from what its pre-unpack step wrote
   (`KNOWN_LIMITATIONS.md`).
@@ -452,11 +462,19 @@ later `install.sh` run warns while a `rollback.sh` is pending;
   are back and loaded, the rollback holds an empty directory,
   `/run/northnarrow/upgrade-rollback.lock`: both units' first command
   after bpffs's check (`ExecStartPre=+/usr/bin/test ! -e …`) refuses
-  every start in between — the watchdog's restarts too. It is never left
-  beside a running agent; one found there outside a window is reported by
-  the agent's round (`upgrade_rollback_lock`). `/run` is a tmpfs: a full
-  reboot lifts it (`systemctl soft-reboot` keeps `/run`), and an
-  `install.sh` run removes one an earlier run left.
+  every start in between — the watchdog's restarts too. An upgrade holds
+  it as well (a package's configure step that takes the agent's hooks
+  over too — from its pre-unpack step when the watchdog is not running),
+  from before the running units stop until the new units are loaded (lot 2.8m: an installed watchdog restarting for ever, on a
+  systemd older than 254, pulls no agent back into the stop). A rollback
+  stopped at exit 4 lifts it when the agent runs; a run killed between the
+  gate and the units' stop leaves it beside the agent, and one found there
+  outside a window is reported by the agent's round
+  (`upgrade_rollback_lock`). `/run` is a tmpfs: a full reboot lifts it
+  (`systemctl soft-reboot` keeps `/run`). An `install.sh` run, or a package's
+  pre-unpack step, removes one an earlier run left beside a running agent;
+  with no agent running `install.sh` refuses (a rollback may still hold it): wait for it, or reboot — after
+  an `install.sh` killed outright (`SIGKILL`) once the units stopped, too.
 - **Cut short.** A rollback killed or cut by a power loss is not resumed:
   no file the installer writes runs at boot. The next boot starts the
   files in place — the new version's, the previous version's, or a mix.
