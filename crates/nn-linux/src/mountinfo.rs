@@ -399,11 +399,10 @@ fn read_bounded(path: &Path, flags: i32) -> Option<(u64, u64, u32)> {
         return None;
     }
     let held = InFlight(path.to_path_buf());
-    let p = path.to_path_buf();
     let what = format!("the root of the mount at {}", path.display());
+    // `held` goes with the read: the path is free again once it answers
     let got = ROOTS_READER.run(&what, move || {
-        let _held = held;
-        let f = antitamper_bpf::kernel_roots::open_crossing(&p, flags).ok()?;
+        let f = antitamper_bpf::kernel_roots::open_crossing(&held.0, flags).ok()?;
         antitamper_bpf::kernel_roots::stat_cached(&f).ok()
     });
     got.unwrap_or_else(|why| {

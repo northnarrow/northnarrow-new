@@ -757,7 +757,20 @@ mod tests {
             key,
             Arc::new(crate::chainlog::NoProtection),
             false,
-            crate::heartbeat::tests::sources(),
+            crate::heartbeat::Sources {
+                agent_id: [7; 16],
+                run: "1234567890abcdef".into(),
+                posture: crate::posture::PostureMachine::new(),
+                ladder: None,
+                manifest: None,
+                bus: None,
+                dispatch: None,
+                journal: crate::response::journal::ActionJournal::memory(),
+                audit: None,
+                probe_on: false,
+                nodns: None,
+                export: None,
+            },
         );
         let max = HEARTBEAT_MAX.as_nanos() as u64;
         // (running, stopping, last beat's age; 0: never) → held after a beat

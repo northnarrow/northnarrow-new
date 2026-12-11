@@ -526,10 +526,10 @@ fn last_beat_in(path: &PathBuf) -> Option<(u64, Option<Head>)> {
 pub use nn_evidence::heartbeat::tail_lines as export_lines;
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
 
-    pub(crate) fn sources() -> Sources {
+    fn sources() -> Sources {
         Sources {
             agent_id: [7; 16],
             run: "1234567890abcdef".into(),
