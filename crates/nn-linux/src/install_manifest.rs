@@ -118,7 +118,7 @@ pub struct AdoptedPending {
 pub fn adopt_pending(
     etc_dir: &Path,
     want_sha256: &str,
-    protect: &mut dyn FnMut((u64, u64)) -> Result<(), String>,
+    protect: &mut dyn FnMut((u64, u64), Option<u32>) -> Result<(), String>,
     unprotect: &mut dyn FnMut((u64, u64)),
 ) -> Result<AdoptedPending, String> {
     use antitamper_bpf::kernel_roots;
@@ -178,7 +178,8 @@ pub fn adopt_pending(
         crate::anti_tamper::filesystem::stat_dev_to_kernel_dev(m.dev()),
         m.ino(),
     );
-    protect(key)?;
+    let igen = crate::anti_tamper::trusted_installer::generation_of(&copy);
+    protect(key, igen.ok().flatten())?;
     let placed = (|| -> Result<(), String> {
         (&copy)
             .write_all(&raw)
@@ -1110,7 +1111,7 @@ mod tests {
         let a = adopt_pending(
             etc,
             &want.to_ascii_uppercase(),
-            &mut |k| {
+            &mut |k, _| {
                 // no name in the directory points at the copy yet
                 for n in [PENDING_FILE_NAME, PENDING_ADOPT_NAME, PENDING_STAGED_NAME] {
                     assert_ne!(key_of(&etc.join(n)), Some(k), "{n}");
@@ -1161,7 +1162,7 @@ mod tests {
             let r = adopt_pending(
                 etc,
                 want,
-                &mut |_| {
+                &mut |_, _| {
                     protected += 1;
                     Ok(())
                 },
@@ -1207,7 +1208,7 @@ mod tests {
         let e = adopt_pending(
             etc,
             &want,
-            &mut |_| Err("the map is full".to_string()),
+            &mut |_, _| Err("the map is full".to_string()),
             &mut |_| dropped += 1,
         )
         .unwrap_err();
@@ -1229,7 +1230,7 @@ mod tests {
         let e = adopt_pending(
             etc,
             &want,
-            &mut |k| {
+            &mut |k, _| {
                 protected.push(k);
                 Ok(())
             },
@@ -1271,7 +1272,7 @@ mod tests {
             let e = adopt_pending(
                 etc,
                 &want,
-                &mut |k| {
+                &mut |k, _| {
                     protected.push(k);
                     Ok(())
                 },
@@ -1294,7 +1295,7 @@ mod tests {
         // a directory there too
         std::fs::remove_file(etc.join(PENDING_FILE_NAME)).unwrap();
         std::fs::create_dir(etc.join(PENDING_FILE_NAME)).unwrap();
-        let e = adopt_pending(etc, &want, &mut |_| panic!("protected"), &mut |_| {
+        let e = adopt_pending(etc, &want, &mut |_, _| panic!("protected"), &mut |_| {
             panic!("dropped")
         })
         .unwrap_err();
@@ -1315,7 +1316,7 @@ mod tests {
         write(etc, "agent.sig.key", b"the secret half");
         std::fs::hard_link(etc.join("agent.sig.key"), etc.join(PENDING_STAGED_NAME)).unwrap();
         let secret = hex::encode(Sha256::digest(b"the secret half"));
-        let e = adopt_pending(etc, &want, &mut |_| panic!("protected"), &mut |_| {
+        let e = adopt_pending(etc, &want, &mut |_, _| panic!("protected"), &mut |_| {
             panic!("dropped")
         })
         .unwrap_err();
@@ -1334,7 +1335,7 @@ mod tests {
         .unwrap();
         // SAFETY: a NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        let e = adopt_pending(etc, &want, &mut |_| panic!("protected"), &mut |_| {
+        let e = adopt_pending(etc, &want, &mut |_, _| panic!("protected"), &mut |_| {
             panic!("dropped")
         })
         .unwrap_err();

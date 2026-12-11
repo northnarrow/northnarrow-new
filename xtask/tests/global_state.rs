@@ -607,6 +607,13 @@ const STATICS: &[Kept] = &[
     ),
     kept(
         "crates/nn-linux/src/anti_tamper/filesystem.rs",
+        "ENTRY_WRITES",
+        Kernel,
+        "lot 2.8n: held by every registration of this process in the pinned PROTECTED_INODES \
+         and PROTECTED_IGEN and by its clean-up of a destroyed inode's entry",
+    ),
+    kept(
+        "crates/nn-linux/src/anti_tamper/filesystem.rs",
         "ADMIN_SOCKET",
         Kernel,
         "lot 2.3b: the admin socket's key this start registered in the pinned \

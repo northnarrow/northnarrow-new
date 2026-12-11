@@ -17,7 +17,7 @@ use anyhow::{Result, anyhow};
 use common::wire::{FS_PROTECT_MUTATE, FS_PROTECT_WRITE, InodeKey};
 
 use super::journal::Journal;
-use crate::anti_tamper::filesystem::{PROTECTED_DIR_FLAGS, ProtectedInodesHandle};
+use crate::anti_tamper::filesystem::{PROTECTED_DIR_FLAGS, ProtectedInodesHandle, generation_for};
 
 /// Register the journal's directories and index in the maps under
 /// `pin_root`, the bpffs pin root the agent's anti-tamper maps live under
@@ -30,12 +30,15 @@ pub fn protect_journal(j: &Journal, pin_root: Option<&Path>) -> Result<usize> {
     let (dirs, index) = j.protected_paths();
     let mut n = 0;
     for d in &dirs {
-        handle.register(crate::fim::attach::key_for_path(d)?, PROTECTED_DIR_FLAGS)?;
+        let key = crate::fim::attach::key_for_path(d)?;
+        handle.register(key, PROTECTED_DIR_FLAGS, generation_for(d, &key))?;
         n += 1;
     }
+    let key = crate::fim::attach::key_for_path(&index)?;
     handle.register(
-        crate::fim::attach::key_for_path(&index)?,
+        key,
         FS_PROTECT_MUTATE | FS_PROTECT_WRITE,
+        generation_for(&index, &key),
     )?;
     Ok(n + 1)
 }

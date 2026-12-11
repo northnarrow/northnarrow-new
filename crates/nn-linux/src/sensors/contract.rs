@@ -964,7 +964,8 @@ mod tests {
                 }
             }
         }
-        let guards = ["execq", "execpol"];
+        // the exec guards' and the protected entries' clean-up's (lot 2.8n)
+        let guards = ["execq", "execpol", "protected_free"];
         for slot in RING_DROP_NAMES {
             assert!(
                 named.contains(&slot) || guards.contains(&slot),

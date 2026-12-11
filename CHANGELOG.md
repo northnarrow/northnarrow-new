@@ -437,6 +437,20 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     other services no longer takes the units' share (one half at most
     against both default slices, two thirds against one).
 #### Fixed
+- Lot 2.8n: **a protected file's entry leaves with its inode.** On ext4,
+  XFS, Btrfs and F2FS the kernel reports the destruction of a protected
+  inode with no name left (`protected_inode_free` on `inode_free_security`,
+  pinned in every set) and the agent removes its entry while the inode's
+  generation is the one recorded at its registration (the new pinned map
+  `PROTECTED_IGEN`). A report the ring has no room for is counted
+  (`protected_free`) and its entry stays until the next start. A number
+  freed while the agent runs (a window's removal or replacement of a
+  protected file) and handed to a new file no longer refuses that file (a
+  transaction's backup directory: a false COMBAT); a cached inode evicted,
+  a number handed out again and a changed generation keep the entry, and
+  so does a set with no agent (an upgrade's previous set until its
+  release). Not attached: an observe failure, signed degraded
+  (KNOWN_LIMITATIONS, "Install and upgrade").
 - Lot 2.8o: **no R018 of the agent's own making at each start on
   AlmaLinux 9; the watchdog's witness is tried again.** The agent no longer
   opens the root of an autofs mount in its mount table (the key of each

@@ -13,7 +13,7 @@
 //! Slot order is wire-stable: append only.
 
 /// Number of counted ring buffers (map size).
-pub const RING_DROP_SLOTS: u32 = 32;
+pub const RING_DROP_SLOTS: u32 = 33;
 
 /// Slot of each ring buffer in `RING_DROPS`.
 pub mod ring_slot {
@@ -114,6 +114,10 @@ pub mod ring_slot {
     /// outside a window are refused and signed, and the kernel-state round
     /// signs it once after the window (`BPF_HELD_OUTLIVED`).
     pub const HELD_LOAD_UNSIGNED: u32 = 31;
+    /// Lot 2.8n: a destroyed protected inode's report the
+    /// `PROTECTED_FREE_EVENTS` ring could not hold. Not a security loss:
+    /// its entry stays until the agent's next start.
+    pub const PROTECTED_FREE: u32 = 32;
 }
 
 /// Human names, indexed by slot.
@@ -150,6 +154,7 @@ pub const RING_DROP_NAMES: [&str; RING_DROP_SLOTS as usize] = [
     "minor_denial_rate",
     "fork_record_lost",
     "held_load_unsigned",
+    "protected_free",
 ];
 
 #[cfg(test)]
@@ -208,7 +213,11 @@ mod tests {
             RING_DROP_NAMES[ring_slot::HELD_LOAD_UNSIGNED as usize],
             "held_load_unsigned"
         );
-        assert_eq!(ring_slot::HELD_LOAD_UNSIGNED + 1, RING_DROP_SLOTS);
+        assert_eq!(
+            RING_DROP_NAMES[ring_slot::PROTECTED_FREE as usize],
+            "protected_free"
+        );
+        assert_eq!(ring_slot::PROTECTED_FREE + 1, RING_DROP_SLOTS);
     }
 
     /// Slot order is wire-stable: the lab soak and older status readers
@@ -249,6 +258,7 @@ mod tests {
             (ring_slot::MINOR_DENIAL_RATE, "minor_denial_rate"),
             (ring_slot::FORK_RECORD_LOST, "fork_record_lost"),
             (ring_slot::HELD_LOAD_UNSIGNED, "held_load_unsigned"),
+            (ring_slot::PROTECTED_FREE, "protected_free"),
         ];
         for (i, (slot, name)) in pinned.iter().enumerate() {
             assert_eq!(*slot as usize, i, "slot {name} moved");

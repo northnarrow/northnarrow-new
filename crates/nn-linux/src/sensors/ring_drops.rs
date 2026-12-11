@@ -620,6 +620,10 @@ pub fn drop_warning(slot: usize) -> &'static str {
             "fork-parent records evicted under a flood of forks — those execs' fork parent is \
              not known (the decisions that need it fail closed)"
         }
+        Ok(ring_slot::PROTECTED_FREE) => {
+            "reports of destroyed protected inodes lost — their entries stay until the agent's \
+             next start (a new file given such a number can be refused); nothing is unprotected"
+        }
         Ok(ring_slot::FIM_DIRTY_FULL) => {
             "write markers the kernel could not store (its map full) — those closes emit no \
              Modified record"
@@ -675,6 +679,7 @@ mod tests {
         }
         assert!(drop_warning(ring_slot::FORK_RECORD_LOST as usize).contains("fork parent"));
         assert!(drop_warning(ring_slot::FIM_DIRTY_FULL as usize).contains("Modified"));
+        assert!(drop_warning(ring_slot::PROTECTED_FREE as usize).contains("entries stay"));
     }
 
     /// Review of #495, D3: a DNS pump's loss watch — the first read is the

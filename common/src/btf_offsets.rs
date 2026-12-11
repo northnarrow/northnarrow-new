@@ -3095,6 +3095,7 @@ pub const HOOK_ARG_CHECKS: &[HookArgCheck] = &[
     check("bpf_lsm_inode_getattr", 0, "path"),
     check("bpf_lsm_file_permission", 0, "file"),
     check("bpf_lsm_file_free_security", 0, "file"),
+    check("bpf_lsm_inode_free_security", 0, "inode"),
     check("bpf_lsm_kernel_read_file", 0, "file"),
     check("bpf_lsm_bprm_check_security", 0, "linux_binprm"),
     check("bpf_lsm_ptrace_access_check", 0, "task_struct"),
@@ -3573,7 +3574,7 @@ mod tests {
         // lot 357: + the mount guard's five paths and mount; the review of
         // #567: + `sb_remount`'s super block; lot 2.8f: + `inode_file_setattr`'s
         // dentry; the review of #685: + `inode_getattr`'s path
-        assert_eq!(HOOK_ARG_CHECKS.len(), 42);
+        assert_eq!(HOOK_ARG_CHECKS.len(), 43);
     }
 
     /// Lot 273: the cgroup move guard reads the return value at the slot

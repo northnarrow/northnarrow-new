@@ -69,9 +69,9 @@ use northnarrow_common::fail_open::hook;
 use northnarrow_common::ptrace_read;
 use northnarrow_common::window_tree::{ancestor_rename_verdict, window_lift_kept};
 use northnarrow_common::wire::{
-    fs_protect_denied_op, fs_protect_init_may, fs_protect_init_may_open, fs_protect_required,
+    fs_protect_denied_op, fs_protect_entry_dies, fs_protect_init_may, fs_protect_init_may_open, fs_protect_required,
     fs_protect_thaw_value, FsGrant, FsProtectDenialRaw,
-    InodeKey, FS_OP_ANCESTOR_RENAME, FS_OP_CREATE, FS_OP_IOCTL, INODE_EXT_SLOTS, PROTECTED_BDEVS_MAX,
+    InodeFreed, InodeKey, FS_OP_ANCESTOR_RENAME, FS_OP_CREATE, FS_OP_IOCTL, INODE_EXT_SLOTS, PROTECTED_BDEVS_MAX,
     FS_OP_LINK, FS_OP_MKDIR, FS_OP_MKNOD, FS_OP_PTRACE_READ, FS_OP_READ, FS_OP_RENAME, FS_OP_RMDIR,
     FS_OP_SETATTR, FS_OP_SYMLINK, FS_OP_UNLINK, FS_OP_WRITE, FS_OP_XATTR, READ_PROTECTED_SLOTS, TASK_COMM_LEN,
 };
@@ -125,6 +125,17 @@ const BPF_HELD_SET_BPF: u32 = northnarrow_common::wire::BPF_HELD_SET_BPF;
 /// into. See `task_kill::PROTECTED_PIDS` for the full rationale.
 #[map]
 pub static PROTECTED_INODES: HashMap<InodeKey, u8> = HashMap::pinned(1024, 0);
+
+/// The `i_generation` an entry of [`PROTECTED_INODES`] was registered
+/// with, where its file system keeps one; read by [`protected_inode_free`]
+/// alone, never by a deny hook. Pinned by name.
+#[map]
+pub static PROTECTED_IGEN: HashMap<InodeKey, u32> = HashMap::pinned(1024, 0);
+
+/// [`protected_inode_free`]'s reports to the agent, which removes the
+/// entries: the program writes neither map. 16 KiB: 512.
+#[map]
+pub static PROTECTED_FREE_EVENTS: RingBuf = RingBuf::with_byte_size(16 * 1024, 0);
 
 /// The review of #582 (F2 c): the protected inodes one role alone may
 /// change — the value is that role, as `bpf_defense::OWN_EXE_INODES`' (1 the
@@ -2057,4 +2068,41 @@ pub fn protected_set_acl_deny(ctx: LsmContext) -> i32 {
 #[lsm(hook = "inode_remove_acl")]
 pub fn protected_remove_acl_deny(ctx: LsmContext) -> i32 {
     unsafe { deny_xattr(&ctx, Some(1), hook::INODE_REMOVE_ACL) }
+}
+
+/// `inode_free_security(inode)`, at the inode's destruction: an inode with
+/// no name left whose generation is the one recorded for its
+/// [`PROTECTED_INODES`] entry ([`PROTECTED_IGEN`]) is reported to the agent,
+/// which removes the entry while that generation is still recorded; a ring
+/// with no room loses the report (counted) and the entry stays. A cached
+/// inode evicted keeps a name; a file system that frees the number
+/// before this hook runs gives the next file another generation. Fields
+/// unread or offsets unresolved: nothing reported. Refuses nothing.
+#[lsm(hook = "inode_free_security")]
+pub fn protected_inode_free(ctx: LsmContext) -> i32 {
+    // SAFETY: the inode read through the helpers only; this program's maps.
+    unsafe {
+        let inode = crate::window_tree::raw_arg(&ctx, 0) as *const u8;
+        if inode.is_null() {
+            return 0;
+        }
+        let Some(key) = read_inode_key(inode as *const c_void) else {
+            return 0;
+        };
+        let Some(generation) = PROTECTED_IGEN.get(&key).copied() else {
+            return 0;
+        };
+        let nlink = crate::btf_offsets::rt_armed(crate::btf_offsets::slot::INODE_I_NLINK_OFFSET)
+            .and_then(|o| bpf_probe_read_kernel::<u32>(inode.add(o) as *const u32).ok());
+        if !fs_protect_entry_dies(nlink, crate::bpf_defense::inode_generation(inode), generation) {
+            return 0;
+        }
+        if PROTECTED_FREE_EVENTS
+            .output(&InodeFreed { key, generation, _pad: 0 }, 0)
+            .is_err()
+        {
+            crate::drops::bump(northnarrow_common::ring_drops::ring_slot::PROTECTED_FREE);
+        }
+    }
+    0
 }
