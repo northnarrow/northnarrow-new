@@ -1387,19 +1387,17 @@ mod tests {
         let mut releases = Vec::new();
         let before = counts().0;
         let users = 1000..1000 + Pool::Users.held_max() as u32;
-        for uid in users.clone() {
-            if uid == 1002 {
-                assert_eq!(r.run(uid, "test", || 5), Ok(5), "a third user's read");
-            }
+        let mut held = |uid: u32| {
             let (tx, rx) = channel::<()>();
             releases.push(tx);
-            assert!(
-                r.run(uid, "test", move || {
-                    let _ = rx.recv();
-                })
-                .is_err()
-            );
-        }
+            r.run(uid, "test", move || {
+                let _ = rx.recv();
+            })
+            .is_err()
+        };
+        assert!(held(1000) && held(1001));
+        assert_eq!(r.run(9999, "test", || 5), Ok(5), "a third user's read");
+        assert!(users.clone().skip(2).all(&mut held));
         let (next, after) = (users.end, users.end + 1);
         assert!(r.held_signed(next), "the users' share signed held");
         let t0 = Instant::now();

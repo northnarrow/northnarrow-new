@@ -1033,10 +1033,12 @@ mod tests {
     }
 
     /// Tables refreshed together (the exec pump's and the exec-check pump's
-    /// on one exec; six, more than the late reads allowed), one pass each
-    /// over every mount, 200 rounds: each root
-    /// read is the one a read of its own gives — a read of the same root in
-    /// progress is waited for, never refused — and nothing is signed.
+    /// on one exec), one pass each over the mounts whose roots the path
+    /// cache refuses, 200 rounds: each root read is the one a read of its
+    /// own gives — a read of the same root in progress is waited for, never
+    /// refused, and its answer is had as soon as it is read; six tables,
+    /// each from a place of its own in the list, read more roots at once
+    /// than the late reads allowed — and nothing is signed.
     #[test]
     fn mount_roots_read_together_are_each_the_mount_s_own() {
         use antitamper_bpf::kernel_roots as kr;
@@ -1048,7 +1050,7 @@ mod tests {
         let want: Vec<(MountEntry, Option<(u64, u64)>)> = table
             .entries
             .iter()
-            .filter(|m| !is_fuse(&m.fstype))
+            .filter(|m| !is_fuse(&m.fstype) && kr::open_cached(&m.mount_point, flags).is_err())
             .map(|m| {
                 let own = kr::open_crossing(&m.mount_point, flags)
                     .and_then(|f| kr::stat_cached(&f))
@@ -1060,28 +1062,40 @@ mod tests {
                 (m.clone(), own.map(|(dev, ino, _)| (dev, ino)))
             })
             .collect();
+        if want.is_empty() {
+            crate::fuse_testing::missing("no mount here whose root the path cache refuses");
+            return;
+        }
         let want = Arc::new(want);
         for tables in [1usize, 2, 3, 6] {
             let barrier = Arc::new(Barrier::new(tables));
             let each: Vec<_> = (0..tables)
-                .map(|_| {
+                .map(|t| {
                     let (want, barrier) = (Arc::clone(&want), Arc::clone(&barrier));
+                    let from = if tables > 3 {
+                        t * want.len() / tables
+                    } else {
+                        0
+                    };
                     std::thread::spawn(move || {
-                        (0..200)
-                            .filter(|_| {
-                                barrier.wait();
-                                let unlike = want.iter().any(|(m, k)| m.root_key() != *k);
-                                std::thread::sleep(std::time::Duration::from_millis(2));
-                                unlike
-                            })
-                            .count()
+                        let (mut unlike, mut slow) = (0, 0);
+                        for _ in 0..200 {
+                            barrier.wait();
+                            let t0 = std::time::Instant::now();
+                            let mut pass = want.iter().cycle().skip(from).take(want.len());
+                            unlike += usize::from(pass.any(|(m, k)| m.root_key() != *k));
+                            slow += usize::from(t0.elapsed() >= ROOTS_WAIT);
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                        (unlike, slow)
                     })
                 })
                 .collect();
-            let unlike: Vec<usize> = each.into_iter().map(|h| h.join().unwrap()).collect();
+            let got: Vec<(usize, usize)> = each.into_iter().map(|h| h.join().unwrap()).collect();
             assert!(
-                unlike.iter().all(|n| *n == 0),
-                "{tables} tables: rounds with a root unlike its own read, per table: {unlike:?}"
+                got.iter().all(|(unlike, slow)| *unlike == 0 && *slow <= 20),
+                "{tables} tables: (rounds with a root unlike its own read, rounds as long as a \
+                 read's deadline) per table: {got:?}"
             );
         }
         assert!(!ROOTS_UNANSWERED.lock().holding(), "nothing signed");

@@ -113,9 +113,11 @@ pub const KERNEL_MAGICS: &[(u64, &str)] = &[
 pub const OPEN_DEADLINE: Duration = Duration::from_secs(2);
 /// How long a path crossing a mount below a root is waited for.
 pub const WALK_DEADLINE: Duration = Duration::from_secs(2);
-/// How many such walks may be unanswered at once — past it, one fails at
-/// once, no thread made.
-pub const WALKS_MAX: usize = 4;
+/// How many such walks may be unanswered at once — four that do not
+/// answer, and one in progress for each thread that crosses a mount (the
+/// sensors' and the exec guards' mount tables, the state reads: fewer than
+/// 12) — past it, one fails at once, no thread made.
+pub const WALKS_MAX: usize = 4 + 12;
 
 /// The largest file [`read`] reads when the caller gives no bound.
 pub const STATE_MAX: u64 = 4 << 20;
