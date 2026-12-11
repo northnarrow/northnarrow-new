@@ -355,9 +355,12 @@ static ROOTS_READER: std::sync::LazyLock<crate::state_read::TimedReader> =
 static ROOTS_IN_FLIGHT: parking_lot::Mutex<std::collections::BTreeSet<PathBuf>> =
     parking_lot::Mutex::new(std::collections::BTreeSet::new());
 /// Its callers include the exec pumps, which never write the audit log.
-static ROOTS_UNANSWERED: parking_lot::Mutex<crate::state_read::Condition> = parking_lot::Mutex::new(
-    crate::state_read::Condition::deferred("mount_roots_unanswered", std::time::Duration::from_secs(60), 1),
-);
+static ROOTS_UNANSWERED: parking_lot::Mutex<crate::state_read::Condition> =
+    parking_lot::Mutex::new(crate::state_read::Condition::deferred(
+        "mount_roots_unanswered",
+        std::time::Duration::from_secs(60),
+        1,
+    ));
 
 /// The device (the kernel's encoding), inode and mode of what `path`
 /// reaches opened with `flags`, never waiting on a file system: from the
@@ -371,10 +374,16 @@ pub fn dir_identity(path: &Path, flags: i32) -> Option<(u64, u64, u32)> {
         Ok(id) => Some(id),
         Err(_) => read_bounded(path, flags),
     };
-    if ROOTS_READER.unanswered() == 0 {
-        ROOTS_UNANSWERED.lock().ended();
-    }
+    settle(std::time::Instant::now());
     id
+}
+
+/// [`dir_identity`]'s degradation withdrawn at `now` (after its hold) once
+/// no read is left unanswered.
+fn settle(now: std::time::Instant) {
+    if ROOTS_READER.unanswered() == 0 {
+        ROOTS_UNANSWERED.lock().ended_at(now);
+    }
 }
 
 /// [`dir_identity`]'s read on its helper: today's, by path (beneath its
@@ -608,7 +617,16 @@ mod tests {
         else {
             return; // no cgroup2 root at /sys/fs/cgroup here
         };
-        let Some(want) = cg.root_key() else {
+        // read as the helper of `dir_identity` reads it, here: a forked
+        // child has none of its parent's threads, the helper among them
+        let Some(want) = antitamper_bpf::kernel_roots::open_crossing(
+            &cg.mount_point,
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY,
+        )
+        .and_then(|f| antitamper_bpf::kernel_roots::stat_cached(&f))
+        .ok()
+        .filter(|(dev, ..)| *dev == cg.kernel_dev())
+        .map(|(dev, ino, _)| (dev, ino)) else {
             return; // a cgroup namespace's view: no key to compare
         };
         // SAFETY: fork; the child mounts in namespaces of its own and _exits.
@@ -755,5 +773,132 @@ mod tests {
         // an option that only starts like `ro` is not it
         let t = parse(b"63 30 0:54 / /tmp/n rw - fuse.x x rw,rootmode=40000,user_id=1000\n");
         assert!(!t.entries[0].read_only_super());
+    }
+
+    /// A mount root the kernel's path cache does not give (a name below
+    /// `/sys` or `/proc/sys`: kernfs and procfs revalidate every one) is
+    /// read all the same, as it was read before (on the helper).
+    #[test]
+    fn a_root_the_path_cache_does_not_give_is_read_on_the_helper() {
+        use antitamper_bpf::kernel_roots as kr;
+        let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY;
+        let table = read(Path::new("/proc/self/mountinfo")).unwrap();
+        let mut checked = 0;
+        for m in table.entries.iter().filter(|m| !is_fuse(&m.fstype)) {
+            if kr::open_cached(&m.mount_point, flags).is_ok() {
+                continue;
+            }
+            let Some((dev, ino, _)) = kr::open_crossing(&m.mount_point, flags)
+                .and_then(|f| kr::stat_cached(&f))
+                .ok()
+                .filter(|(dev, ..)| *dev == m.kernel_dev())
+            else {
+                continue;
+            };
+            assert_eq!(
+                m.root_key(),
+                Some((dev, ino)),
+                "{}",
+                m.mount_point.display()
+            );
+            checked += 1;
+        }
+        if checked == 0 {
+            crate::fuse_testing::missing("no mount here whose root the path cache refuses");
+        }
+    }
+
+    /// A mount whose point a FUSE that answers nothing covers (laid over
+    /// its parent): its root is not waited for — `None` within the
+    /// helper's 100 ms, signed — however many such mounts; a mount the
+    /// path cache gives is read meanwhile, the helpers all held. Main held
+    /// the caller (the open sensor's pumps, the exec quarantine) for as
+    /// long as the FUSE did not answer.
+    #[test]
+    fn a_root_behind_a_file_system_that_does_not_answer_is_not_waited_for() {
+        if !crate::fuse_testing::alone() {
+            return;
+        }
+        let _ = antitamper_bpf::kernel_roots::views();
+        let rc = crate::fuse_testing::in_userns(|| {
+            // SAFETY: alarm has no preconditions.
+            unsafe { libc::alarm(40) };
+            let base = std::env::temp_dir().join(format!("nn-roots-{}", std::process::id()));
+            let points: Vec<PathBuf> = (0..6).map(|i| base.join(format!("covered/{i}"))).collect();
+            let free = base.join("free");
+            for p in points.iter().chain([&free]) {
+                let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+                // SAFETY: NUL-terminated strings, the child's own namespace.
+                let mounted = std::fs::create_dir_all(p).is_ok()
+                    && unsafe {
+                        libc::mount(
+                            c"none".as_ptr(),
+                            c.as_ptr(),
+                            c"tmpfs".as_ptr(),
+                            0,
+                            std::ptr::null(),
+                        )
+                    } == 0;
+                if !mounted {
+                    return 99;
+                }
+            }
+            let table = read(Path::new("/proc/self/mountinfo")).unwrap();
+            let entry = |p: &PathBuf| table.entries.iter().find(|m| &m.mount_point == p).cloned();
+            let (Some(covered), Some(free)) = (
+                points.iter().map(entry).collect::<Option<Vec<_>>>(),
+                entry(&free),
+            ) else {
+                return 98;
+            };
+            let Some(fuse) = crate::fuse_testing::smart_fuse_over(&base.join("covered"), 0) else {
+                return 99;
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = std::thread::Builder::new().spawn(move || {
+                for m in covered {
+                    let t0 = std::time::Instant::now();
+                    let key = m.root_key();
+                    let _ = tx.send((key.is_none(), t0.elapsed()));
+                }
+                let _ = tx.send((free.root_key().is_some(), std::time::Duration::ZERO));
+            });
+            let mut rc = 0;
+            for _ in 0..7 {
+                match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                    Ok((true, waited)) if waited < std::time::Duration::from_millis(300) => {}
+                    Ok((ok, waited)) => {
+                        eprintln!("answered {ok} in {waited:?}");
+                        rc = 10;
+                    }
+                    Err(_) => {
+                        eprintln!("held by the FUSE that answers nothing");
+                        rc = 5;
+                        break;
+                    }
+                }
+            }
+            let later = std::time::Instant::now() + std::time::Duration::from_secs(61);
+            settle(later);
+            if rc == 0 && !ROOTS_UNANSWERED.lock().holding() {
+                rc = 11;
+            }
+            drop(fuse);
+            // the held reads fail with the connection: none left, withdrawn
+            for _ in 0..100 {
+                if ROOTS_READER.unanswered() == 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            settle(later);
+            if rc == 0 && ROOTS_UNANSWERED.lock().holding() {
+                rc = 12;
+            }
+            rc
+        });
+        if let Some(rc) = crate::fuse_testing::ran(rc) {
+            assert_eq!(rc, 0, "the child failed (see its line)");
+        }
     }
 }

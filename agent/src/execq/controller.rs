@@ -747,11 +747,15 @@ impl<K: KernelIo, B: Backend> Controller<K, B> {
         // the candidate's file system may be its user's: a read that does
         // not answer is "not scannable", never a guard held for good
         let (have_proc, p) = (proc_ref.has_fd(), path.clone());
-        let read = nn_linux::sensors::pump_reads::bounded(raw.uid, "the exec quarantine's candidate", move || {
-            let (file, target, unreachable) = open_target(&raw, &p, have_proc);
-            let key = file.as_ref().and_then(file_key);
-            (file, target, unreachable, key)
-        });
+        let read = nn_linux::sensors::pump_reads::bounded(
+            raw.uid,
+            "the exec quarantine's candidate",
+            move || {
+                let (file, target, unreachable) = open_target(&raw, &p, have_proc);
+                let key = file.as_ref().and_then(file_key);
+                (file, target, unreachable, key)
+            },
+        );
         let (file, target, unreachable, key) =
             read.unwrap_or_else(|why| (None, "-", Some(why), None));
         let mut notes = Vec::new();

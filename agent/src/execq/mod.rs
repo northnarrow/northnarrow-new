@@ -745,6 +745,26 @@ mod tests {
         );
     }
 
+    /// The watch from the agent's heartbeat: a guard running whose
+    /// controller last beat more than 1.5 s ago is a degradation until a
+    /// beat; a guard that is off, stopping or not started yet is none.
+    #[test]
+    fn a_controller_that_does_not_beat_is_a_degradation_until_it_beats() {
+        let max = HEARTBEAT_MAX.as_nanos() as u64;
+        let mut c = nn_linux::state_read::Condition::new("execq_stalled_test");
+        // (active, last beat, now) → holds
+        for (active, last, now, holds) in [
+            (true, 10, 10 + max, false),
+            (true, 10, 11 + max, true),
+            (true, 11 + max, 12 + max, false),
+            (false, 10, 11 + max, false),
+            (true, 0, 11 + max, false),
+        ] {
+            watch_at(&mut c, active, last, now);
+            assert_eq!(c.holding(), holds, "{active} {last} {now}");
+        }
+    }
+
     #[test]
     fn the_scanner_is_found_next_to_the_agent() {
         let d = tempfile::tempdir().unwrap();

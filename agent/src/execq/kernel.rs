@@ -551,14 +551,12 @@ pub fn point_roots<'a>(
         if kind == 0 {
             continue;
         }
-        let Some((dev, ino, mode)) =
+        // `O_DIRECTORY`: a point that is no directory is left out
+        let Some((dev, ino, _)) =
             nn_linux::mountinfo::dir_identity(path, libc::O_PATH | libc::O_DIRECTORY)
         else {
             continue;
         };
-        if mode & libc::S_IFMT != libc::S_IFDIR {
-            continue;
-        }
         let key = ExecqKey { dev, ino };
         if !out.iter().any(|(k, _)| *k == key) {
             out.push((key, kind));
@@ -826,6 +824,19 @@ mod tests {
             )),
             "/tmp's mount entry kept: {published:?}"
         );
+    }
+
+    /// A guarded point a FUSE that answers nothing covers is read without
+    /// asking it (main asked it the root's attributes and held the guard's
+    /// controller, every 10 s, for as long as it did not answer).
+    #[test]
+    fn a_guarded_point_a_silent_fuse_covers_is_read_without_waiting() {
+        let rc = nn_linux::fuse_testing::answers_beside_a_held_fuse(|held| {
+            !point_roots([(held, "/tmp")].into_iter()).is_empty()
+        });
+        if let Some(rc) = rc {
+            assert_eq!(rc, 0, "answered (0), not held (5) nor wrong (1)");
+        }
     }
 
     /// Lab PR 226: a file on a filesystem mounted at a guarded point gets

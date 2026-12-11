@@ -1885,7 +1885,12 @@ pub fn open_cached<P: AsRef<Path>>(path: P, flags: i32) -> io::Result<File> {
             Err(why) => Err(not_anchored(path, why)),
         },
         // an absolute path: the descriptor is not read
-        None => openat2(&open_path(Path::new("/"), libc::O_PATH)?, path, flags, resolve),
+        None => openat2(
+            &open_path(Path::new("/"), libc::O_PATH)?,
+            path,
+            flags,
+            resolve,
+        ),
     }
 }
 
@@ -3424,6 +3429,19 @@ mod tests {
             libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
             "the forked child: {status:#x}"
         );
+    }
+
+    /// A cache-only open where `openat2` is refused (the decision thread's
+    /// filter) is refused too, never walked one name at a time: the walk
+    /// asks every file system on the way.
+    #[test]
+    fn a_cache_only_open_is_never_walked() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let p = dir.path().to_path_buf();
+        assert!(open_cached(&p, libc::O_PATH).is_ok(), "from the cache");
+        let refused =
+            std::thread::spawn(move || refuse_openat2() && open_cached(&p, libc::O_PATH).is_err());
+        assert!(refused.join().unwrap(), "refused, not walked");
     }
 
     /// The decision thread's filter in a test's child: `openat2` refused

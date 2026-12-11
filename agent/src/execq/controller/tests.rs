@@ -357,6 +357,13 @@ fn raw_of(pid: u32, start_ns: u64, exe: &Path, cls: u32) -> ExecqStopRaw {
     r.comm[..4].copy_from_slice(b"nn-x");
     r.exe.dev = crate::anti_tamper::filesystem::stat_dev_to_kernel_dev(m.dev());
     r.exe.ino = m.ino();
+    put_path(&mut r, exe);
+    r
+}
+
+/// The walk's path of the report `r`: `exe`.
+fn put_path(r: &mut ExecqStopRaw, exe: &Path) {
+    r.exe.path.fill(0);
     let names: Vec<String> = exe
         .iter()
         .skip(1)
@@ -371,7 +378,6 @@ fn raw_of(pid: u32, start_ns: u64, exe: &Path, cls: u32) -> ExecqStopRaw {
     }
     r.exe.levels = names.len() as u16;
     r.exe.flags = exe_flags::KNOWN | exe_flags::TASK_ROOT;
-    r
 }
 
 fn sha_of(p: &Path) -> [u8; 32] {
@@ -765,6 +771,58 @@ fn a_full_ring_is_a_signed_rate_limited_degradation() {
     let d = w.rec.degraded.lock();
     assert_eq!(d.len(), 2, "{d:?}");
     assert!(d[1].contains("ring was full for 2"), "{}", d[1]);
+}
+
+/// The kernel let execs run because the controller did not beat in time
+/// (`STALE`): signed with the count since the first beat — the start's
+/// window before it is not a stall. Main counted them, never signed.
+#[test]
+fn a_late_beat_is_signed_with_its_count_after_the_first_beat() {
+    let mut w = world(ScanConfig::default(), enforce(), 3000, true);
+    let t0 = Instant::now();
+    w.k.0.lock().counters[counter::STALE as usize] = 4;
+    w.ctl.step(t0);
+    assert!(w.rec.degraded.lock().is_empty(), "the start's window");
+    w.k.0.lock().counters[counter::STALE as usize] = 6;
+    w.ctl.step(t0 + HEARTBEAT_EVERY + Duration::from_millis(1));
+    let d = w.rec.degraded.lock();
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert!(
+        d[0].contains("2 exec(s) ran without being held")
+            && d[0].contains("did not beat within 1500 ms for 2"),
+        "{}",
+        d[0]
+    );
+}
+
+/// A candidate on a file system that does not answer the agent (a user's
+/// FUSE that never answers uid 0): its read waits the exec pumps' bound at
+/// most, then it is "not scannable" by the default policy — the controller
+/// beats on. Main held it, and the kernel let every exec of the host run.
+#[test]
+fn a_candidate_on_a_file_system_that_does_not_answer_is_not_scannable() {
+    let rc = nn_linux::fuse_testing::answers_beside_a_held_fuse(|held| {
+        let mut w = world(ScanConfig::default(), enforce(), 2000, true);
+        let h = held_copy(w.dir.path(), "nn-x");
+        let mut raw = raw_for(&h, class::HOME);
+        put_path(&mut raw, &held.join("x"));
+        raw.exe.ino ^= 0xdead; // not the image: a script on the FUSE
+        raw.flags |= stop_flags::SCRIPT;
+        w.push(raw);
+        w.ledger.judged(h.pid, h.start_ns);
+        let t0 = Instant::now();
+        w.ctl.step(t0);
+        let pass = t0.elapsed();
+        w.run_until(|w| !w.records().is_empty());
+        let basis = w.records()[0].evidence.basis.clone();
+        eprintln!("pass {pass:?}, basis {basis}");
+        pass < Duration::from_secs(1)
+            && !w.k.0.lock().beats.is_empty()
+            && basis.contains("file not scannable (the exec quarantine's candidate")
+    });
+    if let Some(rc) = rc {
+        assert_eq!(rc, 0, "answered (0), not held (5) nor wrong (1)");
+    }
 }
 
 /// The scanner dies with a request in flight: a signed degradation, the
