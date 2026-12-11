@@ -1858,7 +1858,8 @@ fn open_witness(
 }
 
 /// The witness at this watchdog's start, and whether a refusal is recorded
-/// already: at once, except inside a signed trusted-installer window (not
+/// already: at once, except inside a signed trusted-installer window
+/// (host-wide or per process tree, as the kernel lifts its refusals; not
 /// read is outside one), where a set that does not admit this watchdog yet
 /// (an upgrade's start of it beside the agent it replaces) admits it by the
 /// first witness tick ([`reopen_witness`]).
@@ -1867,7 +1868,8 @@ fn start_witness(
     own_pid: u32,
     note: &str,
 ) -> (Option<northnarrow_watchdog::witness::Witness>, bool) {
-    let said = !antitamper_bpf::window_open(&cli.bpffs_root).unwrap_or(false);
+    let said = !(antitamper_bpf::window_open(&cli.bpffs_root).unwrap_or(false)
+        || northnarrow_watchdog::arm::tree_window(&cli.bpffs_root).is_ok_and(|w| w.open));
     (open_witness(cli, own_pid, note, said), said)
 }
 

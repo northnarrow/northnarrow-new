@@ -2609,8 +2609,9 @@ lists the known false positives of each rule.
   reached ISOLATE, on the v0.1.1-alpha tree and on the lot's; with the
   modules loaded beforehand it passed; the four modules measured by
   applying the rules with no agent running, to a chain nothing jumps to);
-  lot 2.8o (the same lab: `ls /proc/sys/fs/binfmt_misc/` after the agent's
-  start refused, R018 High).
+  lot 2.8o (the same lab: a listing of /proc/sys/fs/binfmt_misc after the
+  agent's start refused, R018 High; with binfmt_misc named in
+  modules-load.d, the same listing after a cold boot passed, no record).
 - **AlmaLinux 9: COMBAT's soft egress needs its module at the agent's
   start.** The drop of the contained slice's outbound traffic matches by
   cgroup (`nft_socket`), a module the kernel asks for on demand, refused

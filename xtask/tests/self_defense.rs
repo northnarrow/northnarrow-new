@@ -3557,7 +3557,7 @@ fn the_successor_s_content_ioctls_are_refused_and_an_unproven_root_never_refuses
     in_order(
         body(&w, "start_witness"),
         &[
-            "let said = !antitamper_bpf::window_open(&cli.bpffs_root).unwrap_or(false);",
+            "let said = !(antitamper_bpf::window_open(&cli.bpffs_root).unwrap_or(false)\n        || northnarrow_watchdog::arm::tree_window(&cli.bpffs_root).is_ok_and(|w| w.open));",
             "(open_witness(cli, own_pid, note, said), said)",
         ],
     )
