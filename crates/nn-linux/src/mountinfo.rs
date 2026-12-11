@@ -958,7 +958,12 @@ mod tests {
                 for m in again.iter().chain(&covered) {
                     let t0 = std::time::Instant::now();
                     let key = m.root_key();
-                    let _ = tx.send((key.is_none(), t0.elapsed(), ROOTS_READER.unanswered()));
+                    let signed = ROOTS_UNANSWERED.lock().holding();
+                    let _ = tx.send((
+                        key.is_none() && signed,
+                        t0.elapsed(),
+                        ROOTS_READER.unanswered(),
+                    ));
                 }
                 let _ = tx.send((free.root_key().is_some(), std::time::Duration::ZERO, 0));
             });
@@ -1014,6 +1019,28 @@ mod tests {
         if let Some(rc) = crate::fuse_testing::ran(rc) {
             assert_eq!(rc, 0, "the child failed (see its line)");
         }
+    }
+
+    /// A root read with its last link followed and one without, at once:
+    /// each gets its own answer, never the other's.
+    #[test]
+    fn a_read_that_follows_a_link_is_never_another_s_answer() {
+        let p = Path::new("/sys/class/net/lo");
+        let follow = libc::O_PATH | libc::O_DIRECTORY;
+        let nofollow = follow | libc::O_NOFOLLOW;
+        let want = dir_identity(p, follow);
+        if want.is_none() {
+            crate::fuse_testing::missing("no /sys/class/net/lo here");
+            return;
+        }
+        assert_eq!(dir_identity(p, nofollow), None, "a link, not followed");
+        let other =
+            std::thread::spawn(move || (0..500).all(|_| dir_identity(p, nofollow).is_none()));
+        assert!(
+            (0..500).all(|_| dir_identity(p, follow) == want),
+            "followed"
+        );
+        assert!(other.join().unwrap(), "not followed");
     }
 
     /// The tests that look at `mount_roots_unanswered`, one at a time.
