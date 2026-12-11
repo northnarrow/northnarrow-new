@@ -136,6 +136,34 @@ static STATE: Mutex<Option<String>> = Mutex::new(None);
 /// The controller runs (the spawn ledger records).
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
+/// The controller's last beat (`CLOCK_MONOTONIC`, ns; 0 before the first).
+static LAST_BEAT_NS: AtomicU64 = AtomicU64::new(0);
+static STALLED: Mutex<nn_linux::state_read::Condition> =
+    Mutex::new(nn_linux::state_read::Condition::new("execq_stalled"));
+
+/// From the agent's heartbeat, a thread the controller never holds: while
+/// the guard runs, a controller that has not beaten within
+/// [`HEARTBEAT_MAX`] is a signed degradation until it beats again — the
+/// kernel lets every exec run meanwhile, unheld and unreported.
+pub fn watch() {
+    let active = ACTIVE.load(Ordering::Relaxed) && !STOPPING.load(Ordering::Relaxed);
+    let last = LAST_BEAT_NS.load(Ordering::Relaxed);
+    watch_at(&mut STALLED.lock(), active, last, kernel::monotonic_ns());
+}
+
+fn watch_at(c: &mut nn_linux::state_read::Condition, active: bool, last: u64, now: u64) {
+    if active && last != 0 && now.saturating_sub(last) > HEARTBEAT_MAX.as_nanos() as u64 {
+        if !c.holding() {
+            c.holds(format!(
+                "exec quarantine: its controller has not beaten for over {} ms — the kernel \
+                 lets every exec run, unheld and unreported, until it beats again",
+                HEARTBEAT_MAX.as_millis()
+            ));
+        }
+    } else {
+        c.ended();
+    }
+}
 
 fn set_state(s: impl Into<String>) {
     *STATE.lock() = Some(s.into());

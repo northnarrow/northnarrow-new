@@ -2,6 +2,7 @@
 //! written once and frozen, and the maps and ring the controller owns.
 
 use std::os::fd::{AsFd, AsRawFd};
+#[cfg(test)]
 use std::os::unix::fs::MetadataExt;
 
 use anyhow::{Context, Result, anyhow};
@@ -534,9 +535,10 @@ pub fn published_roots(table: &nn_linux::mountinfo::MountTable) -> Vec<(ExecqKey
 /// is published — the path classes of the kernel's names.
 pub const GUARDED_POINTS: [&str; 5] = ["/tmp", "/var/tmp", "/home", "/root", "/dev/shm"];
 
-/// The keys of guarded points, `(path to stat, the point it is)`: `stat()`
-/// follows a link (ostree's `/home` → `var/home`) and gives a btrfs
-/// subvolume's own device, as the kernel's walk reads each level. The kind
+/// The keys of guarded points, `(path to stat, the point it is)`, read as
+/// the mount roots are ([`nn_linux::mountinfo::dir_identity`]): a last link
+/// followed (ostree's `/home` → `var/home`), a btrfs subvolume's own
+/// device, as the kernel's walk reads each level. The kind
 /// is the point's path class without [`root_kind::GUARDED`]: a point is not
 /// a guarded mount (`guarded_mount` stays the mounts' class); a point
 /// without a path class, or that does not exist, is left out.
@@ -549,16 +551,15 @@ pub fn point_roots<'a>(
         if kind == 0 {
             continue;
         }
-        let Ok(st) = antitamper_bpf::kernel_roots::metadata(path) else {
+        let Some((dev, ino, mode)) =
+            nn_linux::mountinfo::dir_identity(path, libc::O_PATH | libc::O_DIRECTORY)
+        else {
             continue;
         };
-        if !st.is_dir() {
+        if mode & libc::S_IFMT != libc::S_IFDIR {
             continue;
         }
-        let key = ExecqKey {
-            dev: crate::anti_tamper::filesystem::stat_dev_to_kernel_dev(st.dev()),
-            ino: st.ino(),
-        };
+        let key = ExecqKey { dev, ino };
         if !out.iter().any(|(k, _)| *k == key) {
             out.push((key, kind));
         }

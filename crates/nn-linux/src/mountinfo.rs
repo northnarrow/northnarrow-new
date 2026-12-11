@@ -326,17 +326,16 @@ impl MountEntry {
     /// a FUSE mounted over this mount's point since (over `/sys/fs/cgroup`,
     /// `/tmp`) is what the path reaches then, and its daemon was asked
     /// (`FUSE_GETATTR`, `FUSE_STATX`) and never answered — now it is never
-    /// asked, and its device is not this mount's: `None`.
+    /// asked, and its device is not this mount's: `None`. Read by
+    /// [`dir_identity`]: a file system on the way never holds the caller.
     pub fn root_key(&self) -> Option<(u64, u64)> {
         if is_fuse(&self.fstype) {
             return None;
         }
-        let file = antitamper_bpf::kernel_roots::open_crossing(
+        let (dev, ino, mode) = dir_identity(
             &self.mount_point,
             libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY,
-        )
-        .ok()?;
-        let (dev, ino, mode) = antitamper_bpf::kernel_roots::stat_cached(&file).ok()?;
+        )?;
         if mode & libc::S_IFMT != libc::S_IFDIR {
             return None;
         }
@@ -345,6 +344,70 @@ impl MountEntry {
         }
         Some((dev, ino))
     }
+}
+
+/// The mount roots' reader of what the kernel's path cache does not give.
+static ROOTS_READER: std::sync::LazyLock<crate::state_read::TimedReader> =
+    std::sync::LazyLock::new(|| {
+        crate::state_read::TimedReader::new(std::time::Duration::from_millis(100), 4)
+    });
+/// The paths whose read on [`ROOTS_READER`] has not answered yet.
+static ROOTS_IN_FLIGHT: parking_lot::Mutex<std::collections::BTreeSet<PathBuf>> =
+    parking_lot::Mutex::new(std::collections::BTreeSet::new());
+/// Its callers include the exec pumps, which never write the audit log.
+static ROOTS_UNANSWERED: parking_lot::Mutex<crate::state_read::Condition> = parking_lot::Mutex::new(
+    crate::state_read::Condition::deferred("mount_roots_unanswered", std::time::Duration::from_secs(60), 1),
+);
+
+/// The device (the kernel's encoding), inode and mode of what `path`
+/// reaches opened with `flags`, never waiting on a file system: from the
+/// kernel's path cache, or else on a helper ([`ROOTS_READER`]: 100 ms, four
+/// unanswered at most) — one read per path at a time, so that one mount
+/// that does not answer holds one helper. A read that did not answer is a
+/// signed degradation until none is left.
+pub fn dir_identity(path: &Path, flags: i32) -> Option<(u64, u64, u32)> {
+    use antitamper_bpf::kernel_roots as kr;
+    let id = match kr::open_cached(path, flags).and_then(|f| kr::stat_cached(&f)) {
+        Ok(id) => Some(id),
+        Err(_) => read_bounded(path, flags),
+    };
+    if ROOTS_READER.unanswered() == 0 {
+        ROOTS_UNANSWERED.lock().ended();
+    }
+    id
+}
+
+/// [`dir_identity`]'s read on its helper: today's, by path (beneath its
+/// view, a crossing bounded), the identity from the kernel's cache.
+fn read_bounded(path: &Path, flags: i32) -> Option<(u64, u64, u32)> {
+    struct InFlight(PathBuf);
+    impl Drop for InFlight {
+        fn drop(&mut self) {
+            ROOTS_IN_FLIGHT.lock().remove(&self.0);
+        }
+    }
+    if !ROOTS_IN_FLIGHT.lock().insert(path.to_path_buf()) {
+        return None;
+    }
+    let held = InFlight(path.to_path_buf());
+    let p = path.to_path_buf();
+    let what = format!("the root of the mount at {}", path.display());
+    let got = ROOTS_READER.run(&what, move || {
+        let _held = held;
+        let f = antitamper_bpf::kernel_roots::open_crossing(&p, flags).ok()?;
+        antitamper_bpf::kernel_roots::stat_cached(&f).ok()
+    });
+    got.unwrap_or_else(|why| {
+        let mut c = ROOTS_UNANSWERED.lock();
+        if !c.holding() {
+            c.holds(format!(
+                "{why} — a mount's root not read while the file system on the way to it does \
+                 not answer: its files are reported without their path, and it is no guarded \
+                 root of the exec quarantine meanwhile"
+            ));
+        }
+        None
+    })
 }
 
 /// Whether `m` is a bind of a directory onto itself (lab PR 265): the mount
