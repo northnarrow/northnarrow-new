@@ -599,8 +599,9 @@ mod tests {
     /// (the FUSE the open sensor's and the exec quarantine's mount rounds
     /// asked `FUSE_STATX` / `FUSE_GETATTR`, held) is never what it reads:
     /// the key stays the cgroup2 root's (rc2 opened the cover by path and
-    /// found another device). In a user and mount namespace of a child,
-    /// skipped where the host refuses one.
+    /// found another device). So does `/proc`'s, read from the path cache
+    /// beneath its view. In a user and mount namespace of a child, skipped
+    /// where the host refuses one.
     #[test]
     fn a_root_key_is_not_read_through_a_mount_laid_over_it() {
         // lot M16: its namespace child forks in a test process of its own
@@ -609,26 +610,32 @@ mod tests {
         }
         let _ = antitamper_bpf::kernel_roots::init();
         let table = read(Path::new("/proc/self/mountinfo")).unwrap();
-        let Some(cg) = table
-            .entries
-            .iter()
-            .find(|m| m.mount_point == Path::new("/sys/fs/cgroup") && m.fstype == "cgroup2")
-            .cloned()
-        else {
-            return; // no cgroup2 root at /sys/fs/cgroup here
-        };
-        // read as the helper of `dir_identity` reads it, here: a forked
-        // child has none of its parent's threads, the helper among them
-        let Some(want) = antitamper_bpf::kernel_roots::open_crossing(
-            &cg.mount_point,
-            libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY,
-        )
-        .and_then(|f| antitamper_bpf::kernel_roots::stat_cached(&f))
-        .ok()
-        .filter(|(dev, ..)| *dev == cg.kernel_dev())
-        .map(|(dev, ino, _)| (dev, ino)) else {
-            return; // a cgroup namespace's view: no key to compare
-        };
+        // the cgroup2 root and (beneath its view too) `/proc`'s
+        let views = [("/sys/fs/cgroup", "cgroup2"), ("/proc", "proc")];
+        let mut covered = Vec::new();
+        for (point, fstype) in views {
+            let Some(m) = table
+                .entries
+                .iter()
+                .find(|m| m.mount_point == Path::new(point) && m.fstype == fstype)
+                .cloned()
+            else {
+                return; // no cgroup2 root at /sys/fs/cgroup here
+            };
+            // read as the helper of `dir_identity` reads it, here: a forked
+            // child has none of its parent's threads, the helper among them
+            let Some(want) = antitamper_bpf::kernel_roots::open_crossing(
+                &m.mount_point,
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY,
+            )
+            .and_then(|f| antitamper_bpf::kernel_roots::stat_cached(&f))
+            .ok()
+            .filter(|(dev, ..)| *dev == m.kernel_dev())
+            .map(|(dev, ino, _)| (dev, ino)) else {
+                return; // a cgroup namespace's view: no key to compare
+            };
+            covered.push((m, want));
+        }
         // SAFETY: fork; the child mounts in namespaces of its own and _exits.
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork");
@@ -637,6 +644,18 @@ mod tests {
             // the fork) ends, failing its test, never holding the run
             // SAFETY: alarm has no preconditions.
             unsafe { libc::alarm(60) };
+            let over = |p: &std::ffi::CStr| {
+                // SAFETY: NUL-terminated strings, the child's own namespace.
+                unsafe {
+                    libc::mount(
+                        c"none".as_ptr(),
+                        p.as_ptr(),
+                        c"tmpfs".as_ptr(),
+                        0,
+                        std::ptr::null(),
+                    )
+                }
+            };
             // SAFETY: the child's own namespaces; NUL-terminated strings.
             let rc = unsafe {
                 if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) != 0
@@ -647,16 +666,11 @@ mod tests {
                         libc::MS_REC | libc::MS_PRIVATE,
                         std::ptr::null(),
                     ) != 0
-                    || libc::mount(
-                        c"none".as_ptr(),
-                        c"/sys/fs/cgroup".as_ptr(),
-                        c"tmpfs".as_ptr(),
-                        0,
-                        std::ptr::null(),
-                    ) != 0
+                    || over(c"/sys/fs/cgroup") != 0
+                    || over(c"/proc") != 0
                 {
                     99
-                } else if cg.root_key() == Some(want) {
+                } else if covered.iter().all(|(m, want)| m.root_key() == Some(*want)) {
                     0
                 } else {
                     10
