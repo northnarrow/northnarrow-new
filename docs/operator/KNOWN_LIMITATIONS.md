@@ -2028,6 +2028,26 @@ not cause as an incident.
   its first instruction" holds against code in the image, not against the
   caller. *Evidence:* `the_kernel_stops_only_a_process_its_map_names`;
   `a_clean_new_binary_is_resumed_cached_and_recorded_once`.
+- **A file system that does not answer on the way to a mount point.** A
+  FUSE daemon, a hard NFS or CIFS mount whose server is down, an automount
+  in progress: while it does not answer, the root of a mount beyond it is
+  not read — that mount's files are reported without their path, and it is
+  no guarded root of the exec quarantine meanwhile — signed
+  (`mount_roots_unanswered`). With four such mount points at once, the
+  other mount roots the kernel's path cache cannot give (all of them on a
+  ZFS root) are not read either until one answers. An exec-quarantine
+  candidate on such a file system is decided as not scannable (the
+  default policy, `--exec-quarantine-on-expiry`), and so are its user's
+  next candidates while that read is held (`exec_reads_unanswered`,
+  `exec_readers_held`). Any stall of the quarantine's controller lets
+  every exec run unheld and unreported: signed while it lasts
+  (`execq_stalled`) and with its count after (`exec quarantine fail-open …
+  did not beat within 1500 ms for N`). *Evidence:*
+  `a_root_behind_a_file_system_that_does_not_answer_is_not_waited_for`;
+  `a_guarded_point_a_silent_fuse_covers_is_read_without_waiting`;
+  `a_candidate_on_a_file_system_that_does_not_answer_is_not_scannable`;
+  `a_late_beat_is_signed_with_its_count_after_the_first_beat`;
+  `a_beat_names_a_controller_that_does_not_beat_until_it_beats`; lot 2.8q.
 
 ## False positives you may see
 
