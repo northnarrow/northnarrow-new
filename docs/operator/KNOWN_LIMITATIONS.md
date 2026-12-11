@@ -73,7 +73,9 @@ how.
   wait and roll back with the old set kept (never act on it); the first
   start after a boot has no predecessor to tell a planted pin root from an
   earlier start's, and a leftover without a manifest that verifies keeps
-  the canonical root (it cannot be told either).
+  the canonical root (it cannot be told either). In the handover the new
+  watchdog's first write to its witness chain can be refused once by the
+  previous version's protection (a predecessor record; the chain goes on).
   Measured in the lab (lot 2.4b, 30/11; a sampler every 100–400 ms of
   `bpftool link show`, and of `/proc/kallsyms` where an enforcing BPF
   guard refuses `bpftool`; "missing" is a program or link of our set
@@ -200,16 +202,32 @@ how.
   resolved keeps the device and inode alone — not said at the start; an
   upgrade's handover then refuses its successors, signed, and takes the
   purge path —, and so does a file system with no generation, said in the
-  journal at the start, not signed). The protected files' entries are still
-  keyed by device and inode alone (binding them is the trust sprint's,
-  T.1): our scripts keep every role binary's and package file's original
-  inode linked while that set lives, but a number freed in the window —
-  by a member, or by the configure step's own rewrites under
-  `/etc/northnarrow` — can be handed to a new file, which that set then
-  refuses until it goes (its release, or the next boot). *For you:* check the
-  package's origin before installing (§6.1 of the guide), and never leave
-  our package unpacked and unconfigured (`dpkg --unpack` alone, an apt run
-  stopped by another package's failure): complete it with
+  journal at the start, not signed). A protected file's entry is keyed by
+  device and inode. On ext4, XFS, Btrfs and F2FS an entry leaves with its
+  file when the file system frees it: the kernel reports the file to the
+  running agent, which removes the entry. Elsewhere (ZFS included), for a
+  symbolic link (the units' enablement links), for the watchdog's witness
+  chain, for a file that stops existing without being freed (an unmounted
+  file system, a deleted Btrfs subvolume), in a set with no agent (a crash,
+  a stop, an upgrade's previous set until its release, about ten seconds),
+  for a report the kernel had no room for (counted: `protected_free` among
+  the ring losses of `nn-admin status`), and where the kernel refuses that
+  clean-up (signed at the start), it lasts until the agent's next start, or
+  that set's release: a new file given its number can be refused meanwhile
+  (in an upgrade, signed among the previous set's records at its release). So does the
+  entry of a file whose generation was changed after its protection
+  (`FS_IOC_SETVERSION`, ext4 without `metadata_csum`), and every entry where
+  the start could not locate the inode's link count or generation (not said
+  at the start). The clean-up matches by generation: on ext4 without
+  `metadata_csum`, where root can set a new file's generation, and on XFS
+  after 2³² frees of one inode, a new protected file given a destroyed
+  one's number and generation can lose its entry to that one's report (said
+  in the agent's journal). A second name made for a protected file (a hard link) is
+  protected like the first: it cannot be removed outside a window.
+  *For you:* check the package's origin before installing (§6.1 of the
+  guide), and never leave our package unpacked and unconfigured
+  (`dpkg --unpack` alone, an apt run stopped by another package's
+  failure): complete it with
   `dpkg --configure -a` at once.
   The **pending install manifest** (lot 2.4d) is what the next boot trusts
   in that gap, and it is not among the files any root can rewrite there:

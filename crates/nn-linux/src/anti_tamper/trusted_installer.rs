@@ -2695,7 +2695,7 @@ pub fn look_host(path: &Path) -> std::result::Result<Option<Look>, String> {
 /// its marks are then by number (as before the fix round). Any other error
 /// (the adversarial pass of the fix round, M10) is the window's refusal,
 /// named — never a silent mark by number.
-fn generation_of(f: &std::fs::File) -> std::io::Result<Option<u32>> {
+pub(crate) fn generation_of(f: &std::fs::File) -> std::io::Result<Option<u32>> {
     let magic = antitamper_bpf::kernel_roots::magic_of(f)?;
     generation_by(magic, || {
         let r = antitamper_bpf::kernel_roots::reopen_fd(

@@ -1444,3 +1444,33 @@ the posture:
   what it kept: `.nn-prev` for the two role binaries, `.nn-keep` for the
   package's own files. What the upgrade created is removed after its
   phase's files are back, no longer before them.
+
+## 30. A protected file's entry leaves with its inode (lot 2.8n)
+
+Nothing to do at the upgrade. What changes:
+
+- **The pin root holds three more pins**: the map `PROTECTED_IGEN` (the
+  inode generation each protected entry was registered with) and the
+  program `protected_inode_free` with its link (`prog_inode_free_security`,
+  `link_inode_free_security`). The handover's signed manifest lists them
+  like the others. A forced rollback to an earlier build purges the pin
+  root, as every rollback does: no pin of this release is left for the
+  earlier build to find.
+- **A file the system frees takes its entry with it while the agent
+  runs** (ext4, XFS, Btrfs, F2FS): on the kernel's report the agent
+  removes the entry, so a new file the file system gives that number is
+  no longer refused. A protected file a window removed or replaced (a
+  `window-run`) no longer leaves an entry that refuses, for example, a
+  transaction's backup directory, and the false COMBAT it raised is gone.
+  Our unit links carry no generation: their entries stay until the next
+  start, as `KNOWN_LIMITATIONS.md` says.
+- **As before**, a set with no agent keeps the entry until the next start
+  or its release (a crash, a stop, and an upgrade's previous set for the
+  ten seconds or so until its release): `cron`, `mandb` or
+  `systemd-tmpfiles` can meet a number the upgrade freed there, refused
+  and signed among that set's records at its release.
+- **`nn-admin status` counts one more ring loss**, `protected_free`: a
+  report the kernel had no room for (its entry stays until the next start;
+  nothing is unprotected).
+- **A kernel that refuses the program**: signed at the start as an observe
+  hook not attached; an entry then lasts until the next start, as before.

@@ -1244,8 +1244,8 @@ fn report_lsm_health(
     if !observe_failed.is_empty() {
         report.degraded.push(format!(
             "anti-tamper observe hooks not attached ({}): their telemetry is absent this boot \
-             (module-load records for R018, the bpf() observer, the role liveness watch); no \
-             deny is missing for it",
+             (module-load records for R018, the bpf() observer, the role liveness watch, the \
+             protected entries' clean-up); no deny is missing for it",
             observe_failed.join("; ")
         ));
     }
@@ -2068,9 +2068,9 @@ mod tests {
             );
             assert_eq!(
                 fs.observe_failures.len(),
-                4,
-                "the module-load hooks, the module files' write history (lot 285) and the \
-                 package locks' observer (lot 370)"
+                5,
+                "the module-load hooks, the module files' write history (lot 285), the \
+                 package locks' observer (lot 370) and the protected entries' clean-up"
             );
             let mut deny = DenyHealth::default();
             for (p, w) in fs.deny_failures {

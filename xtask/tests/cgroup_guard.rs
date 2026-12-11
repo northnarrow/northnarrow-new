@@ -1100,7 +1100,7 @@ fn the_reloads_and_the_floors_are_asked_where_they_must_be() {
         &[
             "if !meta.file_type().is_file() || meta.nlink() != 1 {",
             "let want = had.unwrap_or(0) | FS_PROTECT_WRITE | FS_PROTECT_MUTATE;",
-            "map.register(key, want)",
+            "map.register(key, want, igen)",
         ],
     )
     .unwrap();

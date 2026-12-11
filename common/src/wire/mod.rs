@@ -2796,6 +2796,25 @@ pub const fn fs_protect_denied_op(operation: u8, flags: u8) -> u8 {
     }
 }
 
+/// Whether an inode the kernel destroys takes its protected entry with it:
+/// no name left (`nlink`) and the generation the entry was registered with
+/// (`recorded`). A field unread: kept.
+pub const fn fs_protect_entry_dies(nlink: Option<u32>, igen: Option<u32>, recorded: u32) -> bool {
+    matches!((nlink, igen), (Some(0), Some(g)) if g == recorded)
+}
+
+/// A protected inode destroyed with no name left, of the generation its
+/// entry recorded: the clean-up's report to the agent, which removes the
+/// entry while that generation is still the one recorded.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "std", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct InodeFreed {
+    pub key: InodeKey,
+    pub generation: u32,
+    pub _pad: u32,
+}
+
 /// Audit record emitted whenever a Tappa 7 inode-protection LSM hook
 /// returns `-EPERM`. The denial is the security event — userland
 /// raises a WARN and feeds the agent's posture machine.
@@ -4633,6 +4652,28 @@ mod tests {
                     | FS_PROTECT_LIMIT_DIR),
                 0,
                 "op {op}"
+            );
+        }
+    }
+
+    /// An entry dies with its own inode only: unnamed, of the recorded
+    /// generation; an evicted cached inode, a number handed out again or a
+    /// field unread keeps it.
+    #[test]
+    fn a_protected_entry_dies_only_with_its_own_unnamed_inode() {
+        for (nlink, igen, dies) in [
+            (Some(0), Some(7), true),
+            (Some(1), Some(7), false),
+            (Some(2), Some(7), false),
+            (Some(0), Some(8), false),
+            (None, Some(7), false),
+            (Some(0), None, false),
+            (None, None, false),
+        ] {
+            assert_eq!(
+                fs_protect_entry_dies(nlink, igen, 7),
+                dies,
+                "{nlink:?} {igen:?}"
             );
         }
     }

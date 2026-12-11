@@ -405,9 +405,16 @@ fn read_grant(bpffs_root: &Path) -> Result<(common::wire::FsGrant, u32)> {
 /// (mirrors `agent-ebpf/src/inode_protect.rs`): the protected inodes one
 /// role alone may change, valued by that role.
 pub const ROLE_WRITE_INODES_MAP_NAME: &str = "ROLE_WRITE_INODES";
+/// Name of the pinned `PROTECTED_IGEN` map (mirrors
+/// `agent-ebpf/src/inode_protect.rs`): the generation a `PROTECTED_INODES`
+/// entry was registered with, which its clean-up at the inode's destruction
+/// compares.
+pub const PROTECTED_IGEN_MAP_NAME: &str = "PROTECTED_IGEN";
 /// The watchdog's role as the eBPF object's `OWN_EXE_INODES` values it
 /// (`ROLE_WATCHDOG`; the agent is 2).
 pub const WATCHDOG_EXE_ROLE: u8 = 1;
+/// The `PROTECTED_INODES` flags of a role's file ([`protect_for_role`]).
+pub const ROLE_ENTRY_FLAGS: u8 = common::wire::FS_PROTECT_MUTATE | common::wire::FS_PROTECT_WRITE;
 
 /// An inode key as the eBPF maps store it.
 #[repr(transparent)]
@@ -494,12 +501,16 @@ pub fn protect_for_role(
             path.display()
         )
     })?;
+    // no generation recorded: an earlier registration's on this number goes,
+    // and the agent's clean-up of that inode leaves this entry (one that read
+    // it first puts a role's entry back)
+    if let Ok(d) = MapData::from_pin(bpffs_root.join(PROTECTED_IGEN_MAP_NAME)) {
+        if let Ok(mut g) = AyaHashMap::<MapData, PodInodeKey, u32>::try_from(AyaMap::HashMap(d)) {
+            let _ = g.remove(&PodInodeKey(key));
+        }
+    }
     open(cgroup_guard::PROTECTED_INODES_MAP_NAME)?
-        .insert(
-            &PodInodeKey(key),
-            &(common::wire::FS_PROTECT_MUTATE | common::wire::FS_PROTECT_WRITE),
-            0,
-        )
+        .insert(&PodInodeKey(key), &ROLE_ENTRY_FLAGS, 0)
         .with_context(|| {
             format!(
                 "registering {} in {}",
