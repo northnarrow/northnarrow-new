@@ -827,8 +827,7 @@ mod tests {
     }
 
     /// A guarded point a FUSE that answers nothing covers is read without
-    /// asking it (main asked it the root's attributes and held the guard's
-    /// controller, every 10 s, for as long as it did not answer).
+    /// asking it.
     #[test]
     fn a_guarded_point_a_silent_fuse_covers_is_read_without_waiting() {
         let rc = nn_linux::fuse_testing::answers_beside_a_held_fuse(|held| {

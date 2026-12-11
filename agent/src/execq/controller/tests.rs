@@ -775,7 +775,7 @@ fn a_full_ring_is_a_signed_rate_limited_degradation() {
 
 /// The kernel let execs run because the controller did not beat in time
 /// (`STALE`): signed with the count since the first beat — the start's
-/// window before it is not a stall. Main counted them, never signed.
+/// window before it is not a stall.
 #[test]
 fn a_late_beat_is_signed_with_its_count_after_the_first_beat() {
     let mut w = world(ScanConfig::default(), enforce(), 3000, true);
@@ -798,7 +798,7 @@ fn a_late_beat_is_signed_with_its_count_after_the_first_beat() {
 /// A candidate on a file system that does not answer the agent (a user's
 /// FUSE that never answers uid 0): its read waits the exec pumps' bound at
 /// most, then it is "not scannable" by the default policy — the controller
-/// beats on. Main held it, and the kernel let every exec of the host run.
+/// beats on.
 #[test]
 fn a_candidate_on_a_file_system_that_does_not_answer_is_not_scannable() {
     let rc = nn_linux::fuse_testing::answers_beside_a_held_fuse(|held| {
@@ -824,6 +824,63 @@ fn a_candidate_on_a_file_system_that_does_not_answer_is_not_scannable() {
     if let Some(rc) = rc {
         assert_eq!(rc, 0, "answered (0), not held (5) nor wrong (1)");
     }
+}
+
+/// The package databases look up only a path no user can lay a file
+/// system on (rpm walks it itself): a system file's; not one in a
+/// directory others may write, nor one that names another file; and one
+/// through a FUSE that answers nothing is refused at once, never asked.
+#[test]
+fn a_package_lookup_is_only_for_a_path_no_user_can_mount_on() {
+    let id = |p: &Path| {
+        let m = std::fs::metadata(p).unwrap();
+        let dev = crate::anti_tamper::filesystem::stat_dev_to_kernel_dev(m.dev());
+        (dev, m.ino())
+    };
+    let sh = std::fs::canonicalize("/bin/sh").unwrap();
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    for (path, file, listed) in [
+        (sh.as_path(), sh.as_path(), true),
+        (tmp.path(), tmp.path(), false),
+        (sh.as_path(), tmp.path(), false),
+    ] {
+        let got = package_path(&path.to_string_lossy(), id(file));
+        assert_eq!(got, listed, "{}", path.display());
+    }
+    let rc = nn_linux::fuse_testing::answers_beside_a_held_fuse(|held| {
+        let Ok(point) = std::fs::read_link(held) else {
+            return false;
+        };
+        let t0 = Instant::now();
+        let listed = package_path(&point.join("x").to_string_lossy(), (1, 1));
+        !listed && t0.elapsed() < Duration::from_millis(300)
+    });
+    if let Some(rc) = rc {
+        assert_eq!(rc, 0, "answered (0), not held (5) nor wrong (1)");
+    }
+}
+
+/// A candidate whose path does not reach its file through directories of
+/// root's alone is never looked up in a package database, even one that
+/// lists the path with the file's content: it is scanned.
+#[test]
+fn a_candidate_off_a_package_path_is_scanned_though_listed() {
+    let mut w = world(ScanConfig::default(), enforce(), 3000, true);
+    let h = held_copy(w.dir.path(), "nn-x");
+    let listed = "/opt/nn-test/sleep";
+    let info = w.dir.path().join("pkg/var/lib/dpkg/info");
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::write(w.dir.path().join("pkg/var/lib/dpkg/status"), "x\n").unwrap();
+    let sum = hex::encode(md5::Md5::digest(std::fs::read(&h.exe).unwrap()));
+    std::fs::write(info.join("x.md5sums"), format!("{sum}  {listed}\n")).unwrap();
+    w.ctl.pkg = Arc::new(PackageTrust::new(w.dir.path().join("pkg"), false));
+    let mut raw = raw_for(&h, class::HOME);
+    put_path(&mut raw, Path::new(listed));
+    w.push(raw);
+    w.ledger.judged(h.pid, h.start_ns);
+    w.run_until(|w| !w.records().is_empty());
+    let basis = w.records()[0].evidence.basis.clone();
+    assert_eq!(basis, "scanned clean");
 }
 
 /// The scanner dies with a request in flight: a signed degradation, the

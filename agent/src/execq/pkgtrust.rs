@@ -222,16 +222,16 @@ enum RpmAlgo {
 /// sized arrays"), and every file was judged owned by no package.
 const RPM_QUERY_FORMAT: &str = "[%{FILENAMES}\\t%{=FILEDIGESTALGO}\\t%{FILEDIGESTS}\\n]";
 
+/// How long `rpm -qf` is waited for on the quarantine's controller: well
+/// within its beat (a hung rpm is killed, the file judged as no package's).
+const RPM_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// The digest rpm recorded for `path`: `(algorithm, hex)`.
 fn rpm_digest(path: &str) -> Option<(RpmAlgo, String)> {
     let rpm = crate::trusted_bin::resolve("rpm").ok()?;
-    let out = rpm
-        .command()
-        .args(["-qf", "--qf", RPM_QUERY_FORMAT, "--", path])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
+    let mut cmd = rpm.command();
+    cmd.args(["-qf", "--qf", RPM_QUERY_FORMAT, "--", path]);
+    let out = crate::bounded_cmd::run_bounded(cmd, None, RPM_WAIT, "rpm -qf").ok()?;
     if !out.status.success() {
         return None;
     }

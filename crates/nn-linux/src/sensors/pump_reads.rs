@@ -27,8 +27,9 @@
 //!   hold at most one of the reader's helpers, all of its ids together — a
 //!   second read for that user waits for the first (within its own
 //!   deadline), or is refused at once while the first is held; the users
-//!   together, the unattributed ids (one read held at most), the system's
-//!   accounts together and root each have a share of their own, so no user
+//!   (one held read each, [`USERS_HELD`] users at once), the unattributed
+//!   ids (one read held at most), the system's accounts together and root
+//!   each have a share of their own, so no user
 //!   can make root's facts unverifiable, nor another user's by any id it
 //!   holds beside its own: the unattributed ids can hold only each other's
 //!   reads. A share used up is signed once while it lasts ([`HELD`]). The
@@ -545,8 +546,8 @@ impl Pool {
     /// deadline) at once.
     fn held_max(self) -> usize {
         match self {
-            Pool::Root => 2,
-            Pool::System | Pool::Users => 2,
+            Pool::Root | Pool::System => 2,
+            Pool::Users => USERS_HELD,
             Pool::Unattributed => 1,
         }
     }
@@ -561,9 +562,13 @@ impl Pool {
     }
 }
 
+/// The users whose reads may be held at once — one each, so that users'
+/// reads that do not answer hold their own users' reads only.
+const USERS_HELD: usize = 16;
+
 /// How many reads may run on the reader at once: every share held, and
 /// the pumps' own waits.
-const READS_MAX: usize = 2 + 2 + 2 + 1 + 4;
+const READS_MAX: usize = 2 + 2 + USERS_HELD + 1 + 4;
 
 /// Whose a read is: its pool, and in it the account it counts against — a
 /// system account's uid, a user (the owner of a subordinate id's range:
@@ -1375,12 +1380,17 @@ mod tests {
     /// Lot 366, the review of #573 (F4): the users' share of the reader
     /// held by reads that do not answer: the next user's read is refused at
     /// once — no wait, no thread made — and the share signed held once.
+    /// Two users' held reads leave a third user's read: read.
     #[test]
     fn a_share_held_refuses_at_once_and_is_signed_once() {
         let r = ExecReader::new(Duration::from_millis(50));
         let mut releases = Vec::new();
         let before = counts().0;
-        for uid in [1000, 1001] {
+        let users = 1000..1000 + Pool::Users.held_max() as u32;
+        for uid in users.clone() {
+            if uid == 1002 {
+                assert_eq!(r.run(uid, "test", || 5), Ok(5), "a third user's read");
+            }
             let (tx, rx) = channel::<()>();
             releases.push(tx);
             assert!(
@@ -1390,14 +1400,19 @@ mod tests {
                 .is_err()
             );
         }
-        assert!(r.held_signed(1002), "the users' share signed held");
+        let (next, after) = (users.end, users.end + 1);
+        assert!(r.held_signed(next), "the users' share signed held");
         let t0 = Instant::now();
-        assert!(r.run(1002, "test", || ()).is_err());
-        assert!(r.run(1003, "test", || ()).is_err());
+        assert!(r.run(next, "test", || ()).is_err());
+        assert!(r.run(after, "test", || ()).is_err());
         assert!(t0.elapsed() < Duration::from_millis(50), "refused at once");
-        assert_eq!(r.unanswered(), 2, "no read started for them");
+        assert_eq!(
+            r.unanswered(),
+            Pool::Users.held_max(),
+            "no read started for them"
+        );
         assert!(
-            counts().0 >= before + 4 && r.not_waited_now(),
+            counts().0 >= before + 2 + Pool::Users.held_max() as u64 && r.not_waited_now(),
             "each signed"
         );
         assert_eq!(
@@ -1440,14 +1455,18 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_millis(50), "refused at once");
         assert_eq!(r.unanswered(), 1, "one helper held by the uid");
         // more users' uids fill the users' share
-        for uid in 100_000..100_010 {
+        for uid in 100_000..100_000 + 2 * Pool::Users.held_max() as u32 {
             let (tx, rx) = channel::<()>();
             releases.push(tx);
             let _ = r.run(uid, "test", move || {
                 let _ = rx.recv();
             });
         }
-        assert_eq!(r.unanswered(), 2, "the users' share, no more");
+        assert_eq!(
+            r.unanswered(),
+            Pool::Users.held_max(),
+            "the users' share, no more"
+        );
         for _ in 0..20 {
             assert_eq!(r.run(0, "root", || 7), Ok(7), "root's read answered");
             assert_eq!(r.run(104, "system", || 8), Ok(8), "a system account's");
@@ -1687,7 +1706,7 @@ mod tests {
         // the users' share held, and reads not waited for
         let fast = ExecReader::new(Duration::from_millis(50));
         let mut releases = Vec::new();
-        for uid in [1000, 1001] {
+        for uid in 1000..1000 + Pool::Users.held_max() as u32 {
             let (tx, rx) = channel::<()>();
             releases.push(tx);
             assert!(

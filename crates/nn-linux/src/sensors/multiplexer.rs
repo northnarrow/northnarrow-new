@@ -3210,7 +3210,8 @@ mod tests {
         use nn_core::decision::rules::kmod_exec_facts;
         let r = ExecReader::new(READ_DEADLINE);
         let mut releases = Vec::new();
-        for uid in [1000, 1001, 1002, 1003] {
+        // more users than the share holds at once
+        for uid in 1000..1020 {
             let (tx, rx) = std::sync::mpsc::channel::<()>();
             releases.push(tx);
             let _ = r.run(uid, "test", move || {

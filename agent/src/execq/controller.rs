@@ -452,6 +452,22 @@ pub const REPORTS_SLICE: Duration = Duration::from_millis(100);
 /// One signed scanner degradation per cause at most this often.
 pub const DEGRADED_EVERY: Duration = Duration::from_secs(600);
 
+/// Whether the package databases may look `path` up (rpm walks it itself):
+/// it reaches the file `id` through directories of root's that no one else
+/// may write — no user lays a file system there, a FUSE mount needing write
+/// access to its mount point — none of them a FUSE
+/// ([`nn_linux::sensors::pump_reads::walk_host`]).
+fn package_path(path: &str, id: (u64, u64)) -> bool {
+    let judge = nn_linux::sensors::pump_reads::Judge::host();
+    let walk = nn_linux::sensors::pump_reads::walk_host(
+        std::path::Path::new("/"),
+        std::path::Path::new(path),
+        false,
+        &judge,
+    );
+    walk.is_ok_and(|w| w.owner_only && (w.cached.dev, w.cached.ino) == id)
+}
+
 fn file_key(f: &File) -> Option<(u64, u64, i64, u32, i64)> {
     let m = f.metadata().ok()?;
     Some((
@@ -753,11 +769,12 @@ impl<K: KernelIo, B: Backend> Controller<K, B> {
             move || {
                 let (file, target, unreachable) = open_target(&raw, &p, have_proc);
                 let key = file.as_ref().and_then(file_key);
-                (file, target, unreachable, key)
+                let listed = key.is_some_and(|(dev, ino, ..)| package_path(&p, (dev, ino)));
+                (file, target, unreachable, key, listed)
             },
         );
-        let (file, target, unreachable, key) =
-            read.unwrap_or_else(|why| (None, "-", Some(why), None));
+        let (file, target, unreachable, key, listed) =
+            read.unwrap_or_else(|why| (None, "-", Some(why), None, false));
         let mut notes = Vec::new();
         let stamp_ok = key.is_some_and(|(_, _, cs, cn, sz)| {
             cs == raw.ctime_sec && cn == raw.ctime_nsec && sz == raw.size
@@ -771,7 +788,7 @@ impl<K: KernelIo, B: Backend> Controller<K, B> {
             );
         }
         let mut basis = unreachable.map(|detail| Basis::Unreachable { detail });
-        if let (None, Some(f)) = (&basis, &file) {
+        if let (None, Some(f), true) = (&basis, &file, listed) {
             match self.pkg.check(&path, f) {
                 PkgOutcome::Trusted { manager } => basis = Some(Basis::Package { manager }),
                 PkgOutcome::Modified { manager } => {

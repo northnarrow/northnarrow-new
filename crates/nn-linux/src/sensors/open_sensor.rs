@@ -1545,13 +1545,19 @@ fn comm_of(r: &OpenRecordRaw) -> String {
 /// Q8 (decided 2026-10-12): the uid that owns the credential file a record
 /// opened, read by path. Only when the path still names the opened inode:
 /// a replaced or vanished file yields `None`, and the rule only reports.
-fn owner_of(path: &str, opened: InodeKey) -> Option<u32> {
-    let meta = antitamper_bpf::kernel_roots::metadata(path).ok()?;
-    let found = InodeKey {
-        dev: stat_dev_to_kernel_dev(meta.dev()),
-        ino: meta.ino(),
-    };
-    (found == opened).then(|| meta.uid())
+/// The path is the opener's (`uid`) to lay a file system over: walked on
+/// the exec pumps' reader, within its deadline and its share for `uid`,
+/// never asking a FUSE ([`super::pump_reads::walk_host`]) — a walk refused
+/// or not answered is `None` too.
+fn owner_of(path: &str, opened: InodeKey, uid: u32) -> Option<u32> {
+    let path = PathBuf::from(path);
+    let c = super::pump_reads::bounded(uid, "a credential file's owner", move || {
+        let judge = super::pump_reads::Judge::host();
+        super::pump_reads::walk_host(Path::new("/"), &path, true, &judge).map(|w| w.cached)
+    })
+    .ok()?
+    .ok()?;
+    (InodeKey { dev: c.dev, ino: c.ino } == opened).then_some(c.uid)
 }
 
 /// Q8: whether the reader reads every file as root does — it holds
@@ -1754,6 +1760,7 @@ pub fn events_of(r: &OpenRecordRaw, mounts: &mut MountTable) -> Vec<Event> {
                     dev: r.dev,
                     ino: r.ino,
                 },
+                r.uid,
             ),
             reader_dac_capable: r.uid != 0 && reader_dac_capable(r.pid),
             capability: None,
@@ -4283,6 +4290,35 @@ mod tests {
         });
         if let Some(rc) = crate::fuse_testing::ran(rc) {
             assert_eq!(rc, 0, "the child failed (see the codes)");
+        }
+    }
+
+    /// A credential file's owner under a FUSE that answers nothing (laid
+    /// by the opener over its own directory, `allow_other`) is `None` at
+    /// once — the rule reports only — never a wait of the open pump; a file
+    /// beside it is read.
+    #[test]
+    fn a_credential_owner_under_a_fuse_that_does_not_answer_is_not_waited_for() {
+        let rc = crate::fuse_testing::answers_beside_a_held_fuse(|held| {
+            let Ok(f) = tempfile::NamedTempFile::new() else {
+                return false;
+            };
+            let Ok(m) = f.as_file().metadata() else {
+                return false;
+            };
+            let key = InodeKey {
+                dev: stat_dev_to_kernel_dev(m.dev()),
+                ino: m.ino(),
+            };
+            let t0 = Instant::now();
+            let covered = owner_of(&format!("{}/x", held.display()), key, 1000);
+            let took = t0.elapsed();
+            let beside = owner_of(&f.path().to_string_lossy(), key, 1000);
+            eprintln!("covered {covered:?} in {took:?}, beside {beside:?}");
+            covered.is_none() && took < Duration::from_millis(300) && beside == Some(m.uid())
+        });
+        if let Some(rc) = rc {
+            assert_eq!(rc, 0, "answered (0), not held (5) nor wrong (1)");
         }
     }
 }

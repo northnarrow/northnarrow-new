@@ -346,14 +346,36 @@ impl MountEntry {
     }
 }
 
-/// The mount roots' reader of what the kernel's path cache does not give.
+/// How long a read of a mount's root on its helper is waited for, by every
+/// caller that asks for it meanwhile.
+const ROOTS_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+/// The reads past [`ROOTS_WAIT`] that may stand at once: past them, a read
+/// of another root is refused at once.
+const ROOTS_LATE_MAX: usize = 4;
+
+/// The mount roots' reader of what the kernel's path cache does not give:
+/// the reads past their deadline, and one in progress for each thread that
+/// reads mount roots (the sensors' pumps, the exec guards' controllers:
+/// fewer than 12), at most.
 static ROOTS_READER: std::sync::LazyLock<crate::state_read::TimedReader> =
     std::sync::LazyLock::new(|| {
-        crate::state_read::TimedReader::new(std::time::Duration::from_millis(100), 4)
+        crate::state_read::TimedReader::new(ROOTS_WAIT, ROOTS_LATE_MAX + 12)
     });
-/// The paths whose read on [`ROOTS_READER`] has not answered yet.
-static ROOTS_IN_FLIGHT: parking_lot::Mutex<std::collections::BTreeSet<PathBuf>> =
-    parking_lot::Mutex::new(std::collections::BTreeSet::new());
+
+type Identity = (u64, u64, u32);
+
+/// A read of a mount's root on [`ROOTS_READER`]: when it began, and its
+/// answer once it ended, for every caller that asked meanwhile.
+struct Pending {
+    began: std::time::Instant,
+    answer: parking_lot::Mutex<Option<Option<Identity>>>,
+    ended: parking_lot::Condvar,
+}
+
+/// The reads under way, one per path and flags.
+type InFlight = std::collections::BTreeMap<(PathBuf, i32), std::sync::Arc<Pending>>;
+static ROOTS_IN_FLIGHT: parking_lot::Mutex<InFlight> =
+    parking_lot::Mutex::new(std::collections::BTreeMap::new());
 /// Its callers include the exec pumps, which never write the audit log.
 static ROOTS_UNANSWERED: parking_lot::Mutex<crate::state_read::Condition> =
     parking_lot::Mutex::new(crate::state_read::Condition::deferred(
@@ -362,60 +384,121 @@ static ROOTS_UNANSWERED: parking_lot::Mutex<crate::state_read::Condition> =
         1,
     ));
 
+/// The reads in `reads` past their deadline.
+fn late(reads: &InFlight) -> usize {
+    reads
+        .values()
+        .filter(|r| r.began.elapsed() >= ROOTS_WAIT)
+        .count()
+}
+
 /// The device (the kernel's encoding), inode and mode of what `path`
 /// reaches opened with `flags`, never waiting on a file system: from the
-/// kernel's path cache, or else on a helper ([`ROOTS_READER`]: 100 ms, four
-/// unanswered at most) — one read per path at a time, so that one mount
-/// that does not answer holds one helper. A read that did not answer is a
-/// signed degradation until none is left.
-pub fn dir_identity(path: &Path, flags: i32) -> Option<(u64, u64, u32)> {
+/// kernel's path cache, or else on a helper ([`ROOTS_READER`]) within
+/// [`ROOTS_WAIT`] — one read per path at a time, its answer shared by the
+/// callers that ask meanwhile, so that one mount that does not answer
+/// holds one helper. A read past its deadline is a signed degradation
+/// until none is left.
+pub fn dir_identity(path: &Path, flags: i32) -> Option<Identity> {
     use antitamper_bpf::kernel_roots as kr;
     let id = match kr::open_cached(path, flags).and_then(|f| kr::stat_cached(&f)) {
         Ok(id) => Some(id),
         Err(_) => read_bounded(path, flags),
     };
-    settle(std::time::Instant::now());
+    if late(&ROOTS_IN_FLIGHT.lock()) == 0 {
+        ROOTS_UNANSWERED.lock().ended();
+    }
     id
 }
 
-/// [`dir_identity`]'s degradation withdrawn at `now` (after its hold) once
-/// no read is left unanswered.
-fn settle(now: std::time::Instant) {
-    if ROOTS_READER.unanswered() == 0 {
-        ROOTS_UNANSWERED.lock().ended_at(now);
+/// A read's end: its key free again, its answer (`None`: it never ran)
+/// handed to the callers that wait for it.
+struct Ended {
+    key: (PathBuf, i32),
+    read: std::sync::Arc<Pending>,
+    got: Option<Identity>,
+}
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        ROOTS_IN_FLIGHT.lock().remove(&self.key);
+        *self.read.answer.lock() = Some(self.got);
+        self.read.ended.notify_all();
     }
 }
 
 /// [`dir_identity`]'s read on its helper: today's, by path (beneath its
-/// view, a crossing bounded), the identity from the kernel's cache.
-fn read_bounded(path: &Path, flags: i32) -> Option<(u64, u64, u32)> {
-    struct InFlight(PathBuf);
-    impl Drop for InFlight {
-        fn drop(&mut self) {
-            ROOTS_IN_FLIGHT.lock().remove(&self.0);
+/// view, a crossing bounded), the identity from the kernel's cache. A read
+/// of the same path and flags under way is waited for, never started again.
+fn read_bounded(path: &Path, flags: i32) -> Option<Identity> {
+    let key = (path.to_path_buf(), flags);
+    let mut reads = ROOTS_IN_FLIGHT.lock();
+    let (read, mine) = match reads.get(&key) {
+        Some(read) => (std::sync::Arc::clone(read), None),
+        None => {
+            let n = late(&reads);
+            if n >= ROOTS_LATE_MAX {
+                drop(reads);
+                return unanswered(format!(
+                    "the root of the mount at {}: not read — {n} earlier reads have not \
+                     answered",
+                    path.display()
+                ));
+            }
+            let read = std::sync::Arc::new(Pending {
+                began: std::time::Instant::now(),
+                answer: parking_lot::Mutex::new(None),
+                ended: parking_lot::Condvar::new(),
+            });
+            reads.insert(key.clone(), std::sync::Arc::clone(&read));
+            let ended = Ended {
+                key,
+                read: std::sync::Arc::clone(&read),
+                got: None,
+            };
+            (read, Some(ended))
+        }
+    };
+    drop(reads);
+    if let Some(mut ended) = mine {
+        let what = format!("the root of the mount at {}", path.display());
+        // `ended` goes with the read: the path is free again once it answers
+        let got = ROOTS_READER.run(&what, move || {
+            let f = antitamper_bpf::kernel_roots::open_crossing(&ended.key.0, flags);
+            ended.got = f
+                .and_then(|f| antitamper_bpf::kernel_roots::stat_cached(&f))
+                .ok();
+            drop(ended);
+        });
+        if let Err(why) = got {
+            unanswered(why);
         }
     }
-    if !ROOTS_IN_FLIGHT.lock().insert(path.to_path_buf()) {
-        return None;
-    }
-    let held = InFlight(path.to_path_buf());
-    let what = format!("the root of the mount at {}", path.display());
-    // `held` goes with the read: the path is free again once it answers
-    let got = ROOTS_READER.run(&what, move || {
-        let f = antitamper_bpf::kernel_roots::open_crossing(&held.0, flags).ok()?;
-        antitamper_bpf::kernel_roots::stat_cached(&f).ok()
-    });
-    got.unwrap_or_else(|why| {
-        let mut c = ROOTS_UNANSWERED.lock();
-        if !c.holding() {
-            c.holds(format!(
-                "{why} — a mount's root not read while the file system on the way to it does \
-                 not answer: its files are reported without their path, and it is no guarded \
-                 root of the exec quarantine meanwhile"
-            ));
-        }
-        None
+    let mut answer = read.answer.lock();
+    let until = read.began + ROOTS_WAIT;
+    while answer.is_none() && !read.ended.wait_until(&mut answer, until).timed_out() {}
+    let got = *answer;
+    drop(answer);
+    got.unwrap_or_else(|| {
+        unanswered(format!(
+            "the root of the mount at {} did not answer within {} ms",
+            path.display(),
+            ROOTS_WAIT.as_millis()
+        ))
     })
+}
+
+/// A mount's root not read: signed, once while it holds.
+fn unanswered(why: String) -> Option<Identity> {
+    let mut c = ROOTS_UNANSWERED.lock();
+    if !c.holding() {
+        c.holds(format!(
+            "{why} — a mount's root not read while the file system on the way to it does not \
+             answer: its files are reported without their path, and it is no guarded root of \
+             the exec quarantine meanwhile"
+        ));
+    }
+    None
 }
 
 /// Whether `m` is a bind of a directory onto itself (lab PR 265): the mount
@@ -790,7 +873,7 @@ mod tests {
 
     /// A mount root the kernel's path cache does not give (a name below
     /// `/sys` or `/proc/sys`: kernfs and procfs revalidate every one) is
-    /// read all the same, as it was read before (on the helper).
+    /// read all the same, on the helper.
     #[test]
     fn a_root_the_path_cache_does_not_give_is_read_on_the_helper() {
         use antitamper_bpf::kernel_roots as kr;
@@ -827,9 +910,8 @@ mod tests {
     /// A mount whose point a FUSE that answers nothing covers (laid over
     /// its parent): its root is not waited for — `None` within the
     /// helper's 100 ms, signed — however many such mounts; a mount the
-    /// path cache gives is read meanwhile, the helpers all held. Main held
-    /// the caller (the open sensor's pumps, the exec quarantine) for as
-    /// long as the FUSE did not answer.
+    /// path cache gives is read meanwhile, the helpers all held; the
+    /// condition stands, past its hold, until no read is late.
     #[test]
     fn a_root_behind_a_file_system_that_does_not_answer_is_not_waited_for() {
         if !crate::fuse_testing::alone() {
@@ -899,20 +981,27 @@ mod tests {
                     }
                 }
             }
-            let later = std::time::Instant::now() + std::time::Duration::from_secs(61);
-            settle(later);
+            // past its hold, it stands while a read is late
+            let Some(past) =
+                std::time::Instant::now().checked_sub(std::time::Duration::from_secs(61))
+            else {
+                return 97;
+            };
+            ROOTS_UNANSWERED.lock().holds_at("late".into(), past);
+            let root = || dir_identity(Path::new("/"), libc::O_PATH | libc::O_DIRECTORY);
+            let _ = root();
             if rc == 0 && !ROOTS_UNANSWERED.lock().holding() {
                 rc = 11;
             }
             drop(fuse);
             // the held reads fail with the connection: none left, withdrawn
             for _ in 0..100 {
-                if ROOTS_READER.unanswered() == 0 {
+                if late(&ROOTS_IN_FLIGHT.lock()) == 0 {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            settle(later);
+            let _ = root();
             if rc == 0 && ROOTS_UNANSWERED.lock().holding() {
                 rc = 12;
             }
@@ -921,5 +1010,75 @@ mod tests {
         if let Some(rc) = crate::fuse_testing::ran(rc) {
             assert_eq!(rc, 0, "the child failed (see its line)");
         }
+    }
+
+    /// The tests that look at `mount_roots_unanswered`, one at a time.
+    static CONDITION: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+    /// `mount_roots_unanswered` past its hold ends at the next read once no
+    /// read is late.
+    #[test]
+    fn mount_roots_unanswered_ends_at_a_read_once_none_is_late() {
+        let _one = CONDITION.lock();
+        let past = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(61))
+            .expect("an uptime past a minute");
+        ROOTS_UNANSWERED.lock().holds_at("a test's".into(), past);
+        let _ = dir_identity(Path::new("/"), libc::O_PATH | libc::O_DIRECTORY);
+        assert!(!ROOTS_UNANSWERED.lock().holding(), "withdrawn by the read");
+    }
+
+    /// Tables refreshed together (the exec pump's and the exec-check pump's
+    /// on one exec), one pass each over every mount, 200 rounds: each root
+    /// read is the one a read of its own gives — a read of the same root in
+    /// progress is waited for, never refused — and nothing is signed.
+    #[test]
+    fn mount_roots_read_together_are_each_the_mount_s_own() {
+        use antitamper_bpf::kernel_roots as kr;
+        use std::sync::{Arc, Barrier};
+        let _ = kr::init();
+        let _one = CONDITION.lock();
+        let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY;
+        let table = read(Path::new("/proc/self/mountinfo")).unwrap();
+        let want: Vec<(MountEntry, Option<(u64, u64)>)> = table
+            .entries
+            .iter()
+            .filter(|m| !is_fuse(&m.fstype))
+            .map(|m| {
+                let own = kr::open_crossing(&m.mount_point, flags)
+                    .and_then(|f| kr::stat_cached(&f))
+                    .ok()
+                    .filter(|(dev, _, mode)| {
+                        (*dev == m.kernel_dev() || m.fstype == "btrfs")
+                            && mode & libc::S_IFMT == libc::S_IFDIR
+                    });
+                (m.clone(), own.map(|(dev, ino, _)| (dev, ino)))
+            })
+            .collect();
+        let want = Arc::new(want);
+        for tables in [1usize, 2, 3] {
+            let barrier = Arc::new(Barrier::new(tables));
+            let each: Vec<_> = (0..tables)
+                .map(|_| {
+                    let (want, barrier) = (Arc::clone(&want), Arc::clone(&barrier));
+                    std::thread::spawn(move || {
+                        (0..200)
+                            .filter(|_| {
+                                barrier.wait();
+                                let unlike = want.iter().any(|(m, k)| m.root_key() != *k);
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                                unlike
+                            })
+                            .count()
+                    })
+                })
+                .collect();
+            let unlike: Vec<usize> = each.into_iter().map(|h| h.join().unwrap()).collect();
+            assert!(
+                unlike.iter().all(|n| *n == 0),
+                "{tables} tables: rounds with a root unlike its own read, per table: {unlike:?}"
+            );
+        }
+        assert!(!ROOTS_UNANSWERED.lock().holding(), "nothing signed");
     }
 }
