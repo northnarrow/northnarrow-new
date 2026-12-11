@@ -1092,10 +1092,8 @@ fn the_guarded_points_are_published_by_identity() {
         body(&k, "point_roots<'a>"),
         &[
             "let kind = root_kind_of(point) & !root_kind::GUARDED;",
-            "let Ok(st) = antitamper_bpf::kernel_roots::metadata(path) else {",
-            "if !st.is_dir() {",
-            "dev: crate::anti_tamper::filesystem::stat_dev_to_kernel_dev(st.dev()),",
-            "ino: st.ino(),",
+            "nn_linux::mountinfo::dir_identity(path, libc::O_PATH | libc::O_DIRECTORY)",
+            "let key = ExecqKey { dev, ino };",
         ],
     )
     .unwrap();
@@ -1118,6 +1116,53 @@ fn the_guarded_points_are_published_by_identity() {
             "{ctl} publishes the mounts alone"
         );
     }
+}
+
+/// What reads a directory by its path and may wait on a file system on
+/// the way (a revalidation, a lookup, the root's attributes asked).
+const PATH_READERS: &[&str] = &[
+    "open_crossing(",
+    "metadata(",
+    "kernel_roots::open(",
+    "File::open(",
+    "OpenOptions",
+    "libc::open",
+    "libc::stat",
+];
+
+fn path_reads(body: &str) -> Vec<&'static str> {
+    PATH_READERS
+        .iter()
+        .copied()
+        .filter(|m| body.contains(m))
+        .collect()
+}
+
+/// The mount roots (the sensors' placing, the exec guards' roots) and the
+/// guarded points are read through `dir_identity` alone: the kernel's path
+/// cache, else a bounded helper — never a by-path read on the caller's
+/// thread, which a file system that does not answer held.
+#[test]
+fn the_mount_roots_are_read_through_the_path_cache_alone() {
+    for (file, f) in [
+        ("crates/nn-linux/src/mountinfo.rs", "root_key"),
+        ("crates/nn-linux/src/sensors/open_sensor.rs", "still_shows"),
+        ("agent/src/execq/kernel.rs", "point_roots<'a>"),
+    ] {
+        let c = code(file);
+        let b = body(&c, f);
+        assert!(b.contains("dir_identity("), "{file}: {f}");
+        assert!(path_reads(b).is_empty(), "{file}: {f} {:?}", path_reads(b));
+    }
+    // planted
+    assert_eq!(
+        path_reads("{ kernel_roots::open_crossing(mp, 0).and_then(|f| stat_cached(&f)) }"),
+        ["open_crossing("]
+    );
+    assert_eq!(
+        path_reads("{ antitamper_bpf::kernel_roots::metadata(path) }"),
+        ["metadata("]
+    );
 }
 
 /// The review of #556 (F1): a memfd's seals are the kernel's, read AT THE

@@ -326,17 +326,16 @@ impl MountEntry {
     /// a FUSE mounted over this mount's point since (over `/sys/fs/cgroup`,
     /// `/tmp`) is what the path reaches then, and its daemon was asked
     /// (`FUSE_GETATTR`, `FUSE_STATX`) and never answered — now it is never
-    /// asked, and its device is not this mount's: `None`.
+    /// asked, and its device is not this mount's: `None`. Read by
+    /// [`dir_identity`]: a file system on the way never holds the caller.
     pub fn root_key(&self) -> Option<(u64, u64)> {
         if is_fuse(&self.fstype) {
             return None;
         }
-        let file = antitamper_bpf::kernel_roots::open_crossing(
+        let (dev, ino, mode) = dir_identity(
             &self.mount_point,
             libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY,
-        )
-        .ok()?;
-        let (dev, ino, mode) = antitamper_bpf::kernel_roots::stat_cached(&file).ok()?;
+        )?;
         if mode & libc::S_IFMT != libc::S_IFDIR {
             return None;
         }
@@ -345,6 +344,78 @@ impl MountEntry {
         }
         Some((dev, ino))
     }
+}
+
+/// The mount roots' reader of what the kernel's path cache does not give.
+static ROOTS_READER: std::sync::LazyLock<crate::state_read::TimedReader> =
+    std::sync::LazyLock::new(|| {
+        crate::state_read::TimedReader::new(std::time::Duration::from_millis(100), 4)
+    });
+/// The paths whose read on [`ROOTS_READER`] has not answered yet.
+static ROOTS_IN_FLIGHT: parking_lot::Mutex<std::collections::BTreeSet<PathBuf>> =
+    parking_lot::Mutex::new(std::collections::BTreeSet::new());
+/// Its callers include the exec pumps, which never write the audit log.
+static ROOTS_UNANSWERED: parking_lot::Mutex<crate::state_read::Condition> =
+    parking_lot::Mutex::new(crate::state_read::Condition::deferred(
+        "mount_roots_unanswered",
+        std::time::Duration::from_secs(60),
+        1,
+    ));
+
+/// The device (the kernel's encoding), inode and mode of what `path`
+/// reaches opened with `flags`, never waiting on a file system: from the
+/// kernel's path cache, or else on a helper ([`ROOTS_READER`]: 100 ms, four
+/// unanswered at most) — one read per path at a time, so that one mount
+/// that does not answer holds one helper. A read that did not answer is a
+/// signed degradation until none is left.
+pub fn dir_identity(path: &Path, flags: i32) -> Option<(u64, u64, u32)> {
+    use antitamper_bpf::kernel_roots as kr;
+    let id = match kr::open_cached(path, flags).and_then(|f| kr::stat_cached(&f)) {
+        Ok(id) => Some(id),
+        Err(_) => read_bounded(path, flags),
+    };
+    settle(std::time::Instant::now());
+    id
+}
+
+/// [`dir_identity`]'s degradation withdrawn at `now` (after its hold) once
+/// no read is left unanswered.
+fn settle(now: std::time::Instant) {
+    if ROOTS_READER.unanswered() == 0 {
+        ROOTS_UNANSWERED.lock().ended_at(now);
+    }
+}
+
+/// [`dir_identity`]'s read on its helper: today's, by path (beneath its
+/// view, a crossing bounded), the identity from the kernel's cache.
+fn read_bounded(path: &Path, flags: i32) -> Option<(u64, u64, u32)> {
+    struct InFlight(PathBuf);
+    impl Drop for InFlight {
+        fn drop(&mut self) {
+            ROOTS_IN_FLIGHT.lock().remove(&self.0);
+        }
+    }
+    if !ROOTS_IN_FLIGHT.lock().insert(path.to_path_buf()) {
+        return None;
+    }
+    let held = InFlight(path.to_path_buf());
+    let what = format!("the root of the mount at {}", path.display());
+    // `held` goes with the read: the path is free again once it answers
+    let got = ROOTS_READER.run(&what, move || {
+        let f = antitamper_bpf::kernel_roots::open_crossing(&held.0, flags).ok()?;
+        antitamper_bpf::kernel_roots::stat_cached(&f).ok()
+    });
+    got.unwrap_or_else(|why| {
+        let mut c = ROOTS_UNANSWERED.lock();
+        if !c.holding() {
+            c.holds(format!(
+                "{why} — a mount's root not read while the file system on the way to it does \
+                 not answer: its files are reported without their path, and it is no guarded \
+                 root of the exec quarantine meanwhile"
+            ));
+        }
+        None
+    })
 }
 
 /// Whether `m` is a bind of a directory onto itself (lab PR 265): the mount
@@ -527,8 +598,9 @@ mod tests {
     /// (the FUSE the open sensor's and the exec quarantine's mount rounds
     /// asked `FUSE_STATX` / `FUSE_GETATTR`, held) is never what it reads:
     /// the key stays the cgroup2 root's (rc2 opened the cover by path and
-    /// found another device). In a user and mount namespace of a child,
-    /// skipped where the host refuses one.
+    /// found another device). So does `/proc`'s, read from the path cache
+    /// beneath its view. In a user and mount namespace of a child, skipped
+    /// where the host refuses one.
     #[test]
     fn a_root_key_is_not_read_through_a_mount_laid_over_it() {
         // lot M16: its namespace child forks in a test process of its own
@@ -537,17 +609,32 @@ mod tests {
         }
         let _ = antitamper_bpf::kernel_roots::init();
         let table = read(Path::new("/proc/self/mountinfo")).unwrap();
-        let Some(cg) = table
-            .entries
-            .iter()
-            .find(|m| m.mount_point == Path::new("/sys/fs/cgroup") && m.fstype == "cgroup2")
-            .cloned()
-        else {
-            return; // no cgroup2 root at /sys/fs/cgroup here
-        };
-        let Some(want) = cg.root_key() else {
-            return; // a cgroup namespace's view: no key to compare
-        };
+        // the cgroup2 root and (beneath its view too) `/proc`'s
+        let views = [("/sys/fs/cgroup", "cgroup2"), ("/proc", "proc")];
+        let mut covered = Vec::new();
+        for (point, fstype) in views {
+            let Some(m) = table
+                .entries
+                .iter()
+                .find(|m| m.mount_point == Path::new(point) && m.fstype == fstype)
+                .cloned()
+            else {
+                return; // no cgroup2 root at /sys/fs/cgroup here
+            };
+            // read as the helper of `dir_identity` reads it, here: a forked
+            // child has none of its parent's threads, the helper among them
+            let Some(want) = antitamper_bpf::kernel_roots::open_crossing(
+                &m.mount_point,
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY,
+            )
+            .and_then(|f| antitamper_bpf::kernel_roots::stat_cached(&f))
+            .ok()
+            .filter(|(dev, ..)| *dev == m.kernel_dev())
+            .map(|(dev, ino, _)| (dev, ino)) else {
+                return; // a cgroup namespace's view: no key to compare
+            };
+            covered.push((m, want));
+        }
         // SAFETY: fork; the child mounts in namespaces of its own and _exits.
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork");
@@ -556,6 +643,18 @@ mod tests {
             // the fork) ends, failing its test, never holding the run
             // SAFETY: alarm has no preconditions.
             unsafe { libc::alarm(60) };
+            let over = |p: &std::ffi::CStr| {
+                // SAFETY: NUL-terminated strings, the child's own namespace.
+                unsafe {
+                    libc::mount(
+                        c"none".as_ptr(),
+                        p.as_ptr(),
+                        c"tmpfs".as_ptr(),
+                        0,
+                        std::ptr::null(),
+                    )
+                }
+            };
             // SAFETY: the child's own namespaces; NUL-terminated strings.
             let rc = unsafe {
                 if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) != 0
@@ -566,16 +665,11 @@ mod tests {
                         libc::MS_REC | libc::MS_PRIVATE,
                         std::ptr::null(),
                     ) != 0
-                    || libc::mount(
-                        c"none".as_ptr(),
-                        c"/sys/fs/cgroup".as_ptr(),
-                        c"tmpfs".as_ptr(),
-                        0,
-                        std::ptr::null(),
-                    ) != 0
+                    || over(c"/sys/fs/cgroup") != 0
+                    || over(c"/proc") != 0
                 {
                     99
-                } else if cg.root_key() == Some(want) {
+                } else if covered.iter().all(|(m, want)| m.root_key() == Some(*want)) {
                     0
                 } else {
                     10
@@ -692,5 +786,140 @@ mod tests {
         // an option that only starts like `ro` is not it
         let t = parse(b"63 30 0:54 / /tmp/n rw - fuse.x x rw,rootmode=40000,user_id=1000\n");
         assert!(!t.entries[0].read_only_super());
+    }
+
+    /// A mount root the kernel's path cache does not give (a name below
+    /// `/sys` or `/proc/sys`: kernfs and procfs revalidate every one) is
+    /// read all the same, as it was read before (on the helper).
+    #[test]
+    fn a_root_the_path_cache_does_not_give_is_read_on_the_helper() {
+        use antitamper_bpf::kernel_roots as kr;
+        let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY;
+        let table = read(Path::new("/proc/self/mountinfo")).unwrap();
+        let mut checked = 0;
+        for m in table.entries.iter().filter(|m| !is_fuse(&m.fstype)) {
+            if kr::open_cached(&m.mount_point, flags).is_ok() {
+                continue;
+            }
+            let Some((dev, ino, _)) = kr::open_crossing(&m.mount_point, flags)
+                .and_then(|f| kr::stat_cached(&f))
+                .ok()
+                .filter(|(dev, ..)| *dev == m.kernel_dev())
+            else {
+                continue;
+            };
+            // twice: its first read done, the path is free again
+            for _ in 0..2 {
+                assert_eq!(
+                    m.root_key(),
+                    Some((dev, ino)),
+                    "{}",
+                    m.mount_point.display()
+                );
+            }
+            checked += 1;
+        }
+        if checked == 0 {
+            crate::fuse_testing::missing("no mount here whose root the path cache refuses");
+        }
+    }
+
+    /// A mount whose point a FUSE that answers nothing covers (laid over
+    /// its parent): its root is not waited for — `None` within the
+    /// helper's 100 ms, signed — however many such mounts; a mount the
+    /// path cache gives is read meanwhile, the helpers all held. Main held
+    /// the caller (the open sensor's pumps, the exec quarantine) for as
+    /// long as the FUSE did not answer.
+    #[test]
+    fn a_root_behind_a_file_system_that_does_not_answer_is_not_waited_for() {
+        if !crate::fuse_testing::alone() {
+            return;
+        }
+        let _ = antitamper_bpf::kernel_roots::views();
+        let rc = crate::fuse_testing::in_userns(|| {
+            // SAFETY: alarm has no preconditions.
+            unsafe { libc::alarm(40) };
+            let base = std::env::temp_dir().join(format!("nn-roots-{}", std::process::id()));
+            let points: Vec<PathBuf> = (0..6).map(|i| base.join(format!("covered/{i}"))).collect();
+            let free = base.join("free");
+            for p in points.iter().chain([&free]) {
+                let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+                // SAFETY: NUL-terminated strings, the child's own namespace.
+                let mounted = std::fs::create_dir_all(p).is_ok()
+                    && unsafe {
+                        libc::mount(
+                            c"none".as_ptr(),
+                            c.as_ptr(),
+                            c"tmpfs".as_ptr(),
+                            0,
+                            std::ptr::null(),
+                        )
+                    } == 0;
+                if !mounted {
+                    return 99;
+                }
+            }
+            let table = read(Path::new("/proc/self/mountinfo")).unwrap();
+            let entry = |p: &PathBuf| table.entries.iter().find(|m| &m.mount_point == p).cloned();
+            let (Some(covered), Some(free)) = (
+                points.iter().map(entry).collect::<Option<Vec<_>>>(),
+                entry(&free),
+            ) else {
+                return 98;
+            };
+            let Some(fuse) = crate::fuse_testing::smart_fuse_over(&base.join("covered"), 0) else {
+                return 99;
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = std::thread::Builder::new().spawn(move || {
+                // the first point asked again while its read is held: no
+                // other helper taken
+                let again = [covered[0].clone(), covered[0].clone()];
+                for m in again.iter().chain(&covered) {
+                    let t0 = std::time::Instant::now();
+                    let key = m.root_key();
+                    let _ = tx.send((key.is_none(), t0.elapsed(), ROOTS_READER.unanswered()));
+                }
+                let _ = tx.send((free.root_key().is_some(), std::time::Duration::ZERO, 0));
+            });
+            let mut rc = 0;
+            for i in 0..9 {
+                match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                    Ok((true, waited, held))
+                        if waited < std::time::Duration::from_millis(300)
+                            && (i != 2 || held == 1) => {}
+                    Ok((ok, waited, held)) => {
+                        eprintln!("answered {ok} in {waited:?}, {held} held");
+                        rc = 10;
+                    }
+                    Err(_) => {
+                        eprintln!("held by the FUSE that answers nothing");
+                        rc = 5;
+                        break;
+                    }
+                }
+            }
+            let later = std::time::Instant::now() + std::time::Duration::from_secs(61);
+            settle(later);
+            if rc == 0 && !ROOTS_UNANSWERED.lock().holding() {
+                rc = 11;
+            }
+            drop(fuse);
+            // the held reads fail with the connection: none left, withdrawn
+            for _ in 0..100 {
+                if ROOTS_READER.unanswered() == 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            settle(later);
+            if rc == 0 && ROOTS_UNANSWERED.lock().holding() {
+                rc = 12;
+            }
+            rc
+        });
+        if let Some(rc) = crate::fuse_testing::ran(rc) {
+            assert_eq!(rc, 0, "the child failed (see its line)");
+        }
     }
 }

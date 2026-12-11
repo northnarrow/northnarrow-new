@@ -262,6 +262,8 @@ impl Heartbeat {
         if kind != BeatKind::Stop && self.inner.lock().stopped {
             return;
         }
+        // before the beat's degradations are read: this beat names a stall
+        crate::execq::watch();
         let s = &self.sources;
         let loss = loss_now(s);
         let j = s.journal.counts();

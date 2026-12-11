@@ -774,9 +774,14 @@ fn openat2(dir: &File, rel: &Path, flags: i32, resolve: u64) -> io::Result<File>
             return Ok(unsafe { File::from_raw_fd(fd as i32) });
         }
         let e = io::Error::last_os_error();
+        // a cache-only walk's refusal is its caller's answer: never a walk
+        // that may ask a file system
+        let cached = resolve & libc::RESOLVE_CACHED != 0;
         match e.raw_os_error() {
-            Some(libc::EAGAIN) => continue,
-            Some(libc::ENOSYS | libc::EPERM) => return openat_walked(dir, rel, flags, resolve),
+            Some(libc::EAGAIN) if !cached => continue,
+            Some(libc::ENOSYS | libc::EPERM) if !cached => {
+                return openat_walked(dir, rel, flags, resolve);
+            }
             _ => return Err(e),
         }
     }
@@ -1864,6 +1869,29 @@ pub fn available_parallelism() -> usize {
 pub fn open_crossing<P: AsRef<Path>>(path: P, flags: i32) -> io::Result<File> {
     let path = path.as_ref();
     with_file(path, flags, Ok).unwrap_or_else(|| open_path(path, flags))
+}
+
+/// `path` opened with `flags` from the kernel's path cache alone (`openat2`
+/// with `RESOLVE_CACHED`), never waiting on a file system: an error at once
+/// (`EAGAIN`) where the walk would ask one — a revalidation, a lookup, an
+/// autofs wait, an automount. Beneath its view's root, crossing no mount
+/// (`EXDEV`), when it is under one, as [`open_crossing`] opens it first.
+pub fn open_cached<P: AsRef<Path>>(path: P, flags: i32) -> io::Result<File> {
+    let path = path.as_ref();
+    let resolve = libc::RESOLVE_CACHED;
+    match view_of(path) {
+        Some((view, rel)) => match &view.root {
+            Ok(root) => openat2(root, &rel, flags, resolve | NO_CROSSING),
+            Err(why) => Err(not_anchored(path, why)),
+        },
+        // an absolute path: the descriptor is not read
+        None => openat2(
+            &open_path(Path::new("/"), libc::O_PATH)?,
+            path,
+            flags,
+            resolve,
+        ),
+    }
 }
 
 /// Lot 353 (re-check 1 of #563, N1): one directory of a walk one name at a
@@ -3401,6 +3429,19 @@ mod tests {
             libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
             "the forked child: {status:#x}"
         );
+    }
+
+    /// A cache-only open where `openat2` is refused (the decision thread's
+    /// filter) is refused too, never walked one name at a time: the walk
+    /// asks every file system on the way.
+    #[test]
+    fn a_cache_only_open_is_never_walked() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let p = dir.path().to_path_buf();
+        assert!(open_cached(&p, libc::O_PATH).is_ok(), "from the cache");
+        let refused =
+            std::thread::spawn(move || refuse_openat2() && open_cached(&p, libc::O_PATH).is_err());
+        assert!(refused.join().unwrap(), "refused, not walked");
     }
 
     /// The decision thread's filter in a test's child: `openat2` refused

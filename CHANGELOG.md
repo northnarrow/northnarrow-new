@@ -437,6 +437,17 @@ operator is in `UPGRADE_NOTES_0.2.md`.
     other services no longer takes the units' share (one half at most
     against both default slices, two thirds against one).
 #### Fixed
+- Lot 2.8q: **a file system that does not answer holds neither the mount
+  roots nor the exec quarantine.** The mount roots (the sensors' path
+  placing, the exec guards' guarded roots) are read from the kernel's path
+  cache (`openat2` with `RESOLVE_CACHED`), what it cannot give on a helper
+  bounded at 100 ms, one read per mount point; the exec quarantine reads a
+  candidate's file within the exec pumps' 500 ms (past it: not scannable).
+  A FUSE that never answers root, a hard NFS mount whose server is down,
+  held them on main, and with the controller held the kernel let every
+  exec of the host run, unsigned. The lapses are signed:
+  `mount_roots_unanswered`, `execq_stalled`, and the late beats' count in
+  the fail-open record. (`UPGRADE_NOTES_0.2.md` §31)
 - Lot 2.8n: **a protected file's entry leaves with its inode.** On ext4,
   XFS, Btrfs and F2FS the kernel reports the destruction of a protected
   inode with no name left (`protected_inode_free` on `inode_free_security`,

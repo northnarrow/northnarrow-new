@@ -2,6 +2,7 @@
 //! written once and frozen, and the maps and ring the controller owns.
 
 use std::os::fd::{AsFd, AsRawFd};
+#[cfg(test)]
 use std::os::unix::fs::MetadataExt;
 
 use anyhow::{Context, Result, anyhow};
@@ -534,9 +535,10 @@ pub fn published_roots(table: &nn_linux::mountinfo::MountTable) -> Vec<(ExecqKey
 /// is published — the path classes of the kernel's names.
 pub const GUARDED_POINTS: [&str; 5] = ["/tmp", "/var/tmp", "/home", "/root", "/dev/shm"];
 
-/// The keys of guarded points, `(path to stat, the point it is)`: `stat()`
-/// follows a link (ostree's `/home` → `var/home`) and gives a btrfs
-/// subvolume's own device, as the kernel's walk reads each level. The kind
+/// The keys of guarded points, `(path to stat, the point it is)`, read as
+/// the mount roots are ([`nn_linux::mountinfo::dir_identity`]): a last link
+/// followed (ostree's `/home` → `var/home`), a btrfs subvolume's own
+/// device, as the kernel's walk reads each level. The kind
 /// is the point's path class without [`root_kind::GUARDED`]: a point is not
 /// a guarded mount (`guarded_mount` stays the mounts' class); a point
 /// without a path class, or that does not exist, is left out.
@@ -549,16 +551,13 @@ pub fn point_roots<'a>(
         if kind == 0 {
             continue;
         }
-        let Ok(st) = antitamper_bpf::kernel_roots::metadata(path) else {
+        // `O_DIRECTORY`: a point that is no directory is left out
+        let Some((dev, ino, _)) =
+            nn_linux::mountinfo::dir_identity(path, libc::O_PATH | libc::O_DIRECTORY)
+        else {
             continue;
         };
-        if !st.is_dir() {
-            continue;
-        }
-        let key = ExecqKey {
-            dev: crate::anti_tamper::filesystem::stat_dev_to_kernel_dev(st.dev()),
-            ino: st.ino(),
-        };
+        let key = ExecqKey { dev, ino };
         if !out.iter().any(|(k, _)| *k == key) {
             out.push((key, kind));
         }
@@ -825,6 +824,19 @@ mod tests {
             )),
             "/tmp's mount entry kept: {published:?}"
         );
+    }
+
+    /// A guarded point a FUSE that answers nothing covers is read without
+    /// asking it (main asked it the root's attributes and held the guard's
+    /// controller, every 10 s, for as long as it did not answer).
+    #[test]
+    fn a_guarded_point_a_silent_fuse_covers_is_read_without_waiting() {
+        let rc = nn_linux::fuse_testing::answers_beside_a_held_fuse(|held| {
+            !point_roots([(held, "/tmp")].into_iter()).is_empty()
+        });
+        if let Some(rc) = rc {
+            assert_eq!(rc, 0, "answered (0), not held (5) nor wrong (1)");
+        }
     }
 
     /// Lab PR 226: a file on a filesystem mounted at a guarded point gets
