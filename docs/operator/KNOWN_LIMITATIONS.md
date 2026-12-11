@@ -1438,11 +1438,15 @@ not cause as an incident.
     code, systemd's copy of the agent's unit — with what it read at its
     own start: a change holds the start (`role_respawn_held`,
     `watchdog_respawn_held`, High) until an operator acts; what was there
-    before is recorded only. Inside a signed trusted-installer window
-    nothing is held, and the window takes the host as it then is as the
-    new reference, changes made before it included
+    before is recorded only. Inside a signed host-wide trusted-installer
+    window nothing is held, and the window takes the host as it then is as
+    the new reference, changes made before it included
     (`respawn_gate_reference_moved`, signed): a later start in the same
-    watchdog life is judged against it. *For you:* when the agent does not
+    watchdog life is judged against it. A window per process tree does not
+    move the reference: after changing the agent's unit inside one, stop
+    both roles (`nn-admin window-stop`) and start them again, so the
+    watchdog reads the host as its new reference (`window-stop --restart`
+    keeps the old one). *For you:* when the agent does not
     come back, read the watchdog's journal before you open a window (a
     held start is a `watchdog HOLDING` error line there). A successor that
     started before that judgement, outside a window, is
