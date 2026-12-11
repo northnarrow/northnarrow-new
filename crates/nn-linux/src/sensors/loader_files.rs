@@ -1263,9 +1263,10 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let (mut child, start_ns, image) = {
+        let (mut child, start_ns, image, waited) = {
             let c = in_dir.spawn().unwrap();
             let dir = Path::new("/proc").join(c.id().to_string());
+            let t0 = Instant::now();
             for _ in 0..250 {
                 if executable_mappings(&dir).is_some_and(|m| m.contains(&id_of(&none))) {
                     break;
@@ -1277,13 +1278,13 @@ mod tests {
             // SAFETY: sysconf has no preconditions.
             let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
             let image = id_of(&std::fs::canonicalize(dir.join("exe")).unwrap());
-            (c, ticks * (1_000_000_000 / hz), image)
+            (c, ticks * (1_000_000_000 / hz), image, t0.elapsed())
         };
         let e = pumped(&[ld, "--list", "./x"], child.id(), start_ns, image, 578_107);
         assert_eq!(
             audit_read(&e),
             Some(false),
-            "./x read in the process's directory"
+            "./x read in the process's directory (mapped after {waited:?}; {e:?})"
         );
         assert_eq!(
             program_identity::loader_file(&e, "./x"),

@@ -596,9 +596,14 @@ Side effects to know:
 
 - **Job control.** A held process is in group stop: an interactive shell
   with job control sees `Stopped` and gives the prompt back; the resume
-  continues the job in the background (`fg` brings it back). Scripts,
-  services and non-interactive shells are unaffected. A debugger sees the
-  `SIGSTOP`.
+  continues the job in the background (`fg` brings it back). A parent that
+  waits for its child with `WUNTRACED` sees the stop too: `sudo` and `su`
+  stop themselves when their command stops (`sudo`'s pty mode stops its
+  whole process group), and the resume continues the command, not them —
+  a script that runs a held file through `sudo` or `su` hangs until they
+  are continued (KNOWN_LIMITATIONS). A parent that waits without
+  `WUNTRACED` (a non-interactive shell, most services) sees only the
+  hold's delay. A debugger sees the `SIGSTOP`.
 - **Latency of first sight** (§9), and of every exec of a guarded file on a
   kernel without the ctime offsets.
 

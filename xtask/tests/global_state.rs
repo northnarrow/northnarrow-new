@@ -490,8 +490,9 @@ const STATICS: &[Kept] = &[
         "crates/nn-linux/src/mountinfo.rs",
         "ROOTS_IN_FLIGHT",
         Process,
-        "lot 2.8q: the mount points whose read on ROOTS_READER has not answered: one read per \
-         point in the whole process, so that one point that does not answer holds one helper",
+        "lot 2.8q: the reads of mount roots under way on ROOTS_READER: one per point in the \
+         whole process, its answer shared by every caller that asks meanwhile, so that one point \
+         that does not answer holds one helper",
     ),
     kept(
         "crates/nn-linux/src/mountinfo.rs",

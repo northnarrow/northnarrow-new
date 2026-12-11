@@ -1496,4 +1496,14 @@ Nothing to do at the upgrade. What changes:
   (500 ms, one held read per user): past it the candidate is decided by
   `--exec-quarantine-on-expiry` with the basis `file not scannable (…did
   not answer…)`, signed `exec_reads_unanswered`. Before, such a read held
-  the controller until the file system answered.
+  the controller until the file system answered. The exec pumps' share of
+  the users now holds one read per user, 16 users at once (was two reads
+  for every user together).
+- **Package trust only on a path no user can mount on.** dpkg and rpm are
+  asked about a candidate only when its path reaches it through
+  directories of root's that no one else may write (`rpm -qf` killed past
+  500 ms). A packaged file anywhere else is scanned like any other file:
+  expect `scanned clean` instead of `trusted: … lists the file` there.
+- **A credential file's owner under a FUSE is unknown.** The open sensor
+  reads it without asking a FUSE: the credential rules only report such
+  an open.

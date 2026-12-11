@@ -2056,16 +2056,53 @@ not cause as an incident.
   ZFS root) are not read either until one answers. An exec-quarantine
   candidate on such a file system is decided as not scannable (the
   default policy, `--exec-quarantine-on-expiry`), and so are its user's
-  next candidates while that read is held (`exec_reads_unanswered`,
-  `exec_readers_held`). Any stall of the quarantine's controller lets
-  every exec run unheld and unreported: signed while it lasts
-  (`execq_stalled`) and with its count after (`exec quarantine fail-open …
-  did not beat within 1500 ms for N`). *Evidence:*
+  next candidates while that read is held (`exec_reads_unanswered`): one
+  held read per user, at most 16 users at once, past them every user's
+  (`exec_readers_held`); root's own share is two, so root running files
+  from two such file systems makes its next candidates not scannable
+  meanwhile. A credential file's owner under such a file system, or under
+  any FUSE, is unknown: the credential rules only report. The package
+  databases are asked about a candidate only through directories of
+  root's that no one else may write (`rpm -qf` waited 500 ms): a packaged
+  file elsewhere is scanned instead. Any stall of the quarantine's
+  controller lets every exec run unheld and unreported: signed from the
+  next heartbeat (30 s) while it lasts (`execq_stalled`) and with its
+  count after (`exec quarantine fail-open … did not beat within 1500 ms
+  for N`). *Evidence:*
   `a_root_behind_a_file_system_that_does_not_answer_is_not_waited_for`;
+  `mount_roots_read_together_are_each_the_mount_s_own`;
   `a_guarded_point_a_silent_fuse_covers_is_read_without_waiting`;
   `a_candidate_on_a_file_system_that_does_not_answer_is_not_scannable`;
+  `a_share_held_refuses_at_once_and_is_signed_once`;
+  `a_credential_owner_under_a_fuse_that_does_not_answer_is_not_waited_for`;
+  `a_package_lookup_is_only_for_a_path_no_user_can_mount_on`;
+  `a_candidate_off_a_package_path_is_scanned_though_listed`;
   `a_late_beat_is_signed_with_its_count_after_the_first_beat`;
   `a_beat_names_a_controller_that_does_not_beat_until_it_beats`; lot 2.8q.
+- **A user's FUSE over their own home mount point.** Where a home is a
+  mount of its own (NFS or autofs homes, ZFS datasets, `systemd-homed`,
+  `pam_mount`), its user may mount a FUSE over it, a directory they own:
+  the exec quarantine then no longer publishes that home's root as a
+  guarded root, and a file under the home reached through a working
+  directory or a descriptor kept from before the cover runs neither held
+  nor scanned, unsigned. The exec rules still see the exec. Homes on the
+  root file system or on a mount at `/home` keep their guard (`/home` is a
+  guarded point). *Evidence:* review of lot 2.8q.
+- **`sudo` and `su` stay stopped after a held command is resumed
+  (enforce mode).** A command the exec quarantine holds is in group stop.
+  When it is `sudo`'s or `su`'s own command (`sudo ./install.sh`, `sudo
+  /tmp/x.run`, Ansible `become` with the `script` module, a CI step
+  `sudo ./setup.sh` in a build directory under `/home`), `sudo` and `su`
+  see their command stop and stop themselves too (in `sudo`'s pty mode,
+  the default on current Ubuntu and EL, its whole process group); the
+  quarantine's resume continues the command, not them. At a terminal the
+  shell prints `Stopped` and `fg` continues; a script or a CI job hangs
+  until killed. Observe mode never stops, so it is not affected. *For
+  you:* continue the stopped `sudo` or `su` (`kill -CONT <pid>`, or `fg`
+  at the terminal), or keep the exec quarantine in observe mode where
+  scripts run held files through `sudo` or `su`. *Evidence:* lab of lot
+  2.8q (ubuntu2404 and alma9: a held file run through `sudo` timed out,
+  rc 124); review of lot 2.8q.
 
 ## False positives you may see
 

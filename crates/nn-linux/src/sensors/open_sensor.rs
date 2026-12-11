@@ -1557,7 +1557,7 @@ fn owner_of(path: &str, opened: InodeKey, uid: u32) -> Option<u32> {
     })
     .ok()?
     .ok()?;
-    (InodeKey { dev: c.dev, ino: c.ino } == opened).then_some(c.uid)
+    ((c.dev, c.ino) == (opened.dev, opened.ino)).then_some(c.uid)
 }
 
 /// Q8: whether the reader reads every file as root does — it holds
@@ -4296,7 +4296,7 @@ mod tests {
     /// A credential file's owner under a FUSE that answers nothing (laid
     /// by the opener over its own directory, `allow_other`) is `None` at
     /// once — the rule reports only — never a wait of the open pump; a file
-    /// beside it is read.
+    /// beside it is read, by a link to it too.
     #[test]
     fn a_credential_owner_under_a_fuse_that_does_not_answer_is_not_waited_for() {
         let rc = crate::fuse_testing::answers_beside_a_held_fuse(|held| {
@@ -4314,8 +4314,16 @@ mod tests {
             let covered = owner_of(&format!("{}/x", held.display()), key, 1000);
             let took = t0.elapsed();
             let beside = owner_of(&f.path().to_string_lossy(), key, 1000);
-            eprintln!("covered {covered:?} in {took:?}, beside {beside:?}");
-            covered.is_none() && took < Duration::from_millis(300) && beside == Some(m.uid())
+            let link = f.path().with_extension("link");
+            let linked = std::os::unix::fs::symlink(f.path(), &link)
+                .ok()
+                .and_then(|()| owner_of(&link.to_string_lossy(), key, 1000));
+            let _ = std::fs::remove_file(&link);
+            eprintln!("covered {covered:?} in {took:?}, beside {beside:?}, linked {linked:?}");
+            covered.is_none()
+                && took < Duration::from_millis(300)
+                && beside == Some(m.uid())
+                && linked == beside
         });
         if let Some(rc) = rc {
             assert_eq!(rc, 0, "answered (0), not held (5) nor wrong (1)");

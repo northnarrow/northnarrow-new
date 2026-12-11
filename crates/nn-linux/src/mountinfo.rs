@@ -411,18 +411,18 @@ pub fn dir_identity(path: &Path, flags: i32) -> Option<Identity> {
     id
 }
 
-/// A read's end: its key free again, its answer (`None`: it never ran)
-/// handed to the callers that wait for it.
+/// A read's end: its key free again, its answer (`None`: it never ran, the
+/// callers wait out its deadline) handed to the callers that wait for it.
 struct Ended {
     key: (PathBuf, i32),
     read: std::sync::Arc<Pending>,
-    got: Option<Identity>,
+    got: Option<Option<Identity>>,
 }
 
 impl Drop for Ended {
     fn drop(&mut self) {
         ROOTS_IN_FLIGHT.lock().remove(&self.key);
-        *self.read.answer.lock() = Some(self.got);
+        *self.read.answer.lock() = self.got;
         self.read.ended.notify_all();
     }
 }
@@ -431,10 +431,15 @@ impl Drop for Ended {
 /// view, a crossing bounded), the identity from the kernel's cache. A read
 /// of the same path and flags under way is waited for, never started again.
 fn read_bounded(path: &Path, flags: i32) -> Option<Identity> {
+    use antitamper_bpf::kernel_roots as kr;
     let key = (path.to_path_buf(), flags);
     let mut reads = ROOTS_IN_FLIGHT.lock();
-    let (read, mine) = match reads.get(&key) {
-        Some(read) => (std::sync::Arc::clone(read), None),
+    let read = match reads.get(&key) {
+        Some(read) => {
+            let read = std::sync::Arc::clone(read);
+            drop(reads);
+            read
+        }
         None => {
             let n = late(&reads);
             if n >= ROOTS_LATE_MAX {
@@ -451,29 +456,22 @@ fn read_bounded(path: &Path, flags: i32) -> Option<Identity> {
                 ended: parking_lot::Condvar::new(),
             });
             reads.insert(key.clone(), std::sync::Arc::clone(&read));
-            let ended = Ended {
+            drop(reads);
+            let what = format!("the root of the mount at {}", path.display());
+            let mut ended = Ended {
                 key,
                 read: std::sync::Arc::clone(&read),
                 got: None,
             };
-            (read, Some(ended))
+            // `ended` goes with the read: the path is free again once it answers
+            let _ = ROOTS_READER.run(&what, move || {
+                let f = kr::open_crossing(&ended.key.0, flags);
+                ended.got = Some(f.and_then(|f| kr::stat_cached(&f)).ok());
+                drop(ended);
+            });
+            read
         }
     };
-    drop(reads);
-    if let Some(mut ended) = mine {
-        let what = format!("the root of the mount at {}", path.display());
-        // `ended` goes with the read: the path is free again once it answers
-        let got = ROOTS_READER.run(&what, move || {
-            let f = antitamper_bpf::kernel_roots::open_crossing(&ended.key.0, flags);
-            ended.got = f
-                .and_then(|f| antitamper_bpf::kernel_roots::stat_cached(&f))
-                .ok();
-            drop(ended);
-        });
-        if let Err(why) = got {
-            unanswered(why);
-        }
-    }
     let mut answer = read.answer.lock();
     let until = read.began + ROOTS_WAIT;
     while answer.is_none() && !read.ended.wait_until(&mut answer, until).timed_out() {}
@@ -967,9 +965,12 @@ mod tests {
             let mut rc = 0;
             for i in 0..9 {
                 match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                    // four late, the next points are refused at once
                     Ok((true, waited, held))
                         if waited < std::time::Duration::from_millis(300)
-                            && (i != 2 || held == 1) => {}
+                            && (i != 2 || held == 1)
+                            && (!(6..8).contains(&i)
+                                || waited < std::time::Duration::from_millis(50)) => {}
                     Ok((ok, waited, held)) => {
                         eprintln!("answered {ok} in {waited:?}, {held} held");
                         rc = 10;
@@ -980,6 +981,9 @@ mod tests {
                         break;
                     }
                 }
+            }
+            if rc == 0 && !ROOTS_UNANSWERED.lock().holding() {
+                rc = 13; // the reads not waited for: signed
             }
             // past its hold, it stands while a read is late
             let Some(past) =
@@ -1029,7 +1033,8 @@ mod tests {
     }
 
     /// Tables refreshed together (the exec pump's and the exec-check pump's
-    /// on one exec), one pass each over every mount, 200 rounds: each root
+    /// on one exec; six, more than the late reads allowed), one pass each
+    /// over every mount, 200 rounds: each root
     /// read is the one a read of its own gives — a read of the same root in
     /// progress is waited for, never refused — and nothing is signed.
     #[test]
@@ -1056,7 +1061,7 @@ mod tests {
             })
             .collect();
         let want = Arc::new(want);
-        for tables in [1usize, 2, 3] {
+        for tables in [1usize, 2, 3, 6] {
             let barrier = Arc::new(Barrier::new(tables));
             let each: Vec<_> = (0..tables)
                 .map(|_| {
