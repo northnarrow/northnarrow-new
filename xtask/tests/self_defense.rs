@@ -3551,6 +3551,41 @@ fn the_successor_s_content_ioctls_are_refused_and_an_unproven_root_never_refuses
         ],
     )
     .unwrap();
+    // a refusal at the start is recorded at once outside a signed window;
+    // inside one, each witness tick tries the witness again (off the
+    // runtime's thread), and the first refusal there is recorded
+    in_order(
+        body(&w, "start_witness"),
+        &[
+            "let said = !(antitamper_bpf::window_open(&cli.bpffs_root).unwrap_or(false)\n        || northnarrow_watchdog::arm::tree_window(&cli.bpffs_root).is_ok_and(|w| w.open));",
+            "(open_witness(cli, own_pid, note, said), said)",
+        ],
+    )
+    .unwrap();
+    in_order(
+        body(&w, "run"),
+        &[
+            "let (mut witness, mut witness_said) = start_witness(&cli, own_pid, &baseline_note);",
+            "SelectOutcome::WitnessTick => {",
+            "reopen_witness(",
+            "&mut witness_said,\n                )\n                .await;",
+        ],
+    )
+    .unwrap();
+    assert!(body(&w, "reopen_witness").contains(
+        "tokio::task::spawn_blocking(move || open_witness(&cli, own_pid, &note, record))"
+    ));
+    // an autofs mount's root never opened (the open asks for the mount it
+    // stands for): told by its type before the open
+    let m = code("crates/nn-linux/src/mountinfo.rs");
+    in_order(
+        body(&m, "root_key"),
+        &[
+            "if is_fuse(&self.fstype) || self.fstype == \"autofs\" {\n            return None;",
+            "open_crossing(",
+        ],
+    )
+    .unwrap();
 }
 
 /// Named test (lot 2.4b, the fix round of #662, F3): the new agent never

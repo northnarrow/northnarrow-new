@@ -451,6 +451,22 @@ operator is in `UPGRADE_NOTES_0.2.md`.
   so does a set with no agent (an upgrade's previous set until its
   release). Not attached: an observe failure, signed degraded
   (KNOWN_LIMITATIONS, "Install and upgrade").
+- Lot 2.8o: **no R018 of the agent's own making at each start on
+  AlmaLinux 9; the watchdog's witness is tried again.** The agent no longer
+  opens the root of an autofs mount in its mount table (the key of each
+  mount's root, read by the open sensor and the exec guard): the open
+  asked systemd to mount binfmt_misc at `/proc/sys/fs/binfmt_misc`, EL9's
+  kernel loaded its module, and `R018` recorded that `modprobe` High at
+  every start. binfmt_misc is then no longer loaded at the agent's start:
+  a later use of it is a module load the kernel asks for after the start,
+  refused and recorded High (`KNOWN_LIMITATIONS.md`, AlmaLinux 9); any
+  other module load is judged as before. A watchdog whose witness is
+  refused at its start tries it again at each witness tick (30 s). Outside
+  a signed window the refusal is recorded at once (`witness_unavailable`,
+  High), as before; inside one (the new watchdog that a restart loop
+  starts before an upgrade's handover has ended) only when the first tick
+  finds it still refused. The retry runs off the watchdog's runtime
+  thread.
 - Lot 2.8l: **a loader known by its file; a manual dracut rebuild stays
   quiet.** A dynamic loader whose file has no `ld-linux`/`ld-musl` name — Debian's
   optional musl (`libc.so` behind `/lib/ld-musl-x86_64.so.1`), glibc

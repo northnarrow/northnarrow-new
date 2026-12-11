@@ -79,7 +79,7 @@ pub const PIDFD_OPEN_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
 /// CLI surface, factored out so unit tests can `Cli::try_parse_from`
 /// with deterministic argv without going through `main`.
-#[derive(Debug, clap::Parser)]
+#[derive(Debug, Clone, clap::Parser)]
 #[command(
     name = "northnarrow-watchdog",
     version,

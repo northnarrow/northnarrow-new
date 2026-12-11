@@ -726,6 +726,22 @@ mod tests {
             )))
             .expect("judged by the file");
         assert_eq!(v.action, ResponseAction::KillProcessTree);
+        // EL9's kmod hands the kernel a buffer: the modprobe of the kernel's
+        // own request (a mount of a module's file system) stays High before
+        // the trust map is filled
+        let v = rule()
+            .evaluate(&ev(&raw(
+                MODULE_LOAD_INIT,
+                "modprobe",
+                "kworker/u16:0",
+                1,
+                &[],
+            )))
+            .expect("judged as a buffer");
+        assert_eq!(
+            (v.action, v.severity),
+            (ResponseAction::Log, Severity::High)
+        );
         let trusted = judged(
             raw(MODULE_LOAD_FINIT, "modprobe", "kworker/0:1", 1, TREE),
             kv::TRUSTED,
