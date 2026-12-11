@@ -148,20 +148,16 @@ static STALLED: Mutex<nn_linux::state_read::Condition> =
 pub fn watch() {
     let active = ACTIVE.load(Ordering::Relaxed) && !STOPPING.load(Ordering::Relaxed);
     let last = LAST_BEAT_NS.load(Ordering::Relaxed);
-    watch_at(&mut STALLED.lock(), active, last, kernel::monotonic_ns());
-}
-
-fn watch_at(c: &mut nn_linux::state_read::Condition, active: bool, last: u64, now: u64) {
-    if active && last != 0 && now.saturating_sub(last) > HEARTBEAT_MAX.as_nanos() as u64 {
-        if !c.holding() {
-            c.holds(format!(
-                "exec quarantine: its controller has not beaten for over {} ms — the kernel \
-                 lets every exec run, unheld and unreported, until it beats again",
-                HEARTBEAT_MAX.as_millis()
-            ));
-        }
-    } else {
+    let late = kernel::monotonic_ns().saturating_sub(last) > HEARTBEAT_MAX.as_nanos() as u64;
+    let mut c = STALLED.lock();
+    if !(active && last != 0 && late) {
         c.ended();
+    } else if !c.holding() {
+        c.holds(format!(
+            "exec quarantine: its controller has not beaten for over {} ms — the kernel lets \
+             every exec run, unheld and unreported, until it beats again",
+            HEARTBEAT_MAX.as_millis()
+        ));
     }
 }
 
@@ -745,23 +741,42 @@ mod tests {
         );
     }
 
-    /// The watch from the agent's heartbeat: a guard running whose
-    /// controller last beat more than 1.5 s ago is a degradation until a
-    /// beat; a guard that is off, stopping or not started yet is none.
+    /// The watch from the agent's heartbeat, at each beat: a guard running
+    /// whose controller last beat more than 1.5 s ago is a degradation
+    /// until a beat; a guard that is off, stopping or not started yet is
+    /// none. In a test process of its own (the guard's state is global).
     #[test]
-    fn a_controller_that_does_not_beat_is_a_degradation_until_it_beats() {
+    fn a_beat_names_a_controller_that_does_not_beat_until_it_beats() {
+        if !nn_linux::fuse_testing::alone() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let key = crate::keys::AgentSigningKey::load_or_bootstrap(&dir.path().join("k")).unwrap();
+        let hb = crate::heartbeat::Heartbeat::open(
+            &dir.path().join("heartbeat.jsonl"),
+            key,
+            Arc::new(crate::chainlog::NoProtection),
+            false,
+            crate::heartbeat::tests::sources(),
+        );
         let max = HEARTBEAT_MAX.as_nanos() as u64;
-        let mut c = nn_linux::state_read::Condition::new("execq_stalled_test");
-        // (active, last beat, now) → holds
-        for (active, last, now, holds) in [
-            (true, 10, 10 + max, false),
-            (true, 10, 11 + max, true),
-            (true, 11 + max, 12 + max, false),
-            (false, 10, 11 + max, false),
-            (true, 0, 11 + max, false),
+        // (running, stopping, last beat's age; 0: never) → held after a beat
+        for (running, stopping, age, held) in [
+            (true, false, max + max / 10, true),
+            (true, false, 1, false),
+            (true, false, max + max / 10, true),
+            (false, false, max + max / 10, false),
+            (true, true, max + max / 10, false),
+            (true, false, max - max / 10, false),
+            (true, false, 0, false),
         ] {
-            watch_at(&mut c, active, last, now);
-            assert_eq!(c.holding(), holds, "{active} {last} {now}");
+            ACTIVE.store(running, Ordering::Relaxed);
+            STOPPING.store(stopping, Ordering::Relaxed);
+            let now = kernel::monotonic_ns();
+            let last = if age == 0 { 0 } else { now - age };
+            LAST_BEAT_NS.store(last, Ordering::Relaxed);
+            hb.beat(nn_evidence::heartbeat::BeatKind::Beat, None);
+            assert_eq!(STALLED.lock().holding(), held, "{running} {stopping} {age}");
         }
     }
 

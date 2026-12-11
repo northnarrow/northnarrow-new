@@ -816,8 +816,9 @@ fn a_candidate_on_a_file_system_that_does_not_answer_is_not_scannable() {
         w.run_until(|w| !w.records().is_empty());
         let basis = w.records()[0].evidence.basis.clone();
         eprintln!("pass {pass:?}, basis {basis}");
+        let beat = w.k.0.lock().beats.last().copied();
         pass < Duration::from_secs(1)
-            && !w.k.0.lock().beats.is_empty()
+            && beat.is_some_and(|ns| ns == crate::execq::LAST_BEAT_NS.load(Ordering::Relaxed))
             && basis.contains("file not scannable (the exec quarantine's candidate")
     });
     if let Some(rc) = rc {

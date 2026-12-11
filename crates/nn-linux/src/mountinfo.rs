@@ -795,12 +795,15 @@ mod tests {
             else {
                 continue;
             };
-            assert_eq!(
-                m.root_key(),
-                Some((dev, ino)),
-                "{}",
-                m.mount_point.display()
-            );
+            // twice: its first read done, the path is free again
+            for _ in 0..2 {
+                assert_eq!(
+                    m.root_key(),
+                    Some((dev, ino)),
+                    "{}",
+                    m.mount_point.display()
+                );
+            }
             checked += 1;
         }
         if checked == 0 {
@@ -856,19 +859,24 @@ mod tests {
             };
             let (tx, rx) = std::sync::mpsc::channel();
             let _ = std::thread::Builder::new().spawn(move || {
-                for m in covered {
+                // the first point asked again while its read is held: no
+                // other helper taken
+                let again = [covered[0].clone(), covered[0].clone()];
+                for m in again.iter().chain(&covered) {
                     let t0 = std::time::Instant::now();
                     let key = m.root_key();
-                    let _ = tx.send((key.is_none(), t0.elapsed()));
+                    let _ = tx.send((key.is_none(), t0.elapsed(), ROOTS_READER.unanswered()));
                 }
-                let _ = tx.send((free.root_key().is_some(), std::time::Duration::ZERO));
+                let _ = tx.send((free.root_key().is_some(), std::time::Duration::ZERO, 0));
             });
             let mut rc = 0;
-            for _ in 0..7 {
+            for i in 0..9 {
                 match rx.recv_timeout(std::time::Duration::from_secs(2)) {
-                    Ok((true, waited)) if waited < std::time::Duration::from_millis(300) => {}
-                    Ok((ok, waited)) => {
-                        eprintln!("answered {ok} in {waited:?}");
+                    Ok((true, waited, held))
+                        if waited < std::time::Duration::from_millis(300)
+                            && (i != 2 || held == 1) => {}
+                    Ok((ok, waited, held)) => {
+                        eprintln!("answered {ok} in {waited:?}, {held} held");
                         rc = 10;
                     }
                     Err(_) => {
