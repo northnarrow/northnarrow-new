@@ -2098,11 +2098,11 @@ not cause as an incident.
   quarantine's resume continues the command, not them. At a terminal the
   shell prints `Stopped` and `fg` continues; a script or a CI job hangs
   until killed. Observe mode never stops, so it is not affected. *For
-  you:* continue the stopped `sudo` or `su` (`kill -CONT <pid>`, or `fg`
-  at the terminal), or keep the exec quarantine in observe mode where
+  you:* continue the stopped `sudo` or `su` and its process group
+  (`kill -CONT -- -<pgid>`, or `fg` at the terminal), or keep the exec quarantine in observe mode where
   scripts run held files through `sudo` or `su`. *Evidence:* lab of lot
-  2.8q (ubuntu2404 and alma9: a held file run through `sudo` timed out,
-  rc 124); review of lot 2.8q.
+  2.8q (ubuntu2404 and alma9: a held file run through sudo stopped with
+  it until its group was continued); review of lot 2.8q.
 
 ## False positives you may see
 
