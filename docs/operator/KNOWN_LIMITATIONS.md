@@ -934,11 +934,13 @@ not cause as an incident.
   package's hook starts the agent again on the files in place (checked
   against their pending install manifest), and NN-L-BPF-002 (High: the
   agent takes its role after its holder exited) is recorded. While the
-  running agent still judges, it also records that watchdog's handles on
-  its maps (NN-L-BPF-002, High) and refuses its first write to its witness
-  (NN-L-AT-001 and NN-L-AT-002, High; COMBAT entered); the witness opens
-  at that watchdog's next witness tick, once the agent runs again, and no
-  `witness_unavailable` is recorded. Run the package command again. An uninstall after
+  running agent still judges, it may also record that watchdog's handles
+  on its maps (NN-L-BPF-002, High) and refuse its first write to its
+  witness (NN-L-AT-001 and NN-L-AT-002, High; COMBAT entered); that
+  watchdog starts inside the package's signed window, so its witness is
+  tried again at its witness ticks and opens once the agent runs again,
+  `witness_unavailable` recorded only if the first tick still finds it
+  refused. Run the package command again. An uninstall after
   such a gate removes it too, and then meets the restart loop as above.
   Between apt's two
   dpkg runs (the unpack, then the configure step) that gate stands beside
@@ -946,9 +948,10 @@ not cause as an incident.
   High). After an upgrade from such a
   watchdog, systemd's own queued restart starts the new watchdog as soon
   as the new agent is up, before the handover has ended: its witness can
-  be refused to it at its start. It is tried again at each witness tick
-  (30 s), and recorded (`witness_unavailable`, High) only when the first
-  tick still finds it refused. *For you:* on such a host, boot once
+  be refused to it at its start, inside the upgrade's signed window. It is
+  tried again at each witness tick (30 s), and recorded
+  (`witness_unavailable`, High) only when the first tick still finds it
+  refused; outside a window a refusal is recorded at once. *For you:* on such a host, boot once
   with both units masked (the procedure `INSTALL_UPGRADE_UNINSTALL.md` §2
   gives for an unfinished rollback), then uninstall or install.
   *Evidence:*
@@ -959,14 +962,17 @@ not cause as an incident.
   `a_package_s_configure_step_failing_after_its_stop_puts_the_previous_files_back`;
   `a_package_s_pre_unpack_step_lifts_a_gate_left_beside_the_running_agent`;
   `a_witness_refused_at_the_start_is_opened_again_and_recorded_once`;
+  `a_witness_refused_outside_a_window_is_recorded_at_the_start`;
   the lab's alma9 (lots 2.8e, 2.8i): the rollbacks of U2 and U3 complete;
   (lot 2.8m) six upgrades from such a watchdog completed, one of them with
   the new watchdog's witness refused;
   the removal of a release whose watchdog exits at its start left the
   agent active; (lot 2.8m round 3) such a retry refused at its stop, both
-  units running after it; (lot 2.8o) three more such upgrades completed,
-  and such a retry, its watchdog's witness refused at its start, opened at
-  its first tick and not recorded.
+  units running after it; (lot 2.8o) five more such upgrades completed,
+  and three such retries, each with its watchdog's witness refused at its
+  start inside the package's window, opened at its first tick and not
+  recorded (on the lot's final code: two); a witness refused at a start
+  outside a window recorded at once.
 - **A rollback cut short is not resumed (lot 2.8i).** From its take-down
   until the previous files are back, a failed upgrade's rollback keeps our
   units from starting (the gate above); a full reboot lifts it, a
@@ -1499,7 +1505,8 @@ not cause as an incident.
   kill, a SIGKILL inside a window) leaves its arm for at most 30 s; its
   failures and its panics withdraw it. With the watchdog gone too, the successor's own test
   decides, as before. While the watchdog is gone too, or
-  runs without its witness (`witness_unavailable`, High), the agent's
+  runs without its witness (`witness_unavailable`, High: at its start
+  outside a signed window, at its first witness tick inside one), the agent's
   vacancy is recorded only by the next start (`previous_run`, the
   succession record, the gap it finds), and a change to the chains made
   while neither role runs may not be found without a head kept elsewhere. On a host without systemd (the watchdog's `exec`
@@ -2592,11 +2599,21 @@ lists the known false positives of each rule.
   place`, the host not isolated, signed, the ladder retrying. *For you:* on
   such a host load the four at boot, before the agent starts (a file in
   `/etc/modules-load.d/` naming them; a running `firewalld` loads them
-  too). *Evidence:* lot M9 (the AlmaLinux 9 lab: after a cold boot with
+  too). binfmt_misc is one of those modules on a host whose boot registers
+  no binfmt entry (the default): systemd mounts it at the first use of
+  `/proc/sys/fs/binfmt_misc`, which since lot 2.8o no longer comes from the
+  agent's start, so a later use (`ls` there, a container engine or
+  `qemu-user-static` registering an emulator) fails, `No such device`, and
+  R018 records the refused load High. *For you:* if you use it, name
+  `binfmt_misc` in a file in `/etc/modules-load.d/`. *Evidence:* lot M9
+  (the AlmaLinux 9 lab: after a cold boot with
   only nf_tables loaded, `e2e_force_combat_then_unlock_via_cli` never
   reached ISOLATE, on the v0.1.1-alpha tree and on the lot's; with the
   modules loaded beforehand it passed; the four modules measured by
-  applying the rules with no agent running, to a chain nothing jumps to).
+  applying the rules with no agent running, to a chain nothing jumps to);
+  lot 2.8o (the same lab: a listing of /proc/sys/fs/binfmt_misc after the
+  agent's start refused, R018 High; with binfmt_misc named in
+  modules-load.d, the same listing after a cold boot passed, no record).
 - **AlmaLinux 9: COMBAT's soft egress needs its module at the agent's
   start.** The drop of the contained slice's outbound traffic matches by
   cgroup (`nft_socket`), a module the kernel asks for on demand, refused

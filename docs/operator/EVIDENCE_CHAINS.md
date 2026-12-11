@@ -205,9 +205,10 @@ memory file of the watchdog's, never on disk.
   `witness.chain.1` and a new one is opened; past 512 KiB too, at its
   start or within its life, its first row naming the old one's last (the
   agent's import continues in `witness.chain.1`).
-- A watchdog that cannot open its witness tries again at each witness tick
-  (30 s); when the first tick still cannot, it records it, and the agent
-  signs `witness_unavailable` (High).
+- A watchdog that cannot open its witness records it, and the agent signs
+  `witness_unavailable` (High); it tries again at each witness tick (30 s).
+  At a start inside a signed window the record waits for the first tick,
+  and is made only when that tick still cannot open it.
 - `nn-admin chain verify` does not read `witness.chain`: the agent checks
   each row against the key it certified when it imports it, and the
   imported rows are verified with the audit log.
