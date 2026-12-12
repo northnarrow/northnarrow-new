@@ -523,8 +523,12 @@ failed), for a scanner loss (one per cause per 10 minutes, the repeats
 counted), and for the fail-open execs — run without being held because the
 events ring was full or the stop signal was refused (at most one per 10
 minutes, with the counts since the previous one; the ring's drops are also
-counted in its ring-drop slot `execq`, signed `ringbuf_drop`); a stale
-heartbeat (a dead controller) leaves nothing to report it but the counter;
+counted in its ring-drop slot `execq`, signed `ringbuf_drop`) or the
+controller did not beat within 1.5 s (`STALE`, counted from its first beat);
+`execq_stalled` while the controller has not beaten for 1.5 s, which the
+agent's heartbeat watches from its own thread (lot 2.8q). A candidate whose
+file does not answer within the exec pumps' 500 ms (its user's FUSE, a hard
+NFS mount whose server is down) is `file not scannable`, the default policy;
 `exec_quarantine` for `recovered_at_boot` (with `deferred`: the processes
 not captured yet, and `killed`: the kills a previous agent owed, lot 317),
 `stopping` (with `unreported`, `recaptured`, `killed` and `left`, lot 317;

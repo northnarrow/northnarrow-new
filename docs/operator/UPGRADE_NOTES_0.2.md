@@ -1474,3 +1474,26 @@ Nothing to do at the upgrade. What changes:
   nothing is unprotected).
 - **A kernel that refuses the program**: signed at the start as an observe
   hook not attached; an entry then lasts until the next start, as before.
+
+## 31. A file system that does not answer holds neither the mount roots nor the exec quarantine (lot 2.8q)
+
+- **Two new signed degradations.** `mount_roots_unanswered`: a mount's root
+  did not answer within 100 ms (a FUSE daemon, a hard NFS or CIFS mount
+  whose server is down, an automount in progress, on the way to its mount
+  point): that mount is not placed meanwhile, its files reported without
+  their path. The mount roots are read from the kernel's path cache, which
+  never waits; only what it cannot give (ZFS, `/proc/sys`, `/sys`) is read
+  on a helper. `execq_stalled`: the exec quarantine's controller has not
+  beaten for 1.5 s, so the kernel lets every exec run, unheld and
+  unreported; the agent's heartbeat watches it and the degradation ends at
+  the next beat.
+- **A late controller is counted in the fail-open record.** The signed
+  `exec quarantine fail-open` record now also counts the execs the kernel
+  let run because the controller did not beat within 1.5 s (from its
+  first beat on).
+- **A candidate whose file does not answer is not scannable.** The exec
+  quarantine reads a candidate's file within the exec pumps' bound
+  (500 ms, one held read per user): past it the candidate is decided by
+  `--exec-quarantine-on-expiry` with the basis `file not scannable (…did
+  not answer…)`, signed `exec_reads_unanswered`. Before, such a read held
+  the controller until the file system answered.

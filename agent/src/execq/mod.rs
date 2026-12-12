@@ -136,6 +136,30 @@ static STATE: Mutex<Option<String>> = Mutex::new(None);
 /// The controller runs (the spawn ledger records).
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
+/// The controller's last beat (`CLOCK_MONOTONIC`, ns; 0 before the first).
+static LAST_BEAT_NS: AtomicU64 = AtomicU64::new(0);
+static STALLED: Mutex<nn_linux::state_read::Condition> =
+    Mutex::new(nn_linux::state_read::Condition::new("execq_stalled"));
+
+/// From the agent's heartbeat, a thread the controller never holds: while
+/// the guard runs, a controller that has not beaten within
+/// [`HEARTBEAT_MAX`] is a signed degradation until it beats again — the
+/// kernel lets every exec run meanwhile, unheld and unreported.
+pub fn watch() {
+    let active = ACTIVE.load(Ordering::Relaxed) && !STOPPING.load(Ordering::Relaxed);
+    let last = LAST_BEAT_NS.load(Ordering::Relaxed);
+    let late = kernel::monotonic_ns().saturating_sub(last) > HEARTBEAT_MAX.as_nanos() as u64;
+    let mut c = STALLED.lock();
+    if !(active && last != 0 && late) {
+        c.ended();
+    } else if !c.holding() {
+        c.holds(format!(
+            "exec quarantine: its controller has not beaten for over {} ms — the kernel lets \
+             every exec run, unheld and unreported, until it beats again",
+            HEARTBEAT_MAX.as_millis()
+        ));
+    }
+}
 
 fn set_state(s: impl Into<String>) {
     *STATE.lock() = Some(s.into());
@@ -715,6 +739,58 @@ mod tests {
             attack_techniques("script:/usr/bin/perl"),
             ["T1204.002", "T1059"]
         );
+    }
+
+    /// The watch from the agent's heartbeat, at each beat: a guard running
+    /// whose controller last beat more than 1.5 s ago is a degradation
+    /// until a beat; a guard that is off, stopping or not started yet is
+    /// none. In a test process of its own (the guard's state is global).
+    #[test]
+    fn a_beat_names_a_controller_that_does_not_beat_until_it_beats() {
+        if !nn_linux::fuse_testing::alone() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let key = crate::keys::AgentSigningKey::load_or_bootstrap(&dir.path().join("k")).unwrap();
+        let hb = crate::heartbeat::Heartbeat::open(
+            &dir.path().join("heartbeat.jsonl"),
+            key,
+            Arc::new(crate::chainlog::NoProtection),
+            false,
+            crate::heartbeat::Sources {
+                agent_id: [7; 16],
+                run: "1234567890abcdef".into(),
+                posture: crate::posture::PostureMachine::new(),
+                ladder: None,
+                manifest: None,
+                bus: None,
+                dispatch: None,
+                journal: crate::response::journal::ActionJournal::memory(),
+                audit: None,
+                probe_on: false,
+                nodns: None,
+                export: None,
+            },
+        );
+        let max = HEARTBEAT_MAX.as_nanos() as u64;
+        // (running, stopping, last beat's age; 0: never) → held after a beat
+        for (running, stopping, age, held) in [
+            (true, false, max + max / 10, true),
+            (true, false, 1, false),
+            (true, false, max + max / 10, true),
+            (false, false, max + max / 10, false),
+            (true, true, max + max / 10, false),
+            (true, false, max - max / 10, false),
+            (true, false, 0, false),
+        ] {
+            ACTIVE.store(running, Ordering::Relaxed);
+            STOPPING.store(stopping, Ordering::Relaxed);
+            let now = kernel::monotonic_ns();
+            let last = if age == 0 { 0 } else { now - age };
+            LAST_BEAT_NS.store(last, Ordering::Relaxed);
+            hb.beat(nn_evidence::heartbeat::BeatKind::Beat, None);
+            assert_eq!(STALLED.lock().holding(), held, "{running} {stopping} {age}");
+        }
     }
 
     #[test]

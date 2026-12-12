@@ -1410,12 +1410,8 @@ impl MountTable {
     /// the open by path and `metadata` of `/proc` asked the FUSE mounted
     /// over it (`FUSE_STATX`) and held a runtime worker.
     fn still_shows(mp: &Path, root: (u64, u64)) -> bool {
-        antitamper_bpf::kernel_roots::open_crossing(
-            mp,
-            libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY,
-        )
-        .and_then(|f| antitamper_bpf::kernel_roots::stat_cached(&f))
-        .is_ok_and(|(dev, ino, _)| (dev, ino) == root)
+        crate::mountinfo::dir_identity(mp, libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .is_some_and(|(dev, ino, _)| (dev, ino) == root)
     }
 
     /// Absolute path of `rel` (mount-relative, starting with `/`) under

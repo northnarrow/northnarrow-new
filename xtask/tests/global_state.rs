@@ -130,6 +130,20 @@ const STATICS: &[Kept] = &[
     ),
     kept(
         "agent/src/execq/mod.rs",
+        "LAST_BEAT_NS",
+        Kernel,
+        "lot 2.8q: the exec quarantine controller's last beat to the one eBPF object, read by the \
+         agent's heartbeat, a thread the controller never holds",
+    ),
+    kept(
+        "agent/src/execq/mod.rs",
+        "STALLED",
+        Log,
+        "lot 2.8q: the signed degradation `execq_stalled` of the one controller, held and ended \
+         by the agent's heartbeat",
+    ),
+    kept(
+        "agent/src/execq/mod.rs",
         "EXIT_SWEEPER",
         Kernel,
         "lot M4 (#633): the release of what the one eBPF object's exec quarantine holds, for \
@@ -462,6 +476,28 @@ const STATICS: &[Kept] = &[
         Telemetry,
         "lot 353: the process's count of view paths refused for reaching a file system not the \
          kernel's",
+    ),
+    kept(
+        "crates/nn-linux/src/mountinfo.rs",
+        "ROOTS_READER",
+        Process,
+        "lot 2.8q: the mount roots' bounded reader of what the kernel's path cache does not give: \
+         every table of the process (the sensors', the exec guards') reads through it, and the \
+         helper threads a file system that does not answer leaves blocked are the process's, \
+         bounded once for it",
+    ),
+    kept(
+        "crates/nn-linux/src/mountinfo.rs",
+        "ROOTS_IN_FLIGHT",
+        Process,
+        "lot 2.8q: the mount points whose read on ROOTS_READER has not answered: one read per \
+         point in the whole process, so that one point that does not answer holds one helper",
+    ),
+    kept(
+        "crates/nn-linux/src/mountinfo.rs",
+        "ROOTS_UNANSWERED",
+        Log,
+        "lot 2.8q: the signed degradation `mount_roots_unanswered` of ROOTS_READER's reads",
     ),
     kept(
         "crates/nn-linux/src/state_read.rs",
