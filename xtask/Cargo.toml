@@ -40,7 +40,7 @@ jiff = { version = "1", default-features = false, features = ["std"] }
 # (unsafe Rust machine-translated from libyaml's C, archived upstream:
 # RUSTSEC-2024-0449). Without its default features: no comments kept, and
 # what `deserialize` and `serialize` need, nothing more.
-serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize", "serialize"] }
+serde-saphyr = { version = "3.0", default-features = false, features = ["deserialize", "serialize"] }
 # Lot 1.6: the RFC 3339 times the tests read (security.txt's `Expires`, the
 # install stamps) with the product's own reader, `nn_evidence::time`
 # (chrono's grammar, which they used before).
